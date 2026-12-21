@@ -2,6 +2,10 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use async_trait::async_trait;
 use hickory_resolver::TokioResolver;
+#[cfg(any(windows, test))]
+use hickory_resolver::{
+    ResolverBuilder, config::LookupIpStrategy, name_server::TokioConnectionProvider,
+};
 use tokio::sync::Mutex;
 
 use super::NetworkGuardError;
@@ -21,6 +25,31 @@ pub(crate) struct HickoryResolver {
 }
 
 impl HickoryResolver {
+    /// A reviewed read must inspect both A and AAAA even after a
+    /// successful IPv4 answer. Keep ordinary web tool defaults intact.
+    #[cfg(any(windows, test))]
+    pub(super) fn reviewed(mut builder: ResolverBuilder<TokioConnectionProvider>) -> Self {
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        Self {
+            resolver: Mutex::new(Some(builder.build())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reviewed_with_hosts(
+        builder: ResolverBuilder<TokioConnectionProvider>,
+        hosts: hickory_resolver::Hosts,
+    ) -> Self {
+        let mut resolver = Self::reviewed(builder);
+        resolver
+            .resolver
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .set_hosts(Arc::new(hosts));
+        resolver
+    }
+
     /// system DNS 設定の読み込みは初回の名前解決時まで遅延する。
     /// これにより /etc/resolv.conf を持たない環境(Nix sandbox 等)でも構築自体は成功する。
     pub(crate) fn new() -> Result<Self, NetworkGuardError> {

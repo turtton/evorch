@@ -5,7 +5,7 @@
 //! beside it (`exec`, not spawn-and-wait), so the arguments, the working directory, the
 //! standard streams, the signals and the exit status are the ones of the original invocation,
 //! and a lock the tool holds is the lock of the process the caller started: killing it
-//! releases the lock.
+//! releases the lock. On Windows the launcher waits with a kill-on-close job instead.
 //!
 //! The helper is found only beside the running executable (symlinks resolved, as
 //! `current_exe` does): there is no `PATH` search, no shell, no other program of the same
@@ -94,7 +94,6 @@ fn execve(helper: &Path, argv: &[String]) -> std::io::Error {
 }
 
 /// Replace this process with `evorch-offline <argv>`. Returns only to report why it could not.
-#[cfg(unix)]
 pub fn exec(argv: Vec<String>) -> ExitCode {
     let current = match std::env::current_exe() {
         Ok(current) => current,
@@ -110,15 +109,14 @@ pub fn exec(argv: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    #[cfg(windows)]
+    let error = match core_launcher::run_offline_helper(&helper, argv) {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    };
+    #[cfg(unix)]
     let error = execve(&helper, &argv);
     eprintln!("evorch: cannot start {}: {error}", helper.display());
-    ExitCode::from(1)
-}
-
-#[cfg(not(unix))]
-pub fn exec(argv: Vec<String>) -> ExitCode {
-    let _ = argv;
-    eprintln!("evorch: this command is only available on Unix");
     ExitCode::from(1)
 }
 

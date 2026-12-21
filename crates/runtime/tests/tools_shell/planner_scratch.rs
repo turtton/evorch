@@ -125,13 +125,7 @@ impl World {
         let scratch_temp = tempfile::tempdir().unwrap();
         let base = scratch_temp.path().join("scratch");
         let rival = base.join("r.run-other");
-        std::fs::create_dir_all(&rival).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for dir in [&base, &rival] {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
-        }
+        support::private_dir(&rival);
         std::fs::write(rival.join("keep.txt"), "rival").unwrap();
         let scratch = Arc::new(ThreadScratch::at(base));
         Self {

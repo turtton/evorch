@@ -4,8 +4,9 @@
 //! window of an older build can point at the newer one. Only the writing side is here; the
 //! reading side (the start-up notice) belongs to the notice itself.
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs;
 use std::{
-    fs,
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -26,10 +27,10 @@ pub struct Record {
     pub link: Option<PathBuf>,
 }
 
-pub fn record_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("update").join("last.json")
-}
+#[cfg(test)]
+pub use core_launcher::update_paths::record::path as record_path;
 
+#[cfg(unix)]
 pub fn links_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("update").join("links")
 }
@@ -37,20 +38,25 @@ pub fn links_dir(config_dir: &Path) -> PathBuf {
 /// The previous record, when there is a readable one.
 pub fn read(config_dir: &Path) -> Option<Record> {
     let mut text = String::new();
-    fs::File::open(record_path(config_dir))
-        .ok()?
-        .take(MAX_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
+    let file = core_launcher::update_paths::record::open(config_dir).ok()?;
+    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
     if text.len() as u64 > MAX_BYTES {
         return None;
     }
     let record: Record = serde_json::from_str(&text).ok()?;
+    #[cfg(windows)]
+    if record.link.is_some() || record.to_exe != record.gui {
+        return None;
+    }
     (record.v == 1).then_some(record)
 }
 
-/// Write the record of a successful update (temporary file, then rename). Returns the link of
-/// the record it replaced when that is another one, for the caller to remove.
+pub enum Commit {
+    Cancelled,
+    Published(Option<PathBuf>),
+}
+
+#[cfg(test)]
 pub fn write_success(
     config_dir: &Path,
     old_exe: &Path,
@@ -58,6 +64,22 @@ pub fn write_success(
     gui: &Path,
     link: Option<&Path>,
 ) -> io::Result<Option<PathBuf>> {
+    match write_success_if(config_dir, old_exe, new_exe, gui, link, || true)? {
+        Commit::Published(old) => Ok(old),
+        Commit::Cancelled => unreachable!(),
+    }
+}
+
+/// Stage the record, then check both children immediately before committing.
+/// Only a successful commit transfers ownership of the old link.
+pub fn write_success_if(
+    config_dir: &Path,
+    old_exe: &Path,
+    new_exe: &Path,
+    gui: &Path,
+    link: Option<&Path>,
+    commit: impl FnOnce() -> bool,
+) -> io::Result<Commit> {
     let previous = read(config_dir);
     let mut from_exes = vec![old_exe.to_path_buf()];
     if let Some(previous) = &previous
@@ -82,24 +104,27 @@ pub fn write_success(
         gui: gui.to_path_buf(),
         link: link.map(Path::to_path_buf),
     };
-    let path = record_path(config_dir);
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("no record directory"))?;
-    fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(".last.json.{}", std::process::id()));
-    fs::write(
-        &temporary,
-        serde_json::to_vec(&record).map_err(io::Error::other)?,
-    )?;
-    fs::rename(&temporary, &path)?;
-    Ok(previous
-        .and_then(|previous| previous.link)
-        .filter(|old| Some(old.as_path()) != link))
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(windows)]
+    if link.is_some() || new_exe != gui {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if !core_launcher::update_paths::record::publish(config_dir, &bytes, commit)? {
+        return Ok(Commit::Cancelled);
+    }
+    Ok(Commit::Published(
+        previous
+            .and_then(|previous| previous.link)
+            .filter(|old| Some(old.as_path()) != link),
+    ))
 }
 
 /// Remove an out-link this window owns: only a symbolic link directly inside the links
 /// directory of `config_dir`. Anything else is left alone.
+#[cfg(unix)]
 pub fn remove_link(config_dir: &Path, link: &Path) -> io::Result<bool> {
     if link.parent() != Some(links_dir(config_dir).as_path()) {
         return Ok(false);
@@ -115,9 +140,44 @@ pub fn remove_link(config_dir: &Path, link: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(test)]
+// Windows has no Nix out-links. Even an unsolicited link in a
+// response or an old record can never authorize a deletion.
+#[cfg(windows)]
+pub fn remove_link(_: &Path, _: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_exiting_during_staging_preserves_the_previous_record_and_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = links_dir(dir.path());
+        fs::create_dir_all(&links).unwrap();
+        let link = links.join("old");
+        std::os::unix::fs::symlink("/old", &link).unwrap();
+        let old = Path::new("/old");
+        let new = Path::new("/new");
+        write_success(dir.path(), Path::new("/original"), old, old, Some(&link)).unwrap();
+        let before = read(dir.path()).unwrap();
+        let mut window = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let recorded = write_success_if(dir.path(), old, new, new, None, || {
+            window.kill().unwrap();
+            window.wait().unwrap();
+            window.try_wait().unwrap().is_none()
+        })
+        .unwrap();
+        assert!(matches!(recorded, Commit::Cancelled));
+        assert_eq!(read(dir.path()).unwrap(), before);
+        assert_eq!(fs::read_link(link).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path().join("update")).unwrap().count(), 2);
+    }
+
     use std::os::unix::fs::symlink;
 
     #[test]

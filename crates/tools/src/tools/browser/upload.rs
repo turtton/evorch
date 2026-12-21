@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::executor::ToolExecutionContext;
 use crate::file_scope::{FileScope, open_selected};
+use crate::tools::file_access::READ_SCOPE;
 
 const TOOL: &str = "browser_upload_file";
 const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
@@ -83,7 +84,7 @@ impl BrowserUploadApproval {
 
 pub(crate) fn upload_boundary_denial(location: &Path) -> String {
     format!(
-        "{} is outside what this run's sandbox may read (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths), so it cannot be uploaded",
+        "{} is outside what this run's sandbox may read ({READ_SCOPE}), so it cannot be uploaded",
         location.display()
     )
 }

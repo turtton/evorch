@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The worker sandbox hides everything but its own files (ADR 0039). Needs
 //! bubblewrap with user namespaces: `cargo test -p sandbox -- --ignored`.
 

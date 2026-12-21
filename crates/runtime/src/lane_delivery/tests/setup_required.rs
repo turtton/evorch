@@ -182,6 +182,11 @@ async fn a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_onl
                 reports[0].summary,
                 event_bus::setup_required::LANE_SETUP_REQUIRED_SUMMARY
             );
+            #[cfg(windows)]
+            {
+                assert!(reports[0].summary.contains("Windows Core cannot run"));
+                assert!(!reports[0].summary.contains("Sign in"));
+            }
             assert_eq!(reports[0].status, event_bus::LaneStatus::Failed);
             assert_eq!(host.wakes(&refused), 1);
             assert_eq!(f.model.setup_refusals.load(Ordering::SeqCst), 1);

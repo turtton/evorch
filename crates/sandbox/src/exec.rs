@@ -3,6 +3,9 @@
 use std::{env, ffi::OsString, path::PathBuf, process::Command, sync::Arc};
 
 use crate::error::SandboxError;
+pub mod environment;
+mod process;
+pub use process::{ProcessLaunch, ProcessSpec, VideoCommand, VideoProgram};
 
 /// 隔離前のコマンド指定。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +34,10 @@ pub struct WrappedCommand {
 
 /// Descriptors a wrapped command's program inherits, equal when they are the same handles.
 #[derive(Debug, Clone, Default)]
-pub struct InheritedFds(pub Vec<std::sync::Arc<std::os::fd::OwnedFd>>);
+#[cfg_attr(windows, derive(PartialEq, Eq))]
+pub struct InheritedFds(#[cfg(unix)] pub Vec<std::sync::Arc<std::os::fd::OwnedFd>>);
 
+#[cfg(unix)]
 impl PartialEq for InheritedFds {
     fn eq(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -44,6 +49,7 @@ impl PartialEq for InheritedFds {
     }
 }
 
+#[cfg(unix)]
 impl Eq for InheritedFds {}
 
 impl WrappedCommand {
@@ -70,6 +76,7 @@ impl WrappedCommand {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
+        #[cfg(unix)]
         command.inherit_fds(self.fds.0.iter().cloned());
         command
     }
@@ -82,6 +89,7 @@ impl WrappedCommand {
     /// Diagnose deterministic launch failures before entering a model/tool retry
     /// loop. This does not execute a probe or disable sandboxing.
     pub fn preflight(&self) -> Result<(), SandboxError> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let cwd = self
             .cwd
@@ -99,12 +107,22 @@ impl WrappedCommand {
                 ),
             });
         }
+        #[cfg(windows)]
+        let executable = |path: &std::path::Path| {
+            let exe = match path.extension() {
+                None => path.with_extension("exe"),
+                Some(ext) if ext.eq_ignore_ascii_case("exe") => path.to_owned(),
+                Some(_) => return false,
+            };
+            exe.is_file()
+        };
+        #[cfg(unix)]
         let executable = |path: &std::path::Path| {
             path.metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         };
         let program = std::path::Path::new(&self.program);
-        let found = if self.program.contains('/') {
+        let found = if self.program.contains(std::path::is_separator) {
             executable(&if program.is_absolute() {
                 program.to_path_buf()
             } else {
@@ -114,10 +132,12 @@ impl WrappedCommand {
             let path = self
                 .env
                 .iter()
-                .rfind(|(name, _)| name == "PATH")
+                .rfind(|(name, _)| environment::key_eq(name, "PATH"))
                 .map(|(_, value)| OsString::from(value))
                 .or_else(|| self.inherit_env.then(|| env::var_os("PATH")).flatten())
-                .unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+                .unwrap_or_else(|| {
+                    OsString::from(if cfg!(windows) { "" } else { "/bin:/usr/bin" })
+                });
             std::env::split_paths(&path).any(|dir| {
                 executable(&if dir.is_absolute() {
                     dir.join(program)
@@ -138,9 +158,90 @@ impl WrappedCommand {
     }
 }
 
+/// Shell text stays distinct from an arbitrary program and argv. An
+/// isolation backend can accept scripts without granting raw command access.
+pub struct ShellSpec {
+    pub script: String,
+    pub interactive: bool,
+    pub cwd: Option<PathBuf>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// A prepared command is consumed exactly once by its job supervisor.
+pub enum ShellLaunch {
+    Command(WrappedCommand),
+    #[cfg(windows)]
+    Isolated(crate::windows::IsolatedProcess),
+    #[cfg(windows)]
+    PublicRead(crate::windows::NetworkRead),
+}
+
+impl ShellLaunch {
+    pub fn preflight(&self) -> Result<(), SandboxError> {
+        match self {
+            Self::Command(command) => command.preflight(),
+            #[cfg(windows)]
+            Self::Isolated(_) => Ok(()), // Checked against the pinned snapshot on the owner thread.
+            #[cfg(windows)]
+            Self::PublicRead(_) => Ok(()), // Parsed before escalation, resolved after approval.
+        }
+    }
+
+    pub fn program(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.program,
+            #[cfg(windows)]
+            Self::Isolated(_) => "cmd.exe (isolated)",
+            #[cfg(windows)]
+            Self::PublicRead(_) => "reviewed HTTPS read",
+        }
+    }
+}
+/// Use the OS directory, never a project file or an executable found through
+/// PATH. The caller has already applied the shell access gate. The resulting
+/// command still goes through Sandbox::wrap and the shared owned-job path.
+#[cfg(windows)]
+fn shell_invocation(
+    script: String,
+    interactive: bool,
+) -> Result<(String, Vec<String>), SandboxError> {
+    let failure = || SandboxError::Unavailable {
+        detail: "cannot verify the installed Windows PowerShell executable".into(),
+    };
+    let path = windows_security::system_powershell().map_err(|_| failure())?;
+    let program = path.to_str().ok_or_else(failure)?.to_owned();
+    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !interactive {
+        args.push("-NonInteractive".into());
+    }
+    args.extend(["-Command".into(), script]);
+    Ok((program, args))
+}
+
 /// コマンドを実行環境へ包む境界。
 pub trait Sandbox: Send + Sync {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError>;
+
+    /// Preserve the existing wrapped command path unless this backend
+    /// provides its own isolation for a specific subprocess operation.
+    fn prepare_process(&self, spec: ProcessSpec) -> Result<ProcessLaunch, SandboxError> {
+        spec.wrap(self)
+    }
+
+    /// The default backend uses the existing wrapped command path.
+    fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
+        #[cfg(unix)]
+        let (program, args) = ("sh".to_owned(), vec!["-c".to_owned(), spec.script]);
+        #[cfg(windows)]
+        let (program, args) = shell_invocation(spec.script, spec.interactive)?;
+        self.wrap(CommandSpec {
+            program,
+            args,
+            cwd: spec.cwd,
+            extra_env: spec.extra_env,
+        })
+        .map(ShellLaunch::Command)
+    }
 
     /// Return the same filesystem sandbox with access to the host network.
     /// Unsupported implementations fail closed instead of removing isolation.
@@ -197,7 +298,10 @@ pub(crate) fn merge_environment(extra_env: Vec<(String, String)>) -> Vec<(String
         .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
         .collect::<Vec<_>>();
     for (key, value) in extra_env {
-        if let Some(existing) = allowed.iter_mut().find(|(name, _)| name == &key) {
+        if let Some(existing) = allowed
+            .iter_mut()
+            .find(|(name, _)| environment::key_eq(name, &key))
+        {
             existing.1 = value;
         } else {
             allowed.push((key, value));
@@ -297,6 +401,7 @@ mod preflight_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn executable_lookup_uses_child_path_and_mode_bits() {
         use std::os::unix::fs::PermissionsExt;

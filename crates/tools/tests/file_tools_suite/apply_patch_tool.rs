@@ -153,7 +153,13 @@ async fn success_returns_the_codex_summary_and_every_target() {
         result.content,
         "Success. Updated the following files:\nA nested/add.txt\nM update.txt\nM src/new.rs\nD delete.txt\n"
     );
-    let resolved = |raw: &str| root.join(raw).to_string_lossy().into_owned();
+    let resolved = |raw: &str| {
+        root.join(raw)
+            .components()
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
     assert_eq!(
         result.detail,
         Some(json!({"apply_patch": {"files": [
@@ -345,10 +351,15 @@ async fn d2_only_commit_failures_leave_a_partially_applied_patch() {
     )
     .await;
     assert!(result.is_error);
+    // CreateDirectoryW reports the conflict before the leaf write.
+    #[cfg(windows)]
+    let action = "Failed to create parent directories for";
+    #[cfg(unix)]
+    let action = "Failed to write file";
     assert!(
         result.content.starts_with(&format!(
-            "Failed to write file {}:",
-            root.join("x/y.txt").display()
+            "{action} {}:",
+            root.join("x").join("y.txt").display()
         )),
         "{}",
         result.content

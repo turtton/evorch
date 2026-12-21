@@ -1,9 +1,10 @@
 //! Trusted product owners retained from entry; no second lock or signal reader.
 use super::{OperatorSignals, control::ControlDrainHandle};
+use std::sync::Arc;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
@@ -94,7 +95,15 @@ impl ProductExitContext {
         host: &workbench_host::bootstrap::BootstrappedHost,
     ) -> Result<storage::recovery::restart::RestartMetadata, String> {
         use storage::recovery::restart::{RestartMetadata, RestartPurpose};
-        let description = self.description().map_err(|error| error.to_string())?;
+        let (old_build, handoff_version, snapshot_version, storage_version) = {
+            let d = self.description().map_err(|error| error.to_string())?;
+            (
+                d.build_identity.clone(),
+                d.handoff_format,
+                d.snapshot_format,
+                d.schema.maximum,
+            )
+        };
         let epoch = host
             .host
             .lock()
@@ -107,11 +116,11 @@ impl ProductExitContext {
             capture_id: uuid::Uuid::new_v4().to_string(),
             config_identity: self.instance.identity.clone(),
             old_epoch: epoch,
-            old_build: description.build_identity.clone(),
+            old_build,
             purpose: RestartPurpose::CleanStop,
-            handoff_version: description.handoff_format,
-            snapshot_version: description.snapshot_format,
-            storage_version: description.schema.maximum,
+            handoff_version,
+            snapshot_version,
+            storage_version,
             old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
             old_compiled_catalog_fingerprint: None,
             new_compiled_catalog_fingerprint: None,
@@ -121,7 +130,7 @@ impl ProductExitContext {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]

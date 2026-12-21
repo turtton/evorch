@@ -1,10 +1,11 @@
 use super::*;
 use std::fs;
+#[cfg(unix)]
 use std::process::Command;
 
 #[test]
 fn benchmark_snapshot_roundtrip_restores_ignored_files_and_removes_future_artifacts() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = test_support::files::long_tempdir().expect("tempdir");
     let root = temp.path().join("trial");
     fs::create_dir(&root).unwrap();
     fs::write(root.join(".gitignore"), "ignored*\n").unwrap();
@@ -173,7 +174,7 @@ fn store_rejects_repository_symlink() {
 #[test]
 fn store_rejects_metadata_inside_workspace() {
     // Given: a workspace root.
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = test_support::files::long_tempdir().expect("tempdir");
     // When: attempting to keep metadata within the captured tree.
     let result = SnapshotStore::open(temp.path(), &temp.path().join("snapshots"));
     // Then: reject recursive/self-capturing stores.
@@ -182,7 +183,7 @@ fn store_rejects_metadata_inside_workspace() {
 
 #[test]
 fn every_git_of_a_store_is_registered_in_the_ledger_and_reaped() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = test_support::files::long_tempdir().expect("tempdir");
     let root = temp.path().join("trial");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), "content").unwrap();
@@ -204,7 +205,7 @@ fn every_git_of_a_store_is_registered_in_the_ledger_and_reaped() {
 
 #[test]
 fn a_closed_fence_starts_no_snapshot_git() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = test_support::files::long_tempdir().expect("tempdir");
     let root = temp.path().join("trial");
     fs::create_dir(&root).unwrap();
     let ledger = SpawnLedger::new();
@@ -220,7 +221,7 @@ fn a_closed_fence_starts_no_snapshot_git() {
 
 #[test]
 fn a_store_is_not_created_once_the_fence_is_closed() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = test_support::files::long_tempdir().expect("tempdir");
     let root = temp.path().join("trial");
     fs::create_dir(&root).unwrap();
     let directory = temp.path().join("snapshots");
@@ -233,3 +234,6 @@ fn a_store_is_not_created_once_the_fence_is_closed() {
     assert!(!directory.join("repository").exists());
     assert_eq!(ledger.child_stats().registered, 0);
 }
+
+#[cfg(windows)]
+mod windows;

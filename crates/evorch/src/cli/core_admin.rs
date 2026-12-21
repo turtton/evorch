@@ -34,21 +34,16 @@
 //! [`main`] is wired to the `core` route; [`run`] is what the end-to-end tests
 //! call.
 mod args;
-#[cfg(target_os = "linux")]
 mod describe;
-#[cfg(target_os = "linux")]
 mod flow;
-#[cfg(target_os = "linux")]
 mod interrupt;
 
 pub use args::{AdminCommand, GraphsOp, ParseError, QuarantineOp, parse};
-#[cfg(target_os = "linux")]
 pub use flow::{AdminEnv, run};
 
 use std::process::ExitCode;
 
 /// Run the command line (`core restart …`, with or without the leading `core`).
-#[cfg(target_os = "linux")]
 pub fn main(argv: Vec<String>) -> ExitCode {
     use super::core_client::exit;
     let parsed = match parse(&argv) {
@@ -64,11 +59,4 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     };
     let code = runtime.block_on(interrupt::run_process(parsed));
     exit::code(code)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn main(argv: Vec<String>) -> ExitCode {
-    let _ = argv;
-    eprintln!("safe restart management is only available on Linux");
-    ExitCode::from(1)
 }

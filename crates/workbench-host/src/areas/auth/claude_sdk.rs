@@ -110,11 +110,12 @@ impl ClaudeSdk {
 
     /// Why `name` cannot sign in from here: the build, or the saved record.
     pub fn problem_of(&self, name: &str) -> Option<SdkProblem> {
-        self.static_problem().or(match self.readiness(name) {
-            Readiness::BindingLost => Some(SdkProblem::BindingLost),
-            Readiness::RecordUnreadable => Some(SdkProblem::RecordUnreadable),
-            Readiness::Ready(_) | Readiness::SignInRequired { .. } => None,
-        })
+        self.static_problem()
+            .or_else(|| match self.readiness(name) {
+                Readiness::BindingLost => Some(SdkProblem::BindingLost),
+                Readiness::RecordUnreadable => Some(SdkProblem::RecordUnreadable),
+                Readiness::Ready(_) | Readiness::SignInRequired { .. } => None,
+            })
     }
 
     /// The sign-in's configuration: the caller's, or the product's (the bundle this build carries,

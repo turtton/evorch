@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use storage::recovery::restart::*;
 mod capture_equivalence;
-// The planned handoff, its boot receipts included, exists on Linux only.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod handoff;
 fn metadata() -> RestartMetadata {
     RestartMetadata {
@@ -353,6 +352,7 @@ async fn restart_adoption_readback_rejects_changed_phase_epoch_nonce_and_identit
     for damage in [
         "phase='invalidated'",
         "adopted_epoch=99",
+        "adopted_build='foreign'",
         "ticket_nonce_hash='foreign'",
         "metadata_json=json_set(metadata_json,'$.config_identity','foreign')",
         "metadata_json=json_set(metadata_json,'$.successor_build','foreign')",

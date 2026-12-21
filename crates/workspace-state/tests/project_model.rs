@@ -124,7 +124,7 @@ fn membership_resolves_root_allowed_and_outside() {
         Membership::ProjectRoot
     );
     assert_eq!(
-        project.resolve_membership(&allowed),
+        project.resolve_membership(&allowed.canonicalize().unwrap()),
         Membership::AllowedDirectory {
             trust: TrustState::Approved
         }
@@ -193,12 +193,17 @@ fn set_allowed_trust_rejects_unknown_and_noncanonical_paths() {
         .add_allowed_directory(&project_id, &allowed, TrustState::Unapproved)
         .expect("allowed directory must be added");
     let canonical = allowed.canonicalize().expect("allowed path canonicalizes");
-    let noncanonical = canonical.join("..").join("allowed");
+    // PathBuf::join normalizes parent components on verbatim Windows paths.
+    let noncanonical = allowed.join("..").join("allowed");
 
     // When: invalid project and path identities are submitted.
     let unknown_project =
         sidebar.set_allowed_trust(&ProjectId::new("missing"), &canonical, TrustState::Approved);
-    let unknown_path = sidebar.set_allowed_trust(&project_id, &unknown, TrustState::Approved);
+    let unknown_path = sidebar.set_allowed_trust(
+        &project_id,
+        &unknown.canonicalize().unwrap(),
+        TrustState::Approved,
+    );
     let relative = sidebar.set_allowed_trust(
         &project_id,
         PathBuf::from("relative").as_path(),
@@ -274,12 +279,12 @@ fn allowed_directory_rejects_the_filesystem_root_and_home_itself() {
     sidebar
         .add_project(project_id.clone(), "One", &root)
         .expect("project must be added");
-    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+    let home = std::env::home_dir().expect("home directory is available");
 
     // When: `/` and the home directory itself are added.
     let filesystem_root = sidebar.add_allowed_directory(
         &project_id,
-        PathBuf::from("/").as_path(),
+        root.ancestors().last().unwrap(),
         TrustState::Approved,
     );
     let home_itself = sidebar.add_allowed_directory(&project_id, &home, TrustState::Approved);

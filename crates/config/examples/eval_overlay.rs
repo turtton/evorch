@@ -14,13 +14,15 @@
 //! `cargo run -p config --example eval_overlay -- --source <dir> --profile <name> --model <id> \
 //!  --effort <effort> --out <dir> [--forbid <dir>]...`
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use config::{Config, LoadOptions};
+
+#[cfg_attr(unix, path = "eval_overlay/unix.rs")]
+#[cfg_attr(windows, path = "eval_overlay/windows.rs")]
+mod output;
 
 const LAYER: &str = "config.d/zz-worker.toml";
 
@@ -60,37 +62,9 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// `path` made absolute and resolved through every link of its nearest existing ancestor.
-fn resolved(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut tail = Vec::new();
-    let mut head = absolute.as_path();
-    loop {
-        match fs::canonicalize(head) {
-            Ok(real) => {
-                return Ok(tail.iter().rev().fold(real, |acc, part| acc.join(part)));
-            }
-            Err(_) => {
-                let (Some(parent), Some(name)) = (head.parent(), head.file_name()) else {
-                    return Ok(absolute);
-                };
-                tail.push(name.to_owned());
-                head = parent;
-            }
-        }
-    }
-}
-
-fn private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(content)
-}
-
 pub fn build(args: &Args) -> Result<(), String> {
+    #[cfg(windows)]
+    let plan = output::Plan::prepare(args)?;
     let source_main = args.source.join("config.toml");
     let text = fs::read_to_string(&source_main)
         .map_err(|error| format!("cannot read {}: {error}", source_main.display()))?;
@@ -127,38 +101,11 @@ pub fn build(args: &Args) -> Result<(), String> {
         args.profile, args.model, args.effort
     );
 
-    // Refuse before anything is created: an existing path (a link, even a dangling one) is
-    // never reused, and the output is not placed in the source or a forbidden place.
-    if fs::symlink_metadata(&args.out).is_ok() {
-        return Err(format!(
-            "the overlay output already exists, and an existing path is never reused: {}",
-            args.out.display()
-        ));
-    }
-    let target = resolved(&args.out).map_err(|error| error.to_string())?;
-    for place in std::iter::once(&args.source).chain(args.forbid.iter()) {
-        let place = resolved(place).map_err(|error| error.to_string())?;
-        if target.starts_with(&place) {
-            return Err(format!(
-                "the overlay output must not be inside {}: {}",
-                place.display(),
-                args.out.display()
-            ));
-        }
-    }
-
-    if let Some(parent) = args
-        .out
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&args.out)
-        .map_err(|error| format!("cannot create {}: {error}", args.out.display()))?;
-    write_overlay(args, &document.to_string(), &copies, &layer).map_err(|error| {
+    #[cfg(unix)]
+    let mut output = output::create(args)?;
+    #[cfg(windows)]
+    let mut output = plan.create(args)?;
+    write_overlay(&mut output, args, &document.to_string(), &copies, &layer).map_err(|error| {
         format!(
             "{error} (the unfinished overlay was left at {}; remove it by hand)",
             args.out.display()
@@ -167,21 +114,19 @@ pub fn build(args: &Args) -> Result<(), String> {
 }
 
 fn write_overlay(
+    output: &mut output::Output,
     args: &Args,
     main: &str,
     copies: &[(String, Vec<u8>)],
     layer: &str,
 ) -> Result<(), String> {
     let io = |error: std::io::Error| error.to_string();
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(args.out.join("config.d"))
-        .map_err(io)?;
+    output.create_layers().map_err(io)?;
     for (name, content) in copies {
-        private_file(&args.out.join(name), content).map_err(io)?;
+        output.write(name, content).map_err(io)?;
     }
-    private_file(&args.out.join(LAYER), layer.as_bytes()).map_err(io)?;
-    private_file(&args.out.join("config.toml"), main.as_bytes()).map_err(io)?;
+    output.write(LAYER, layer.as_bytes()).map_err(io)?;
+    output.write("config.toml", main.as_bytes()).map_err(io)?;
 
     let loaded = Config::load_strict(&LoadOptions {
         user_config_dir: Some(args.out.clone()),

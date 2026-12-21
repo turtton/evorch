@@ -9,10 +9,10 @@ pub(super) trait FolderPicker: Send + Sync {
     fn pick(&self, done: Box<dyn FnOnce(Option<PathBuf>) + Send>);
 }
 
-/// The chooser of the desktop's xdg-desktop-portal, the one the attachment picker already uses.
-struct PortalPicker;
+/// The desktop chooser used by the New project dialog.
+struct DesktopPicker;
 
-impl FolderPicker for PortalPicker {
+impl FolderPicker for DesktopPicker {
     fn pick(&self, done: Box<dyn FnOnce(Option<PathBuf>) + Send>) {
         let spawned = std::thread::Builder::new()
             .name("evorch-folder-picker".into())
@@ -23,7 +23,7 @@ impl FolderPicker for PortalPicker {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 fn choose_folder() -> Option<PathBuf> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -52,6 +52,13 @@ fn choose_folder() -> Option<PathBuf> {
     })
 }
 
+#[cfg(windows)]
+fn choose_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Select folder")
+        .pick_folder()
+}
+
 /// A browser has no portal to ask: the dialog takes the path as typed.
 #[cfg(target_arch = "wasm32")]
 fn choose_folder() -> Option<PathBuf> {
@@ -68,7 +75,7 @@ impl Default for Host {
     fn default() -> Self {
         Self {
             home: std::env::home_dir(),
-            picker: Arc::new(PortalPicker),
+            picker: Arc::new(DesktopPicker),
         }
     }
 }
@@ -114,22 +121,30 @@ impl Choosing {
     }
 }
 
-/// `path` with a leading `~` or `~/` replaced by `home`. Anything else, including `~name` and a
-/// `~` without a known home, is left for the core to refuse.
+/// Expand a leading tilde followed by a path separator native to this
+/// platform. Leave other input for Core to validate as typed.
 pub(super) fn expand_home(path: &str, home: Option<&Path>) -> String {
-    let Some(home) = home else {
+    let (Some(home), Some(suffix)) = (home, path.strip_prefix('~')) else {
         return path.to_owned();
     };
-    let rest = if path == "~" {
-        ""
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        rest.trim_start_matches('/')
-    } else {
+    if !suffix.is_empty() && !suffix.starts_with(std::path::is_separator) {
         return path.to_owned();
-    };
+    }
+    let rest = suffix.trim_start_matches(std::path::is_separator);
     if rest.is_empty() {
         return home.to_string_lossy().into_owned();
     }
+    #[cfg(windows)]
+    let rest = {
+        // A drive prefix would discard the selected home on join.
+        if matches!(
+            Path::new(rest).components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            return path.to_owned();
+        }
+        rest.replace('/', std::path::MAIN_SEPARATOR_STR)
+    };
     home.join(rest).to_string_lossy().into_owned()
 }
 
@@ -142,10 +157,31 @@ mod tests {
     // Then: only the first two are expanded
     #[test]
     fn only_a_leading_home_reference_is_expanded() {
-        let home = Path::new("/home/u");
-        assert_eq!(expand_home("~", Some(home)), "/home/u");
-        assert_eq!(expand_home("~/src/app", Some(home)), "/home/u/src/app");
-        assert_eq!(expand_home("~//app", Some(home)), "/home/u/app");
+        let home = Path::new(if cfg!(windows) {
+            r"C:\Users\利用者"
+        } else {
+            "/home/u"
+        });
+        assert_eq!(expand_home("~", Some(home)), home.to_string_lossy());
+        assert_eq!(
+            expand_home("~/src/app", Some(home)),
+            home.join("src").join("app").to_string_lossy()
+        );
+        assert_eq!(
+            expand_home("~//app", Some(home)),
+            home.join("app").to_string_lossy()
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                expand_home(r"~\資料\app", Some(home)),
+                r"C:\Users\利用者\資料\app"
+            );
+            assert_eq!(expand_home(r"~/D:\other", Some(home)), r"~/D:\other");
+            assert_eq!(expand_home(r"~\D:other", Some(home)), r"~\D:other");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(expand_home(r"~\other", Some(home)), r"~\other");
         assert_eq!(expand_home("~other/app", Some(home)), "~other/app");
         assert_eq!(expand_home("/work/~/app", Some(home)), "/work/~/app");
         assert_eq!(expand_home("relative", Some(home)), "relative");

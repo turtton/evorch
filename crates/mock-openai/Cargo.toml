@@ -21,3 +21,6 @@ providers = { path = "../providers" }
 sandbox = { path = "../sandbox" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tools = { path = "../tools" }

@@ -392,9 +392,9 @@ fn inspection_through_an_alias_is_refused_while_maintenance_holds_the_lease() {
         .unwrap();
     let aliases = tempfile::tempdir().unwrap();
     let file_link = aliases.path().join("file.db");
-    std::os::unix::fs::symlink(&db, &file_link).unwrap();
+    test_support::files::symlink_file(&db, &file_link).unwrap();
     let dir_link = aliases.path().join("dir");
-    std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+    test_support::files::symlink_dir(dir.path(), &dir_link).unwrap();
 
     for alias in [file_link, dir_link.join("evorch-events.db")] {
         let error = inspect(&alias, &["storage"]).unwrap_err();
@@ -1268,6 +1268,10 @@ fn stats_tools_counts_text_compressed_and_tokenized_starts() {
 // by itself, two together, and `--role` follows the run the payload names.
 #[test]
 fn stats_restores_unconverted_rows_from_their_payload_once() {
+    // SystemTime uses 100 ns ticks on Windows. Use representable instants
+    // while preserving the single-nanosecond SQL query windows.
+    const FIRST: u64 = T0 + 100;
+    const SECOND: u64 = FIRST + 100;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("evorch-events.db");
     let storage = open_store(&db);
@@ -1279,14 +1283,14 @@ fn stats_restores_unconverted_rows_from_their_payload_once() {
         .upsert_run_context(&role_context("root-r", "reviewer", None))
         .unwrap();
     for event in [
-        tool_started("shell", "root-w", serde_json::json!({}), T0 + 10),
-        tool_started("shell", "root-r", serde_json::json!({}), T0 + 20),
+        tool_started("shell", "root-w", serde_json::json!({}), FIRST),
+        tool_started("shell", "root-r", serde_json::json!({}), SECOND),
     ] {
         handle.append_event(Some("evorch-gui"), &event).unwrap();
     }
     storage.close();
     let connection = rusqlite::Connection::open(&db).unwrap();
-    for (subkind, at) in [("NULL", T0 + 10), ("''", T0 + 20)] {
+    for (subkind, at) in [("NULL", FIRST), ("''", SECOND)] {
         let changed = connection
             .execute(
                 &format!(
@@ -1308,12 +1312,12 @@ fn stats_restores_unconverted_rows_from_their_payload_once() {
             started_events(&stats(&db, "events", since, until, extra)),
         )
     };
-    assert_eq!(counts(T0 + 10, T0 + 11, &[]), (1, 1));
-    assert_eq!(counts(T0 + 20, T0 + 21, &[]), (1, 1));
-    assert_eq!(counts(T0, T0 + 30, &[]), (2, 2));
-    assert_eq!(counts(T0, T0 + 30, &["--role", "worker"]), (1, 1));
-    assert_eq!(counts(T0, T0 + 30, &["--role", "REVIEWER"]), (1, 1));
-    assert_eq!(counts(T0, T0 + 30, &["--role", "explorer"]), (0, 0));
+    assert_eq!(counts(FIRST, FIRST + 1, &[]), (1, 1));
+    assert_eq!(counts(SECOND, SECOND + 1, &[]), (1, 1));
+    assert_eq!(counts(T0, SECOND + 1, &[]), (2, 2));
+    assert_eq!(counts(T0, SECOND + 1, &["--role", "worker"]), (1, 1));
+    assert_eq!(counts(T0, SECOND + 1, &["--role", "REVIEWER"]), (1, 1));
+    assert_eq!(counts(T0, SECOND + 1, &["--role", "explorer"]), (0, 0));
 }
 
 #[test]

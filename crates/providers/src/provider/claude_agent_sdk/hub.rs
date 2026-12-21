@@ -658,7 +658,11 @@ fn ended() -> MutexGuard<'static, Option<HashMap<String, End>>> {
 /// # Errors
 /// A stale directory could not be removed. The services are installed regardless.
 pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Result<usize> {
+    // A PID directory cannot be declared stale by consulting /proc on Windows.
+    #[cfg(unix)]
     let swept = sweep_stale_sessions(base);
+    #[cfg(windows)]
+    let swept = Ok(0);
     // A core that is installed is not stopping: matters for a second core in one process (tests).
     let released = {
         let _slots = table();
@@ -2572,6 +2576,7 @@ pub fn live_sessions() -> usize {
 /// Removes the session directories of processes that are gone (a crash or a kill).
 /// Sessions cannot be resumed in this build, so each such copy is garbage. A
 /// directory whose process is still alive is another core and is left alone.
+#[cfg(unix)]
 fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
     let entries = match std::fs::read_dir(base) {
         Ok(entries) => entries,
@@ -2661,6 +2666,7 @@ mod tests {
         not(target_os = "linux"),
         ignore = "the Claude Agent SDK provider runs on Linux only"
     )]
+    #[cfg(unix)]
     fn a_dead_cores_session_copies_are_removed_and_a_live_one_is_left() {
         let base = tempfile::tempdir().unwrap();
         // pid 0 is never a process; the parent of this test process is alive.

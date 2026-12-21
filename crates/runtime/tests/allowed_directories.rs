@@ -3,6 +3,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -12,9 +13,12 @@ use event_bus::{AgentRunPhase, EventBus};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig};
-use sandbox::{BwrapSandbox, DirectSandbox, PathAccess, SandboxConfig};
+#[cfg(unix)]
+use sandbox::{BwrapSandbox, SandboxConfig};
+use sandbox::{DirectSandbox, PathAccess};
 use serde_json::json;
 use support::{ScriptedModel, git, init_git_repo, recording_factory, text_response, tool_response};
+#[cfg(unix)]
 use tokio::sync::Notify;
 use tools::ToolExecutor;
 
@@ -95,7 +99,7 @@ async fn runs_use_their_project_list_with_the_access_of_their_role() {
     let seed = dirs.allowed.join("seed.txt");
     let link_temp = tempfile::tempdir().unwrap();
     let link = link_temp.path().join("project-link");
-    std::os::unix::fs::symlink(&dirs.repo, &link).unwrap();
+    test_support::files::symlink_dir(&dirs.repo, &link).unwrap();
     let model = Arc::new(ScriptedModel::new([
         Ok(tool_response("worker-read", "read", json!({"path": seed}))),
         Ok(text_response("done", FinishReason::Stop)),
@@ -249,6 +253,7 @@ async fn orchestrator_is_told_that_a_delegated_worker_can_write() {
     );
 }
 
+#[cfg(unix)]
 fn child(name: &str) -> bool {
     if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
         return true;
@@ -275,6 +280,7 @@ fn child(name: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 async fn running_worker_scenario() {
     let dirs = Dirs::new();
     if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
@@ -381,6 +387,7 @@ async fn running_worker_scenario() {
 
 // Given: a running Worker in a bwrap sandbox / When: its project's allowed directory is
 // declared and later withdrawn / Then: the next shell and file tool calls follow each change
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn running_worker_follows_declared_allowed_directories_in_bwrap() {

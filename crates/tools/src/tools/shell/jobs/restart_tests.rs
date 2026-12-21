@@ -130,3 +130,32 @@ async fn restart_unconfirmed_teardown_never_becomes_an_acknowledged_result() {
     assert!(!shell.shell_job_snapshots(&ctx.run_id)[0].teardown_confirmed);
     assert!(shell.has_unobserved_shell_jobs(&ctx.run_id));
 }
+
+#[tokio::test]
+async fn a_failed_synchronous_spawn_keeps_its_terminal_identity_for_scratch() {
+    let shell = Shell::new(Arc::new(DirectSandbox::new_unchecked()));
+    let ctx = ToolExecutionContext {
+        run_id: "synchronous-failure".into(),
+        ..Default::default()
+    };
+    let result = shell
+        .execute_with_context(&ctx, json!({"command":"invalid\0command"}))
+        .await;
+    assert!(
+        matches!(result, Err(ToolError::SpawnFailed { .. })),
+        "{result:?}"
+    );
+    let snapshots = shell.shell_job_snapshots(&ctx.run_id);
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = &snapshots[0];
+    assert_eq!(snapshot.state, ShellJobState::Terminal);
+    assert!(!snapshot.teardown_confirmed);
+    assert!(!snapshot.identity.teardown_confirmed());
+    assert!(
+        shell
+            .wait_shell_job_terminal(&snapshot.identity)
+            .await
+            .is_err()
+    );
+    shell.drain_shell_jobs(&ctx.run_id).await.unwrap();
+}

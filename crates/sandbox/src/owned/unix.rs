@@ -4,6 +4,10 @@ use super::OwnedCommand;
 #[derive(Clone, Debug)]
 pub struct OwnedGroup(pub(super) crate::process::ProcessGroup);
 impl OwnedGroup {
+    #[cfg(windows)]
+    pub(crate) fn from_isolated(group: windows_security::job::ProcessGroup) -> Self {
+        Self(group)
+    }
     pub fn id(&self) -> Option<u32> {
         self.0.leader().map(|pid| pid.as_raw_nonzero().get() as u32)
     }
@@ -110,12 +114,50 @@ impl OwnedSession {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        StdioSession::spawn_command_in(admission, kind, label, launch_command(command)?).map(
-            |session| Self {
-                group: OwnedGroup(session.owned_group().clone()),
-                session,
-            },
+        StdioSession::spawn_command_in(
+            admission,
+            kind,
+            label,
+            launch_command(command)?,
+            #[cfg(windows)]
+            false,
         )
+        .map(Self::from_session)
+    }
+
+    /// Run a single trusted image with a Job that cannot start helpers.
+    /// The caller must still select the executable and constrain its inputs.
+    #[cfg(windows)]
+    pub fn spawn_single_owned(
+        ledger: Option<&crate::SpawnLedger>,
+        kind: ChildKind,
+        label: Option<&str>,
+        command: &mut OwnedCommand,
+    ) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        let admission = crate::SpawnLedger::admit_optional(ledger).map_err(io::Error::from)?;
+        let prepared = launch_command(command)?;
+        let raw = &prepared.0;
+        // Conservative upper bound including program name, separators,
+        // doubled backslashes, quotes and the terminating NUL.
+        let size = std::iter::once(raw.get_program())
+            .chain(raw.get_args())
+            .fold(1usize, |n, arg| {
+                n.saturating_add(3)
+                    .saturating_add(arg.encode_wide().count().saturating_mul(2))
+            });
+        if size > 32_767 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        StdioSession::spawn_command_in(&admission, kind, label, prepared, true)
+            .map(Self::from_session)
+    }
+
+    fn from_session(session: StdioSession) -> Self {
+        Self {
+            group: OwnedGroup(session.owned_group().clone()),
+            session,
+        }
     }
     pub fn id(&self) -> Option<u32> {
         self.session

@@ -10,6 +10,7 @@ mod escalation_execution;
 mod file_tool_boundary;
 mod identical_tool_calls;
 mod malformed_tool_arguments;
+#[cfg(unix)]
 mod owned_repo_pass;
 mod planner_scratch;
 mod progress_tool_calls;
@@ -18,7 +19,9 @@ mod shell_escalation_off_composition;
 mod shell_escalation_runtime;
 mod shell_escalation_settings_race;
 mod shell_jobs_integration;
+#[cfg(unix)]
 mod shell_merge_review_runtime;
+#[cfg(unix)]
 mod shell_merge_verification_runtime;
 mod thread_scratch;
 mod tool_scope_gate;

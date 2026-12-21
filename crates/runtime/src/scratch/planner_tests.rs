@@ -4,7 +4,6 @@ use super::usage::ScratchUser;
 use super::*;
 use crate::{ExecutionPolicy, RunConfig, RuntimeError, SandboxFactory, WorkspaceMounts};
 use agents::Role;
-use std::os::unix::fs::PermissionsExt;
 
 struct HoldModel {
     entered: tokio::sync::mpsc::UnboundedSender<String>,
@@ -117,10 +116,7 @@ async fn each_planner_registers_and_releases_only_its_own_scratch() {
             format!("r.{run}")
         );
         assert_eq!(dir.parent(), scratch.thread_dir("thread-p").parent());
-        assert_eq!(
-            std::fs::metadata(dir).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
+        super::assert_private_directory(dir);
     }
     {
         let state = scratch.lock();

@@ -1,20 +1,12 @@
 //! `render_artifact` in a sandboxed runtime reads the thread's `$TMPDIR` (ADR 0038).
-use std::os::unix::fs::DirBuilderExt as _;
 
 use base64::Engine as _;
 
 use super::inspect::{Pages, open_last_capture};
 use super::*;
 use crate::artifacts::ArtifactPages;
+use crate::escalation_review::support::private_dir;
 use crate::scratch::ThreadScratch;
-
-fn private_dir(path: &Path) {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
-}
 
 fn read(path: &Path) -> Step {
     calls(vec![("read", json!({"path": path}))])
@@ -109,7 +101,11 @@ async fn visual_worker_captures_a_mock_from_its_threads_tmpdir() {
         (child.to_string(), embedded.into_bytes()),
         "the page gets the mock with nothing left to load"
     );
-    let outside = "is outside this run's workspace and its $TMPDIR";
+    let outside = if cfg!(windows) {
+        "is outside this run's workspace and its scratch directory"
+    } else {
+        "is outside this run's workspace and its $TMPDIR"
+    };
     assert!(
         results[2].0 && results[2].1.contains(outside),
         "{results:?}"

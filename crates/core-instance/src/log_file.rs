@@ -12,9 +12,8 @@
 //! never blocking) and one thread writes it. When the queue is full the line is
 //! dropped and the next written line says how many were.
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -24,6 +23,22 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+use crate::windows::{create_config as create_log_dir, process_exists};
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+};
+
+#[cfg(unix)]
+fn create_log_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 /// The size at which a log file is rotated.
 pub const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// Lines that may wait for the writing thread.
@@ -32,7 +47,18 @@ pub const QUEUE_LINES: usize = 1024;
 pub const KEEP_EXITED_FILES: usize = 8;
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
+/// A private log directory under LOCALAPPDATA.
+#[cfg(windows)]
+pub fn log_dir() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("evorch")
+            .join("logs"),
+    )
+}
+
 /// `$XDG_STATE_HOME/evorch/logs`, else `$HOME/.local/state/evorch/logs`.
+#[cfg(unix)]
 pub fn log_dir() -> Option<PathBuf> {
     log_dir_from(
         std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
@@ -63,10 +89,7 @@ pub struct RotatingLog {
 impl RotatingLog {
     /// Open `<dir>/<name>.log` for appending, creating the directory.
     pub fn open(dir: &Path, name: &str, max: u64) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        create_log_dir(dir)?;
         let path = dir.join(format!("{name}.log"));
         let rotated = dir.join(format!("{name}.log.1"));
         let (file, size) = open_append(&path)?;
@@ -86,10 +109,7 @@ impl RotatingLog {
     /// This process's file for `name` (`<name>-<pid>.log`), after pruning the
     /// files that exited processes left.
     pub fn open_for_process(dir: &Path, name: &str, max: u64) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        create_log_dir(dir)?;
         prune_exited(dir, name, std::process::id(), KEEP_EXITED_FILES);
         Self::open(dir, &format!("{name}-{}", std::process::id()), max)
     }
@@ -108,6 +128,9 @@ impl RotatingLog {
 }
 
 fn open_append(path: &Path) -> io::Result<(File, u64)> {
+    #[cfg(windows)]
+    let file = crate::windows::open_log(path)?;
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -176,6 +199,7 @@ fn pid_of(file_name: &str, name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+#[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid)
         .ok()
@@ -409,8 +433,8 @@ mod tests {
     #[test]
     fn two_processes_write_two_files_so_neither_loses_lines_to_the_other_rotating() {
         let temp = tempfile::tempdir().unwrap();
-        let mut first = RotatingLog::open(temp.path(), "core-11", 16).unwrap();
-        let mut second = RotatingLog::open(temp.path(), "core-22", 16).unwrap();
+        let mut first = RotatingLog::open(&temp.path().join("logs"), "core-11", 16).unwrap();
+        let mut second = RotatingLog::open(&temp.path().join("logs"), "core-22", 16).unwrap();
         for round in 0..3 {
             first
                 .write_all(format!("first {round}\n").as_bytes())
@@ -420,15 +444,15 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            fs::read(temp.path().join("core-11.log")).unwrap(),
+            fs::read(temp.path().join("logs/core-11.log")).unwrap(),
             b"first 2\n"
         );
         assert_eq!(
-            fs::read(temp.path().join("core-22.log")).unwrap(),
+            fs::read(temp.path().join("logs/core-22.log")).unwrap(),
             b"second 2\n"
         );
         assert_eq!(
-            fs::read(temp.path().join("core-11.log.1")).unwrap(),
+            fs::read(temp.path().join("logs/core-11.log.1")).unwrap(),
             b"first 0\nfirst 1\n"
         );
     }
@@ -477,7 +501,7 @@ mod tests {
     #[test]
     fn a_queued_line_is_written_by_the_thread_after_start_and_flush() {
         let temp = tempfile::tempdir().unwrap();
-        let log = RotatingLog::open(temp.path(), "t", 1 << 20).unwrap();
+        let log = RotatingLog::open(&temp.path().join("logs"), "t", 1 << 20).unwrap();
         let logger = Logger::new(log, 8);
         let sink = logger.sink();
         // Queued before the thread exists, as the core does at its entry.
@@ -486,7 +510,7 @@ mod tests {
         sink.make_writer().write_all(b"late\n").unwrap();
         wait_handled(&logger, 2);
         assert_eq!(
-            fs::read(temp.path().join("t.log")).unwrap(),
+            fs::read(temp.path().join("logs/t.log")).unwrap(),
             b"early\nlate\n"
         );
     }

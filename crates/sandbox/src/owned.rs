@@ -30,6 +30,8 @@
 mod command;
 #[cfg(target_os = "macos")]
 pub(crate) mod launcher;
+mod pipe;
+pub use pipe::PipeChild;
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};
@@ -164,6 +166,18 @@ impl OwnedChild {
     pub async fn spawn_blocking_until(
         ledger: SpawnLedger,
         kind: ChildKind,
+        command: OwnedCommand,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
+        Self::spawn_piped_until(Some(ledger), kind, None, command, cancel, deadline).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn spawn_piped_until(
+        ledger: Option<SpawnLedger>,
+        kind: ChildKind,
+        label: Option<String>,
         mut command: OwnedCommand,
         mut cancel: tokio::sync::watch::Receiver<bool>,
         deadline: tokio::time::Instant,
@@ -191,7 +205,7 @@ impl OwnedChild {
                 // a nonblocking Commit write. Cancellation cannot precede it
                 // after we sampled the latch but before we authorize the fork.
                 let cancelled = check.borrow();
-                if *cancelled {
+                if *cancelled || check.has_changed().is_err() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -202,11 +216,12 @@ impl OwnedChild {
                 result
             };
             gate(&mut || Ok(()))?;
-            let admit = SpawnLedger::admit_optional(Some(&ledger)).map_err(io::Error::from)?;
+            let admit = SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             gate(&mut || Ok(()))?;
             Self::spawn_in_controlled(
                 &admit,
                 kind,
+                label.as_deref(),
                 &mut command,
                 process_guard::LaunchControl {
                     abort: &abort,
@@ -252,7 +267,11 @@ pub fn launch_cleanup_unconfirmed(error: &io::Error) -> bool {
                 source.is::<process_guard::LaunchCleanupUnconfirmed>()
                     || source.is::<crate::cpu_budget::linux::ManagerCleanupUnconfirmed>()
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
+            {
+                source.is::<crate::windows::Unconfirmed>()
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
             {
                 false
             }

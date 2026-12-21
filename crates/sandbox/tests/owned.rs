@@ -736,3 +736,36 @@ fn try_wait_stops_a_leftover_helper_when_it_reaps_the_leader() {
         (1, 1, 0)
     );
 }
+
+#[tokio::test]
+async fn cancelled_and_expired_pipe_sessions_never_commit_or_register() {
+    use sandbox::{CommandSpec, DirectSandbox, Sandbox, exec::ProcessSpec};
+    let temp = tempfile::tempdir().unwrap();
+    let started = temp.path().join("started");
+    let ledger = SpawnLedger::new();
+    let plan = || {
+        DirectSandbox::new_unchecked()
+            .prepare_process(ProcessSpec::LanguageServer(CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo started >started".into()],
+                cwd: Some(temp.path().to_owned()),
+                extra_env: vec![],
+            }))
+            .unwrap()
+    };
+    let (stop, cancel) = tokio::sync::watch::channel(true);
+    let now = tokio::time::Instant::now();
+    let later = now + std::time::Duration::from_secs(60);
+    let cancelled = plan()
+        .spawn_until(Some(ledger.clone()), &cancel, later)
+        .await;
+    assert!(matches!(cancelled, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    stop.send_replace(false);
+    let expired = plan().spawn_until(Some(ledger.clone()), &cancel, now).await;
+    assert!(matches!(expired, Err(e) if e.kind() == std::io::ErrorKind::TimedOut));
+    drop(stop);
+    let abandoned = plan().spawn_until(None, &cancel, later).await;
+    assert!(matches!(abandoned, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert!(!started.exists());
+}

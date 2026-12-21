@@ -113,6 +113,7 @@ impl ClaudeAgentSdkClient {
     /// Checks, without starting anything, that the bundle and (but for a managed profile, whose
     /// account is not known until it signs in) the upstream are acceptable.
     fn check_static(&self) -> Result<(), ProviderError> {
+        super::require_isolation().map_err(unavailable)?;
         open_pinned_bundle(&self.settings.bundle_dir)
             .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
         if !matches!(self.settings.launch, SdkLaunch::Managed { .. }) {
@@ -139,6 +140,7 @@ impl ClaudeAgentSdkClient {
     /// # Errors
     /// A managed profile that is not signed in, or whose record cannot be trusted.
     fn resolved(&self) -> Result<SdkSettings, ProviderError> {
+        super::require_isolation().map_err(unavailable)?;
         let SdkLaunch::Managed { profile } = &self.settings.launch else {
             return Ok(self.settings.clone());
         };
@@ -962,6 +964,9 @@ impl ProviderClient for ClaudeAgentSdkClient {
     /// A managed profile is set up once it is signed in; what the directory says is read now
     /// (a stat and a 64-byte record), never kept, so the answer follows a sign-in at once.
     fn setup_readiness(&self) -> Result<(), crate::SetupProblem> {
+        super::require_isolation().map_err(|reason| crate::SetupProblem {
+            reason: reason.into(),
+        })?;
         let SdkLaunch::Managed { profile } = &self.settings.launch else {
             return Ok(());
         };
@@ -1016,6 +1021,7 @@ impl ProviderClient for ClaudeAgentSdkClient {
     }
 
     fn resident_launch_host(&self) -> Option<&dyn ResidentLaunchHost> {
+        super::require_isolation().ok()?;
         Some(self)
     }
 }
@@ -1124,6 +1130,7 @@ impl ClaudeAgentSdkClient {
         request: &ChatRequest,
         launch: Option<(hub::PrepareGuard, ResidentPermit)>,
     ) -> Result<DeltaStream, ProviderError> {
+        super::require_isolation().map_err(unavailable)?;
         crate::message::video::check_unsupported(request)?;
         if request.observation.as_ref().is_some_and(|observation| {
             matches!(
@@ -2734,8 +2741,22 @@ impl LocalProblem {
     }
 }
 
+#[cfg(windows)]
+pub async fn local_preflight(_settings: &SdkSettings) -> Result<(), LocalProblem> {
+    Err(LocalProblem::GuardBundle)
+}
+
+#[cfg(windows)]
+pub(super) fn create_private_dirs(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        super::NO_ISOLATION,
+    ))
+}
+
 /// Binds a socket at the longest path a launch makes (a candidate's scratch directory, then
 /// `relay/e.sock`) under `work_root`, and removes what it made.
+#[cfg(unix)]
 fn relay_socket_fits(work_root: &std::path::Path) -> bool {
     let probe = work_root.join("x".repeat(hub::RUN_NAME_LEN + 1));
     let fits = create_private_dirs(&probe.join("relay")).is_ok()
@@ -2750,6 +2771,7 @@ fn relay_socket_fits(work_root: &std::path::Path) -> bool {
 ///
 /// # Errors
 /// The first [`LocalProblem`].
+#[cfg(unix)]
 pub async fn local_preflight(settings: &SdkSettings) -> Result<(), LocalProblem> {
     let host = hub::host_services().ok_or(LocalProblem::HostServices)?;
     let work_root = host.work_root.clone();
@@ -3794,6 +3816,7 @@ pub(super) fn clear_stage_root(own_dir: &store::RunDir, keep: Option<&str>) -> s
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn create_private_dirs(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()

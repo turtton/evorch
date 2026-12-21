@@ -30,8 +30,22 @@ pub(crate) mod schema;
 pub mod search;
 mod shell_handles;
 mod shell_jobs;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod test_fifo;
+#[cfg(all(test, windows))]
+fn test_symlink(
+    target: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let target = target.as_ref();
+    let link = link.as_ref();
+    if link.parent().unwrap().join(target).is_dir() {
+        symlink_dir(target, link)
+    } else {
+        symlink_file(target, link)
+    }
+}
 pub use shell_jobs::{ShellJobIdentity, ShellJobResult, ShellJobSnapshot, ShellJobState};
 pub mod tool;
 pub mod tools;
@@ -63,3 +77,6 @@ pub use tools::{
 
 /// Side-effect-free identity of the compiled standard tools; not an effective run catalog.
 pub mod compiled_catalog;
+
+#[cfg(windows)]
+mod windows;

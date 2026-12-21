@@ -28,10 +28,11 @@ mod public_restart_product;
 #[path = "../../evorch-core/tests/renderer_support/without_artifact_tool.rs"]
 mod without_artifact_tool;
 
+use core_client_e2e::update_driver::Driver;
 use gui::core_client::{
     Shared,
     connection::{Action, serve},
-    update::{ChildLog, Choice, UpdateAction, View},
+    update::{ChildLog, Choice, View},
 };
 use product_exec::{artifact::ProductArtifact, env::IsolatedEnv, process::LaunchSpec};
 use public_cold_cache::UpdateReplace;
@@ -219,26 +220,16 @@ impl Window {
         }
     }
 
-    fn until(&self, ready: impl Fn(&Shared) -> bool) {
-        let shared = self.shared.clone();
-        self.runtime.block_on(async move {
-            let changed = shared.lock().unwrap().changed.clone();
-            loop {
-                let notified = changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if ready(&shared.lock().unwrap()) {
-                    return;
-                }
-                notified.await;
-            }
-        });
+    fn driver(&self) -> Driver<'_> {
+        Driver {
+            runtime: &self.runtime,
+            shared: &self.shared,
+            actions: &self.actions,
+        }
     }
 
-    fn send(&self, action: UpdateAction) {
-        let actions = self.actions.clone();
-        self.runtime
-            .block_on(async move { actions.send(Action::Update(action)).await.unwrap() });
+    fn until(&self, ready: impl Fn(&Shared) -> bool) {
+        self.driver().until(ready);
     }
 
     /// Connect, read the targets, build, confirm and start; returns the stop's operation id.
@@ -277,83 +268,7 @@ impl Window {
                 self.runtime
                     .spawn(serve(launcher, rx, shared, egui::Context::default())),
             );
-        self.until(|s| s.connected);
-        self.send(UpdateAction::Targets);
-        self.until(|s| s.update.targets.is_some() || s.update.unavailable);
-        {
-            let state = self.shared.lock().unwrap();
-            let targets = state
-                .update
-                .targets
-                .as_ref()
-                .expect("the core offers Update");
-            assert_eq!(
-                targets.ids,
-                ["update"],
-                "the target saved after the core started"
-            );
-        }
-        let serial = self.shared.lock().unwrap().update.serial;
-        self.send(UpdateAction::Build {
-            target: "update".into(),
-            serial,
-        });
-        self.until(|s| matches!(s.update.view, View::Prepared(_)) || s.update.error.is_some());
-        assert!(
-            matches!(self.shared.lock().unwrap().update.view, View::Prepared(_)),
-            "build failed: {:?}",
-            self.shared.lock().unwrap().update.error
-        );
-        // The tab shows the confirmation before the counts are read, as the click that asks for them does.
-        {
-            let mut state = self.shared.lock().unwrap();
-            let View::Prepared(prepared) = state.update.view.clone() else {
-                unreachable!()
-            };
-            state.update.view = View::Confirming {
-                prepared,
-                counts: None,
-            };
-        }
-        self.send(UpdateAction::Confirm { serial });
-        self.until(|s| {
-            matches!(
-                &s.update.view,
-                View::Confirming {
-                    counts: Some(_),
-                    ..
-                }
-            )
-        });
-        let (projection, counts) = {
-            let state = self.shared.lock().unwrap();
-            let View::Confirming { counts, .. } = &state.update.view else {
-                unreachable!()
-            };
-            (state.projection, counts.unwrap())
-        };
-        assert_eq!(
-            counts.working, 0,
-            "nothing is running: the conversation waits for the next message"
-        );
-        self.send(UpdateAction::Start {
-            projection,
-            serial,
-            counts,
-        });
-        self.until(|s| s.update.stop_operation.is_some());
-        self.shared
-            .lock()
-            .unwrap()
-            .update
-            .stop_operation
-            .clone()
-            .unwrap()
-    }
-
-    fn succeeded(shared: &Shared) -> bool {
-        matches!(&shared.update.view,
-            View::Flow(flow) if flow.steps.iter().all(|s| matches!(s, gui::core_client::update::StepState::Done)))
+        self.driver().begin("update")
     }
 
     /// Let the held successor run the product; returns once it is the product.
@@ -387,7 +302,7 @@ impl UpdateReplace for Window {
 
     fn release(&mut self) -> u32 {
         let pid = self.let_the_successor_start();
-        self.until(Self::succeeded);
+        self.until(Driver::succeeded);
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
         assert_eq!(
             exe.as_deref(),
@@ -455,7 +370,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
             if flow.choices.iter().any(|b| b.choice == Choice::EndUpdate))
     });
     assert!(
-        !Window::succeeded(&window.shared.lock().unwrap()),
+        !Driver::succeeded(&window.shared.lock().unwrap()),
         "an update whose new window did not report is not a success"
     );
     assert!(
@@ -572,7 +487,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
     );
     // The window may now report.
     std::fs::write(&window.build().gui_gate, "go\n").unwrap();
-    window.until(Window::succeeded);
+    window.until(Driver::succeeded);
     let record = std::fs::read_to_string(env.config_dir().join("update/last.json")).unwrap();
     assert!(
         record.contains(&update_link.display().to_string()),

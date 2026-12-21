@@ -11,12 +11,12 @@ use crate::theme::{
     tokens::{SP_1, SP_2, palette},
     widgets::{icon_button, soft_frame},
 };
-use core_launcher::CoreBinary;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     io,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,17 +140,11 @@ impl NoticeState {
 /// The GUI is checked the way a core is before it is started: a regular executable nobody
 /// else can write, under directories nobody else can write.
 pub fn spawn_gui(notice: &Notice, config_dir: &Path) -> io::Result<Child> {
-    CoreBinary::explicit(&notice.gui)?;
-    let mut command = Command::new(&notice.gui);
-    command
-        .arg("--config-dir")
-        .arg(config_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    #[cfg(target_os = "linux")]
-    core_launcher::successor::EnvPolicy::current().apply(&mut command);
+    let _lease = core_launcher::update_paths::pin_gui(&notice.gui)?;
+    let mut command =
+        core_launcher::successor::EnvPolicy::current().gui_command(&notice.gui, config_dir);
+    #[cfg(unix)]
+    command.process_group(0);
     command.spawn()
 }
 
@@ -164,7 +158,7 @@ pub fn open(notice: &Notice, config_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};

@@ -1,5 +1,7 @@
 //! Approved, run-local MCP preparation. No constructor starts or contacts a server.
 mod gui;
+#[cfg(windows)]
+mod windows;
 use super::{
     McpRunService, PrepareMcpRun, ProjectMcpLimiter, RestoreMcpRun, RunMcpLease,
     mcp_config_error_kind,
@@ -182,17 +184,7 @@ impl ServiceInner {
     ) -> Result<(McpApprovalInspection, ApprovalPermit, LaunchTarget), McpErrorKind> {
         match &definition.transport {
             McpTransportDefinition::Stdio { command, cwd, .. } => {
-                let cwd = cwd
-                    .as_ref()
-                    .map(|v| expand(v, McpValueField::Cwd))
-                    .transpose()?
-                    .unwrap_or_else(|| ".".into());
-                let cwd = std::fs::canonicalize(scope.canonical_root.join(cwd))
-                    .map_err(|_| McpErrorKind::Unavailable)?;
-                if !cwd.is_dir() {
-                    return Err(McpErrorKind::Configuration);
-                }
-                let executable = executable(&expand(command, McpValueField::Command)?, &cwd)?;
+                let (executable, cwd) = stdio_paths(&scope.canonical_root, command, cwd.as_ref())?;
                 let inspection =
                     inspect_stdio(scope.clone(), revision, definition, &executable, &cwd)?;
                 let permit = self.approvals.check(&inspection)?;
@@ -923,6 +915,34 @@ fn status_for(kind: McpErrorKind) -> McpServerStatus {
         _ => McpServerStatus::Unavailable,
     }
 }
+/// Resolve once per inspection. The GUI preview, run and reconnect must
+/// all fingerprint the same canonical pair before using the approval.
+fn stdio_paths(
+    root: &Path,
+    command: &Template,
+    directory: Option<&Template>,
+) -> Result<(PathBuf, PathBuf), McpErrorKind> {
+    let directory = directory
+        .map(|value| expand(value, McpValueField::Cwd))
+        .transpose()?
+        .unwrap_or_else(|| ".".into());
+    #[cfg(windows)]
+    {
+        windows::resolve(root, &directory, &expand(command, McpValueField::Command)?)
+    }
+    #[cfg(unix)]
+    {
+        let cwd =
+            std::fs::canonicalize(root.join(directory)).map_err(|_| McpErrorKind::Unavailable)?;
+        if !cwd.is_dir() {
+            return Err(McpErrorKind::Configuration);
+        }
+        let executable = executable(&expand(command, McpValueField::Command)?, &cwd)?;
+        Ok((executable, cwd))
+    }
+}
+
+#[cfg(unix)]
 fn executable(command: &str, cwd: &Path) -> Result<PathBuf, McpErrorKind> {
     if command.is_empty() || command.contains('\0') {
         return Err(McpErrorKind::Configuration);
@@ -942,12 +962,9 @@ fn executable(command: &str, cwd: &Path) -> Result<PathBuf, McpErrorKind> {
             if !metadata.is_file() {
                 return None;
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o111 == 0 {
-                    return None;
-                }
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
             }
             Some(path)
         })

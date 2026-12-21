@@ -296,9 +296,19 @@ fn content_over_the_limit_is_rejected() {
 fn untracked_paths_must_stay_inside_the_repository() {
     // Given: starts with an absolute, a parent-escaping and a duplicated path.
     let (_dir, storage, database) = fixture();
-    for (index, paths) in [vec!["/etc/passwd"], vec!["a/../../b"], vec!["same", "same"]]
-        .into_iter()
-        .enumerate()
+    for (index, paths) in [
+        vec!["/etc/passwd"],
+        vec!["a/../../b"],
+        vec!["same", "same"],
+        #[cfg(windows)]
+        vec![r"..\outside"],
+        #[cfg(windows)]
+        vec!["C:/outside"],
+        #[cfg(windows)]
+        vec!["file:stream"],
+    ]
+    .into_iter()
+    .enumerate()
     {
         let thread_id = format!("thread-{index}");
         let untracked = paths

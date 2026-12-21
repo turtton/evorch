@@ -13,6 +13,25 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+use windows::{comparable, directory, listed_file};
+
+#[cfg(not(windows))]
+fn comparable(path: &Path) -> &Path {
+    path
+}
+#[cfg(not(windows))]
+fn directory(path: &Path) -> bool {
+    path.is_dir()
+}
+#[cfg(not(windows))]
+fn listed_file(root: &Path, name: &str) -> bool {
+    root.join(name).exists()
+}
+
 /// Upper bound on indexed paths, across the project and its allowed
 /// directories, so huge checkouts keep matching per keystroke cheap.
 pub const MAX_INDEXED_PATHS: usize = 50_000;
@@ -156,9 +175,11 @@ impl MentionIndex {
         for &directory in &listed {
             // The project's files keep their relative entries, and a nested
             // allowed directory lists its own.
+            let key = comparable(directory);
             let excluded: Vec<&Path> = std::iter::once(root)
                 .chain(listed.iter().copied())
-                .filter(|inner| *inner != directory && inner.starts_with(directory))
+                .map(comparable)
+                .filter(|inner| *inner != key && inner.starts_with(key))
                 .collect();
             let files = list_files(directory, &excluded, budget, true);
             budget = budget.saturating_sub(files.len());
@@ -176,7 +197,8 @@ impl MentionIndex {
         let Some(base) = slash_base(directory) else {
             return;
         };
-        let name = base
+        let prefix = base.trim_end_matches('/');
+        let name = prefix
             .rsplit('/')
             .next()
             .filter(|name| !name.is_empty())
@@ -200,7 +222,7 @@ impl MentionIndex {
             let (value, search) = if path.is_empty() {
                 (base.clone(), name.clone())
             } else {
-                (format!("{base}/{path}"), format!("{name}/{path}"))
+                (format!("{prefix}/{path}"), format!("{name}/{path}"))
             };
             self.entries
                 .push(MentionEntry::allowed(kind, value, &search));
@@ -298,10 +320,22 @@ impl MentionIndex {
 
     pub fn complete(&self, mention: &MentionQuery<'_>) -> Vec<CompletionItem> {
         let query = mention.query.to_lowercase();
+        #[cfg(windows)]
+        let path_query = query.contains('\\').then(|| slash_path(&query));
+        let query = query.as_str();
         let mut scored: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|entry| score(entry, &query).map(|score| (score, entry)))
+            .filter_map(|entry| {
+                #[cfg(windows)]
+                let query = match entry.kind {
+                    CompletionKind::Dir | CompletionKind::File => {
+                        path_query.as_deref().unwrap_or(query)
+                    }
+                    _ => query,
+                };
+                score(entry, query).map(|score| (score, entry))
+            })
             .collect();
         scored.sort_by(|(left, a), (right, b)| left.cmp(right).then_with(|| a.key.cmp(&b.key)));
         scored
@@ -310,7 +344,8 @@ impl MentionIndex {
             .map(|(_, entry)| {
                 let (label, replacement) = match entry.kind {
                     CompletionKind::Dir => {
-                        (format!("@{}/", entry.value), format!("@{}/", entry.value))
+                        let folder = format!("@{}/", entry.value.trim_end_matches('/'));
+                        (folder.clone(), folder)
                     }
                     _ => (format!("@{}", entry.value), format!("@{} ", entry.value)),
                 };
@@ -396,19 +431,25 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
 
 /// `/`-separated form of a native path string.
 pub(crate) fn slash_path(path: &str) -> String {
+    #[cfg(windows)]
+    let path = comparable(Path::new(path)).to_str().unwrap_or(path);
     path.replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 /// The `/`-separated prefix of the absolute entries under `directory`.
 fn slash_base(directory: &Path) -> Option<String> {
     let base = slash_path(directory.to_str()?);
+    #[cfg(windows)]
+    if directory.is_absolute() && directory.parent().is_none() && base.ends_with('/') {
+        return Some(base);
+    }
     Some(base.trim_end_matches('/').to_owned())
 }
 
 /// Whether `/`-separated `path` is `base` or lies under it.
 fn is_within(path: &str, base: &str) -> bool {
     path.strip_prefix(base)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || base.ends_with('/'))
 }
 
 /// The `allowed` directories that list paths of their own, each once: those
@@ -417,12 +458,13 @@ fn is_within(path: &str, base: &str) -> bool {
 /// Checking existence here keeps filesystem access off the UI thread.
 fn distinct_allowed<'a>(root: &Path, allowed: &'a [PathBuf]) -> Vec<&'a Path> {
     let mut distinct: Vec<&Path> = Vec::new();
-    for directory in allowed {
-        if !directory.starts_with(root)
-            && !distinct.contains(&directory.as_path())
-            && directory.is_dir()
+    for path in allowed {
+        let key = comparable(path);
+        if !key.starts_with(comparable(root))
+            && !distinct.iter().any(|other| comparable(other) == key)
+            && directory(path)
         {
-            distinct.push(directory);
+            distinct.push(path);
         }
     }
     distinct
@@ -435,6 +477,10 @@ fn distinct_allowed<'a>(root: &Path, allowed: &'a [PathBuf]) -> Vec<&'a Path> {
 /// is walked instead. The project root keeps git's answer.
 fn list_files(root: &Path, excluded: &[&Path], limit: usize, approved: bool) -> Vec<String> {
     if limit == 0 {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    if !directory(root) {
         return Vec::new();
     }
     let listed = if approved && git_ignores(root) {
@@ -455,6 +501,11 @@ fn list_files(root: &Path, excluded: &[&Path], limit: usize, approved: bool) -> 
 /// `git` run in `dir`, with no inherited hook environment redirecting it.
 fn git(dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     for variable in GIT_LOCAL_ENV {
         command.env_remove(variable);
     }
@@ -480,7 +531,7 @@ fn git_files(root: &Path, excluded: &[&Path], limit: usize) -> Option<Vec<String
     // git prints `/`-separated paths relative to `root`; compare in that form.
     let excluded: Vec<String> = excluded
         .iter()
-        .filter_map(|excluded| excluded.strip_prefix(root).ok())
+        .filter_map(|excluded| excluded.strip_prefix(comparable(root)).ok())
         .filter_map(Path::to_str)
         .map(slash_path)
         .filter(|excluded| !excluded.is_empty())
@@ -506,7 +557,7 @@ fn git_files(root: &Path, excluded: &[&Path], limit: usize) -> Option<Vec<String
             .filter(|path| {
                 !path.is_empty()
                     && !excluded.iter().any(|excluded| is_within(path, excluded))
-                    && root.join(path).exists()
+                    && listed_file(root, path)
             })
             .take(limit)
             .map(str::to_owned)
@@ -522,13 +573,17 @@ fn walk(root: &Path, dir: &Path, excluded: &[&Path], limit: usize, files: &mut V
         if files.len() >= limit {
             return;
         }
+        #[cfg(windows)]
+        if !windows::ordinary_entry(&entry) {
+            continue;
+        }
         let path = entry.path();
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         if kind.is_dir() {
             if !SKIPPED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
-                && !excluded.contains(&path.as_path())
+                && !excluded.contains(&comparable(&path))
             {
                 walk(root, &path, excluded, limit, files);
             }

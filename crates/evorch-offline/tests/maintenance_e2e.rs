@@ -352,9 +352,9 @@ mod live_core {
         let dir = place.db.parent().unwrap().to_path_buf();
         let alias_dir = tempfile::tempdir().unwrap();
         let link = alias_dir.path().join("link.db");
-        std::os::unix::fs::symlink(&place.db, &link).unwrap();
+        test_support::files::symlink_file(&place.db, &link).unwrap();
         let dir_link = alias_dir.path().join("dir");
-        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        test_support::files::symlink_dir(&dir, &dir_link).unwrap();
         let dotted = dir.join(".").join("..").join(dir.file_name().unwrap());
         let aliases = [
             place.db.clone(),
@@ -446,6 +446,7 @@ mod live_core {
     }
 
     /// A named pipe: opening it for reading or writing waits for the other side.
+    #[cfg(unix)]
     fn fifo(dir: &Path) -> PathBuf {
         let path = dir.join("sidebar.fifo");
         let status = std::process::Command::new("mkfifo")
@@ -456,19 +457,91 @@ mod live_core {
         path
     }
 
-    /// `compact-events --apply` in a child process, stopped inside its critical section: with
-    /// the lease and SQLite's exclusive lock taken, the command reads the GUI sidebar, and the
-    /// sidebar is a named pipe nobody has written yet. Opening the pipe for writing returns
-    /// exactly when the child has opened it for reading, so there is no timing assumption:
-    /// the child is past both locks and blocked until the returned writer is closed.
+    #[cfg(unix)]
+    type SidebarWriter = std::fs::File;
+
+    #[cfg(windows)]
+    type SidebarWriter = tokio::net::windows::named_pipe::NamedPipeServer;
+
+    #[cfg(windows)]
+    fn sidebar_pipe(dir: &Path) -> (PathBuf, SidebarWriter) {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = PathBuf::from(format!(
+            r"\\.\pipe\evorch-maintenance-{}-{}",
+            std::process::id(),
+            dir.file_name().unwrap().to_str().unwrap()
+        ));
+        let server = windows_security::with_private_security(|security| {
+            // SAFETY: security is valid for this synchronous create call.
+            unsafe {
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .max_instances(1)
+                    .reject_remote_clients(true)
+                    .access_inbound(false)
+                    .create_with_security_attributes_raw(&name, security.cast())
+            }
+        })
+        .unwrap();
+        (name, server)
+    }
+
+    struct Apply {
+        child: tokio::process::Child,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl Apply {
+        fn kill_and_wait(&mut self) {
+            self.runtime.block_on(self.child.kill()).unwrap();
+        }
+
+        fn expect_success(mut self) {
+            use tokio::io::AsyncReadExt;
+            let mut stderr = self.child.stderr.take().unwrap();
+            let mut bytes = Vec::new();
+            let (status, _) = self
+                .runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        tokio::try_join!(self.child.wait(), stderr.read_to_end(&mut bytes))
+                    })
+                    .await
+                })
+                .expect("apply timed out after sidebar EOF")
+                .unwrap();
+            assert!(status.success(), "{}", String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    impl Drop for Apply {
+        fn drop(&mut self) {
+            // Reap even if setup timed out or a lock assertion panicked.
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.runtime.block_on(self.child.kill());
+            }
+        }
+    }
+
+    /// The child opens the sidebar only after taking both the maintenance
+    /// lease and SQLite's exclusive lock. Wait for the reader to connect,
+    /// then hold the writer through the assertions. Closing it releases EOF.
     fn apply_blocked_in_its_critical_section(
         place: &Place,
-    ) -> (std::process::Child, std::fs::File, tempfile::TempDir) {
+    ) -> (Apply, SidebarWriter, tempfile::TempDir) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let enter = runtime.enter();
         let dir = place.db.parent().unwrap();
+        #[cfg(unix)]
         let pipe = fifo(dir);
+        #[cfg(windows)]
+        let (pipe, writer) = sidebar_pipe(dir);
         let backup_dir = tempfile::tempdir().unwrap();
         let backup = backup_dir.path().join("backup.db");
-        let child = std::process::Command::new(
+        let child = tokio::process::Command::new(
             std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
         )
         .args(["maintenance", "compact-events", "--apply", "--db"])
@@ -477,12 +550,24 @@ mod live_core {
         .arg(&pipe)
         .arg("--backup")
         .arg(&backup)
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
+        drop(enter);
+        let apply = Apply { child, runtime };
+        #[cfg(unix)]
         let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
-        (child, writer, backup_dir)
+        #[cfg(windows)]
+        apply
+            .runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), writer.connect()).await
+            })
+            .expect("apply did not open the sidebar pipe")
+            .unwrap();
+        (apply, writer, backup_dir)
     }
 
     /// What every other party sees while the apply is inside its critical section.
@@ -531,12 +616,7 @@ mod live_core {
         assert_everyone_else_is_kept_out(&place);
 
         drop(writer);
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        child.expect_success();
         assert!(backup_dir.path().join("backup.db").exists());
         let lease = try_exclusive(&place.db, &place.root).unwrap();
         assert!(lease.is_some(), "the finished apply still holds the lease");
@@ -559,8 +639,7 @@ mod live_core {
         let (mut child, writer, _backup_dir) = apply_blocked_in_its_critical_section(&place);
         assert_everyone_else_is_kept_out(&place);
 
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.kill_and_wait();
         drop(writer);
 
         let lease = try_exclusive(&place.db, &place.root).unwrap();

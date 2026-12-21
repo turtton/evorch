@@ -15,7 +15,7 @@ pub struct RestartConfig {
     /// How long the GUI keeps the launch guard after a failed update attempt.
     #[schemars(range(min = 1, max = 3600))]
     pub update_hold_secs: u64,
-    /// Local files only. The ID current is reserved for the running ELF.
+    /// Local files only. The ID current is reserved for the running executable.
     pub targets: BTreeMap<String, RestartTargetConfig>,
 }
 impl Default for RestartConfig {
@@ -37,7 +37,10 @@ const MAX_RESTART_ARGV_BYTES: usize = 16 * 1024;
 #[serde(untagged, deny_unknown_fields)]
 pub enum RestartTargetConfig {
     Fixed {
-        #[schemars(length(min = 1, max = 4096), regex(pattern = r"^/"))]
+        #[schemars(
+            length(min = 1, max = 4096),
+            regex(pattern = r"^(?:/|(?:\\\\\?\\)?[A-Za-z]:[\\/])")
+        )]
         path: PathBuf,
     },
     Command {
@@ -105,18 +108,15 @@ impl RestartConfig {
             if id == "current" {
                 return Err(invalid_field(
                     "core.restart.targets.current",
-                    "current is reserved for the running ELF",
+                    "current is reserved for the running executable",
                 ));
             }
             let field = |key: &str, reason| {
                 invalid_field(&format!("core.restart.targets.{id}.{key}"), reason)
             };
-            let absolute_path = |path: &std::path::Path| {
-                path.is_absolute() && path.to_str().is_some_and(valid_path_text)
-            };
             match target {
                 RestartTargetConfig::Fixed { path } => {
-                    if !absolute_path(path) {
+                    if !absolute_program(path) {
                         return Err(field(
                             "path",
                             "must be a UTF-8 absolute path of at most 4096 bytes without control characters",
@@ -175,10 +175,29 @@ impl RestartConfig {
         Ok(())
     }
 }
+fn absolute_program(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut parts = path.components();
+        if !matches!(parts.next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            || parts.next() != Some(Component::RootDir)
+            || path.file_name().is_none()
+            || matches!(path.as_os_str().as_encoded_bytes().last(), Some(b'/' | b'\\'))
+            || !parts.all(|p| matches!(p, Component::Normal(name) if !name.as_encoded_bytes().contains(&b':')))
+        {
+            return false;
+        }
+    }
+    path.is_absolute() && path.to_str().is_some_and(valid_path_text)
+}
+
 fn normal_relative(path: &std::path::Path) -> bool {
     path.to_str().is_some_and(|s| {
         valid_path_text(s)
-            && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
+            && s.split(std::path::is_separator)
+                .all(|c| !matches!(c, "" | "." | "..") && (!cfg!(windows) || !c.contains(':')))
             && path
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -190,7 +209,7 @@ fn validate_argv(
 ) -> Result<(), crate::ConfigError> {
     if argv.is_empty()
         || argv.len() > MAX_RESTART_ARGV_ITEMS
-        || !(std::path::Path::new(&argv[0]).is_absolute() && valid_path_text(&argv[0]))
+        || !absolute_program(std::path::Path::new(&argv[0]))
         || argv.iter().map(String::len).sum::<usize>() > MAX_RESTART_ARGV_BYTES
         || argv.iter().any(|arg| arg.chars().any(char::is_control))
     {

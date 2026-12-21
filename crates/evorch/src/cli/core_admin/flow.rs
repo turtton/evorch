@@ -3,7 +3,7 @@ mod recovery;
 mod stop;
 use core_launcher::{
     ConnectedCore,
-    handoff::diagnostics::{
+    diagnostics::{
         connect::{Attempt, ConnectTarget, attempt},
         reconnect::{
             ReconnectPolicy, Reconnected, Target, clock_now, reconnect_after_planned_restart,
@@ -35,7 +35,6 @@ use workbench_protocol::{
     namespaces::lifecycle::{
         AdminId, AdminOperationState, AdminOutcome, AdminReceipt, LifecycleEvent,
     },
-    wire::InstanceEpoch,
 };
 
 use super::super::core_client::exit;
@@ -76,13 +75,44 @@ enum Waited {
 
 enum ReadFailed {
     Lost,
-    Fatal(String),
+    Busy,
+    Completed(AdminReceipt),
+    Fatal(AdminError),
+}
+
+fn unavailable(error: &ClientError) -> bool {
+    use workbench_protocol::{ErrorCode, RetryAdvice};
+    matches!(error, ClientError::Server(e) if
+        matches!(e.code, ErrorCode::Busy | ErrorCode::Draining)
+        && e.retry != RetryAdvice::UserActionRequired)
+}
+
+impl From<AdminError> for ReadFailed {
+    fn from(error: AdminError) -> Self {
+        if lost(&error) {
+            Self::Lost
+        } else if matches!(&error, AdminError::Client(e) if unavailable(e)) {
+            Self::Busy
+        } else {
+            Self::Fatal(error)
+        }
+    }
 }
 
 type Rebuilt = (WorkbenchClient, Subscription, Option<AdminReceipt>);
+type Readback = (WorkbenchClient, Subscription, AdminReceipt);
 
 fn operation_id() -> AdminId {
     AdminId::new(format!("cli-{}", uuid::Uuid::new_v4())).expect("a uuid is an admin id")
+}
+
+async fn management_subscription(client: &WorkbenchClient) -> Result<Subscription, ClientError> {
+    client
+        .subscribe(workbench_protocol::events::Subscribe {
+            scope: SubscriptionScope::Management,
+            after: None,
+        })
+        .await
 }
 
 fn lost(error: &AdminError) -> bool {
@@ -140,6 +170,15 @@ impl Flow<'_> {
     }
 
     async fn dispatch(mut self, command: AdminCommand) -> u8 {
+        if !cfg!(any(target_os = "linux", windows))
+            && !matches!(
+                command,
+                AdminCommand::Quarantine(_) | AdminCommand::Graphs(_) | AdminCommand::Stop { .. }
+            )
+        {
+            self.warn("safe restart requires a supported desktop Core");
+            return exit::FAILURE;
+        }
         let client = match self
             .connect(matches!(command, AdminCommand::Stop { .. }))
             .await
@@ -249,6 +288,24 @@ impl Flow<'_> {
             Ok(proof) => proof,
             Err(code) => return code,
         };
+        // The Core can finish capture and start the handoff before the first
+        // status read, even before we receive the command reply. Register
+        // before the one and only send so its last event has a destination.
+        let subscription = if no_wait {
+            None
+        } else {
+            match tokio::select! {
+                biased;
+                () = &mut self.env.interrupt => {
+                    self.warn("interrupted before sending the restart request");
+                    return exit::INTERRUPTED;
+                }
+                result = management_subscription(&client) => result,
+            } {
+                Ok(subscription) => Some(subscription),
+                Err(error) => return self.fail(&AdminError::Client(error)),
+            }
+        };
         let sent = tokio::select! {
             biased;
             () = &mut self.env.interrupt => {
@@ -258,6 +315,12 @@ impl Flow<'_> {
             sent = admin.send(request_restart(binding, proof)) => sent,
         };
         match sent {
+            Ok(receipt) if receipt.operation_id != op => {
+                self.warn(
+                    "the core replied for another operation; the restart request was not resent",
+                );
+                exit::FAILURE
+            }
             Ok(receipt) => {
                 for line in describe_receipt(&receipt) {
                     self.say(line);
@@ -266,7 +329,7 @@ impl Flow<'_> {
                     self.say("not waiting (--no-wait); follow with `evorch core restart status`");
                     return exit::SUCCESS;
                 }
-                self.follow(client, op, receipt, None).await
+                self.follow(client, op, receipt, subscription).await
             }
             Err(AdminError::Client(ClientError::Transport(TransportError::OutcomeUnknown {
                 request_id,
@@ -274,7 +337,10 @@ impl Flow<'_> {
                 self.warn(format!(
                     "the reply to request {request_id} was lost: the outcome is unknown and the request was not sent again"
                 ));
-                self.settle_unknown(op).await
+                let evidence = subscription
+                    .as_ref()
+                    .and_then(|_| client.planned_restart_evidence(None));
+                self.settle_unknown(op, evidence).await
             }
             Err(error) => {
                 let code = self.fail(&error);
@@ -412,7 +478,7 @@ impl Flow<'_> {
         &mut self,
         op: &AdminId,
         held: Option<EventCursor>,
-    ) -> Result<Rebuilt, u8> {
+    ) -> Result<Readback, u8> {
         enum Settled {
             Interrupted,
             Unreachable,
@@ -445,16 +511,7 @@ impl Flow<'_> {
                 Err(exit::FAILURE)
             }
             Settled::Session(session) => match *session {
-                Ok((client, subscription, Some(receipt))) => {
-                    Ok((client, subscription, Some(receipt)))
-                }
-                Ok((_, _, None)) => {
-                    self.warn(format!(
-                        "the core does not know operation {}: it may not have arrived. Check `evorch core restart status` before asking again",
-                        op.as_str()
-                    ));
-                    Err(exit::FAILURE)
-                }
+                Ok(value) => self.require_readback(op, value),
                 Err(error) => {
                     self.warn(format!(
                         "the core answered but the session could not be rebuilt: {error}"
@@ -465,15 +522,39 @@ impl Flow<'_> {
         }
     }
 
-    async fn settle_unknown(&mut self, op: AdminId) -> u8 {
-        match self.settle_once(&op, None).await {
-            Ok((client, subscription, Some(receipt))) => {
+    /// Never carry a predecessor's pending receipt past a reconnect. Only
+    /// an OperationStatus for the requested id can resume this wait.
+    fn require_readback(
+        &mut self,
+        op: &AdminId,
+        (client, subscription, receipt): Rebuilt,
+    ) -> Result<Readback, u8> {
+        if let Some(receipt) = receipt.filter(|r| &r.operation_id == op) {
+            return Ok((client, subscription, receipt));
+        }
+        self.warn(format!(
+            "the core does not know operation {}. Its outcome is unknown and the request was not resent. Check `evorch core restart status` before asking again",
+            op.as_str()
+        ));
+        Err(exit::FAILURE)
+    }
+
+    async fn settle_unknown(&mut self, op: AdminId, evidence: Option<PlannedEvidence>) -> u8 {
+        let readback = if evidence.is_some() {
+            self.recover(evidence, &op, None).await
+        } else {
+            self.settle_once(&op, None).await
+        };
+        match readback {
+            Ok((_, _, receipt)) if receipt.state == AdminOperationState::Completed => {
+                self.finish(&receipt)
+            }
+            Ok((client, subscription, receipt)) => {
                 for line in describe_receipt(&receipt) {
                     self.say(line);
                 }
                 self.follow(client, op, receipt, Some(subscription)).await
             }
-            Ok(_) => exit::FAILURE,
             Err(code) => code,
         }
     }
@@ -489,29 +570,70 @@ impl Flow<'_> {
         ReadFailed,
     > {
         let admin = RestartAdmin::new(client);
-        let result = async {
-            let receipt = admin.operation(op).await?;
-            let status = admin.status_for(op).await?;
-            Ok::<_, AdminError>((receipt, status))
+        let receipt = admin.operation(op).await?;
+        match admin.status_for(op).await {
+            Ok(status) => Ok((receipt, status)),
+            Err(error) => match receipt {
+                // A diagnostic read cannot revoke a verified terminal receipt.
+                Some(r) if r.state == AdminOperationState::Completed => {
+                    Err(ReadFailed::Completed(r))
+                }
+                _ => Err(error.into()),
+            },
         }
-        .await;
-        result.map_err(|error| {
-            if lost(&error) {
-                ReadFailed::Lost
-            } else {
-                ReadFailed::Fatal(match error {
-                    AdminError::Client(error) => describe_failure(&error),
-                    other => other.to_string(),
-                })
+    }
+
+    fn unconfirmed(&mut self, op: &AdminId, cause: impl std::fmt::Display) -> u8 {
+        self.warn(format!(
+            "could not confirm restart operation {} ({cause}). The outcome is unknown. The request was not resent. Check `evorch core restart status`",
+            op.as_str()
+        ));
+        exit::FAILURE
+    }
+
+    /// The final spawn fence may close management reads before the last
+    /// Restarting event. Keep draining this exact subscription without
+    /// repeating a refused query. Only the validated reader can turn the
+    /// final event into restart evidence, even when it races EOF.
+    async fn await_close(
+        &mut self,
+        op: &AdminId,
+        client: &WorkbenchClient,
+        mut subscription: Option<&mut Subscription>,
+        observer: &EvidenceObserver,
+        cursor: &mut Option<EventCursor>,
+    ) -> Result<(), u8> {
+        use workbench_client::restart::reconnect::RESTARTING_TO_READY;
+        let start = client
+            .planned_restart_evidence(observer.evidence().cloned())
+            .map_or_else(clock_now, |e| e.observed_at);
+        let limit = tokio::time::sleep_until((start + RESTARTING_TO_READY).into());
+        tokio::pin!(limit);
+        self.warn(format!(
+            "management reads are unavailable. Waiting for the connection to close for operation {}",
+            op.as_str()
+        ));
+        let closed = client.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut self.env.interrupt => return Err(self.interrupted(op)),
+                _ = &mut closed => return Ok(()),
+                () = &mut limit => return Err(self.unconfirmed(op, "the core kept the connection open")),
+                event = async { subscription.as_mut().expect("guarded branch").next().await }, if subscription.is_some() => {
+                    match event {
+                        Some(event) => *cursor = Some(event.cursor),
+                        None => subscription = None,
+                    }
+                }
             }
-        })
+        }
     }
 
     async fn wait_change(
         &mut self,
         subscription: &mut Subscription,
-        observer: &mut EvidenceObserver,
-        epoch: InstanceEpoch,
         cursor: &mut Option<EventCursor>,
     ) -> Waited {
         // Blockers can change without a new projected core lifecycle event.
@@ -531,15 +653,30 @@ impl Flow<'_> {
             if event.event.ends_subscription() {
                 return Waited::Resubscribe;
             }
-            match event.event {
-                UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { status }) => {
-                    observer.observe_core(&status, epoch, clock_now());
-                    return Waited::Reread;
-                }
-                UiEvent::Lifecycle(LifecycleEvent::AdminChanged { .. }) => return Waited::Reread,
-                _ => {}
+            // The shared reader tracks status and clears superseded notices.
+            if let UiEvent::Lifecycle(
+                LifecycleEvent::CoreStatusChanged { .. } | LifecycleEvent::AdminChanged { .. },
+            ) = event.event
+            {
+                return Waited::Reread;
             }
         }
+    }
+
+    fn finish_readback(
+        &mut self,
+        receipt: &AdminReceipt,
+        started_epoch: workbench_protocol::wire::InstanceEpoch,
+        epoch: workbench_protocol::wire::InstanceEpoch,
+    ) -> u8 {
+        if epoch != started_epoch && receipt.outcome == AdminOutcome::Succeeded {
+            self.say(format!(
+                "core restarted: epoch {} to {}",
+                started_epoch.get(),
+                epoch.get()
+            ));
+        }
+        self.finish(receipt)
     }
 
     /// Follow the operation until the core says it completed.
@@ -561,41 +698,51 @@ impl Flow<'_> {
         let mut last_refusal = None;
         let started_epoch = client.server_hello().instance_epoch;
         loop {
+            let epoch = client.server_hello().instance_epoch;
+            if receipt.state == AdminOperationState::Completed {
+                return self.finish_readback(&receipt, started_epoch, epoch);
+            }
             let mut subscription = match pending.take() {
                 Some(subscription) => subscription,
                 None => match tokio::select! {
                     biased;
                     () = &mut self.env.interrupt => return self.interrupted(&op),
-                    started = client.subscribe(workbench_protocol::events::Subscribe {
-                        scope: SubscriptionScope::Management,
-                        after: None,
-                    }) => started,
+                    started = management_subscription(&client) => started,
                 } {
                     Ok(subscription) => subscription,
                     Err(error) => {
-                        if matches!(error, ClientError::Transport(_)) {
+                        let busy = unavailable(&error);
+                        if busy
+                            && let Err(code) = self
+                                .await_close(&op, &client, None, &observer, &mut cursor)
+                                .await
+                        {
+                            return code;
+                        }
+                        if busy || matches!(error, ClientError::Transport(_)) {
                             match self
-                                .recover(observer.evidence().cloned(), &op, cursor, started_epoch)
+                                .recover(
+                                    client.planned_restart_evidence(observer.evidence().cloned()),
+                                    &op,
+                                    cursor,
+                                )
                                 .await
                             {
                                 Ok((new_client, sub, found)) => {
                                     client = new_client;
                                     pending = Some(sub);
                                     observer = EvidenceObserver::default();
-                                    if let Some(found) = found {
-                                        receipt = found;
-                                    }
+                                    receipt = found;
                                     continue;
                                 }
                                 Err(code) => return code,
                             }
                         }
-                        return self.fail(&AdminError::Client(error));
+                        return self.unconfirmed(&op, error);
                     }
                 },
             };
             cursor = Some(subscription.started().high_water);
-            let epoch = client.server_hello().instance_epoch;
             let mut lost_connection = false;
             loop {
                 match tokio::select! {
@@ -658,29 +805,35 @@ impl Flow<'_> {
                             {
                                 self.warn("No restart diagnostic is available for this operation.");
                             }
-                            if epoch != started_epoch {
-                                self.say(format!(
-                                    "core restarted: epoch {} to {}",
-                                    started_epoch.get(),
-                                    epoch.get()
-                                ));
-                            }
-                            return self.finish(&receipt);
+                            return self.finish_readback(&receipt, started_epoch, epoch);
                         }
                     }
                     Err(ReadFailed::Lost) => {
                         lost_connection = true;
                         break;
                     }
-                    Err(ReadFailed::Fatal(text)) => {
-                        self.warn(text);
-                        return exit::FAILURE;
+                    Err(ReadFailed::Completed(found)) => {
+                        return self.finish_readback(&found, started_epoch, epoch);
                     }
+                    Err(ReadFailed::Busy) => {
+                        if let Err(code) = self
+                            .await_close(
+                                &op,
+                                &client,
+                                Some(&mut subscription),
+                                &observer,
+                                &mut cursor,
+                            )
+                            .await
+                        {
+                            return code;
+                        }
+                        lost_connection = true;
+                        break;
+                    }
+                    Err(ReadFailed::Fatal(error)) => return self.unconfirmed(&op, error),
                 }
-                match self
-                    .wait_change(&mut subscription, &mut observer, epoch, &mut cursor)
-                    .await
-                {
+                match self.wait_change(&mut subscription, &mut cursor).await {
                     Waited::Interrupted => return self.interrupted(&op),
                     Waited::Reread => {}
                     Waited::Resubscribe => break,
@@ -694,16 +847,18 @@ impl Flow<'_> {
                 continue;
             }
             match self
-                .recover(observer.evidence().cloned(), &op, cursor, started_epoch)
+                .recover(
+                    client.planned_restart_evidence(observer.evidence().cloned()),
+                    &op,
+                    cursor,
+                )
                 .await
             {
                 Ok((new_client, sub, found)) => {
                     client = new_client;
                     pending = Some(sub);
                     observer = EvidenceObserver::default();
-                    if let Some(found) = found {
-                        receipt = found;
-                    }
+                    receipt = found;
                 }
                 Err(code) => return code,
             }
@@ -718,8 +873,7 @@ impl Flow<'_> {
         evidence: Option<PlannedEvidence>,
         op: &AdminId,
         held: Option<EventCursor>,
-        _started_epoch: InstanceEpoch,
-    ) -> Result<Rebuilt, u8> {
+    ) -> Result<Readback, u8> {
         let Some(evidence) = evidence else {
             self.warn(format!(
                 "the connection to the core ended and the core had not said a restart was under way, so this is not treated as a planned restart (operation {} was not sent again)",
@@ -760,7 +914,7 @@ impl Flow<'_> {
                     evidence.predecessor_epoch.get(),
                     epoch.get()
                 ));
-                Ok(value)
+                self.require_readback(op, value)
             }
             Ok(Reconnected::Predecessor {
                 value: (_, _, found),
@@ -775,7 +929,7 @@ impl Flow<'_> {
             }
             Err(error) => {
                 self.warn(format!(
-                    "{error}; operation {} was accepted and is not resent. Read it with `evorch core restart status`",
+                    "{error}; operation {} was not resent. Read it with `evorch core restart status`",
                     op.as_str()
                 ));
                 Err(exit::FAILURE)

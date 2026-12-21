@@ -41,7 +41,7 @@ pub struct RecoveryStartupReport {
     pub components: Vec<RecoveryDiagnostic>,
 }
 pub mod admin;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod clean_cold;
 use admin::{
     RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest,
@@ -176,9 +176,9 @@ fn start_recovery<'a>(
                         return Ok(());
                     }
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 let product_cold = cold_instance.is_some();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 let refused = match cold_instance {
                     Some(instance) => match clean_cold::classify(&inputs, &coordinator, instance) {
                         Ok(refused) => refused,
@@ -189,7 +189,7 @@ fn start_recovery<'a>(
                     },
                     None => Default::default(),
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if product_cold {
                     // The one rebuild of a product cold start: the seal is adopted
                     // and every classify write is acknowledged, no attempt has run.
@@ -215,7 +215,7 @@ fn start_recovery<'a>(
                     drop(job);
                     match outcome {
                         AutomaticAttempt::Finished(outcome) => {
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", windows))]
                             let outcome = RecoveryDiagnostic {
                                 reason: refused.get(&component.manifest_id).copied().or(outcome.reason),
                                 ..outcome
@@ -228,7 +228,7 @@ fn start_recovery<'a>(
                 }
                 output.publish_retry(&retry);
                 *output.report.write().unwrap_or_else(std::sync::PoisonError::into_inner) = report.clone();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if product_cold {
                     clean_cold::announce_needs_attention(&inputs.runtime, &report);
                 }

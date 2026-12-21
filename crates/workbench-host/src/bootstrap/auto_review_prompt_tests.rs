@@ -27,16 +27,31 @@ impl Layout {
         } else {
             dir.path().join("config")
         };
+        #[cfg(unix)]
         std::fs::create_dir(&config_dir).unwrap();
+        #[cfg(windows)]
+        windows_security::create_private(&config_dir).unwrap();
+        let config_dir = config_dir.canonicalize().unwrap();
+        // Match core-instance's local Win32 spelling for SQLite. Its VFS
+        // classifies a verbatim drive path as UNC during WAL checkpoints.
+        #[cfg(windows)]
+        let config_dir = windows_security::installation::Directory::pin(&config_dir)
+            .unwrap()
+            .dos_path()
+            .unwrap()
+            .to_owned();
         let options = BootstrapOptions {
             project_root: project.canonicalize().unwrap(),
-            config_dir: config_dir.canonicalize().unwrap(),
+            config_dir,
             ownership_root: dir.sockets().into(),
         };
         Self { _dir: dir, options }
     }
 
     fn write(&self, text: &str) {
+        // The simulated editor runs alongside the live Core's trusted reads.
+        #[cfg(windows)]
+        let _write = config::save::main_file_write_guard();
         std::fs::write(self.options.config_dir.join("config.toml"), text).unwrap();
     }
 }

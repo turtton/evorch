@@ -25,16 +25,16 @@
 //! The host writes inside the store exactly once, at [`ManagedProfile::commit`]: one `renameat`
 //! of the checked credential. It never reads the store's contents.
 
-use std::{
-    ffi::OsStr,
-    io::Write,
-    os::{fd::OwnedFd, unix::fs::MetadataExt},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::{ffi::OsStr, io::Write};
 
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
 
 use super::auth::AccountId;
+#[cfg(unix)]
 use sandbox::pinned::{self, ChildKind};
 
 const ROOT: &str = "claude-agent-sdk";
@@ -83,6 +83,24 @@ pub enum ReadinessRefusal {
 pub struct ManagedProfile {
     dir: PathBuf,
 }
+
+#[cfg(windows)]
+impl ManagedProfile {
+    pub fn readiness(&self, _pinned: Option<&AccountId>) -> Readiness {
+        Readiness::RecordUnreadable
+    }
+
+    pub fn commit(&self, _account: &AccountId, _checked: &Path) -> Result<(), CommitError> {
+        Err(CommitError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            super::NO_ISOLATION,
+        )))
+    }
+}
+
+// No staging directories can be created without an isolated sign-in process.
+#[cfg(windows)]
+pub fn clean_leftovers(_root: &Path) {}
 
 impl ManagedProfile {
     /// The profile `name` below `config_dir`. The directory name is a digest of the name, so
@@ -135,6 +153,7 @@ impl ManagedProfile {
 
     /// What the disk says now. `pinned` is the account this core has already shown for the
     /// profile; a record that says another is unreadable, not a new binding.
+    #[cfg(unix)]
     pub fn readiness(&self, pinned: Option<&AccountId>) -> Readiness {
         let dir = match pinned::open_absolute_directory(&self.dir) {
             Ok(dir) => dir.fd,
@@ -191,6 +210,7 @@ impl ManagedProfile {
     /// # Errors
     /// [`CommitError`]; the profile is then in a state [`Self::readiness`] reads honestly, and
     /// is never `Ready` unless the last step happened.
+    #[cfg(unix)]
     pub fn commit(&self, account: &AccountId, checked: &Path) -> Result<(), CommitError> {
         let io = CommitError::Io;
         std::fs::DirBuilder::new()
@@ -241,12 +261,14 @@ pub(super) const STAGING_PREFIX: &str = SIGN_IN;
 /// anywhere on its path (a root that is, or sits below, a link is left alone), and everything
 /// below it is listed and removed through descriptors. Run at the core's start, before any
 /// sign-in can be running.
+#[cfg(unix)]
 pub fn clean_leftovers(root: &Path) {
     if let Ok(dir) = pinned::open_absolute_directory(root) {
         clean_root(&dir.fd);
     }
 }
 
+#[cfg(unix)]
 fn clean_root(root: &OwnedFd) {
     let Ok(names) = pinned::list_directory_names(root) else {
         return;
@@ -269,6 +291,7 @@ fn clean_root(root: &OwnedFd) {
     }
 }
 
+#[cfg(unix)]
 fn clean_temporary_records(profile: &OwnedFd) {
     let Ok(names) = pinned::list_directory_names(profile) else {
         return;
@@ -291,6 +314,7 @@ fn is_profile_name(name: &str) -> bool {
 
 /// Removes `name` below `parent` and all it holds, through descriptors: a link is removed, never
 /// entered. Absent is not an error.
+#[cfg(unix)]
 pub(super) fn remove_tree(parent: &OwnedFd, name: &OsStr, depth: u32) -> std::io::Result<()> {
     let kind = match pinned::stat_child_meta(parent, name) {
         Ok(meta) => meta.kind,
@@ -311,16 +335,19 @@ pub(super) fn remove_tree(parent: &OwnedFd, name: &OsStr, depth: u32) -> std::io
     rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(std::io::Error::from)
 }
 
+#[cfg(unix)]
 trait PrivateDir {
     fn mode_private(&mut self) -> &mut Self;
 }
 
+#[cfg(unix)]
 impl PrivateDir for std::fs::DirBuilder {
     fn mode_private(&mut self) -> &mut Self {
         std::os::unix::fs::DirBuilderExt::mode(self, 0o700)
     }
 }
 
+#[cfg(unix)]
 fn read_record(dir: &OwnedFd) -> std::io::Result<Option<AccountId>> {
     let name = OsStr::new(ACCOUNT);
     let file = match pinned::open_child_file(dir, name) {
@@ -348,6 +375,7 @@ fn read_record(dir: &OwnedFd) -> std::io::Result<Option<AccountId>> {
 
 /// `account.tmp.<16 hex>` written and synced, renamed to `account`, and the directory synced:
 /// the record is durable when this returns.
+#[cfg(unix)]
 fn write_record(dir: &OwnedFd, account: &AccountId) -> std::io::Result<()> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -376,6 +404,7 @@ fn write_record(dir: &OwnedFd, account: &AccountId) -> std::io::Result<()> {
 
 /// The profile's `store/`, made private when it is not there, and judged: a directory of this
 /// user that nobody else can enter.
+#[cfg(unix)]
 fn open_or_make_store(dir: &OwnedFd) -> std::io::Result<OwnedFd> {
     step(Step::StoreMake)?;
     match rustix::fs::mkdirat(dir, STORE, rustix::fs::Mode::from_raw_mode(0o700)) {
@@ -440,7 +469,7 @@ const fn step(_at: Step) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

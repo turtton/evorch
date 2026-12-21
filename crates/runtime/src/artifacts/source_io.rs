@@ -2,16 +2,23 @@
 //! they are never opened again as absolute paths (including on non-Linux Unix).
 
 use std::fs::File;
-use std::path::{Component, Path};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::Path;
+#[cfg(windows)]
+pub(crate) use windows_security::relative::{open_directory, open_file, open_root};
 
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open, openat};
 
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 
+#[cfg(unix)]
 pub(super) fn open_root(path: &Path) -> std::io::Result<File> {
     let mut dir = open("/", DIRECTORY, Mode::empty())?;
     for component in path.components() {
@@ -24,6 +31,7 @@ pub(super) fn open_root(path: &Path) -> std::io::Result<File> {
     Ok(dir.into())
 }
 
+#[cfg(unix)]
 pub(crate) fn open_directory(root: &File, relative: &Path) -> std::io::Result<File> {
     let mut directory = root.try_clone()?;
     for component in relative.components() {
@@ -56,18 +64,25 @@ impl StagedImage<'_> {
             }
             Ok(())
         })?;
-        rustix::fs::renameat(
+        #[cfg(windows)]
+        let result =
+            windows_security::relative::rename(self.directory, Path::new(&self.temporary), name);
+        #[cfg(unix)]
+        let result = rustix::fs::renameat(
             self.directory,
             self.temporary.as_str(),
             self.directory,
             name,
-        )
-        .map_err(|e| format!("cannot publish generated image {}: {e}", name.display()))
+        );
+        result.map_err(|e| format!("cannot publish generated image {}: {e}", name.display()))
     }
 }
 
 impl Drop for StagedImage<'_> {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = windows_security::relative::remove(self.directory, Path::new(&self.temporary));
+        #[cfg(unix)]
         let _ = rustix::fs::unlinkat(
             self.directory,
             self.temporary.as_str(),
@@ -77,7 +92,15 @@ impl Drop for StagedImage<'_> {
 }
 
 pub(crate) fn validate_image_destination(directory: &File, name: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    match open_file(directory, name) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("output must be a regular file, not a symlink or directory".into()),
+    }
+    #[cfg(unix)]
     use rustix::fs::{AtFlags, FileType, statat};
+    #[cfg(unix)]
     match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(()),
         Err(rustix::io::Errno::NOENT) => Ok(()),
@@ -91,6 +114,10 @@ pub(crate) fn stage_image<'a>(
 ) -> Result<StagedImage<'a>, String> {
     use std::io::Write;
     let temporary = format!(".{}.tmp", super::random_id("image")?);
+    #[cfg(windows)]
+    let mut file = windows_security::relative::create_new(directory, Path::new(&temporary))
+        .map_err(|e| format!("cannot stage generated image: {e}"))?;
+    #[cfg(unix)]
     let mut file = File::from(
         openat(
             directory,
@@ -166,6 +193,7 @@ pub(crate) fn store_image(directory: &File, name: &Path, bytes: &[u8]) -> Result
     stage_image(directory, bytes)?.publish(name)
 }
 
+#[cfg(unix)]
 pub(super) fn open_file(root: &File, relative: &Path) -> std::io::Result<File> {
     let mut dir = None;
     let mut components = relative.components().peekable();

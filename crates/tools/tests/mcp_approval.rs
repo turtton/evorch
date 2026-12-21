@@ -2,13 +2,37 @@ use config::mcp::{
     McpServerDefinition, McpTransportDefinition, SourceRevision, Template, TemplatePart,
     ValueSource,
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Barrier},
 };
+#[cfg(unix)]
 use tempfile::tempdir;
+#[cfg(windows)]
+#[path = "mcp_approval/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::tempdir;
+
+const PROJECT: &str = if cfg!(windows) {
+    r"C:\project"
+} else {
+    "/project"
+};
+const SERVER: &str = if cfg!(windows) {
+    r"C:\bin\server.exe"
+} else {
+    "/bin/server"
+};
+const OTHER: &str = if cfg!(windows) { r"C:\other" } else { "/other" };
+const NEW_SERVER: &str = if cfg!(windows) {
+    r"C:\new\bin\server.exe"
+} else {
+    "/new/bin/server"
+};
 use tools::mcp::{
     McpErrorKind,
     approval::{ApprovalLedger, inspect_http, inspect_stdio},
@@ -31,7 +55,7 @@ fn source(name: &str) -> ValueSource {
 }
 fn scope() -> ApprovalScope {
     ApprovalScope {
-        canonical_root: "/project".into(),
+        canonical_root: PROJECT.into(),
         server_id: "server".into(),
     }
 }
@@ -65,8 +89,8 @@ fn inspect(def: &McpServerDefinition) -> McpApprovalInspection {
         scope(),
         revision(),
         def,
-        Path::new("/bin/server"),
-        Path::new("/project"),
+        Path::new(SERVER),
+        Path::new(PROJECT),
     )
     .unwrap()
 }
@@ -137,7 +161,7 @@ fn approval_projection_tracks_launch_and_secret_references() {
             }
             _ => unreachable!(),
         }
-        *cwd = Some(literal("/project"));
+        *cwd = Some(literal(PROJECT));
         assert_ne!(expected, inspect(&changed).fingerprint, "change {kind}");
     }
     assert_ne!(
@@ -146,8 +170,8 @@ fn approval_projection_tracks_launch_and_secret_references() {
             scope(),
             revision(),
             &base,
-            Path::new("/new/bin/server"),
-            Path::new("/project")
+            Path::new(NEW_SERVER),
+            Path::new(PROJECT)
         )
         .unwrap()
         .fingerprint
@@ -158,8 +182,8 @@ fn approval_projection_tracks_launch_and_secret_references() {
             scope(),
             revision(),
             &base,
-            Path::new("/bin/server"),
-            Path::new("/other")
+            Path::new(SERVER),
+            Path::new(OTHER)
         )
         .unwrap()
         .fingerprint
@@ -434,10 +458,12 @@ fn ledger_permissions_atomic_updates_and_scope_isolation() {
     for worker in workers {
         assert!(ledger.check(&worker.join().unwrap()).is_ok());
     }
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(root.join("mcp-approvals.json"))
             .unwrap()
@@ -446,11 +472,14 @@ fn ledger_permissions_atomic_updates_and_scope_isolation() {
             & 0o777,
         0o600
     );
+    #[cfg(windows)]
+    windows::assert_private(&root);
     assert!(matches!(
         ledger.check(&inspect(&definition())),
         Err(McpErrorKind::NeedsApproval)
     ));
 }
+#[cfg(unix)]
 #[test]
 fn ledger_symlinks_do_not_authorize() {
     let dir = tempdir().unwrap();
@@ -469,6 +498,36 @@ fn ledger_symlinks_do_not_authorize() {
         ledger.check(&inspect(&definition())),
         Err(McpErrorKind::NeedsApproval)
     ));
+}
+
+#[test]
+fn independent_processes_keep_each_others_approvals() {
+    const CHILD: &str = "EVORCH_MCP_TEST_WRITER";
+    let mut first = inspect(&definition());
+    first.scope.server_id = "first".into();
+    let mut second = inspect(&definition());
+    second.scope.server_id = "second".into();
+    if let Some(root) = std::env::var_os(CHILD) {
+        let ledger = ApprovalLedger::at_user_config_dir(root.into()).unwrap();
+        approve(&ledger, &second);
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("store");
+    let ledger = ApprovalLedger::at_user_config_dir(root.clone()).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "independent_processes_keep_each_others_approvals",
+        ])
+        .env(CHILD, &root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    approve(&ledger, &first);
+    assert!(child.wait().unwrap().success());
+    assert!(ledger.check(&first).is_ok());
+    assert!(ledger.check(&second).is_ok());
 }
 
 #[test]
@@ -507,11 +566,11 @@ fn projection_tracks_reference_defaults_and_literal_reference_switches() {
     }
     assert_ne!(inspect(&base).fingerprint, inspect(&changed).fingerprint);
     if let McpTransportDefinition::Stdio { cwd, .. } = &mut changed.transport {
-        *cwd = Some(env("ROOT", Some("/project")));
+        *cwd = Some(env("ROOT", Some(PROJECT)));
     }
     let cwd_ref = inspect(&changed).fingerprint;
     if let McpTransportDefinition::Stdio { cwd, .. } = &mut changed.transport {
-        *cwd = Some(env("ROOT", Some("/different-default")));
+        *cwd = Some(env("ROOT", Some(OTHER)));
     }
     assert_ne!(cwd_ref, inspect(&changed).fingerprint);
     let mut def = http(literal("https://example.com/mcp"));
@@ -547,6 +606,7 @@ fn projection_tracks_reference_defaults_and_literal_reference_switches() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ledger_nonregular_files_and_insecure_permissions_fail_closed() {
     let dir = tempdir().unwrap();
@@ -654,10 +714,14 @@ fn production_ledger_uses_user_config_dir_without_project_fallback() {
             ])
             .env(CHILD, mode)
             .env_remove("HOME")
+            .env_remove("LOCALAPPDATA")
             .env_remove("XDG_CONFIG_HOME")
             .current_dir(&project);
         if mode == "available" {
+            #[cfg(unix)]
             child.env("XDG_CONFIG_HOME", dir.path().join("xdg"));
+            #[cfg(windows)]
+            child.env("LOCALAPPDATA", dir.path().join("local"));
         }
         let result = child.output().unwrap();
         assert!(
@@ -670,7 +734,11 @@ fn production_ledger_uses_user_config_dir_without_project_fallback() {
 
 #[test]
 fn non_utf8_launch_paths_are_classified_without_panicking() {
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    let invalid = windows::invalid_path();
+    #[cfg(unix)]
     let invalid =
         std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/bin/secret-\xff".to_vec()));
     assert!(matches!(
@@ -679,7 +747,7 @@ fn non_utf8_launch_paths_are_classified_without_panicking() {
             revision(),
             &definition(),
             &invalid,
-            Path::new("/project")
+            Path::new(PROJECT)
         ),
         Err(McpErrorKind::Configuration)
     ));
@@ -688,7 +756,7 @@ fn non_utf8_launch_paths_are_classified_without_panicking() {
             scope(),
             revision(),
             &definition(),
-            Path::new("/bin/server"),
+            Path::new(SERVER),
             &invalid
         ),
         Err(McpErrorKind::Configuration)
@@ -753,6 +821,7 @@ fn previous_approval_summary_is_the_recorded_safe_metadata_not_current_values() 
     assert!(!format!("{preview:?}").contains("secret-sentinel"));
 }
 
+#[cfg(unix)]
 /// `rustix::fs::mkfifoat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
 fn make_fifo(path: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt;

@@ -5,7 +5,7 @@ use super::{
     flow::{AdminEnv, run},
 };
 use crate::cli::core_client::{client_config, exit};
-use core_launcher::handoff::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
+use core_launcher::diagnostics::{connect::ConnectTarget, reconnect::ReconnectPolicy};
 use std::io::{BufRead, IsTerminal, Write};
 use workbench_protocol::handshake::LocalSurface;
 

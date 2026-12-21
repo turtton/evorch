@@ -1,16 +1,23 @@
-//! Starting the JS worker process (ADR 0039): inside the minimal bubblewrap
+//! Starting the JS worker process (ADR 0039). Windows authenticates a separate
+//! WebAssembly interpreter. Unix uses the minimal bubblewrap
 //! sandbox of [`sandbox::MinimalSandbox`] (its own executable and libraries, a
 //! private tmpfs, no network, no workspace, no credentials, and only
 //! `LD_LIBRARY_PATH` from the environment). Failing to build that sandbox fails the call;
 //! there is no fallback to running the worker unsandboxed.
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
+#[cfg(unix)]
+use sandbox::MinimalSandbox;
 use sandbox::owned::OwnedSession;
-use sandbox::{CommandSpec, MinimalSandbox, Sandbox, SpawnLedger};
+use sandbox::{CommandSpec, Sandbox, SpawnLedger};
+#[cfg(windows)]
+mod windows;
 use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::time::Instant;
@@ -39,7 +46,7 @@ pub struct WorkerLauncher {
 
 #[derive(Clone)]
 enum Mode {
-    /// bubblewrap, with the worker binary found at launch time.
+    /// The platform sandbox, with the worker found at launch time.
     Production,
     /// A caller-supplied sandbox and command, for tests and fakes.
     Injected {
@@ -48,11 +55,11 @@ enum Mode {
         args: Vec<String>,
     },
     /// A caller-supplied preparation step, to test how starting a worker is cancelled.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Preparing(Arc<PrepareFn>),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type PrepareFn = dyn Fn(&AtomicBool) -> Result<Prepared, String> + Send + Sync;
 
 /// What it takes to start the worker, once it is known where it is and what it may see.
@@ -63,7 +70,7 @@ struct Prepared {
 }
 
 /// A sandbox and the command to run through it (what a test preparation yields).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct Sandboxed {
     pub sandbox: Arc<dyn Sandbox>,
     pub spec: CommandSpec,
@@ -144,7 +151,7 @@ impl Drop for Preparation {
 }
 
 impl WorkerLauncher {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn preparing(
         prepare: impl Fn(&AtomicBool) -> Result<Sandboxed, String> + Send + Sync + 'static,
     ) -> Self {
@@ -187,7 +194,7 @@ impl WorkerLauncher {
     }
 
     /// How long a cancelled start may take to confirm it stopped what it started.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn with_cancel_confirmation(mut self, limit: Duration) -> Self {
         self.cancel_confirmation = limit;
         self
@@ -274,7 +281,7 @@ impl std::fmt::Debug for WorkerLauncher {
                 &match self.mode {
                     Mode::Production => "production",
                     Mode::Injected { .. } => "injected",
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     Mode::Preparing(_) => "preparing",
                 },
             )
@@ -418,7 +425,7 @@ fn spawn(
 ) -> Result<Spawned, String> {
     let cancelled = || "the start of the JS worker was cancelled".to_owned();
     let prepared = match mode {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         Mode::Preparing(prepare) => prepare(cancel)?,
         Mode::Injected {
             sandbox,
@@ -434,6 +441,9 @@ fn spawn(
             },
             keep_alive: Vec::new(),
         },
+        #[cfg(windows)]
+        Mode::Production => windows::prepare(cancel)?,
+        #[cfg(unix)]
         Mode::Production => {
             let program = locate_worker()?;
             let sandbox =
@@ -502,6 +512,7 @@ fn library_path() -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(unix)]
 fn locate_worker() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os(WORKER_ENV).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(path);
@@ -516,6 +527,7 @@ fn locate_worker() -> Result<PathBuf, String> {
 
 /// The worker file with symlinks and relative parts resolved, so the sandbox mounts
 /// and runs one and the same path.
+#[cfg(unix)]
 fn resolve_worker(path: &Path) -> Option<PathBuf> {
     path.canonicalize()
         .ok()
@@ -525,6 +537,7 @@ fn resolve_worker(path: &Path) -> Option<PathBuf> {
 /// The worker executable for a process running as `current`: `current` itself when it is
 /// the worker, otherwise the `evorch-js-worker` next to it. Other executables (the core, the
 /// offline tool, the GUI, a test harness) never contain the worker.
+#[cfg(unix)]
 fn worker_beside(current: &Path) -> Result<PathBuf, String> {
     let name = format!("{WORKER_FILE}{}", std::env::consts::EXE_SUFFIX);
     if current
@@ -546,11 +559,12 @@ fn worker_beside(current: &Path) -> Result<PathBuf, String> {
     })
 }
 
+#[cfg(unix)]
 fn existing_file(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_path_buf())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

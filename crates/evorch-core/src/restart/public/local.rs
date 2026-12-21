@@ -44,7 +44,7 @@ struct Catalog {
 /// Listing reads local config only: neither ELF hash nor probe is performed.
 pub struct LocalTargets {
     directory: PathBuf,
-    pub(super) current: Arc<core_launcher::handoff::CurrentElf>,
+    pub(super) current: Arc<core_launcher::handoff::CurrentImage>,
     requirements: Requirements,
     pub(super) limits: ProbeLimits,
     catalog: Mutex<Catalog>,
@@ -52,7 +52,7 @@ pub struct LocalTargets {
 impl LocalTargets {
     pub fn new(
         directory: PathBuf,
-        current: Arc<core_launcher::handoff::CurrentElf>,
+        current: Arc<core_launcher::handoff::CurrentImage>,
         requirements: Requirements,
         limits: ProbeLimits,
     ) -> Self {
@@ -114,6 +114,7 @@ impl LocalTargets {
             _ => None,
         })
     }
+    #[cfg(target_os = "linux")]
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }

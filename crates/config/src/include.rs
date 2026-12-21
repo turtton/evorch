@@ -120,7 +120,7 @@ pub(crate) struct Resolution {
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
 }
@@ -182,18 +182,36 @@ pub(crate) fn resolve(entries: &[String], ctx: &Context<'_>) -> Result<Resolutio
 }
 
 fn expand(entry: &str, ctx: &Context<'_>) -> Result<PathBuf, &'static str> {
-    if entry.ends_with('/') {
-        Err("must name a file, not a directory")
-    } else if let Some(rest) = entry.strip_prefix("~/") {
+    if entry.ends_with(std::path::is_separator) {
+        return Err("must name a file, not a directory");
+    }
+    let relative = entry.strip_prefix("~/");
+    let path = Path::new(relative.unwrap_or(entry));
+    // Joining to a verbatim Windows base can erase a wildcard before ..
+    if path.parent().is_some_and(directory_has_pattern) {
+        return Err("only the file name may contain `*` or `?`; the directory must be fixed");
+    }
+    // A drive-relative or root-relative Windows path can discard the
+    // base in Path::join. Even a complete drive is invalid after ~/.
+    #[cfg(windows)]
+    if (relative.is_some() || !path.is_absolute())
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+        )
+    {
+        return Err("must be a fully qualified path or relative to the selected directory");
+    }
+    if let Some(rest) = relative {
         let home = ctx
             .home
             .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
             .ok_or("starts with `~/` but there is no home directory")?;
         Ok(home.join(rest))
     } else if entry.starts_with('~') {
         Err("only `~/` is expanded; `~user` is not supported")
     } else {
-        let path = Path::new(entry);
         Ok(if path.is_absolute() {
             path.to_owned()
         } else {
@@ -202,14 +220,20 @@ fn expand(entry: &str, ctx: &Context<'_>) -> Result<PathBuf, &'static str> {
     }
 }
 
+fn directory_has_pattern(directory: &Path) -> bool {
+    directory.components().any(|part| {
+        // A canonical Windows drive prefix contains a literal question mark.
+        !matches!(part, std::path::Component::Prefix(p)
+            if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+            && part.as_os_str().to_string_lossy().contains(['*', '?'])
+    })
+}
+
 fn check_syntax(entry: &str, directory: &Path, name: &str) -> Result<(), &'static str> {
     if entry.contains("**") || entry.contains(['[', '{']) {
         return Err("`**`, character classes and braces are not supported; use `*` and `?`");
     }
-    if directory
-        .to_str()
-        .is_some_and(|dir| dir.contains(['*', '?']))
-    {
+    if directory_has_pattern(directory) {
         return Err("only the file name may contain `*` or `?`; the directory must be fixed");
     }
     if name.is_empty() {
@@ -423,10 +447,12 @@ mod tests {
             expand("config.d/a.toml", &ctx),
             Ok(PathBuf::from("/base/config.d/a.toml"))
         );
-        assert_eq!(
-            expand("/abs/a.toml", &ctx),
-            Ok(PathBuf::from("/abs/a.toml"))
-        );
+        let absolute = if cfg!(windows) {
+            r"C:\abs\a.toml"
+        } else {
+            "/abs/a.toml"
+        };
+        assert_eq!(expand(absolute, &ctx), Ok(PathBuf::from(absolute)));
         assert_eq!(
             expand("~/dot/a.toml", &ctx),
             Ok(PathBuf::from("/home/u/dot/a.toml"))
@@ -437,5 +463,10 @@ mod tests {
             Ok(PathBuf::from("/base/$HOME/a.toml"))
         );
         assert!(expand("~", &ctx).is_err());
+        let without_home = Context {
+            home: Some(PathBuf::new()),
+            ..ctx
+        };
+        assert!(expand("~/missing.toml", &without_home).is_err());
     }
 }

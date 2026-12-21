@@ -1,10 +1,15 @@
 //! The only external write port for the issue submission service. Specs carry
 //! only participant-reviewed bytes (or the closed-fact auto rendering) and the
 //! trusted destination. Neither the command's text nor its raw output is logged.
-use std::{io, path::PathBuf, process::Stdio, time::Duration};
+use std::{io, time::Duration};
+#[cfg(not(windows))]
+use std::{path::PathBuf, process::Stdio};
 
+use sandbox::SpawnLedger;
+#[cfg(windows)]
+use sandbox::windows::Child as OwnedChild;
+#[cfg(not(windows))]
 use sandbox::{
-    SpawnLedger,
     ledger::ChildKind,
     owned::{OwnedChild, OwnedCommand},
 };
@@ -18,6 +23,7 @@ use workbench_protocol::namespaces::improvement::submission::{GhState, validate_
 pub(super) const SEND_SAFETY_LIMIT: Duration = Duration::from_secs(5 * 60);
 const MAX_STDOUT: u64 = 2048;
 const MAX_STDERR: u64 = 2048;
+#[cfg(any(test, not(windows)))]
 const ENV_REMOVE: &[&str] = &[
     "GH_HOST",
     "GH_REPO",
@@ -39,6 +45,7 @@ const ENV_REMOVE: &[&str] = &[
     "GIT_TRACE_CURL",
     "GIT_CURL_VERBOSE",
 ];
+#[cfg(any(test, not(windows)))]
 const ENV_SET: &[(&str, &str)] = &[
     ("GH_PROMPT_DISABLED", "1"),
     ("GH_PAGER", "cat"),
@@ -57,7 +64,9 @@ pub(super) struct Spec {
     /// Keep the first bytes of stderr for a command that exits with a failure. Only a fixed
     /// phrase is looked for in it; it is never logged or shown.
     pub capture_stderr: bool,
+    #[cfg(any(test, not(windows)))]
     pub env_remove: &'static [&'static str],
+    #[cfg(any(test, not(windows)))]
     pub env_set: &'static [(&'static str, &'static str)],
 }
 
@@ -67,7 +76,9 @@ impl Spec {
             args: args.iter().map(|s| (*s).to_owned()).collect(),
             input,
             capture_stderr: false,
+            #[cfg(any(test, not(windows)))]
             env_remove: ENV_REMOVE,
+            #[cfg(any(test, not(windows)))]
             env_set: ENV_SET,
         }
     }
@@ -101,20 +112,29 @@ pub(super) trait Runner: Send + Sync {
 
 pub(super) struct OwnedRunner {
     pub ledger: SpawnLedger,
+    #[cfg(not(windows))]
     pub cwd: PathBuf,
 }
 
-#[async_trait::async_trait]
-impl Runner for OwnedRunner {
-    async fn run(
+impl OwnedRunner {
+    #[cfg(windows)]
+    async fn launch(
         &self,
-        spec: Spec,
+        spec: &Spec,
         deadline: Instant,
-        mut stop: tokio::sync::watch::Receiver<bool>,
-    ) -> ProcessResult {
-        if *stop.borrow() || Instant::now() >= deadline {
-            return ProcessResult::NotStarted;
-        }
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<OwnedChild> {
+        let request = windows_security::job::IssueCommand::new(&spec.args, spec.input.is_some())?;
+        sandbox::windows::issue_cli(self.ledger.clone(), request, stop, deadline).await
+    }
+
+    #[cfg(not(windows))]
+    async fn launch(
+        &self,
+        spec: &Spec,
+        deadline: Instant,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<OwnedChild> {
         let mut command = OwnedCommand::new("gh");
         command
             .args(&spec.args)
@@ -137,28 +157,59 @@ impl Runner for OwnedRunner {
             command.env(key, value);
         }
         #[cfg(target_os = "linux")]
-        let launched = OwnedChild::spawn_blocking_until(
-            self.ledger.clone(),
-            ChildKind::IssueSubmission,
-            command,
-            stop.clone(),
-            deadline,
-        )
-        .await;
+        {
+            OwnedChild::spawn_blocking_until(
+                self.ledger.clone(),
+                ChildKind::IssueSubmission,
+                command,
+                stop,
+                deadline,
+            )
+            .await
+        }
         #[cfg(not(target_os = "linux"))]
-        let launched = OwnedChild::spawn_blocking(
-            Some(self.ledger.clone()),
-            ChildKind::IssueSubmission,
-            None,
-            command,
-        )
-        .await;
+        {
+            let _ = (stop, deadline);
+            OwnedChild::spawn_blocking(
+                Some(self.ledger.clone()),
+                ChildKind::IssueSubmission,
+                None,
+                command,
+            )
+            .await
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Runner for OwnedRunner {
+    async fn run(
+        &self,
+        spec: Spec,
+        deadline: Instant,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> ProcessResult {
+        if *stop.borrow() || Instant::now() >= deadline {
+            return ProcessResult::NotStarted;
+        }
+        let launched = self.launch(&spec, deadline, stop.clone()).await;
         let mut child = match launched {
             Ok(child) => child,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return ProcessResult::NotFound;
             }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return ProcessResult::NotStarted;
+            }
+            // The Windows owner wraps every error at or beyond ResumeThread
+            // as Other. Only a pre-resume cancellation can reach this arm.
+            #[cfg(windows)]
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return ProcessResult::NotStarted;
             }
             // Failure collecting ExecOk does not always prove that exec was not reached.
@@ -182,19 +233,13 @@ impl Runner for OwnedRunner {
                 }
                 Ok::<_, io::Error>(())
             };
-            let read = async {
-                let mut bytes = Vec::new();
-                stdout.take(MAX_STDOUT + 1).read_to_end(&mut bytes).await?;
-                if bytes.len() as u64 > MAX_STDOUT {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok(bytes)
-            };
+            let read = read_output(stdout);
             // The first bytes only; the rest is drained so the child never blocks on a full pipe.
             let read_err = async {
                 let mut bytes = Vec::new();
                 if let Some(stderr) = stderr {
-                    let mut limited = stderr.take(MAX_STDERR);
+                    let limit = if spec.capture_stderr { MAX_STDERR } else { 0 };
+                    let mut limited = stderr.take(limit);
                     limited.read_to_end(&mut bytes).await?;
                     tokio::io::copy(&mut limited.into_inner(), &mut tokio::io::sink()).await?;
                 }
@@ -217,7 +262,19 @@ impl Runner for OwnedRunner {
     }
 }
 
+async fn read_output(stdout: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stdout.take(MAX_STDOUT + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > MAX_STDOUT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 async fn reap(mut child: OwnedChild) {
+    #[cfg(windows)]
+    let _ = child.kill_and_wait().await;
+    #[cfg(not(windows))]
     let _ = tokio::task::spawn_blocking(move || child.kill_and_reap_blocking()).await;
 }
 
@@ -365,13 +422,20 @@ pub(super) async fn status(
     text_state(runner.run(spec, deadline, stop).await)
 }
 
-/// Whether an executable `gh` is on the `PATH`. Nothing is started.
+/// Check the same verified installation used by the Windows owner.
+#[cfg(windows)]
+pub(super) fn gh_on_path() -> bool {
+    windows_security::job::IssueCommand::available()
+}
+
+/// Whether an executable gh is on PATH. Nothing is started.
+#[cfg(not(windows))]
 pub(super) fn gh_on_path() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(if cfg!(windows) { "gh.exe" } else { "gh" });
+        let candidate = dir.join("gh");
         candidate.metadata().is_ok_and(|meta| {
             #[cfg(unix)]
             let executable = {
@@ -407,7 +471,11 @@ pub(super) async fn create(
         ],
         Some(body),
     );
-    match runner.run(spec, deadline, stop).await {
+    creation_result(repo, runner.run(spec, deadline, stop).await)
+}
+
+fn creation_result(repo: &str, result: ProcessResult) -> Finish {
+    match result {
         ProcessResult::Completed(output) => receipt(repo, &output).unwrap_or(Finish::Unknown),
         ProcessResult::NotFound => Finish::NotSent(NotSentReason::MissingGh),
         ProcessResult::NotStarted => Finish::NotSent(NotSentReason::CreateNotStarted),
@@ -486,6 +554,58 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("an unexpected gh process")
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_closed_fence_reports_create_not_started_before_looking_up_gh() {
+        let runner = OwnedRunner {
+            ledger: SpawnLedger::new(),
+        };
+        runner.ledger.close_fence();
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        // Even a fence regression must never submit an issue or query a live account.
+        let result = runner
+            .run(
+                Spec::new(&["--version"], None),
+                Instant::now() + SEND_SAFETY_LIMIT,
+                stop,
+            )
+            .await;
+        let finish = creation_result("owner/repo", result);
+        assert!(matches!(
+            finish,
+            Finish::NotSent(NotSentReason::CreateNotStarted)
+        ));
+        assert_eq!(runner.ledger.child_stats().registered, 0);
+        assert!(runner.ledger.workers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_or_uncertain_issue_results_never_trigger_a_second_send() {
+        let exact = vec![b'x'; MAX_STDOUT as usize];
+        assert_eq!(read_output(&exact[..]).await.unwrap(), exact);
+        let overflow = read_output(tokio::io::repeat(b'x')).await.unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::InvalidData);
+        for outcome in [
+            ProcessResult::Unconfirmed,
+            ProcessResult::Failed(Vec::new()),
+            done("https://github.com/different/repo/issues/1\r\n"),
+        ] {
+            let script = Script::new(vec![outcome]);
+            let (_keep, stop) = tokio::sync::watch::channel(false);
+            let finish = create(
+                &script,
+                "owner/repo",
+                "title",
+                "reviewed body".into(),
+                Instant::now() + SEND_SAFETY_LIMIT,
+                stop,
+            )
+            .await;
+            assert!(matches!(finish, Finish::Unknown));
+            assert_eq!(script.asked.lock().unwrap().len(), 1);
         }
     }
 

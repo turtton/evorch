@@ -658,6 +658,7 @@ async fn a_rotated_video_keeps_its_displayed_proportions() {
 /// profile (`/run/current-system/sw/bin`) and directories under `$HOME` outside the
 /// workspace (for example `~/.nix-profile/bin`) are not. A directory that does not
 /// exist on this machine is not checked.
+#[cfg(unix)]
 fn usual_path_directories() -> Vec<(PathBuf, bool)> {
     let mut directories = vec![(PathBuf::from("/run/current-system/sw/bin"), false)];
     if let Ok(profiles) = std::fs::read_dir("/etc/profiles/per-user") {
@@ -683,6 +684,7 @@ fn usual_path_directories() -> Vec<(PathBuf, bool)> {
 /// A program in `directory` that a lookup by name through `PATH=directory` resolves to
 /// `directory/<name>`: an executable file that is not also a shell builtin or function
 /// (those resolve to a bare name). The first one by name.
+#[cfg(unix)]
 fn first_program_in(directory: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt as _;
     let mut names: Vec<String> = std::fs::read_dir(directory)
@@ -716,6 +718,7 @@ fn first_program_in(directory: &Path) -> Option<String> {
 /// Looks `name` up with `command -v` in the sandbox with `PATH=path`. The shell says
 /// explicitly whether it found something and where, so a shell that did not run is told
 /// apart from a command that is not there.
+#[cfg(unix)]
 async fn lookup(env: &Env, path: &str, name: &str) -> Result<Option<String>, String> {
     let script = "if p=$(command -v \"$1\"); then printf 'FOUND\\t%s\\n' \"$p\"; else printf 'NOTFOUND\\n'; fi";
     let outcome = env
@@ -747,10 +750,12 @@ fn interpret_lookup(outcome: &Outcome) -> Result<Option<String>, String> {
 /// Visible means the lookup resolved to exactly `directory/<name>` as written on PATH.
 /// The sandbox appends `/tmp/home/.cargo/bin` to PATH, and other PATH elements may hold
 /// the same name, so "found something" does not say the directory is visible.
+#[cfg(unix)]
 fn resolves_in(resolved: &Option<String>, directory: &Path, name: &str) -> bool {
     resolved.as_deref() == Some(&*directory.join(name).to_string_lossy())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn path_locations_are_visible_or_not_in_the_sandbox_as_documented() {
     let Some(env) = sandbox_env() else { return };
@@ -781,6 +786,7 @@ async fn path_locations_are_visible_or_not_in_the_sandbox_as_documented() {
 /// The classification against a machine-independent layout: an executable in the
 /// workspace (always visible), a directory that does not exist in the sandbox, and the
 /// same name reachable through another PATH element.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_command_found_elsewhere_does_not_make_a_directory_visible() {
     use std::os::unix::fs::PermissionsExt as _;

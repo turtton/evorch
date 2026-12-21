@@ -1,14 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use sandbox::owned::OwnedSession;
 use sandbox::{CommandSpec, Sandbox, SpawnLedger};
+use sandbox::{SessionError, exec::ProcessSpec, owned::PipeChild};
 use serde_json::json;
-use tokio::{
-    io::BufReader,
-    process::{ChildStderr, ChildStdin, ChildStdout},
-    sync::mpsc,
-    task::JoinSet,
-};
+use tokio::{io::BufReader, process::ChildStdin, sync::mpsc, task::JoinSet, time::Instant};
 
 use super::{
     LspError,
@@ -16,8 +11,9 @@ use super::{
 };
 
 pub(super) struct Connection {
-    session: OwnedSession,
-    stdin: ChildStdin,
+    session: PipeChild,
+    stdin: Option<ChildStdin>,
+    exited: bool,
     incoming: mpsc::Receiver<Result<Message, LspError>>,
     _tasks: JoinSet<()>,
 }
@@ -29,15 +25,41 @@ impl Connection {
         sandbox: Arc<dyn Sandbox>,
         command: CommandSpec,
         ledger: Option<SpawnLedger>,
+        deadline: Instant,
     ) -> Result<Self, LspError> {
-        let mut session = tokio::task::spawn_blocking(move || {
-            OwnedSession::spawn_sandboxed(ledger.as_ref(), sandbox.as_ref(), command)
-        })
-        .await
-        .map_err(|_| LspError::Worker)??;
-        let stdin = ChildStdin::from_std(session.take_stdin().ok_or(LspError::Closed)?)?;
-        let stdout = ChildStdout::from_std(session.take_stdout().ok_or(LspError::Closed)?)?;
-        let mut stderr = ChildStderr::from_std(session.take_stderr().ok_or(LspError::Closed)?)?;
+        // Preparing a Linux mount plan can touch the filesystem. This
+        // blocking step cannot launch a child. Launch itself must win a
+        // fresh admission, even if the fence changes during preparation.
+        let owner = ledger.clone();
+        let prepare = tokio::task::spawn_blocking(move || {
+            let _admission =
+                SpawnLedger::admit_optional(owner.as_ref()).map_err(std::io::Error::from)?;
+            sandbox
+                .prepare_process(ProcessSpec::LanguageServer(command))
+                .map_err(SessionError::from)
+        });
+        let plan = tokio::time::timeout_at(deadline, prepare)
+            .await
+            .map_err(|_| LspError::Timeout)?
+            .map_err(|_| LspError::Worker)??;
+        // Dropping the caller closes this channel. Both guarded backends
+        // retain ownership through an in-flight launch and its cleanup.
+        let (_stop, cancel) = tokio::sync::watch::channel(false);
+        let mut session = plan
+            .spawn_until(ledger, &cancel, deadline)
+            .await
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::TimedOut => LspError::Timeout,
+                _ => LspError::Session(error.into()),
+            })?;
+        let (Some(stdin), Some(stdout), Some(mut stderr)) = (
+            session.take_stdin(),
+            session.take_stdout(),
+            session.take_stderr(),
+        ) else {
+            session.kill_and_wait().await?;
+            return Err(LspError::Closed);
+        };
         let (sender, incoming) = mpsc::channel(32);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -56,10 +78,24 @@ impl Connection {
         });
         Ok(Self {
             session,
-            stdin,
+            stdin: Some(stdin),
+            exited: false,
             incoming,
             _tasks: tasks,
         })
+    }
+
+    fn input(&mut self) -> Result<&mut ChildStdin, LspError> {
+        self.stdin.as_mut().ok_or(LspError::Closed)
+    }
+
+    pub async fn abort(&mut self) -> Result<(), LspError> {
+        self.stdin.take();
+        if !self.exited {
+            self.session.kill_and_wait().await?;
+            self.exited = true;
+        }
+        Ok(())
     }
 
     async fn receive(&mut self) -> Result<Message, LspError> {
@@ -67,7 +103,7 @@ impl Connection {
         if message.method.is_some()
             && let Some(id) = &message.id
         {
-            protocol::write(&mut self.stdin, &json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not supported"}})).await?;
+            protocol::write(self.input()?, &json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not supported"}})).await?;
         }
         Ok(message)
     }
@@ -92,14 +128,14 @@ impl Connection {
         language: &str,
         text: String,
     ) -> Result<Batch, LspError> {
-        protocol::write(&mut self.stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}})).await?;
+        protocol::write(self.input()?, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}})).await?;
         self.response(1).await?;
         protocol::write(
-            &mut self.stdin,
+            self.input()?,
             &json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
         )
         .await?;
-        protocol::write(&mut self.stdin, &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"languageId":language,"version":1,"text":text}}})).await?;
+        protocol::write(self.input()?, &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"languageId":language,"version":1,"text":text}}})).await?;
         loop {
             let message = self.receive().await?;
             if message.method.as_deref() == Some("textDocument/publishDiagnostics")
@@ -117,21 +153,19 @@ impl Connection {
 
     pub async fn shutdown(&mut self) -> Result<(), LspError> {
         protocol::write(
-            &mut self.stdin,
+            self.input()?,
             &json!({"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}),
         )
         .await?;
         self.response(2).await?;
-        protocol::write(&mut self.stdin, &json!({"jsonrpc":"2.0","method":"exit"})).await?;
-        loop {
-            if let Some(status) = self.session.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(LspError::Server)
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        protocol::write(self.input()?, &json!({"jsonrpc":"2.0","method":"exit"})).await?;
+        self.stdin.take();
+        let status = self.session.wait().await?;
+        self.exited = true;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(LspError::Server)
         }
     }
 }

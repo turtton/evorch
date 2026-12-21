@@ -2,7 +2,7 @@
 use super::*;
 use runtime::quiesce::RestartBlockerKind;
 use workbench_protocol::namespaces::lifecycle::AdminId;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal;
 
 const MAX_DIAGNOSTICS: usize = 32;
@@ -353,7 +353,7 @@ pub struct AttemptDiagnostic {
 #[derive(Debug)]
 pub(super) enum Diagnostic {
     Attempt(PreparationDiagnostic),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Refusal(RestartPreAttemptRefusal),
 }
 
@@ -367,7 +367,7 @@ impl DiagnosticEntry {
     pub(super) fn as_attempt(&self) -> Option<&PreparationDiagnostic> {
         match &self.diagnostic {
             Diagnostic::Attempt(diagnostic) => Some(diagnostic),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Diagnostic::Refusal(_) => None,
         }
     }
@@ -375,12 +375,12 @@ impl DiagnosticEntry {
     pub(super) fn as_attempt_mut(&mut self) -> Option<&mut PreparationDiagnostic> {
         match &mut self.diagnostic {
             Diagnostic::Attempt(diagnostic) => Some(diagnostic),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Diagnostic::Refusal(_) => None,
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn as_refusal(&self) -> Option<&RestartPreAttemptRefusal> {
         match &self.diagnostic {
             Diagnostic::Attempt(_) => None,
@@ -391,7 +391,7 @@ impl DiagnosticEntry {
     fn matches(&self, operation: &AdminId) -> bool {
         let owner = match &self.diagnostic {
             Diagnostic::Attempt(diagnostic) => diagnostic.operation.as_ref(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Diagnostic::Refusal(refusal) => Some(&refusal.operation_id),
         };
         owner == Some(operation) || self.joined_operations.contains(operation)
@@ -409,7 +409,7 @@ impl State {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn join_diagnostic(&mut self, operation: &AdminId) -> bool {
         const MAX_JOINED_OPERATIONS: usize = 32;
         if self.operation.as_ref() == Some(operation)
@@ -436,7 +436,7 @@ impl State {
         true
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn pre_attempt_refusal(
         &self,
         operation: Option<&AdminId>,
@@ -495,7 +495,7 @@ impl State {
                 .map(ended);
         }
         let Some(attempt) = self.id else {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if self.resolution.is_some() {
                 return None;
             }

@@ -38,6 +38,47 @@ fn core_and_web_are_opt_in_trusted_settings_and_strictly_typed() {
     assert!(Config::load_strict(&opts).is_err());
 }
 
+// Keep the allowlist scenarios identical while using native absolute paths.
+fn program(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_owned()
+    }
+}
+fn target_toml(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace("'/", "'C:/")
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_restart_programs_require_a_drive_and_a_normal_file_path() {
+    let mut settings = config::RestartConfig::default();
+    for (path, accepted) in [
+        (r"C:\作業\evorch-core.exe", true),
+        ("D:/Program Files/evorch-core.exe", true),
+        (r"\\?\D:\作業\evorch-core.exe", true),
+        (r"\\machine\share\evorch-core.exe", false),
+        (r"\\?\UNC\machine\share\core.exe", false),
+        (r"C:core.exe", false),
+        (r"C:\", false),
+        (r"C:\bin\", false),
+        ("D:/bin/", false),
+        (r"C:\bin\..\core.exe", false),
+        (r"C:\data:core.exe", false),
+    ] {
+        settings.targets.insert(
+            "next".into(),
+            config::RestartTargetConfig::Fixed { path: path.into() },
+        );
+        assert_eq!(settings.validate().is_ok(), accepted, "{path}");
+    }
+}
+
 #[test]
 fn restart_allowlist_is_local_file_only_and_reloaded() {
     let dir = tempfile::tempdir().unwrap();
@@ -47,17 +88,17 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     std::fs::create_dir_all(project.join(".agents/evorch")).unwrap();
     std::fs::write(
         user.join("config.toml"),
-        "[core.restart.targets.next]\npath='/local/core'\n",
+        target_toml("[core.restart.targets.next]\npath='/local/core'\n"),
     )
     .unwrap();
     std::fs::write(
         project.join(".agents/evorch/config.toml"),
-        "[core.restart.targets.next]\npath='/project/injected'\n",
+        target_toml("[core.restart.targets.next]\npath='/project/injected'\n"),
     )
     .unwrap();
     let options = LoadOptions {
         user_config_dir: Some(user.clone()), project_dir: Some(project), read_env: false,
-        cli_overrides: Some(toml::from_str("[core.restart.targets.next]\npath='/cli/injected'\n[core.restart.targets.evil]\npath='/evil'").unwrap()),
+        cli_overrides: Some(toml::from_str(&target_toml("[core.restart.targets.next]\npath='/cli/injected'\n[core.restart.targets.evil]\npath='/evil'")).unwrap()),
         ..Default::default()
     };
     let first = Config::load_strict(&options).unwrap().core.restart;
@@ -66,12 +107,14 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     assert_eq!(
         first.targets["next"],
         config::RestartTargetConfig::Fixed {
-            path: "/local/core".into()
+            path: program("/local/core").into()
         }
     );
     std::fs::write(
         user.join("config.toml"),
-        "[core.restart]\ntimeout_secs=21\n[core.restart.targets.next]\npath='/updated/core'\n",
+        target_toml(
+            "[core.restart]\ntimeout_secs=21\n[core.restart.targets.next]\npath='/updated/core'\n",
+        ),
     )
     .unwrap();
     let second = Config::load_restart_settings(&user).unwrap();
@@ -79,7 +122,7 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     assert_eq!(
         second.target("next").unwrap().unwrap(),
         &config::RestartTargetConfig::Fixed {
-            path: "/updated/core".into()
+            path: program("/updated/core").into()
         }
     );
     assert!(second.target("missing").is_err());
@@ -103,7 +146,11 @@ fn restart_config_enforces_bounds_and_reserved_current() {
         config.timeout_secs = seconds;
         config.validate().unwrap();
     }
-    for path in ["relative", "/has\0nul", &format!("/{}", "a".repeat(4096))] {
+    for path in [
+        "relative",
+        &program("/has\0nul"),
+        &program(&format!("/{}", "a".repeat(4096))),
+    ] {
         config.targets.insert(
             "next".into(),
             RestartTargetConfig::Fixed { path: path.into() },
@@ -114,7 +161,7 @@ fn restart_config_enforces_bounds_and_reserved_current() {
     config.targets.insert(
         "current".into(),
         RestartTargetConfig::Fixed {
-            path: "/absolute".into(),
+            path: program("/absolute").into(),
         },
     );
     assert!(config.validate().is_err());
@@ -123,7 +170,7 @@ fn restart_config_enforces_bounds_and_reserved_current() {
         config.targets.insert(
             format!("t{n}"),
             RestartTargetConfig::Fixed {
-                path: "/absolute".into(),
+                path: program("/absolute").into(),
             },
         );
     }
@@ -131,7 +178,7 @@ fn restart_config_enforces_bounds_and_reserved_current() {
     config.targets.insert(
         "extra".into(),
         RestartTargetConfig::Fixed {
-            path: "/absolute".into(),
+            path: program("/absolute").into(),
         },
     );
     assert!(config.validate().is_err());
@@ -143,7 +190,7 @@ fn settings_save_guard_rejects_add_delete_change_but_preserves_omitted_patch() {
     current.core.restart.targets.insert(
         "next".into(),
         RestartTargetConfig::Fixed {
-            path: "/original".into(),
+            path: program("/original").into(),
         },
     );
     let mut patch_candidate = current.clone();
@@ -155,7 +202,7 @@ fn settings_save_guard_rejects_add_delete_change_but_preserves_omitted_patch() {
         candidate.core.restart.targets.insert(
             id.into(),
             RestartTargetConfig::Fixed {
-                path: "/changed".into(),
+                path: program("/changed").into(),
             },
         );
         assert!(reject_restart_target_changes(&current, &candidate).is_err());
@@ -168,7 +215,7 @@ fn restart_resolver_config_requires_exactly_one_complete_selection() {
     let load = |body: &str| {
         std::fs::write(
             dir.path().join("config.toml"),
-            format!("[core.restart.targets.next]\n{body}"),
+            target_toml(&format!("[core.restart.targets.next]\n{body}")),
         )
         .unwrap();
         Config::load_restart_settings(dir.path())
@@ -210,7 +257,7 @@ fn restart_resolver_config_checks_exact_argument_suffix_and_budget_bounds() {
         );
         settings.validate()
     };
-    let argv = || vec!["/bin/tool".to_owned()];
+    let argv = || vec![program("/bin/tool")];
     let suffix = "bin/evorch-core";
     for seconds in [0, 3601] {
         assert!(validate(argv(), suffix, seconds).is_err());
@@ -230,11 +277,18 @@ fn restart_resolver_config_checks_exact_argument_suffix_and_budget_bounds() {
     ] {
         assert!(validate(argv(), bad, 1).is_err(), "{bad:?}");
     }
+    #[cfg(windows)]
+    {
+        assert!(validate(argv(), r"bin\core.exe", 1).is_ok());
+        for bad in [r"bin\.\core", r"bin\\core", r"bin\file:core", r"..\core"] {
+            assert!(validate(argv(), bad, 1).is_err(), "{bad}");
+        }
+    }
     for bad in [
         vec![],
         vec!["nix".into()],
-        vec!["/nix".into(), "a\0b".into()],
-        vec!["/nix".into(), "a\u{85}b".into()],
+        vec![program("/nix"), "a\0b".into()],
+        vec![program("/nix"), "a\u{85}b".into()],
     ] {
         assert!(validate(bad, suffix, 1).is_err());
     }
@@ -279,7 +333,7 @@ fn an_update_target_is_a_third_shape_with_its_own_required_keys() {
     let load = |body: &str| {
         std::fs::write(
             dir.path().join("config.toml"),
-            format!("[core.restart.targets.nix]\n{body}"),
+            target_toml(&format!("[core.restart.targets.nix]\n{body}")),
         )
         .unwrap();
         Config::load_restart_settings(dir.path())
@@ -343,7 +397,7 @@ fn the_update_hold_is_bounded_and_known_to_the_strict_loader() {
     };
     std::fs::write(
         dir.path().join("config.toml"),
-        "[core.restart]\nupdate_hold_secs = 42\n[core.restart.targets.nix]\nargv=['/bin/nix']\ngui_suffix='a'\ncore_suffix='b'\nresolve_timeout_secs=1\n",
+        target_toml("[core.restart]\nupdate_hold_secs = 42\n[core.restart.targets.nix]\nargv=['/bin/nix']\ngui_suffix='a'\ncore_suffix='b'\nresolve_timeout_secs=1\n"),
     )
     .unwrap();
     let strict = Config::load_strict(&opts).unwrap();

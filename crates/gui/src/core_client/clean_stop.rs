@@ -110,6 +110,7 @@ impl Panel {
     }
 
     /// An update sent the stop itself: the Stop tab follows it, from its first fact.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adopt_update(&mut self) {
         if matches!(self.phase, Phase::Ready | Phase::Refused(_)) {
             self.phase = Phase::Waiting;
@@ -117,6 +118,7 @@ impl Panel {
     }
 
     /// The update's stop did not happen: nothing is waiting any more.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn update_not_stopped(&mut self) {
         self.phase = Phase::Ready;
     }
@@ -441,6 +443,7 @@ pub(super) struct Requests {
 impl Requests {
     /// The stop an Update sent on this connection is the primary of a follow-up too: its watch
     /// is shared, its reply stays with the Update, whose verdict nothing here changes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adopt_primary(&mut self, watch: StopWatch, epoch: InstanceEpoch) {
         if self.primary.is_none() {
             self.primary = Some(watch);
@@ -586,7 +589,7 @@ pub(super) enum Change {
     None,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 #[path = "../../../evorch/tests/restart_admin/fake_core.rs"]
 pub(super) mod actor_core;
 
@@ -1090,7 +1093,10 @@ mod tests {
     // When: another tab is shown and the Update tab is opened again
     // Then: the targets are read again, so one saved meanwhile is offered
     #[test]
-    #[cfg_attr(not(target_os = "linux"), ignore = "updates are offered on Linux only")]
+    #[cfg_attr(
+        not(any(target_os = "linux", windows)),
+        ignore = "updates require a supported desktop host"
+    )]
     fn reopening_the_update_tab_reads_the_targets_again() {
         use crate::core_client::update::{UpdateAction, UpdateState};
         let (tx, mut actions) = tokio::sync::mpsc::channel(32);

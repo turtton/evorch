@@ -13,12 +13,17 @@ use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use routing::EnvLookup;
 use runtime::tool_descriptions::BuiltinCatalog;
 use runtime::{
-    AgentModel, ExecutionPolicy, ModelSource, ProjectTrust, Role, RunConfig, RunStore,
-    RuntimeComposition, compose_runtime, production_executor_with_config,
+    AgentModel, ModelSource, ProjectTrust, Role, RunConfig, RunStore, RuntimeComposition,
+    compose_runtime,
 };
 use sandbox::credential::CredentialStore;
-use sandbox::{BwrapSandbox, DirectSandbox, Sandbox, SandboxConfig};
+#[cfg(not(windows))]
+use sandbox::{BwrapSandbox, SandboxConfig};
+use sandbox::{DirectSandbox, Sandbox};
 use tools::ToolExecutor;
+
+mod lifecycle;
+use lifecycle::{PhaseError, drive_in};
 
 use crate::changes::{self, Changes};
 use crate::cost::PriceTable;
@@ -133,6 +138,8 @@ pub enum EvalError {
     Credential(#[from] sandbox::CredentialError),
     #[error("credential initialization task failed: {0}")]
     CredentialTask(#[from] tokio::task::JoinError),
+    #[error("evaluation teardown could not be confirmed, workspace retained: {0}")]
+    Retirement(#[source] std::io::Error),
     #[error("evaluation preflight failed: {reason}; report: {}", report.display())]
     Preflight { reason: String, report: PathBuf },
 }
@@ -152,6 +159,7 @@ pub struct Evaluation {
 }
 
 struct Context {
+    guard: Arc<crate::cleanup::RunnerGuard>,
     thread: OriginalThread,
     user_config_dir: Option<PathBuf>,
     budget: config::EvalBudgetConfig,
@@ -163,6 +171,40 @@ struct Context {
     trust: ProjectTrust,
     credentials: Arc<dyn CredentialStore>,
     deps: RunnerDeps,
+}
+
+impl Context {
+    async fn prepare_workspace(
+        &self,
+        target: PathBuf,
+    ) -> Result<Workspace, workspace::PrepareError> {
+        let source = self.thread.source_toplevel.clone();
+        let snapshot = self.thread.snapshot.clone();
+        let identity = self.identity.clone();
+        let guard = Arc::clone(&self.guard);
+        tokio::task::spawn_blocking(move || {
+            // A dropped replay must not release the cleanup lock while Git
+            // or a filesystem copy still owns this generation's workspace.
+            let _guard = guard;
+            workspace::prepare(&source, &snapshot, &target, &identity)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+}
+
+/// Resolve the commit identity once, on the same blocking worker that
+/// prepares the configuration probe. All replay arms reuse that identity.
+async fn prepare_probe(
+    thread: OriginalThread,
+) -> Result<(OriginalThread, pins::Probe, CommitIdentity), EvalError> {
+    tokio::task::spawn_blocking(move || {
+        let identity = CommitIdentity::from_host(&thread.source_toplevel);
+        let probe = pins::Probe::with_identity(&thread, &identity).map_err(EvalError::Usage)?;
+        Ok((thread, probe, identity))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Replay the thread `repeat` times under the user's configuration and then,
@@ -235,7 +277,7 @@ pub async fn run_with_cleanup(
     let (baseline_overlay, candidate_overlay) = pins::compose(common.as_ref(), candidate.as_ref());
     // Everything below that can refuse the comparison runs before any
     // preflight or replay, so a refused evaluation makes no provider request.
-    let probe = pins::Probe::prepare(&thread).map_err(EvalError::Usage)?;
+    let (thread, probe, identity) = prepare_probe(thread).await?;
     let project = Some(probe.project_dir.as_path());
     let baseline_config = load_config(
         user_config_dir.as_deref(),
@@ -345,14 +387,15 @@ pub async fn run_with_cleanup(
     };
     // Do all fallible setup that does not use workspaces before creating the lock.
     output::create_dir(&dir)?;
-    let guard = crate::cleanup::RunnerGuard::acquire(&dir)?;
+    let guard = Arc::new(crate::cleanup::RunnerGuard::acquire(&dir)?);
     let keep_workspace = args.keep_workspace;
     let result = async {
         let manifest_path = dir.join(output::MANIFEST_FILE);
         output::write_json(&manifest_path, &manifest)?;
-        let context = Context {
+        let context = Arc::new(Context {
             trust: mirrored_trust(user_config_dir.as_deref(), &thread.project_root),
-            identity: CommitIdentity::from_host(&thread.source_toplevel),
+            guard: Arc::clone(&guard),
+            identity,
             thread,
             user_config_dir,
             budget: base.eval.budget.clone(),
@@ -362,9 +405,9 @@ pub async fn run_with_cleanup(
             inputs_guard,
             credentials,
             deps,
-        };
+        });
         let mut runs = Vec::new();
-        let preflight = preflight::check(&context, &configurations, &dir).await;
+        let preflight = preflight::check(&context, &configurations, &dir).await?;
         let preflight_path = dir.join(preflight::REPORT_FILE);
         output::write_json(&preflight_path, &preflight)?;
         if let Some(reason) = preflight.failure() {
@@ -429,8 +472,9 @@ pub async fn run_with_cleanup(
         })
     }
     .await;
-    if !keep_workspace {
-        on_cleanup(&dir, &guard.cleanup());
+    if !keep_workspace && !matches!(&result, Err(EvalError::Retirement(_))) {
+        let report = guard.cleanup_after().await;
+        on_cleanup(&dir, &report);
     }
     // Cleanup warnings must not hide the original evaluation result/error.
     result
@@ -652,7 +696,7 @@ fn because<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String
 }
 
 async fn replay_once(
-    context: &Context,
+    context: &Arc<Context>,
     overlay: Option<&toml::Value>,
     run_dir: &Path,
     nonce: &str,
@@ -660,12 +704,7 @@ async fn replay_once(
     index: u32,
 ) -> Result<Outcome, EvalError> {
     std::fs::create_dir_all(run_dir)?;
-    let prepared = workspace::prepare(
-        &context.thread.source_toplevel,
-        &context.thread.snapshot,
-        &run_dir.join("workspace"),
-        &context.identity,
-    );
+    let prepared = context.prepare_workspace(run_dir.join("workspace")).await;
     let workspace = match prepared {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -693,9 +732,9 @@ async fn replay_once(
     };
     let replay = match drive_in(context, overlay, &workspace, run_dir, nonce).await {
         Ok(replay) => replay,
-        Err(reason) => ReplayOutcome {
+        Err(error) => ReplayOutcome {
             status: Status::Failed,
-            reason,
+            reason: error.evidence()?,
             user_turns: 0,
             tokens: 0,
             tool_calls: 0,
@@ -708,10 +747,13 @@ async fn replay_once(
     // `drive_in` has dropped its runtime, bridge and storage, so the database has no
     // writer from here on, whatever the workspace work below takes.
     output::mark_database_closed(run_dir);
-    let finished = finish_in(context.deps.isolation, &workspace);
+    let finished = match context.finish_workspace(&workspace).await {
+        Ok(result) => Ok(result),
+        Err(error) => Err(error.evidence()?),
+    };
     let verification = match &context.verify {
         Some(command) if !driver::is_cancelled(context.deps.cancel.as_ref()) => {
-            Some(verify_in(context, &workspace.project_dir, command).await)
+            Some(verify_in(context, &workspace.project_dir, command).await?)
         }
         _ => None,
     };
@@ -723,7 +765,11 @@ async fn replay_once(
             result.pushed_refs,
         ),
         Err(error) => (
-            Status::Failed,
+            if driver::is_cancelled(context.deps.cancel.as_ref()) {
+                Status::Incomplete
+            } else {
+                Status::Failed
+            },
             format!(
                 "{}; the final workspace could not be read: {error}",
                 replay.reason
@@ -790,6 +836,38 @@ fn shell_environment() -> Vec<(String, String)> {
     vec![("CARGO_NET_OFFLINE".into(), "true".into())]
 }
 
+impl Context {
+    async fn finish_workspace(&self, workspace: &Workspace) -> Result<WorkspaceResult, PhaseError> {
+        #[cfg(not(windows))]
+        {
+            let workspace = workspace.clone();
+            let guard = self.guard.clone();
+            let isolation = self.deps.isolation;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                finish_in(isolation, &workspace)
+            })
+            .await
+            .map_err(because("workspace measurement task"))?
+            .map_err(PhaseError::Failed)
+        }
+        #[cfg(windows)]
+        {
+            let ledger = sandbox::SpawnLedger::new();
+            let owner = self.own_phase(ledger.clone(), None, None);
+            let (_keep, cancel) = tokio::sync::watch::channel(false);
+            let result = workspace
+                .measure(&ledger, self.deps.cancel.as_ref().unwrap_or(&cancel))
+                .await;
+            owner.finish().await.map_err(PhaseError::Retirement)?;
+            result
+                .map_err(because("workspace measurement"))
+                .map_err(PhaseError::Failed)
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceResult, String> {
     match isolation {
         Isolation::Production => {
@@ -808,159 +886,47 @@ fn finish_in(isolation: Isolation, workspace: &Workspace) -> Result<WorkspaceRes
 }
 
 /// Run the verification command under the sandbox the replay's tools used.
-async fn verify_in(context: &Context, project: &Path, command: &str) -> Verification {
-    let sandbox: Arc<dyn Sandbox> = match context.deps.isolation {
-        Isolation::Production => {
-            match runtime::build_sandbox(
-                &ExecutionPolicy::for_role(context.thread.role),
-                project.to_path_buf(),
-            ) {
-                Ok(sandbox) => sandbox,
-                Err(error) => {
-                    return Verification::unstarted(
-                        command,
-                        format!("verification sandbox: {error}"),
-                    );
-                }
-            }
-        }
-        Isolation::DirectUnchecked => Arc::new(DirectSandbox::new_unchecked()),
-    };
-    verify::run(
-        sandbox.as_ref(),
-        command,
-        project,
-        shell_environment(),
-        context.verify_timeout,
-        context.deps.cancel.as_ref(),
-    )
-    .await
-}
-
-/// Compose a fresh runtime for the prepared clone, drive the replay, and
-/// close the runtime before the run's database is flushed and released.
-async fn drive_in(
-    context: &Context,
-    overlay: Option<&toml::Value>,
-    workspace: &Workspace,
-    run_dir: &Path,
-    nonce: &str,
-) -> Result<ReplayOutcome, String> {
-    let project = workspace.project_dir.clone();
-    let role = context.thread.role;
-    let mut config = load_config(context.user_config_dir.as_deref(), Some(&project), overlay)
-        .map_err(because("configuration"))?;
-    config.tools.browser.enabled = false;
-    let bus = Arc::new(EventBus::new(BUS_CAPACITY));
-    let storage_config = storage::StorageConfig {
-        db_path: run_dir.join(output::DATABASE_FILE),
-        ..storage::StorageConfig::default()
-    };
-    let storage =
-        storage::Storage::open(storage_config.clone()).map_err(because("run database"))?;
-    let pricing = Arc::new(RwLock::new(UsagePricing::new(
-        config.providers.clone(),
-        context.deps.catalog.clone(),
-    )));
-    let mut bridge = OwnedStorageBridge::spawn(
-        Arc::clone(&bus),
-        storage,
-        |handle| StorageBridge::new(handle, "eval").with_usage_ledger(pricing),
-        BRIDGE_FLUSH_INTERVAL,
-    )
-    .map_err(because("run database"))?;
-    let outcome = {
-        let executor = match context.deps.isolation {
-            Isolation::Production => production_executor_with_config(
-                Arc::clone(&bus),
-                &ExecutionPolicy::for_role(role),
-                project.clone(),
-                &config,
-            )
-            .map_err(because("tool sandbox"))?,
+async fn verify_in(
+    context: &Arc<Context>,
+    project: &Path,
+    command: &str,
+) -> Result<Verification, EvalError> {
+    let ledger = sandbox::SpawnLedger::new();
+    let owner = context.own_phase(ledger.clone(), None, None);
+    let sandbox = {
+        let context = context.clone();
+        let ledger = ledger.clone();
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || match context.deps.isolation {
+            Isolation::Production => Context::isolated_tools(&project, &ledger),
             Isolation::DirectUnchecked => {
-                let executor = ToolExecutor::with_standard_tools_in(
-                    Arc::clone(&bus),
-                    Arc::new(DirectSandbox::new_unchecked()),
-                    Some(project.clone()),
-                )
-                .with_web_tools()
-                .map_err(because("web tools"))?;
-                executor.set_file_boundary(&sandbox::SandboxBoundary::new(project.clone()));
-                Arc::new(executor)
+                Ok(Arc::new(DirectSandbox::new_unchecked()) as Arc<dyn Sandbox>)
             }
-        };
-        let model_source = match &context.deps.models {
-            Some(models) => ModelSource::Fixed((models.agent)(&bus)),
-            None => ModelSource::Configured,
-        };
-        let runtime = compose_runtime(RuntimeComposition {
-            config: &config,
-            user_config_dir: context.user_config_dir.clone(),
-            model_catalog_dir: None,
-            bus: Arc::clone(&bus),
-            executor,
-            credential_store: Arc::clone(&context.credentials),
-            env: Arc::clone(&context.deps.env),
-            model_source,
-            workspace: None,
-        })
-        .map_err(because("model composition"))?
-        .runtime
-        .with_run_store(
-            RunStore::open(&storage_config, bridge.handle()).map_err(because("run database"))?,
-        );
-        let runtime = match context.deps.isolation {
-            Isolation::Production => runtime.with_sandbox_root(project.clone()),
-            Isolation::DirectUnchecked => runtime,
-        }
-        .with_thread_replay_web_fetch_review()
-        .with_shell_environment(shell_environment())
-        .with_system_prompt_preamble(format!("Run identifier: {nonce}"));
-        let runtime = if let Some(placement) = context
-            .deps
-            .replay_cpu_placement(&context.thread.project_root)
-        {
-            runtime.with_replay_shell_cpu(placement)
-        } else {
-            runtime
-        };
-        runtime
-            .set_project_root(project.clone())
-            .map_err(because("project root"))?;
-        runtime.set_project_trust(project.clone(), context.trust);
-        runtime.set_sandbox_escalation(config::EscalationApproval::Off, false);
-        runtime.set_web_tools_enabled(true);
-        let simulator =
-            UserSimulator::new(simulator_model(context, &bus)?, &context.thread.thread_id);
-        capture_base_context(&runtime, role, &project, run_dir).await;
-        driver::drive(Replay {
-            runtime: &runtime,
-            bus: &bus,
-            thread: &context.thread,
-            simulator: &simulator,
-            budget: &context.budget,
-            prices: Arc::new(PriceTable::new(
-                config.providers.clone(),
-                context.deps.catalog.clone(),
-            )),
-            chat: RunConfig {
-                conversation: true,
-                interactive: true,
-                keep_alive: true,
-                category: replay_category(role),
-                project_root: Some(project),
-                ..RunConfig::default()
-            },
-            cancel: context.deps.cancel.clone(),
         })
         .await
     };
-    if let Err(error) = bridge.flush() {
-        tracing::warn!(%error, "evaluation run database flush failed");
-    }
-    bridge.shutdown();
-    Ok(outcome)
+    let verification = match sandbox {
+        Ok(Ok(sandbox)) => {
+            verify::run_with_ledger(
+                sandbox.as_ref(),
+                command,
+                project,
+                shell_environment(),
+                context.verify_timeout,
+                context.deps.cancel.as_ref(),
+                Some(ledger),
+            )
+            .await
+        }
+        Ok(Err(error)) => {
+            Verification::unstarted(command, format!("verification sandbox: {error}"))
+        }
+        Err(error) => {
+            Verification::unstarted(command, format!("verification sandbox task: {error}"))
+        }
+    };
+    owner.finish().await.map_err(EvalError::Retirement)?;
+    Ok(verification)
 }
 
 /// Record the initial system and tools size this replay's own runtime composes,

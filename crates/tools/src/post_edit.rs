@@ -1,9 +1,9 @@
 //! 編集成功後に、設定済みの外部 comment-checker を sandbox 内で実行する。
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use config::CommentCheckerConfig;
-use sandbox::owned::{OwnedChild, OwnedCommand};
-use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use sandbox::exec::{ProcessLaunch, ProcessSpec};
+use sandbox::{Sandbox, SpawnLedger};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
@@ -132,6 +132,8 @@ pub trait PostEditHook: Send + Sync {
 pub struct CommentChecker {
     sandbox: Arc<dyn Sandbox>,
     program: PathBuf,
+    #[cfg(windows)]
+    forbidden: Arc<[PathBuf]>,
     timeout: Duration,
     prompt: String,
     unavailable_notified: AtomicBool,
@@ -158,7 +160,7 @@ impl CommentChecker {
             tracing::warn!("comment-checker disabled: cannot verify forbidden roots");
             return None;
         };
-        let program = if config.binary.contains('/') {
+        let program = if config.binary.contains(std::path::is_separator) {
             let program = executable_path(Path::new(&config.binary), &roots);
             if program.is_none() {
                 tracing::warn!(binary = %config.binary, "comment-checker explicit path is unavailable, forbidden, or not executable");
@@ -170,6 +172,8 @@ impl CommentChecker {
         Some(Self {
             sandbox,
             program,
+            #[cfg(windows)]
+            forbidden: roots.into(),
             timeout: Duration::from_millis(config.timeout_ms),
             prompt: config
                 .prompt
@@ -208,11 +212,25 @@ fn verified_roots(roots: &[PathBuf]) -> Option<Vec<PathBuf>> {
     Some(verified)
 }
 
+fn under_forbidden_root(path: &Path, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(root)
+    }
+    #[cfg(windows)]
+    {
+        // The root list includes both the supplied and canonical spelling.
+        // The deny check deliberately treats case variants as the same path.
+        path.components().count() >= root.components().count()
+            && windows_security::overlap(path, root).unwrap_or(true)
+    }
+}
+
 fn executable_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let normalized = normalized_absolute(path)?;
     if roots
         .iter()
-        .any(|root| path.starts_with(root) || normalized.starts_with(root))
+        .any(|root| under_forbidden_root(path, root) || under_forbidden_root(&normalized, root))
     {
         return None;
     }
@@ -220,16 +238,31 @@ fn executable_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     // project-controlled, even if its final symlink points back outside it.
     for ancestor in path.ancestors().skip(1) {
         let resolved = ancestor.canonicalize().ok()?;
-        if roots.iter().any(|root| resolved.starts_with(root)) {
+        if roots
+            .iter()
+            .any(|root| under_forbidden_root(&resolved, root))
+        {
             return None;
         }
     }
     let canonical = path.canonicalize().ok()?;
-    if roots.iter().any(|root| canonical.starts_with(root)) || canonical.to_str().is_none() {
+    if roots
+        .iter()
+        .any(|root| under_forbidden_root(&canonical, root))
+        || canonical.to_str().is_none()
+    {
         return None;
     }
-    let metadata = canonical.metadata().ok()?;
-    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(canonical)
+    #[cfg(windows)]
+    {
+        windows_security::validate_executable(&canonical).ok()?;
+        Some(canonical)
+    }
+    #[cfg(unix)]
+    {
+        let metadata = canonical.metadata().ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(canonical)
+    }
 }
 
 fn resolve_in_path(
@@ -243,7 +276,16 @@ fn resolve_in_path(
     }
     std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
-        .find_map(|dir| executable_path(&dir.join(binary), roots))
+        .find_map(|dir| {
+            let path = dir.join(binary);
+            #[cfg(windows)]
+            let path = if path.extension().is_none() {
+                path.with_extension("exe")
+            } else {
+                path
+            };
+            executable_path(&path, roots)
+        })
 }
 
 fn unavailable(reason: UnavailableReason, detail: impl ToString) -> PostEditOutcome {
@@ -345,11 +387,11 @@ fn payload(input: &PostEditInput) -> Result<Vec<u8>, PostEditOutcome> {
 
 // Only the supervisor owns the child. Dropping the tool future sends cancellation
 // instead of dropping a child without an asynchronous wait/reap.
-struct CancelOnDrop(Option<oneshot::Sender<()>>);
+struct CancelOnDrop(Option<watch::Sender<bool>>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(cancel) = self.0.take() {
-            let _ = cancel.send(());
+            let _ = cancel.send(true);
         }
     }
 }
@@ -405,14 +447,14 @@ async fn capture_stderr(mut reader: impl AsyncRead + Unpin) -> io::Result<Captur
 }
 
 async fn supervise(
-    command: OwnedCommand,
+    command: ProcessLaunch,
     ledger: Option<SpawnLedger>,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
-    mut cancel: oneshot::Receiver<()>,
+    mut cancel: watch::Receiver<bool>,
 ) -> PostEditOutcome {
     // Cancellation can arrive before this detached task first gets scheduled.
-    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
         return unavailable(UnavailableReason::Io, "checker cancelled before launch");
     }
     if tokio::time::Instant::now() >= deadline {
@@ -421,20 +463,24 @@ async fn supervise(
             "checker deadline elapsed before launch",
         );
     }
-    // Admission, launch and registration run together on a blocking thread, so
-    // the guard handshake never holds this async worker. The launch is awaited
-    // to its end (cancellation and the deadline are applied to the checker
-    // below, exactly as when the launch was inline), so the child is always
-    // owned here and reaped by `kill_and_wait`.
-    let spawned = OwnedChild::spawn_blocking(
-        ledger,
-        ChildKind::SandboxSession,
-        Some("comment-checker".to_owned()),
-        command,
-    )
-    .await;
+    // Always await the blocking owner through registration or retirement.
+    // The Windows stage copy and pre-resume checks share this same deadline
+    // and stop signal. Linux keeps the existing guard handshake.
+    let spawned = command.spawn_until(ledger, &cancel, deadline).await;
     let mut child = match spawned {
         Ok(child) => child,
+        Err(error)
+            if error.kind() == io::ErrorKind::TimedOut
+                && tokio::time::Instant::now() >= deadline =>
+        {
+            return unavailable(
+                UnavailableReason::Timeout,
+                "checker deadline elapsed during launch",
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && *cancel.borrow() => {
+            return unavailable(UnavailableReason::Io, "checker cancelled during launch");
+        }
         Err(error) => return unavailable(UnavailableReason::SpawnFailed, error),
     };
     let pipes = (child.take_stdin(), child.take_stdout(), child.take_stderr());
@@ -461,7 +507,8 @@ async fn supervise(
             Ok((status, stderr))
         };
         tokio::select! {
-            _ = &mut cancel => unavailable(UnavailableReason::Io, "checker cancelled"),
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => unavailable(UnavailableReason::Io, "checker cancelled"),
             result = tokio::time::timeout_at(deadline, completion) => match result {
                 Err(_) => unavailable(UnavailableReason::Timeout, "checker exceeded its configured deadline"),
                 Ok(Err(error)) => unavailable(UnavailableReason::Io, error),
@@ -504,29 +551,23 @@ impl PostEditHook for CommentChecker {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let wrapped = match self.sandbox.wrap(CommandSpec {
+        let command = match self.sandbox.prepare_process(ProcessSpec::CommentChecker {
             program: program.to_owned(),
-            args: vec!["check".into(), "--prompt".into(), self.prompt.clone()],
-            cwd: Some(cwd.to_path_buf()),
-            extra_env: Vec::new(),
+            prompt: self.prompt.clone(),
+            cwd: cwd.to_path_buf(),
+            #[cfg(windows)]
+            forbidden: self.forbidden.clone(),
         }) {
-            Ok(wrapped) => wrapped,
+            Ok(command) => command,
             Err(error) => return unavailable(UnavailableReason::Io, error),
         };
-        // The guard gives the checker its own session and process group, which
-        // it kills with any descendants.
-        let mut command = wrapped.to_owned_command();
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         let ledger = self
             .ledger
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let (cancel, cancelled) = oneshot::channel();
+        let (cancel, cancelled) = watch::channel(false);
         let mut cancellation = CancelOnDrop(Some(cancel));
         let (send, receive) = oneshot::channel();
         self.supervisors.send_modify(|active| *active += 1);
@@ -587,7 +628,7 @@ pub(crate) fn apply_unavailable(
         serde_json::json!({"outcome": "unavailable", "reason": reason, "detail": detail});
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn physical_window_checker_artifact() {
     use std::os::unix::fs::PermissionsExt;
@@ -1077,11 +1118,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn executable(path: &Path) {
         std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_search_finds_first_executable_and_skips_invalid_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1104,6 +1147,7 @@ mod tests {
         assert_eq!(resolve_in_path("checker", None, &[]), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_and_empty_path_entries_and_explicit_relative_paths_are_rejected() {
         let cwd = std::env::current_dir().unwrap();
@@ -1127,6 +1171,7 @@ mod tests {
         target_vendor = "apple",
         ignore = "APFS refuses file names that are not UTF-8"
     )]
+    #[cfg(unix)]
     fn path_search_supports_spaces_symlinks_and_non_utf8_path_entries() {
         use std::os::unix::ffi::OsStringExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1144,6 +1189,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_candidates_and_symlinks_in_either_direction_are_forbidden() {
         let dir = tempfile::tempdir().unwrap();

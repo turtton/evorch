@@ -23,7 +23,7 @@ impl FinalizationOwner for NoFinalization {
         &self,
         _: RestartCoordinator,
         _: RestartId,
-        _: Arc<CurrentElf>,
+        _: Arc<CurrentImage>,
         _: core_launcher::handoff::targets::CaptureCheckedTarget,
     ) -> AdminContinuation {
         panic!("inspection/listing must never finalize")
@@ -56,7 +56,7 @@ async fn only_current_and_local_ids_are_listed_without_paths_or_probes() {
     .unwrap();
     let core = RestartCoordinator::new(&boot);
     let epoch = InstanceEpoch(1);
-    let current = Arc::new(CurrentElf::record().unwrap());
+    let current = Arc::new(CurrentImage::record().unwrap());
     let targets = build(root, current).unwrap();
     let leaf = PublicRestartCoordinator::new(
         core.clone(),

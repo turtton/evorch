@@ -310,7 +310,10 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
 /// send a read or a write elsewhere.
 #[derive(Debug)]
 pub struct PinnedDir {
+    #[cfg(unix)]
     fd: rustix::fd::OwnedFd,
+    #[cfg(windows)]
+    fd: std::fs::File,
     path: PathBuf,
 }
 
@@ -320,7 +323,7 @@ fn is_plain(name: &str) -> bool {
 }
 
 fn plain(name: &str) -> io::Result<()> {
-    if is_plain(name) {
+    if is_plain(name) && (!cfg!(windows) || !name.contains(['\\', ':'])) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -330,12 +333,16 @@ fn plain(name: &str) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+
 impl PinnedDir {
     /// Open `path` itself, which is trusted and may be a link: the evaluation
     /// root.
     ///
     /// # Errors
     /// The directory cannot be opened.
+    #[cfg(unix)]
     pub fn open_root(path: &Path) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags};
         let fd = rustix::fs::open(
@@ -369,6 +376,7 @@ impl PinnedDir {
     ///
     /// # Errors
     /// `name` is not a plain name, or it is missing, not a directory or a link.
+    #[cfg(unix)]
     pub fn open_dir(&self, name: &str) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags};
         plain(name)?;
@@ -402,6 +410,7 @@ impl PinnedDir {
     ///
     /// # Errors
     /// As [`Self::open_dir`], or it cannot be made.
+    #[cfg(unix)]
     pub fn ensure_dir(&self, name: &str) -> io::Result<Self> {
         use rustix::fs::Mode;
         plain(name)?;
@@ -428,16 +437,21 @@ impl PinnedDir {
     /// `NotFound` when there is no such file; otherwise it is a link, not a
     /// regular file or unreadable.
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        use rustix::fs::{Mode, OFlags};
         use std::io::Read as _;
         plain(name)?;
-        let fd = rustix::fs::openat(
-            &self.fd,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let mut file = std::fs::File::from(fd);
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::openat(
+                &self.fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            std::fs::File::from(fd)
+        };
+        #[cfg(windows)]
+        let mut file = windows_security::relative::open_file(&self.fd, Path::new(name))?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -453,6 +467,7 @@ impl PinnedDir {
     ///
     /// # Errors
     /// The directory cannot be inspected.
+    #[cfg(unix)]
     pub fn is_regular_file(&self, name: &str) -> io::Result<bool> {
         plain(name)?;
         match rustix::fs::statat(&self.fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -470,6 +485,7 @@ impl PinnedDir {
     ///
     /// # Errors
     /// The file cannot be opened for another reason.
+    #[cfg(unix)]
     pub fn open_regular(&self, name: &str) -> io::Result<Option<std::fs::File>> {
         use rustix::fs::{Mode, OFlags};
         plain(name)?;
@@ -492,6 +508,7 @@ impl PinnedDir {
     ///
     /// # Errors
     /// The file cannot be written.
+    #[cfg(unix)]
     pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         use rustix::fs::{AtFlags, Mode, OFlags};
         use std::io::Write as _;
@@ -526,6 +543,7 @@ impl PinnedDir {
     /// # Errors
     /// `AlreadyExists` when `name` is taken (nothing is changed then); else as
     /// [`Self::write`].
+    #[cfg(unix)]
     pub fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         use rustix::fs::{AtFlags, Mode, OFlags};
         use std::io::Write as _;

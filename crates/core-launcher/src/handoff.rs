@@ -1,26 +1,27 @@
 //! Target probing and revalidation. No runtime/storage dependency, target
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
+pub use crate::diagnostics;
+#[cfg(target_os = "linux")]
+use core_instance::handoff::{elf_identity as image_identity, preflight_exec};
 use core_instance::{
     Instance,
-    handoff::{
-        BlockedShutdownSignals, HandoffRecord, elf_identity, preflight_exec, running_elf_identity,
-    },
+    handoff::{BlockedShutdownSignals, HandoffRecord, PreparedExec},
+    running_build_identity,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::{convert::Infallible, fs::File, io::Read, os::unix::fs::MetadataExt};
 use std::{
-    convert::Infallible,
-    ffi::OsString,
-    fs::File,
     future::Future,
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
-#[path = "handoff_diagnostics.rs"]
-pub mod diagnostics;
+#[cfg_attr(windows, path = "handoff/windows_probe.rs")]
 mod supervisor;
 #[path = "handoff_targets.rs"]
 pub mod targets;
@@ -64,6 +65,10 @@ pub struct HandoffDescription {
     pub platform: String,
     pub tool_catalog: String,
 }
+// Windows v3 explicitly supports measuring the live predecessor of a
+// different build. An older successor would refuse it only after capture.
+const DESCRIPTION_VERSION: u32 = if cfg!(windows) { 3 } else { 2 };
+
 impl HandoffDescription {
     /// Used by a self-description entry *before* all ordinary initialization.
     pub fn for_running(
@@ -75,7 +80,7 @@ impl HandoffDescription {
         tool_catalog: String,
     ) -> io::Result<Self> {
         Self::for_running_with_verified_identity(
-            running_elf_identity()?,
+            running_build_identity()?,
             handoff_format,
             restart_format,
             snapshot_format,
@@ -97,7 +102,7 @@ impl HandoffDescription {
         tool_catalog: String,
     ) -> io::Result<Self> {
         Ok(Self {
-            version: 2,
+            version: DESCRIPTION_VERSION,
             elf_path: std::env::current_exe()?,
             build_identity,
             handoff_format,
@@ -105,7 +110,7 @@ impl HandoffDescription {
             snapshot_format,
             schema,
             protocol,
-            platform: format!("linux-{}", std::env::consts::ARCH),
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             tool_catalog,
         })
     }
@@ -145,7 +150,7 @@ impl HandoffDescription {
         Ok(())
     }
     fn validate(&self) -> io::Result<()> {
-        if self.version != 2
+        if self.version != DESCRIPTION_VERSION
             || self.handoff_format == 0
             || self.restart_format == 0
             || self.snapshot_format == 0
@@ -161,8 +166,11 @@ impl HandoffDescription {
                 "invalid self-description",
             ));
         }
-        let elf = CoreBinary::explicit(&self.elf_path)?;
-        if elf_identity(&elf.0)? != self.build_identity {
+        Ok(())
+    }
+
+    fn require_measured_build(&self, actual: &str) -> io::Result<()> {
+        if actual != self.build_identity {
             return Err(changed());
         }
         Ok(())
@@ -196,6 +204,24 @@ impl ProbeLimits {
         Ok(self)
     }
 }
+#[cfg(windows)]
+fn image_identity(path: &Path) -> io::Result<String> {
+    let _pins = core_instance::handoff::pin_running_image(path)?;
+    running_build_identity()
+}
+
+// CurrentImage always identifies the actual mapped executable. A configured
+// copy of that build is handled separately by PinnedImage.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint(String);
+#[cfg(windows)]
+impl Fingerprint {
+    fn read(binary: &CoreBinary) -> io::Result<Self> {
+        image_identity(&binary.0).map(Self)
+    }
+}
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 struct Fingerprint {
     device: u64,
@@ -205,6 +231,7 @@ struct Fingerprint {
     ctime_nsec: i64,
     digest: String,
 }
+#[cfg(target_os = "linux")]
 impl Fingerprint {
     fn read(binary: &CoreBinary) -> io::Result<Self> {
         let mut file = File::open(&binary.0)?;
@@ -232,19 +259,24 @@ fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "handoff target changed")
 }
 
-/// ELF recorded at startup, not the wrapper used to start this process. A
+/// Executable recorded at startup, not the wrapper used to start this process. A
 /// replaced/deleted path never silently resolves to a different current build.
-pub struct CurrentElf {
+pub struct CurrentImage {
     path: PathBuf,
     fingerprint: Fingerprint,
 }
-impl CurrentElf {
+/// Compatibility name for the Linux entrypoint.
+#[cfg(target_os = "linux")]
+pub type CurrentElf = CurrentImage;
+impl CurrentImage {
     pub fn record() -> io::Result<Self> {
         let current = Self::record_path(&std::env::current_exe()?)?;
+        #[cfg(target_os = "linux")]
         let live = std::fs::metadata("/proc/self/exe")?;
+        #[cfg(target_os = "linux")]
         if current.fingerprint.device != live.dev()
             || current.fingerprint.inode != live.ino()
-            || format!("sha256:{}", current.fingerprint.digest) != running_elf_identity()?
+            || format!("sha256:{}", current.fingerprint.digest) != running_build_identity()?
         {
             return Err(changed());
         }
@@ -252,7 +284,8 @@ impl CurrentElf {
     }
     fn record_path(path: &Path) -> io::Result<Self> {
         let binary = CoreBinary::explicit(path)?;
-        elf_identity(&binary.0)?;
+        #[cfg(target_os = "linux")]
+        image_identity(&binary.0)?;
         Ok(Self {
             fingerprint: Fingerprint::read(&binary)?,
             path: binary.0,
@@ -271,6 +304,12 @@ impl CurrentElf {
 }
 
 fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()> {
+    // The Windows probe has pinned every ancestor of the executable,
+    // including the original output directory, before any canonicalization.
+    #[cfg(windows)]
+    let canonical = root.map(Path::canonicalize).transpose()?;
+    #[cfg(windows)]
+    let root = canonical.as_deref();
     if root.is_some_and(|root| binary.0 == root || !binary.0.starts_with(root)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -280,14 +319,40 @@ fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()>
     Ok(())
 }
 
+/// Only trusted preflight of a named local target can construct the
+/// configured variant. Preserve that source across the capture-time reprobe.
+#[derive(Clone)]
+enum Source {
+    Direct,
+    #[cfg(windows)]
+    Configured(String),
+    Resolved {
+        root: PathBuf,
+        #[cfg(windows)]
+        id: String,
+    },
+}
+impl Source {
+    fn output(&self) -> Option<&Path> {
+        match self {
+            Self::Resolved { root, .. } => Some(root),
+            _ => None,
+        }
+    }
+}
+
 /// A probe observation, not an exec authorization. 4b must compare compatibility
 /// and re-probe at the final reversible point, then perform durable readback.
 pub struct HandoffTarget {
     requested: PathBuf,
-    output_root: Option<PathBuf>,
+    source: Source,
     binary: CoreBinary,
+    #[cfg(target_os = "linux")]
     entry: Fingerprint,
+    #[cfg(target_os = "linux")]
     elf: Fingerprint,
+    #[cfg(windows)]
+    image: core_instance::handoff::PinnedImage,
     description: HandoffDescription,
 }
 impl HandoffTarget {
@@ -299,31 +364,74 @@ impl HandoffTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
-        Self::probe_within(path, None, limits, cancel).await
+        Self::probe_within(path, Source::Direct, limits, cancel).await
     }
-    pub(super) async fn probe_within(
+    /// Run only a trusted, locally configured update's Core. A full update
+    /// can change the protocol and snapshot format, so it does not impose
+    /// the additional compatibility checks of an in-place Core handoff.
+    pub async fn probe_update(
+        output: &crate::update_paths::Output,
+        target_id: &str,
+        limits: ProbeLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let source = Source::Resolved {
+            id: target_id.to_owned(),
+            root: output.root.clone(),
+        };
+        // A Linux launcher can wrap an ELF in a different Nix store path.
+        #[cfg(target_os = "linux")]
+        let source = {
+            let _ = target_id;
+            Source::Direct
+        };
+        Self::probe_within(&output.core.path, source, limits, cancel).await
+    }
+    async fn probe_within(
         path: &Path,
-        output_root: Option<&Path>,
+        source: Source,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
         let limits = limits.validate()?;
+        #[cfg(target_os = "linux")]
         preflight_exec()?;
+        #[cfg(windows)]
+        let (output, image) = supervisor::probe(path, source.clone(), limits, cancel).await?;
+        let output_root = source.output();
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
+        #[cfg(target_os = "linux")]
         let entry = Fingerprint::read(&binary)?;
+        #[cfg(target_os = "linux")]
         let output = supervisor::probe(&binary.0, limits, cancel).await?;
         let description: HandoffDescription = serde_json::from_slice(&output)?;
         description.validate()?;
+        #[cfg(windows)]
+        windows_security::installation::same_name(image.path(), &description.elf_path)?;
         let elf = CoreBinary::explicit(&description.elf_path)?;
         check_containment(&elf, output_root)?;
-        let elf = Fingerprint::read(&elf)?;
+        #[cfg(target_os = "linux")]
+        let elf = {
+            description.require_measured_build(&image_identity(&elf.0)?)?;
+            Fingerprint::read(&elf)?
+        };
+        #[cfg(windows)]
+        {
+            description.require_measured_build(image.build())?;
+            image.revalidate(&description.elf_path)?;
+        }
         let target = Self {
             requested: path.to_owned(),
-            output_root: output_root.map(Path::to_owned),
+            source,
             binary,
+            #[cfg(target_os = "linux")]
             entry,
+            #[cfg(target_os = "linux")]
             elf,
+            #[cfg(windows)]
+            image,
             description,
         };
         target.revalidate()?;
@@ -347,10 +455,14 @@ impl HandoffTarget {
         cancel: impl Future<Output = ()>,
     ) -> io::Result<()> {
         self.revalidate()?;
-        let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
-            .await?;
-        if next.description != self.description || next.entry != self.entry || next.elf != self.elf
-        {
+        let next = Self::probe_within(&self.requested, self.source.clone(), limits, cancel).await?;
+        if next.description != self.description {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        next.image.revalidate(self.image.path())?;
+        #[cfg(target_os = "linux")]
+        if next.entry != self.entry || next.elf != self.elf {
             return Err(changed());
         }
         Ok(())
@@ -358,19 +470,44 @@ impl HandoffTarget {
     pub fn revalidate(&self) -> io::Result<()> {
         let binary = CoreBinary::explicit(&self.requested)?;
         let elf = CoreBinary::explicit(&self.description.elf_path)?;
-        check_containment(&binary, self.output_root.as_deref())?;
-        check_containment(&elf, self.output_root.as_deref())?;
-        if binary.0 != self.binary.0
-            || Fingerprint::read(&binary)? != self.entry
-            || Fingerprint::read(&elf)? != self.elf
+        check_containment(&binary, self.source.output())?;
+        check_containment(&elf, self.source.output())?;
+        if binary.0 != self.binary.0 {
+            return Err(changed());
+        }
+        #[cfg(windows)]
         {
+            self.image.revalidate(&binary.0)?;
+            self.image.revalidate(&elf.0)?;
+        }
+        #[cfg(target_os = "linux")]
+        if Fingerprint::read(&binary)? != self.entry || Fingerprint::read(&elf)? != self.elf {
             return Err(changed());
         }
         Ok(())
     }
+    /// Retain the exact validated target across the platform's final
+    /// preparation. No new target selection is allowed under the exit fence.
+    pub fn prepare_exec<'a>(
+        &self,
+        instance: &'a Instance,
+        signals: &'a BlockedShutdownSignals,
+        args: &[OsString],
+        record: HandoffRecord,
+    ) -> io::Result<PreparedExec<'a>> {
+        if record.successor_build != self.description.build_identity {
+            return Err(changed());
+        }
+        #[cfg(target_os = "linux")]
+        return instance.prepare_exec_handoff(signals, self.canonical_entrypoint(), args, record);
+        #[cfg(windows)]
+        instance.prepare_pinned_handoff(signals, &self.image, args, record)
+    }
+
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is
     /// FailedClosed; retain Instance, never acquire again or retry automatically.
+    #[cfg(target_os = "linux")]
     pub unsafe fn exec(
         &self,
         instance: &Instance,
@@ -386,7 +523,7 @@ impl HandoffTarget {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs;
@@ -402,7 +539,7 @@ mod tests {
         let p = dir.path().join("elf");
         fs::copy(std::env::current_exe().unwrap(), &p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
-        let current = CurrentElf::record_path(&p).unwrap();
+        let current = CurrentImage::record_path(&p).unwrap();
         let replacement = dir.path().join("replacement");
         fs::copy(&p, &replacement).unwrap();
         fs::rename(replacement, &p).unwrap();
@@ -507,4 +644,27 @@ mod tests {
         assert_eq!(ProtocolMismatch::of(&error), None);
         assert_eq!(ProtocolMismatch::of(&io::Error::other("unrelated")), None);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_old_windows_descriptor_or_a_different_measurement_is_ineligible() {
+    let mut description = HandoffDescription::for_running_with_verified_identity(
+        "measured".into(),
+        1,
+        2,
+        3,
+        SchemaRange {
+            minimum: 1,
+            maximum: 2,
+        },
+        4,
+        "catalog".into(),
+    )
+    .unwrap();
+    description.validate().unwrap();
+    description.require_measured_build("measured").unwrap();
+    assert!(description.require_measured_build("other").is_err());
+    description.version = 2;
+    assert!(description.validate().is_err());
 }

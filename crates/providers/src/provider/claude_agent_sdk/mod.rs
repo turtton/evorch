@@ -4,7 +4,20 @@
 //! configuration reaches it: either the offline loopback mock, or a dedicated profile's
 //! credential store with the official destinations (and no way to name another).
 
+#[cfg(windows)]
+use event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE as NO_ISOLATION;
+
+// A caller may construct the client without routing's platform checks.
+// Refuse before touching its bundle, managed profile or resident session.
+fn require_isolation() -> Result<(), &'static str> {
+    #[cfg(windows)]
+    return Err(NO_ISOLATION);
+    #[cfg(not(windows))]
+    Ok(())
+}
+
 mod auth;
+#[cfg(unix)]
 mod auth_store;
 mod auxiliary;
 mod billing;
@@ -20,6 +33,7 @@ mod managed;
 pub mod measure;
 mod protocol;
 mod rejection;
+#[cfg(unix)]
 mod relay_area;
 mod resident;
 mod session;

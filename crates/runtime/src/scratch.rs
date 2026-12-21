@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -24,6 +23,20 @@ mod conditional_reset;
 pub(crate) mod usage;
 pub(crate) use conditional_reset::GraphDisposalKey;
 #[cfg(test)]
+fn assert_private_directory(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+    #[cfg(windows)]
+    windows_security::open_private(path).unwrap();
+}
+
+#[cfg(test)]
 mod planner_tests;
 #[cfg(test)]
 #[path = "scratch/publication_tests.rs"]
@@ -31,12 +44,27 @@ pub(crate) mod publication_tests;
 
 const NOTE_PREFIX: &str = "Temporary files (evorch): ";
 
+/// Windows file tools use a host path. The isolated shell only gets the
+/// separate directory created for its job.
+pub(crate) const FILE_SCRATCH: &str = if cfg!(windows) {
+    "the scratch directory"
+} else {
+    "$TMPDIR"
+};
+
+const WINDOWS_SHELL_SCRATCH: &str = "Isolated shell jobs cannot access the file tools' scratch directory. Each job has its own %EVORCH_SCRATCH%. Files there are discarded when the job ends.";
+
 /// The thread scratch note. Its wording is fixed per platform: on macOS the
 /// Seatbelt sandbox cannot remap paths (ADR 0052), so the shell's `~` is
 /// `$TMPDIR/home`, `/tmp` cannot be written, and a new owner moves the
 /// directory to a new path.
 pub(crate) fn scratch_note(dir: &Path) -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        format!(
+            "{NOTE_PREFIX}The scratch directory for file tools is {}. Use this absolute path to share files between runs in this thread. Choose distinct names for parallel runs. Temporary files may be cleared on restart or cleanup. {WINDOWS_SHELL_SCRATCH}",
+            dir.display()
+        )
+    } else if cfg!(target_os = "macos") {
         format!(
             "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. In the sandboxed shell `~` is $TMPDIR/home and `/tmp` cannot be written, while the file tools see the real `~` and `/tmp`, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. When evorch restarts or another process takes over the thread, the directory moves to a new path, the files kept are copied there, and you are told the new path.",
             dir.display()
@@ -52,6 +80,12 @@ pub(crate) fn scratch_note(dir: &Path) -> String {
 /// The note of a Planner that has its own scratch (see [`crate::RunConfig::planner_scratch`]).
 /// It states the whole boundary once; nothing else tells the run about it.
 pub(crate) fn dedicated_scratch_note(dir: &Path) -> String {
+    if cfg!(windows) {
+        return format!(
+            "{NOTE_PREFIX}The private scratch directory for this run's file tools is {}. Use this absolute path. File tools can write only here. The project and allowed directories are read-only. All tools must stay isolated. Requests for network or unsandboxed access, including reads, are refused without review. Files here are temporary. {WINDOWS_SHELL_SCRATCH}",
+            dir.display()
+        );
+    }
     let tmp = if cfg!(target_os = "macos") {
         "`/tmp` in the shell cannot be written"
     } else {
@@ -193,25 +227,25 @@ struct State {
 }
 
 impl ThreadScratch {
-    /// Directories under `/var/tmp/evo-<uid>-<first 8 digits of the ownership root's
-    /// digest>`, shared by every process using that ownership root. The parent also
-    /// records the full digest, so a root whose short prefix collides is refused
-    /// instead of sharing (and sweeping) the other root's directories.
+    /// Private directories below the platform's scratch base. Each parent
+    /// name incorporates the user and the first eight digits of the ownership
+    /// root's digest. The full digest prevents a colliding root from sharing
+    /// or sweeping another root's directories.
     ///
     /// # Errors
     /// Propagates [`ScratchRoot::fixed`] failures.
     pub fn for_ownership_root(ownership_root: &Path) -> io::Result<Self> {
-        Self::for_ownership_root_in(Path::new("/var/tmp"), ownership_root)
+        Self::for_ownership_root_in(&sandbox::scratch::base(), ownership_root)
     }
 
-    /// [`Self::for_ownership_root`] with both parents under `base` instead of `/var/tmp`,
+    /// [`Self::for_ownership_root`] with both parents under a custom `base`,
     /// so a test can keep them inside its temporary directory.
     ///
     /// # Errors
     /// Propagates [`ScratchRoot::fixed_for_owner_in`] failures.
     pub fn for_ownership_root_in(base: &Path, ownership_root: &Path) -> io::Result<Self> {
         let canonical = ownership_root.canonicalize()?;
-        let digest = hex_digest(canonical.as_os_str().as_bytes());
+        let digest = hex_digest(canonical.as_os_str().as_encoded_bytes());
         // Attachments use the complete ownership identity, not the scratch
         // parent's short hash (whose collision guard belongs only to scratch).
         Ok(Self::new(
@@ -789,7 +823,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert!(ThreadScratch::for_ownership_root(&temp.path().join("missing")).is_err());
         let loop_path = temp.path().join("loop");
-        std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+        test_support::files::symlink_dir(&loop_path, &loop_path).unwrap();
         assert!(ThreadScratch::for_ownership_root(&loop_path).is_err());
     }
 
@@ -883,11 +917,15 @@ mod tests {
                 .unwrap()
                 .parent()
         );
+        #[cfg(unix)]
         let uid = std::fs::metadata(first.path()).map(|meta| {
             use std::os::unix::fs::MetadataExt;
             meta.uid()
         });
         let name = a.parent().file_name().unwrap().to_str().unwrap().to_owned();
+        #[cfg(windows)]
+        let scope = name.strip_prefix("evo-user-").unwrap();
+        #[cfg(unix)]
         let scope = name
             .strip_prefix(&format!("evo-{}-", uid.unwrap()))
             .unwrap();
@@ -898,6 +936,7 @@ mod tests {
     // Given: a real thread's scratch under a fixed parent / When: a socket is bound in a
     // temporary directory below it, as tools do under $TMPDIR / Then: the path fits
     // sun_path and the bind succeeds
+    #[cfg(unix)]
     #[test]
     fn a_socket_in_a_temporary_directory_below_the_scratch_binds() {
         use std::os::unix::net::UnixListener;
@@ -941,19 +980,11 @@ mod tests {
     // releases it / Then: reset empties it, release deletes it, and the parent is 0700
     #[test]
     fn reset_empties_and_release_deletes_the_thread_directory() {
-        use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let scratch = ThreadScratch::at(base.path().join("scratch"));
         let key = ScratchKey::Thread("thread".into());
         let dir = scratch.prepare(&key).unwrap();
-        assert_eq!(
-            std::fs::metadata(scratch.parent())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        assert_private_directory(scratch.parent());
         std::fs::write(dir.join("file"), "old").unwrap();
         scratch.prepare(&key).unwrap();
         scratch.reset_thread("thread");
@@ -986,7 +1017,7 @@ mod tests {
         std::fs::write(plain.join("file"), "x").unwrap();
         std::fs::create_dir_all(plain.join("deep/er")).unwrap();
         std::fs::write(plain.join("deep/er/leaf"), "x").unwrap();
-        std::os::unix::fs::symlink(&outside, plain.join("link-out")).unwrap();
+        test_support::files::symlink_dir(&outside, plain.join("link-out")).unwrap();
 
         assert!(scratch.thread_dir_exists("gone").unwrap());
         let first = scratch.remove_thread("gone", usize::MAX).unwrap();
@@ -1064,7 +1095,6 @@ mod tests {
     // complete; once the obstacle is gone the same call finishes the job.
     #[test]
     fn remove_thread_reports_a_failed_unlink_and_retries_to_completion() {
-        use std::os::unix::fs::PermissionsExt;
         let base = tempfile::tempdir().unwrap();
         let scratch = ThreadScratch::at(base.path().join("scratch"));
         let dir = scratch
@@ -1073,20 +1103,18 @@ mod tests {
         let locked = dir.join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::write(locked.join("file"), "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let writable_anyway = std::fs::write(locked.join("probe"), "x").is_ok();
-        if writable_anyway {
-            // Running with privileges that ignore permissions: the obstacle cannot be built.
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(guard) = test_support::files::deny_unlink(&locked.join("file")) else {
             return;
-        }
-
+        };
         let error = scratch.remove_thread("stuck", usize::MAX).unwrap_err();
+        #[cfg(unix)]
         assert_eq!(error.error.kind(), io::ErrorKind::PermissionDenied);
+        #[cfg(windows)]
+        assert_eq!(error.error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
         assert!(error.to_string().contains("locked"), "{error}");
         assert!(dir.exists(), "a failed deletion leaves the directory");
 
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert!(scratch.remove_thread("stuck", usize::MAX).unwrap().complete);
         assert!(!dir.exists());
     }
@@ -1127,6 +1155,61 @@ mod tests {
         assert!(live.exists() && run.exists() && dead.exists());
         scratch.sweep(&threads, false);
         assert!(live.exists() && !run.exists() && !dead.exists());
+    }
+
+    // Given the old Unix instructions saved on Windows, restoring keeps the
+    // original messages and appends the correct paths once before the next call.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_scratch_is_distinct_from_each_shell_job() {
+        let dir = PathBuf::from(r"C:\Users\example\AppData\Local\作業 資料\thread");
+        for dedicated in [false, true] {
+            let mut binding = RunScratch::new(dir.clone(), false);
+            binding.dedicated = dedicated;
+            let note = binding.note();
+            assert!(note.contains(dir.to_str().unwrap()));
+            assert!(note.contains("%EVORCH_SCRATCH%"));
+            assert!(note.contains("discarded when the job ends"));
+            assert!(!note.contains("$TMPDIR") && !note.contains("/tmp"));
+            assert_eq!(note.contains("share files between runs"), !dedicated);
+            assert_eq!(note.contains("refused without review"), dedicated);
+
+            let mut context = AgentContext::new(RunId::new(1), agents::Role::Worker);
+            context.push_system(&format!("{NOTE_PREFIX}$TMPDIR is {}.", dir.display()));
+            let original = context.messages.clone();
+            binding.attach(&mut context, true);
+            assert_eq!(context.messages, original);
+            assert_eq!(
+                binding.take_pending().unwrap(),
+                format!("[runtime temporary files] {note}")
+            );
+            assert!(binding.take_pending().is_none());
+            let mut current = AgentContext::new(RunId::new(2), agents::Role::Worker);
+            binding.attach(&mut current, false);
+            assert!(has_current_note(&current, &note));
+            binding.attach(&mut current, true);
+            assert!(binding.take_pending().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_paths_refer_to_the_file_scratch_directory() {
+        for (spec, field) in [
+            (crate::artifacts::render_spec("render_artifact"), "path"),
+            (
+                crate::image_generation::spec("generate_image"),
+                "output_path",
+            ),
+        ] {
+            let field_hint = spec.input_schema["properties"][field]["description"]
+                .as_str()
+                .unwrap();
+            for text in [field_hint, &spec.description] {
+                assert!(text.contains("the scratch directory"), "{text}");
+                assert!(!text.contains("$TMPDIR") && !text.contains("%EVORCH_SCRATCH%"));
+            }
+        }
     }
 
     // Given: new and restored contexts / When: attaching a scratch / Then: new runs get a

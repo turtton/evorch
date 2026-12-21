@@ -4,7 +4,6 @@
 use sandbox::attachments::AttachmentRoot;
 use sandbox::scratch::ScratchRoot;
 use sha2::{Digest, Sha256};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use workbench_host::archive_grace::ArchiveGrace;
@@ -111,7 +110,10 @@ impl World {
         // Same identity-marked root `ThreadScratch::for_ownership_root` builds, so
         // the owner treats the parent as its own.
         let canonical = self.sockets.path().canonicalize().unwrap();
-        let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
         let prepared =
             ScratchRoot::fixed_for_owner_in(self.sockets.path(), &digest[..8], &digest, &canonical)
                 .unwrap()
@@ -243,7 +245,7 @@ fn the_checker_answers_from_the_resolved_family_state() {
 
 #[test]
 fn collection_never_touches_attachments() {
-    use rustix::fs::OFlags;
+    use sandbox::attachments::OFlags;
     use std::io::Write;
     let w = world();
     w.save(vec![record("t", None)], &["t"]);

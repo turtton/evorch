@@ -1,17 +1,17 @@
 //! Local allowlist composition; target validation remains exclusively in #710.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use crate::restart::public::{LocalTargets, Requirements};
-#[cfg(target_os = "linux")]
-use core_launcher::handoff::{CurrentElf, ProbeLimits};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+use core_launcher::handoff::{CurrentImage, ProbeLimits};
+#[cfg(any(target_os = "linux", windows))]
 use std::{path::PathBuf, sync::Arc};
 
-/// The caller shares the recorded current ELF with finalization. No wire field
+/// The caller shares the verified running image with finalization. No wire field
 /// supplies a directory, target path, argv, environment or probe limits.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn build(
     directory: PathBuf,
-    current: Arc<CurrentElf>,
+    current: Arc<CurrentImage>,
 ) -> Result<Arc<LocalTargets>, workbench_host::bootstrap::BootstrapError> {
     let description = crate::handoff_description::describe()?;
     Ok(Arc::new(LocalTargets::new(

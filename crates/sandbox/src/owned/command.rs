@@ -41,6 +41,7 @@ pub struct OwnedCommand {
     #[cfg(target_os = "linux")]
     cpu: Option<crate::cpu_budget::linux::Placement>,
     stdio: [Option<Stdio>; 3],
+    #[cfg(unix)]
     /// See [`OwnedCommand::inherit_fds`].
     fds: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
@@ -56,9 +57,11 @@ impl OwnedCommand {
             #[cfg(target_os = "linux")]
             cpu: None,
             stdio: [None, None, None],
+            #[cfg(unix)]
             fds: Vec::new(),
         }
     }
+    #[cfg(unix)]
     /// Descriptors the target inherits as 3, 4, ... in this order, and no
     /// others. Only the guarded Linux launch supports them; elsewhere a launch
     /// with any is refused.
@@ -103,6 +106,17 @@ impl OwnedCommand {
     {
         for (key, value) in env {
             self.env(key, value);
+        }
+        self
+    }
+    /// Clear inherited Git settings before supplying the caller's explicit
+    /// overrides. A project reader, snapshot or replay must not inherit a
+    /// Git directory or index selected for an unrelated parent process.
+    pub fn remove_inherited_git_environment(&mut self) -> &mut Self {
+        for (name, _) in std::env::vars_os() {
+            if crate::exec::environment::key_starts_with(&name, "GIT_") {
+                self.env_remove(name);
+            }
         }
         self
     }
@@ -357,7 +371,12 @@ impl OwnedCommand {
         }
         result
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    pub(super) fn pty(&self) -> std::io::Result<(&Command, bool)> {
+        self.check_nul()?;
+        Ok((&self.command, self.inherit_env))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn check_no_fds(&self) -> std::io::Result<()> {
         if self.fds.is_empty() {
             Ok(())
@@ -368,7 +387,7 @@ impl OwnedCommand {
             ))
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {
         self.check_nul()?;
         self.check_no_fds()?;
@@ -396,6 +415,7 @@ impl OwnedCommand {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn raw(&mut self) -> std::io::Result<Command> {
         self.check_nul()?;
+        #[cfg(unix)]
         self.check_no_fds()?;
         let mut command = Command::new(self.command.get_program());
         command.args(self.command.get_args());
@@ -412,6 +432,7 @@ impl OwnedCommand {
         leading: &[&OsStr],
     ) -> std::io::Result<Command> {
         self.check_nul()?;
+        self.check_no_fds()?;
         let mut command = Command::new(program);
         command
             .args(leading)
@@ -473,6 +494,60 @@ impl OwnedCommand {
 }
 
 fn has_nul(value: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    value.as_bytes().contains(&0)
+    value.as_encoded_bytes().contains(&0)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn git_environment_is_removed_before_explicit_overrides() {
+    const STEP: &str = "EVORCH_TEST_GIT_ENV_STEP";
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--exact",
+        "owned::command::git_environment_is_removed_before_explicit_overrides",
+        "--nocapture",
+    ];
+    let output = match std::env::var(STEP).as_deref() {
+        Ok("launch") => {
+            assert_eq!(std::env::var("GIT_INDEX_FILE").unwrap(), "stale");
+            let mut cmd = OwnedCommand::new(&exe);
+            cmd.args(args)
+                .remove_inherited_git_environment()
+                .env(STEP, "verify")
+                .env("GIT_DIR", "chosen")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd.raw().unwrap().output().unwrap()
+        }
+        Ok("verify") => {
+            assert!(std::env::var_os("GIT_INDEX_FILE").is_none());
+            assert_eq!(std::env::var("GIT_DIR").unwrap(), "chosen");
+            assert_eq!(std::env::var("GITFIXTURE").unwrap(), "preserved");
+            return;
+        }
+        _ => Command::new(exe)
+            .args(args)
+            .env(STEP, "launch")
+            .env("git_Dir", "stale")
+            .env("Git_Index_File", "stale")
+            .env("GITFIXTURE", "preserved")
+            .output()
+            .unwrap(),
+    };
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_launcher_cannot_silently_drop_inherited_descriptors() {
+    let mut command = OwnedCommand::new("/usr/bin/true");
+    command.inherit_fds([std::sync::Arc::new(
+        std::fs::File::open("/dev/null").unwrap().into(),
+    )]);
+    let error = command.raw_through(Path::new("/unused"), &[]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
 }

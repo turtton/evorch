@@ -75,7 +75,7 @@ impl RestartCoordinator {
         for n in 0..OBSERVATION_ATTEMPTS {
             match self.observe_and_begin(id, deadline).await? {
                 Observed::Again => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     {
                         let source = self.0.state.lock().unwrap().recipe_source.clone();
                         if let Some(source) = source {
@@ -130,13 +130,13 @@ impl RestartCoordinator {
             }
             state.recipes.clone()
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let source = self.0.state.lock().unwrap().recipe_source.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut binding_observation = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut recipe_observation = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(expected) = &source {
             if !expected.bindings.is_current() {
                 return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
@@ -219,7 +219,7 @@ impl RestartCoordinator {
                 if let Some(hook) = hook {
                     hook(id);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if let Some(observation) = recipe_observation {
                     return runtime.prepare_restart_quiesce_observed(&recipes, observation);
                 }
@@ -229,7 +229,7 @@ impl RestartCoordinator {
             .map_err(|e| RuntimeError::Model {
                 reason: e.to_string(),
             })?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if source.is_some() {
                 match &result {
                     Err(RuntimeError::RestartObservationChanged) => return Ok(Observed::Again),
@@ -241,7 +241,7 @@ impl RestartCoordinator {
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let ledger_fence = if let Some(source) = &source {
             match source.source.verify_ledgers(source.ledgers.clone()).await {
                 Ok(public::LedgerVerification::Current(fence)) => fence,
@@ -269,9 +269,9 @@ impl RestartCoordinator {
         } else {
             None
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let ledger_fence = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if ledger_fence.is_none() && source.as_ref().is_some_and(|p| !p.ledgers.is_empty()) {
             return Ok(Observed::Again);
         }
@@ -292,7 +292,7 @@ impl RestartCoordinator {
             } else {
                 self.0.runtime.begin_restart_quiesce()
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if source.is_some() {
                 match &attempt {
                     Err(RuntimeError::RestartObservationChanged) => return Ok(Observed::Again),
@@ -309,7 +309,7 @@ impl RestartCoordinator {
             self.publish(&mut state, RestartPhase::Requested);
             Ok(Observed::Begun(attempt))
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(bindings) = binding_observation {
             // Runtime's existing registration exclusion covers new live members;
             // this guard independently excludes host binding publication.
@@ -319,7 +319,7 @@ impl RestartCoordinator {
         begin()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     async fn observe_ledger_cause(
         &self,
         expected: &public::RecipeSourceProof,
@@ -383,7 +383,7 @@ impl RestartCoordinator {
 }
 
 /// Same runs with the same policy, goal and lane; descriptors may differ.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> bool {
     let stripped = |recipes: &public::Recipes| {
         let mut recipes = recipes.clone();
@@ -396,7 +396,7 @@ pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> b
     left.is_some() && left == stripped(right)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn observation_failure(error: &RuntimeError) -> Observed {
     match error {
         RuntimeError::RestartLedgerChanged => Observed::Again,

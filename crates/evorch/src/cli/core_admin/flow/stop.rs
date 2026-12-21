@@ -2,6 +2,7 @@ use super::*;
 use workbench_protocol::namespaces::lifecycle::restart::{
     RequestCleanStop, StopFact, StopTerminal,
 };
+use workbench_protocol::wire::InstanceEpoch;
 
 const OBSERVE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -9,9 +10,7 @@ impl Flow<'_> {
     pub(super) async fn stop(&mut self, client: &WorkbenchClient, yes: bool) -> u8 {
         let admin = RestartAdmin::new(client);
         if !admin.offers_restart() {
-            self.warn(
-                "This core does not offer clean-stop management; send SIGTERM or SIGINT yourself.",
-            );
+            self.warn("This core does not offer clean-stop management.");
             return exit::FAILURE;
         }
         let epoch = tokio::select! {
@@ -273,8 +272,10 @@ mod tests {
         );
         let client = client.unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let target =
-            ConnectTarget::new(core_instance::ConfigIdentity::new(temp.path()).unwrap()).unwrap();
+        let target = ConnectTarget::new(
+            core_instance::ConfigIdentity::new(&temp.path().join("config")).unwrap(),
+        )
+        .unwrap();
         let (interrupt, interrupted) = tokio::sync::oneshot::channel();
         let mut interrupted = std::pin::pin!(async {
             let _ = interrupted.await;

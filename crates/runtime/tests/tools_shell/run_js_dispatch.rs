@@ -5,6 +5,7 @@
 //! The worker is a `sh` script that speaks the JSON Lines protocol, so the tests
 //! need neither the evorch binary nor bubblewrap.
 
+#[cfg(unix)]
 use crate::paused_process_clock;
 use crate::support;
 
@@ -473,6 +474,7 @@ read -r reply
     assert_eq!(detail["run_js"]["limit_hit"], "tool_calls");
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_call_leaves_no_worker_process() {
     let _clock = paused_process_clock::hold();
@@ -963,6 +965,7 @@ exec sleep 600"#;
 }
 
 /// Every call that started must have exactly one terminal event.
+#[cfg(unix)]
 fn open_tool_calls(events: &[Event]) -> Vec<String> {
     let mut open: Vec<String> = Vec::new();
     for event in events {
@@ -993,6 +996,7 @@ fn completed<'a>(events: &'a [Event], call: &str) -> Option<(&'a Option<String>,
     })
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_command_cut_off_with_the_program_is_closed_and_reported_to_the_model() {
     let directory = tempfile::tempdir().unwrap();

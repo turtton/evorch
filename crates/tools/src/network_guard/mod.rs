@@ -14,6 +14,8 @@ mod error;
 mod https;
 mod ip_policy;
 pub mod mcp;
+#[cfg(any(windows, test))]
+pub(crate) mod public;
 mod size;
 pub mod stream;
 
@@ -182,6 +184,19 @@ impl NetworkGuard {
             .collect())
     }
 
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = Client::builder()
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .danger_accept_invalid_certs(false)
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.request_timeout);
+        if let Some(certificate) = self.root_certificate.clone() {
+            builder = builder.add_root_certificate(certificate);
+        }
+        builder
+    }
+
     async fn guarded_request(
         &self,
         url: &str,
@@ -191,17 +206,7 @@ impl NetworkGuard {
         let adapter = Arc::new(ReqwestPinningResolver {
             resolver: pinning.clone(),
         });
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .dns_resolver(adapter)
-            .no_proxy()
-            .danger_accept_invalid_certs(false)
-            .connect_timeout(self.connect_timeout)
-            .timeout(self.request_timeout);
-        if let Some(certificate) = self.root_certificate.clone() {
-            builder = builder.add_root_certificate(certificate);
-        }
-        let client = builder.build()?;
+        let client = self.client_builder().dns_resolver(adapter).build()?;
         let mut current = upgrade_to_https(url)?;
         let mut redirects = 0_u32;
 

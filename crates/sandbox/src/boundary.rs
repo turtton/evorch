@@ -9,9 +9,11 @@
 mod mounts;
 mod snapshot;
 mod system;
+#[cfg(unix)]
+pub(crate) use mounts::BoundaryMount;
+pub(crate) use mounts::MountPlan;
 #[cfg(target_os = "macos")]
 pub(crate) use mounts::SANDBOX_HOME;
-pub(crate) use mounts::{BoundaryMount, MountPlan};
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
 pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
@@ -47,6 +49,14 @@ pub struct RegionIdentity {
 }
 
 impl RegionIdentity {
+    #[cfg(windows)]
+    pub(crate) fn matches_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        if self.private {
+            windows_security::relative::verify_private_directory(file)?;
+        }
+        Ok(file.metadata()?.is_dir()
+            && (self.device, self.inode) == windows_security::identity(file)?)
+    }
     /// Whether `metadata`, taken from the opened root, is the pinned directory.
     /// A private directory must also still belong to this user with mode 0700.
     #[cfg(unix)]
@@ -92,6 +102,23 @@ impl LivePaths {
         )
     }
 
+    /// Linearize one Windows process resume against revocation. Even a
+    /// remove-and-readd publishes a different allocation.
+    #[cfg(windows)]
+    pub(crate) fn hold(
+        &self,
+        expected: &Arc<[PathBuf]>,
+    ) -> std::io::Result<std::sync::RwLockReadGuard<'_, Arc<[PathBuf]>>> {
+        let current = self
+            .0
+            .read()
+            .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+        if !Arc::ptr_eq(&current, expected) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(current)
+    }
+
     pub fn set(&self, paths: Vec<PathBuf>) {
         *self
             .0
@@ -128,9 +155,7 @@ pub struct CacheMount {
 pub struct ThreadReadDirectory {
     path: PathBuf,
     private: bool,
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -145,8 +170,22 @@ impl ThreadReadDirectory {
         }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        let (device, inode) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?;
+            windows_security::identity(&file)?
+        };
         Ok(Self {
             path,
+            #[cfg(windows)]
+            device,
+            #[cfg(windows)]
+            inode,
             private: false,
             #[cfg(unix)]
             device: metadata.dev(),
@@ -160,7 +199,6 @@ impl ThreadReadDirectory {
     }
 
     /// The identity an opened root of this directory must still have.
-    #[cfg(unix)]
     pub(crate) fn identity(&self) -> RegionIdentity {
         RegionIdentity {
             device: self.device,
@@ -185,6 +223,8 @@ impl ThreadReadDirectory {
                 ));
             }
         }
+        #[cfg(windows)]
+        let _pin = windows_security::open_private(path)?;
         let mut identity = Self::capture(path)?;
         identity.private = true;
         Ok(identity)
@@ -197,7 +237,7 @@ impl ThreadReadDirectory {
     /// This directory as it is now: the pinned directory at the spelling the file
     /// system stores for it today, or `None` when it was replaced, moved or changed.
     ///
-    /// On macOS a process that may write the parent can change only the case of the
+    /// On Windows and macOS a process that may write the parent can change only the case of the
     /// directory's name (Seatbelt allows that rename, ADR 0052), and the real path then
     /// has the new spelling. The directory is still the pinned one at an equivalent
     /// path, so it keeps its read-only region at that spelling instead of dropping
@@ -212,7 +252,7 @@ impl ThreadReadDirectory {
         if current == *self {
             return Some(current);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if current.private == self.private
             && current.device == self.device
             && current.inode == self.inode
@@ -242,6 +282,21 @@ fn same_place(pinned: &Path, current: &Path) -> bool {
             .ancestors()
             .zip(current.ancestors())
             .all(|(a, b)| matches!((entry(a), entry(b)), (Some(a), Some(b)) if a == b))
+}
+
+// Compare both complete chains while pinned. The NT walk rejects reparse
+// points and keeps each prefix in place until the comparison is done.
+#[cfg(windows)]
+fn same_place(pinned: &Path, current: &Path) -> bool {
+    use windows_security::{identity, relative::pin_directory};
+    let (Ok(original), Ok(now)) = (pin_directory(pinned), pin_directory(current)) else {
+        return false;
+    };
+    original.len() == now.len()
+        && original
+            .iter()
+            .zip(&now)
+            .all(|(a, b)| matches!((identity(a),identity(b)), (Ok(a),Ok(b)) if a == b))
 }
 
 /// Read-write and read-only host paths of one run's sandbox.
@@ -415,6 +470,7 @@ fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
     (home.parent().is_some() && home.is_dir()).then_some(home)
 }
 
+#[cfg(unix)]
 /// A tool home as this process first resolved it on the host: the first
 /// declaration of a path resolves it, and every later one, for every boundary,
 /// reuses that result instead of resolving again. A tool home may sit under a
@@ -432,6 +488,13 @@ fn declare_tool_home(declared: &Path) -> PathBuf {
         .clone()
 }
 
+// Only bubblewrap consumes host mount descriptors. Keep Windows declarations
+// as supplied for file tools. The AppContainer never mounts these caches.
+#[cfg(windows)]
+fn declare_tool_home(declared: &Path) -> PathBuf {
+    declared.to_owned()
+}
+
 /// The identity a resolved tool home is held to: kept from the first time this
 /// process saw it as a directory, and reused for every later plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +504,7 @@ pub(crate) struct ToolHomeAnchor {
     pub inode: u64,
 }
 
+#[cfg(unix)]
 /// What a plan may do with the caches below the resolved tool `home`: anchor
 /// them to its kept identity (`Some(Some(_))`), take them as absent while the
 /// home is absent (`Some(None)`), or leave them out (`None`) because the home is
@@ -473,6 +537,7 @@ pub(crate) fn tool_home_anchor(home: &Path) -> Option<Option<ToolHomeAnchor>> {
     }))
 }
 
+#[cfg(unix)]
 fn resolve_declared(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|ancestor| {
@@ -492,7 +557,7 @@ fn tool_home(variable: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(default)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod home_tests;
 
 #[cfg(test)]
@@ -528,19 +593,18 @@ mod tests {
             regions
                 .iter()
                 .filter(|region| region.access == access)
-                .map(|region| region.path.to_string_lossy().into_owned())
+                .map(|region| region.path.as_path())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             listed(PathAccess::ReadWrite),
-            ["/var/tmp/scratch/t-1", "/srv/rw", "/project"]
+            ["/var/tmp/scratch/t-1", "/srv/rw", "/project"].map(Path::new)
         );
         let read_only = listed(PathAccess::ReadOnly);
         let system = platform_system_regions();
-        assert!(!system.is_empty());
+        assert_eq!(system.is_empty(), cfg!(windows));
         for path in &system {
-            let path = path.to_str().unwrap();
-            assert!(read_only.iter().any(|listed| listed == path), "{path}");
+            assert!(read_only.contains(&path.as_path()), "{}", path.display());
         }
         for path in [
             "/var/tmp/out",
@@ -549,14 +613,10 @@ mod tests {
             "/evorch-absent/u/.cargo/bin",
             "/home/u/.rustup/toolchains",
         ] {
-            assert!(read_only.iter().any(|listed| listed == path), "{path}");
+            assert!(read_only.contains(&Path::new(path)), "{path}");
         }
         assert!(!read_only.iter().any(|path| path.starts_with("/tmp/home")));
-        assert!(
-            !read_only
-                .iter()
-                .any(|path| path == "/evorch-absent/u/.cargo")
-        );
+        assert!(!read_only.contains(&Path::new("/evorch-absent/u/.cargo")));
         assert_eq!(regions.last().unwrap().path, Path::new("/project"));
     }
 
@@ -580,8 +640,11 @@ mod tests {
         let regions = boundary.regions();
         let allowed_at = index(&regions, "/var");
         assert_eq!(regions[allowed_at].access, PathAccess::ReadWrite);
-        let last_system = platform_system_regions().pop().unwrap();
-        assert!(index(&regions, last_system.to_str().unwrap()) < allowed_at);
+        if let Some(last_system) = platform_system_regions().last() {
+            assert!(index(&regions, last_system.to_str().unwrap()) < allowed_at);
+        } else {
+            assert_eq!(allowed_at, 0);
+        }
         for later in ["/var/tmp/scratch/t-1", "/var/tmp/out", "/var/project"] {
             assert!(allowed_at < index(&regions, later), "{later}");
         }

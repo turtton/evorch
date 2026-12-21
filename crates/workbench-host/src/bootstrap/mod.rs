@@ -52,6 +52,8 @@ mod setup_sdk_refusal_tests;
 #[cfg(test)]
 mod tests;
 mod thread_index;
+#[cfg(all(test, windows))]
+mod windows_learning;
 use crate::areas::{AreaHandles, AreaTasks, Areas};
 use crate::projects::ProjectDirectory;
 use crate::{CommandHost, commands::CommandService, projects::StaticProjects};
@@ -71,6 +73,14 @@ pub type BootstrapError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The shared state root is not an owner registry. Its existing private layout
 /// must exist before deriving scratch/attachment identity or acquiring leases.
+#[cfg(windows)]
+fn prepare_state_root(root: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    windows_security::ensure_private(root)
+}
+#[cfg(unix)]
 fn prepare_state_root(root: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(root)?;
@@ -135,8 +145,7 @@ fn known_projects(options: &BootstrapOptions) -> Result<KnownProjects, Bootstrap
     }
     let root = std::fs::canonicalize(&options.project_root)?;
     if !projects.entries().iter().any(|(_, p)| p == &root) {
-        use std::os::unix::ffi::OsStrExt;
-        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
+        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
         access.push((root.clone(), components::ProjectAccess::default()));
         projects.insert(
             &workbench_protocol::ids::ProjectId::new(format!("core-{}", &hash[..32]))?,
@@ -350,7 +359,7 @@ impl BootstrappedHost {
 
     /// Product cold entry builds the host first, but starts recovery and
     /// producers only after it has obtained the listeners and instance lock.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub async fn open_cold_product(
         options: BootstrapOptions,
         identity: &str,
@@ -828,9 +837,11 @@ impl BootstrappedHost {
         let project_models = project_registry.resolver();
         let project_model_peek = project_registry.peek();
         let initial_runtime = if planned || recovery.is_some() || defer_cold {
-            use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
-            let identity = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+            let identity = format!(
+                "{:x}",
+                Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+            );
             composed
                 .runtime
                 .with_learning_origin(runtime::learning_jobs::current_origin(
@@ -1046,15 +1057,19 @@ impl BootstrappedHost {
                 Arc<dyn crate::discord::identity::BotIdentity>,
                 crate::discord::editor::KeyringOpener,
             ) = {
-                #[cfg(any(test, feature = "test-support"))]
-                let injected = discord_editor_seam::injected();
-                #[cfg(not(any(test, feature = "test-support")))]
-                let injected = None;
-                injected.unwrap_or_else(|| {
+                let system = || {
                     let identity: Arc<dyn crate::discord::identity::BotIdentity> =
                         Arc::new(crate::discord::identity::DiscordIdentity::default());
                     (identity, crate::discord::editor::system_keyring())
-                })
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    discord_editor_seam::injected().unwrap_or_else(system)
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    system()
+                }
             };
             let editor = crate::discord::editor::DiscordEditor::new(
                 options.config_dir.clone(),
@@ -1226,7 +1241,7 @@ impl BootstrappedHost {
         Ok(bootstrap)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub async fn activate_cold_product(
         &mut self,
         recovery: &dyn core_startup::CoreStartupHook,

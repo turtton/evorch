@@ -411,13 +411,17 @@ impl EnvSource for ProcessEnv {
 }
 
 fn resolve_gh(path: &OsStr) -> Result<String, Unavailable> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
     if dirs.iter().any(|dir| !dir.is_absolute()) {
         return Err(Unavailable::BadPath);
     }
     for dir in dirs {
-        let candidate = dir.join("gh");
+        let candidate = dir.join(format!("gh{}", std::env::consts::EXE_SUFFIX));
+        #[cfg(windows)]
+        let usable = windows_security::validate_executable(&candidate).is_ok();
+        #[cfg(unix)]
         let usable = candidate
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);

@@ -1,19 +1,45 @@
-//! Deterministic local peer. The optional Unix control stream is test-only;
+//! Deterministic local peer. The optional control stream is test-only;
 //! it makes process/read/flush/EOF synchronization independent of wall time.
 use serde_json::{Value, json};
+#[cfg(windows)]
+use std::fs::File as Control;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Control;
 use std::{
     io::{self, BufRead, Read, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     process::{Command, Stdio},
 };
+
+fn connect(name: &std::ffi::OsStr, descendant: bool) -> io::Result<Control> {
+    #[cfg(unix)]
+    {
+        let _ = descendant;
+        Control::connect(name)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+        let mut name = name.to_owned();
+        if descendant {
+            name.push("-child");
+        }
+        Control::options()
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .read(true)
+            .write(true)
+            .open(name)
+    }
+}
+
 fn main() {
     if run().is_err() {
         eprintln!("MCP fixture protocol mismatch");
         std::process::exit(2);
     }
 }
-fn send_control(control: &mut Option<UnixStream>, value: &Value) -> Result<(), ()> {
+fn send_control(control: &mut Option<Control>, value: &Value) -> Result<(), ()> {
     if let Some(control) = control {
         let mut bytes = serde_json::to_vec(value).map_err(|_| ())?;
         bytes.push(b'\n');
@@ -26,7 +52,7 @@ fn run() -> Result<(), ()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or(())?;
     if first == "--descendant" {
-        let mut control = UnixStream::connect(args.next().ok_or(())?).map_err(|_| ())?;
+        let mut control = connect(&args.next().ok_or(())?, true).map_err(|_| ())?;
         serde_json::to_writer(
             &mut control,
             &json!({"event":"descendant_ready","pid":std::process::id()}),
@@ -44,7 +70,7 @@ fn run() -> Result<(), ()> {
     let control_path = args.next();
     let mut control = control_path
         .as_ref()
-        .map(UnixStream::connect)
+        .map(|path| connect(path, false))
         .transpose()
         .map_err(|_| ())?;
     send_control(
@@ -59,6 +85,32 @@ fn run() -> Result<(), ()> {
     for line in file.lines() {
         let step: Value = serde_json::from_str(line).map_err(|_| ())?;
         match step["event"].as_str().ok_or(())? {
+            "reply" => {
+                // The test controls method and result. Echo the client's own
+                // ID so discovery works across fresh transport generations.
+                let mut line = String::new();
+                (&mut input)
+                    .take(64 * 1024)
+                    .read_line(&mut line)
+                    .map_err(|_| ())?;
+                let actual: Value = serde_json::from_str(&line).map_err(|_| ())?;
+                if actual["jsonrpc"] != "2.0"
+                    || actual["id"].is_null()
+                    || actual["method"] != step["method"]
+                    || (step.get("tool").is_some() && actual["params"]["name"] != step["tool"])
+                {
+                    return Err(());
+                }
+                serde_json::to_writer(
+                    &mut output,
+                    &json!({
+                        "jsonrpc": "2.0", "id": actual["id"], "result": step["result"]
+                    }),
+                )
+                .map_err(|_| ())?;
+                output.write_all(b"\n").map_err(|_| ())?;
+                output.flush().map_err(|_| ())?;
+            }
             "send" => {
                 let mut line = String::new();
                 if input.read_line(&mut line).map_err(|_| ())? == 0 {

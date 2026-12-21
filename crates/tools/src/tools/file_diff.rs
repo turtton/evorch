@@ -2,6 +2,7 @@
 
 use std::fs::Permissions;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -70,7 +71,10 @@ pub(super) fn read_referent(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return absent(),
         Err(error) => return unreadable(error),
     };
+    #[cfg(unix)]
     let mode = Some(Permissions::from_mode(stat.mode));
+    #[cfg(windows)]
+    let mode: Option<Permissions> = None;
     let fail = |error: PreviousError| {
         Ok(Referent {
             previous: Err(error),
@@ -79,7 +83,11 @@ pub(super) fn read_referent(
     };
     match stat.kind {
         ChildKind::Directory => {
-            return fail(PreviousError::Io(io::Error::from(rustix::io::Errno::ISDIR)));
+            #[cfg(unix)]
+            let error = io::Error::from(rustix::io::Errno::ISDIR);
+            #[cfg(windows)]
+            let error = io::ErrorKind::IsADirectory.into();
+            return fail(PreviousError::Io(error));
         }
         ChildKind::Other => {
             return fail(PreviousError::Io(io::Error::other("not a regular file")));
@@ -100,6 +108,8 @@ pub(super) fn read_referent(
                 .unwrap_or_else(|| io::Error::other("not a regular file")),
         ));
     }
+    #[cfg(windows)]
+    let mode = Some(file.metadata()?.permissions());
     let mut text = String::new();
     let read = match limit {
         Some(limit) => file.take(limit + 1).read_to_string(&mut text),

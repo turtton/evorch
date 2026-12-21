@@ -3,7 +3,7 @@ use core_launcher::handoff::{HandoffDescription, SchemaRange};
 use workbench_host::bootstrap::BootstrapError;
 
 pub fn describe() -> Result<HandoffDescription, BootstrapError> {
-    describe_with_verified_identity(core_instance::handoff::running_elf_identity()?)
+    describe_with_verified_identity(core_instance::running_build_identity()?)
 }
 
 pub fn describe_with_verified_identity(

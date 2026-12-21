@@ -4,14 +4,48 @@ use event_bus::{EventBus, EventKind};
 use sandbox::{CommandSpec, DirectSandbox};
 use tools::{Tool, ToolExecutionContext, lsp::LspDiagnostics};
 
+#[cfg(windows)]
+#[path = "lsp_windows.rs"]
+mod windows;
+
+async fn within<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .expect("LSP fixture deadline")
+}
+
 fn fixture(mode: &str) -> (tempfile::TempDir, LspDiagnostics, Arc<EventBus>) {
+    fixture_with_control(mode, None)
+}
+
+fn fixture_with_control(
+    mode: &str,
+    control: Option<String>,
+) -> (tempfile::TempDir, LspDiagnostics, Arc<EventBus>) {
+    #[cfg(unix)]
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
     std::fs::write(dir.path().join("sample file.rs"), "secret document").unwrap();
     let bus = Arc::new(EventBus::new(16));
+    let program =
+        std::env::var("CARGO_BIN_EXE_lsp-test-server").expect("CARGO_BIN_EXE_lsp-test-server");
+    #[cfg(windows)]
+    let program = {
+        let installed = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Test LSP server.exe");
+        std::fs::copy(program, &installed).unwrap();
+        installed.into_os_string().into_string().unwrap()
+    };
     let command = CommandSpec {
-        program: std::env::var("CARGO_BIN_EXE_lsp-test-server")
-            .expect("CARGO_BIN_EXE_lsp-test-server"),
-        args: vec![mode.into(), dir.path().join("pid").display().to_string()],
+        program,
+        args: [mode.into(), dir.path().join("pid").display().to_string()]
+            .into_iter()
+            .chain(control)
+            .collect(),
         cwd: None,
         extra_env: vec![],
     };
@@ -20,7 +54,7 @@ fn fixture(mode: &str) -> (tempfile::TempDir, LspDiagnostics, Arc<EventBus>) {
         command,
         "rust".into(),
     )
-    .with_timeout(Duration::from_secs(2))
+    .with_timeout(Duration::from_secs(if cfg!(windows) { 8 } else { 2 }))
     .with_event_bus(bus.clone());
     (dir, tool, bus)
 }
@@ -82,16 +116,35 @@ async fn renders_canonical_lines_when_server_publishes() {
 async fn returns_error_and_reaps_when_server_crashes_or_stalls() {
     for mode in ["crash", "hang", "malformed"] {
         // Given: a server that fails after didOpen.
+        #[cfg(unix)]
         let (dir, tool, _) = fixture(mode);
-        // When: executing (the runner owns the hang watchdog).
-        let result = tool
-            .execute(serde_json::json!({"path":dir.path().join("sample file.rs")}))
-            .await
-            .unwrap();
+        #[cfg(windows)]
+        let (dir, tool, pipe) = windows::observed(mode);
+        let ledger = sandbox::SpawnLedger::new();
+        let tool = tool.with_ledger(ledger.clone());
+        let args = serde_json::json!({"path":dir.path().join("sample file.rs")});
+        let call = tool.execute(args);
+        #[cfg(unix)]
+        let result = within(call).await.unwrap();
+        #[cfg(windows)]
+        let (result, process) = within(async {
+            let (result, process) = tokio::join!(call, windows::Witness::capture(pipe));
+            (result.unwrap(), process)
+        })
+        .await;
         // Then: no panic or zombie is left, and failure reaches the agent.
         assert!(result.is_error, "{}", result.content);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        #[cfg(unix)]
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        #[cfg(windows)]
+        {
+            assert_eq!(process.pid, pid.parse::<u32>().unwrap());
+            process.assert_exited();
+        }
+        within(ledger.reap_all_children()).await.unwrap();
+        assert!(ledger.children().is_empty());
+        assert_eq!(ledger.child_stats().reaped, 1);
     }
 }
 
@@ -143,16 +196,20 @@ async fn lsp_redacts_secret_code_before_live_delivery() {
 // and the ledger holds nothing
 #[tokio::test]
 async fn ledger_registers_stops_and_reaps_an_lsp_server() {
+    #[cfg(unix)]
     let (dir, tool, _) = fixture("hang");
+    #[cfg(windows)]
+    let (dir, tool, pipe) = windows::observed("hang");
     let ledger = sandbox::SpawnLedger::new();
     let tool = tool.with_ledger(ledger.clone());
     let mut activity = ledger.watch_children();
     let path = dir.path().join("sample file.rs");
     let call = tokio::spawn(async move { tool.execute(serde_json::json!({"path":path})).await });
-    activity
-        .wait_for(|activity| activity.live == 1)
+    within(activity.wait_for(|activity| activity.live == 1))
         .await
         .unwrap();
+    #[cfg(windows)]
+    let process = within(windows::Witness::capture(pipe)).await;
     let listed = ledger.children();
     assert_eq!(listed[0].kind, sandbox::ChildKind::SandboxSession);
     // The server may be stopped before it writes its own pid file.
@@ -160,13 +217,19 @@ async fn ledger_registers_stops_and_reaps_an_lsp_server() {
 
     ledger.close_fence();
     assert_eq!(ledger.stop_all_children(), 1);
-    let result = call.await.unwrap().unwrap();
-    ledger.reap_all_children().await.unwrap();
+    let result = within(call).await.unwrap().unwrap();
+    within(ledger.reap_all_children()).await.unwrap();
 
     assert!(result.is_error, "{}", result.content);
     assert!(ledger.children().is_empty());
     assert_eq!(ledger.child_stats().reaped, 1);
+    #[cfg(unix)]
     assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
+    #[cfg(windows)]
+    {
+        assert_eq!(process.pid, leader as u32);
+        process.assert_exited();
+    }
 }
 
 // Given: a closed spawn fence / When: the tool is asked for diagnostics / Then:
@@ -221,6 +284,7 @@ async fn did_open_carries_the_text_and_uri_of_the_given_file() {
 // Given: a link to a file, without any boundary
 // When: diagnostics are requested for the link
 // Then: the linked file's text is sent, under the link's own URI
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_is_followed_without_a_boundary() {
     let (dir, tool, _) = fixture("ok");
@@ -346,6 +410,7 @@ async fn a_bounded_run_sends_only_what_its_boundary_covers() {
     assert_eq!(opened["text"], "inside text");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_bounded_link_to_an_allowed_read_only_file_keeps_its_uri() {
     let project = tempfile::tempdir().unwrap();
@@ -370,4 +435,89 @@ async fn a_bounded_link_to_an_allowed_read_only_file_keeps_its_uri() {
     let opened = opened(&dir);
     assert_eq!(opened["uri"], file_uri(&link));
     assert_eq!(opened["text"], "allowed library text");
+}
+
+// Windows cannot admit a reparse point or a multiply-linked document
+// from either access mode. No server may see even an allowed target.
+#[cfg(windows)]
+#[tokio::test]
+async fn ambiguous_windows_document_names_never_start_a_server() {
+    for symbolic in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let target = root.join("document.rs");
+        let link = root.join("alias.rs");
+        std::fs::write(&target, "never disclosed").unwrap();
+        if symbolic {
+            if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+                assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+                continue;
+            }
+        } else {
+            std::fs::hard_link(&target, &link).unwrap();
+        }
+        let (dir, tool, _) = fixture("ok");
+        let ledger = sandbox::SpawnLedger::new();
+        tool.set_spawn_ledger(ledger.clone());
+        let result = tool
+            .execute(serde_json::json!({"path":link}))
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(!dir.path().join("pid").exists());
+        let executor = executor_over(&root, tool).with_spawn_ledger(ledger.clone());
+        let result = through(&executor, &link).await;
+        assert!(
+            matches!(&result, Err(tools::ToolError::ExecutionDenied { .. }))
+                || result.as_ref().is_ok_and(|r| r.is_error),
+            "{result:?}"
+        );
+        assert_eq!(ledger.child_stats().registered, 0);
+        assert!(!dir.path().join("pid").exists());
+        assert!(!dir.path().join("pid.opened").exists());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn bounded_windows_diagnostics_accept_drive_prefixes_but_not_redirected_parents() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let parent = windows_security::installation::Directory::pin(&root).unwrap();
+    let dos = parent.dos_path().unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let document = r"docs\確認.rs";
+    std::fs::write(root.join(document), "approved text").unwrap();
+    let status = std::process::Command::new(
+        windows_security::system_directory()
+            .unwrap()
+            .join("cmd.exe"),
+    )
+    .current_dir(dos)
+    .args(["/d", "/c", "mklink", "/j", "alias", "docs"])
+    .status()
+    .unwrap();
+    assert!(status.success());
+    let alias = root.join(r"alias\確認.rs");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "approved text");
+    for path in [root.join(document), dos.join(document)] {
+        let (dir, tool, _) = fixture("ok");
+        let ledger = sandbox::SpawnLedger::new();
+        let executor = executor_over(&root, tool).with_spawn_ledger(ledger.clone());
+        let refused = through(&executor, &alias).await;
+        assert!(
+            matches!(&refused, Err(tools::ToolError::ExecutionDenied { .. }))
+                || refused.as_ref().is_ok_and(|result| result.is_error),
+            "{refused:?}"
+        );
+        assert_eq!(ledger.child_stats().registered, 0);
+        assert!(!dir.path().join("pid").exists());
+        assert!(!dir.path().join("pid.opened").exists());
+        let result = through(&executor, &path).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let document = opened(&dir);
+        assert_eq!(document["uri"], file_uri(&path));
+        assert_eq!(document["text"], "approved text");
+        assert_eq!(ledger.child_stats().registered, 1);
+    }
 }

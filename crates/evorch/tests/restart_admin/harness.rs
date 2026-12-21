@@ -62,12 +62,46 @@ impl Write for Writer {
 }
 
 pub struct Env {
-    pub config: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
     _sockets: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
     pub socket: PathBuf,
+    #[cfg(windows)]
+    pub socket: Endpoint,
     pub target: ConnectTarget,
+    // Release ConnectTarget's Windows directory pin before TempDir cleanup.
+    pub config: tempfile::TempDir,
 }
 
+impl Env {
+    pub fn config_dir(&self) -> PathBuf {
+        #[cfg(windows)]
+        return self.config.path().join("config");
+        #[cfg(target_os = "linux")]
+        self.config.path().to_owned()
+    }
+
+    pub fn no_core(&self) -> bool {
+        #[cfg(windows)]
+        return self.socket.no_core();
+        #[cfg(target_os = "linux")]
+        !self.socket.exists()
+    }
+}
+
+#[cfg(windows)]
+pub fn env() -> Env {
+    let config = tempfile::tempdir().unwrap();
+    let identity = core_instance::ConfigIdentity::new(&config.path().join("config")).unwrap();
+    let socket = identity.default_socket().unwrap();
+    Env {
+        target: ConnectTarget::with_socket(identity, socket.clone()),
+        config,
+        socket: Endpoint::new(socket),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn env() -> Env {
     let config = tempfile::tempdir().unwrap();
     let sockets = tempfile::Builder::new()

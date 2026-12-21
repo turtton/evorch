@@ -1,5 +1,6 @@
 //! Planned-only successor pipeline. The product entry inspects inherited FDs
 //! before creating its inbox; no public restart command is enabled here.
+use crate::lifecycle::BoundListener;
 use core_instance::{
     ConfigIdentity, InheritedHandoffProof, Instance,
     handoff::{
@@ -10,7 +11,6 @@ use core_instance::{
 };
 use runtime::{AgentRuntime, RestartAdoptionFailure};
 use std::{
-    os::unix::net::UnixListener,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -70,16 +70,20 @@ impl PlannedBoot {
         entry: HandoffEntry,
     ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
         Self::adopt_entry_inner(config, Path::new("/tmp"), entry, |config, _, entry, _| {
+            #[cfg(unix)]
             let socket = config.default_socket()?;
+            #[cfg(unix)]
             let parent = socket
                 .parent()
                 .and_then(Path::parent)
                 .ok_or_else(|| std::io::Error::other("invalid default IPC parent"))?;
+            #[cfg(windows)]
+            let parent = config.config_dir();
             Instance::adopt_handoff(config, parent, entry)
         })
     }
     /// Feature-gated fixture seam inside the physical check, not product argv.
-    #[cfg(feature = "bootstrap-test-support")]
+    #[cfg(all(feature = "bootstrap-test-support", target_os = "linux"))]
     pub fn adopt_entry_with_physical_hook(
         config: ConfigIdentity,
         parent: &Path,
@@ -214,18 +218,21 @@ impl PlannedBoot {
     /// and deliberately omits ordinary startup maintenance.
     pub async fn open_storage(
         &mut self,
-        options: BootstrapOptions,
+        mut options: BootstrapOptions,
         inbox: &ShutdownInbox,
     ) -> PlannedStorage {
         if self.guard.watch_shutdown(inbox).is_err() {
             self.fail(BootFailure::BeforeAdopt, None);
         }
         self.observe_signals(inbox, None);
-        if std::fs::canonicalize(&options.config_dir).ok().as_deref()
-            != Some(self.config.config_dir())
+        if self
+            .config
+            .revalidate_directory(&options.config_dir)
+            .is_err()
         {
             self.fail(BootFailure::BeforeAdopt, None);
         }
+        options.config_dir = self.config.config_dir().to_owned();
         let stage = match PlannedStorage::open_with_lease_wait(
             options,
             Duration::from_secs(core_instance::handoff::boot::BOOT_TIMEOUT_SECS),
@@ -324,7 +331,7 @@ impl PendingPlannedHost {
     pub fn control_host(&self) -> Arc<std::sync::Mutex<workbench_host::CommandHost>> {
         self.host.host.clone()
     }
-    pub fn bind_control(&self) -> std::io::Result<UnixListener> {
+    pub fn bind_control(&self) -> std::io::Result<BoundListener> {
         self.boot.instance.bind()
     }
     pub fn fail_boot(&mut self, failure: BootFailure) -> ! {
@@ -341,17 +348,20 @@ impl PendingPlannedHost {
     /// comparison and learning dispatch remain deferred for the Ready caller.
     pub async fn confirm_ready(
         mut self,
-        listener: UnixListener,
+        listener: BoundListener,
         at_ms: u64,
         inbox: &ShutdownInbox,
     ) -> (
         BootstrappedHost,
         Arc<Instance>,
-        UnixListener,
+        BoundListener,
         BootMeasurements,
     ) {
         let runtime = self.host.runtime.clone();
         self.boot.observe_signals(inbox, Some(&runtime));
+        #[cfg(windows)]
+        let valid_listener = listener.path() == self.boot.instance.socket;
+        #[cfg(unix)]
         let valid_listener = listener
             .local_addr()
             .ok()

@@ -1,7 +1,7 @@
 //! Which client a profile builds, and what it starts (ADR 0048, K1): only an
 //! explicit `agent-sdk` backend on an `anthropic-subscription` profile can reach the
 //! bridge; everything else builds the client it always built and starts no child.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ fn request() -> ChatRequest {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn request_with(extra: serde_json::Value) -> ChatRequest {
     let mut body = json!({"model":"claude-test","max_tokens":1024,
         "messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
@@ -122,6 +123,7 @@ backend = {{ type = "agent-sdk" }}
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_sdk_backend_is_reachable_only_through_a_loopback_nix_store_mock() {
     let sdk = |address: &str, bundle: &str| {
@@ -161,6 +163,7 @@ backend = { type = "agent-sdk" }
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_selected_sdk_backend_starts_nothing_until_a_run_uses_it() {
     let ledger = SpawnLedger::new();
@@ -185,6 +188,7 @@ backend = { type = "agent-sdk", offline_mock = { bundle = "/nix/store/x-bridge",
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
 }
 
+#[cfg(target_os = "linux")]
 const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
 
 // Given: the profiles that name a live launch, with and without the other launch, an
@@ -194,6 +198,7 @@ const ACCOUNT: &str = "acct-0123456789abcdef0123456789abcdef";
 // Then: exactly the one with the live launch alone, a Nix-store bundle, an absolute store and
 //       an account digest loads and builds, starting no child; nothing the file can say
 //       redirects it, and a profile that is not a subscription cannot carry it
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_live_launch_is_chosen_alone_with_a_store_and_the_account_it_is_bound_to() {
     let live = |fields: &str| {
@@ -349,6 +354,7 @@ async fn an_unset_backend_selects_the_sdk_and_refuses_without_a_launch_instead_o
 // When: they are loaded
 // Then: `sdk_live` alone selects the SDK for new runs; naming the launch twice, or on another
 //       profile type, is refused
+#[cfg(target_os = "linux")]
 #[test]
 fn sdk_live_is_the_launch_of_an_unset_backend_and_never_overrides_an_explicit_one() {
     let live = format!(
@@ -412,6 +418,7 @@ type = "anthropic"
 //       review without its schema is refused by name and never as a prompt alone, the others are
 //       refused explicitly, and in every case no process is started and nothing is sent to the
 //       service
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_sends_nothing_to_the_service()
  {
@@ -488,6 +495,7 @@ async fn the_sdk_side_refuses_requests_other_than_a_runs_own_inference_and_sends
 //        directory and the Claude Code of the build (a managed profile), not signed in yet
 // When: a new run.s SDK side is asked for a request
 // Then: the SDK side refuses with the sign-in sentence before it starts anything
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_managed_profile_gives_new_runs_the_sdk() {
     let bundle = std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE").expect(
@@ -527,4 +535,101 @@ async fn a_managed_profile_gives_new_runs_the_sdk() {
     assert!(sdk.send(&auth, &request()).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
     assert_eq!(ledger.child_stats().registered, 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_claude_rejects_both_setups_without_contacting_the_api() {
+    let server = endpoint().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = credential_store(directory.path());
+    let manual = format!(
+        r#"backend = {{ type = "agent-sdk", offline_mock = {{ bundle = "/nix/store/mock-bridge", address = "{}", ca_file = "C:/ca.pem" }} }}"#,
+        server.address()
+    );
+    for backend in ["", manual.as_str()] {
+        let config = subscription(&server.uri(), backend);
+        let profile = ProviderProfile::try_from(("claude", &config)).unwrap();
+        assert_eq!(profile.sdk_setup.is_some(), !backend.is_empty());
+        let client =
+            build_provider_client(&profile, store.clone(), None, &FactoryOptions::default())
+                .unwrap();
+        let reason = client.setup_readiness().unwrap_err().reason;
+        assert!(reason.contains(event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE));
+        assert!(
+            client
+                .send(&ProviderAuth::new(""), &request())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(&reason)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+// The factory normally returns an unavailable client. Direct SDK clients
+// must stop at the same boundary, before inspecting the bundle or taking a
+// resident slot, even if the caller supplies an explicit offline setup.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_direct_claude_clients_refuse_before_bundle_slot_or_network() {
+    use providers::{
+        HostedWebSearchError, HostedWebSearchRequest, ProviderClient, ProviderError,
+        provider::claude_agent_sdk::{
+            ClaudeAgentSdkClient, ManagedProfile, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
+        },
+    };
+    let server = endpoint().await;
+    let root = tempfile::tempdir().unwrap();
+    let reason = event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE;
+    let refused = ProviderError::Request(format!("Claude Agent SDK backend: {reason}"));
+    let auth = ProviderAuth::new("");
+    for launch in [
+        SdkLaunch::Offline {
+            addr: *server.address(),
+            ca: root.path().join("mock.pem"),
+        },
+        SdkLaunch::Managed {
+            profile: ManagedProfile::locate(root.path(), "claude"),
+        },
+    ] {
+        let settings = SdkSettings {
+            profile: "claude".into(),
+            models: vec!["claude-test".into()],
+            account_id: if matches!(&launch, SdkLaunch::Offline { .. }) {
+                OFFLINE_ACCOUNT_ID.into()
+            } else {
+                String::new()
+            },
+            bundle_dir: root.path().join("absent-bundle"),
+            launch,
+        };
+        let client = ClaudeAgentSdkClient::new(settings, None);
+        assert_eq!(client.setup_readiness().unwrap_err().reason, reason);
+        assert!(client.resident_launch_host().is_none());
+        assert_eq!(client.list_models(&auth).await.unwrap_err(), refused);
+        assert_eq!(client.send(&auth, &request()).await.unwrap_err(), refused);
+        // An unsupported-tool result could reroute the query. The provider
+        // itself must refuse without trying to start an auxiliary session.
+        let search = HostedWebSearchRequest {
+            model: "claude-test".into(),
+            query: "offline test".into(),
+            max_results: None,
+            reasoning_effort: None,
+            observation: request().observation,
+            usage_sink: None,
+        };
+        assert_eq!(
+            client
+                .hosted_web_search()
+                .unwrap()
+                .search(&auth, &search)
+                .await
+                .unwrap_err(),
+            HostedWebSearchError::Provider(refused.clone())
+        );
+    }
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

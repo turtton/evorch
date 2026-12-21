@@ -1112,6 +1112,7 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         [
             ProviderKind::OpenaiCompatible,
             ProviderKind::OpenaiCodex,
+            #[cfg(not(windows))]
             ProviderKind::AnthropicSubscription,
             ProviderKind::Cursor,
             ProviderKind::KimiSubscription,
@@ -1122,7 +1123,11 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             ProviderKind::Openrouter,
         ]
     );
-    let (kimi, gateways) = (&templates[4], &templates[5..7]);
+    let k = kinds
+        .iter()
+        .position(|kind| *kind == ProviderKind::KimiSubscription)
+        .unwrap();
+    let (kimi, gateways) = (&templates[k], &templates[k + 1..k + 3]);
     assert_eq!(kimi.name_prefix, "kimi");
     assert_eq!(
         kimi.base_url,
@@ -1141,9 +1146,9 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             .collect::<Vec<_>>(),
         [Some("OPENCODE_API_KEY"), Some("NEURALWATT_API_KEY")]
     );
-    assert!(templates[..5].iter().all(|t| t.credential_env.is_none()));
+    assert!(templates[..=k].iter().all(|t| t.credential_env.is_none()));
     // Claude API (an Anthropic API key) comes last, so the kinds before it keep their order.
-    let claude_api = &templates[7];
+    let claude_api = &templates[k + 3];
     assert_eq!(claude_api.name_prefix, "claude-api");
     assert_eq!(
         claude_api.base_url,
@@ -1162,7 +1167,7 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         Some("ANTHROPIC_API_KEY")
     );
     // OpenAI API comes after it, again so that no earlier index moves.
-    let openai = &templates[8];
+    let openai = &templates[k + 4];
     assert_eq!(openai.name_prefix, "openai");
     assert_eq!(
         openai.base_url,
@@ -1181,7 +1186,7 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
     );
     assert_eq!(openai.credential_env.as_deref(), Some("OPENAI_API_KEY"));
     // OpenRouter comes last for the same reason; its key is documented under OPENROUTER_API_KEY.
-    let openrouter = &templates[9];
+    let openrouter = &templates[k + 5];
     assert_eq!(openrouter.name_prefix, "openrouter");
     assert_eq!(
         openrouter.base_url,

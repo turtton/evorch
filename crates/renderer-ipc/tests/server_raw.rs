@@ -74,8 +74,8 @@ fn a_core_that_never_says_hello_is_not_waited_for_forever() {
 
 #[test]
 fn a_backend_that_cannot_start_answers_hello_with_the_reason() {
-    let (control_core, control_helper) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (_frames_core, frames_helper) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (control_core, control_helper) = renderer_ipc::Channel::pair().unwrap();
+    let (_frames_core, frames_helper) = renderer_ipc::Channel::pair().unwrap();
     let helper = serve_in_thread(
         control_helper,
         frames_helper,

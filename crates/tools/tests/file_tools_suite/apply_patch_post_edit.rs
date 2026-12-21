@@ -3,6 +3,7 @@
 //! after Codex's success message.
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -201,6 +202,7 @@ async fn changes_map_to_upstream_write_and_edit_inputs() {
     assert_eq!(checker_detail(&result), None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlink_aliases_are_checked_once_with_the_final_contents() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,6 +234,7 @@ async fn symlink_aliases_are_checked_once_with_the_final_contents() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn move_to_a_symlink_back_to_source_checks_the_final_update_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -681,11 +684,13 @@ async fn warnings_make_the_executor_result_repository_untrusted() {
 }
 
 /// The external CLI double of `tests/post_edit.rs`, behind its sh wrapper.
+#[cfg(unix)]
 struct Fixture {
     dir: tempfile::TempDir,
     binary: PathBuf,
 }
 
+#[cfg(unix)]
 impl Fixture {
     fn new() -> Self {
         // The checker fixture dials `checker.*.sock` relative to its working directory, which
@@ -720,6 +725,7 @@ impl Fixture {
 
 // Given: the real checker failing / When: two patches are applied / Then:
 // the edits succeed and only the first reports the checker unavailable.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_failing_checker_is_reported_once_and_never_fails_the_patch() {
     let f = Fixture::new();
@@ -748,7 +754,9 @@ async fn a_failing_checker_is_reported_once_and_never_fails_the_patch() {
 
 // Keep the paused clock from auto-advancing while the real fixture reaches
 // its IPC handshake, so only cancellation can end the check.
+#[cfg(unix)]
 struct FrozenClock(tokio::task::JoinHandle<()>);
+#[cfg(unix)]
 impl FrozenClock {
     fn new() -> Self {
         Self(tokio::spawn(async {
@@ -758,12 +766,14 @@ impl FrozenClock {
         }))
     }
 }
+#[cfg(unix)]
 impl Drop for FrozenClock {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
+#[cfg(unix)]
 async fn accept(
     listener: &tokio::net::UnixListener,
 ) -> (
@@ -781,6 +791,7 @@ async fn accept(
     )
 }
 
+#[cfg(unix)]
 async fn assert_closed(mut stream: tokio::io::BufReader<tokio::net::UnixStream>) {
     use tokio::io::AsyncReadExt;
     let mut byte = [0];
@@ -790,6 +801,7 @@ async fn assert_closed(mut stream: tokio::io::BufReader<tokio::net::UnixStream>)
 // Given: a check still running after the patch was written / When: the call
 // is cancelled / Then: the files stay written and the checker's whole
 // process group is stopped and reaped.
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn cancellation_after_commit_stops_the_checker() {
     let _clock = FrozenClock::new();

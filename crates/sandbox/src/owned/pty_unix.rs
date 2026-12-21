@@ -1,19 +1,38 @@
 //! Non-Linux PTY backend. No Linux guard guarantee is claimed here. On macOS a
 //! PTY job starts through the launcher (ADR 0052, step 6), like every other
-//! launch of the adapter; elsewhere portable-pty starts it directly.
+//! launch of the adapter. Windows uses ConPTY and other Unix targets use
+//! portable-pty directly.
 #[cfg(not(target_os = "macos"))]
 use super::{OwnedGroup, OwnedPtyCommand};
 #[cfg(not(target_os = "macos"))]
-use crate::{
-    ledger::{Admission, ChildEntry, ChildKind},
-    process::ProcessGroup,
-};
+use crate::ledger::{Admission, ChildEntry, ChildKind};
+#[cfg(all(unix, not(target_os = "macos")))]
+use crate::process::ProcessGroup;
 use std::io;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::process::ExitStatusExt;
 #[cfg(not(target_os = "macos"))]
-use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+use std::process::ExitStatus;
 
-pub struct OwnedPtyMaster(Box<dyn portable_pty::MasterPty + Send>);
+#[cfg(windows)]
+#[path = "conpty.rs"]
+mod conpty;
+#[cfg(windows)]
+use conpty::{Child, Master};
+#[cfg(all(unix, not(target_os = "macos")))]
+type Child = Box<dyn portable_pty::Child + Send + Sync>;
+#[cfg(unix)]
+type Master = Box<dyn portable_pty::MasterPty + Send>;
+
+pub struct OwnedPtyMaster(Master);
 impl OwnedPtyMaster {
+    #[cfg(windows)]
+    pub(crate) fn from_terminal(master: Master) -> Self {
+        Self(master)
+    }
+
     pub fn try_clone_reader(&self) -> io::Result<Box<dyn io::Read + Send>> {
         self.0.try_clone_reader().map_err(io::Error::other)
     }
@@ -21,6 +40,9 @@ impl OwnedPtyMaster {
         self.0.take_writer().map_err(io::Error::other)
     }
     pub fn resize(&self, size: portable_pty::PtySize) -> io::Result<()> {
+        #[cfg(windows)]
+        return self.0.resize(size.cols, size.rows);
+        #[cfg(unix)]
         self.0.resize(size).map_err(io::Error::other)
     }
 }
@@ -99,7 +121,7 @@ mod launched {
 
 #[cfg(not(target_os = "macos"))]
 pub struct OwnedPtyChild {
-    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    child: Option<Child>,
     group: OwnedGroup,
     entry: Option<ChildEntry>,
     status: Option<ExitStatus>,
@@ -113,10 +135,16 @@ impl OwnedPtyChild {
         command: &OwnedPtyCommand,
         size: portable_pty::PtySize,
     ) -> io::Result<(Self, OwnedPtyMaster)> {
-        let pair = portable_pty::native_pty_system()
-            .openpty(size)
-            .map_err(io::Error::other)?;
-        let (child, group) = ProcessGroup::spawn_pty(&*pair.slave, command.target().pty()?)?;
+        #[cfg(unix)]
+        let (child, group, master) = {
+            let pair = portable_pty::native_pty_system()
+                .openpty(size)
+                .map_err(io::Error::other)?;
+            let (child, group) = ProcessGroup::spawn_pty(&*pair.slave, command.target().pty()?)?;
+            (child, group, pair.master)
+        };
+        #[cfg(windows)]
+        let (child, group, master) = conpty::spawn(command.target().pty()?, size)?;
         let mut owner = Self {
             child: Some(child),
             group: OwnedGroup(group),
@@ -124,7 +152,7 @@ impl OwnedPtyChild {
             status: None,
         };
         owner.entry = admission.register_pty_group(kind, label, &owner.group.0);
-        Ok((owner, OwnedPtyMaster(pair.master)))
+        Ok((owner, OwnedPtyMaster(master)))
     }
     pub fn id(&self) -> Option<u32> {
         self.group.id()
@@ -175,7 +203,14 @@ impl OwnedPtyChild {
 }
 #[cfg(not(target_os = "macos"))]
 fn status(value: portable_pty::ExitStatus) -> ExitStatus {
-    ExitStatus::from_raw((value.exit_code() as i32) << 8)
+    #[cfg(unix)]
+    {
+        ExitStatus::from_raw((value.exit_code() as i32) << 8)
+    }
+    #[cfg(windows)]
+    {
+        ExitStatus::from_raw(value.exit_code())
+    }
 }
 #[cfg(not(target_os = "macos"))]
 impl Drop for OwnedPtyChild {

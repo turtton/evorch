@@ -50,6 +50,7 @@ async fn bootstrap_drains_services_without_creating_an_owner_registry() {
 
 #[tokio::test]
 async fn fresh_state_root_is_private_and_ready_without_owner_artifacts() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = test_socket_dir::SplitDir::new();
     let state = dir.sockets().join("fresh/nested/threads");
@@ -61,6 +62,9 @@ async fn fresh_state_root_is_private_and_ready_without_owner_artifacts() {
     })
     .await
     .unwrap();
+    #[cfg(windows)]
+    windows_security::open_private(&state).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
         0o700
@@ -75,6 +79,19 @@ async fn fresh_state_root_is_private_and_ready_without_owner_artifacts() {
     );
     assert!(state.join(".ownership-lock").is_file());
     assert!(state.join(".ownership-writer-lock").is_file());
+    // A cold boot is lazy. Check both locations before the first agent
+    // turn asks the runtime to actually create the scratch directory.
+    #[cfg(windows)]
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    let base = std::path::PathBuf::from("/var/tmp");
+    assert_eq!(boot.scratch.parent().parent(), Some(base.as_path()));
+    let attachments = boot.runtime.attachment_root().unwrap();
+    assert_eq!(attachments.path().parent(), Some(base.as_path()));
+    assert_eq!(
+        attachments.path(),
+        sandbox::attachments::AttachmentRoot::for_scope(&state.canonicalize().unwrap()).path()
+    );
     boot.shutdown().await.unwrap();
 }
 

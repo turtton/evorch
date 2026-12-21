@@ -1,0 +1,50 @@
+name: Windows renderer
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/evorch-renderer/**
+      - crates/browser-cef/**
+      - crates/renderer-ipc/**
+      - crates/gui/src/core_client/local_preview/**
+      - crates/windows-security/src/executable.rs
+      - crates/windows-security/src/job.rs
+      - windows/renderer.ps1
+      - windows/setup-cef.ps1
+      - scripts/setup-cef.sh
+      - .github/workflows/windows-renderer.yml
+
+permissions:
+  contents: read
+concurrency:
+  group: renderer-win64-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Independent of the desktop builds. Only renderer changes require Chromium.
+# Pull requests and manual releases build on fresh runners. Keep the
+# repository's dependency cache budget for the shared main builds in ci.yml.
+jobs:
+  renderer:
+    runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 40 || 23 }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build and verify two offline CEF generations
+        shell: pwsh
+        run: |
+          $find = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $find -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC tools unavailable' }
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $release = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch'
+          .\windows\renderer.ps1 -Archive "$env:RUNNER_TEMP/cef-win64.tar.bz2" -Release:$release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evorch-windows-x64-renderer
+          path: target/renderer-add-on/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7

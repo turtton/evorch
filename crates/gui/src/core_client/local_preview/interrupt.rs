@@ -4,11 +4,11 @@
 
 use std::{
     net::Shutdown,
-    os::unix::net::UnixStream,
     sync::{Arc, Condvar, Mutex},
 };
 
 use super::Error;
+use renderer_ipc::Channel;
 
 #[derive(Default)]
 pub(super) struct Interrupt {
@@ -19,11 +19,11 @@ pub(super) struct Interrupt {
 #[derive(Default)]
 struct State {
     stopping: bool,
-    control: Option<UnixStream>,
+    control: Option<Channel>,
 }
 
 impl Interrupt {
-    pub fn register(self: &Arc<Self>, control: &UnixStream) -> Result<Registration, Error> {
+    pub fn register(self: &Arc<Self>, control: &Channel) -> Result<Registration, Error> {
         let control = control.try_clone().map_err(Error::start)?;
         let mut state = self.state.lock().unwrap();
         if state.stopping {

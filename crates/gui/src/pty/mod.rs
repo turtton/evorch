@@ -39,7 +39,7 @@ pub trait TerminalSpawner: Send + Sync {
     ) -> Result<PtySession, TerminalError>;
 }
 
-/// ユーザーのシェル (`$SHELL`、未設定なら `/bin/sh`) を起動する spawner です。
+/// The user’s interactive shell, hosted by the native PTY (ConPTY on Windows).
 #[derive(Debug, Clone)]
 pub struct ShellSpawner {
     program: String,
@@ -55,6 +55,12 @@ impl ShellSpawner {
     }
 
     pub fn from_env() -> Self {
+        #[cfg(windows)]
+        let program = std::env::var("COMSPEC")
+            .ok()
+            .filter(|path| Path::new(path).is_absolute())
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        #[cfg(not(windows))]
         let program = std::env::var("SHELL")
             .ok()
             .filter(|shell| !shell.trim().is_empty())
@@ -207,7 +213,104 @@ impl Drop for PtySession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+pub(crate) fn test_shell(script: Option<&str>) -> ShellSpawner {
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("cmd.exe");
+    assert!(shell.is_absolute());
+    let mut args = vec!["/d".into()];
+    if let Some(script) = script {
+        args.extend(["/q".into(), "/c".into(), script.into()]);
+    }
+    ShellSpawner::new(shell.to_str().unwrap(), args)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn conpty_roundtrip_reports_shell_exit() {
+    use crate::terminal::{GridSize, TerminalEmulator};
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(15);
+    let (tx, rx) = mpsc::channel();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("marker.txt"), b"cwd-confirmed\r\n").unwrap();
+    let mut command = test_shell(None).command(dir.path());
+    command.env("PROMPT", "EVORCH$G");
+    let mut session = PtySession::spawn(
+        command,
+        24,
+        80,
+        Some(Arc::new(move || {
+            let _ = tx.send(());
+        })),
+    )
+    .unwrap();
+    let mut emulator = TerminalEmulator::new(GridSize::new(80, 24));
+    let mut received = 0;
+    let mut tail = Vec::new();
+    // ConPTY sends screen updates. Give cmd a chance to display each result
+    // before the next command (especially exit), as an interactive user would.
+    let mut wait = |session: &mut PtySession,
+                    emulator: &mut TerminalEmulator,
+                    marker: Option<&str>| {
+        loop {
+            let bytes = session.drain_output();
+            received += bytes.len();
+            tail.extend_from_slice(&bytes);
+            tail.drain(..tail.len().saturating_sub(256));
+            emulator.feed(&bytes);
+            let replies = emulator.take_responses();
+            let code = session.exit_code();
+            if !replies.is_empty() && code.is_none() {
+                session.write(&replies).unwrap();
+            }
+            let screen = emulator.screen_lines().join("\n");
+            if marker.map_or_else(|| code.is_some(), |text| screen.contains(text)) {
+                eprintln!("ConPTY reached {marker:?} in {:?}", start.elapsed());
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                code.is_none() && !left.is_zero() && rx.recv_timeout(left).is_ok(),
+                "ConPTY waiting for {marker:?} after {:?}, exit {:?}, {received} bytes, tail {:?}, screen {:?}",
+                start.elapsed(),
+                session.exit_code(),
+                String::from_utf8_lossy(&tail),
+                screen.trim_end()
+            );
+        }
+    };
+    wait(&mut session, &mut emulator, Some("EVORCH>"));
+    session.write(b"echo %TERM_PROGRAM%-ready\r").unwrap();
+    wait(&mut session, &mut emulator, Some("evorch-ready"));
+
+    session.resize(30, 100).unwrap();
+    let size = session.master.get_size().unwrap();
+    assert_eq!((size.rows, size.cols), (30, 100));
+    assert!(emulator.resize(GridSize::new(100, 30)));
+    let cwd = "cwd-confirmed";
+    let environment = "evorch-xterm-256color-truecolor";
+    session.write(b"type marker.txt\r").unwrap();
+    wait(&mut session, &mut emulator, Some(cwd));
+    session
+        .write(b"echo %TERM_PROGRAM%-%TERM%-%COLORTERM%\r")
+        .unwrap();
+    wait(&mut session, &mut emulator, Some(environment));
+    session.write(b"exit 7\r").unwrap();
+    wait(&mut session, &mut emulator, None);
+    assert_eq!(session.exit_code(), Some(7));
+    let screen = emulator.screen_lines().join("\n");
+    assert!(
+        screen.contains(cwd) && screen.contains(environment),
+        "{screen:?}"
+    );
+    eprintln!("ConPTY input, resize and exit in {:?}", start.elapsed());
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};

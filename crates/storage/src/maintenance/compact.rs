@@ -1,7 +1,6 @@
 //! Explicit, restartable offline compaction. Never migrate the source implicitly.
 
 use std::{
-    fs::{File, OpenOptions},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -104,7 +103,7 @@ pub fn backfill_events(
     check_schema(&conn, 30)?;
     check_current_format(&conn)?;
     offline::enable_foreign_keys(&conn)?;
-    let db = Database { conn };
+    let db = Database::from_connection(conn);
     let summary = db.backfill_event_columns(options)?;
     offline::require_no_foreign_key_violations(&db.conn)?;
     Ok(summary)
@@ -186,7 +185,7 @@ pub fn compact_events(
     if options.apply {
         offline::enable_foreign_keys(&conn)?;
     }
-    let db = Database { conn };
+    let db = Database::from_connection(conn);
     let before = statistics::snapshot(&db.conn, path)?;
     let logical: u64 = db
         .conn
@@ -373,18 +372,7 @@ pub(super) fn create_backup(
 }
 
 fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(
-        options
-            .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?,
-    );
+    drop(offline::create_backup(path).map_err(|error| StorageError::Io(error.to_string()))?);
     conn.execute(
         "VACUUM INTO ?1",
         [path
@@ -393,7 +381,7 @@ fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
     )?;
     let backup = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     integrity_check(&backup)?;
-    File::open(path)
+    offline::open_backup_for_sync(path)
         .and_then(|file| file.sync_all())
         .map_err(|error| StorageError::Io(error.to_string()))?;
     Ok(())

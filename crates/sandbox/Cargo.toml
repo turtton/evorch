@@ -33,6 +33,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -53,3 +54,17 @@ security-framework = { version = "3.7", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "time", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+bitflags = "2"
+windows-security = { path = "../windows-security" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

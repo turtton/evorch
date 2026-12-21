@@ -21,48 +21,85 @@ pub struct FileLink {
     pub line: Option<usize>,
 }
 
-/// External URLs and document-only anchors stay with the normal link handler.
-/// Explicit absolute paths may point outside the project, as in editor links.
+#[cfg(windows)]
+use crate::windows_path::{comparable as display_path, local_path};
+
+#[cfg(not(windows))]
+fn local_path(_path: &Path) -> bool {
+    true
+}
+#[cfg(not(windows))]
+fn display_path(path: &Path) -> &Path {
+    path
+}
+
+/// A possible file target. Classifying rendered links must not access
+/// the filesystem or guess a working directory.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
+fn parse_file_link(link: &str) -> Option<FileLink> {
     let link = link.trim();
     if link.is_empty() || link.starts_with('#') || link.starts_with("//") {
         return None;
     }
-    let (raw, anchor) = link.split_once('#').unwrap_or((link, ""));
-    let mut line = anchor
+    let (spelling, anchor) = link.split_once('#').unwrap_or((link, ""));
+    let line = anchor
         .strip_prefix('L')
         .or_else(|| anchor.strip_prefix("line="))
         .and_then(|value| value.split(['-', ':']).next()?.parse().ok());
-    let raw = if raw.starts_with("file://") {
-        path_of_file_url(raw)?
+    let raw = if spelling
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        file_url_path(spelling)?
     } else {
-        // A final :line or :line:column is an editor location, not a URI scheme.
-        let (path, location) = split_location(raw);
-        line = line.or(location);
-        if path.contains(':') && url::Url::parse(path).is_ok() {
-            return None;
-        }
-        PathBuf::from(percent_decode(path)?)
+        PathBuf::from(percent_decode(spelling)?)
     };
-    let (path, location) = split_location(raw.to_str()?);
-    line = line.or(location).filter(|line| *line > 0);
-    let path = PathBuf::from(path);
+    // On Windows C:123 is drive-relative. Do not turn it into line
+    // 123 of a relative file called C.
+    #[cfg(windows)]
+    if !raw.is_absolute() && matches!(raw.components().next(), Some(Component::Prefix(_))) {
+        return None;
+    }
+    let (text, location) = split_location(raw.to_str()?);
+    let path = Path::new(text);
+    if text.is_empty()
+        // Only a literal scheme counts. An escaped colon in a Unix
+        // filename must survive even when followed by an editor location.
+        || (!path.is_absolute() && text.contains(':') && url::Url::parse(spelling).is_ok())
+        || !local_path(path)
+    {
+        return None;
+    }
+    Some(FileLink {
+        path: path.to_path_buf(),
+        line: line.or(location).filter(|line| *line > 0),
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_file_link(_link: &str) -> Option<FileLink> {
+    None
+}
+
+pub(crate) fn is_file_link(link: &str) -> bool {
+    parse_file_link(link).is_some()
+}
+
+/// Explicit absolute paths may point outside the project, as in editor links.
+pub fn resolve_file_link(link: &str, base: Option<&Path>) -> Option<FileLink> {
+    let FileLink { path, line } = parse_file_link(link)?;
     let path = if path.is_absolute() {
         path
     } else {
         base?.join(path)
     };
+    if !local_path(&path) {
+        return None;
+    }
     let path = path
         .canonicalize()
         .unwrap_or_else(|_| normalize_path(&path));
-    Some(FileLink { path, line })
-}
-
-/// A browser tab has no local files for a link to name.
-#[cfg(target_arch = "wasm32")]
-pub fn resolve_file_link(_link: &str, _base: Option<&Path>) -> Option<FileLink> {
-    None
+    local_path(&path).then_some(FileLink { path, line })
 }
 
 fn split_location(path: &str) -> (&str, Option<usize>) {
@@ -109,7 +146,8 @@ fn normalize_path(path: &Path) -> PathBuf {
     result
 }
 
-/// Consume only local links emitted by this pane, preserving external commands.
+/// Consume this pane's local links and leave web links for the desktop.
+/// Refused paths and relative links without a base must stay inside the app.
 pub(crate) fn take_file_links(
     ctx: &egui::Context,
     from: usize,
@@ -121,11 +159,13 @@ pub(crate) fn take_file_links(
         output.commands.retain(|command| {
             let eligible = index >= from;
             index += 1;
-            if eligible
-                && let egui::OutputCommand::OpenUrl(url) = command
-                && let Some(link) = resolve_file_link(&url.url, base)
-            {
-                links.push(link);
+            if eligible && let egui::OutputCommand::OpenUrl(url) = command {
+                if super::web_link::is_web_url(&url.url) {
+                    return true;
+                }
+                if let Some(link) = resolve_file_link(&url.url, base) {
+                    links.push(link);
+                }
                 return false;
             }
             true
@@ -290,10 +330,42 @@ fn reload_if_changed(ui: &egui::Ui, path: &Path, shown: Option<FileStamp>, poll:
 
 const IMAGE_SCHEME: &str = "evorch-preview://";
 
-/// The local path a `file://` URL names.
+/// Reject remote authorities before conversion. On Windows even a remote
+/// file URL can otherwise convert successfully to a UNC path.
 #[cfg(not(target_arch = "wasm32"))]
-fn path_of_file_url(url: &str) -> Option<PathBuf> {
-    url::Url::parse(url).ok()?.to_file_path().ok()
+fn file_url_path(raw: &str) -> Option<PathBuf> {
+    // The URL parser can discard a host when it encounters a drive
+    // segment. Require a local authority in the original spelling too.
+    let (scheme, address) = raw.split_once("://")?;
+    let (authority, path) = address.split_once('/')?;
+    if !scheme.eq_ignore_ascii_case("file")
+        || (!authority.is_empty() && !authority.eq_ignore_ascii_case("localhost"))
+        || path.starts_with(['/', '\\'])
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "file"
+        || url
+            .host_str()
+            .is_some_and(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost"))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // A bare drive letter alone is not an absolute file URL.
+        let drive = percent_decode(url.path().strip_prefix('/')?)?;
+        if !matches!(drive.as_bytes(), [letter, b':', b'/', ..] if letter.is_ascii_alphabetic()) {
+            return None;
+        }
+    }
+    url.to_file_path().ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_of_file_url(raw: &str) -> Option<PathBuf> {
+    file_url_path(raw).filter(|path| local_path(path))
 }
 
 /// A browser tab has no local files for a URL to name.
@@ -305,6 +377,9 @@ fn path_of_file_url(_url: &str) -> Option<PathBuf> {
 /// The `file://` URL of a local path.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_url_of_path(path: &Path) -> Option<url::Url> {
+    if !local_path(path) {
+        return None;
+    }
     url::Url::from_file_path(path).ok()
 }
 
@@ -548,7 +623,7 @@ pub(crate) fn copy_path_items(ui: &mut egui::Ui, path: &Path, root: Option<&Path
         ui.close();
     }
     if ui.button("Copy absolute path").clicked() {
-        ui.ctx().copy_text(path.display().to_string());
+        ui.ctx().copy_text(display_path(path).display().to_string());
         ui.close();
     }
 }
@@ -558,7 +633,7 @@ pub fn file_viewer_pane(ui: &mut egui::Ui, path: &Path, root: Option<&Path>) {
 }
 
 fn path_header(ui: &mut egui::Ui, path: &Path, root: Option<&Path>) {
-    let absolute = path.display().to_string();
+    let absolute = display_path(path).display().to_string();
     ui.horizontal(|ui| {
         match relative_path(path, root) {
             Some(relative) => {

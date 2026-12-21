@@ -247,7 +247,27 @@ impl Decision {
     }
 }
 
+/// The connected Core owns the SDK's isolation boundary. A Windows desktop can
+/// still use a subscription through a capable Core.
+pub(super) fn offers_claude(list: &SettingsSnapshot) -> bool {
+    list.provider_templates
+        .iter()
+        .any(|template| template.kind == ProviderKind::AnthropicSubscription)
+}
+
 impl<'a> ProviderState<'a> {
+    pub(super) fn offers(&self, kind: FormKind) -> bool {
+        kind != FormKind::ClaudeSubscription || self.list.is_some_and(offers_claude)
+    }
+
+    pub(super) fn unsupported(&self, form: Option<&ProviderForm>) -> bool {
+        (form.is_some_and(|form| form.kind == FormKind::ClaudeSubscription)
+            || self
+                .view()
+                .is_some_and(|view| view.kind == ProviderKind::AnthropicSubscription))
+            && self.list.is_some_and(|list| !offers_claude(list))
+    }
+
     pub(super) fn view(&self) -> Option<&'a ProviderView> {
         match self.form {
             FormState::Saved { view, .. } => Some(view),
@@ -283,6 +303,23 @@ impl<'a> ProviderState<'a> {
             } else {
                 Decision::Deny
             };
+        }
+        // A draft or an existing profile can outlive the Core that offered it.
+        // Keep inspection, deletion, selection and discarding an edit available.
+        if self.unsupported(form) {
+            match op {
+                Operation::InvalidateFetch => return Decision::Allow,
+                Operation::Save
+                | Operation::SaveAndSignIn
+                | Operation::Fetch
+                | Operation::FetchPanel
+                | Operation::KeepAsNew
+                | Operation::Duplicate
+                | Operation::Edit
+                | Operation::Reopen
+                | Operation::Account => return Decision::Deny,
+                _ => {}
+            }
         }
         let fetchable = matches!(
             state,

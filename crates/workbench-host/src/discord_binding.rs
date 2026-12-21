@@ -740,7 +740,7 @@ mod tests {
     fn the_root_is_matched_canonically_not_by_name_or_spelling() {
         let mut f = fixture();
         let link = f.root.parent().unwrap().join("alias");
-        std::os::unix::fs::symlink(&f.root, &link).unwrap();
+        test_support::files::symlink_dir(&f.root, &link).unwrap();
         f.binding.project_root = link;
         assert!(
             resolve(
@@ -1026,7 +1026,7 @@ mod tests {
     fn two_bindings_reaching_one_canonical_root_are_both_refused() {
         let f = fixture();
         let link = f.root.parent().unwrap().join("alias");
-        std::os::unix::fs::symlink(&f.root, &link).unwrap();
+        test_support::files::symlink_dir(&f.root, &link).unwrap();
         let mut second = f.binding.clone();
         second.project_root = link;
         second.channel_id = id("201");

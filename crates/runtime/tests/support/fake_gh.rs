@@ -3,6 +3,7 @@
 //! waits for events rather than for time.
 #![allow(dead_code)]
 
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
@@ -15,18 +16,22 @@ pub const OWN_REPO_JSON: &str =
 
 /// Programs the fake and its mode scripts run. The fixture's `PATH` is built from the
 /// directories of exactly these, never from the whole host `PATH`.
+#[cfg(unix)]
 const TOOLS: [&str; 6] = ["sh", "cat", "env", "head", "tr", "sha256sum"];
 
 /// Variables whose values are safe to record and to print. Nothing else of the environment
 /// is stored in clear: the real environment can hold credentials.
+#[cfg(unix)]
 const SAFE_VARIABLES: [&str; 3] = ["PATH", "GH_HOST", "GH_TELEMETRY"];
 
+#[cfg(unix)]
 pub struct FakeGh {
     dir: tempfile::TempDir,
     path: String,
 }
 
 /// One recorded start of the fake.
+#[cfg(unix)]
 pub struct Call {
     pub argv: Vec<String>,
     pub pwd: String,
@@ -39,6 +44,7 @@ pub struct Call {
     pub env: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl Call {
     pub fn var(&self, name: &str) -> Option<&str> {
         self.safe
@@ -48,6 +54,7 @@ impl Call {
     }
 }
 
+#[cfg(unix)]
 fn find_in_path(name: &str) -> PathBuf {
     let search = std::env::var_os("PATH").expect("search path");
     std::env::split_paths(&search)
@@ -60,6 +67,7 @@ fn find_in_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{name} in PATH"))
 }
 
+#[cfg(unix)]
 impl FakeGh {
     pub fn new(user: &str, repo: &str) -> Self {
         let dir = tempfile::tempdir().expect("fake gh directory");
@@ -214,11 +222,13 @@ esac
     }
 }
 
+#[cfg(unix)]
 pub struct Hold {
     entered: PathBuf,
     release: PathBuf,
 }
 
+#[cfg(unix)]
 impl Hold {
     /// Returns once the held start has run its recording and is waiting.
     pub async fn entered(&self) {

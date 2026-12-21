@@ -572,7 +572,7 @@ pub trait Feature: Send {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     /// The planned restart this feature knows the core is performing, from the
     /// core's own evidence only; `epoch` is the core the connection was to.
     fn planned_restart(
@@ -1004,7 +1004,7 @@ impl Features {
     /// The planned restart to wait for when the connection ends (see
     /// [`Feature::planned_restart`]).
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub fn planned_restart(
         &self,
         epoch: workbench_protocol::wire::InstanceEpoch,
@@ -1041,7 +1041,7 @@ impl Features {
 
     /// A person asked for a page in the system's default app. The words of why not when it
     /// cannot be taken up now.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(unix, windows))]
     pub fn request_external(
         &mut self,
         open: super::transcript::artifacts::OpenArtifact,
@@ -1058,7 +1058,7 @@ impl Features {
     }
 
     /// The next note of the default-app requests for the status line, and whether more wait.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(unix, windows))]
     pub fn take_external_notice(&mut self) -> Option<(String, bool)> {
         self.browser_mut()?.take_external_notice()
     }
@@ -2114,6 +2114,7 @@ impl<'a> DockPass<'a> {
                 if let Some(wait) = browser.drive_inline(&mut ctx) {
                     ui.ctx().request_repaint_after(wait);
                 }
+                #[cfg(any(unix, windows))]
                 browser.drive_external(&mut ctx);
             }
         }

@@ -293,7 +293,7 @@ fn adopt(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::lifecycle::shutdown_watchdog::test_clock::{self, TestClock};

@@ -8,11 +8,11 @@
 //! confirmed bytes of the copy, copied into a private directory of its own ([`copy_into`]); the
 //! run's copy is only read, and it keeps growing past those bytes while the run goes on.
 
-use std::{io::Read as _, path::Path};
+use std::path::Path;
 
 use super::{
     hub::{ForkKey, ForkPoint},
-    store::{self, Transcript},
+    store,
 };
 
 /// Why a question cannot be answered from the fork point, as the text the user sees.
@@ -78,8 +78,13 @@ pub(super) fn judge(
 /// # Errors
 /// The copy is shorter than the confirmed bytes, cannot be read or written, or does not hold the
 /// confirmed position (the run's copy was replaced).
+#[cfg(unix)]
 pub(super) fn copy_into(point: &ForkPoint, config_dir: &Path) -> Result<(), String> {
-    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    use super::store::Transcript;
+    use std::{
+        io::{Read as _, Write as _},
+        os::unix::fs::OpenOptionsExt as _,
+    };
 
     let from = point.config_dir.join(&point.extent.rel);
     let to = config_dir.join(&point.extent.rel);
@@ -117,6 +122,11 @@ pub(super) fn copy_into(point: &ForkPoint, config_dir: &Path) -> Result<(), Stri
                 .to_owned(),
         ),
     }
+}
+
+#[cfg(windows)]
+pub(super) fn copy_into(_point: &ForkPoint, _config_dir: &Path) -> Result<(), String> {
+    Err(super::NO_ISOLATION.into())
 }
 
 #[cfg(test)]

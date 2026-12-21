@@ -9,11 +9,52 @@ use crate::file_scope::{
     AuthorizedFileTargets, FileScope, open_pass_through_selected, open_selected,
 };
 use crate::tools::browser::{UploadRequest, upload_boundary_denial};
-use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
+use crate::tools::file_access::{JUSTIFICATION, READ_SCOPE, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
 
+/// Check the original spelling before a join onto a verbatim drive path
+/// can erase parent components or reinterpret a drive-relative name.
+#[cfg(windows)]
+pub(super) fn valid_file_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    let mut parts = path.components().peekable();
+    if let Some(Component::Prefix(prefix)) = parts.peek() {
+        if !path.is_absolute()
+            || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return false;
+        }
+        parts.next();
+        if parts.next() != Some(Component::RootDir) {
+            return false;
+        }
+    }
+    parts.all(|part| match part {
+        Component::Normal(name) => name
+            .to_str()
+            .is_some_and(|s| windows_security::relative::check_name(s).is_ok()),
+        Component::CurDir => true,
+        _ => false,
+    })
+}
+
 impl ToolExecutor {
+    #[cfg(windows)]
+    pub(super) fn has_file_boundary(&self) -> bool {
+        let workspace = self
+            .workspace_boundary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        workspace
+            || self
+                .file_boundary
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+
     /// Constrain direct filesystem tools to an existing workspace directory.
     ///
     /// This is opt-in: ordinary executors retain their existing access policy.
@@ -78,6 +119,7 @@ impl ToolExecutor {
             reason: "benchmark tool access must stay inside the recorded workspace".into(),
             guidance: None,
         };
+        let file_target = is_file_tool(name);
         let paths: Vec<PathBuf> = match name {
             "shell" | "git_diff" => args
                 .get("cwd")
@@ -85,7 +127,7 @@ impl ToolExecutor {
                 .map(PathBuf::from)
                 .into_iter()
                 .collect(),
-            _ if is_file_tool(name) => self
+            _ if file_target => self
                 .file_targets(name, args)
                 .map_err(|_| deny())?
                 .into_iter()
@@ -104,11 +146,18 @@ impl ToolExecutor {
         for path in &paths {
             // Avoid resolving a missing path through lexical parent traversal.
             // Absolute paths are supported only within the frozen workspace.
+            let inside = path.starts_with(root);
+            // On Windows a canonical workspace has a verbatim prefix even
+            // when the caller supplied a DOS path. Compare local spelling
+            // only here. Every resolution and handle check still follows.
+            #[cfg(windows)]
+            let inside = inside
+                || (file_target && sandbox::windows::local_relative_path(path, root).is_some());
             if !path.is_absolute()
                 || path.components().any(|part| part == Component::ParentDir)
-                || !path.starts_with(root)
-                || !existing_ancestor_is_inside(path, root)?
-                || (is_file_tool(name)
+                || !inside
+                || !existing_ancestor_is_inside(path, root, file_target)?
+                || (file_target
                     && !canonical_entry_location(path).is_some_and(|entry| entry.starts_with(root)))
                 || std::fs::metadata(path)
                     .is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir())
@@ -402,7 +451,7 @@ impl ToolExecutor {
                 .ok_or_else(|| unresolvable_denial(&path))?;
             if selection.access().is_none() {
                 return Err(format!(
-                    "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths), so its content is neither read nor handed to a language server. If the location is needed, ask the user to register it as an allowed directory of the project.",
+                    "{} is outside the sandbox boundary ({READ_SCOPE}), so its content is neither read nor handed to a language server. If the location is needed, ask the user to register it as an allowed directory of the project.",
                     location.display()
                 ));
             }
@@ -470,7 +519,7 @@ impl ToolExecutor {
     }
 }
 
-fn file_path_keys(name: &str) -> &'static [&'static str] {
+pub(super) fn file_path_keys(name: &str) -> &'static [&'static str] {
     match name {
         "read" | "write" | "edit" | "grep" | "code_symbols" => &["path"],
         _ => &[],
@@ -532,8 +581,9 @@ impl ToolExecutor {
     /// against this run's workspace and normalized as
     /// [`apply_patch::targets`] does, so the boundary checks the very paths the
     /// tool writes; without a workspace they stay relative and no boundary
-    /// admits them. Unlike `targets`, a `..` is kept for [`canonical_location`]
-    /// to refuse. A patch that does not parse names no path, and the tool then
+    /// admits them. Reject `..` before Windows joins can normalize them.
+    /// Elsewhere keep them for [`canonical_location`] to refuse.
+    /// A patch that does not parse names no path, and the tool then
     /// rejects it with the same parser before touching any file.
     ///
     /// # Errors
@@ -552,6 +602,10 @@ impl ToolExecutor {
             let Ok(raw) = apply_patch::targets_raw(input) else {
                 return Ok(Vec::new());
             };
+            #[cfg(windows)]
+            if let Some((path, _)) = raw.iter().find(|(path, _)| !valid_file_path(path)) {
+                return Err(unresolvable_denial(path));
+            }
             let root = self.default_cwd();
             raw.into_iter()
                 .map(|(path, _)| {
@@ -577,6 +631,12 @@ impl ToolExecutor {
                 .map(|path| (PathBuf::from(path), write))
                 .collect()
         };
+        #[cfg(windows)]
+        if name != apply_patch::tool_contract::NAME
+            && let Some((path, _)) = targets.iter().find(|(path, _)| !valid_file_path(path))
+        {
+            return Err(unresolvable_denial(path));
+        }
         if let Some((path, _)) = targets.iter().find(|(path, _)| {
             std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir())
         }) {
@@ -599,6 +659,11 @@ fn canonical_location(path: &Path) -> Option<PathBuf> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
             Ok(mut resolved) => {
+                // A missing descendant can be created only below a directory.
+                // Windows also reports NotFound for a child of an ordinary file.
+                if !missing.is_empty() && !resolved.is_dir() {
+                    return None;
+                }
                 resolved.extend(missing.iter().rev());
                 return Some(resolved);
             }
@@ -704,8 +769,13 @@ fn read_only_problem(path: &Path) -> String {
 /// A run confined to its own scratch has no reviewed retry to suggest.
 fn confined_denial(path: &Path, read_only: bool) -> String {
     if read_only {
+        let scratch = if cfg!(windows) {
+            "its own scratch directory"
+        } else {
+            "its own scratch ($TMPDIR)"
+        };
         format!(
-            "{}. Nothing was changed: this run writes only in its own scratch ($TMPDIR).",
+            "{}. Nothing was changed: this run writes only in {scratch}.",
             read_only_problem(path)
         )
     } else {
@@ -724,7 +794,7 @@ fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
         read_only_problem(path)
     } else {
         format!(
-            "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths)",
+            "{} is outside the sandbox boundary ({READ_SCOPE})",
             path.display()
         )
     };
@@ -824,10 +894,20 @@ fn bounded(text: &str, max: usize) -> String {
     format!("{}…[{} more bytes]", &text[..end], text.len() - end)
 }
 
-fn existing_ancestor_is_inside(path: &Path, root: &Path) -> Result<bool, ToolError> {
+fn existing_ancestor_is_inside(
+    path: &Path,
+    root: &Path,
+    file_target: bool,
+) -> Result<bool, ToolError> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
-            Ok(resolved) => return Ok(resolved.starts_with(root)),
+            Ok(resolved) => {
+                return Ok(resolved.starts_with(root)
+                    && (!file_target || ancestor == path || resolved.is_dir()));
+            }
+            Err(error) if file_target && error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Ok(false);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A dangling link must not be treated as a new file.
                 if std::fs::symlink_metadata(ancestor).is_ok() {
@@ -879,12 +959,22 @@ mod apply_patch_tests {
     }
 
     // Every path is a write target, resolved and normalized like the tool's;
-    // `..` survives for canonical_location to refuse.
+    // Unix keeps `..` for canonical_location to refuse. Windows must refuse it before joining.
     #[test]
     fn file_targets_list_every_patch_path_as_a_write() {
+        #[cfg(unix)]
         let root = Path::new("/workspace/root");
+        #[cfg(windows)]
+        let root = Path::new(r"\\?\C:\workspace\root");
         let patch = "*** Begin Patch\n*** Add File: ./a//b.txt\n+x\n*** Delete File: /abs/c.txt\n*** Update File: src/old.rs\n*** Move to: ../moved.rs\n@@\n-a\n+b\n*** End Patch";
         let args = serde_json::json!({ "input": patch });
+        #[cfg(windows)]
+        assert!(
+            executor(Some(root))
+                .file_targets("apply_patch", &args)
+                .is_err()
+        );
+        #[cfg(unix)]
         assert_eq!(
             executor(Some(root)).file_targets("apply_patch", &args),
             Ok(vec![
@@ -894,27 +984,27 @@ mod apply_patch_tests {
                 (PathBuf::from("/workspace/root/../moved.rs"), true),
             ])
         );
-        let resolved: Vec<_> = apply_patch::targets(
-            "*** Begin Patch\n*** Add File: ./a//b.txt\n+x\n*** End Patch",
-            Some(root),
-        )
-        .unwrap()
-        .into_iter()
-        .map(|target| (target.resolved, true))
-        .collect();
+        let valid = format!(
+            "*** Begin Patch\n*** Add File: ./a//b.txt\n+x\n*** Delete File: {}\n*** Update File: src/old.rs\n*** Move to: moved.rs\n@@\n-a\n+b\n*** End Patch",
+            root.join("abs/c.txt").display()
+        );
+        let resolved: Vec<_> = apply_patch::targets(&valid, Some(root))
+            .unwrap()
+            .into_iter()
+            .map(|target| (target.resolved, true))
+            .collect();
+        assert_eq!(resolved.len(), 4);
+        let valid_args = serde_json::json!({"input": valid});
         assert_eq!(
-            executor(Some(root)).file_targets(
-                "apply_patch",
-                &serde_json::json!({
-                    "input": "*** Begin Patch\n*** Add File: ./a//b.txt\n+x\n*** End Patch"
-                })
-            ),
+            executor(Some(root)).file_targets("apply_patch", &valid_args),
             Ok(resolved)
         );
         // Without a workspace a relative path stays relative, which no
         // boundary places.
         assert_eq!(
-            executor(None).file_targets("apply_patch", &args).unwrap()[0],
+            executor(None)
+                .file_targets("apply_patch", &valid_args)
+                .unwrap()[0],
             (PathBuf::from("./a/b.txt"), true)
         );
         for input in ["not a patch", ""] {

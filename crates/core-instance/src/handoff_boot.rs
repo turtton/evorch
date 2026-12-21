@@ -8,9 +8,20 @@ use std::{
     time::Duration,
 };
 
-#[path = "handoff_physical_deadline.rs"]
+#[cfg_attr(target_os = "linux", path = "handoff_physical_deadline.rs")]
+#[cfg_attr(windows, path = "windows/deadline.rs")]
 mod physical_deadline;
 pub use physical_deadline::PhysicalAdoptDeadline;
+
+fn exit_immediately(code: i32) -> ! {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a terminal boot failure must not run atexit or destructors.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    windows_security::job::exit_immediately(code as u32)
+}
 
 pub const BOOT_TIMEOUT_SECS: u64 = 120;
 const LIMIT_NS: u64 = BOOT_TIMEOUT_SECS * 1_000_000_000;
@@ -55,6 +66,15 @@ impl BootDeadline {
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid handoff boot deadline")
 }
+#[cfg(windows)]
+fn monotonic_ns() -> io::Result<u64> {
+    // SAFETY: this system-wide, monotonic clock shares an origin across
+    // processes. Reconstructing a new Instant on entry would reset the budget.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+        .checked_mul(1_000_000)
+        .ok_or_else(invalid)
+}
+#[cfg(target_os = "linux")]
 fn monotonic_ns() -> io::Result<u64> {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -125,6 +145,9 @@ struct Shared {
 pub struct BootWatchdog {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    signal_reader: Option<super::ShutdownInbox>,
+    #[cfg(target_os = "linux")]
     signal_reader: Option<(std::os::unix::net::UnixStream, JoinHandle<()>)>,
     deadline: BootDeadline,
     now: Arc<dyn Fn() -> io::Result<u64> + Send + Sync>,
@@ -140,13 +163,19 @@ impl BootWatchdog {
         deadline: BootDeadline,
         now: Arc<dyn Fn() -> io::Result<u64> + Send + Sync>,
     ) -> io::Result<Self> {
-        Self::start_prepared(instance, deadline, now, None)
+        Self::start_prepared(
+            instance,
+            deadline,
+            now,
+            #[cfg(target_os = "linux")]
+            None,
+        )
     }
     fn start_prepared(
         instance: Arc<Instance>,
         deadline: BootDeadline,
         now: Arc<dyn Fn() -> io::Result<u64> + Send + Sync>,
-        previous_mask: Option<libc::sigset_t>,
+        #[cfg(target_os = "linux")] previous_mask: Option<libc::sigset_t>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -164,6 +193,7 @@ impl BootWatchdog {
             .name("restart-boot-deadline".into())
             .spawn(move || {
                 let _lifetime = lifetime;
+                #[cfg(target_os = "linux")]
                 if let Some(previous_mask) = previous_mask {
                     let error = unsafe {
                         libc::pthread_sigmask(
@@ -178,12 +208,9 @@ impl BootWatchdog {
                     }
                 }
                 if started.send(Ok(())).is_err() {
-                    unsafe { libc::_exit(BootFailure::BeforeAdopt.exit_code()) }
+                    exit_immediately(BootFailure::BeforeAdopt.exit_code())
                 }
-                let mut state = child
-                    .state
-                    .lock()
-                    .unwrap_or_else(|_| unsafe { libc::_exit(70) });
+                let mut state = child.state.lock().unwrap_or_else(|_| exit_immediately(70));
                 loop {
                     if state.ready {
                         return;
@@ -195,14 +222,17 @@ impl BootWatchdog {
                     let Some(remaining) = remaining else {
                         // No destructors/atexit/IO: blocked writer/fsync/Drop cannot
                         // delay this syscall. The OS closes the inherited OFD.
-                        unsafe {
-                            libc::_exit(state.failure.exit_code());
-                        }
+                        exit_immediately(state.failure.exit_code());
                     };
+                    // Windows condition variable waits exclude suspend time,
+                    // but the shared boot clock includes it. Recheck after wake.
+                    let timeout = Duration::from_nanos(remaining);
+                    #[cfg(windows)]
+                    let timeout = timeout.min(Duration::from_secs(1));
                     state = child
                         .wake
-                        .wait_timeout(state, Duration::from_nanos(remaining))
-                        .unwrap_or_else(|_| unsafe { libc::_exit(70) })
+                        .wait_timeout(state, timeout)
+                        .unwrap_or_else(|_| exit_immediately(70))
                         .0;
                 }
             })?;
@@ -224,9 +254,27 @@ impl BootWatchdog {
             instance,
         })
     }
+    /// Windows control notifications are permanently latched by the console
+    /// callback. There is no consumable signal to race with the next reader.
+    #[cfg(windows)]
+    pub fn watch_shutdown(&mut self, inbox: &super::ShutdownInbox) -> io::Result<()> {
+        if self.signal_reader.is_some() {
+            return Err(io::Error::other("boot signals already installed"));
+        }
+        self.signal_reader = Some(*inbox);
+        self.check_console();
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn check_console(&self) {
+        if let Some(signal) = self.signal_reader.and_then(|inbox| inbox.pending()) {
+            self.shutdown_signal(signal);
+        }
+    }
     /// An independent signalfd reader covers blocking lease/migration/writer IO.
     /// Ready and signal consumption share the state lock, so a signal arriving
     /// after Ready remains available to the ordinary lifecycle reader.
+    #[cfg(target_os = "linux")]
     pub fn watch_shutdown(&mut self, inbox: &super::ShutdownInbox) -> io::Result<()> {
         use std::os::fd::{AsFd, AsRawFd};
         if self.signal_reader.is_some() {
@@ -287,6 +335,8 @@ impl BootWatchdog {
         Ok(())
     }
     pub fn terminal_failure(&self) -> Option<BootFailure> {
+        #[cfg(windows)]
+        self.check_console();
         let state = self.shared.state.lock().unwrap();
         state.terminating.then_some(state.failure)
     }
@@ -336,6 +386,8 @@ impl BootWatchdog {
     /// Only after Ready readback/control bind. Activation and child spawning
     /// remain gated until this succeeds. Equality with the deadline is failure.
     pub fn ready(mut self) -> Result<Arc<Instance>, Self> {
+        #[cfg(windows)]
+        self.check_console();
         let accepted = {
             let mut state = self.shared.state.lock().unwrap();
             if state.ready_at((self.now)(), self.deadline.deadline_ns) {
@@ -351,6 +403,7 @@ impl BootWatchdog {
         if let Some(thread) = self.thread.take() {
             thread.join().expect("boot monitor panicked");
         }
+        #[cfg(target_os = "linux")]
         if let Some((mut wake, thread)) = self.signal_reader.take() {
             use std::io::Write;
             let _ = wake.write_all(&[1]);
@@ -366,13 +419,11 @@ impl BootWatchdog {
     /// outside this monitor and cannot postpone its deadline.
     pub fn exit_after_diagnostic(&self) -> ! {
         let state = self.shared.state.lock().unwrap();
-        unsafe {
-            libc::_exit(state.failure.exit_code());
-        }
+        exit_immediately(state.failure.exit_code())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::{ConfigIdentity, LaunchGuard};

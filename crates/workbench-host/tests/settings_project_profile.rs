@@ -421,7 +421,7 @@ async fn a_configuration_directory_that_leads_outside_the_project_is_not_used() 
     let mut f = Fixture::new(USER);
     let root = f.root();
     let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.join(".agents")).unwrap();
+    test_support::files::symlink_dir(outside.path(), root.join(".agents")).unwrap();
     assert!(f.settings.project_role_profile(&root).is_none());
     let revision = config_revision_of_nothing();
     let (state, _) = f
@@ -519,8 +519,8 @@ async fn a_failed_composition_writes_nothing_so_no_link_can_be_followed() {
     std::fs::write(&victim, "outside data").unwrap();
     let directory = config::project_main_config_path(&root);
     let directory = directory.parent().unwrap();
-    std::os::unix::fs::symlink(&victim, directory.join("config.toml.restore")).unwrap();
-    std::os::unix::fs::symlink(&victim, directory.join("config.toml.tmp")).unwrap();
+    test_support::files::symlink_file(&victim, directory.join("config.toml.restore")).unwrap();
+    test_support::files::symlink_file(&victim, directory.join("config.toml.tmp")).unwrap();
     *f.refuse.lock().unwrap() = Some("route `x` has no provider".into());
     let revision = f.view(&root).revision;
     let (state, message) = f
@@ -607,7 +607,7 @@ async fn a_directory_moved_while_the_models_compose_is_a_conflict() {
     let place = outside.path().to_path_buf();
     *f.during.lock().unwrap() = Some(Box::new(move |root| {
         std::fs::rename(root.join(".agents"), root.join(".agents-moved")).unwrap();
-        std::os::unix::fs::symlink(&place, root.join(".agents")).unwrap();
+        test_support::files::symlink_dir(&place, root.join(".agents")).unwrap();
     }));
     let revision = f.view(&root).revision;
     let (state, _) = f
@@ -698,7 +698,7 @@ async fn a_registered_root_or_ancestor_that_became_a_link_is_not_followed() {
     write_project_file(&elsewhere, "role_profile = \"cheap\"\n");
 
     std::fs::rename(&project, base_path.join("project-moved")).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &project).unwrap();
+    test_support::files::symlink_dir(&elsewhere, &project).unwrap();
     assert!(f.settings.project_role_profile(&project).is_none());
     let (state, _) = f
         .select("root-link", "project-3", Some("cheap"), &revision)
@@ -706,10 +706,10 @@ async fn a_registered_root_or_ancestor_that_became_a_link_is_not_followed() {
         .unwrap();
     failed_with(&state, ErrorCode::InvalidRequest);
 
-    std::fs::remove_file(&project).unwrap();
+    test_support::files::unlink_dir(&project).unwrap();
     std::fs::rename(base_path.join("project-moved"), &project).unwrap();
     std::fs::rename(&ancestor, base_path.join("ancestor-moved")).unwrap();
-    std::os::unix::fs::symlink(base_path.join("ancestor-moved"), &ancestor).unwrap();
+    test_support::files::symlink_dir(base_path.join("ancestor-moved"), &ancestor).unwrap();
     assert!(f.settings.project_role_profile(&project).is_none());
     let (state, _) = f
         .select("ancestor-link", "project-3", Some("cheap"), &revision)
@@ -742,7 +742,7 @@ async fn a_project_inside_the_core_configuration_is_refused() {
     let real = base_path.join("real");
     std::fs::create_dir(&real).unwrap();
     let alias = base_path.join("alias");
-    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    test_support::files::symlink_dir(&real, &alias).unwrap();
     let stored = alias.canonicalize().unwrap();
     let container = std::env::temp_dir().canonicalize().unwrap();
     let mut f = Fixture::with_projects(USER, |user| {
@@ -799,7 +799,7 @@ async fn a_directory_that_becomes_a_link_before_it_is_created_is_refused() {
     let outside = tempfile::tempdir().unwrap();
     let place = outside.path().to_path_buf();
     *f.during.lock().unwrap() = Some(Box::new(move |root| {
-        std::os::unix::fs::symlink(&place, root.join(".agents")).unwrap();
+        test_support::files::symlink_dir(&place, root.join(".agents")).unwrap();
     }));
     let revision = f.view(&root).revision;
     let (state, _) = f
@@ -821,7 +821,10 @@ async fn only_a_plain_file_is_read() {
     let root = f.root();
     let path = config::project_main_config_path(&root);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    #[cfg(unix)]
     test_support::make_fifo(&path);
+    #[cfg(windows)]
+    std::fs::create_dir(&path).unwrap();
     assert!(f.settings.project_role_profile(&root).is_none());
     let (state, _) = f
         .select(
@@ -833,11 +836,14 @@ async fn only_a_plain_file_is_read() {
         .await
         .unwrap();
     failed_with(&state, ErrorCode::InvalidRequest);
+    #[cfg(unix)]
     std::fs::remove_file(&path).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(&path).unwrap();
 
     let target = f.second.path().join("real.toml");
     std::fs::write(&target, "role_profile = \"wide\"\n").unwrap();
-    std::os::unix::fs::symlink(&target, &path).unwrap();
+    test_support::files::symlink_file(&target, &path).unwrap();
     assert!(f.settings.project_role_profile(&root).is_none());
     let (state, _) = f
         .select(
@@ -907,27 +913,42 @@ async fn the_reserved_setup_project_cannot_select_a_role_configuration() {
 //       project are not replaced, and no temporary file is left behind
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_that_fails_leaves_the_file_the_models_and_the_directory_as_they_were() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new(USER);
     let root = f.root();
-    let revision = f.view(&root).revision;
     let directory = root.join(".agents").join("evorch");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // A superuser writes where a mode forbids it; the failure cannot be provoked there.
-    let writable = std::fs::File::create(directory.join("probe")).is_ok();
+    #[cfg(windows)]
+    let _held = {
+        let path = config::project_main_config_path(&root);
+        std::fs::write(&path, "").unwrap();
+        test_support::files::prevent_replace(&path)
+    };
+    let revision = f.view(&root).revision;
+    #[cfg(unix)]
+    let writable = {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::File::create(directory.join("probe")).is_ok()
+    };
     let (state, _) = f
         .select("denied", "project-1", Some("cheap"), &revision)
         .await
         .unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
     if writable {
         return;
     }
     assert!(matches!(state, OperationState::Failed { .. }), "{state:?}");
-    assert!(f.project_file(&root).is_none());
+    let original = cfg!(windows).then(String::new);
+    assert_eq!(f.project_file(&root), original);
     assert!(f.applied.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(&directory).unwrap().count(),
+        usize::from(cfg!(windows))
+    );
 }
 
 // Given: a role configuration that only an included file of the user configuration defines

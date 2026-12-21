@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use sandbox::{CommandSpec, Sandbox, WrappedCommand};
+use sandbox::{
+    Sandbox, WrappedCommand,
+    exec::{ShellLaunch, ShellSpec},
+};
 use serde::Deserialize;
 
 use crate::error::ToolError;
@@ -22,6 +25,8 @@ use crate::tools::shell_escalation::{
 };
 
 mod guidance;
+#[cfg(windows)]
+pub(in crate::tools) use guidance::{EDITS, SEARCH};
 #[cfg(test)]
 mod job_tests;
 mod jobs;
@@ -153,7 +158,7 @@ impl Shell {
 
     /// 子プロセスへ追加で渡す環境変数を指定して shell ツールを生成する。
     ///
-    /// `extra_env` は [`CommandSpec::extra_env`] 経由で sandbox の
+    /// `extra_env` は [`sandbox::CommandSpec::extra_env`] 経由で sandbox の
     /// 環境統合に渡される。隔離時は最小環境へ追加し、審査済みホスト実行では
     /// 継承したプロセス環境を上書きする。
     pub fn with_env(sandbox: Arc<dyn Sandbox>, extra_env: Vec<(String, String)>) -> Self {
@@ -215,7 +220,7 @@ struct ShellArgs {
     #[serde(default)]
     action: Option<String>,
     yield_ms: Option<u64>,
-    /// 実行する POSIX シェルコマンド（pipe、redirect、&&、glob をサポート）。
+    /// The platform shell script submitted for execution.
     command: String,
     /// [deprecated] command に空白区切りで追記するシェル構文。command 内への記述を推奨。
     #[serde(default)]
@@ -240,7 +245,7 @@ impl Tool for Shell {
     }
 
     fn description(&self) -> &str {
-        guidance::DESCRIPTION
+        guidance::description()
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -248,13 +253,13 @@ impl Tool for Shell {
             "type": "object",
             "properties": {
                 "action": {"type":"string", "enum":["start", "poll", "stdin", "stop"], "default":"start"},
-                "command": {"type":"string", "minLength":1, "description":"POSIX shell command. Required for start."},
+                "command": {"type":"string", "minLength":1, "description":guidance::COMMAND},
                 "args": {"type":"array", "items":{"type":"string"}, "deprecated":true, "description":"Deprecated shell fragments; put all shell syntax in command."},
                 "interactive": {"type":"boolean", "default":false, "description":"Use a PTY. With yield_ms, retain stdin for later input."},
                 "sandbox_access": {"type":"string", "enum":["isolated", "network", "unsandboxed"], "default":"isolated", "description":guidance::ACCESS_DESCRIPTION},
                 "justification": {"type":"string", "description":"Why this command needs network or unsandboxed access. Required and nonempty for either mode."},
                 "cwd": {"type":"string", "description":"Start directory; cannot change an existing job's cwd."},
-                "timeout_ms": {"type":"integer", "minimum":1, "description":"Total command lifetime. Defaults to 1 hour; no cap."},
+                "timeout_ms": {"type":"integer", "minimum":1, "description":guidance::TIMEOUT},
                 "max_wait_ms": {"type":"integer", "minimum":jobs::MIN_POLL_MAX_WAIT_MS, "description":"Poll only: the longest this poll waits for the job to finish, at least 100, default 1800000 (30 minutes). At the limit the poll returns status running with the elapsed time and the last few output lines; the command keeps running and its own timeout_ms is unchanged."},
                 "return_on": {"type":"string", "enum":["completion", "output"], "default":"completion", "description":"Poll only: completion waits for terminal teardown or new input, ignoring output. Select output explicitly to also return on new output (for interactive prompts). Stdin always returns on output or completion."},
                 "yield_ms": {"type":"integer", "minimum":0, "maximum":jobs::MAX_WAIT_YIELD_MS, "description":"Start, stdin and stop only. Start: 0..1800000 (30 minutes) returns a job handle after completion or this deadline (earlier when a user or parent message arrives), ignoring output. Stdin/stop: defaults to 0, max 60000; stdin returns on output or completion, stop waits for teardown or the deadline. Zero returns immediately. Waiting never restarts the command or extends timeout_ms."},
@@ -469,7 +474,36 @@ impl Shell {
             });
         }
         let command = build_shell_command(&args.command, &args.args);
-        let shell_args = vec!["-c".to_string(), command];
+        // Resolve the dialect before review. Approval, launch and any review
+        // of later stdin must see the same complete script, including args.
+        #[cfg(windows)]
+        let command = {
+            if args.interactive && matches!(args.sandbox_access, SandboxAccess::Network) {
+                return Err(ToolError::InvalidArgs {
+                    detail: "Network-only terminal access is unavailable on Windows".into(),
+                });
+            }
+            if command.contains('\0') {
+                return Err(ToolError::InvalidArgs {
+                    detail: "the shell command contains a NUL character".into(),
+                });
+            }
+            let mode = if args.interactive {
+                "(interactive ConPTY)"
+            } else {
+                "-NonInteractive"
+            };
+            if matches!(
+                args.sandbox_access,
+                SandboxAccess::Isolated | SandboxAccess::Network
+            ) {
+                command
+            } else {
+                format!(
+                    "# Windows PowerShell -NoProfile {mode}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{command}"
+                )
+            }
+        };
         let root = self
             .default_cwd
             .lock()
@@ -493,6 +527,10 @@ impl Shell {
             SandboxAccess::Network => Some(ShellAccess::Network),
             SandboxAccess::Unsandboxed => Some(ShellAccess::Host),
         };
+        // Freeze the operation before the network gate. The approved
+        // command is never reparsed or handed to PowerShell.
+        #[cfg(windows)]
+        let mut network_read = None;
         let mut escalated_input = None;
         let mut pinned: Option<(PinnedLaunch, Vec<String>)> = None;
         let sandbox = if let Some(access) = access {
@@ -511,6 +549,28 @@ impl Shell {
             } else {
                 None
             };
+            #[cfg(windows)]
+            if let Some(network) = &network_sandbox {
+                let plan = network.prepare_shell(ShellSpec {
+                    script: command.clone(),
+                    interactive: args.interactive,
+                    cwd: cwd.clone(),
+                    extra_env: self
+                        .extra_env
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                });
+                match plan {
+                    Ok(ShellLaunch::PublicRead(read)) => network_read = Some(read),
+                    Ok(_) => {
+                        return Ok(ToolResult::error(
+                            "Network access cannot launch Windows processes",
+                        ));
+                    }
+                    Err(error) => return Ok(ToolResult::error(error.to_string())),
+                }
+            }
             // 審査中にロックを保持せず、gate と実行経路を同じスナップショットから使う。
             let escalation = self.escalation.read().ok().and_then(|slot| slot.clone());
             let Some(escalation) = escalation else {
@@ -536,7 +596,7 @@ impl Shell {
                     .gate
                     .decide_pinned_execution(
                         ctx,
-                        &shell_args[1],
+                        &command,
                         &args.justification,
                         execution,
                         PinHost {
@@ -561,14 +621,14 @@ impl Shell {
             } else {
                 escalation
                     .gate
-                    .decide_execution(ctx, &shell_args[1], &args.justification, execution)
+                    .decide_execution(ctx, &command, &args.justification, execution)
                     .await
             };
             match decision {
                 EscalationDecision::Approve => {
                     escalated_input = Some(jobs::EscalatedInput {
                         gate: escalation.gate,
-                        command: shell_args[1].clone(),
+                        command: command.clone(),
                         justification: args.justification.clone(),
                         // A stdin continuation is reviewed with the directory it really runs in.
                         cwd: pinned
@@ -592,7 +652,13 @@ impl Shell {
         } else {
             Arc::clone(&self.sandbox)
         };
-        let (wrapped, pinned_env) = if let Some((launch, pinned_args)) = pinned {
+        #[cfg(windows)]
+        let reviewed = network_read.map(ShellLaunch::PublicRead);
+        #[cfg(unix)]
+        let reviewed: Option<ShellLaunch> = None;
+        let (wrapped, pinned_env) = if let Some(read) = reviewed {
+            (read, None)
+        } else if let Some((launch, pinned_args)) = pinned {
             // The gate fixed the program, arguments, directory and environment.
             let wrapped = WrappedCommand {
                 fds: Default::default(),
@@ -602,7 +668,7 @@ impl Shell {
                 inherit_env: false,
                 env: Vec::new(),
             };
-            (wrapped, Some(launch.env))
+            (ShellLaunch::Command(wrapped), Some(launch.env))
         } else {
             #[cfg_attr(
                 dylint_lib = "evorch_lints",
@@ -612,9 +678,9 @@ impl Shell {
                 )
             )]
             let wrapped = sandbox
-                .wrap(CommandSpec {
-                    program: "sh".to_string(),
-                    args: shell_args,
+                .prepare_shell(ShellSpec {
+                    script: command,
+                    interactive: args.interactive,
                     cwd,
                     extra_env: self
                         .extra_env
@@ -630,20 +696,9 @@ impl Shell {
                 })?;
             (wrapped, None)
         };
-        #[cfg_attr(
-            dylint_lib = "evorch_lints",
-            allow(
-                evorch_error_cause_stringified,
-                reason = "ToolError exposes shell launch failures as final detail text"
-            )
-        )]
-        wrapped.preflight().map_err(|error| {
-            // error-boundary: presentation — ToolError detail is the final shell launch failure text
-            ToolError::SpawnFailed {
-                command: wrapped.program.clone(),
-                detail: error.to_string(),
-            }
-        })?;
+        wrapped
+            .preflight()
+            .map_err(|error| ToolError::spawn_failed(wrapped.program(), error))?;
         self.jobs
             .start(
                 ctx,
@@ -655,7 +710,9 @@ impl Shell {
                     escalated: escalated_input,
                     pinned_env,
                     sandbox,
-                    cpu: if access == Some(ShellAccess::Host) {
+                    cpu: if access == Some(ShellAccess::Host)
+                        || (cfg!(windows) && access == Some(ShellAccess::Network))
+                    {
                         None
                     } else {
                         cpu
@@ -673,14 +730,6 @@ fn build_shell_command(command: &str, args: &[String]) -> String {
         combined.push_str(arg);
     }
     combined
-}
-
-/// 起動系の失敗を [`ToolError::SpawnFailed`] へ変換する。
-fn spawn_failed(command: &str, error: impl std::fmt::Display) -> ToolError {
-    ToolError::SpawnFailed {
-        command: command.to_string(),
-        detail: error.to_string(),
-    }
 }
 
 /// 入出力の失敗を [`ToolError::Io`] へ変換する。

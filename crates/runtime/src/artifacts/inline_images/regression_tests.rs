@@ -31,16 +31,18 @@ fn rejects_swap(image: bool, scratch: bool, swap: &str) {
         move || match swap.as_str() {
             "symlink" => {
                 std::fs::remove_file(&changed).unwrap();
-                std::os::unix::fs::symlink(&outside, &changed).unwrap();
+                test_support::files::symlink_file(&outside, &changed).unwrap();
             }
             "ancestor" => {
                 std::fs::rename(&directory, directory.with_file_name("original")).unwrap();
-                std::os::unix::fs::symlink(&outside_dir, &directory).unwrap();
+                test_support::files::symlink_dir(&outside_dir, &directory).unwrap();
             }
+            #[cfg(unix)]
             "fifo" => {
                 std::fs::remove_file(&changed).unwrap();
                 test_support::make_fifo(&changed);
             }
+            #[cfg(unix)]
             "ancestor-fifo" => {
                 std::fs::rename(&directory, directory.with_file_name("original")).unwrap();
                 test_support::make_fifo(&directory);
@@ -75,6 +77,7 @@ fn source_and_image_ancestor_swaps_are_refused() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn source_and_image_fifo_swaps_do_not_block_or_save() {
     for image in [false, true] {
@@ -110,8 +113,16 @@ fn replacing_a_root_does_not_redirect_its_open_descriptor() {
             let record = with_before_open(
                 &target,
                 move || {
-                    std::fs::rename(&original_root, &moved_root).unwrap();
-                    std::os::unix::fs::symlink(&outside, &original_root).unwrap();
+                    #[cfg(windows)]
+                    assert!(
+                        std::fs::rename(&original_root, &moved_root).is_err(),
+                        "a live Windows root handle denies replacement"
+                    );
+                    #[cfg(unix)]
+                    {
+                        std::fs::rename(&original_root, &moved_root).unwrap();
+                        test_support::files::symlink_dir(&outside, &original_root).unwrap();
+                    }
                 },
                 || fixture.capture(&source),
             )
@@ -122,7 +133,10 @@ fn replacing_a_root_does_not_redirect_its_open_descriptor() {
                 "<p>original</p>".to_owned()
             };
             assert_eq!(fixture.stored(&record), expected.as_bytes());
-            std::fs::remove_file(root).unwrap();
+            #[cfg(unix)]
+            test_support::files::unlink_dir(root).unwrap();
+            #[cfg(windows)]
+            std::fs::rename(root, &moved_cleanup).unwrap();
             std::fs::rename(moved_cleanup, root).unwrap();
         }
     }

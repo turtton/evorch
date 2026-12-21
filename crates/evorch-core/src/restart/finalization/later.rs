@@ -1,5 +1,5 @@
 use super::*;
-use core_launcher::handoff::{CurrentElf, targets::CaptureCheckedTarget};
+use core_launcher::handoff::{CurrentImage, targets::CaptureCheckedTarget};
 use sha2::{Digest, Sha256};
 use storage::recovery::restart::RestartMetadata;
 use workbench_host::bootstrap::planned_exit::RestartTransactionGuard;
@@ -7,7 +7,7 @@ use workbench_host::bootstrap::planned_exit::RestartTransactionGuard;
 /// Consumes only the result of the reversible pre-capture child reprobe.
 /// No transaction, target or exec capability is returned to a waiter.
 pub struct FinalizationTarget {
-    current: Arc<CurrentElf>,
+    current: Arc<CurrentImage>,
     environment: Option<FinalizationEnvironment>,
     checked: CaptureCheckedTarget,
     #[cfg(test)]
@@ -16,7 +16,7 @@ pub struct FinalizationTarget {
     pub(crate) after: Option<Arc<dyn Fn(ExitStage) + Send + Sync>>,
 }
 impl FinalizationTarget {
-    pub fn new(current: Arc<CurrentElf>, checked: CaptureCheckedTarget) -> Self {
+    pub fn new(current: Arc<CurrentImage>, checked: CaptureCheckedTarget) -> Self {
         Self {
             current,
             checked,
@@ -196,7 +196,11 @@ impl RestartCoordinator {
         let control_deadline = origin + std::time::Duration::from_secs(BOOT_TIMEOUT_SECS);
         let control = tokio::time::timeout_at(
             control_deadline,
-            environment.control.drain(control_deadline),
+            environment.control.drain_for_restart(
+                control_deadline,
+                &armed.armed.metadata.config_identity,
+                armed.armed.metadata.old_epoch,
+            ),
         )
         .await
         .map_err(|_| "control drain exceeded fixed boot deadline")?
@@ -246,11 +250,10 @@ impl RestartCoordinator {
         // CString backing, pointer arrays, ticket and FD rollback data are owned
         // by PreparedExec. No preparation is repeated after worker stop.
         tracing::debug!(target: "restart_drain", phase = "fd_prepare_begin");
-        let mut prepared = environment
-            .instance
-            .prepare_exec_handoff(
+        let mut prepared = checked
+            .prepare_exec(
+                &environment.instance,
                 &environment.mask,
-                checked.canonical_entrypoint(),
                 &environment.args,
                 HandoffRecord {
                     restart_id: tx.metadata.restart_id.clone(),

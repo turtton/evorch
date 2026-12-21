@@ -197,13 +197,16 @@ pub struct ResidentPermit(Place);
 enum Place {
     Resident,
     Check(
-        #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
+        #[cfg_attr(unix, expect(dead_code, reason = "holding the slot is its only use"))]
+        SemaphorePermit<'static>,
     ),
     Auxiliary(
-        #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
+        #[cfg_attr(unix, expect(dead_code, reason = "holding the slot is its only use"))]
+        SemaphorePermit<'static>,
     ),
     SignIn(
-        #[expect(dead_code, reason = "holding the slot is its only use")] SemaphorePermit<'static>,
+        #[cfg_attr(unix, expect(dead_code, reason = "holding the slot is its only use"))]
+        SemaphorePermit<'static>,
     ),
 }
 

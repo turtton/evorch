@@ -2500,7 +2500,7 @@
       "type": "object",
       "properties": {
         "targets": {
-          "description": "Local files only. The ID current is reserved for the running ELF.",
+          "description": "Local files only. The ID current is reserved for the running executable.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/RestartTargetConfig"
@@ -2534,7 +2534,7 @@
               "type": "string",
               "maxLength": 4096,
               "minLength": 1,
-              "pattern": "^/"
+              "pattern": "^(?:/|(?:\\\\\\\\\\?\\\\)?[A-Za-z]:[\\\\/])"
             }
           },
           "additionalProperties": false,

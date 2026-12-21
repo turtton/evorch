@@ -157,6 +157,16 @@ fn snapshot() -> SettingsSnapshot {
             default_model: model.into(),
             credential_env: Some(env.into()),
         })
+        // This fixture models a connected Core that offers subscription login,
+        // independently of the desktop's operating system.
+        .chain([ProviderTemplate {
+            kind: ProviderKind::AnthropicSubscription,
+            name_prefix: "claude".into(),
+            base_url: "https://api.anthropic.com".into(),
+            models: vec!["claude-sonnet-5-5".into()],
+            default_model: "claude-sonnet-5-5".into(),
+            credential_env: None,
+        }])
         .collect(),
     }
 }

@@ -216,16 +216,32 @@ impl Probe {
     /// # Errors
     /// The workspace cannot be rebuilt from the recorded start.
     pub fn prepare(thread: &OriginalThread) -> Result<Self, String> {
+        Self::with_identity(thread, &CommitIdentity::from_host(&thread.source_toplevel))
+    }
+
+    pub(crate) fn with_identity(
+        thread: &OriginalThread,
+        identity: &CommitIdentity,
+    ) -> Result<Self, String> {
         let mut bytes = [0_u8; 8];
         getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
         let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let root = std::env::temp_dir().join(format!("evorch-eval-probe-{suffix}"));
+        let base = std::env::temp_dir();
+        #[cfg(windows)]
+        let base = workspace::validate_probe_base(&thread.source_toplevel, &base)
+            .map_err(|error| error.to_string())?;
+        let root = base.join(format!("evorch-eval-probe-{suffix}"));
+        // Only remove a generation this probe created exclusively.
+        #[cfg(windows)]
+        windows_security::create_private(&root).map_err(|error| error.to_string())?;
+        #[cfg(not(windows))]
+        std::fs::create_dir(&root).map_err(|error| error.to_string())?;
         let probe = |root: PathBuf| {
             workspace::prepare(
                 &thread.source_toplevel,
                 &thread.snapshot,
                 &root.join("workspace"),
-                &CommitIdentity::from_host(&thread.source_toplevel),
+                identity,
             )
             .map(|workspace| Self {
                 project_dir: workspace.project_dir,

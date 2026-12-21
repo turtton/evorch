@@ -32,8 +32,28 @@ fn send(value: &Value) -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     let mode = args.get(1).ok_or("mode")?;
-    let pid = args.get(2).ok_or("pid")?;
-    std::fs::write(pid, std::process::id().to_string())?;
+    // The isolated Windows fixture has no host-side output directory.
+    let pid = args.get(2);
+    if let Some(pid) = pid {
+        std::fs::write(pid, std::process::id().to_string())?;
+    }
+    #[cfg(windows)]
+    if let Some(control) = args.get(3) {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+        let mut channel = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(control)?;
+        channel.write_all(&std::process::id().to_le_bytes())?;
+        let mut ack = [0];
+        channel.read_exact(&mut ack)?;
+        assert_eq!(ack, [1]);
+        channel.write_all(&[2])?;
+    }
     let mut input = std::io::stdin().lock();
     let request = read(&mut input)?;
     assert_eq!(request["method"], "initialize");
@@ -42,10 +62,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(read(&mut input)?["method"], "initialized");
     let opened = read(&mut input)?;
     assert_eq!(opened["method"], "textDocument/didOpen");
-    std::fs::write(
-        format!("{pid}.opened"),
-        serde_json::to_vec(&opened["params"]["textDocument"])?,
-    )?;
+    if let Some(pid) = pid {
+        std::fs::write(
+            format!("{pid}.opened"),
+            serde_json::to_vec(&opened["params"]["textDocument"])?,
+        )?;
+    } else {
+        assert!(request["params"]["rootUri"].is_null());
+        let document = &opened["params"]["textDocument"];
+        assert_eq!(document["languageId"], "rust");
+        assert_eq!(document["text"], "fn main() {}\n// 日本語");
+        let uri = document["uri"].as_str().ok_or("uri")?;
+        assert!(uri.starts_with("file:///"));
+        assert!(uri.contains("%20") && uri.contains("%23") && uri.contains("%25"));
+        assert!(uri.ends_with("%E4%BE%8B.rs"));
+        assert!(!std::path::Path::new("private-marker").try_exists()?);
+        // A batch for another document must never satisfy this call.
+        send(
+            &json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///another.rs","diagnostics":[]}}),
+        )?;
+    }
     match mode.as_str() {
         "crash" => std::process::exit(3),
         "hang" => {
@@ -72,8 +108,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let request = read(&mut input)?;
     assert_eq!(request["method"], "shutdown");
+    if mode == "stall-shutdown" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return Err("unexpected shutdown".into());
+    }
     send(&json!({"jsonrpc":"2.0","id":request["id"],"result":null}))?;
     assert_eq!(read(&mut input)?["method"], "exit");
-    std::fs::write(format!("{pid}.exit"), "graceful")?;
+    // A server may wait for the input pipe to close before exiting.
+    assert_eq!(input.read_line(&mut String::new())?, 0);
+    if let Some(pid) = pid {
+        std::fs::write(format!("{pid}.exit"), "graceful")?;
+    }
     Ok(())
 }

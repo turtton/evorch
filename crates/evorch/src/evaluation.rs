@@ -268,7 +268,16 @@ fn target_name(root: &Path, value: &Path) -> Result<String, String> {
         }
         name
     };
-    if std::fs::symlink_metadata(root.join(&name)).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(root.join(&name)).is_ok_and(|meta| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+        #[cfg(unix)]
+        meta.file_type().is_symlink()
+    }) {
         return Err(format!("{shown} is a link, not a directory"));
     }
     let name = name
@@ -571,6 +580,10 @@ pub async fn run(command: Command) -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/dir_link.rs"]
+mod dir_link;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use workbench_protocol::{
@@ -738,7 +751,7 @@ mod tests {
         let root = temp.path().join("eval");
         std::fs::create_dir_all(root.join("run-a")).unwrap();
         std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("link")).unwrap();
+        dir_link::create(&temp.path().join("elsewhere"), &root.join("link"));
 
         // Then: a name and a path of the root's own directory both give the name.
         assert_eq!(target_name(&root, Path::new("run-a")).unwrap(), "run-a");
@@ -749,7 +762,7 @@ mod tests {
         );
         // A path that reaches the root through a link is the same directory.
         let through = temp.path().join("through");
-        std::os::unix::fs::symlink(&root, &through).unwrap();
+        dir_link::create(&root, &through);
         assert_eq!(target_name(&root, &through.join("run-a")).unwrap(), "run-a");
 
         // And what is outside the root, a link at the end, a nested path or an
@@ -813,15 +826,23 @@ mod tests {
         view.output = Some("out".into());
         view.reports = vec!["out".into()];
         view.warnings = vec!["workspace x was not removed".into()];
-        let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap();
-        assert!(text.starts_with("Results in /cfg/eval/out\n"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        let root = Path::new("cfg").join("eval");
+        let out = root.join("out");
+        let text = render_run(&view, &root, true).unwrap();
+        assert!(
+            text.starts_with(&format!("Results in {}\n", out.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Report in {}", out.join("report.md").display())),
+            "{text}"
+        );
         assert!(
             text.contains("warning: workspace x was not removed"),
             "{text}"
         );
         assert!(
-            !render_run(&view, Path::new("/cfg/eval"), false)
+            !render_run(&view, &root, false)
                 .unwrap()
                 .contains("Report in")
         );
@@ -837,20 +858,28 @@ mod tests {
         view.message = Some("evaluation preflight failed: no thread".into());
         view.effect = EvaluationJobEffect::Unknown;
         view.reports = vec!["out".into()];
-        let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
+        let root = Path::new("cfg").join("eval");
+        let out = root.join("out");
+        let text = render_run(&view, &root, true).unwrap_err();
         assert!(text.starts_with("evaluation preflight failed"), "{text}");
-        assert!(text.contains("unknown; look at /cfg/eval/out"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        assert!(
+            text.contains(&format!("unknown; look at {}", out.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Report in {}", out.join("report.md").display())),
+            "{text}"
+        );
 
         view.effect = EvaluationJobEffect::Partial;
         view.operation.state = OperationState::Cancelled {
             reason: CancelReason::Requested,
         };
         view.message = None;
-        let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
+        let text = render_run(&view, &root, true).unwrap_err();
         assert!(text.starts_with("the evaluation was cancelled"), "{text}");
         assert!(
-            text.contains("written so far stay in /cfg/eval/out"),
+            text.contains(&format!("written so far stay in {}", out.display())),
             "{text}"
         );
     }
@@ -864,10 +893,15 @@ mod tests {
             total_bytes: 19,
             truncated: false,
         });
-        let text = render_report(&view, Path::new("/cfg/eval"), false).unwrap();
+        let root = Path::new("cfg").join("eval");
+        let text = render_report(&view, &root, false).unwrap();
         assert_eq!(
             text,
-            "Report in /cfg/eval/a/report.md\nReport in /cfg/eval/b/report.md\n| thread | a | b |"
+            format!(
+                "Report in {}\nReport in {}\n| thread | a | b |",
+                root.join("a").join("report.md").display(),
+                root.join("b").join("report.md").display()
+            )
         );
     }
 
@@ -880,10 +914,14 @@ mod tests {
             total_bytes: 52,
             truncated: false,
         });
-        let text = render_report(&view, Path::new("/cfg/eval"), true).unwrap();
+        let root = Path::new("cfg").join("eval");
+        let text = render_report(&view, &root, true).unwrap();
         assert_eq!(
             text,
-            "Checks graded in /cfg/eval/a\nthread-1 (checks pinned at the start): checks-abc.md"
+            format!(
+                "Checks graded in {}\nthread-1 (checks pinned at the start): checks-abc.md",
+                root.join("a").display()
+            )
         );
     }
 

@@ -6,8 +6,8 @@
 use super::*;
 use crate::provenance::local_desktop;
 use runtime::{AgentInvocationContext, AgentModel, Role, RuntimeError};
+use sandbox::attachments::OFlags;
 use sha2::{Digest, Sha256};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use workbench_protocol::commands::{Command, CommandResult, ThreadTarget};
 use workbench_protocol::ids::{SessionId, ThreadId as WireThread};
@@ -123,7 +123,10 @@ impl World {
     fn scratch(&self, thread: &str) -> PathBuf {
         let dir = self.boot.scratch.clone().thread_dir(thread);
         let canonical = self.owners.canonicalize().unwrap();
-        let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
         let name = dir.file_name().unwrap().to_str().unwrap();
         let prepared = sandbox::scratch::ScratchRoot::fixed(&digest[..8], &digest)
             .unwrap()
@@ -292,22 +295,19 @@ async fn shutdown_joins_the_archive_worker_and_detaches_archived_scratch() {
 #[tokio::test]
 async fn host_attachment_removal_failure_after_save_does_not_prevent_scratch_detachment() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let w = world(&["t"]).await;
     let dir = w.scratch("t");
     let root = w.boot.runtime.attachment_root().unwrap();
     let files = root.files("t").unwrap();
     files
-        .file(
-            "old.txt",
-            rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL | rustix::fs::OFlags::WRONLY,
-        )
+        .file("old.txt", OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)
         .unwrap()
         .write_all(b"attachment")
         .unwrap();
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = test_support::files::prevent_removal(files.path(), "old.txt");
     let result = w.archive_result("t");
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
+    #[cfg(unix)]
     if std::fs::read_dir(files.path()).is_ok_and(|mut entries| entries.next().is_none()) {
         // A privileged test runner cannot inject a permission failure.
         return;

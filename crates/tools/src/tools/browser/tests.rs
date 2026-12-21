@@ -497,7 +497,14 @@ async fn uploads_preserve_name_order_bytes_and_lifetime_and_refuse_non_files() {
     std::fs::create_dir(root.join("other")).unwrap();
     let other = root.join("other").join(name);
     std::fs::write(&other, b"").unwrap();
-    std::os::unix::fs::symlink(&report, root.join("latest.txt")).unwrap();
+    #[cfg(unix)]
+    let first = {
+        let link = root.join("latest.txt");
+        std::os::unix::fs::symlink(&report, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let first = report.clone();
     let credential = root.join("id_ed25519");
     std::fs::write(
         &credential,
@@ -542,7 +549,7 @@ async fn uploads_preserve_name_order_bytes_and_lifetime_and_refuse_non_files() {
     assert!(provider.uploaded("run-a").await.is_empty());
     assert_no_copies(base.path());
 
-    let result = execute_upload(&executor, json!([root.join("latest.txt"), other, report]))
+    let result = execute_upload(&executor, json!([first, other, report]))
         .await
         .unwrap();
     assert!(!result.is_error, "{}", result.content);
@@ -762,6 +769,7 @@ async fn executor_upload_refuses_a_target_removed_before_open() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg(unix)]
 async fn executor_upload_refuses_a_file_swapped_for_outside_symlink_before_open() {
     let work = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -816,6 +824,7 @@ async fn executor_upload_refuses_a_file_swapped_for_outside_symlink_before_open(
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg(unix)]
 async fn executor_upload_refuses_a_directory_swapped_for_outside_symlink_before_open() {
     let work = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

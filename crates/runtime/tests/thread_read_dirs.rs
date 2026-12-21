@@ -4,6 +4,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,9 @@ use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig, RunId, SandboxFactory, WorkspaceMounts};
-use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
+use sandbox::DirectSandbox;
+#[cfg(unix)]
+use sandbox::{BwrapSandbox, SandboxConfig};
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, recording_factory, text_response, tool_response};
 use tools::ToolExecutor;
@@ -157,7 +160,7 @@ async fn a_threads_runs_read_its_directories_but_never_write_them_and_other_thre
     let dirs = Dirs::new();
     let link_temp = tempfile::tempdir().unwrap();
     let link = link_temp.path().join("drafts-link");
-    std::os::unix::fs::symlink(&dirs.drafts, &link).unwrap();
+    test_support::files::symlink_dir(&dirs.drafts, &link).unwrap();
     let created = dirs.drafts.join("new.txt");
     let model = Arc::new(ScriptedModel::new([
         Ok(tool_response("a-read", "read", json!({"path": dirs.seed}))),
@@ -747,11 +750,8 @@ async fn directories_around_or_inside_protected_paths_are_not_mounted() {
     let (runtime, _) = dirs.runtime(model.clone(), Some(factory));
     let thread_scratch = dirs.scratch.thread_dir("thread-a");
     let inside_scratch = thread_scratch.join("sub");
-    std::fs::create_dir_all(&inside_scratch).unwrap();
-    for private in [dirs.scratch.parent(), thread_scratch.as_path()] {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    support::private_dir(&thread_scratch);
+    std::fs::create_dir(&inside_scratch).unwrap();
     let inside_scratch = inside_scratch.canonicalize().unwrap();
     let around_project = dirs.repo.parent().unwrap().canonicalize().unwrap();
     runtime.set_thread_read_only_directories(
@@ -777,6 +777,7 @@ async fn directories_around_or_inside_protected_paths_are_not_mounted() {
     }
 }
 
+#[cfg(unix)]
 fn child(name: &str) -> bool {
     if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
         return true;
@@ -803,14 +804,14 @@ fn child(name: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_bwrap() {
     if child("attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_bwrap")
     {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            use rustix::fs::OFlags;
-            use sandbox::attachments::AttachmentRoot;
+            use sandbox::attachments::{AttachmentRoot, OFlags};
             use std::io::Write;
             let dirs = Dirs::new();
             BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())).unwrap();
@@ -1030,6 +1031,7 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
     }
 }
 
+#[cfg(unix)]
 async fn bwrap_scenario() {
     let dirs = Dirs::new();
     if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
@@ -1093,6 +1095,7 @@ async fn bwrap_scenario() {
 //        Worker of another thread
 // When: their shells read and write the directory
 // Then: the declaring thread reads it but cannot write, and the other thread cannot see it
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn thread_directories_are_read_only_mounts_in_bwrap() {
@@ -1111,15 +1114,11 @@ async fn replaced_directory_scenario(shell: bool, replacement: &str) {
     let secret = outside.path().canonicalize().unwrap().join("secret.txt");
     std::fs::write(&secret, "replacement-secret").unwrap();
     let target = if replacement == "root" {
-        Path::new("/")
+        secret.ancestors().last().unwrap()
     } else {
         secret.parent().unwrap()
     };
-    let alias = if replacement == "root" {
-        dirs.drafts.join(secret.strip_prefix("/").unwrap())
-    } else {
-        dirs.drafts.join("secret.txt")
-    };
+    let alias = dirs.drafts.join(secret.strip_prefix(target).unwrap());
     let response = |id: &str, path: &Path| {
         if shell {
             tool_response(
@@ -1155,7 +1154,7 @@ async fn replaced_directory_scenario(shell: bool, replacement: &str) {
         std::fs::create_dir(&dirs.drafts).unwrap();
         std::fs::write(&alias, "replacement-secret").unwrap();
     } else {
-        std::os::unix::fs::symlink(target, &dirs.drafts).unwrap();
+        test_support::files::symlink_dir(target, &dirs.drafts).unwrap();
     }
     for index in 2..=3 {
         gate.notify_one();
@@ -1182,6 +1181,7 @@ async fn a_running_threads_file_reads_reject_symlink_and_inode_replacements() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
 fn a_running_threads_shell_rejects_symlink_and_inode_replacements() {

@@ -1954,17 +1954,41 @@ impl Projection {
     /// connection still serves. The connection sends it *before* it closes (see
     /// `evorch-core::unix`): the notice made by dropping the projection comes too
     /// late, when the connection tasks are already gone.
-    pub fn shutdown_notice(&self, id: &SubscriptionId) -> EventEnvelope {
+    pub fn shutdown_notices(
+        &self,
+        ids: &[SubscriptionId],
+        restarting: Option<InstanceEpoch>,
+    ) -> Vec<EventEnvelope> {
         let mut state = self.state.lock().unwrap();
-        let cursor = state.next_cursor();
-        EventEnvelope {
-            subscription_id: id.clone(),
-            cursor,
-            caused_by_request_id: None,
-            event: UiEvent::Projection(ProjectionEvent::SubscriptionClosed {
-                reason: CloseReason::CoreShuttingDown,
-            }),
+        let mut notices = Vec::with_capacity(ids.len());
+        // CoreStatusChanged, like SubscriptionClosed, is visible in every scope.
+        // Queue it for every live subscription before ending even the first one:
+        // the client may leave its event loop as soon as any stream ends.
+        if restarting == Some(InstanceEpoch(state.epoch)) && !ids.is_empty() {
+            let mut status = state.models.status();
+            status.state = workbench_protocol::handshake::CoreState::Restarting;
+            for id in ids {
+                notices.push(EventEnvelope {
+                    subscription_id: id.clone(),
+                    cursor: state.next_cursor(),
+                    caused_by_request_id: None,
+                    event: UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged {
+                        status: status.clone(),
+                    }),
+                });
+            }
         }
+        for id in ids {
+            notices.push(EventEnvelope {
+                subscription_id: id.clone(),
+                cursor: state.next_cursor(),
+                caused_by_request_id: None,
+                event: UiEvent::Projection(ProjectionEvent::SubscriptionClosed {
+                    reason: CloseReason::CoreShuttingDown,
+                }),
+            });
+        }
+        notices
     }
     pub fn unsubscribe(&self, id: &SubscriptionId) {
         let mut state = self.state.lock().unwrap();

@@ -27,7 +27,6 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    os::fd::OwnedFd,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
@@ -40,8 +39,16 @@ use crate::core_client::{
     transcript::artifacts::OpenArtifact,
 };
 
+#[cfg(windows)]
+use renderer_ipc::windows::ExternalPage as OwnedFd;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
 mod portal;
-#[cfg(test)]
+#[cfg(windows)]
+#[path = "external/windows.rs"]
+mod portal;
+#[cfg(all(test, unix))]
 mod tests;
 
 /// The requests that may wait for the worker, besides the one it is busy with. Each holds a

@@ -13,6 +13,7 @@
 //! releases the guard.
 use crate::{CoreBinary, LaunchError, Launcher, Reap};
 use core_instance::{InstanceError, LaunchGuard};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::OsString,
@@ -23,11 +24,12 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
-use workbench_client::{ClientError, UnixTransport, WorkbenchClient};
+use workbench_client::{ClientError, WorkbenchClient};
 use workbench_protocol::handshake::RejectReason;
 
 const POLL: Duration = Duration::from_millis(20);
 const RENDERER_VAR: &str = "EVORCH_RENDERER_EXEC";
+#[cfg(unix)]
 const STORE: &str = "/nix/store";
 /// Set by the GUI wrapper to the directory it appended to `PATH`, when it did.
 const WRAPPER_MARK: &str = "EVORCH_WRAPPER_APPENDED_PATH";
@@ -136,7 +138,7 @@ impl Launcher {
         let child = guard.spawn(command)?;
         Ok(Successor {
             pid: child.id(),
-            child: CoreChild(Arc::new(Mutex::new(Reap(Some(child))))),
+            child: SharedChild::new(child),
             exit: None,
         })
     }
@@ -146,18 +148,14 @@ impl Launcher {
     /// `pid` (itself `None` when unknown) as the process at the other end.
     async fn answering_peer(&self) -> Result<Option<Option<u32>>, LaunchError> {
         for (socket, _) in self.candidates()? {
-            match core_instance::validate_socket(&socket) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            }
-            let transport = match UnixTransport::connect(&socket).await {
-                Ok(t) => t,
-                // Not an answer; a core still starting can fail this way. A fault
-                // that never clears ends as `NotAnswering` at the deadline.
-                Err(_) => continue,
+            let (transport, peer_pid) = match crate::open_endpoint(&socket).await {
+                Ok(Some(pair)) => pair,
+                // A listener still starting can disappear between attempts.
+                Ok(None) | Err(crate::diagnostics::connect::ConnectError::Transport(_)) => continue,
+                Err(crate::diagnostics::connect::ConnectError::Io(error)) => {
+                    return Err(error.into());
+                }
             };
-            let peer_pid = transport.peer_pid();
             return match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(_) => Ok(Some(peer_pid)),
                 // A refusal is an answer too, and names the same process.
@@ -185,7 +183,7 @@ impl Successor {
     /// The child exists and has not exited. A child whose status cannot be
     /// read is treated as gone.
     pub fn try_alive(&mut self) -> bool {
-        !self.child.has_exited()
+        self.child.alive()
     }
 
     fn exited(
@@ -256,10 +254,11 @@ impl Successor {
         }
     }
 
-    /// Stop this core: SIGTERM, then SIGKILL after `term_grace`, then wait up
-    /// to `kill_wait` for the exit to be observed.
+    /// On Unix request termination, then force it after `term_grace`.
+    /// Windows terminates the owned child by handle. Both require
+    /// observing its exit within the two bounded waits.
     pub async fn reap_within(&mut self, term_grace: Duration, kill_wait: Duration) -> Reaped {
-        reap(&mut self.child.clone(), term_grace, kill_wait).await
+        self.child.reap_within(term_grace, kill_wait).await
     }
 
     /// A handle to the process that outlives this value, for a holder that has to end it from
@@ -274,22 +273,42 @@ impl Successor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Request,
+    Force,
+}
+
 trait Process {
     fn has_exited(&mut self) -> bool;
-    fn signal(&mut self, signal: Signal);
+    fn signal(&mut self, signal: Stop);
 }
 
 fn has_exited(child: &mut Child) -> bool {
-    !matches!(child.try_wait(), Ok(None))
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
-/// The process of a [`Successor`], shared so that a holder other than the task waiting on it can
-/// end it and see that it ended without waiting (a window being closed). Every call is short
-/// and synchronous. The process is reaped in the background once the last holder is gone.
-#[derive(Clone)]
-pub struct CoreChild(Arc<Mutex<Reap>>);
+/// The process of a [`Successor`].
+pub type CoreChild = SharedChild;
 
-impl CoreChild {
+/// A Core or GUI process shared between the update task and the window
+/// close handler. The last holder hands a live child to a background reaper.
+#[derive(Clone)]
+pub struct SharedChild(Arc<Mutex<Reap>>);
+
+impl SharedChild {
+    pub fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(Reap(Some(child)))))
+    }
+
+    pub fn alive(&self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    pub async fn reap_within(&self, term_grace: Duration, kill_wait: Duration) -> Reaped {
+        reap(&mut self.clone(), term_grace, kill_wait).await
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut Child) -> T) -> T {
         let mut reap = self
             .0
@@ -302,43 +321,57 @@ impl CoreChild {
         self.with(|child| child.id())
     }
 
-    /// The process has exited (or its status cannot be read).
+    /// True only after a confirmed exit. A wait error cannot authorize a retry.
     pub fn has_exited(&self) -> bool {
         self.with(has_exited)
     }
 
-    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.with(|child| child.try_wait())
     }
 
-    /// Send SIGKILL now, if the process is still there. Whether it has exited is read with
+    /// Force termination now, if the process is still there. Whether it has exited is read with
     /// [`Self::has_exited`].
     pub fn kill_now(&self) {
-        self.signal_now(Signal::KILL);
+        self.signal_now(Stop::Force);
     }
 
     /// Send `signal` to a process that has not been reaped. Reaping happens only under this same
     /// lock (`try_wait` here, or the last holder's drop), and std remembers a reaped status, so a
     /// child another holder already collected is seen as gone and its number, which may by now
     /// name another process, is not signalled. Returns whether a signal was sent.
-    fn signal_now(&self, signal: Signal) -> bool {
+    fn signal_now(&self, signal: Stop) -> bool {
         self.with(|child| {
             if !matches!(child.try_wait(), Ok(None)) {
                 return false;
             }
-            match i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-                Some(pid) => kill_process(pid, signal).is_ok(),
-                None => false,
+            #[cfg(unix)]
+            {
+                let signal = match signal {
+                    Stop::Request => Signal::TERM,
+                    Stop::Force => Signal::KILL,
+                };
+                match i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                    Some(pid) => kill_process(pid, signal).is_ok(),
+                    None => false,
+                }
+            }
+            #[cfg(windows)]
+            {
+                // The unready service has no console control channel.
+                // Address the owned process handle even on the first request.
+                let _ = signal;
+                child.kill().is_ok()
             }
         })
     }
 }
 
-impl Process for CoreChild {
+impl Process for SharedChild {
     fn has_exited(&mut self) -> bool {
-        CoreChild::has_exited(self)
+        SharedChild::has_exited(self)
     }
-    fn signal(&mut self, signal: Signal) {
+    fn signal(&mut self, signal: Stop) {
         self.signal_now(signal);
     }
 }
@@ -347,11 +380,11 @@ async fn reap(process: &mut impl Process, term_grace: Duration, kill_wait: Durat
     if process.has_exited() {
         return Reaped::Reaped;
     }
-    process.signal(Signal::TERM);
+    process.signal(Stop::Request);
     if exits_within(process, term_grace).await {
         return Reaped::Reaped;
     }
-    process.signal(Signal::KILL);
+    process.signal(Stop::Force);
     if exits_within(process, kill_wait).await {
         Reaped::Reaped
     } else {
@@ -395,13 +428,50 @@ pub struct EnvPolicy {
     wrapper_bin: Option<PathBuf>,
 }
 
+/// Adopt the inherited Windows report writer at process entry.
+///
+/// # Safety
+/// Only the main thread may call this, once and before any use of stdin.
+#[cfg(windows)]
+pub unsafe fn take_gui_report() -> io::Result<std::fs::File> {
+    // SAFETY: the caller has exclusive ownership at process entry.
+    let file = unsafe { windows_security::startup::take_stdin()? };
+    windows_security::startup::require_pipe_writer(&file)?;
+    Ok(file)
+}
+
 impl EnvPolicy {
+    /// Common command for opening a verified GUI from an update or a
+    /// later notice. A takeover adds its private report pipe afterwards.
+    pub fn gui_command(&self, gui: &Path, config_dir: &Path) -> Command {
+        use std::process::Stdio;
+        let mut command = Command::new(gui);
+        command
+            .arg("--config-dir")
+            .arg(config_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.apply(&mut command);
+        #[cfg(windows)]
+        windows_security::startup::hide_console(&mut command);
+        command
+    }
+
     pub fn current() -> Self {
         let exe = std::env::current_exe().ok();
         Self {
+            #[cfg(windows)]
+            wrapper_bin: None,
+            #[cfg(unix)]
             wrapper_bin: exe
                 .as_deref()
                 .and_then(|exe| wrapper_bin(exe, Path::new(STORE))),
+            #[cfg(windows)]
+            renderer_default: exe
+                .as_deref()
+                .map(windows_security::installation::renderer_for),
+            #[cfg(unix)]
             renderer_default: exe.map(|exe| exe.with_file_name("evorch-renderer")),
         }
     }
@@ -410,9 +480,17 @@ impl EnvPolicy {
         self.apply_to(command, |name| std::env::var_os(name));
     }
 
+    fn matches_default(value: &Path, default: &Path) -> bool {
+        #[cfg(windows)]
+        if windows_security::installation::same_name(value, default).is_ok() {
+            return true;
+        }
+        value == default
+    }
+
     fn apply_to(&self, command: &mut Command, var: impl Fn(&str) -> Option<OsString>) {
         if let (Some(value), Some(default)) = (var(RENDERER_VAR), &self.renderer_default)
-            && Path::new(&value) == default
+            && Self::matches_default(Path::new(&value), default)
         {
             command.env_remove(RENDERER_VAR);
         }
@@ -434,6 +512,7 @@ impl EnvPolicy {
 
 /// The `bin` directory of the store derivation behind the running build's
 /// `evorch-js-worker` link, when that link resolves into `store`.
+#[cfg(unix)]
 fn wrapper_bin(exe: &Path, store: &Path) -> Option<PathBuf> {
     let worker = std::fs::canonicalize(exe.with_file_name("evorch-js-worker")).ok()?;
     worker.starts_with(store).then_some(())?;
@@ -450,27 +529,42 @@ mod tests {
     // Then: none is sent, since its number may already name another process
     #[test]
     fn a_child_that_another_holder_reaped_is_not_signalled() {
+        #[cfg(windows)]
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "successor::tests::wait_for_termination"])
+            .env("EVORCH_SUCCESSOR_FIXTURE", "wait")
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
         let child = std::process::Command::new("sleep")
             .arg("3600")
             .spawn()
             .unwrap();
-        let first = CoreChild(Arc::new(Mutex::new(Reap(Some(child)))));
+        let first = SharedChild::new(child);
         let second = first.clone();
-        assert!(first.signal_now(Signal::KILL), "a live child is signalled");
+        assert!(first.signal_now(Stop::Force), "a live child is signalled");
         first.with(|child| child.wait()).unwrap();
-        assert!(!second.signal_now(Signal::KILL), "a reaped child is not");
+        assert!(!second.signal_now(Stop::Force), "a reaped child is not");
         assert!(second.has_exited());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_termination() {
+        if std::env::var_os("EVORCH_SUCCESSOR_FIXTURE").as_deref() == Some(OsStr::new("wait")) {
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }
 
     struct Fake {
         /// Signals that make it exit, in the order they arrive.
-        exits_on: Option<Signal>,
+        exits_on: Option<Stop>,
         never: bool,
-        signals: Vec<Signal>,
+        signals: Vec<Stop>,
         exited: bool,
     }
     impl Fake {
-        fn new(exits_on: Option<Signal>) -> Self {
+        fn new(exits_on: Option<Stop>) -> Self {
             Self {
                 exits_on,
                 never: exits_on.is_none(),
@@ -483,7 +577,7 @@ mod tests {
         fn has_exited(&mut self) -> bool {
             self.exited
         }
-        fn signal(&mut self, signal: Signal) {
+        fn signal(&mut self, signal: Stop) {
             self.signals.push(signal);
             if !self.never && self.exits_on == Some(signal) {
                 self.exited = true;
@@ -493,7 +587,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reaping_escalates_from_term_to_kill_and_reports_a_process_that_survives() {
-        let (term, kill, ten) = (Signal::TERM, Signal::KILL, Duration::from_secs(10));
+        let (term, kill, ten) = (Stop::Request, Stop::Force, Duration::from_secs(10));
         let mut obeys = Fake::new(Some(term));
         assert_eq!(reap(&mut obeys, ten, ten).await, Reaped::Reaped);
         assert_eq!(obeys.signals, [term]);
@@ -530,6 +624,40 @@ mod tests {
             .filter(|(k, _)| *k != OsStr::new(WRAPPER_MARK))
             .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_successor_uses_the_new_bundle_unless_explicitly_overridden() {
+        let policy = EnvPolicy::current();
+        let exe = std::env::current_exe().unwrap();
+        let installed = exe.with_file_name("renderer").join("evorch-renderer.exe");
+        assert_eq!(
+            policy.renderer_default.as_deref(),
+            Some(installed.as_path())
+        );
+        let policy = EnvPolicy {
+            renderer_default: Some(r"\\?\C:\Old\renderer\evorch-renderer.exe".into()),
+            wrapper_bin: None,
+        };
+        let mut own = Command::new("x");
+        policy.apply_to(
+            &mut own,
+            env(&[(
+                RENDERER_VAR,
+                OsStr::new("c:/old/renderer/evorch-renderer.exe"),
+            )]),
+        );
+        assert_eq!(changes(&own), [(RENDERER_VAR.into(), None)]);
+        let mut explicit = Command::new("x");
+        policy.apply_to(
+            &mut explicit,
+            env(&[(
+                RENDERER_VAR,
+                OsStr::new(r"C:\Other\renderer\evorch-renderer.exe"),
+            )]),
+        );
+        assert!(changes(&explicit).is_empty());
     }
 
     #[test]
@@ -634,6 +762,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_wrapper_bin_is_found_through_the_workers_link_into_the_store() {
         let dir = tempfile::tempdir().unwrap();

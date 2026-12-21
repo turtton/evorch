@@ -1,7 +1,7 @@
 use super::engine::{Lease, compose, local_metrics, terminal_outcome, wait_bounded};
 use super::storage::{
-    Baseline, Evaluation, Metrics, Trial, read_json, reject_git_metadata, skipped_evaluation,
-    write_json,
+    Baseline, Evaluation, MetadataReader, Metrics, Publication, Trial, present,
+    reject_git_metadata, skipped_evaluation, write_json,
 };
 use super::verifier::{VerificationContext, evaluate};
 use super::{BenchmarkResult, invalid};
@@ -25,19 +25,29 @@ pub async fn replay(
     if !super::spec::valid_trial(trial_name) {
         return Err(invalid("invalid trial name"));
     }
-    let directory = directory.canonicalize()?;
-    let _lease = Lease::acquire(&directory)?;
-    let mut baseline: Baseline = read_json(&directory.join("baseline.json"))?;
-    if baseline.poisoned.is_some() || directory.join("poisoned.json").exists() {
+    let directory = directory.to_owned();
+    let (output, lease, mut baseline) =
+        tokio::task::spawn_blocking(move || -> BenchmarkResult<_> {
+            #[cfg(windows)]
+            let output = Publication::new(super::windows::private::directory(&directory)?);
+            #[cfg(not(windows))]
+            let output = Publication::new(directory.canonicalize()?);
+            let directory = output.path();
+            let lease = Lease::acquire(directory)?;
+            let baseline: Baseline =
+                MetadataReader::new().json(&directory.join("baseline.json"))?;
+            Ok((output, lease, baseline))
+        })
+        .await??;
+    let directory = output.path();
+    if baseline.poisoned.is_some() || present(&directory.join("poisoned.json"))? {
         return Err(invalid(
             "benchmark record is poisoned; create a new record instead of reusing the workspace",
         ));
     }
-    reject_git_metadata(&baseline.workspace)?;
     baseline.spec.validate()?;
     if baseline.version != 1
-        || baseline.workspace != directory.join("workspace")
-        || baseline.workspace.canonicalize()? != baseline.workspace
+        || baseline.workspace.as_os_str() != directory.join("workspace").as_os_str()
     {
         return Err(invalid(
             "record moved or workspace replaced; absolute checkpoint paths must stay fixed",
@@ -47,28 +57,69 @@ pub async fn replay(
         .checkpoint
         .clone()
         .ok_or_else(|| invalid("baseline did not capture the selected delegation"))?;
+    if checkpoint.version != 1
+        || checkpoint.workspace_root.as_os_str() != baseline.workspace.as_os_str()
+        || checkpoint.role != baseline.spec.target.role
+        || checkpoint.category != baseline.spec.target.category
+        || checkpoint.messages.is_empty()
+    {
+        return Err(invalid("record and checkpoint do not match"));
+    }
+    #[cfg(not(windows))]
+    if baseline.workspace.canonicalize()? != baseline.workspace {
+        return Err(invalid("benchmark workspace replaced"));
+    }
     let before = SnapshotId::from_hex(
         baseline
             .checkpoint_snapshot
             .clone()
             .ok_or_else(|| invalid("missing checkpoint snapshot"))?,
     )?;
-    let trials = directory.join("trials");
-    std::fs::create_dir_all(&trials)?;
-    let trial_dir = trials.join(trial_name);
-    std::fs::create_dir(&trial_dir)?;
-    write_json(&trial_dir.join("candidate.json"), &candidate)?;
-    let mut store = SnapshotStore::open(&baseline.workspace, &directory.join("snapshots"))?;
-    store.restore_all(&before)?;
-    let verifier_fixture = directory.join("verifier-fixture");
-    let verification = VerificationContext {
-        spec: &baseline.spec,
-        protected: &baseline.protected,
-        original_files: &baseline.original_files,
-        fixture: &verifier_fixture,
-        sandbox,
+    #[cfg(windows)]
+    let (pins, lease) = {
+        let (bound, verified, held) = output
+            .blocking(move |root| {
+                let pins = super::windows::private::Replay::prepare(
+                    root,
+                    &baseline,
+                    user_config_dir.as_deref(),
+                    model_catalog_dir.as_deref(),
+                )?;
+                Ok((pins, baseline, lease))
+            })
+            .await?;
+        baseline = verified;
+        (bound, held)
     };
+    #[cfg(windows)]
+    let (user_config_dir, model_catalog_dir) = (Some(pins.host.user()), Some(pins.host.cache()));
+    #[cfg(not(windows))]
+    let pins = ();
+    let target = baseline.workspace.clone();
+    let name = trial_name.to_owned();
+    // Keep the lease and store owned by the worker through the restore,
+    // even when the caller drops this future before the first agent.
+    let (_pins, mut lease, mut store, before, trial_dir, candidate) = output
+        .blocking(move |root| {
+            reject_git_metadata(&target)?;
+            let mut store = SnapshotStore::open(&target, &root.join("snapshots"))?;
+            #[cfg(windows)]
+            let trial = Publication::new(super::windows::private::trial(root, &name)?);
+            #[cfg(not(windows))]
+            let trial = {
+                let trials = root.join("trials");
+                std::fs::create_dir_all(&trials)?;
+                let trial_dir = trials.join(&name);
+                std::fs::create_dir(&trial_dir)?;
+                Publication::new(trial_dir)
+            };
+            write_json(&trial.path().join("candidate.json"), &candidate)?;
+            store.restore_all(&before)?;
+            Ok((pins, lease, store, before, trial, candidate))
+        })
+        .await?;
     let mut runtime_started = false;
+    let mut retired = false;
     let mut candidate_metrics = Metrics::default();
     let attempt = async {
         let session = compose(
@@ -77,9 +128,9 @@ pub async fn replay(
             model_catalog_dir,
             env,
             sandbox,
-            checkpoint.role,
         )
         .await?;
+        lease.executing();
         let run = session.runtime.replay_benchmark(
             checkpoint,
             baseline.workspace.clone(),
@@ -90,19 +141,21 @@ pub async fn replay(
             wait_bounded(&session.runtime, run, &baseline.spec, &session.token_usage).await;
         let final_text = session.runtime.run_result(run).ok().flatten();
         let events = session.finish_events().await?;
-        write_json(&trial_dir.join("events.json"), &events)?;
+        retired = true;
         let (phase, error) = terminal_outcome(phase, error, &events, &baseline.spec, run);
         candidate_metrics = local_metrics(&events, Some(run));
-        let (diff, evaluation) = if phase == AgentRunPhase::Done {
-            reject_git_metadata(&baseline.workspace)?;
-            let after = store.capture_all()?;
-            (
-                store.diff(&before, &after)?,
-                evaluate(&baseline.workspace, &verification).await,
-            )
-        } else {
-            (String::new(), skipped_evaluation())
-        };
+        let workspace = baseline.workspace.clone();
+        let diff = trial_dir
+            .blocking(move |dir| {
+                write_json(&dir.join("events.json"), &events)?;
+                if phase != AgentRunPhase::Done {
+                    return Ok(String::new());
+                }
+                reject_git_metadata(&workspace)?;
+                let after = store.capture_all()?;
+                Ok(store.diff(&before, &after)?)
+            })
+            .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Trial {
             name: trial_name.into(),
             candidate: Some(candidate.clone()),
@@ -111,11 +164,18 @@ pub async fn replay(
             error,
             diff,
             metrics: candidate_metrics.clone(),
-            evaluation,
+            evaluation: skipped_evaluation(),
         })
     }
     .await;
-    let trial = attempt.unwrap_or_else(|error| Trial {
+    // An unconfirmed teardown cannot turn into a published trial.
+    // Keep active.lock even if the caller loses the error report.
+    if runtime_started && !retired {
+        return Err(attempt
+            .err()
+            .unwrap_or_else(|| invalid("candidate process teardown not proven")));
+    }
+    let mut trial = attempt.unwrap_or_else(|error| Trial {
         name: trial_name.into(),
         candidate: Some(candidate),
         phase: AgentRunPhase::Error,
@@ -130,19 +190,40 @@ pub async fn replay(
             unexpected_changes: vec![],
         },
     });
-    if runtime_started && trial.phase != AgentRunPhase::Done {
+    if trial.phase == AgentRunPhase::Done {
+        let verification = Arc::new(VerificationContext {
+            spec: baseline.spec,
+            protected: baseline.protected,
+            original_files: baseline.original_files,
+            fixture: directory.join("verifier-fixture"),
+            #[cfg(windows)]
+            directories: _pins.bound.directories.clone(),
+            #[cfg(not(windows))]
+            sandbox,
+        });
+        trial.evaluation = evaluate(&baseline.workspace, &verification).await?;
+    } else if runtime_started {
         let reason = trial
             .error
             .clone()
             .unwrap_or_else(|| "candidate did not complete; process teardown is not proven".into());
-        write_json(
-            &directory.join("poisoned.json"),
-            &serde_json::json!({"reason":reason}),
-        )?;
-        baseline.poisoned = Some(reason);
-        write_json(&directory.join("baseline.json"), &baseline)?;
+        output
+            .blocking(move |root| {
+                write_json(
+                    &root.join("poisoned.json"),
+                    &serde_json::json!({"reason":reason}),
+                )?;
+                baseline.poisoned = Some(reason);
+                write_json(&root.join("baseline.json"), &baseline)
+            })
+            .await?;
     }
-    write_json(&trial_dir.join("trial.json"), &trial)?;
-    super::report::save_report(&directory)?;
-    Ok(trial)
+    output
+        .blocking(move |root| {
+            write_json(&trial_dir.path().join("trial.json"), &trial)?;
+            super::report::save_report(root)?;
+            lease.published();
+            Ok(trial)
+        })
+        .await
 }

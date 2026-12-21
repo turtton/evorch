@@ -3,6 +3,9 @@
 //! just before the tool opens one component, so the change lands between the
 //! check and that open without any waiting.
 
+#[cfg(windows)]
+use crate::test_symlink as symlink;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -185,6 +188,7 @@ async fn code_symbols_does_not_follow_a_swapped_file_or_directory() {
 // Given: a file that was a regular file when checked
 // When: a FIFO takes its place before the open
 // Then: the open does not wait for a writer, and the FIFO is refused by type
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_swapped_in_after_the_check_is_refused_without_blocking() {
     let fixture = fixture();
@@ -546,6 +550,7 @@ async fn an_unreadable_old_file_is_replaced_with_the_diff_marked_unavailable() {
 // Given: an executable file
 // When: edit and write replace it through the boundary
 // Then: its permissions are kept, as when the path is used directly
+#[cfg(unix)]
 #[tokio::test]
 async fn a_replaced_file_keeps_its_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -573,6 +578,48 @@ async fn a_replaced_file_keeps_its_permissions() {
 
 fn patch(body: &str) -> serde_json::Value {
     json!({"input": format!("*** Begin Patch\n{body}\n*** End Patch")})
+}
+
+// Given a writable project boundary and one shared executor, every source
+// write must use the selected entry and leave no partial sibling behind.
+#[tokio::test]
+async fn scoped_file_tools_publish_the_selected_entry() {
+    let fixture = fixture();
+    let executor = bounded_executor(&fixture.project);
+    let relative = "dir/編集 test.rs";
+    let file = fixture.project.join(relative);
+    let before = tree(&fixture.outside);
+    for (tool, args, expected) in [
+        (
+            "write",
+            json!({"path": relative, "content": "first\n"}),
+            "first\n",
+        ),
+        (
+            "edit",
+            json!({"path": relative, "old_string":"first","new_string":"second"}),
+            "second\n",
+        ),
+        (
+            "write",
+            json!({"path": relative, "content": "third\n"}),
+            "third\n",
+        ),
+        (
+            "apply_patch",
+            patch(&format!("*** Update File: {relative}\n@@\n-third\n+fourth")),
+            "fourth\n",
+        ),
+    ] {
+        let result = call(&executor, tool, args).await.unwrap();
+        assert!(!result.is_error, "{tool}: {result:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            4
+        );
+        assert_eq!(tree(&fixture.outside), before);
+    }
 }
 
 // Given: a patch that was planned in full
@@ -1421,8 +1468,12 @@ mod lsp {
         let elsewhere = tempfile::tempdir().unwrap();
         let hidden = elsewhere.path().canonicalize().unwrap().join("hidden.rs");
         std::fs::write(&hidden, SECRET).unwrap();
-        let fifo = fixture.project.join("pipe");
-        crate::test_fifo::make(&fifo);
+        #[cfg(unix)]
+        let fifo = {
+            let path = fixture.project.join("pipe");
+            crate::test_fifo::make(&path);
+            path
+        };
         let dangling = fixture.project.join("dangling.rs");
         symlink(fixture.project.join("missing.rs"), &dangling).unwrap();
 
@@ -1431,6 +1482,7 @@ mod lsp {
             PathBuf::from("dir/lib.rs"),
             fixture.project.join("../outside/dir/lib.rs"),
             dangling,
+            #[cfg(unix)]
             fifo,
         ] {
             let result = call(&executor, "lsp_diagnostics", json!({"path": refused})).await;

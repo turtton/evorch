@@ -101,6 +101,12 @@ pub(super) enum ChildGroup {
     Owned(crate::owned::OwnedGroup),
 }
 impl ChildGroup {
+    #[cfg(windows)]
+    fn leader(&self) -> Option<crate::process::Pid> {
+        let Self::Raw(group) = self;
+        group.leader()
+    }
+    #[cfg(unix)]
     fn leader(&self) -> Option<rustix::process::Pid> {
         match self {
             #[cfg(not(target_os = "linux"))]
@@ -188,7 +194,7 @@ pub(super) fn register(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn record_unconfirmed_launch(inner: &Inner, registered: bool) {
     let mut table = locked(&inner.children);
     let id = ChildId(table.next);
@@ -232,6 +238,22 @@ pub struct ChildEntry {
 impl ChildEntry {
     pub const fn id(&self) -> ChildId {
         self.id
+    }
+
+    /// Serialize a Windows edit decision with per-child and global stops.
+    /// Hold this only for a state transition, never while doing file I/O.
+    #[cfg(windows)]
+    pub(crate) fn admit_publication(&self) -> std::io::Result<impl Drop + '_> {
+        let inner = self.inner.as_ref().ok_or(std::io::ErrorKind::Interrupted)?;
+        let table = locked(&inner.children);
+        if table
+            .live
+            .get(&self.id)
+            .is_none_or(|entry| entry.stop_requested)
+        {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(table)
     }
 
     /// The owner reaped the leader: remove the child from the ledger.

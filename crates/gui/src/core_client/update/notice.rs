@@ -25,6 +25,9 @@ pub fn check(config_dir: &Path, own_exe: &Path) -> Option<Notice> {
     let record = record::read(config_dir)?;
     let replaced = record.from_exes.iter().any(|exe| exe == own_exe);
     let newest = record.to_exe == own_exe;
+    #[cfg(windows)]
+    let present = core_launcher::update_paths::pin_gui(&record.gui).is_ok();
+    #[cfg(unix)]
     let present = std::fs::metadata(&record.gui).is_ok_and(|meta| meta.is_file());
     (replaced && !newest && present).then(|| Notice {
         build: display_name(&record.to_exe),
@@ -44,18 +47,37 @@ mod tests {
     }
     impl Builds {
         fn new() -> Self {
-            Self {
-                dir: tempfile::tempdir().unwrap(),
-            }
+            #[cfg(unix)]
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
+            let dir = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+            let builds = Self { dir };
+            #[cfg(windows)]
+            core_instance::ConfigIdentity::new(&builds.config()).unwrap();
+            builds
         }
         fn config(&self) -> PathBuf {
             self.dir.path().join("config")
         }
         fn exe(&self, name: &str) -> PathBuf {
-            self.dir.path().join(format!("h-{name}/libexec/evorch-gui"))
+            #[cfg(windows)]
+            {
+                self.dir.path().join(format!("h-{name}/evorch-gui.exe"))
+            }
+            #[cfg(unix)]
+            {
+                self.dir.path().join(format!("h-{name}/libexec/evorch-gui"))
+            }
         }
         fn gui(&self, name: &str) -> PathBuf {
-            self.dir.path().join(format!("h-{name}/bin/evorch-gui-cef"))
+            #[cfg(windows)]
+            {
+                self.exe(name)
+            }
+            #[cfg(unix)]
+            {
+                self.dir.path().join(format!("h-{name}/bin/evorch-gui-cef"))
+            }
         }
         fn install(&self, name: &str) {
             for path in [self.exe(name), self.gui(name)] {

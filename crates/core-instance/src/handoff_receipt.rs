@@ -1,15 +1,21 @@
 //! Diagnostic only. Neither this file nor its fields grant recovery authority.
 use super::boot::BootFailure;
-use crate::{ConfigIdentity, regular, unsafe_path};
+#[cfg(target_os = "linux")]
+use crate::regular;
+use crate::{ConfigIdentity, unsafe_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
+    path::PathBuf,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{self, OpenOptions},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::PathBuf,
 };
 pub const RECEIPT_LIMIT: usize = 16 * 1024;
 const NAME: &str = ".evorch-core.restart-receipt";
@@ -21,6 +27,67 @@ pub struct ProcessStart {
     pub start_ticks: u64,
 }
 impl ProcessStart {
+    /// Creation FILETIME of a process still running on this machine.
+    /// A missing or signaled process is distinct from an observation
+    /// failure. This observation does not grant ownership or access.
+    #[cfg(windows)]
+    pub fn live_start_ticks(pid: u32) -> io::Result<Option<u64>> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        };
+        if pid == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: non-inheritable handle, limited to observation.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: OpenProcess returned a new non-null handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the process handle is live and has synchronize access.
+        // Test its state without waiting. PID reuse cannot change the
+        // object queried by GetProcessTimes on the very same handle.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(None),
+            WAIT_TIMEOUT => {
+                let ticks = super::platform::process_start(process.as_raw_handle())?;
+                if ticks == 0 || ticks > i64::MAX as u64 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(Some(ticks))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    #[cfg(windows)]
+    pub fn current() -> io::Result<Self> {
+        // Windows process creation time is an absolute 100 ns FILETIME,
+        // unlike Linux start ticks relative to a particular boot.
+        Ok(Self {
+            boot_id: "windows-filetime".to_owned(),
+            start_ticks: super::platform::process_start(unsafe {
+                windows_sys::Win32::System::Threading::GetCurrentProcess()
+            })?,
+        })
+    }
+    #[cfg(target_os = "linux")]
     pub fn current() -> io::Result<Self> {
         let stat = fs::read_to_string("/proc/self/stat")?;
         let fields = stat.rsplit_once(')').ok_or_else(unsafe_path)?.1;
@@ -164,12 +231,28 @@ impl ConfigIdentity {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
+        #[cfg(windows)]
+        let mut temporary = crate::windows::temporary_record(&anchored)?;
+        #[cfg(target_os = "linux")]
         let mut temporary = tempfile::NamedTempFile::new_in(&anchored)?;
         // NamedTempFile creates 0600 atomically; do not loosen permissions.
         temporary.write_all(&data)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(&dest).map_err(|e| e.error)?;
-        dir.sync_all()
+        #[cfg(target_os = "linux")]
+        {
+            temporary.persist(&dest).map_err(|e| e.error)?;
+            dir.sync_all()
+        }
+        #[cfg(windows)]
+        {
+            // An open private directory pins the record's parent. Windows
+            // does not support FlushFileBuffers on an ordinary directory.
+            let _guard = dir;
+            let mut path = temporary.into_temp_path();
+            windows_security::publish(&path, &dest, true)?;
+            path.disable_cleanup(true);
+            Ok(())
+        }
     }
     pub fn read_restart_receipt(&self) -> io::Result<Option<RestartBootReceipt>> {
         let (_dir, anchored) = self.receipt_directory()?;
@@ -193,6 +276,15 @@ impl ConfigIdentity {
         }
         Ok(Some(receipt))
     }
+    #[cfg(windows)]
+    fn receipt_directory(&self) -> io::Result<(File, PathBuf)> {
+        let dir = windows_security::open_private(self.config_dir())?;
+        if windows_security::identity(&dir)? != windows_security::identity(&self._directory)? {
+            return Err(unsafe_path());
+        }
+        Ok((dir, self.config_dir().to_owned()))
+    }
+    #[cfg(target_os = "linux")]
     fn receipt_directory(&self) -> io::Result<(File, PathBuf)> {
         let dir = OpenOptions::new()
             .read(true)
@@ -206,6 +298,11 @@ impl ConfigIdentity {
         Ok((dir, anchored))
     }
 }
+#[cfg(windows)]
+fn open_receipt(path: &std::path::Path) -> io::Result<File> {
+    crate::windows::read_record_file(path)
+}
+#[cfg(target_os = "linux")]
 fn open_receipt(path: &std::path::Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -218,7 +315,7 @@ fn open_receipt(path: &std::path::Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

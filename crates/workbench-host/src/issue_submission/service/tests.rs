@@ -410,7 +410,7 @@ async fn issue_submission_preview_is_bound_to_local_scope_and_exact_send_bytes()
     let private_file = w.dir.path().join("private-file");
     std::fs::write(&private_file, "THIS LOCAL FILE MUST NOT BE UPLOADED").unwrap();
     let local_draft = w.dir.path().join("previous.issue.md");
-    std::os::unix::fs::symlink(&private_file, &local_draft).unwrap();
+    ::test_support::files::symlink_file(&private_file, &local_draft).unwrap();
     assert!(
         w.service
             .0

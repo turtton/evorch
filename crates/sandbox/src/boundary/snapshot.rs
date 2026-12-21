@@ -72,8 +72,8 @@ impl SandboxBoundary {
     }
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl BoundarySnapshot {
-    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn from_regions(regions: Vec<SnapshotRegion>) -> Self {
         Self {
             regions,
@@ -117,10 +117,16 @@ pub(crate) fn resolve_root(
     fixed_root: bool,
 ) -> Option<PathBuf> {
     match identity {
-        Some(identity) => std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| identity.matches(metadata))
-            .map(|_| path.to_owned()),
+        Some(identity) => {
+            #[cfg(unix)]
+            let matches =
+                std::fs::symlink_metadata(path).is_ok_and(|metadata| identity.matches(&metadata));
+            #[cfg(windows)]
+            let matches = windows_security::relative::open_root(path)
+                .and_then(|file| identity.matches_file(&file))
+                .unwrap_or(false);
+            matches.then(|| path.to_owned())
+        }
         None if fixed_root => path
             .canonicalize()
             .ok()

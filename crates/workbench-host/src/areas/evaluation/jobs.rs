@@ -969,9 +969,10 @@ fn failed_run(error: &EvalError, scrub: &Scrub) -> Ended {
         EvalError::Overlay(_) | EvalError::Common(_) | EvalError::Comparison(_) => {
             (EvaluationJobFailure::Overlay, ErrorCode::InvalidRequest)
         }
-        EvalError::Io(_) | EvalError::Credential(_) | EvalError::CredentialTask(_) => {
-            (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable)
-        }
+        EvalError::Io(_)
+        | EvalError::Credential(_)
+        | EvalError::CredentialTask(_)
+        | EvalError::Retirement(_) => (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable),
         EvalError::Preflight { .. } => (EvaluationJobFailure::Preflight, ErrorCode::InvalidRequest),
     };
     Ended::failed(failure, code, scrub.text(&error.to_string()))
@@ -1028,10 +1029,13 @@ fn resolve_targets(root: &Path, names: &[String]) -> Result<Vec<PinnedDir>, Eval
             root.open_dir(name).map_err(|error| {
                 let not_a_directory = matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                ) || [rustix::io::Errno::LOOP, rustix::io::Errno::NOTDIR]
-                    .iter()
-                    .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()));
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::NotADirectory
+                );
+                #[cfg(unix)]
+                let not_a_directory = not_a_directory
+                    || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
                 if not_a_directory {
                     EvalError::Usage(format!("{name} is not an evaluation directory"))
                 } else {

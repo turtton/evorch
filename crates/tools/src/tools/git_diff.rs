@@ -1,14 +1,11 @@
 //! git_diff ツールの実装。
 //!
-//! `git diff` をサブプロセスとして実行し、インデックスと作業ツリーの差分を
-//! 返す。v0.1 では差分の算出を git 本体に委ねる。
+//! Both backends compare the index with the worktree in a registered
+//! process. Windows can detect a missing repository before process creation.
 
-use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 
-use sandbox::owned::OwnedChild;
-use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use sandbox::{Sandbox, SpawnLedger, exec::ProcessSpec};
 
 use crate::error::ToolError;
 use crate::result::ToolResult;
@@ -98,58 +95,58 @@ impl Tool for GitDiff {
             .and_then(serde_json::Value::as_str)
             .filter(|path| !path.trim().is_empty());
 
-        let mut command_args = vec!["diff".to_string()];
-        if let Some(path) = path {
-            command_args.extend(["--".to_string(), path.to_string()]);
-        }
-        let wrapped = self
+        let launch = self
             .sandbox
-            .wrap(CommandSpec {
-                program: "git".to_string(),
-                args: command_args,
-                cwd: Some(cwd.into()),
-                extra_env: vec![
-                    ("GIT_PAGER".to_string(), "cat".to_string()),
-                    ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
-                ],
+            .prepare_process(ProcessSpec::GitDiff {
+                cwd: cwd.into(),
+                path: path.map(str::to_owned),
             })
             .map_err(|error| ToolError::SandboxUnavailable {
                 detail: error.to_string(),
             })?;
 
-        // The launch policy keeps git (and any external diff tool or textconv
-        // filter it runs) off evorch's terminal and descriptors. Cancelling the
-        // call kills the whole process group.
-        let mut command = wrapped.to_owned_command();
-        command
-            // git diff は標準入力を読まない。フック等が読んでも即時 EOF にする。
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let spawn_failed = |error: std::io::Error| ToolError::SpawnFailed {
-            command: wrapped.program.clone(),
-            detail: error.to_string(),
-        };
+        let program = launch.program().to_owned();
+        let spawn_failed = |error| ToolError::spawn_failed(&program, error);
         let ledger = self
             .ledger
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut child = OwnedChild::spawn_blocking(
-            ledger,
-            ChildKind::Other,
-            Some("git-diff".to_owned()),
-            command,
-        )
-        .await
-        .map_err(spawn_failed)?;
-        let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
-        // Once git exits, waiting kills helpers that still hold its output, so
-        // the reads end and no reaped group id is signalled later.
-        let (status, stdout, stderr) =
-            tokio::try_join!(child.wait(), read_all(stdout), read_all(stderr))
+        #[cfg(windows)]
+        let spawn_failed = |error: std::io::Error| {
+            if error
+                .get_ref()
+                .is_some_and(|e| e.is::<windows_security::appcontainer::NotRepository>())
+            {
+                ToolError::NotAGitRepository {
+                    path: cwd.to_owned(),
+                }
+            } else {
+                spawn_failed(error)
+            }
+        };
+        #[cfg(unix)]
+        let output = launch
+            .spawn(ledger)
+            .await
+            .map_err(spawn_failed)?
+            .output()
+            .await;
+        #[cfg(windows)]
+        let output = {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            let (_keep, cancel) = tokio::sync::watch::channel(false);
+            let mut child = launch
+                .spawn_until(ledger, &cancel, deadline)
+                .await
                 .map_err(spawn_failed)?;
+            child.output_until(&cancel, deadline, 16 << 20).await
+        };
+        let std::process::Output {
+            status,
+            stdout,
+            stderr,
+        } = output.map_err(spawn_failed)?;
 
         let stdout = String::from_utf8_lossy(&stdout);
         let stderr = String::from_utf8_lossy(&stderr);
@@ -171,10 +168,57 @@ impl Tool for GitDiff {
     }
 }
 
-async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes).await?;
-    }
-    Ok(bytes)
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn an_expired_git_budget_never_publishes_partial_output_or_leaves_a_job() {
+    use sandbox::{
+        SandboxConfig,
+        exec::{ShellLaunch, ShellSpec},
+        platform,
+    };
+    use tokio::time::Instant;
+    let root = tempfile::tempdir().unwrap();
+    let ledger = SpawnLedger::new();
+    let sandbox = platform::detect_owned(SandboxConfig::new(root.path().into()), &ledger).unwrap();
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let launch = sandbox
+        .prepare_process(ProcessSpec::GitDiff {
+            cwd: ".".into(),
+            path: None,
+        })
+        .unwrap();
+    let expired = launch
+        .spawn_until(Some(ledger.clone()), &cancel, Instant::now())
+        .await;
+    assert!(matches!(expired,Err(error) if error.kind()==std::io::ErrorKind::TimedOut));
+    assert_eq!(ledger.child_stats().registered, 0);
+
+    // Deterministic blocked input uses the same pipe owner as the Git worker.
+    let ShellLaunch::Isolated(script) = sandbox
+        .prepare_shell(ShellSpec {
+            script: "echo partial&&set /p wait=".into(),
+            interactive: false,
+            cwd: None,
+            extra_env: vec![],
+        })
+        .unwrap()
+    else {
+        panic!("expected an isolated command")
+    };
+    let mut child = sandbox::owned::PipeChild::Isolated(
+        script
+            .spawn(Some(&ledger), cancel.clone(), None, false)
+            .await
+            .unwrap(),
+    );
+    let error = child
+        .output_until(&cancel, Instant::now(), 16 << 20)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    ledger.close_fence();
+    ledger.join_workers().await.unwrap();
+    assert_eq!(child.group().id(), None);
+    assert_eq!(ledger.child_stats().reaped, 1);
+    assert_eq!(ledger.child_stats().unconfirmed, 0);
 }

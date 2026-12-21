@@ -1,0 +1,493 @@
+name: Windows
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/**/src/**
+      - crates/**/Cargo.toml
+      - crates/**/build.rs
+      - crates/core-launcher/harness/**
+      - crates/config/examples/eval_overlay.rs
+      - crates/config/examples/eval_overlay/**
+      - crates/config/tests/load_suite/auto_review_prompt.rs
+      - crates/config/tests/load_suite/explicit_include.rs
+      - crates/config/tests/fixtures/include_parity.toml
+      - crates/config/tests/load_suite/eval_overlay.rs
+      - crates/evorch-core/tests/federation_stdio.rs
+      - crates/evorch-core/tests/support/federation_stdio.rs
+      - crates/evorch-core/tests/support/windows*.rs
+      - crates/**/tests/**windows*
+      - crates/**/tests/windows*/**
+      - crates/tools/tests/support/comment_checker.rs
+      - crates/tools/tests/support/lsp_server.rs
+      - crates/tools/tests/support/mcp_server.rs
+      - crates/tools/tests/mcp_approval.rs
+      - crates/tools/tests/mcp_approval/**
+      - crates/tools/tests/mcp_suite/**
+      - crates/tools/tests/file_tools_suite/**
+      - crates/tools/tests/file_boundary.rs
+      - crates/tools/tests/host_environment.rs
+      - crates/tools/tests/owned_spawn.rs
+      - crates/tools/tests/shell_handle_dir.rs
+      - crates/tools/tests/exec_suite/**
+      - crates/tools/tests/support/mcp_registry.rs
+      - crates/tools/tests/support/windows_shell.rs
+      - crates/tools/tests/mcp_stdio.rs
+      - crates/tools/tests/mcp_stdio/**
+      - crates/mock-openai/tests/responses_prompt_cache.rs
+      - crates/runtime/tests/cache_preservation_e2e.rs
+      - crates/runtime/tests/usage_missing_cache/**
+      - crates/evorch/tests/restart_admin.rs
+      - crates/evorch/tests/restart_admin/**
+      - crates/evorch/tests/*_e2e.rs
+      - crates/evorch-offline/tests/benchmark_e2e.rs
+      - crates/evorch-offline/tests/inspect_e2e.rs
+      - crates/evorch-offline/tests/lane_inspect_e2e.rs
+      - crates/evorch-offline/tests/maintenance_e2e.rs
+      - crates/evorch/tests/support/**
+      - crates/workbench-client/tests/**
+      - '!crates/workbench-client/tests/unix_socket.rs'
+      - crates/windows-security/**
+      - crates/renderer-ipc/tests/inherited_channels.rs
+      - crates/storage/tests/live_read.rs
+      - crates/storage/tests/discord_reply_input.rs
+      - crates/storage/tests/fixtures/discord_reply_input.txt
+      - crates/runtime/tests/fixtures/discord_notices/candidate.txt
+      - crates/storage/tests/admin_audit.rs
+      - crates/storage/tests/owned_graphs_admin.rs
+      - crates/storage/tests/quarantine_admin.rs
+      - crates/storage/tests/quarantine_admin/**
+      - crates/config/assets/**
+      - crates/config/tests/settings_suite/core.rs
+      - crates/runtime/skills/builtin/**
+      - crates/runtime/shared-test-support/**
+      - crates/runtime/tests/support/fake_gh.rs
+      - .gitattributes
+      - crates/gui/assets/**
+      - crates/gui/web/**
+      - scripts/build-web-ui.sh
+      - .github/actions/apt-install/**
+      - vendor/egui*/**
+      - windows/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/windows.yml
+      - rust-toolchain.toml
+      - .cargo/config.toml
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+# Pull requests and manual releases build on fresh runners. Keep the
+# repository's dependency cache budget for the shared main builds in ci.yml.
+jobs:
+  platform:
+    runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 35 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
+      - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
+      - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
+      - run: cargo test --locked -p config --lib --test settings_suite --test load_suite -- "include::tests::" the_shared_parity_cases_hold_for_the_core_loader "core::" "auto_review_prompt::" "main_file_identity::windows::tests::" "eval_overlay::"
+      - run: cargo test --locked -p test-socket-dir --lib
+      - run: cargo test --locked -p test-support --lib state_directory_is_removed_when_the_process_exits
+      - run: cargo test --locked -p apply-patch --test windows
+      - run: cargo test --locked -p sandbox --features keychain --test windows
+      - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::" "pinned::shadowing_tests::" "network::public_read::"
+      - run: cargo test --locked -p storage --test live_read --test discord_reply_input --test admin_audit --test owned_graphs_admin
+      # These integrations also build the server and checker fixtures for
+      # the remaining jobs. Preserve their diagnostics after another failure.
+      - name: Verify and stage static FFmpeg for the isolated video checks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: .\windows\qualify-video.ps1
+      - if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn --test shell_handle_dir --test exec_suite | Tee-Object -Variable cases
+          if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
+          foreach ($case in @(
+            'portable_tools_are_pinned_until_the_job_retires',
+            'isolated_pipes_and_approved_host_scripts_have_distinct_authority',
+            'isolated_media_uses_the_same_seekable_file_even_after_replacement',
+            'write_creates_then_replaces_entire_file_byte_exactly',
+            'edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file',
+            'patches_inside_the_boundary_are_applied',
+            'a_name_replaced_while_a_review_is_pending_is_not_approved_for_other_content',
+            'a_name_replaced_while_a_write_review_is_pending_is_not_written_through',
+            'a_confined_run_writes_only_in_its_scratch',
+            'file_tool_access_description_counts_allowed_directories_inside_the_boundary',
+            'missing_descendants_of_regular_files_never_reach_review_or_commit',
+            'reviewed_shell_inherits_environment_and_redacts_pipe_pty_and_job_output',
+            'a_git_diff_child_is_in_the_ledger_until_the_ledger_stops_and_reaps_it',
+            'a_closed_fence_starts_no_lsp_server',
+            'a_comment_checker_and_its_supervisor_are_owned_by_the_ledger',
+            'approved_merge_reaches_review_and_runs_only_in_the_selected_sandbox',
+            'denied_merge_is_reviewed_without_spawning_gh',
+            'stdin_review_sees_the_directory_the_start_really_used',
+            'executor_with_standard_tools_registers_six',
+            'run_js_cannot_invoke_external_mcp',
+            'pty_uses_default_cwd_when_argument_is_absent',
+            'executor_shell_environment_reaches_pipe_and_pty_commands',
+            'grep_skips_windows_junctions',
+            'grep_refuses_multiply_linked_files_by_name_and_in_a_walk'
+          )) {
+            if (!($cases -match "$case .* ok")) { throw "Missing tool integration test $case" }
+          }
+      - name: Test shell completion, waits and portable output handling
+        shell: pwsh
+        run: |
+          $receipt = 'final_edit_receipt_precedes_late_stop_or_drain_failure'
+          $scoped = 'scoped_file_tools_publish_the_selected_entry'
+          cargo test --locked -p tools --lib -- $receipt $scoped a_patch_creates_missing_parents_and_new_files_through_the_boundary "tools::git_diff::" "workspace_boundary::apply_patch_tests::" "network_guard::public::" "shell::jobs::wait_tests::" "mcp::transport::stdio::tests::" default_test_state_is_shared_and_removed_on_normal_exit bounded_capture_retains_tail_and_counts_discarded_bytes checker_passes_replacement_provenance_to_its_returned_warning | Tee-Object -Variable cases
+          if ($LASTEXITCODE -or !($cases -match "$receipt .* ok") -or !($cases -match "$scoped .* ok")) {
+            throw 'Tool receipt and output tests did not pass'
+          }
+      - name: Test Windows isolation and compare the staged worker against Git for Windows
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cargo build --locked -p windows-security --features diff-worker --bin evorch-git-worker
+          if ($LASTEXITCODE) { throw 'Git worker build failed' }
+          # Keep the test image in a fresh per-user installation, outside the
+          # checkout. Cargo output can contain hard links and cannot be launched.
+          $dir = Join-Path $env:LOCALAPPDATA "evorch-git-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          try {
+            # Use the real binaries from the pinned MSVC toolchain. The
+            # host test pins and hashes both files for the full invocation.
+            $rustfmt = rustup which rustfmt
+            if ($LASTEXITCODE) { throw 'Missing rustfmt component' }
+            $env:EVORCH_TEST_RUSTFMT = Join-Path $dir 'formatter'
+            New-Item -ItemType Directory -Path $env:EVORCH_TEST_RUSTFMT -ErrorAction Stop | Out-Null
+            foreach ($row in Get-Content crates/windows-security/formatter-tools.txt) {
+              $name = ($row -split ' ')[0]
+              Copy-Item -LiteralPath (Join-Path (Split-Path $rustfmt) $name) -Destination $env:EVORCH_TEST_RUSTFMT -ErrorAction Stop
+            }
+            # Separate test process for the process-wide job directory.
+            $formatCase = 'formatter::reviewed_host_checks_formatting_with_the_pinned_toolchain'
+            $stdinCase = 'formatter::isolated_rustfmt_loads_but_cannot_resolve_stdin_configuration'
+            cargo test --locked -p tools -p mock-openai --test windows_shell -- --ignored --exact $formatCase $stdinCase --show-output | Tee-Object -Variable formatted
+            # Preserve both results but still exercise isolation on failure.
+            $formatFailed = $LASTEXITCODE -ne 0 -or !($formatted -match "$formatCase .* ok") -or !($formatted -match "$stdinCase .* ok")
+            $env:EVORCH_TEST_GIT_WORKER = Join-Path $dir 'evorch-git-worker.exe'
+            Copy-Item -LiteralPath target/debug/evorch-git-worker.exe -Destination $env:EVORCH_TEST_GIT_WORKER
+            $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+            cargo test --locked -p windows-security --features diff-worker -- --show-output | Tee-Object -Variable isolated
+            if ($LASTEXITCODE) { throw 'Windows isolation tests failed' }
+            foreach ($case in @(
+              'verifier_runs_the_bound_program_with_data_only_input_and_reaps_timeouts',
+              'isolated_replay_reports_the_whole_clone_and_ignores_replaced_start_ref',
+              'checked_cleanup_can_remove_readonly_git_objects_but_not_aliases',
+              'isolated_status_reports_staged_unstaged_and_untracked_without_mutation',
+              'isolated_git_shell_diff_and_list_match_nearest_repository_without_writes',
+              'status_matches_git_for_unborn_packed_loose_and_detached_heads',
+              'branch_status_reports_only_verified_local_origin_refs',
+              'nested_checkout_attributes_match_git_for_windows',
+              'conflicts_have_one_status_per_path_and_remain_tracked',
+              'portable_inventory_has_one_program_and_bounded_unique_libraries',
+              'project_consumers_keep_exact_slots_and_read_only_project_boundaries',
+              'each_pipeline_executable_is_bound_to_its_own_staged_copy',
+              'a_late_portable_stage_preserves_search_scope_and_prevents_project_edits',
+              'new_literal_output_requires_the_captured_parent_and_an_absent_name',
+              'cancelled_creation_stays_invisible_until_the_single_gate',
+              'formatter_rejects_incomplete_or_changed_libraries_and_cleans_interrupted_copies',
+              'formatter_paths_are_readable_in_the_restricted_process',
+              'isolated_head_queries_find_the_nearest_repository_and_match_git',
+              'metadata_queries_check_each_repository_but_skip_unrelated_worktree_files',
+              'linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files',
+              'diff_name_reports_follow_git_byte_order_modes_and_quoting',
+              'line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines',
+              'graph_widths_match_git_for_scaled_shortened_and_mixed_changes',
+              'commit_comparisons_report_device_labels_without_opening_them',
+              'isolated_diff_selects_the_recorded_second_parent_of_a_merge',
+              'isolated_git_show_reads_the_committed_blob_without_a_working_file',
+              'isolated_index_queries_read_the_requested_stage_and_never_fall_back',
+              'isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks',
+              'isolated_sparse_directory_queries_expand_only_the_index_trees',
+              'partial_clones_only_expose_available_verified_objects',
+              'cached_name_reports_ignore_only_paired_submodule_pointers_when_requested',
+              'cone_comparisons_distinguish_skips_from_deletions_and_read_absent_ignore_rules',
+              'filter_commands_are_inert_for_raw_metadata_and_never_for_comparisons',
+              'repeated_sparse_trees_share_one_traversal_and_path_budget',
+              'filtered_queries_accept_gitlinks_without_granting_sparse_access',
+              'filtered_git_never_descends_into_a_nested_repository_off_the_cwd_path',
+              'only_inspection_accepts_sorted_nonzero_stages_for_one_regular_path',
+              'git_show_checks_blob_mode_identity_ambiguity_and_size_before_output',
+              'bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks',
+              'incomplete_or_unsupported_linked_metadata_cannot_use_the_primary_checkout',
+              'explicit_searches_select_only_exact_roots_and_check_each_ancestor',
+              'unfiltered_diff_checks_the_index_before_omitting_unrelated_build_output',
+              'a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status',
+              'source_edits_commit_atomically_and_keep_the_eighth_file_checked',
+              'reconciliation_holds_all_files_and_reports_mixed_or_unreadable_results',
+              'reversible_measurement_matches_git_for_both_object_formats'
+            )) {
+              if (!($isolated -match "$case .* ok")) { throw "Missing isolation test $case" }
+            }
+            if ($formatFailed) { throw 'Formatter checks failed' }
+          } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
+      - name: Test workbench host services and runtime
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
+          $nativeMcp = 'windows_mcp_uses_the_approved_native_server_and_reaps_it'
+          $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
+          $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+          $runtimeTests = @(
+            'a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_only_by_a_human',
+            'windows_claude_slots_and_login_refuse_before_launch',
+            'windows_claude_add_is_refused_without_writing_or_losing_api_key_support',
+            'windows_claude_rejects_both_setups_without_contacting_the_api',
+            'windows_direct_claude_clients_refuse_before_bundle_slot_or_network',
+            'ordinary_tool_turns_reuse_all_previous_wire_input',
+            'openai_responses_tool_turns_reuse_all_previous_wire_input',
+            'codex_developer_instructions_are_a_stable_input_prefix_across_tool_turns',
+            'manual_compaction_can_replace_history_then_warms_a_new_prefix',
+            'usage_reported_then_missing_then_reported_keeps_the_wire_prefix_and_cache',
+            'control_comparison_holds_when_artifact_slot_names_change_digits',
+            'compaction_without_usage_still_replaces_history_then_reuses_the_new_prefix',
+            'saved_image_history_survives_repeated_restore_with_identical_wire_prefix',
+            'external_comment_warning_preserves_wire_prefix_across_following_turns',
+            'the_candidate_notice_is_the_golden_file_the_owners_screen_reads',
+            'review_prompt::tests::',
+            'bootstrap::auto_review_prompt_tests::',
+            'a_whole_text_save_does_not_replace_a_file_changed_just_before_the_rename',
+            'a_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was',
+            'a_discord_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was',
+            'pull_requests::environment::tests::',
+            'git_read::tests::',
+            'worktree_records_keep_unicode_and_whitespace_independent_of_git_quoting',
+            'windows_git_reads_the_selected_checkout_with_the_isolated_config',
+            'windows_checkout_observation_holds_the_selected_path_and_rejects_unrelated_roots',
+            'a_subdirectory_resolves_to_its_checkout',
+            'worktrees_are_found_only_inside_the_given_directories',
+            'a_branch_switch_during_the_read_gives_no_commit',
+            'the_checkout_of_a_call_is_the_one_it_ran_in',
+            'a_dirty_or_moved_checkout_is_noted_for_a_review_and_never_blocks_a_close',
+            'index_flags_that_hide_edits_from_status_are_noted_for_a_review',
+            'artifact_paths_are_single_regular_files_inside_allowed_roots',
+            'windows_lane_files_keep_their_names_and_identities_through_verification',
+            'verify_starts_a_reviewer_with_a_caveat_when_the_artifact_changed',
+            'native_capture_needs_no_git_on_path_and_rejects_included_filters',
+            'inventory_is_bounded_and_preserves_the_exact_driver_name',
+            'only_the_single_process_session_blocks_a_helper_start',
+            'runtime::process_owner::tests::',
+            'snapshot::tests::',
+            'benchmark::windows::tests::',
+            'cancelled_callback_keeps_the_snapshot_store_until_its_worker_exits',
+            'cancelled_benchmark_stops_the_active_shell_and_fences_its_session',
+            'native_verification_waits_for_exit_rejects_tampering_and_keeps_large_logs',
+            'scratch::conditional_reset::tests::',
+            'windows_file_scratch_is_distinct_from_each_shell_job',
+            'windows_capture_paths_refer_to_the_file_scratch_directory',
+            'restored_runs_without_the_note_get_it_appended_once',
+            'scratch_guidance_and_emptied_notice_append_after_restore_and_preserve_wire_prefix',
+            'reset_empties_and_release_deletes_the_thread_directory',
+            'ownership_roots_get_separate_fixed_parents',
+            'only_the_admitting_incarnation_can_start_or_end_its_job',
+            'rescan_takes_only_pending_jobs_of_a_dead_core_of_the_same_config',
+            'attachment_capture_uses_the_run_start_identity_and_is_read_only',
+            'per_run_composition_honors_config_trust_and_policy_without_dialogs'
+          )
+          cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline -p routing --features runtime/recovery-test-support --lib --test cache_preservation_e2e --test claude_backend_selection -- @hostTests @runtimeTests | Tee-Object -Variable lines
+          if ($LASTEXITCODE) { throw 'Workbench host and runtime tests failed' }
+          if (-not ($lines -match "$nativeMcp .* ok")) {
+            throw 'The approved MCP stdio test did not run'
+          }
+          if (-not ($lines -match 'a_closed_fence_reports_create_not_started_before_looking_up_gh .* ok')) {
+            throw 'The issue submission admission test did not run'
+          }
+          foreach ($case in $runtimeTests) {
+            if (-not ($lines -match "test .*$( [regex]::Escape($case) ).* ok")) {
+              throw "Missing runtime coverage for $case"
+            }
+          }
+      - name: Check offline commands, frozen benchmarks and replay workspaces
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
+          # Match the preceding debug build so the integration tests can reuse
+          # its Cargo features and dependencies. Keep all suites unfiltered.
+          $packages = @('-p', 'workbench-host', '-p', 'runtime', '-p', 'evorch-offline', '-p', 'eval')
+          cargo test --locked --no-fail-fast @packages --test inspect_e2e --test lane_inspect_e2e --test maintenance_e2e --test benchmark_e2e --test windows_replay --test windows_artifacts -- --include-ignored | Tee-Object -Variable offline
+          if ($LASTEXITCODE) { throw 'Offline CLI tests failed' }
+          foreach ($case in 'inspecting_a_live_wal_reads_its_data_and_leaves_the_database_file_unchanged',
+                             'run_adds_the_lane_section_with_the_marker_the_runtime_serialized',
+                             'an_apply_in_progress_keeps_every_writer_out_until_it_ends',
+                             'a_killed_apply_releases_the_lease_and_leaves_the_database_as_it_was',
+                             'stats_restores_unconverted_rows_from_their_payload_once',
+                             'baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests',
+                             'record_never_opens_the_settings_database_or_rewrites_credentials',
+                             'final_usage_over_budget_poison_is_durable_and_skips_verification',
+                             'incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_verifier',
+                             'failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success',
+                             'native_replays_exclude_future_objects_and_preserve_the_source',
+                             'native_verification_preserves_tails_and_retires_before_reuse',
+                             'native_preparation_rejects_redirects_and_aliases_before_checkout',
+                             'native_preparation_validates_patched_tree_before_materialization',
+                             'artifacts_are_atomic_and_confined_to_the_selected_directory') {
+            if (-not ($offline -match "$case .* ok")) { throw "Missing offline test $case" }
+          }
+          Write-Host "Offline and replay checks including build took $($timer.ElapsedMilliseconds) ms"
+  # The WASI guest and browser workbench have independent build inputs.
+  # Build them in parallel and require both artifacts before the desktop.
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build the isolated QuickJS guest
+        run: |
+          rustup target add wasm32-wasip1
+          curl --fail --location --retry 3 --output wasi.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-24/wasi-sdk-24.0-x86_64-linux.tar.gz
+          echo 'c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5  wasi.tar.gz' | sha256sum -c -
+          tar -xf wasi.tar.gz -C "$RUNNER_TEMP"
+          export WASI_SDK="$RUNNER_TEMP/wasi-sdk-24.0-x86_64-linux"
+          cargo build --locked --release --target wasm32-wasip1 -p evorch-js-worker
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-js-guest
+          path: target/wasm32-wasip1/release/evorch-js-worker.wasm
+          if-no-files-found: error
+          retention-days: 1
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: rustup target add wasm32-unknown-unknown
+      # Use the Linux product's web build. The CLI must match Cargo.lock.
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: binaryen brotli
+      - id: bindgen
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("Cargo.lock", "rb") as lock:
+              version, = (p["version"] for p in tomllib.load(lock)["package"] if p["name"] == "wasm-bindgen")
+          print(f"version={version}")
+          PY
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - name: Build the shared browser workbench
+        run: scripts/build-web-ui.sh "$RUNNER_TEMP/web-ui-dist"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+  windows:
+    needs: [guest, web]
+    runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 35 }}
+    env:
+      PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'debug' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-js-guest
+          path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
+      - name: Use the same embedded workbench for every desktop build
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'web-ui-dist'
+          foreach ($name in 'index.html', 'dist-manifest.json') {
+            if (!(Test-Path -LiteralPath (Join-Path $dist $name) -PathType Leaf)) {
+              throw "Missing web UI file $name"
+            }
+          }
+          "EVORCH_WEB_DIST=$dist" >> $env:GITHUB_ENV
+      - name: Build desktop binaries and test the JS worker and recovery operations
+        id: desktop
+        shell: pwsh
+        run: |
+          ./windows/test-build-images.ps1
+          $package = Join-Path $env:RUNNER_TEMP "evorch-desktop-$([guid]::NewGuid())"
+          ./windows/build.ps1 -Release:($env:PROFILE -eq 'release') -TestWorker -TestHandoff -TestRecovery -BuildWorkbenchTests -PackageDirectory $package
+          "package=$package" >> $env:GITHUB_OUTPUT
+      - name: Exercise the native workbench, CLI and resident Core
+        if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: ./windows/smoke.ps1 "target/$env:PROFILE" -VerifyDatabase -TestHandoff -TestWeb
+      # Reuse desktop dependencies. New workbench tests run automatically
+      # without inheriting the host suite's --include-ignored.
+      - name: Run the complete egui workbench library suite
+        if: ${{ !cancelled() && steps.desktop.outputs.desktop_ready == 'true' }}
+        shell: pwsh
+        env:
+          WORKBENCH_TEST: ${{ steps.desktop.outputs.workbench_test }}
+          BUILD_OUTCOME: ${{ steps.desktop.outcome }}
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          . ./windows/build-images.ps1
+          if ($env:WORKBENCH_TEST) {
+            Invoke-EvorchLibraryTest $env:WORKBENCH_TEST gui | Tee-Object -Variable screens |
+              Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
+          } elseif ($env:BUILD_OUTCOME -eq 'failure') {
+            # Still report GUI results on combined-build failure.
+            # The earlier failure prevents artifact publication.
+            $flags = @()
+            if ($env:PROFILE -eq 'release') { $flags += '--release' }
+            cargo test --locked @flags -p gui --lib | Tee-Object -Variable screens |
+              Where-Object { $_ -notmatch '^test .* \.\.\. ok$' }
+            if ($LASTEXITCODE) { throw 'Workbench GUI tests failed' }
+          } else {
+            throw 'Missing workbench test image'
+          }
+          $sync = @($screens -match '^test core_client::connection::catch_up_serve_tests::.* \.\.\. ok$')
+          if ($sync.Count -lt 5) { throw 'Missing GUI catch-up scenarios over named pipes' }
+          $sync
+          # Keep the native controls visible even if a cfg changes.
+          foreach ($case in @(
+            'the_notice_the_runtime_writes_is_recognised',
+            'the_post_and_its_reports_are_drawn_together',
+            'conpty_roundtrip_reports_shell_exit',
+            'exited_shell_reports_status_keeps_output_and_restarts',
+            'the_terminal_runs_one_shell_per_project_and_survives_reset_layout',
+            'the_terminal_draws_its_sessions_output',
+            'a_focused_terminal_takes_the_keys_until_a_press_outside_its_grid',
+            'the_keymap_keeps_workbench_chords_out_of_a_focused_terminal',
+            'an_unfocused_terminal_leaves_the_input_alone',
+            'native_file_links_share_one_local_drive_path_and_location',
+            'nonlocal_file_urls_never_reach_the_desktop_or_start_an_image_load',
+            'a_file_uri_and_an_absolute_path_open_the_same_tab',
+            'a_report_link_opens_externally_only_when_it_is_a_web_page',
+            'windows_mentions_keep_native_roots_and_insert_drive_paths',
+            'windows_file_mentions_skip_junctions_in_both_listings',
+            'a_revoked_directory_drops_its_entries_at_once',
+            'a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed',
+            'the_shared_parity_cases_hold_for_the_window_reader',
+            'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body'
+          )) {
+            if (-not ($screens -match "$case .* ok")) { throw "Missing workbench test $case" }
+            Write-Host "Passed $case"
+          }
+          Write-Host "Workbench GUI tests took $($timer.ElapsedMilliseconds) ms"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ success() }}
+        with:
+          name: evorch-windows-x64-${{ env.PROFILE }}
+          if-no-files-found: error
+          retention-days: 7
+          path: ${{ steps.desktop.outputs.package }}

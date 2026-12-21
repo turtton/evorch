@@ -451,7 +451,7 @@ async fn connect_existing_only(launcher: &Launcher) -> Result<WorkbenchClient, L
             Probe::NoCore => {
                 return Err(LaunchError::Readiness(format!(
                     "no core of this configuration is running, and {NO_START_ENV}=1 forbids starting one"
-                )));
+                ).into()));
             }
             Probe::EpochMismatch { .. } => match waits.next() {
                 Some(wait) => tokio::time::sleep(*wait).await,
@@ -1163,7 +1163,7 @@ mod tests {
                 reason: String::new(),
             })),
             CliError::from_launch(LaunchError::Incompatible {
-                detail: String::new(),
+                detail: String::new().into(),
                 advice: "",
             }),
             CliError::Refused(String::new()),
@@ -1405,25 +1405,55 @@ mod tests {
     }
 
     /// A launcher over a configuration with no core running.
-    fn rig_without_core() -> (tempfile::TempDir, tempfile::TempDir, Launcher) {
-        use std::os::unix::fs::PermissionsExt;
-        let config = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let runtime = tempfile::Builder::new()
-            .prefix("evc")
-            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+    fn rig_without_core() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Launcher,
+        std::path::PathBuf,
+    ) {
+        #[cfg(unix)]
+        let (config, runtime, executable) = {
+            use std::os::unix::fs::PermissionsExt;
+            let config = tempfile::tempdir().unwrap();
+            let runtime = tempfile::Builder::new()
+                .prefix("evc")
+                .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+                .unwrap();
+            for dir in [&config, &runtime] {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            (config, runtime, std::env::current_exe().unwrap())
+        };
+        #[cfg(windows)]
+        let (config, runtime, executable) = {
+            // The runner checkout is not necessarily a trusted installation.
+            // Use a private copy in the same location as the desktop smoke test.
+            let config = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+            let bin = core_instance::ConfigIdentity::new(&config.path().join("bin")).unwrap();
+            let exe = bin.config_dir().join("test core.exe");
+            std::io::copy(
+                &mut std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+                &mut std::fs::File::create_new(&exe).unwrap(),
+            )
             .unwrap();
-        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let binary = CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap();
-        let identity = core_instance::ConfigIdentity::new(config.path()).unwrap();
-        let launcher = Launcher::with_socket(
-            identity,
-            binary,
-            client_config(&[]),
-            runtime.path().join("core.sock"),
-        )
-        .unwrap();
-        (config, runtime, launcher)
+            (config, tempfile::tempdir().unwrap(), exe)
+        };
+        let binary = CoreBinary::explicit(&executable).unwrap();
+        let dir = config.path().join("config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        }
+        let identity = core_instance::ConfigIdentity::new(&dir).unwrap();
+        #[cfg(unix)]
+        let socket = runtime.path().join("core.sock");
+        #[cfg(windows)]
+        let socket = identity.default_socket().unwrap();
+        let launcher =
+            Launcher::with_socket(identity, binary, client_config(&[]), socket.clone()).unwrap();
+        (config, runtime, launcher, socket)
     }
 
     fn listing(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
@@ -1444,21 +1474,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_connect_only_client_without_a_core_changes_nothing() {
-        let (config, runtime, launcher) = rig_without_core();
-        std::fs::write(
-            config.path().join(".evorch-core.crash-budget"),
-            b"{\"v\":1}",
-        )
-        .unwrap();
-        drop(core_instance::bind_private_socket(&runtime.path().join("core.sock")).unwrap());
-        let (config_before, runtime_before) = (listing(config.path()), listing(runtime.path()));
+        let (_root, runtime, launcher, socket) = rig_without_core();
+        let config = launcher.config().config_dir();
+        std::fs::write(config.join(".evorch-core.crash-budget"), b"{\"v\":1}").unwrap();
+        drop(core_instance::bind_private_socket(&socket).unwrap());
+        let (config_before, runtime_before) = (listing(config), listing(runtime.path()));
         let Err(error) = connect_existing_only(&launcher).await else {
             panic!("no core runs, so nothing can connect");
         };
         assert!(matches!(error, LaunchError::Readiness(_)), "{error:?}");
         assert!(error.to_string().contains(NO_START_ENV), "{error}");
         assert_eq!(
-            listing(config.path()),
+            listing(config),
             config_before,
             "the config directory changed"
         );
@@ -1466,6 +1493,10 @@ mod tests {
             listing(runtime.path()),
             runtime_before,
             "the runtime directory changed"
+        );
+        #[cfg(windows)]
+        drop(
+            core_instance::bind_private_socket(&socket).expect("the named pipe is still available"),
         );
     }
 }

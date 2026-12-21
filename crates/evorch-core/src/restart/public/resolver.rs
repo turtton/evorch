@@ -1,12 +1,15 @@
 //! Run only the local target's literal argv, never anything supplied by the client.
-use sandbox::{
-    SpawnLedger,
-    ledger::ChildKind,
-    owned::{LaunchCleanupUnconfirmed, OwnedChild, OwnedCommand},
-};
+use sandbox::SpawnLedger;
+#[cfg(target_os = "linux")]
+use sandbox::owned::OwnedChild;
+#[cfg(windows)]
+use sandbox::windows::Child as OwnedChild;
+#[cfg(target_os = "linux")]
+use sandbox::{ledger::ChildKind, owned::OwnedCommand};
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::{
@@ -15,10 +18,12 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-// One Linux path and its optional terminating LF. Stderr is counted, not
+// One UTF-8 path and an optional LF or Windows CRLF. Stderr is counted, not
 // retained: even one short line could contain credentials or the build argv.
-const STDOUT_LIMIT: usize = 4097;
+const PATH_LIMIT: usize = 4096;
+const STDOUT_LIMIT: usize = PATH_LIMIT + if cfg!(windows) { 2 } else { 1 };
 const STDERR_LIMIT: u64 = 256 * 1024;
+#[cfg(target_os = "linux")]
 const HOST_ENV: &[&str] = &["HOME", "TMPDIR", "NIX_SSL_CERT_FILE"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +56,7 @@ pub(super) async fn cancelled(mut cancel: watch::Receiver<bool>) {
     let _ = cancel.wait_for(|cancel| *cancel).await;
 }
 
+#[cfg(target_os = "linux")]
 fn command(argv: &[String]) -> OwnedCommand {
     let mut command = OwnedCommand::new(&argv[0]);
     command
@@ -69,6 +75,26 @@ fn command(argv: &[String]) -> OwnedCommand {
     command
 }
 
+#[cfg(target_os = "linux")]
+async fn launch(
+    ledger: SpawnLedger,
+    argv: &[String],
+    cancel: watch::Receiver<bool>,
+    deadline: Instant,
+) -> std::io::Result<OwnedChild> {
+    OwnedChild::spawn_blocking_until(
+        ledger,
+        ChildKind::RestartResolver,
+        command(argv),
+        cancel,
+        deadline,
+    )
+    .await
+}
+
+#[cfg(windows)]
+use sandbox::windows::restart_resolver as launch;
+
 pub(super) async fn resolve(
     argv: &[String],
     budget: Duration,
@@ -79,28 +105,19 @@ pub(super) async fn resolve(
         return Err(ResolveError::Cancelled);
     }
     let deadline = Instant::now() + budget;
-    let child = OwnedChild::spawn_blocking_until(
-        ledger,
-        ChildKind::RestartResolver,
-        command(argv),
-        cancel.clone(),
-        deadline,
-    )
-    .await
-    .map_err(|error| {
-        if error
-            .get_ref()
-            .is_some_and(|source| source.is::<LaunchCleanupUnconfirmed>())
-        {
-            ResolveError::Reap
-        } else if *cancel.borrow() {
-            ResolveError::Cancelled
-        } else if Instant::now() >= deadline {
-            ResolveError::TimedOut
-        } else {
-            ResolveError::Spawn
-        }
-    })?;
+    let child = launch(ledger, argv, cancel.clone(), deadline)
+        .await
+        .map_err(|error| {
+            if sandbox::owned::launch_cleanup_unconfirmed(&error) {
+                ResolveError::Reap
+            } else if *cancel.borrow() {
+                ResolveError::Cancelled
+            } else if Instant::now() >= deadline {
+                ResolveError::TimedOut
+            } else {
+                ResolveError::Spawn
+            }
+        })?;
     collect(child, deadline, cancel).await
 }
 
@@ -151,18 +168,27 @@ async fn collect(
 }
 
 fn parse(output: &[u8]) -> Result<PathBuf, ResolveError> {
+    #[cfg(windows)]
+    let output = output
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.strip_suffix(b"\n"))
+        .unwrap_or(output);
+    #[cfg(target_os = "linux")]
     let output = output.strip_suffix(b"\n").unwrap_or(output);
     let path = std::str::from_utf8(output).map_err(|_| ResolveError::InvalidOutput)?;
-    if output.len() >= STDOUT_LIMIT
+    if output.len() > PATH_LIMIT
         || path.chars().any(char::is_control)
         || !Path::new(path).is_absolute()
     {
         return Err(ResolveError::InvalidOutput);
     }
+    #[cfg(windows)]
+    windows_security::installation::local_name(Path::new(path))
+        .map_err(|_| ResolveError::InvalidOutput)?;
     Ok(PathBuf::from(path))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

@@ -137,10 +137,7 @@ where
     T: Serialize,
     W: AsyncWrite + Unpin,
 {
-    let mut line = serde_json::to_vec(message)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    line.push(b'\n');
-    writer.write_all(&line).await?;
+    writer.write_all(&encode_message(message)?).await?;
     writer.flush().await
 }
 

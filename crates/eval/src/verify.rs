@@ -5,8 +5,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sandbox::owned::OwnedChild;
-use sandbox::{CommandSpec, Sandbox};
+use sandbox::{Sandbox, SpawnLedger, exec::ProcessSpec};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -45,9 +44,9 @@ impl Verification {
     }
 }
 
-/// Run `command` with `sh -c` in `cwd`. It passes only when it exits with 0
-/// within `timeout`; the whole process group is killed at the timeout. The
-/// command runs in its own session, without evorch's terminal or descriptors.
+/// Run a verification script inside the replay sandbox. Unix uses sh -c.
+/// Windows requires an owned sandbox and a read-only isolated snapshot.
+/// Only a zero exit within the timeout passes.
 ///
 /// When `cancel` is already set the command is not started; when it is set
 /// while the command runs, the command and what it left running are killed and
@@ -60,45 +59,69 @@ pub async fn run(
     timeout: Duration,
     cancel: Option<&CancelSignal>,
 ) -> Verification {
+    run_with_ledger(sandbox, command, cwd, env, timeout, cancel, None).await
+}
+
+/// The caller retains the ledger and retires it before accepting the result.
+/// A Windows replay always supplies its phase ledger.
+pub async fn run_with_ledger(
+    sandbox: &dyn Sandbox,
+    command: &str,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    timeout: Duration,
+    cancel: Option<&CancelSignal>,
+    ledger: Option<SpawnLedger>,
+) -> Verification {
     if cancel.is_some_and(|cancel| *cancel.borrow()) {
         return Verification::unstarted(command, CANCELLED.to_owned());
     }
-    let wrapped = match sandbox.wrap(CommandSpec {
-        program: "sh".into(),
-        args: vec!["-c".into(), command.to_owned()],
-        cwd: Some(cwd.to_path_buf()),
+    let started = Instant::now();
+    let Some(deadline) = started
+        .checked_add(timeout)
+        .map(tokio::time::Instant::from_std)
+    else {
+        return Verification::unstarted(command, "verification timeout is too large".into());
+    };
+    let launch = match sandbox.prepare_process(ProcessSpec::EvalVerification {
+        script: command.to_owned(),
+        cwd: cwd.to_owned(),
         extra_env: env,
     }) {
-        Ok(wrapped) => wrapped,
+        Ok(launch) => launch,
         Err(error) => return Verification::unstarted(command, error.to_string()),
     };
-    // stdin is /dev/null and both output streams are piped: the command
-    // depends on no inherited descriptor. There is no ledger here; the guard
-    // alone owns the child and kills its group when the owner is dropped.
-    let mut process = wrapped.to_owned_command();
-    process
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let started = Instant::now();
-    let mut child = match OwnedChild::spawn_blocking(
-        None,
-        sandbox::ChildKind::SandboxSession,
-        Some("verify".to_owned()),
-        process,
-    )
-    .await
-    {
+    let (_keep, signal) = tokio::sync::watch::channel(false);
+    let signal = cancel.unwrap_or(&signal);
+    // Staging and process creation use the same absolute deadline as the
+    // command and both drains. The launcher owns cancellation through reap.
+    let mut child = match launch.spawn_until(ledger, signal, deadline).await {
         Ok(child) => child,
-        Err(error) => return Verification::unstarted(command, error.to_string()),
+        Err(error) => {
+            let mut result = Verification::unstarted(command, error.to_string());
+            result.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+            if !sandbox::owned::launch_cleanup_unconfirmed(&error) {
+                if *signal.borrow() {
+                    result.error = Some(CANCELLED.to_owned());
+                } else if error.kind() == std::io::ErrorKind::TimedOut
+                    || started.elapsed() >= timeout
+                {
+                    result.timed_out = true;
+                    result.error = None;
+                }
+            }
+            return result;
+        }
     };
     let (mut stdout, mut stderr) = (child.take_stdout(), child.take_stderr());
     let mut out = Tail::default();
     let mut err = Tail::default();
-    // The exited command stays unreaped until its output ends, so stopping what
-    // it left running cannot signal a reused group id.
+    // Unix retains the exited leader while draining, and Windows retains
+    // the Job. Neither can signal a reused process group.
     let finished = tokio::select! {
-        finished = tokio::time::timeout(timeout, async {
+        biased;
+        () = cancelled(cancel) => Ok(None),
+        finished = tokio::time::timeout_at(deadline, async {
             let (exited, (), ()) = tokio::join!(
                 child.exited(),
                 drain(stdout.as_mut(), &mut out),
@@ -106,7 +129,6 @@ pub async fn run(
             );
             exited
         }) => finished.map(Some),
-        () = cancelled(cancel) => Ok(None),
     };
     // Stop what the command left running (after a timeout, the command too)
     // and reap it.

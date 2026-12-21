@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use event_bus::{Event, EventBus, ToolEvent};
-use sandbox::{Sandbox, WrappedCommand};
+use sandbox::{Sandbox, exec::ShellLaunch};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -97,7 +97,7 @@ pub(super) enum ReturnOn {
 }
 
 pub(super) struct JobLaunch {
-    pub wrapped: WrappedCommand,
+    pub wrapped: ShellLaunch,
     pub interactive: bool,
     pub timeout_ms: Option<u64>,
     pub yield_ms: Option<u64>,
@@ -280,6 +280,12 @@ impl JobRegistry {
         }
         let auto_yield = ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::AutoYield;
         let timeout_ms = launch_timeout_ms(timeout_ms, synchronous, auto_yield);
+        #[cfg(windows)]
+        let timeout_ms = if matches!(&wrapped, ShellLaunch::PublicRead(_)) {
+            Some(public_read_timeout_ms(timeout_ms))
+        } else {
+            timeout_ms
+        };
         let started = tokio::time::Instant::now();
         // Created before the job exists and held for the whole wait: creating it
         // reserves input that is already pending for the next request.
@@ -295,6 +301,20 @@ impl JobRegistry {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            #[cfg(windows)]
+            if let ShellLaunch::PublicRead(read) = &wrapped
+                && (!ledger.as_ref().is_some_and(|owner| read.belongs_to(owner))
+                    || !escalated.as_ref().is_some_and(|approved| {
+                        approved.access == ShellAccess::Network
+                            && read.matches_review(&approved.command)
+                    })
+                    || pinned_env.is_some()
+                    || interactive)
+            {
+                return Err(invalid(
+                    "A reviewed HTTPS read requires its own network approval and run ledger",
+                ));
+            }
             let admission =
                 sandbox::ledger::SpawnLedger::admit_optional(ledger.as_ref()).map_err(io_failed)?;
             let job = {
@@ -312,7 +332,7 @@ impl JobRegistry {
                 if jobs.len() >= MAX_RETAINED {
                     let removable = jobs
                         .iter()
-                        .filter(|(_, job)| !job.unobserved() && job.teardown_confirmed())
+                        .filter(|(_, job)| job.can_evict())
                         .map(|(id, _)| id.clone())
                         .min();
                     if let Some(id) = removable {
@@ -368,10 +388,10 @@ impl JobRegistry {
             // The registry owns cancellation; the task owns the process and reaping.
             admission.spawn_worker("shell-supervisor", async move {
                 let completion = if interactive {
-                    run_pty(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
+                    run_pty(wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
                 } else {
                     run_pipe(
-                        &wrapped,
+                        wrapped,
                         pinned_env.as_ref(),
                         &worker,
                         input_rx,
@@ -383,11 +403,7 @@ impl JobRegistry {
                 };
                 match completion {
                     Ok(completion) => {
-                        worker
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .teardown = Teardown::Confirmed;
+                        worker.confirm_teardown();
                         worker.complete(completion);
                     }
                     Err(error) => {
@@ -491,9 +507,10 @@ impl JobRegistry {
             .by_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // An unknown teardown must remain visible to the run's final snapshot.
-        // Successful synchronous calls retain their existing immediate removal.
-        if job.teardown_confirmed() {
+        // Pre-launch failure is safe to drain, but it cannot supply the
+        // supervisor receipt required by scratch snapshots. Keep the
+        // terminal record visible until normal release or capacity eviction.
+        if job.teardown.load(std::sync::atomic::Ordering::Acquire) {
             jobs.remove(&job.id);
             handles.remove(&job.handle);
         }
@@ -542,6 +559,10 @@ impl JobRegistry {
                 // Approval for launching a program is not approval for arbitrary
                 // future commands fed to an unsandboxed interactive interpreter.
                 if let Some(escalated) = &job.escalated {
+                    #[cfg(windows)]
+                    if escalated.access == ShellAccess::Network {
+                        return Err(invalid("A reviewed HTTPS read has no stdin"));
+                    }
                     let command = format!(
                         "{}\n[stdin continuation; close_stdin={}]\n{}",
                         escalated.command, args.close_stdin, input
@@ -969,6 +990,22 @@ fn launch_timeout_ms(requested: Option<u64>, synchronous: bool, auto_yield: bool
     requested.or((!synchronous || auto_yield).then_some(DEFAULT_TIMEOUT_MS))
 }
 
+#[cfg(any(windows, test))]
+fn public_read_timeout_ms(requested: Option<u64>) -> u64 {
+    const MAX: u64 = 60_000;
+    requested.unwrap_or(MAX).min(MAX)
+}
+
+#[test]
+fn public_read_timeout_is_shared_by_the_job_and_its_receipt() {
+    for (requested, expected) in [(None, 60_000), (Some(5), 5), (Some(150_000), 60_000)] {
+        for (synchronous, auto_yield) in [(true, false), (true, true), (false, false)] {
+            let budget = launch_timeout_ms(requested, synchronous, auto_yield);
+            assert_eq!(public_read_timeout_ms(budget), expected);
+        }
+    }
+}
+
 pub(super) fn validate_yield(ms: u64, action: &str) -> Result<(), ToolError> {
     let max_ms = if matches!(action, "start" | "poll") {
         MAX_WAIT_YIELD_MS
@@ -1084,11 +1121,25 @@ impl Job {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .teardown = Teardown::NotStarted;
         }
-        super::spawn_failed(program, error)
+        ToolError::spawn_failed(program, error)
     }
 
-    fn teardown_confirmed(&self) -> bool {
-        self.teardown.load(std::sync::atomic::Ordering::Acquire)
+    fn confirm_teardown(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .teardown = Teardown::Confirmed;
+    }
+
+    // Only under capacity pressure may an observed, known pre-launch
+    // failure be evicted without a teardown receipt. An uncertain
+    // retirement is never a candidate.
+    fn can_evict(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.observed && state.completion.is_some() && state.teardown != Teardown::Unconfirmed
     }
     fn cancel_now(&self) {
         self.cancel.send_replace(true);

@@ -8,21 +8,35 @@ use sandbox::{
     ApprovalMode, ApprovalPolicy, CommandSpec, DirectSandbox, PolicyDecision, Sandbox,
     SandboxError, WrappedCommand,
 };
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tools::post_edit::{PostEditHook, PostEditInput, PostEditOutcome};
 
 fn checker_config(directory: &std::path::Path) -> config::Config {
-    let binary = directory.join("checker");
-    // Test-only executable lives outside the project root.
-    std::fs::write(
-        &binary,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'explain why, not what\\n' >&2\nexit 2\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let binary = {
+        let binary = directory.join("checker");
+        // Test-only executable lives outside the project root.
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'explain why, not what\\n' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        binary
+    };
+    #[cfg(windows)]
+    let binary = {
+        let source = std::env::var_os("EVORCH_TEST_CHECKER")
+            .expect("set EVORCH_TEST_CHECKER to the checker test fixture");
+        let binary = directory.join("checker.exe");
+        std::fs::copy(source, &binary).unwrap();
+        binary
+    };
     let mut config = config::Config::default();
+    config.comment_checker.prompt = Some("runtime-checker".into());
     config.comment_checker.binary = binary.to_string_lossy().into_owned();
     config
 }
@@ -58,6 +72,10 @@ impl SandboxFactory for RecordingFactory {
     }
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "requires the native checker fixture built in the Windows tools step"
+)]
 #[tokio::test]
 async fn per_run_composition_honors_config_trust_and_policy_without_dialogs() {
     for scenario in [

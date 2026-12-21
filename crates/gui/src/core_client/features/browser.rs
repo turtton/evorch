@@ -33,6 +33,7 @@
 //!   source, bounded. It never hands the page to the core's renderer, and to another program only
 //!   when a person asks for it ([`external`]: "Open in default app").
 mod clock;
+#[cfg(any(unix, windows))]
 mod external;
 mod frame;
 mod inline;
@@ -121,6 +122,7 @@ enum ReadTarget {
     /// A preview of this feature.
     Preview(PreviewId),
     /// The default app of the system ([`external`]).
+    #[cfg(any(unix, windows))]
     External,
 }
 
@@ -169,6 +171,7 @@ pub struct BrowserFeature {
     selection: u64,
     reading: Option<Reading>,
     /// A page asked to be opened in the system's default app.
+    #[cfg(any(unix, windows))]
     external: external::External,
     frames_shown: u64,
     results_taken: u64,
@@ -233,6 +236,7 @@ impl BrowserFeature {
             connection: 1,
             selection: 1,
             reading: None,
+            #[cfg(any(unix, windows))]
             external: external::External::default(),
             frames_shown: 0,
             results_taken: 0,
@@ -775,6 +779,7 @@ impl Feature for BrowserFeature {
         // (a card's Open, an artifact's preview): a new snapshot does not carry it over. A
         // read in flight and a page already running are on this connection and stay.
         self.queue.clear();
+        #[cfg(any(unix, windows))]
         self.external.overtaken();
         for p in &mut self.previews {
             if p.phase == Phase::Waiting {
@@ -835,6 +840,7 @@ impl Feature for BrowserFeature {
         };
         let preview = match reading.target {
             ReadTarget::Preview(preview) => preview,
+            #[cfg(any(unix, windows))]
             ReadTarget::External => {
                 self.external.read(scope, result);
                 return;
@@ -865,6 +871,7 @@ impl Feature for BrowserFeature {
     fn disconnected(&mut self) {
         self.observation.disconnected();
         self.queue.clear();
+        #[cfg(any(unix, windows))]
         self.external.overtaken();
         self.online = false;
         self.connection += 1;
@@ -899,6 +906,7 @@ impl Feature for BrowserFeature {
         // A page belongs to its conversation: another one, or the same one again later, starts
         // a new scope, and the pages of the old one end with their tabs.
         self.selection += 1;
+        #[cfg(any(unix, windows))]
         self.external.overtaken();
         if let Some(reading) = self.reading.take() {
             ctx.cancel_html(reading.scope);

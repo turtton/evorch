@@ -1,8 +1,9 @@
 # Cases for the `include` list of the user main file, shared by the core loader
 # (`config` load_suite) and the window's own reader of `[panel.keybinds]`
 # (`gui` ui_settings). Each case lays `files` out in a fresh configuration directory
-# (`{dir}` is replaced by that directory) and reads the `[panel.keybinds]` the files
-# produce: `expect` is that table, `error = true` is a load that fails.
+# and compares the resulting panel keybinds with expect, or expects a load
+# failure for error = true. The placeholders are TOML strings containing the
+# absolute or canonical path of abs/a.toml.
 
 [[case]]
 name = "a later entry wins"
@@ -64,7 +65,7 @@ name = "an absolute path is read"
 error = false
 expect = { x = "abs" }
 [case.files]
-"config.toml" = 'include = ["{dir}/abs/a.toml"]'
+"config.toml" = 'include = [{absolute}]'
 "abs/a.toml" = "[panel.keybinds]\nx = \"abs\"\n"
 
 [[case]]
@@ -112,3 +113,75 @@ error = true
 [case.files]
 "config.toml" = 'include = ["a.toml"]'
 "a.toml" = "[invalid TOML"
+
+[[case]]
+name = "a canonical path and a relative glob share a single read order"
+error = false
+expect = { x = "later" }
+[case.files]
+"config.toml" = 'include = [{canonical}, "abs/?.toml"]'
+"abs/a.toml" = "[panel.keybinds]\nx = \"first\"\n"
+"abs/例.toml" = "[panel.keybinds]\nx = \"later\"\n"
+
+[[case]]
+name = "an invalid pattern reports the field without reflecting the entry"
+error = true
+[case.files]
+"config.toml" = 'include = ["private-value*/keys.toml"]'
+
+[[case]]
+name = "a Windows relative glob uses native separators"
+windows_only = true
+error = false
+expect = { x = "native" }
+[case.files]
+"config.toml" = '''include = ['設定\*.toml']'''
+"設定/10.toml" = "[panel.keybinds]\nx = \"native\"\n"
+
+[[case]]
+name = "a drive-relative name must not depend on that drive's working directory"
+windows_only = true
+error = true
+[case.files]
+"config.toml" = '''include = ['C:private-value.toml']'''
+
+[[case]]
+name = "a rooted name needs a drive"
+windows_only = true
+error = true
+[case.files]
+"config.toml" = '''include = ['\private-value.toml']'''
+
+[[case]]
+name = "a drive must not replace the selected home"
+windows_only = true
+error = true
+[case.files]
+"config.toml" = '''include = ['~/C:\private-value.toml']'''
+
+[[case]]
+name = "a rooted suffix must not replace the selected home"
+windows_only = true
+error = true
+[case.files]
+"config.toml" = '''include = ['~/\private-value.toml']'''
+
+[[case]]
+name = "a trailing Windows separator cannot name a file"
+windows_only = true
+error = true
+[case.files]
+"config.toml" = '''include = ['private-value.toml\']'''
+
+[[case]]
+name = "a parent component cannot erase a pattern"
+error = true
+[case.files]
+"config.toml" = 'include = ["private-value*/../safe.toml"]'
+"safe.toml" = "[panel.keybinds]\nx = \"must not load\"\n"
+
+[[case]]
+name = "a home-relative parent cannot erase a pattern"
+error = true
+[case.files]
+"config.toml" = 'include = ["~/private-value?/../safe.toml"]'

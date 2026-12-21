@@ -36,10 +36,19 @@ pub(crate) fn append(instruction: String, guidance: Option<&str>) -> String {
 /// Why guidance was not put in effect. None of these carries the text.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
-    TooLong { bytes: usize },
+    TooLong {
+        bytes: usize,
+    },
     Unbound,
     ChangedSinceRead,
-    AgentWritable { file: PathBuf, region: PathBuf },
+    AgentWritable {
+        file: PathBuf,
+        region: PathBuf,
+    },
+    #[cfg(windows)]
+    UnverifiedRegion {
+        region: PathBuf,
+    },
 }
 
 impl Refusal {
@@ -54,6 +63,11 @@ impl Refusal {
             Self::ChangedSinceRead => "reason=changed_since_read: the configuration path no \
                                        longer leads to the file the guidance was read from"
                 .to_owned(),
+            #[cfg(windows)]
+            Self::UnverifiedRegion { region } => format!(
+                "reason=unverified_region region={}: could not verify a writable directory",
+                region.display()
+            ),
             Self::AgentWritable { file, region } => format!(
                 "reason=agent_writable file={} region={}: the file lies where an agent can write",
                 file.display(),
@@ -100,6 +114,7 @@ fn writable_regions(runtime: &AgentRuntime) -> Vec<PathBuf> {
 }
 
 /// A path and, where it resolves, its real path: both spellings are compared.
+#[cfg(not(windows))]
 fn spellings(path: &Path) -> impl Iterator<Item = PathBuf> {
     let real = path.canonicalize().ok();
     std::iter::once(path.to_path_buf()).chain(real)
@@ -108,6 +123,7 @@ fn spellings(path: &Path) -> impl Iterator<Item = PathBuf> {
 /// The first registered region that holds the file by its real path or by its configured
 /// location (the real parent directory plus the file name, which a link inside a region that
 /// leads out of it would otherwise hide).
+#[cfg(not(windows))]
 fn containing_region(
     identity: &config::MainFileIdentity,
     regions: &[PathBuf],
@@ -130,6 +146,43 @@ fn containing_region(
                 .then(|| (file.clone(), region.clone()))
         })
     })
+}
+
+#[cfg(not(windows))]
+fn source_refusal(identity: &config::MainFileIdentity, runtime: &AgentRuntime) -> Option<Refusal> {
+    if !identity.still_holds() {
+        return Some(Refusal::ChangedSinceRead);
+    }
+    containing_region(identity, &writable_regions(runtime))
+        .map(|(file, region)| Refusal::AgentWritable { file, region })
+}
+
+/// Compare directory identities and Windows spellings, retaining the
+/// configuration parent through the final check of the file itself.
+#[cfg(windows)]
+fn source_refusal(identity: &config::MainFileIdentity, runtime: &AgentRuntime) -> Option<Refusal> {
+    use windows_security::installation::Directory;
+
+    let Some(parent) = identity
+        .real
+        .parent()
+        .and_then(|path| Directory::pin(path).ok())
+    else {
+        return Some(Refusal::ChangedSinceRead);
+    };
+    for region in writable_regions(runtime) {
+        match parent.in_writable_region(&region) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(Refusal::AgentWritable {
+                    file: identity.real.clone(),
+                    region,
+                });
+            }
+            Err(_) => return Some(Refusal::UnverifiedRegion { region }),
+        }
+    }
+    (!identity.still_holds()).then_some(Refusal::ChangedSinceRead)
 }
 
 impl AgentRuntime {
@@ -160,9 +213,7 @@ impl AgentRuntime {
         } else {
             match &config.auto_review_prompt_source {
                 None => Some(Refusal::Unbound),
-                Some(identity) if !identity.still_holds() => Some(Refusal::ChangedSinceRead),
-                Some(identity) => containing_region(identity, &writable_regions(self))
-                    .map(|(file, region)| Refusal::AgentWritable { file, region }),
+                Some(identity) => source_refusal(identity, self),
             }
         };
         let Some(refusal) = refusal else {

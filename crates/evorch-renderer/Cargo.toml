@@ -7,12 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+# On Windows the stock CEF console bootstrap loads this DLL.
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
 browser-cef = { path = "../browser-cef", features = ["cef"] }
 renderer-ipc = { path = "../renderer-ipc" }
-rustix = { version = "1", features = ["fs", "stdio"] }
 serde_json = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "stdio"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
 tempfile = { workspace = true }

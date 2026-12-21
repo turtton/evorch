@@ -74,6 +74,16 @@ fn restart_resolver_schema_allows_only_complete_exclusive_target_shapes() {
         "resolve_timeout_secs": 3600,
     });
     assert!(validate.is_valid(&fixed));
+    for path in [
+        r"C:\Apps\日本語\core.exe",
+        "D:/Program Files/Core.exe",
+        r"\\?\C:\Apps\Core.exe",
+    ] {
+        assert!(validate.is_valid(&json!({"path": path})), "{path}");
+    }
+    for path in ["bin/core", r"C:core.exe", r"\\server\share\core.exe"] {
+        assert!(!validate.is_valid(&json!({"path": path})), "{path}");
+    }
     assert!(validate.is_valid(&command));
     command["path"] = fixed["path"].clone();
     assert!(!validate.is_valid(&command));

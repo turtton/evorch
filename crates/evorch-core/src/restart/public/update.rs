@@ -13,10 +13,14 @@ use core_launcher::{
 };
 use sandbox::SpawnLedger;
 use std::{
-    fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
 };
 use tokio::sync::{Notify, oneshot, watch};
 use workbench_authority::{IngressContext, VerifiedConnection};
@@ -36,6 +40,7 @@ use workbench_protocol::{
 
 use super::local::LocalTargets;
 
+#[cfg(target_os = "linux")]
 const LINKS: &str = "update/links";
 
 type LedgerSource = Arc<dyn Fn() -> Option<SpawnLedger> + Send + Sync>;
@@ -243,10 +248,12 @@ impl UpdateService {
             () = expired => return Err(denied()),
         };
         guard.disarm();
-        outcome.map_err(|failure| match failure {
-            Failure::Cancelled => conflict("update preparation was cancelled"),
-            Failure::Reason(reason) => conflict(reason),
-        })
+        outcome
+            .map(|built| built.reply)
+            .map_err(|failure| match failure {
+                Failure::Cancelled => conflict("update preparation was cancelled"),
+                Failure::Reason(reason) => conflict(reason),
+            })
     }
 
     /// Takes the one slot. A prepared output of a connection that is gone is released here;
@@ -301,6 +308,13 @@ impl UpdateService {
     }
 }
 
+// The job and then its requesting task retain both images through the
+// Prepare result. The GUI must reacquire and compare both before stopping.
+struct Built {
+    reply: UpdatePrepared,
+    _output: update_paths::Output,
+}
+
 struct Job {
     targets: Arc<LocalTargets>,
     epoch: InstanceEpoch,
@@ -312,33 +326,49 @@ struct Job {
 
 impl Job {
     /// The out-link, once chosen, comes back with every outcome so a failed job can remove it.
-    async fn run(&self) -> (Result<UpdatePrepared, Failure>, Option<PathBuf>) {
-        let directory = self.targets.directory().to_owned();
-        let name = format!(
-            "{}-{}",
-            self.target_id.as_str(),
-            uuid::Uuid::new_v4().simple()
-        );
+    async fn run(&self) -> (Result<Built, Failure>, Option<PathBuf>) {
         let wants_link = self
             .plan
             .argv
             .iter()
             .any(|arg| arg == config::UPDATE_OUT_LINK_PLACEHOLDER);
-        let links = match tokio::task::spawn_blocking(move || links_directory(&directory)).await {
-            Ok(Ok(links)) => links,
-            _ => {
-                return (
-                    Err(Failure::Reason("update links directory is unusable")),
-                    None,
-                );
-            }
+        #[cfg(windows)]
+        let link = if wants_link {
+            return (
+                Err(Failure::Reason(
+                    "Windows updates require a durable output directory without {out_link}",
+                )),
+                None,
+            );
+        } else {
+            None
         };
-        let link = links.join(name);
-        let outcome = self.build(wants_link.then_some(link.as_path())).await;
-        (outcome, wants_link.then_some(link))
+        #[cfg(target_os = "linux")]
+        let link = {
+            let directory = self.targets.directory().to_owned();
+            let links = match tokio::task::spawn_blocking(move || links_directory(&directory)).await
+            {
+                Ok(Ok(links)) => links,
+                _ => {
+                    return (
+                        Err(Failure::Reason("update links directory is unusable")),
+                        None,
+                    );
+                }
+            };
+            wants_link.then(|| {
+                links.join(format!(
+                    "{}-{}",
+                    self.target_id.as_str(),
+                    uuid::Uuid::new_v4().simple()
+                ))
+            })
+        };
+        let outcome = self.build(link.as_deref()).await;
+        (outcome, link)
     }
 
-    async fn build(&self, link: Option<&Path>) -> Result<UpdatePrepared, Failure> {
+    async fn build(&self, link: Option<&Path>) -> Result<Built, Failure> {
         let argv = self
             .plan
             .argv
@@ -364,11 +394,8 @@ impl Job {
         })?;
         let (gui_suffix, core_suffix) =
             (self.plan.gui_suffix.clone(), self.plan.core_suffix.clone());
-        let (root, gui, core) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let root = fs::canonicalize(output)?;
-            let gui = update_paths::inspect(&root, &gui_suffix)?;
-            let core = update_paths::inspect(&root, &core_suffix)?;
-            Ok((root, gui, core))
+        let output = tokio::task::spawn_blocking(move || {
+            update_paths::inspect_output(&output, &gui_suffix, &core_suffix)
         })
         .await
         .map_err(|_| Failure::Reason("update output could not be inspected"))?
@@ -376,8 +403,9 @@ impl Job {
         if *self.cancel.borrow() {
             return Err(Failure::Cancelled);
         }
-        let target = HandoffTarget::probe_cancellable(
-            &core.path,
+        let target = HandoffTarget::probe_update(
+            &output,
+            self.target_id.as_str(),
             self.targets.limits,
             resolver::cancelled(self.cancel.clone()),
         )
@@ -405,7 +433,7 @@ impl Job {
             to: described.schema.maximum,
         });
         let checked = {
-            let (root, gui, core) = (root.clone(), gui.clone(), core.clone());
+            let (root, gui, core) = (output.root.clone(), output.gui.clone(), output.core.clone());
             tokio::task::spawn_blocking(move || {
                 update_paths::recheck(&root, &gui).and(update_paths::recheck(&root, &core))
             })
@@ -433,9 +461,9 @@ impl Job {
             Some(UpdatePrepared {
                 target_id: self.target_id.clone(),
                 core_epoch: self.epoch,
-                root: text(&root)?,
-                gui: entry(&gui)?,
-                core: entry(&core)?,
+                root: text(&output.root)?,
+                gui: entry(&output.gui)?,
+                core: entry(&output.core)?,
                 link,
                 schema_upgrade,
                 hold_secs: self.plan.hold_secs,
@@ -445,7 +473,10 @@ impl Job {
         prepared
             .validate()
             .map_err(|_| Failure::Reason("the prepared update is not valid"))?;
-        Ok(prepared)
+        Ok(Built {
+            reply: prepared,
+            _output: output,
+        })
     }
 }
 
@@ -460,6 +491,7 @@ async fn hold_for_test(shared: &Shared) {
 async fn hold_for_test(_: &Shared) {}
 
 /// `<config>/update/links`, a private directory of this user.
+#[cfg(target_os = "linux")]
 fn links_directory(config_dir: &Path) -> io::Result<PathBuf> {
     let links = config_dir.join(LINKS);
     fs::DirBuilder::new()
@@ -486,6 +518,6 @@ fn remove_link(link: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "update/tests.rs"]
 mod tests;

@@ -23,22 +23,28 @@
 //! confirmed gone keeps the slot until the core restarts.
 
 use std::{
-    ffi::OsStr,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg(unix)]
+use super::{
+    managed::{STAGING_PREFIX, is_host_name, remove_tree},
+    relay_area::RelayArea,
+    resident::SignInSlotRefused,
+    session::{AuxiliaryLaunch, BridgeConfig, create_private_dir},
+};
 use sandbox::SpawnLedger;
+#[cfg(unix)]
+use std::{ffi::OsStr, os::unix::fs::DirBuilderExt};
 
 use super::{
     auth::{AccountId, AuthRefusal, LiveProfile},
     bundle::BridgeBundle,
-    managed::{CommitError, ManagedProfile, STAGING_PREFIX, is_host_name, remove_tree},
+    managed::{CommitError, ManagedProfile},
     protocol::{BridgeFrame, LoginCodeText, LoginOutcome},
-    relay_area::RelayArea,
-    resident::{ResidentPermit, SignInSlotRefused},
-    session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, create_private_dir},
+    resident::ResidentPermit,
+    session::{BridgeError, BridgeSession},
 };
 
 /// How long the CLI has to print its authorization URL.
@@ -180,6 +186,7 @@ pub struct SignInAttempt {
     state: String,
     login: Option<BridgeSession>,
     /// The short private directory of the relay sockets of the login and of the check.
+    #[cfg(unix)]
     relay: RelayArea,
     /// The permit of the tree that was confirmed gone, ready for the next tree.
     permit: Option<ResidentPermit>,
@@ -188,11 +195,34 @@ pub struct SignInAttempt {
     unconfirmed: bool,
 }
 
+#[cfg(windows)]
+fn remove_staging(_staging: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        super::NO_ISOLATION,
+    ))
+}
+
 impl SignInAttempt {
+    #[cfg(windows)]
+    pub async fn begin(_config: SignInConfig) -> Result<Self, SignInError> {
+        Err(SignInError::Launch(BridgeError::Startup(
+            super::NO_ISOLATION.into(),
+        )))
+    }
+
+    #[cfg(windows)]
+    pub async fn check(&mut self) -> Result<Checked, SignInError> {
+        Err(SignInError::CheckFailed(BridgeError::Startup(
+            super::NO_ISOLATION.into(),
+        )))
+    }
+
     /// Takes the slot, makes the staging area, launches the login and waits for the page.
     ///
     /// # Errors
     /// [`SignInError`]; nothing is left running or on disk unless [`SignInError::NotStopped`].
+    #[cfg(unix)]
     pub async fn begin(config: SignInConfig) -> Result<Self, SignInError> {
         let permit = ResidentPermit::sign_in().map_err(|refused| match refused {
             SignInSlotRefused::Busy => SignInError::Busy,
@@ -370,6 +400,7 @@ impl SignInAttempt {
     /// # Errors
     /// [`SignInError::NoCredential`], [`SignInError::Refused`] with the rule it broke,
     /// [`SignInError::CheckFailed`], [`SignInError::NotStopped`].
+    #[cfg(unix)]
     pub async fn check(&mut self) -> Result<Checked, SignInError> {
         let Some(permit) = self.permit.take() else {
             return Err(SignInError::NoCredential);
@@ -552,6 +583,7 @@ fn model_list(reported: &[String]) -> Vec<String> {
 
 /// Removes a staging area: the directory is entered by descriptor from its parent, which is
 /// opened without a link anywhere on its path.
+#[cfg(unix)]
 fn remove_staging(staging: &Path) -> std::io::Result<()> {
     let (Some(parent), Some(name)) = (staging.parent(), staging.file_name()) else {
         return Err(std::io::Error::other("not a staging area"));
@@ -641,6 +673,7 @@ fn check_input(code: &str, state: &str) -> Result<(), InputRejection> {
 
 /// Moves the credential file the CLI wrote into `check`, by descriptor: the one object the CLI
 /// made is renamed, whatever else the staging store holds stays behind.
+#[cfg(unix)]
 fn move_credential(from: &Path, to: &Path) -> Result<(), SignInError> {
     let open = |path: &Path| {
         sandbox::pinned::open_absolute_directory(path)

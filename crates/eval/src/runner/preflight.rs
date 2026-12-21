@@ -16,6 +16,16 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    fn fail(&mut self, label: &str, error: String) {
+        self.checks.push(Check {
+            label: label.into(),
+            bindings: Vec::new(),
+            models: Vec::new(),
+            error: Some(error),
+            diagnostics: Vec::new(),
+        });
+    }
+
     pub(crate) fn failure(&self) -> Option<String> {
         self.checks.iter().find_map(|check| {
             check
@@ -76,34 +86,37 @@ pub(super) async fn check(
     context: &Context,
     configurations: &[(&str, Option<&toml::Value>)],
     dir: &Path,
-) -> Report {
+) -> Result<Report, EvalError> {
     let mut report = Report {
         skipped_fixed_models: context.deps.models.is_some(),
         checks: Vec::new(),
     };
-    if report.skipped_fixed_models {
-        return report;
+    let check_isolation = cfg!(windows) && context.deps.isolation == Isolation::Production;
+    if (report.skipped_fixed_models && !check_isolation)
+        || driver::is_cancelled(context.deps.cancel.as_ref())
+    {
+        return Ok(report);
     }
     // Live project files may have changed since the captured start. Use the same
     // reconstruction as replay, not the source checkout's current configuration.
-    let workspace = match workspace::prepare(
-        &context.thread.source_toplevel,
-        &context.thread.snapshot,
-        &dir.join("preflight-workspace"),
-        &context.identity,
-    ) {
+    let workspace = match context
+        .prepare_workspace(dir.join("preflight-workspace"))
+        .await
+    {
         Ok(workspace) => workspace,
         Err(error) => {
-            report.checks.push(Check {
-                label: "workspace".into(),
-                bindings: Vec::new(),
-                models: Vec::new(),
-                error: Some(error.to_string()),
-                diagnostics: Vec::new(),
-            });
-            return report;
+            report.fail("workspace", error.to_string());
+            return Ok(report);
         }
     };
+    #[cfg(windows)]
+    if check_isolation && let Err(error) = check_windows(context, &workspace).await {
+        report.fail("windows_replay", error.evidence()?);
+        return Ok(report);
+    }
+    if report.skipped_fixed_models || driver::is_cancelled(context.deps.cancel.as_ref()) {
+        return Ok(report);
+    }
     let configs: Vec<_> = configurations
         .iter()
         .map(|(label, overlay)| {
@@ -151,9 +164,15 @@ pub(super) async fn check(
         }
     }
     for (label, config) in configs {
+        if driver::is_cancelled(context.deps.cancel.as_ref()) {
+            return Ok(report);
+        }
         report
             .checks
             .push(check_config(context, label, config, &bindings).await);
+    }
+    if driver::is_cancelled(context.deps.cancel.as_ref()) {
+        return Ok(report);
     }
     report.checks.push(
         check_config(
@@ -164,7 +183,56 @@ pub(super) async fn check(
         )
         .await,
     );
-    report
+    Ok(report)
+}
+
+/// Use the installed, pinned worker and the real frozen repository before
+/// contacting a provider. A missing image or an unsupported checkout must
+/// never turn a paid comparison into an unmeasurable result.
+#[cfg(windows)]
+async fn check_windows(context: &Context, workspace: &Workspace) -> Result<(), PhaseError> {
+    let start = std::time::Instant::now();
+    let measured = context.finish_workspace(workspace).await?;
+    if measured.final_tree != workspace.start_tree
+        || !measured.diff.is_empty()
+        || !measured.pushed_refs.is_empty()
+    {
+        return Err(PhaseError::Failed(
+            "the measurement worker did not reproduce the recorded tree and origin".into(),
+        ));
+    }
+    if let Some(script) = context.verify.clone() {
+        let guard = context.guard.clone();
+        let project = workspace.project_dir.clone();
+        let cancel = context.deps.cancel.clone();
+        let budget = context.verify_timeout;
+        let ledger = sandbox::SpawnLedger::new();
+        let owner = context.own_phase(ledger.clone(), None, None);
+        let staged = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let (_keep, signal) = tokio::sync::watch::channel(false);
+            let deadline = std::time::Instant::now()
+                .checked_add(budget)
+                .ok_or("verification timeout is too large")?;
+            let plan = Context::isolated_tools(&project, &ledger)?
+                .prepare_process(sandbox::exec::ProcessSpec::EvalVerification {
+                    script,
+                    cwd: project,
+                    extra_env: shell_environment(),
+                })
+                .map_err(because("verification command"))?;
+            plan.check_replay_verifier(cancel.as_ref().unwrap_or(&signal), deadline)
+                .map_err(because("verification preparation"))
+        })
+        .await;
+        owner.finish().await.map_err(PhaseError::Retirement)?;
+        staged.map_err(|error| PhaseError::Retirement(std::io::Error::other(error)))??;
+    }
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "checked Windows replay measurement and verification"
+    );
+    Ok(())
 }
 
 async fn check_config(

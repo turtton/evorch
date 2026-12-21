@@ -2,8 +2,8 @@
 //! backend here reports through channels the test owns, so every outcome below is ordered by a
 //! message, not by a clock.
 
+use renderer_ipc::Channel;
 use std::collections::HashMap;
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -123,8 +123,8 @@ fn rig(cancel_confirms: bool) -> Rig {
 }
 
 fn rig_with_valve(cancel_confirms: bool, fires: bool) -> Rig {
-    let (control_core, control_helper) = UnixStream::pair().unwrap();
-    let (frames_core, frames_helper) = UnixStream::pair().unwrap();
+    let (control_core, control_helper) = Channel::pair().unwrap();
+    let (frames_core, frames_helper) = Channel::pair().unwrap();
     let (arrived_tx, arrived) = sync_channel(8);
     let (cancelled_tx, cancelled) = sync_channel(8);
     let (registered_tx, registered_rx) = sync_channel(8);

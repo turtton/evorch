@@ -126,6 +126,22 @@ impl From<sandbox::approval::ApprovalShutdown> for ToolError {
 }
 
 impl ToolError {
+    /// Final diagnostic shared by the shell and Git launchers.
+    #[cfg_attr(
+        dylint_lib = "evorch_lints",
+        allow(
+            evorch_error_cause_stringified,
+            reason = "ToolError presents the final launch failure to the caller"
+        )
+    )]
+    pub(crate) fn spawn_failed(command: &str, error: impl std::error::Error) -> Self {
+        // error-boundary: presentation — ToolError detail is the final launch failure text.
+        Self::SpawnFailed {
+            command: command.to_owned(),
+            detail: error.to_string(),
+        }
+    }
+
     /// Render agent-facing text without changing Display or audit/event reasons.
     pub fn agent_message(&self) -> String {
         match self {

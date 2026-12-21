@@ -11,6 +11,15 @@ use routing::MapEnv;
 use runtime::ModelPreference;
 use serde_json::json;
 
+#[cfg(windows)]
+const ISOLATION: SandboxChoice = SandboxChoice::Production;
+#[cfg(not(windows))]
+const ISOLATION: SandboxChoice = SandboxChoice::DirectUnchecked;
+
+fn catalog() -> PathBuf {
+    test_support::model_catalog_dir().canonicalize().unwrap()
+}
+
 const MODEL: &str = "gpt-4o";
 const CANDIDATE: &str = "gpt-4o-mini";
 const KEY_ENV: &str = "EVORCH_TEST_BENCHMARK_KEY";
@@ -58,11 +67,30 @@ max_tokens = 321
         ),
     )
     .unwrap();
+    #[cfg(not(windows))]
+    let verifier = json!({"program":"sh", "args":["verify.sh"], "protected_paths":["verify.sh",".gitignore"], "allowed_changed_paths":["answer.txt"]});
+    #[cfg(windows)]
+    let verifier = {
+        if let Some(checker) = std::env::var_os("EVORCH_TEST_CHECKER") {
+            std::fs::copy(checker, fixture.join("verify.exe")).expect("stage EVORCH_TEST_CHECKER");
+        }
+        // A large synchronous shell result is published inside the trial.
+        // The verifier must never see this candidate-generated directory.
+        std::fs::write(
+            fixture.join("sample.txt"),
+            "isolated-output\r\n".repeat(2048),
+        )
+        .unwrap();
+        json!({
+            "program":r".\verify.exe", "args":["--benchmark-fixture","two words","","文字"],
+            "protected_paths":["verify.exe","verify.sh",".gitignore"], "allowed_changed_paths":["answer.txt"]
+        })
+    };
     let path = root.join("task.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&json!({
         "fixture_dir": "fixture", "root_prompt": "Complete the fixed task with sequential worker delegation",
         "target": {"role":"worker", "category":"quick", "occurrence":1},
-        "verifier": {"program":"sh", "args":["verify.sh"], "protected_paths":["verify.sh",".gitignore"], "allowed_changed_paths":["answer.txt"]},
+        "verifier": verifier,
         "budget": {"max_tokens":1000, "max_tool_calls":20, "timeout_seconds":300}
     })).unwrap()).unwrap();
     path
@@ -73,8 +101,9 @@ fn env() -> Arc<MapEnv> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(windows, ignore = "requires EVORCH_TEST_CHECKER and machine Git")]
 async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
         vec![
             call(
@@ -137,7 +166,10 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
                 "candidate-build-cache",
                 CANDIDATE,
                 "shell",
+                #[cfg(not(windows))]
                 json!({"command":"mkdir -p target && printf poison > target/poison"}),
+                #[cfg(windows)]
+                json!({"command":"type sample.txt"}),
             ),
             text("candidate-final", CANDIDATE, "candidate complete"),
             call(
@@ -170,8 +202,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         &output,
         user.clone(),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -219,6 +251,30 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         daybreak: Default::default(),
         speed: Default::default(),
     };
+    // The captured role alone cannot select a different category on replay.
+    let path = output.join("baseline.json");
+    let saved = std::fs::read(&path).unwrap();
+    let mut changed = baseline.clone();
+    changed.checkpoint.as_mut().unwrap().category = None;
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = replay(
+        &output,
+        "wrong-category",
+        candidate.clone(),
+        user.clone(),
+        env(),
+        ISOLATION,
+        Some(catalog()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("checkpoint do not match"),
+        "{error}"
+    );
+    assert!(!output.join("trials").exists());
+    std::fs::write(path, saved).unwrap();
+
     let same = replay(
         &output,
         "same-model",
@@ -231,8 +287,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         },
         user.clone(),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -252,8 +308,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         },
         user.clone(),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -266,13 +322,31 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         candidate.clone(),
         user.clone(),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
     assert_eq!(good.phase, AgentRunPhase::Done, "{:?}", good.error);
     assert!(good.evaluation.passed, "{}", good.evaluation.output);
+    #[cfg(windows)]
+    {
+        assert!(
+            good.evaluation.output.contains("verified"),
+            "{:?}",
+            good.evaluation
+        );
+        let logs = output.join("workspace/.benchmark-tool-output");
+        let published = std::fs::read_dir(&logs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = std::fs::read_to_string(&published).unwrap();
+        assert!(bytes.contains("isolated-output") && bytes.len() > tools::output::PREVIEW_BYTES);
+    }
+    #[cfg(not(windows))]
     assert!(
         output.join("workspace/target/poison").is_file(),
         "verification used a fresh fixture despite poisoned candidate build output"
@@ -288,8 +362,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         candidate.clone(),
         user,
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -304,8 +378,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         candidate.clone(),
         None,
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -321,8 +395,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
             candidate,
             None,
             env(),
-            SandboxChoice::DirectUnchecked,
-            Some(test_support::model_catalog_dir()),
+            ISOLATION,
+            Some(catalog()),
         )
         .await
         .is_err(),
@@ -346,8 +420,8 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
             },
             None,
             env(),
-            SandboxChoice::DirectUnchecked,
-            Some(test_support::model_catalog_dir()),
+            ISOLATION,
+            Some(catalog()),
         )
         .await
         .unwrap_err()
@@ -361,6 +435,25 @@ async fn baseline_then_frozen_replays_keep_inputs_and_evaluate_trusted_tests() {
         .collect();
     assert_eq!(completions.len(), 18);
     let baseline_input = &completions[1].body;
+    #[cfg(windows)]
+    {
+        let tools = baseline_input["tools"].as_array().unwrap();
+        let shell = tools
+            .iter()
+            .find(|spec| spec["function"]["name"] == "shell")
+            .unwrap();
+        assert!(
+            shell["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Windows command")
+        );
+        assert!(
+            completions[13].body["messages"]
+                .to_string()
+                .contains(".benchmark-tool-output")
+        );
+    }
     for key in ["messages", "tools", "temperature", "max_tokens", "model"] {
         assert_eq!(
             baseline_input[key], completions[7].body[key],
@@ -422,7 +515,7 @@ fn command_and_spec_errors_fail_before_execution() {
         )
         .is_err()
     );
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let spec = fixture(root.path(), "http://127.0.0.1:1/v1");
     let mut json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&spec).unwrap()).unwrap();
@@ -481,13 +574,16 @@ fn tree_state(root: &Path) -> Vec<(String, Vec<u8>)> {
 /// something opened the file, with no timing assumption and no hook in the code under test.
 /// An attempt that fails before reading is invisible, but SQLite reads the header on its
 /// first statement.
+#[cfg(unix)]
 struct AccessSentinel {
     path: PathBuf,
     stamp: Stamp,
 }
 
+#[cfg(unix)]
 type Stamp = (std::time::SystemTime, std::time::SystemTime, u64);
 
+#[cfg(unix)]
 impl AccessSentinel {
     const CONTENT: &[u8] = b"not a database, only a sentinel for open attempts";
 
@@ -530,6 +626,7 @@ impl AccessSentinel {
 /// Fails with its own message when the temporary directory's filesystem does not move the
 /// access time on a read (a `noatime` mount): the open-attempt measurement cannot work
 /// there, and that must not read as a regression of the code under test.
+#[cfg(unix)]
 fn require_atime_updates() {
     let dir = tempfile::tempdir().unwrap();
     let probe = AccessSentinel::new(&dir.path().join("probe"));
@@ -544,6 +641,34 @@ fn require_atime_updates() {
     );
 }
 
+// NTFS access times may be deferred or disabled. Prove that recording can
+// succeed with reads denied, and check the bytes after releasing the guard.
+#[cfg(windows)]
+struct AccessSentinel {
+    path: PathBuf,
+    guard: test_support::files::AccessGuard,
+}
+
+#[cfg(windows)]
+impl AccessSentinel {
+    const CONTENT: &[u8] = b"synthetic settings database";
+
+    fn new(path: &Path) -> Self {
+        std::fs::write(path, Self::CONTENT).unwrap();
+        let guard = test_support::files::deny_read(path).expect("deny database reads");
+        assert!(std::fs::read(path).is_err());
+        Self {
+            path: path.to_owned(),
+            guard,
+        }
+    }
+
+    fn untouched(self) -> bool {
+        drop(self.guard);
+        std::fs::read(&self.path).is_ok_and(|bytes| bytes == Self::CONTENT)
+    }
+}
+
 // Control for the sentinel: a real attempt to open a database at that path is detected,
 // and a file nobody opened is not reported.
 #[test]
@@ -551,6 +676,7 @@ fn require_atime_updates() {
     target_vendor = "apple",
     ignore = "APFS does not update access times on read"
 )]
+#[cfg(unix)]
 fn the_sentinel_detects_an_attempt_to_open_a_database() {
     require_atime_updates();
     let dir = tempfile::tempdir().unwrap();
@@ -576,11 +702,12 @@ fn the_sentinel_detects_an_attempt_to_open_a_database() {
     target_vendor = "apple",
     ignore = "APFS does not update access times on read"
 )]
+#[cfg_attr(windows, ignore = "requires EVORCH_TEST_CHECKER and machine Git")]
 async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
+    #[cfg(unix)]
     require_atime_updates();
-    use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
         vec![
             call(
@@ -606,18 +733,33 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
         std::fs::write(user.join(sentinel).join("keep"), sentinel).unwrap();
     }
     let credentials = user.join("credentials");
-    std::fs::create_dir(&credentials).unwrap();
-    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        credentials.join("credentials.json"),
-        br#"{"provider/api-key":"sentinel-secret"}"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        credentials.join("credentials.json"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            credentials.join("credentials.json"),
+            br#"{"provider/api-key":"sentinel-secret"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            credentials.join("credentials.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        windows_security::create_private(&credentials).unwrap();
+        windows_security::replace_private_if(
+            &credentials,
+            Path::new("credentials.json"),
+            br#"{"provider/api-key":"sentinel-secret"}"#,
+            || true,
+        )
+        .unwrap();
+    }
     let before = tree_state(&user);
     let database = AccessSentinel::new(&user.join("evorch-events.db"));
 
@@ -626,8 +768,8 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
         &root.path().join("record"),
         Some(user.clone()),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -635,7 +777,7 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
     assert_eq!(baseline.full.phase, AgentRunPhase::Done);
     assert!(
         database.untouched(),
-        "something opened the settings database during the benchmark"
+        "the settings database sentinel changed during the benchmark"
     );
     let mut after = tree_state(&user);
     after.retain(|(name, _)| name != "evorch-events.db");
@@ -650,11 +792,28 @@ async fn record_never_opens_the_settings_database_or_rewrites_credentials() {
 // from creating its database. Each is refused before anything is created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_refuses_an_output_at_the_settings_databases_place() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let spec = fixture(root.path(), "http://127.0.0.1:1/v1");
     let user = root.path().join("user");
     let alias = root.path().join("alias");
-    std::os::unix::fs::symlink(&user, &alias).unwrap();
+    // Creating a symlink requires a Windows privilege. Always exercise
+    // a real alias, using an NTFS junction when developer mode is off.
+    #[cfg(not(windows))]
+    test_support::files::symlink_dir(&user, &alias).unwrap();
+    #[cfg(windows)]
+    {
+        let root = windows_security::installation::Directory::pin(root.path()).unwrap();
+        let status = std::process::Command::new(
+            windows_security::system_directory()
+                .unwrap()
+                .join("cmd.exe"),
+        )
+        .current_dir(root.dos_path().unwrap())
+        .args(["/d", "/c", "mklink", "/j", "alias", "user"])
+        .status()
+        .unwrap();
+        assert!(status.success());
+    }
     let mut outputs = vec![
         user.join("evorch-events.db"),
         user.join("evorch-events.db-wal"),
@@ -681,6 +840,11 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
         user.clone(),
         root.path().to_path_buf(),
     ];
+    #[cfg(windows)]
+    outputs.extend([
+        user.join("EVORCH-EVENTS.DB"),
+        user.join("Evorch-Events.db-WaL").join("inside"),
+    ]);
     std::fs::write(user.join("evorch-events.db-journal"), b"existing").unwrap();
     outputs.push(user.join("evorch-events.db-journal"));
     let before = tree_state(root.path());
@@ -691,12 +855,26 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
             output,
             Some(user.clone()),
             env(),
-            SandboxChoice::DirectUnchecked,
-            Some(test_support::model_catalog_dir()),
+            ISOLATION,
+            Some(catalog()),
         )
         .await
         .err()
         .unwrap_or_else(|| panic!("{} was accepted", output.display()));
+        #[cfg(windows)]
+        if output.starts_with(&alias)
+            || output
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            assert!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+                "{error}"
+            );
+            continue;
+        }
         assert!(
             error.to_string().contains("settings database"),
             "{}: {error}",
@@ -711,8 +889,9 @@ async fn record_refuses_an_output_at_the_settings_databases_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(windows, ignore = "requires EVORCH_TEST_CHECKER and machine Git")]
 async fn final_usage_over_budget_poison_is_durable_and_skips_verification() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
         vec![
             call(
@@ -738,8 +917,8 @@ async fn final_usage_over_budget_poison_is_durable_and_skips_verification() {
         &output,
         Some(root.path().join("user")),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -776,8 +955,8 @@ async fn final_usage_over_budget_poison_is_durable_and_skips_verification() {
         },
         None,
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap_err();
@@ -788,8 +967,9 @@ async fn final_usage_over_budget_poison_is_durable_and_skips_verification() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(windows, ignore = "requires EVORCH_TEST_CHECKER and machine Git")]
 async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_verifier() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
         vec![
             call(
@@ -817,8 +997,8 @@ async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_ver
         &output,
         Some(root.path().join("user")),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -835,8 +1015,8 @@ async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_ver
         candidate.clone(),
         None,
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -854,8 +1034,8 @@ async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_ver
             candidate,
             None,
             env(),
-            SandboxChoice::DirectUnchecked,
-            Some(test_support::model_catalog_dir()),
+            ISOLATION,
+            Some(catalog()),
         )
         .await
         .unwrap_err()
@@ -864,6 +1044,7 @@ async fn incomplete_candidate_poison_blocks_later_trials_without_snapshot_or_ver
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executable_trusted_verifier_keeps_large_output_artifacts_after_temp_workspace_cleanup() {
     use std::os::unix::fs::PermissionsExt;
@@ -891,7 +1072,7 @@ async fn executable_trusted_verifier_keeps_large_output_artifacts_after_temp_wor
         assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let mock = StreamingMockOpenAi::spawn_with_models(
         vec![
             call(
@@ -921,8 +1102,8 @@ async fn executable_trusted_verifier_keeps_large_output_artifacts_after_temp_wor
         &output,
         Some(root.path().join("user")),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -957,9 +1138,10 @@ async fn executable_trusted_verifier_keeps_large_output_artifacts_after_temp_wor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(windows, ignore = "requires EVORCH_TEST_CHECKER and machine Git")]
 async fn failed_nonselected_delegate_poison_survives_parent_recovery_and_selected_success() {
     use std::io::Write;
-    let root = tempfile::tempdir().unwrap();
+    let root = test_support::files::long_tempdir().unwrap();
     let failed = StreamingMockOpenAi::spawn_with_models(
         vec![],
         mock_openai::WriteMode::default(),
@@ -997,8 +1179,8 @@ async fn failed_nonselected_delegate_poison_survives_parent_recovery_and_selecte
         &output,
         Some(root.path().join("user")),
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap();
@@ -1032,8 +1214,8 @@ async fn failed_nonselected_delegate_poison_survives_parent_recovery_and_selecte
             },
             None,
             env(),
-            SandboxChoice::DirectUnchecked,
-            Some(test_support::model_catalog_dir()),
+            ISOLATION,
+            Some(catalog()),
         )
         .await
         .unwrap_err()
@@ -1046,6 +1228,12 @@ async fn failed_nonselected_delegate_poison_survives_parent_recovery_and_selecte
 async fn report_and_replay_accept_legacy_oracle_baseline_selector() {
     let dir = tempfile::tempdir().unwrap();
     let directory = dir.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let directory = {
+        let record = directory.join("record");
+        windows_security::create_private(&record).unwrap();
+        record
+    };
     std::fs::create_dir(directory.join("workspace")).unwrap();
     // No checkpoint is needed to verify replay reaches its normal admission
     // checks after decoding the same baseline consumed by report.
@@ -1066,7 +1254,16 @@ async fn report_and_replay_accept_legacy_oracle_baseline_selector() {
         },
         "protected": {}, "original_files": {}, "poisoned": null
     });
+    #[cfg(unix)]
     std::fs::write(directory.join("baseline.json"), legacy.to_string()).unwrap();
+    #[cfg(windows)]
+    windows_security::replace_private_if(
+        &directory,
+        Path::new("baseline.json"),
+        legacy.to_string().as_bytes(),
+        || true,
+    )
+    .unwrap();
     let report = read_report(&directory).unwrap();
     assert_eq!(report.baseline.spec.target.role, runtime::Role::Advisor);
     assert_eq!(
@@ -1085,8 +1282,8 @@ async fn report_and_replay_accept_legacy_oracle_baseline_selector() {
         },
         None,
         env(),
-        SandboxChoice::DirectUnchecked,
-        Some(test_support::model_catalog_dir()),
+        ISOLATION,
+        Some(catalog()),
     )
     .await
     .unwrap_err();

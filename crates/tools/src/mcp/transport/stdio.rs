@@ -239,6 +239,10 @@ impl Drop for StdioTransport {
     }
 }
 
+#[cfg(test)]
+#[path = "stdio_tests.rs"]
+mod tests;
+
 struct Pending {
     context: CancelRequest,
     call: bool,
@@ -323,6 +327,40 @@ impl Session {
             result = tokio::time::timeout(self.write_timeout, write) => result.unwrap_or(Err(McpErrorKind::Timeout)),
         }
     }
+    async fn finish_request(
+        &self,
+        write: Result<(), McpErrorKind>,
+        response: oneshot::Receiver<Result<McpResponseEnvelope, McpErrorKind>>,
+    ) -> Result<McpResponseEnvelope, McpErrorKind> {
+        let Err(failure) = write else {
+            return response.await.unwrap_or(Err(McpErrorKind::Transport));
+        };
+        {
+            let mut slot = self.pending();
+            if let Some(request) = slot.as_ref() {
+                // A peer can read the whole request before our flush
+                // completes. Its exit can also precede a final buffered
+                // reply or framing error. Leave the slot with the reader
+                // until the supervisor has drained stdout.
+                if !request.context.issued || failure != McpErrorKind::Transport {
+                    if request.context.issued {
+                        self.stop.cancel();
+                    }
+                    slot.take();
+                    return Err(failure);
+                }
+                self.stop.cancel();
+            }
+            // An empty slot already has an owner. In particular, allow
+            // cancellation to finish its notification before stopping.
+        }
+        let reply = response.await.unwrap_or(Err(failure));
+        // Even a valid response cannot make this writer safe for another
+        // frame. Keep the same exchange deadline and retire this session.
+        self.stop.cancel();
+        reply
+    }
+
     fn abandon_probe(&self, id: &RpcId) {
         let mut pending = self.pending();
         if pending.as_ref().is_some_and(|p| &p.context.id == id)
@@ -395,9 +433,6 @@ impl McpTransport for StdioTransport {
             () = session.owner_cancel.cancelled() => return Err(self.error(McpErrorKind::Cancelled)),
             lock = session.call.lock() => lock,
         };
-        if session.stop.is_cancelled() {
-            return Err(self.error(McpErrorKind::Unavailable));
-        }
         let legacy = request.method == "initialize"
             || (session.legacy.load(Ordering::Acquire) && request.method != "server/discover");
         session.legacy.store(legacy, Ordering::Release);
@@ -420,14 +455,22 @@ impl McpTransport for StdioTransport {
         let (reply, response) = oneshot::channel();
         let call = request.method == "tools/call";
         let probe = request.method == "server/discover";
-        *session.pending() = Some(Pending {
-            context: context.clone(),
-            call,
-            reply,
-            frames: Vec::new(),
-            bytes: 0,
-            count: 0,
-        });
+        {
+            // The supervisor sets stop before its final fail(). Never
+            // leave an exchange waiting in an already retired session.
+            let mut slot = session.pending();
+            if session.stop.is_cancelled() {
+                return Err(self.error(McpErrorKind::Unavailable));
+            }
+            *slot = Some(Pending {
+                context: context.clone(),
+                call,
+                reply,
+                frames: Vec::new(),
+                bytes: 0,
+                count: 0,
+            });
+        }
         let mut guard = ExchangeGuard {
             session: session.clone(),
             context: Some(context.clone()),
@@ -440,8 +483,8 @@ impl McpTransport for StdioTransport {
             self.server.request_timeout
         };
         let exchange = async {
-            session.write_frame(&request, true).await?;
-            response.await.unwrap_or(Err(McpErrorKind::Transport))
+            let write = session.write_frame(&request, true).await;
+            session.finish_request(write, response).await
         };
         let result = tokio::select! {
             biased;
@@ -639,6 +682,17 @@ fn spawn_session(
     let permit = limiter
         .try_acquire(&server.scope.canonical_root)
         .map_err(error)?;
+    // Approval identifies a path, not the contents of a future update.
+    // Revalidate both names at launch and keep them stable through spawn.
+    #[cfg(windows)]
+    let (_directory, _image) = {
+        use windows_security::installation::{Directory, pin_executable};
+        let unavailable = |_| error(McpErrorKind::Unavailable);
+        (
+            Directory::pin(cwd).map_err(unavailable)?,
+            pin_executable(executable).map_err(unavailable)?,
+        )
+    };
     let mut command = OwnedCommand::new(executable);
     command
         .args(args.iter().map(sandbox::Secret::expose))
@@ -813,6 +867,19 @@ async fn read_stdout(
     stdout: impl AsyncRead + Unpin,
     session: &Session,
 ) -> Result<(), McpErrorKind> {
+    let result = receive_frames(stdout, session).await;
+    // Preserve the actual framing failure even when process exit wins
+    // the supervisor's select. The final fail after drain is a fallback.
+    if let Err(kind @ (McpErrorKind::Protocol | McpErrorKind::LimitExceeded)) = result {
+        session.fail(kind);
+    }
+    result
+}
+
+async fn receive_frames(
+    stdout: impl AsyncRead + Unpin,
+    session: &Session,
+) -> Result<(), McpErrorKind> {
     let mut input = BufReader::new(stdout);
     let mut idle_frames = 0usize;
     loop {
@@ -864,7 +931,7 @@ async fn read_stdout(
             continue;
         };
         if let Some(id) = id {
-            if id != &p.context.id {
+            if !p.context.issued || id != &p.context.id {
                 continue;
             }
             p.frames.push(frame);

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 /// The Linux system binds, also used on platforms without a backend.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_RO_BINDS: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix"];
 
 /// Whether the system regions are real paths resolved once per process. Such a
@@ -73,7 +73,13 @@ pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
             })
             .clone()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // LPAC receives selected staged files. Never turn a drive-relative
+        // Unix root or the Windows installation into a file-tool grant.
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         DEFAULT_RO_BINDS.into_iter().map(PathBuf::from).collect()
     }
@@ -149,7 +155,10 @@ fn is_developer_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PathAccess, SandboxBoundary};
+    #[cfg(unix)]
+    use crate::PathAccess;
+    use crate::SandboxBoundary;
+    #[cfg(unix)]
     use std::path::Path;
 
     // Given: the platform's system regions / When: a boundary is built / Then: they are its system
@@ -158,8 +167,20 @@ mod tests {
     fn the_boundary_and_file_tools_use_the_platform_system_regions() {
         let boundary = SandboxBoundary::new(PathBuf::from("/evorch-missing-project"));
         assert_eq!(boundary.system, platform_system_regions());
-        let shell = Path::new("/bin/sh").canonicalize().unwrap();
-        assert_eq!(boundary.access(&shell), Some(PathAccess::ReadOnly));
+        #[cfg(unix)]
+        {
+            let shell = Path::new("/bin/sh").canonicalize().unwrap();
+            assert_eq!(boundary.access(&shell), Some(PathAccess::ReadOnly));
+        }
+        #[cfg(windows)]
+        {
+            assert!(boundary.system.is_empty());
+            let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\cmd.exe")
+                .canonicalize()
+                .unwrap();
+            assert_eq!(boundary.access(&shell), None);
+        }
     }
 
     // The Linux contract: the literal binds, unresolved, as bubblewrap mounts them.

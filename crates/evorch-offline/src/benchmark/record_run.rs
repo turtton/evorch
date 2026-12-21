@@ -1,17 +1,17 @@
 use super::engine::{Lease, compose, local_metrics, millis, terminal_outcome, wait_bounded};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use event_bus::AgentRunPhase;
 use routing::EnvLookup;
 use runtime::budget_tracker::ResourceLimit;
-use runtime::snapshot::SnapshotStore;
+use runtime::snapshot::{SnapshotId, SnapshotStore};
 use runtime::{Role, RunConfig};
 
 use super::storage::{
-    Baseline, CaptureState, Metrics, Recorder, Trial, copy_fixture, file_inventory,
-    protected_files, reject_git_metadata, skipped_evaluation, write_json,
+    Baseline, Metrics, Publication, Recorder, Trial, copy_fixture, file_inventory, protected_files,
+    reject_git_metadata, skipped_evaluation, write_json,
 };
 use super::verifier::{VerificationContext, evaluate};
 use super::{BenchmarkResult, TaskSpec, invalid};
@@ -25,24 +25,91 @@ pub async fn record(
     sandbox: SandboxChoice,
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
-    let existed = output.exists();
-    let result = record_inner(
-        spec_path,
-        output,
-        user_config_dir,
-        env,
-        sandbox,
-        model_catalog_dir,
-    )
-    .await;
-    if !existed
-        && output.is_dir()
-        && let Err(error) = &result
-    {
+    #[cfg(windows)]
+    let (spec, pins) = {
+        let spec_path = spec_path.to_owned();
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::windows::RecordPaths::prepare(
+                &spec_path,
+                &output,
+                user_config_dir.as_deref(),
+                model_catalog_dir.as_deref(),
+            )
+        })
+        .await??
+    };
+    #[cfg(windows)]
+    let (absolute_output, user_config_dir, model_catalog_dir) = (
+        pins.output.clone(),
+        Some(pins.host.user()),
+        Some(pins.host.cache()),
+    );
+    #[cfg(not(windows))]
+    let (spec, absolute_output, user_config_dir) = {
+        refuse_settings_database_output(output, user_config_dir.as_deref())?;
+        let spec = TaskSpec::load(spec_path)?;
+        let user_config_dir = user_config_dir
+            .map(|dir| {
+                if dir.is_absolute() {
+                    Ok(dir)
+                } else {
+                    std::env::current_dir().map(|cwd| cwd.join(dir))
+                }
+            })
+            .transpose()?;
+        // Refuse reuse and nesting: a run never edits the supplied fixture.
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let absolute_output = parent.canonicalize()?.join(
+            output
+                .file_name()
+                .ok_or_else(|| invalid("output needs a directory name"))?,
+        );
+        if absolute_output.starts_with(&spec.fixture_dir)
+            || spec.fixture_dir.starts_with(&absolute_output)
+        {
+            return Err(invalid("benchmark output must be outside the fixture"));
+        }
+        std::fs::create_dir(&absolute_output)?;
+        (spec, Publication::new(absolute_output), user_config_dir)
+    };
+    // Publish failure evidence only after this call has created the
+    // output exclusively. Hold its lease through the final publication.
+    let lease = Lease::acquire(absolute_output.path())?;
+    let output = absolute_output.clone();
+    // An interrupted future cannot drop the NTFS pins or remove the
+    // marker while the blocking copy still has work to do.
+    #[cfg(not(windows))]
+    let pins = ();
+    let (_pins, mut lease, prepared) =
+        tokio::task::spawn_blocking(move || (pins, lease, prepare_fixture(spec, output.path())))
+            .await?;
+    let result = match prepared {
+        Ok(inputs) => {
+            record_inner(
+                &mut lease,
+                inputs,
+                absolute_output.clone(),
+                user_config_dir,
+                env,
+                sandbox,
+                model_catalog_dir,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &result {
         write_json(
-            &output.join("failure.json"),
+            &absolute_output.path().join("failure.json"),
             &serde_json::json!({"status":"error", "error":error.to_string()}),
         )?;
+    } else {
+        lease.published();
     }
     result
 }
@@ -50,11 +117,13 @@ pub async fn record(
 /// The user configuration directory's settings database and everything SQLite or the
 /// lease protocol puts beside it (`-wal`, `-shm`, `.maintenance-lock`, ...) all start
 /// with this name.
+#[cfg(not(windows))]
 const SETTINGS_DATABASE: &str = "evorch-events.db";
 
 /// `path` made absolute with every symlink and `..` resolved as far as it exists; the rest
 /// is normalised lexically, so a path that does not exist yet still compares equal to its
 /// aliases.
+#[cfg(not(windows))]
 fn resolve(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -85,6 +154,7 @@ fn resolve(path: &Path) -> std::io::Result<PathBuf> {
 /// that database, a file beside it, or a place that contains it: a directory created there
 /// would keep the next core from creating its database. The check runs before anything is
 /// created.
+#[cfg(not(windows))]
 fn refuse_settings_database_output(
     output: &Path,
     user_config_dir: Option<&Path>,
@@ -123,75 +193,85 @@ fn refuse_settings_database_output(
     Ok(())
 }
 
+struct Inputs {
+    spec: TaskSpec,
+    workspace: PathBuf,
+    original_files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    protected: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    verifier_fixture: PathBuf,
+    store: SnapshotStore,
+    initial: SnapshotId,
+    #[cfg(windows)]
+    directories: super::windows::private::BoundDirectories,
+}
+
+fn prepare_fixture(spec: TaskSpec, output: &Path) -> BenchmarkResult<Inputs> {
+    let workspace = output.join("workspace");
+    copy_fixture(&spec.fixture_dir, &workspace)?;
+    let original_files = file_inventory(&workspace)?;
+    let protected = protected_files(&spec, &original_files)?;
+    let verifier_fixture = output.join("verifier-fixture");
+    copy_fixture(&workspace, &verifier_fixture)?;
+    let mut store = SnapshotStore::open(&workspace, &output.join("snapshots"))?;
+    #[cfg(windows)]
+    let directories = super::windows::private::BoundDirectories::record(
+        output,
+        &spec,
+        &original_files,
+        &protected,
+    )?;
+    let initial = store.capture_all()?;
+    write_json(&output.join("spec.json"), &spec)?;
+    Ok(Inputs {
+        spec,
+        workspace,
+        original_files,
+        protected,
+        verifier_fixture,
+        store,
+        initial,
+        #[cfg(windows)]
+        directories,
+    })
+}
+
 async fn record_inner(
-    spec_path: &Path,
-    output: &Path,
+    lease: &mut Lease,
+    inputs: Inputs,
+    absolute_output: Publication,
     user_config_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
     model_catalog_dir: Option<PathBuf>,
 ) -> BenchmarkResult<Baseline> {
-    refuse_settings_database_output(output, user_config_dir.as_deref())?;
-    let spec = TaskSpec::load(spec_path)?;
-    let user_config_dir = user_config_dir
-        .map(|dir| {
-            if dir.is_absolute() {
-                Ok(dir)
-            } else {
-                std::env::current_dir().map(|cwd| cwd.join(dir))
-            }
-        })
-        .transpose()?;
-    // Refuse reuse and nesting: a run never edits the supplied fixture.
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let absolute_output = parent.canonicalize()?.join(
-        output
-            .file_name()
-            .ok_or_else(|| invalid("output needs a directory name"))?,
-    );
-    if absolute_output.starts_with(&spec.fixture_dir)
-        || spec.fixture_dir.starts_with(&absolute_output)
-    {
-        return Err(invalid("benchmark output must be outside the fixture"));
-    }
-    std::fs::create_dir(&absolute_output)?;
-    let _lease = Lease::acquire(&absolute_output)?;
-    let workspace = absolute_output.join("workspace");
-    copy_fixture(&spec.fixture_dir, &workspace)?;
-    let protected = protected_files(&spec, &workspace)?;
-    let original_files = file_inventory(&workspace)?;
-    let verifier_fixture = absolute_output.join("verifier-fixture");
-    copy_fixture(&workspace, &verifier_fixture)?;
-    let verification = VerificationContext {
-        spec: &spec,
-        protected: &protected,
-        original_files: &original_files,
-        fixture: &verifier_fixture,
+    let Inputs {
+        spec,
+        workspace,
+        protected,
+        original_files,
+        verifier_fixture,
+        store,
+        initial,
+        #[cfg(windows)]
+            directories: _directories,
+    } = inputs;
+    let verification = Arc::new(VerificationContext {
+        spec: spec.clone(),
+        protected,
+        original_files,
+        fixture: verifier_fixture,
+        #[cfg(windows)]
+        directories: _directories.directories.clone(),
+        #[cfg(not(windows))]
         sandbox,
-    };
-    let mut store = SnapshotStore::open(&workspace, &absolute_output.join("snapshots"))?;
-    let initial = store.capture_all()?;
-    write_json(&absolute_output.join("spec.json"), &spec)?;
-    let recorder = Arc::new(Recorder {
-        state: Mutex::new(CaptureState {
-            store,
-            checkpoint: None,
-            snapshot: None,
-            local: None,
-        }),
-        directory: absolute_output.clone(),
     });
+    let recorder = Arc::new(Recorder::new(absolute_output.clone(), store));
     let session = compose(
         &workspace,
         user_config_dir.clone(),
         model_catalog_dir,
         env,
         sandbox,
-        Role::Orchestrator,
     )
     .await?;
     let runtime = session
@@ -204,6 +284,7 @@ async fn record_inner(
         max_elapsed: ResourceLimit::Bounded(Duration::from_secs(spec.budget.timeout_seconds)),
         ..Default::default()
     };
+    lease.executing();
     let run = runtime.delegate_background(
         Role::Orchestrator,
         spec.root_prompt.clone(),
@@ -241,62 +322,70 @@ async fn record_inner(
         }
     }
     let events = session.finish_events().await?;
-    write_json(&absolute_output.join("baseline-events.json"), &events)?;
     let (phase, error) = terminal_outcome(phase, error, &events, &spec, run);
-    let full_elapsed = millis(started.elapsed());
-    let (checkpoint, checkpoint_snapshot, local, poisoned, final_snapshot) = {
-        let mut state = recorder.state.lock().map_err(|e| invalid(e.to_string()))?;
-        let reason = if phase != AgentRunPhase::Done {
-            Some(
-                error
-                    .clone()
-                    .unwrap_or_else(|| "baseline execution did not complete".into()),
-            )
-        } else if let Some(reason) = incomplete_reason {
-            Some(reason)
-        } else if state
-            .local
-            .as_ref()
-            .is_some_and(|(phase, _, _)| *phase != AgentRunPhase::Done)
-            || (state.checkpoint.is_some() && state.local.is_none())
-            || absolute_output.join("poisoned.json").exists()
-        {
-            Some("selected delegation did not complete; process teardown is not proven".into())
-        } else {
-            None
-        };
-        let snapshot = if reason.is_none() {
-            reject_git_metadata(&workspace)?;
-            Some(state.store.capture_all()?)
-        } else {
-            None
-        };
-        (
-            state.checkpoint.clone(),
-            state.snapshot.clone(),
-            state.local.clone(),
-            reason,
-            snapshot,
+    let reason = if phase != AgentRunPhase::Done {
+        Some(
+            error
+                .clone()
+                .unwrap_or_else(|| "baseline execution did not complete".into()),
         )
-    };
-    if let Some(reason) = &poisoned {
-        write_json(
-            &absolute_output.join("poisoned.json"),
-            &serde_json::json!({"reason":reason}),
-        )?;
-    }
-    let full_diff = if let Some(final_snapshot) = &final_snapshot {
-        recorder
-            .state
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .store
-            .diff(&initial, final_snapshot)?
     } else {
-        String::new()
+        incomplete_reason
     };
+    let source = workspace.clone();
+    let first = initial.clone();
+    let (
+        events,
+        full_elapsed,
+        checkpoint,
+        checkpoint_snapshot,
+        local,
+        poisoned,
+        final_snapshot,
+        full_diff,
+    ) = recorder
+        .update(move |state, directory| {
+            write_json(&directory.join("baseline-events.json"), &events)?;
+            let full_elapsed = millis(started.elapsed());
+            let reason = if reason.is_some() {
+                reason
+            } else if state
+                .local
+                .as_ref()
+                .is_some_and(|(phase, _, _)| *phase != AgentRunPhase::Done)
+                || (state.checkpoint.is_some() && state.local.is_none())
+                || super::storage::present(&directory.join("poisoned.json"))?
+            {
+                Some("selected delegation did not complete; process teardown is not proven".into())
+            } else {
+                None
+            };
+            let (snapshot, diff) = if let Some(reason) = &reason {
+                write_json(
+                    &directory.join("poisoned.json"),
+                    &serde_json::json!({"reason":reason}),
+                )?;
+                (None, String::new())
+            } else {
+                reject_git_metadata(&source)?;
+                let final_snapshot = state.store.capture_all()?;
+                let diff = state.store.diff(&first, &final_snapshot)?;
+                (Some(final_snapshot), diff)
+            };
+            Ok((
+                events,
+                full_elapsed,
+                state.checkpoint.take(),
+                state.snapshot.take(),
+                state.local.take(),
+                reason,
+                snapshot,
+                diff,
+            ))
+        })
+        .await?;
     let full_evaluation = if poisoned.is_none() {
-        evaluate(&workspace, &verification).await
+        evaluate(&workspace, &verification).await?
     } else {
         skipped_evaluation()
     };
@@ -323,21 +412,22 @@ async fn record_inner(
         };
         let (diff, evaluation) = if poisoned.is_none() {
             if let (Some(snapshot), Some(before), Some(final_snapshot)) =
-                (&snapshot, &checkpoint_snapshot, &final_snapshot)
+                (snapshot, checkpoint_snapshot.clone(), final_snapshot)
             {
-                let diff = {
-                    let mut state = recorder.state.lock().map_err(|e| invalid(e.to_string()))?;
-                    let diff = state.store.diff(before, snapshot)?;
-                    state.store.restore_all(snapshot)?;
-                    diff
-                };
-                let evaluation = evaluate(&workspace, &verification).await;
+                let diff = recorder
+                    .update(move |state, _| {
+                        let diff = state.store.diff(&before, &snapshot)?;
+                        state.store.restore_all(&snapshot)?;
+                        Ok(diff)
+                    })
+                    .await?;
+                let evaluation = evaluate(&workspace, &verification).await?;
                 recorder
-                    .state
-                    .lock()
-                    .map_err(|e| invalid(e.to_string()))?
-                    .store
-                    .restore_all(final_snapshot)?;
+                    .update(move |state, _| {
+                        state.store.restore_all(&final_snapshot)?;
+                        Ok(())
+                    })
+                    .await?;
                 (diff, evaluation)
             } else {
                 (String::new(), skipped_evaluation())
@@ -358,6 +448,11 @@ async fn record_inner(
     } else {
         None
     };
+    let VerificationContext {
+        protected,
+        original_files,
+        ..
+    } = Arc::into_inner(verification).ok_or_else(|| invalid("verifier still active"))?;
     let baseline = Baseline {
         version: 1,
         spec,
@@ -372,7 +467,11 @@ async fn record_inner(
         original_files,
         poisoned,
     };
-    write_json(&absolute_output.join("baseline.json"), &baseline)?;
-    super::report::save_report(&absolute_output)?;
-    Ok(baseline)
+    absolute_output
+        .blocking(move |output| {
+            write_json(&output.join("baseline.json"), &baseline)?;
+            super::report::save_report(output)?;
+            Ok(baseline)
+        })
+        .await
 }

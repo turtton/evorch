@@ -281,17 +281,16 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
 
-    use portable_pty::CommandBuilder;
     use workbench_protocol::ids::ProjectId;
 
     use super::{TerminalSessionsOf, TerminalStatus};
 
     type TerminalSessions = TerminalSessionsOf<Option<ProjectId>>;
-    use crate::pty::{PtySession, TerminalError, TerminalSpawner, Wake};
+    use crate::pty::{PtySession, ShellSpawner, TerminalError, TerminalSpawner, Wake};
 
     /// Runs a fixed script and records the cwd each session was started in.
     struct ScriptSpawner {
-        script: &'static str,
+        shell: ShellSpawner,
         cwds: Mutex<Vec<PathBuf>>,
     }
 
@@ -304,10 +303,7 @@ mod tests {
             wake: Wake,
         ) -> Result<PtySession, TerminalError> {
             self.cwds.lock().unwrap().push(cwd.to_path_buf());
-            let mut command = CommandBuilder::new("/bin/sh");
-            command.args(["-c", self.script]);
-            command.cwd(cwd);
-            PtySession::spawn(command, rows, cols, Some(wake))
+            self.shell.spawn(cwd, rows, cols, wake)
         }
     }
 
@@ -331,39 +327,62 @@ mod tests {
 
     #[test]
     fn exited_shell_reports_status_keeps_output_and_restarts() {
-        // Given: a session whose shell prints and exits with status 7
+        use std::time::{Duration, Instant};
+
         let spawner = ScriptSpawner {
-            script: "echo bye; exit 7",
+            #[cfg(windows)]
+            shell: crate::pty::test_shell(Some("type marker.txt&exit 7")),
+            #[cfg(not(windows))]
+            shell: ShellSpawner::new(
+                "/bin/sh",
+                vec![
+                    "-c".into(),
+                    "read line < marker.txt; echo \"$line\"; exit 7".into(),
+                ],
+            ),
             cwds: Mutex::default(),
         };
         let mut sessions = TerminalSessions::default();
         let (wake, rx) = signal();
-        let cwd = std::env::temp_dir();
-        sessions
-            .session_mut(&None, &cwd)
-            .ensure_started(&spawner, Arc::clone(&wake));
-
-        // When: output and exit are polled until both have been observed
-        while sessions.get(&None).is_none_or(|session| {
-            !matches!(session.status(), TerminalStatus::Exited(_))
-                || session.emulator().screen_lines()[0] != "bye"
-        }) {
-            rx.recv().expect("PTY must signal output or exit");
-            sessions.poll();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for expected in ["bye", "restarted"] {
+            let line_ending = if cfg!(windows) { "\r\n" } else { "\n" };
+            std::fs::write(cwd.join("marker.txt"), format!("{expected}{line_ending}")).unwrap();
+            let session = sessions.session_mut(&None, cwd);
+            if expected == "restarted" {
+                session.restart();
+                assert_eq!(session.status(), &TerminalStatus::NotStarted);
+                assert!(
+                    session
+                        .emulator()
+                        .screen_lines()
+                        .iter()
+                        .all(String::is_empty)
+                );
+            }
+            session.ensure_started(&spawner, Arc::clone(&wake));
+            assert_eq!(session.status(), &TerminalStatus::Running);
+            // A final frame can arrive after the independent waiter reports
+            // the exit code. Keep the PTY and consume both notifications.
+            loop {
+                sessions.poll();
+                let session = sessions.get(&None).unwrap();
+                if let TerminalStatus::Exited(code) = session.status() {
+                    assert_eq!(*code, 7);
+                    if session.emulator().screen_lines()[0] == expected {
+                        break;
+                    }
+                }
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("PTY timed out");
+                rx.recv_timeout(left)
+                    .expect("PTY must signal output or exit");
+            }
         }
-
-        // Then: the exit code and final output stay visible
-        let session = sessions.session_mut(&None, &cwd);
-        assert_eq!(session.status(), &TerminalStatus::Exited(7));
-        assert_eq!(session.emulator().screen_lines()[0], "bye");
-
-        // When: restarted
-        session.restart();
-        session.ensure_started(&spawner, wake);
-
-        // Then: a fresh shell runs on a cleared screen
-        assert_eq!(session.status(), &TerminalStatus::Running);
-        assert_eq!(spawner.cwds.lock().unwrap().len(), 2);
+        assert_eq!(*spawner.cwds.lock().unwrap(), [cwd, cwd]);
     }
 
     #[test]

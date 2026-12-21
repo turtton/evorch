@@ -4,6 +4,26 @@ use crate::quiesce::*;
 use std::collections::BTreeMap;
 use storage::recovery::restart::*;
 
+fn matches_handoff(tx: &RestartTransaction, proof: &core_instance::InheritedHandoffProof) -> bool {
+    tx.metadata.restart_id == proof.restart_id()
+        && tx.metadata.config_identity == proof.config_identity()
+        && proof.matches_predecessor(&tx.metadata.old_build)
+        && tx.metadata.planned_target().is_some_and(|target| {
+            target.successor_epoch == proof.successor_epoch()
+                && target.successor_build == proof.successor_build()
+        })
+        && tx.ticket_nonce_hash.as_deref() == Some(proof.nonce_hash())
+}
+
+pub(super) fn matches_adoption(
+    tx: &RestartTransaction,
+    proof: &core_instance::InheritedHandoffProof,
+) -> bool {
+    matches_handoff(tx, proof)
+        && tx.adopted_epoch == Some(proof.successor_epoch())
+        && tx.adopted_build.as_deref() == Some(proof.successor_build())
+}
+
 /// An irreversible, process-local capture boundary. Not serializable and not
 /// constructible from storage. The host starts it only from SealedRestart while
 /// holding its coordinator mutex, then publishes Capturing before releasing it.
@@ -996,17 +1016,8 @@ impl AgentRuntime {
                 .map_err(|e| (error(e), Unconfirmed))?
                 .ok_or_else(|| (error("missing handoff transaction"), Rejected))
         };
-        let matches_proof = |tx: &RestartTransaction| {
-            tx.metadata.restart_id == proof.restart_id()
-                && tx.metadata.config_identity == proof.config_identity()
-                && tx.metadata.planned_target().is_some_and(|target| {
-                    target.successor_epoch == proof.successor_epoch()
-                        && target.successor_build == proof.successor_build()
-                })
-                && tx.ticket_nonce_hash.as_deref() == Some(proof.nonce_hash())
-        };
         let before = read()?;
-        if !matches_proof(&before) {
+        if !matches_handoff(&before, proof) {
             return Err((error("handoff proof mismatch"), Rejected));
         }
         let tx = if before.phase == RestartPhase::Armed {
@@ -1040,10 +1051,7 @@ impl AgentRuntime {
         } else {
             before
         };
-        if !matches_proof(&tx)
-            || tx.phase != RestartPhase::Adopted
-            || tx.adopted_epoch != Some(proof.successor_epoch())
-        {
+        if !matches_adoption(&tx, proof) || tx.phase != RestartPhase::Adopted {
             return Err((error("handoff is not adoptable"), Rejected));
         }
         // Adopt validates the capture atomically in storage. An already-adopted

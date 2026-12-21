@@ -46,3 +46,6 @@ tempfile = { workspace = true }
 test-support = { path = "../test-support" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 wiremock = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }

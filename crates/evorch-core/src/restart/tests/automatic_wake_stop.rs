@@ -99,7 +99,7 @@ fn stop_chat(host: &BootstrappedHost, run: RunId, execution: &str) -> Vec<HostEv
 
 // Given: a failed root marked as restarted automatically, and a restart whose capture began
 // When: the screen's Stop for it arrives
-// Then: it is refused as the existing Stop is (StopUnconfirmed on Linux, Failed elsewhere), and
+// Then: it is refused as the existing Stop is (StopUnconfirmed on Linux and Windows, Failed elsewhere), and
 //       nothing changed: the mark stays, no Stop is latched, the restart is still capturing
 #[tokio::test]
 async fn a_stop_after_the_capture_began_is_refused_and_changes_nothing() {
@@ -115,7 +115,7 @@ async fn a_stop_after_the_capture_began_is_refused_and_changes_nothing() {
     assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
 
     let events = stop_chat(&host, run, &execution);
-    let expected = if cfg!(target_os = "linux") {
+    let expected = if cfg!(any(target_os = "linux", windows)) {
         RejectKind::StopUnconfirmed
     } else {
         RejectKind::Failed

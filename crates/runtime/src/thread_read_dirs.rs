@@ -148,7 +148,8 @@ impl AgentRuntime {
             return declared;
         }
         let outputs = output_root().ok();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         mountable_thread_read_dirs(
             &declared,
             workspace_root,
@@ -304,7 +305,8 @@ pub fn validate_thread_read_directory(
         .filter(|path| path.is_dir())
         .ok_or_else(|| format!("Draft directory does not exist: {}", dir.display()))?;
     let outputs = tools::output::output_root().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     if let Some(reason) = read_directory_rejection(
         &dir,
         project,
@@ -360,12 +362,15 @@ mod tests {
         let drafts = drafts.canonicalize().unwrap();
         let db = db_parent.join("candidate.db");
         // The main DB is outside drafts, but its WAL is linked into them.
-        std::os::unix::fs::symlink(drafts.join("wal"), db.with_file_name("candidate.db-wal"))
-            .unwrap();
+        test_support::files::symlink_file(
+            drafts.join("wal"),
+            db.with_file_name("candidate.db-wal"),
+        )
+        .unwrap();
         std::fs::write(drafts.join("wal"), "private").unwrap();
         assert!(validate_thread_read_directory(&drafts, None, Some(&db)).is_err());
         let linked = base.path().join("linked");
-        std::os::unix::fs::symlink(&drafts, &linked).unwrap();
+        test_support::files::symlink_dir(&drafts, &linked).unwrap();
         assert!(
             validate_thread_read_directory(&drafts, None, Some(&linked.join("not-yet-created.db")))
                 .is_err()
@@ -441,7 +446,7 @@ mod tests {
         let project = real.join("project");
         std::fs::create_dir(&project).unwrap();
         let link = real.join("link");
-        std::os::unix::fs::symlink(&project, &link).unwrap();
+        test_support::files::symlink_dir(&project, &link).unwrap();
         let declared = vec![project.join("docs"), real.join("other")];
         assert_eq!(
             mountable_thread_read_dirs(&declared, &link, None, None, None, None),
@@ -483,7 +488,7 @@ mod tests {
         let (first, second) = (real.join("first"), real.join("second"));
         std::fs::create_dir(&first).unwrap();
         std::fs::create_dir(&second).unwrap();
-        std::os::unix::fs::symlink(&first, real.join("link")).unwrap();
+        test_support::files::symlink_dir(&first, real.join("link")).unwrap();
         std::fs::write(real.join("file"), "x").unwrap();
         let runtime = runtime();
         runtime.set_thread_read_only_directories(
@@ -523,7 +528,7 @@ mod tests {
             vec![kept.clone(), swapped.clone(), removed.clone()],
         );
         std::fs::remove_dir(&swapped).unwrap();
-        std::os::unix::fs::symlink("/", &swapped).unwrap();
+        test_support::files::symlink_dir(real.ancestors().last().unwrap(), &swapped).unwrap();
         std::fs::remove_dir(&removed).unwrap();
         let project = Path::new("/nonexistent-project");
         assert_eq!(

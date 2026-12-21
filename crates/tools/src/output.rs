@@ -5,8 +5,11 @@
 //! unique IDs, so an expired reference never silently reads another command's log.
 //! The ring cursor is stored under the root and locked across processes: a new
 //! process must not start over at slot zero and expire a freshly returned path.
+#[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -609,6 +612,7 @@ fn store() -> &'static OutputStore {
     &OutputStore
 }
 
+#[cfg(unix)]
 fn root_from(base: Option<&OsStr>, euid: u32) -> io::Result<PathBuf> {
     let base = Path::new(
         base.filter(|value| !value.is_empty())
@@ -627,7 +631,25 @@ fn root_from(base: Option<&OsStr>, euid: u32) -> io::Result<PathBuf> {
 /// only names the path.
 pub fn output_root_path() -> io::Result<PathBuf> {
     let base = std::env::var_os("EVORCH_OUTPUT_DIR");
-    root_from(base.as_deref(), rustix::process::geteuid().as_raw())
+    #[cfg(unix)]
+    {
+        root_from(base.as_deref(), rustix::process::geteuid().as_raw())
+    }
+    #[cfg(windows)]
+    {
+        let base = base
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected an absolute EVORCH_OUTPUT_DIR or LOCALAPPDATA",
+                )
+            })?;
+        Ok(base.join("evorch-output"))
+    }
 }
 
 /// Host path mounted read-only into the command sandbox. Never uses TMPDIR.
@@ -642,6 +664,9 @@ pub fn output_root() -> io::Result<PathBuf> {
     start_cleanup(root.clone());
     Ok(root)
 }
+#[cfg(windows)]
+use windows_security::ensure_private as private_dir;
+#[cfg(unix)]
 fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let mut builder = std::fs::DirBuilder::new();
@@ -671,9 +696,13 @@ fn slot_dir(root: &Path, index: usize) -> PathBuf {
 }
 
 fn locked_slot(root: &Path, index: usize) -> io::Result<(PathBuf, File)> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let dir = slot_dir(root, index);
     private_dir(&dir)?;
+    #[cfg(windows)]
+    let lock = crate::windows::private_file(&dir.join(".lock"), true)?;
+    #[cfg(unix)]
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -710,7 +739,11 @@ fn lock_cursor(cursor: &File) -> io::Result<()> {
 }
 
 fn next_slot(root: &Path) -> io::Result<(PathBuf, File)> {
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    let mut cursor = crate::windows::private_file(&root.join(".next"), true)?;
+    #[cfg(unix)]
     let mut cursor = OpenOptions::new()
         .read(true)
         .write(true)
@@ -720,12 +753,15 @@ fn next_slot(root: &Path) -> io::Result<(PathBuf, File)> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(root.join(".next"))?;
     let meta = cursor.metadata()?;
+    #[cfg(unix)]
     if !meta.is_file()
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.mode() & 0o077 != 0
         || meta.nlink() != 1
-        || meta.len() > 1
     {
+        return Err(io::Error::other("invalid temporary output cursor file"));
+    }
+    if meta.len() > 1 {
         return Err(io::Error::other("invalid temporary output cursor file"));
     }
     lock_cursor(&cursor)?;
@@ -782,6 +818,7 @@ impl OutputStore {
         bytes: &[u8],
         extension: &str,
     ) -> io::Result<(PathBuf, usize)> {
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
         let (dir, _lock) = next_slot(root)?;
         // Each slot contains one artifact and its lock; no recursive deletion.
@@ -792,6 +829,9 @@ impl OutputStore {
             }
         }
         let path = dir.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        let mut file = crate::windows::create_new(&path)?;
+        #[cfg(unix)]
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -929,6 +969,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn artifact_ttl_rejects_public_or_symlinked_slot_without_touching_its_contents() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1018,6 +1059,7 @@ mod tests {
         assert_eq!(detail["run_js"]["calls"][0]["name"], "read");
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_defaults_to_var_tmp() {
         assert_eq!(
@@ -1026,6 +1068,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_uses_output_directory_override() {
         assert_eq!(
@@ -1034,6 +1077,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_requires_an_absolute_base() {
         for base in ["relative", ".", "../output", "~/output", " "] {
@@ -1043,6 +1087,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_defaults_to_var_tmp_for_empty_override() {
         assert_eq!(
@@ -1051,6 +1096,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_preserves_base_and_uid_child() {
         for base in ["/", "/custom/output/", "/custom/with spaces"] {
@@ -1065,6 +1111,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn root_preserves_non_utf8_absolute_base() {
         use std::os::unix::ffi::OsStrExt;
@@ -1075,6 +1122,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn custom_root_is_private_and_owned_by_current_user() {
         use std::os::unix::fs::MetadataExt;
@@ -1089,6 +1137,7 @@ mod tests {
         private_dir(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn custom_root_rejects_non_private_directory() {
         use std::os::unix::fs::PermissionsExt;
@@ -1103,6 +1152,7 @@ mod tests {
         assert!(private_dir(&root).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn custom_root_rejects_symlink() {
         let base = tempfile::tempdir().unwrap();
@@ -1204,6 +1254,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_cursor_lock_cannot_stall_saves_and_is_released_on_process_death() {
         use std::io::BufRead;
@@ -1278,6 +1329,7 @@ mod tests {
         assert!(store().save(root.path(), "unlocked").is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cursor_rejects_symlinks_hardlinks_public_files_and_invalid_data() {
         use std::os::unix::fs::PermissionsExt;
@@ -1354,7 +1406,14 @@ mod tests {
         assert_eq!(widths, std::collections::HashSet::from([2]));
         // Results landing in slots 9 -> 10 and 63 -> 0 report equally long paths.
         for first in [9, 63] {
+            #[cfg(windows)]
+            crate::windows::private_file(&root.path().join(".next"), true)
+                .unwrap()
+                .write_all(&[first])
+                .unwrap();
+            #[cfg(unix)]
             std::fs::write(root.path().join(".next"), [first]).unwrap();
+            #[cfg(unix)]
             std::fs::set_permissions(
                 root.path().join(".next"),
                 std::os::unix::fs::PermissionsExt::from_mode(0o600),

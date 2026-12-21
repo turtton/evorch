@@ -29,7 +29,7 @@ impl AgentRuntime {
     }
 
     pub fn begin_clean_stop(&self) -> Result<CleanStopAttempt, RuntimeError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", windows)) {
             return Err(RuntimeError::RestartBusy);
         }
         let _manual = self.shared.quiesce.manual_launch_gate.lock().unwrap();

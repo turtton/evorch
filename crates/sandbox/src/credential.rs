@@ -3,12 +3,12 @@
 use std::{
     collections::HashMap,
     fmt, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
-use tempfile::NamedTempFile;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::error::CredentialError;
 
@@ -54,10 +54,33 @@ pub struct FileCredentialStore {
 impl FileCredentialStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CredentialError> {
         let dir = dir.as_ref().to_path_buf();
+        #[cfg(windows)]
+        let _pin = {
+            windows_security::ensure_private(&dir).map_err(io_error)?;
+            windows_security::open_private(&dir).map_err(io_error)?
+        };
+        #[cfg(unix)]
         fs::create_dir_all(&dir).map_err(io_error)?;
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
         let path = dir.join("credentials.json");
         let values = if path.exists() {
+            #[cfg(windows)]
+            let bytes = {
+                use std::{io::Read, os::windows::fs::OpenOptionsExt};
+                let mut file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(
+                        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                    )
+                    .open(&path)
+                    .map_err(io_error)?;
+                windows_security::validate_private_file(&file).map_err(io_error)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(io_error)?;
+                bytes
+            };
+            #[cfg(unix)]
             let bytes = fs::read(&path).map_err(io_error)?;
             serde_json::from_slice(&bytes).map_err(|error| CredentialError::Malformed {
                 detail: error.to_string(),
@@ -73,6 +96,7 @@ impl FileCredentialStore {
         if !store.path.exists() {
             store.persist(&HashMap::new())?;
         } else {
+            #[cfg(unix)]
             fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600))
                 .map_err(io_error)?;
         }
@@ -80,10 +104,13 @@ impl FileCredentialStore {
     }
 
     fn persist(&self, values: &HashMap<String, String>) -> Result<(), CredentialError> {
-        let mut file = NamedTempFile::new_in(&self.dir).map_err(io_error)?;
+        #[cfg(windows)]
+        let _pin = windows_security::open_private(&self.dir).map_err(io_error)?;
+        let mut file = crate::private_temp_file(&self.dir).map_err(io_error)?;
         serde_json::to_writer(&mut file, values).map_err(|error| CredentialError::Io {
             detail: error.to_string(),
         })?;
+        #[cfg(unix)]
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(io_error)?;
@@ -191,7 +218,9 @@ fn lock_error<T>(error: std::sync::PoisonError<T>) -> CredentialError {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::MetadataExt};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     use tempfile::tempdir;
 
@@ -204,13 +233,13 @@ mod tests {
         let result =
             keychain_only_from::<FileCredentialStore>(|| Err(CredentialError::KeychainLocked));
         assert!(matches!(result, Err(CredentialError::KeychainLocked)));
-        assert!(!dir.path().join("credentials.json").exists());
-        let store = open_default_from::<FileCredentialStore>(dir.path(), || {
+        assert!(!dir.path().join("store").join("credentials.json").exists());
+        let store = open_default_from::<FileCredentialStore>(dir.path().join("store"), || {
             Err(CredentialError::KeychainLocked)
         })
         .unwrap();
         assert!(store.get("missing").unwrap().is_none());
-        assert!(dir.path().join("credentials.json").exists());
+        assert!(dir.path().join("store").join("credentials.json").exists());
     }
 
     #[test]
@@ -244,7 +273,8 @@ mod tests {
     #[test]
     fn round_trip_set_get_delete() {
         let dir = tempdir().expect("一時ディレクトリを作成できるはずです");
-        let store = FileCredentialStore::open(dir.path()).expect("ストアを開けるはずです");
+        let store =
+            FileCredentialStore::open(dir.path().join("store")).expect("ストアを開けるはずです");
         store
             .set("token", &Secret::from("secret".to_owned()))
             .expect("設定できるはずです");
@@ -264,11 +294,13 @@ mod tests {
     #[test]
     fn unknown_key_returns_none() {
         let dir = tempdir().expect("一時ディレクトリを作成できるはずです");
-        let store = FileCredentialStore::open(dir.path()).expect("ストアを開けるはずです");
+        let store =
+            FileCredentialStore::open(dir.path().join("store")).expect("ストアを開けるはずです");
         assert!(store.get("missing").expect("取得できるはずです").is_none());
     }
 
     // Given: 新規ストア / When: ファイル情報を確認 / Then: ディレクトリとファイルの権限が制限される
+    #[cfg(unix)]
     #[test]
     fn permissions_are_restricted() {
         let parent = tempdir().expect("一時ディレクトリを作成できるはずです");
@@ -291,10 +323,11 @@ mod tests {
     #[test]
     fn malformed_file_is_rejected() {
         let dir = tempdir().expect("一時ディレクトリを作成できるはずです");
-        fs::write(dir.path().join("credentials.json"), b"{")
+        FileCredentialStore::open(dir.path().join("store")).unwrap();
+        fs::write(dir.path().join("store").join("credentials.json"), b"{")
             .expect("不正な fixture を書けるはずです");
         assert!(matches!(
-            FileCredentialStore::open(dir.path()),
+            FileCredentialStore::open(dir.path().join("store")),
             Err(CredentialError::Malformed { .. })
         ));
     }
@@ -312,11 +345,12 @@ mod tests {
     #[test]
     fn reopen_preserves_values() {
         let dir = tempdir().expect("一時ディレクトリを作成できるはずです");
-        FileCredentialStore::open(dir.path())
+        FileCredentialStore::open(dir.path().join("store"))
             .expect("ストアを開けるはずです")
             .set("token", &Secret::from("persisted".to_owned()))
             .expect("設定できるはずです");
-        let reopened = FileCredentialStore::open(dir.path()).expect("再度開けるはずです");
+        let reopened =
+            FileCredentialStore::open(dir.path().join("store")).expect("再度開けるはずです");
         assert_eq!(
             reopened
                 .get("token")

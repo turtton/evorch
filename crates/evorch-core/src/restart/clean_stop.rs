@@ -1,4 +1,4 @@
-//! Linux clean stop engine, owned by the lifecycle after accepting a stop.
+//! Product clean stop engine, owned by the lifecycle after accepting a stop.
 use super::*;
 use runtime::quiesce::CleanStopAttempt;
 use std::collections::BTreeSet;
@@ -88,7 +88,7 @@ impl CleanStop {
         }
     }
 
-    /// Feed only nonzero actual signalfd reads; observer or internal-operation
+    /// Feed only nonzero actual shutdown signal receipts; observer or internal-operation
     /// wakeups never count. Once this operation exists any real signal ends
     /// natural wait, whether the original request was internal or signal.
     pub fn observe_signals(&self, count: u64) {
@@ -219,6 +219,7 @@ impl RestartCoordinator {
         f(state.clean_stop.as_ref())
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn host_restart_gate(&self) -> runtime::quiesce::HostRestartGate {
         self.0.gate.clone()
     }
@@ -280,6 +281,7 @@ impl RestartCoordinator {
             }
             let operation = CleanStop::new(accepted, signals);
             self.0.runtime.close_clean_stop_admission();
+            #[cfg(any(target_os = "linux", windows))]
             state.cancel_resolution();
             for producer in &self.0.producers {
                 producer.close();

@@ -8,10 +8,17 @@ use super::typings;
 pub const BASE_DESCRIPTION: &str = "Run JavaScript (ES2023, QuickJS) that calls your tools, and return only what you print or return.";
 
 /// Added to `shell` when `run_js` is offered.
+#[cfg(unix)]
 pub const SHELL_HINT: &str = " Before writing a `python3 - <<EOF`, `cat > script.py <<EOF`, `node -e`, `perl -i -pe` or `awk` script, a `for ... done` loop or `xargs sed -i` to aggregate output, read many files or change many places, use run_js instead.";
+#[cfg(windows)]
+pub const SHELL_HINT: &str =
+    " For loops, aggregation and multi-file edits, use run_js with the file tools.";
 
 /// Added to `edit` when `run_js` is offered.
+#[cfg(unix)]
 pub const EDIT_HINT: &str = " To apply the same edit in many files, use run_js with tools.edit instead of looping `sed -i` in shell.";
+#[cfg(windows)]
+pub const EDIT_HINT: &str = " To edit several files, use run_js with tools.edit.";
 
 /// The examples in the description. Each is the body of a program, and the tests run them.
 pub const EXAMPLES: [&str; 3] = [
@@ -30,6 +37,12 @@ for (const p of [\"a.rs\", \"b.rs\", \"c.rs\"]) {\n\
   out.push(p + \": \" + r.ok);\n\
 }\n\
 return out.join(\"\\n\");",
+    #[cfg(windows)]
+    "const r = await tools.shell({ command: \"dir /b /a-d *.rs\" });\n\
+if (!r.ok || r.truncated) throw new Error(\"directory listing incomplete\");\n\
+const files = r.text.split(/\\r?\\n/).filter(Boolean);\n\
+return JSON.stringify({ rustFiles: files.length });",
+    #[cfg(unix)]
     "const r = await tools.shell({ command: \"git ls-files -z '*.rs' | xargs -0 wc -l\" });\n\
 if (!r.ok || r.truncated) throw new Error(\"wc failed or was cut: \" + r.text.slice(0, 200));\n\
 const byDir = {};\n\
@@ -44,6 +57,14 @@ return JSON.stringify(byDir);",
 
 /// Builds the description for a run from its callable tools and the limits.
 pub fn render(tools: &[(String, Value)], limits: &config::RunJsConfig) -> String {
+    #[cfg(unix)]
+    let survey = "To cover many files (a count, a survey), do not read them one by one: run one shell command that counts or extracts (git ls-files -z | xargs -0 wc -l, grep -c, awk) and aggregate its output here.";
+    #[cfg(windows)]
+    let survey = format!(
+        "Use isolated cmd.exe builtins such as dir or type. Use relative paths in the private project snapshot. {} For an allowed directory or a thread attachment directory, set cwd to its absolute path. Only that subtree and temporary per-job files will be available. Use findstr, sort and fc with literal arguments. Run a project executable with an explicit relative path like ./bin/check.exe, exact case and literal arguments. Child processes are blocked. Pipe project program, dir, type, echo or utility output through up to three findstr, sort or rg filters, for example dir /b | findstr /i txt | sort. Other external programs and network access are unavailable inside tools.shell. {}",
+        crate::tools::shell::EDITS,
+        crate::tools::shell::SEARCH
+    );
     let seconds = limits.default_timeout_ms.div_ceil(1000);
     format!(
         "{BASE_DESCRIPTION}\n\
@@ -54,7 +75,7 @@ if the program would only return one long shell command's output, call shell dir
 - Tool results stay out of your context unless you print or return them: print only the lines or numbers you need, never whole files or long command output.\n\
 - `tools.<name>(args)` returns Promise<{{ok, text, truncated, next, detail}}>; run independent calls with Promise.all. \
 A failed call resolves with ok=false and the message in text: check `.ok`. `readText(path)` returns a whole file.\n\
-- To cover many files (a count, a survey), do not read them one by one: run one shell command that counts or extracts (git ls-files -z | xargs -0 wc -l, grep -c, awk) and aggregate its output here. \
+- {survey} \
 Shell output is returned whole up to 1 MiB per command, NUL bytes included; check `.ok` and `.truncated` before parsing it.\n\
 - Edits go through tools.edit / tools.write so they show as diffs. The text of edit and write is a one-line summary (`edited <path> (+N −M)`): \
 check `.ok` instead of printing it. The full diff is in `detail.diff`; git_diff's text is a per-file summary and its diff is in `detail.diff` too.\n\
@@ -117,7 +138,17 @@ mod tests {
         assert!(text.contains(EXAMPLES[0]));
         assert!(text.contains(EXAMPLES[1]));
         assert!(text.contains(EXAMPLES[2]));
+        #[cfg(unix)]
         assert!(SHELL_HINT.contains("perl -i -pe") && SHELL_HINT.contains("`awk`"));
+        #[cfg(windows)]
+        assert!(
+            SHELL_HINT.contains("run_js")
+                && text.contains("dir /b")
+                && text.contains("fd -e rs | rg tests -")
+                && text.contains("git ls-files | rg src - | sort")
+                && !text.contains("git ls-files -z")
+        );
+        #[cfg(unix)]
         assert!(SHELL_HINT.contains("cat > script.py <<EOF"));
         assert!(text.contains("whole up to 1 MiB per command"));
         assert!(text.contains("JS heap"));

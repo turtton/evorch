@@ -236,17 +236,6 @@ pub(super) fn binding_changed() -> AdminFailure {
     )
 }
 
-pub(crate) fn ledger_changed() -> AdminFailure {
-    classified(
-        workbench_protocol::errors::WorkbenchError::new(
-            ErrorCode::Conflict,
-            "restart ledger observation changed; inspect again",
-            RetryAdvice::AfterResync,
-        ),
-        RestartRefusalReason::ObservationChanged,
-    )
-}
-
 /// Root/thread identities are retained in the compared values, independent
 /// of the SQLite writer's process-local observation stamp.
 fn first_changed_ledger<'a>(
@@ -300,13 +289,6 @@ fn ledger_change_error(thread: &str, run: Option<RunId>) -> AdminFailure {
 pub(crate) struct LedgerRefusal {
     pub(crate) failure: AdminFailure,
     pub(crate) cause: Option<crate::restart::PreparationCause>,
-}
-
-pub(crate) fn ledger_keys(expected: &RecipeLedgers) -> RecipeLedgerKeys {
-    expected
-        .iter()
-        .map(|(thread, ledger)| (thread.clone(), ledger.inspected_root))
-        .collect()
 }
 
 /// Without a prior observation, only check threads with an unfinished child;

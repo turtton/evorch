@@ -17,6 +17,62 @@ use sandbox::{BoundaryRegion, SandboxBoundary};
 
 use crate::ToolError;
 
+#[cfg(unix)]
+pub(crate) type DirectoryHandle = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub(crate) type DirectoryHandle = std::fs::File;
+
+/// Only for calls where the executor supplied no file boundary. Once the
+/// executor has selected a target its pinned handle must be used instead.
+pub(crate) fn open_unrestricted(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        // Do not block on a FIFO before checking its type.
+        Ok(open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        windows_security::identity(&file)?;
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod listing {
+    use super::DirectoryHandle;
+    use sandbox::pinned::{ChildKind, stat_child};
+    use std::ffi::OsStr;
+
+    #[derive(PartialEq, Eq)]
+    pub(crate) enum FileType {
+        Directory,
+        RegularFile,
+        Unknown,
+    }
+
+    pub(crate) fn entry_type(directory: &DirectoryHandle, name: &str) -> Option<FileType> {
+        match stat_child(directory, OsStr::new(name)).ok()?.kind {
+            ChildKind::Directory => Some(FileType::Directory),
+            ChildKind::File => Some(FileType::RegularFile),
+            _ => None,
+        }
+    }
+}
+
 /// A path of a patch, whether the selection is of its entry, and the selection.
 pub(crate) type PatchSelection = (PathBuf, bool, TargetSelection);
 pub(crate) type LiveFileBoundary = Arc<RwLock<Option<SandboxBoundary>>>;
@@ -260,7 +316,7 @@ pub(crate) fn before_commit() {
 /// test observer as [`open_selected`].
 pub(crate) fn open_pass_through_selected(
     selection: &TargetSelection,
-) -> std::io::Result<std::os::fd::OwnedFd> {
+) -> std::io::Result<DirectoryHandle> {
     #[cfg(test)]
     {
         selection.open_pass_through_observed(&mut |reached| hook::fire(reached))

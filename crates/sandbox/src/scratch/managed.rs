@@ -7,52 +7,24 @@ use rustix::{
     },
     io::Errno,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::ffi::{OsStrExt, OsStringExt},
+        unix::ffi::OsStringExt,
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
-pub(super) const MARKER: &str = ".evorch-scratch.json";
-// A PATH_MAX-sized Unix path can use four JSON bytes per non-UTF-8 byte.
-pub(super) const LIMIT: u64 = 32 * 1024;
-pub(super) const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(super) use super::marker::*;
 pub(super) const FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
-    Fixed,
-    Ephemeral,
-    Standalone,
-    /// `/var/tmp/evo-attachments-<uid>-<sha256 of owner>`, reclaimed with its owner.
-    Attachments,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Format {
-    version: u8,
-    kind: Kind,
-    owner: Option<Vec<u8>>,
-}
 impl Format {
-    pub(super) fn new(kind: Kind, owner: Option<&Path>) -> Self {
-        Self {
-            version: 1,
-            kind,
-            owner: owner.map(|p| p.as_os_str().as_bytes().to_vec()),
-        }
-    }
     /// Publish the marker in one step, so a reader never sees a partial or empty one.
     /// An existing marker is never replaced ([`io::ErrorKind::AlreadyExists`]).
     pub(super) fn write(&self, fd: impl AsFd) -> io::Result<()> {
@@ -130,6 +102,13 @@ pub(crate) struct Lease {
     fd: OwnedFd,
 }
 impl Lease {
+    pub(super) fn mark(&self, _path: &Path, format: &Format) -> io::Result<()> {
+        match format.kind {
+            Kind::Fixed | Kind::Attachments => format.ensure(self.fd()).map(drop),
+            Kind::Ephemeral | Kind::Standalone => format.write(self.fd()),
+        }
+    }
+
     /// Shared lock on the directory: the collector only deletes a root it can lock exclusively.
     pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         let fd = open(path, FLAGS, Mode::empty())?;
@@ -149,12 +128,6 @@ impl Lease {
     pub(crate) fn fd(&self) -> &OwnedFd {
         &self.fd
     }
-}
-pub(super) fn owner_digest(owner: &[u8]) -> String {
-    Sha256::digest(owner)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 fn read(fd: &OwnedFd) -> io::Result<(Stat, Vec<u8>, Format, SystemTime)> {
     let file = openat(

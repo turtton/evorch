@@ -73,7 +73,8 @@ pub fn default_skill_dirs_with_user_config(
     repo_root: Option<&Path>,
     user_config: Option<&Path>,
 ) -> Vec<(SkillScope, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     default_skill_dirs_from(repo_root, user_config, home.as_deref())
 }
 
@@ -936,7 +937,7 @@ mod tests {
                 let root = tempdir().unwrap();
                 let link = root.path().join(relative_link);
                 fs::create_dir_all(link.parent().unwrap()).unwrap();
-                std::os::unix::fs::symlink(&target, &link).unwrap();
+                test_support::files::symlink_existing(&target, &link).unwrap();
                 let followed = root.path().join(&linked_dir).join("SKILL.md");
                 assert!(followed.is_file(), "{}: the link resolves", link.display());
 

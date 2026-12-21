@@ -3,10 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use sandbox::owned::{OwnedCommand, OwnedSession};
+#[cfg(not(windows))]
+use sandbox::owned::OwnedCommand;
+use sandbox::owned::OwnedSession;
 use sandbox::{ChildKind, SpawnLedger};
 
 mod benchmark;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::validate_entry as validate_benchmark_entry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotId(String);
@@ -38,6 +44,8 @@ pub struct SnapshotStore {
     root: PathBuf,
     git_dir: PathBuf,
     ledger: Option<SpawnLedger>,
+    #[cfg(windows)]
+    windows: windows::PinnedPaths,
 }
 
 impl SnapshotStore {
@@ -52,6 +60,15 @@ impl SnapshotStore {
     /// # Errors
     /// As [`open`](Self::open), or the fence is closed.
     pub fn open_owned(
+        root: &Path,
+        directory: &Path,
+        ledger: Option<SpawnLedger>,
+    ) -> Result<Self, SnapshotError> {
+        Self::open_platform(root, directory, ledger)
+    }
+
+    #[cfg(not(windows))]
+    fn open_platform(
         root: &Path,
         directory: &Path,
         ledger: Option<SpawnLedger>,
@@ -133,22 +150,39 @@ impl SnapshotStore {
         input: Option<&[u8]>,
         benchmark: bool,
     ) -> Result<Output, SnapshotError> {
-        let mut command = OwnedCommand::new("git");
+        let admission =
+            SpawnLedger::admit_optional(self.ledger.as_ref()).map_err(std::io::Error::from)?;
+        self.git_admitted(admission, arguments, input, benchmark)
+    }
+
+    fn git_admitted(
+        &self,
+        admission: sandbox::Admission<'_>,
+        arguments: &[&str],
+        input: Option<&[u8]>,
+        benchmark: bool,
+    ) -> Result<Output, SnapshotError> {
+        #[cfg(not(windows))]
+        let (mut command, work_tree) = {
+            let mut git = OwnedCommand::new("git");
+            git.current_dir(&self.root);
+            (git, Some(&self.root))
+        };
+        #[cfg(windows)]
+        let (mut command, work_tree) = self
+            .windows
+            .command(&self.git_dir, arguments.first() == Some(&"init"))?;
         // Inherited GIT_INDEX_FILE/GIT_COMMON_DIR must never redirect writes to user metadata.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
+        command.remove_inherited_git_environment();
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("--git-dir")
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .current_dir(&self.root);
+            .arg(&self.git_dir);
+        if let Some(work_tree) = work_tree {
+            command.arg("--work-tree").arg(work_tree);
+        }
+        command.args(["-c", "core.hooksPath=/dev/null"]);
         if benchmark {
             command.env("GIT_ATTR_NOSYSTEM", "1").args([
                 "-c",
@@ -162,13 +196,14 @@ impl SnapshotStore {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = OwnedSession::spawn_owned(
-            self.ledger.as_ref(),
+        let child = OwnedSession::spawn_in(
+            &admission,
             ChildKind::Other,
             Some("snapshot-git"),
             &mut command,
-        )?
-        .output(input)?;
+        )?;
+        drop(admission);
+        let output = child.output(input)?;
         if output.status.success() {
             Ok(output)
         } else {

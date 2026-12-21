@@ -697,17 +697,24 @@ async fn linking_a_second_pull_request_leaves_the_agents_wire_prefix_and_cache_u
     }
 }
 
+#[cfg(unix)]
 #[path = "support/merge_gh.rs"]
 mod merge_gh;
 
+#[cfg(unix)]
 const MERGE_SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+#[cfg(unix)]
 const MERGE_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+#[cfg(unix)]
 const MERGE_REQUEST: &str = "Merge the pull request once its checks pass.";
+#[cfg(unix)]
 const SHELL_REVIEW: &str = "Review one shell sandbox permission request";
+#[cfg(unix)]
 const VERDICT: &str =
     r#"{"approve":true,"reason":"verified","risk_level":"low","scope_match":"full"}"#;
 
 /// What one run that views, checks and merges pull request 12 sent to the provider.
+#[cfg(unix)]
 struct MergeRun {
     /// The agent's own requests, in order.
     agent: Vec<Value>,
@@ -720,6 +727,7 @@ struct MergeRun {
 /// One run of an agent that calls view, checks and merge (all reviewed automatically) against
 /// the input-derived mock provider, where the view reports `viewed` as the head. Both runs of a
 /// test use the same `project`, so everything but that head is the same.
+#[cfg(unix)]
 async fn merge_run(project: &std::path::Path, viewed: &str) -> MergeRun {
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     const MODEL: &str = "mock-model";
@@ -883,6 +891,7 @@ async fn merge_run(project: &std::path::Path, viewed: &str) -> MergeRun {
 }
 
 /// The review's user message: the JSON payload the model was asked about.
+#[cfg(unix)]
 fn review_payload(request: &Value) -> Value {
     let text = request["messages"]
         .as_array()
@@ -899,6 +908,7 @@ fn review_payload(request: &Value) -> Value {
 // Then: the agent's requests differ only in the head the view reported, the verified run's
 // prefix only grows and the input-derived mock cache reuses all of it, and the two merge
 // reviews have one instruction and payloads that differ only in `context.run_verification`
+#[cfg(unix)]
 #[tokio::test]
 async fn a_merge_verification_leaves_the_agents_wire_prefix_and_cache_untouched() {
     use mock_openai::cache_contract::{CacheProtocol, assert_append_only};

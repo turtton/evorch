@@ -82,9 +82,10 @@ impl Episode {
     }
 
     /// A session is open again (or for the first time).
-    pub fn recovered(&mut self, now: Instant) {
+    pub fn recovered(&mut self, now: Instant, core_epoch: u64) {
         tracing::info!(
             stage = "session-open",
+            core_epoch,
             since_loss_ms = ?self.since_loss_ms(now),
             losses = self.losses,
             "the session with the core is open"
@@ -175,9 +176,11 @@ mod tests {
             Some(1500),
             "measured from the first loss of the episode"
         );
-        let after = captured(|| episode.recovered(first + Duration::from_secs(9)));
+        let after = captured(|| episode.recovered(first + Duration::from_secs(9), 73));
         assert!(
-            after.contains("since_loss_ms=Some(9000)") && after.contains("losses=2"),
+            after.contains("since_loss_ms=Some(9000)")
+                && after.contains("losses=2")
+                && after.contains("core_epoch=73"),
             "{after}"
         );
         assert_eq!(

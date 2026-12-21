@@ -116,9 +116,29 @@ impl LspDiagnostics {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let mut client =
-            client::Connection::spawn(self.sandbox.clone(), self.command.clone(), ledger).await?;
-        let batch = tokio::time::timeout(self.timeout, async {
+            client::Connection::spawn(self.sandbox.clone(), self.command.clone(), ledger, deadline)
+                .await?;
+        let result = self
+            .diagnose(&mut client, args, ctx, uri, file, deadline)
+            .await;
+        if result.is_err() {
+            client.abort().await?;
+        }
+        result
+    }
+
+    async fn diagnose(
+        &self,
+        client: &mut client::Connection,
+        args: Args,
+        ctx: Option<&ToolExecutionContext>,
+        uri: reqwest::Url,
+        file: File,
+        deadline: tokio::time::Instant,
+    ) -> Result<ToolResult, LspError> {
+        let batch = tokio::time::timeout_at(deadline, async {
             let text = read_document(file).await?;
             client.open_document(&uri, &self.language, text).await
         })
@@ -218,6 +238,15 @@ const MAX_BYTES: u64 = 1_048_576;
 fn open_document_file(scope: &FileScope, path: &Path) -> Result<File, LspError> {
     match scope.referent(NAME, path).map_err(LspError::Denied)? {
         Some(selection) => {
+            // The server sees the requested URI. On Windows a redirected
+            // name must not become valid just because resolving the boundary
+            // selected its real target. Still open only the pinned selection.
+            #[cfg(windows)]
+            if !sandbox::windows::local_relative_path(path, &selection.location())
+                .is_some_and(|rest| rest.as_os_str().is_empty())
+            {
+                return Err(LspError::Path);
+            }
             let opened = open_selected(selection)?;
             if opened.kind() != TargetKind::File {
                 return Err(LspError::Path);
@@ -225,13 +254,7 @@ fn open_document_file(scope: &FileScope, path: &Path) -> Result<File, LspError> 
             Ok(opened.into_file())
         }
         None => {
-            // O_NONBLOCK keeps a FIFO from stalling the open before it is judged.
-            let flags = rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NONBLOCK;
-            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
-                .map_err(std::io::Error::from)?;
-            let file = File::from(fd);
+            let file = crate::file_scope::open_unrestricted(path)?;
             if !file.metadata()?.is_file() {
                 return Err(LspError::Path);
             }
@@ -292,14 +315,18 @@ mod document_tests {
     #[test]
     fn only_a_regular_file_is_opened_and_a_fifo_does_not_block() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("pipe");
-        crate::test_fifo::make(&fifo);
-
-        for path in [fifo.as_path(), dir.path()] {
+        let rejected = |path: &std::path::Path| {
             assert!(matches!(
                 open_document_file(&FileScope::Unrestricted, path),
                 Err(LspError::Path)
             ));
+        };
+        rejected(dir.path());
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            crate::test_fifo::make(&fifo);
+            rejected(&fifo);
         }
     }
 }

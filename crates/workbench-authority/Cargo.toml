@@ -21,3 +21,6 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Security","Win32_System_Pipes","Win32_System_Threading"] }

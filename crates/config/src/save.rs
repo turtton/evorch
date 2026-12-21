@@ -1165,6 +1165,18 @@ pub(crate) fn write_document_in_scope(
     checked_text_for_save(path, doc, scope)?.write()
 }
 
+/// Wait for this process's trusted Windows config reads to release their
+/// handles. Call on the blocking writer before the final revision and approval
+/// checks, then release immediately after replacement. Never load a config,
+/// call application code or await anything while holding this guard.
+/// External editors remain subject to the OS file sharing rules.
+#[cfg(windows)]
+pub fn main_file_write_guard() -> std::sync::RwLockWriteGuard<'static, ()> {
+    crate::main_file_identity::MAIN_FILE_IO
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Only this type can write: the checked bytes cannot be rebuilt after validation.
 pub struct ValidatedSave {
     text: String,
@@ -1208,6 +1220,8 @@ impl ValidatedSave {
             #[cfg(unix)]
             temporary.sync_all()?;
             drop(temporary);
+            #[cfg(windows)]
+            let _write = main_file_write_guard();
             std::fs::rename(temporary_path, path)
         })();
         if result.is_err() {

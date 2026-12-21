@@ -1,15 +1,40 @@
 //! The one place that chooses the tool sandbox backend of this platform (ADR 0052).
 //!
-//! Linux uses bubblewrap. Every other platform, macOS included until its Seatbelt backend lands,
+//! Linux uses bubblewrap and Windows uses a Less Privileged AppContainer.
+//! Every other platform, macOS included until its Seatbelt backend lands,
 //! has no backend and fails closed: detection returns [`SandboxError::Unavailable`] without
 //! starting anything, and there is no fallback to running unsandboxed.
 //!
-//! Callers that need the Linux PID namespace (evaluation measurement, benchmarks) keep using
-//! [`crate::BwrapSandbox`] directly; they stay Linux-only.
+//! Benchmark tools additionally require private processes. Evaluation uses
+//! an isolated PID namespace on Linux and the pinned Git worker on Windows.
 
 use std::sync::Arc;
 
+#[cfg(windows)]
+pub use crate::windows::verifier::detect_benchmark_verifier;
+
 use crate::{config::SandboxConfig, error::SandboxError, exec::Sandbox};
+
+/// Benchmark agents cannot opt into network or shared host processes.
+/// The Windows launch also requires a private, canonical directory and
+/// an owner for every Job. Call this probe from a blocking worker.
+pub fn detect_benchmark(
+    root: std::path::PathBuf,
+    ledger: Option<&crate::SpawnLedger>,
+) -> Result<Arc<dyn Sandbox>, SandboxError> {
+    #[cfg(windows)]
+    return crate::windows::verifier::detect_agent(root, ledger);
+    #[cfg(not(windows))]
+    {
+        let config = SandboxConfig::new(root)
+            .isolate_processes()
+            .allow_network(false);
+        match ledger {
+            Some(ledger) => detect_owned(config, ledger),
+            None => detect(config),
+        }
+    }
+}
 
 /// Detect this platform's backend for `config`, probing it without a spawn ledger.
 pub fn detect(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
@@ -17,7 +42,11 @@ pub fn detect(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
     {
         Ok(Arc::new(crate::BwrapSandbox::detect(config)?))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::windows::detect(config, None)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         drop(config);
         Err(unsupported())
@@ -33,14 +62,18 @@ pub fn detect_owned(
     {
         Ok(Arc::new(crate::BwrapSandbox::detect_owned(config, ledger)?))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::windows::detect(config, Some(ledger))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         drop((config, ledger));
         Err(unsupported())
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn unsupported() -> SandboxError {
     SandboxError::Unavailable {
         detail: format!(
@@ -50,7 +83,7 @@ fn unsupported() -> SandboxError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -78,7 +111,7 @@ mod tests {
     // Given: a platform without a backend and a recording bwrap first on PATH / When: detecting,
     // with or without a ledger / Then: it fails closed and no bwrap ran, not even a probe whose
     // result was then discarded.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn platforms_without_a_backend_fail_closed() {
         let fake = crate::fake_bwrap::FakeBwrap::run_isolated(

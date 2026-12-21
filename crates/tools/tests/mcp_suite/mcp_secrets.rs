@@ -30,9 +30,20 @@ impl CredentialStore for MemoryStore {
         Ok(())
     }
 }
+const PROJECT: &str = if cfg!(windows) {
+    r"C:\project"
+} else {
+    "/project"
+};
+const SERVER: &str = if cfg!(windows) {
+    r"C:\bin\server.exe"
+} else {
+    "/bin/server"
+};
+
 fn scope() -> ApprovalScope {
     ApprovalScope {
-        canonical_root: "/project".into(),
+        canonical_root: PROJECT.into(),
         server_id: "server".into(),
     }
 }
@@ -138,7 +149,7 @@ fn namespace_prevents_provider_and_other_project_access_and_allows_rotation() {
         );
     }
     let mut other = scope();
-    other.canonical_root = "/other".into();
+    other.canonical_root = if cfg!(windows) { r"C:\other" } else { "/other" }.into();
     assert_eq!(
         resolver.resolve_classified(&other, &reference, &|_| None),
         Err(SecretUnavailableReason::Missing)
@@ -174,7 +185,9 @@ fn keychain_failure_never_falls_back_to_file() {
     // Injected failures never produce a value, even when an unrelated plaintext
     // credential store contains the exact MCP key. The resolver has no file path.
     let dir = tempdir().unwrap();
-    let file = sandbox::FileCredentialStore::open(dir.path()).unwrap();
+    let file =
+        sandbox::FileCredentialStore::open(dir.path().canonicalize().unwrap().join("credentials"))
+            .unwrap();
     file.set(
         &credential_key(&scope(), "auth"),
         &Secret::from("plaintext-trap".to_owned()),
@@ -232,7 +245,8 @@ fn secrets_absent_from_debug_events_errors_snapshots_and_ledger() {
     let _logging = tracing::subscriber::set_default(subscriber);
     let sentinel = "sentinel-secret-must-not-leak";
     let dir = tempdir().unwrap();
-    let ledger = ApprovalLedger::at_user_config_dir(dir.path().into()).unwrap();
+    let root = dir.path().canonicalize().unwrap().join("user");
+    let ledger = ApprovalLedger::at_user_config_dir(root.clone()).unwrap();
     let source = ValueSource::Template {
         template: env("TOKEN", None),
     };
@@ -258,8 +272,8 @@ fn secrets_absent_from_debug_events_errors_snapshots_and_ledger() {
         scope(),
         SourceRevision::from_sources(None, None),
         &def,
-        Path::new("/bin/server"),
-        Path::new("/project"),
+        Path::new(SERVER),
+        Path::new(PROJECT),
     )
     .unwrap();
     let preview = ledger.preview(&current).unwrap();
@@ -280,9 +294,9 @@ fn secrets_absent_from_debug_events_errors_snapshots_and_ledger() {
         scope: scope(),
         fingerprint: current.fingerprint,
         transport: ResolvedMcpTransport::Stdio {
-            executable: "/bin/server".into(),
+            executable: SERVER.into(),
             args: vec![value.clone()],
-            cwd: "/project".into(),
+            cwd: PROJECT.into(),
             env: BTreeMap::from([("TOKEN".into(), value.clone())]),
         },
         startup_timeout: std::time::Duration::from_secs(10),
@@ -320,7 +334,7 @@ fn secrets_absent_from_debug_events_errors_snapshots_and_ledger() {
         error.detail().to_string(),
         serde_json::to_string(&status).unwrap(),
         encoded,
-        std::fs::read_to_string(dir.path().join("mcp-approvals.json")).unwrap(),
+        std::fs::read_to_string(root.join("mcp-approvals.json")).unwrap(),
     ];
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(!logs.contains(sentinel));

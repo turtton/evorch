@@ -1,5 +1,6 @@
 //! Long-lived process and pipe contracts, without protocol framing.
 
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     process::Command,
@@ -9,7 +10,9 @@ use std::{
 };
 
 use sandbox::owned::OwnedSession;
-use sandbox::{BwrapSandbox, CommandSpec, DirectSandbox, Sandbox, SandboxConfig, SandboxError};
+#[cfg(unix)]
+use sandbox::{BwrapSandbox, SandboxConfig};
+use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError};
 
 fn spec(program: &str, args: &[&str]) -> CommandSpec {
     CommandSpec {
@@ -20,6 +23,7 @@ fn spec(program: &str, args: &[&str]) -> CommandSpec {
     }
 }
 
+#[cfg(unix)]
 fn round_trip(sandbox: &dyn Sandbox, command: CommandSpec) {
     let mut session = OwnedSession::spawn_sandboxed(None, sandbox, command).expect("spawn session");
     let mut stdin = session.take_stdin().expect("stdin");
@@ -45,12 +49,14 @@ fn round_trip(sandbox: &dyn Sandbox, command: CommandSpec) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn echoes_when_cat_receives_a_request() {
     // Given: an explicitly opted-out sandbox, as in existing process tests.
     round_trip(&DirectSandbox::new_unchecked(), spec("cat", &[]));
 }
 
+#[cfg(unix)]
 #[test]
 fn echoes_when_stderr_exceeds_pipe_capacity() {
     // Given: a server emitting 1 MiB of diagnostics before responding.
@@ -60,6 +66,7 @@ fn echoes_when_stderr_exceeds_pipe_capacity() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn reaps_when_dropped_with_stdin_still_owned_by_consumer() {
     // Given: cat cannot exit from stdin EOF because the consumer retains its pipe.
@@ -119,6 +126,7 @@ fn returns_io_error_when_executable_is_missing() {
 }
 
 #[ignore = "bwrap 実行環境が必要"]
+#[cfg(unix)]
 #[test]
 fn echoes_when_cat_runs_inside_bwrap() {
     // Given: the same detected bwrap and workspace fixture as existing isolation tests.

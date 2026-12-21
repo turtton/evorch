@@ -2,28 +2,75 @@
 //! client: GUI/CLI integration belongs to later PRs. The shared crash budget
 //! (`budget`) gates every cold start.
 pub mod budget;
-#[cfg(target_os = "linux")]
+#[path = "handoff_diagnostics.rs"]
+pub mod diagnostics;
+#[cfg(any(target_os = "linux", windows))]
 pub mod handoff;
-#[cfg(unix)]
 pub mod successor;
-#[cfg(unix)]
 pub mod update_paths;
 
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 
 use core_instance::{ConfigIdentity, InstanceError, LaunchGuard, validate_socket};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
-use workbench_client::{ClientConfig, ClientError, TransportError, UnixTransport, WorkbenchClient};
+#[cfg(unix)]
+use workbench_client::UnixTransport;
+use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
+
 use workbench_protocol::{
     handshake::{CoreState, RecommendedAction, RejectReason},
     ids::CoreIdentity,
 };
+
+/// Keep the original handshake error available to callers and diagnostics.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchDetail {
+    Message(String),
+    Client(Box<ClientError>),
+}
+
+impl std::fmt::Display for LaunchDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Client(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LaunchDetail {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            Self::Client(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<String> for LaunchDetail {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for LaunchDetail {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
+impl From<ClientError> for LaunchDetail {
+    fn from(error: ClientError) -> Self {
+        Self::Client(Box::new(error))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
@@ -40,11 +87,12 @@ pub enum LaunchError {
         "the running core cannot be used by this client ({detail}); the running core was NOT stopped. {advice}"
     )]
     Incompatible {
-        detail: String,
+        #[source]
+        detail: LaunchDetail,
         advice: &'static str,
     },
     #[error("core readiness/handshake rejected: {0}")]
-    Readiness(String),
+    Readiness(#[source] LaunchDetail),
     #[error("core exited before ready: {0}")]
     Exited(std::process::ExitStatus),
     #[error("core not ready before diagnostic deadline; no lock was stolen and no core was killed")]
@@ -71,7 +119,9 @@ pub struct CoreBinary(PathBuf);
 impl CoreBinary {
     pub fn sibling() -> io::Result<Self> {
         let current = std::env::current_exe()?;
-        Self::explicit(&current.with_file_name("evorch-core"))
+        Self::explicit(
+            &current.with_file_name(format!("evorch-core{}", std::env::consts::EXE_SUFFIX)),
+        )
     }
     pub fn explicit(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() || fs::symlink_metadata(path)?.file_type().is_symlink() {
@@ -81,28 +131,33 @@ impl CoreBinary {
             ));
         }
         let path = fs::canonicalize(path)?;
-        let m = fs::metadata(&path)?;
-        let uid = rustix::process::geteuid().as_raw();
-        if !m.is_file()
-            || m.mode() & 0o111 == 0
-            || m.mode() & 0o6022 != 0
-            || (m.uid() != uid && m.uid() != 0)
+        #[cfg(windows)]
+        windows_security::validate_executable(&path)?;
+        #[cfg(unix)]
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unsafe core executable",
-            ));
-        }
-        for parent in path.ancestors().skip(1) {
-            let m = fs::metadata(parent)?;
-            // Root-owned sticky /tmp is safe; a writable distribution directory is not.
-            if (m.uid() != uid && m.uid() != 0)
-                || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
+            let m = fs::metadata(&path)?;
+            let uid = rustix::process::geteuid().as_raw();
+            if !m.is_file()
+                || m.mode() & 0o111 == 0
+                || m.mode() & 0o6022 != 0
+                || (m.uid() != uid && m.uid() != 0)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unsafe core executable directory",
+                    "unsafe core executable",
                 ));
+            }
+            for parent in path.ancestors().skip(1) {
+                let m = fs::metadata(parent)?;
+                // Root-owned sticky /tmp is safe; a writable distribution directory is not.
+                if (m.uid() != uid && m.uid() != 0)
+                    || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "unsafe core executable directory",
+                    ));
+                }
             }
         }
         Ok(Self(path))
@@ -174,7 +229,7 @@ impl Launcher {
             diagnostic_after: Duration::from_secs(30),
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     /// Where this launcher connects, for a connect-only wait (a planned restart):
     /// the same configuration and socket, and nothing that can start a core.
     pub fn connect_target(&self) -> handoff::diagnostics::connect::ConnectTarget {
@@ -268,17 +323,16 @@ impl Launcher {
     async fn probe(&self) -> Result<Probe, LaunchError> {
         let candidates = self.candidates()?;
         for (socket, epoch) in candidates {
-            match validate_socket(&socket) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            }
-            let transport = match UnixTransport::connect(&socket).await {
-                Ok(t) => t,
-                Err(TransportError::Disconnected) => continue,
-                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
+            let Some((transport, peer_pid)) =
+                open_endpoint(&socket).await.map_err(|err| match err {
+                    diagnostics::connect::ConnectError::Io(err) => LaunchError::Io(err),
+                    diagnostics::connect::ConnectError::Transport(error) => {
+                        LaunchError::Readiness(ClientError::Transport(error).into())
+                    }
+                })?
+            else {
+                continue;
             };
-            let peer_pid = transport.peer_pid();
             let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
@@ -295,7 +349,7 @@ impl Launcher {
                     ) =>
                 {
                     return Err(LaunchError::Incompatible {
-                        detail: format!("{:?}: {}", r.reason, r.message),
+                        detail: format!("{:?}: {}", r.reason, r.message).into(),
                         advice: match r.recommended_action {
                             RecommendedAction::UpgradeClient => {
                                 "Update this client to the core's version."
@@ -309,11 +363,11 @@ impl Launcher {
                 }
                 Err(e @ ClientError::UnsupportedCapability(_)) => {
                     return Err(LaunchError::Incompatible {
-                        detail: e.to_string(),
+                        detail: e.into(),
                         advice: "Use a client of the same build as the core.",
                     });
                 }
-                Err(e) => return Err(LaunchError::Readiness(e.to_string())),
+                Err(e) => return Err(LaunchError::Readiness(e.into())),
             };
             // Version, identity and required capabilities are checked by the wire
             // client. A saved epoch must also agree with the live hello.
@@ -342,6 +396,18 @@ impl Launcher {
     /// Sockets left by a core that died without dropping its `Instance`.
     /// Only meaningful while the launch guard is held and the lifetime lock is
     /// free: then no live owner can exist.
+    #[cfg(windows)]
+    fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
+        // Named pipes disappear on process death. The discovery record survives
+        // only an unclean exit. Never unlink a path supplied by that record.
+        Ok(self
+            .config
+            .read_record()?
+            .map(|_| self.config.record_path())
+            .into_iter()
+            .collect())
+    }
+    #[cfg(unix)]
     fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
         let mut candidates = vec![self.standard_socket.clone()];
         if let Some(record) = self.config.read_record()?
@@ -391,7 +457,11 @@ impl Launcher {
             .arg(self.config.config_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(if cfg!(windows) {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            });
         command
     }
     /// A core this launcher spawned exited before it was seen ready.
@@ -482,5 +552,77 @@ impl Drop for Reap {
                 let _ = child.wait();
             });
         }
+    }
+}
+
+/// Execute the installed offline helper with the CLI's lifetime on Windows.
+#[cfg(windows)]
+pub fn run_offline_helper(
+    path: &std::path::Path,
+    argv: Vec<String>,
+) -> std::io::Result<std::process::ExitStatus> {
+    windows_security::validate_executable(path)?;
+    let mut command = Command::new(path);
+    command.args(argv);
+    windows_security::job::apply_foreground_policy(&mut command);
+    let mut child = command.spawn()?;
+    let _job = windows_security::job::assign(&child)?;
+    child.wait()
+}
+
+/// Identical endpoint validation and peer identification for cold starts
+/// and connect-only clients. Never acquires a launch guard.
+async fn open_endpoint(
+    socket: &Path,
+) -> Result<
+    Option<(impl workbench_client::Transport, Option<u32>)>,
+    diagnostics::connect::ConnectError,
+> {
+    match validate_socket(socket) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    let transport = match UnixTransport::connect(socket).await {
+        Ok(t) => t,
+        Err(TransportError::Disconnected) => return Ok(None),
+        Err(e) => return Err(diagnostics::connect::ConnectError::Transport(e)),
+    };
+    #[cfg(unix)]
+    let peer_pid = transport.peer_pid();
+    #[cfg(windows)]
+    let (transport, peer_pid) = match core_instance::connect_pipe(socket) {
+        Ok((pipe, pid)) => {
+            let (read, write) = tokio::io::split(pipe);
+            (
+                workbench_client::StreamTransport::new(read, write),
+                Some(pid),
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some((transport, peer_pid)))
+}
+
+#[cfg(test)]
+mod launch_detail_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn readiness_preserves_the_typed_client_cause() {
+        let cause = ClientError::Transport(TransportError::QueueFull);
+        let failure = LaunchError::Readiness(cause.clone().into());
+        assert_eq!(
+            failure
+                .source()
+                .and_then(Error::source)
+                .and_then(|error| error.downcast_ref::<ClientError>()),
+            Some(&cause)
+        );
     }
 }

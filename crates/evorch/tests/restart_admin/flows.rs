@@ -18,7 +18,7 @@ fn never() -> std::future::Pending<()> {
     std::future::pending()
 }
 
-fn operation_reads(core: &FakeCore) -> Vec<String> {
+pub(super) fn operation_reads(core: &FakeCore) -> Vec<String> {
     core.state()
         .seen
         .iter()
@@ -29,6 +29,42 @@ fn operation_reads(core: &FakeCore) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn the_last_status_before_a_lost_reply_allows_only_readback_on_the_successor() {
+    let env = env();
+    let a = core(&env, 7);
+    a.state().on_request = OnRequest::RestartBeforeReply;
+    let run = Run::new();
+    let (code, driven) = both(
+        run.drive(&env, request(true, false), &NONE, never()),
+        async {
+            a.wait_for(|s| {
+                s.seen
+                    .iter()
+                    .any(|x| matches!(x.body, RequestBody::Command(_)))
+            })
+            .await;
+            let op = the_operation(&a);
+            a.stop_admitting();
+            let b = core(&env, 8);
+            b.state().busy_read = Some(Readback::AfterFirstOperation);
+            b.complete_operation(&op, AdminOutcome::Succeeded);
+            (b, op)
+        },
+    )
+    .await;
+    let (b, op) = driven.expect("the scenario completed");
+    assert_eq!(code, 0, "{}", run.err.text());
+    assert!(
+        run.err.text().contains("waiting for its successor"),
+        "{}",
+        run.err.text()
+    );
+    assert_eq!(a.restart_commands().len(), 1);
+    assert!(b.restart_commands().is_empty());
+    assert_eq!(operation_reads(&b), [op]);
 }
 
 #[tokio::test]
@@ -66,8 +102,8 @@ async fn a_lost_ack_is_read_back_by_the_same_operation_id_and_never_resent() {
     let op = the_operation(&core);
     assert_eq!(
         operation_reads(&core),
-        vec![op.clone(), op],
-        "read back by the same id"
+        [op],
+        "one read by the same id is authoritative"
     );
 }
 
@@ -140,6 +176,40 @@ async fn a_planned_restart_is_followed_to_a_new_epoch_from_a_snapshot_not_the_ol
 }
 
 #[tokio::test]
+async fn a_successor_without_the_accepted_operation_stops_the_wait_as_unknown() {
+    let env = env();
+    let a = core(&env, 7);
+    let run = Run::new();
+    let (code, driven) = both(
+        run.drive(&env, request(true, false), &NONE, never()),
+        async {
+            a.wait_for(|s| {
+                s.seen
+                    .iter()
+                    .any(|x| matches!(x.body, RequestBody::Command(_)))
+            })
+            .await;
+            let op = the_operation(&a);
+            a.set_phase(RestartPhase::Finalizing);
+            a.wait_for(|s| s.served_status.contains(&RestartPhase::Finalizing))
+                .await;
+            a.stop_by_ref();
+            (core(&env, 8), op)
+        },
+    )
+    .await;
+    let (b, op) = driven.expect("the scenario completed");
+    assert_eq!(code, 1, "{}", run.err.text());
+    assert!(
+        run.err.text().contains("outcome is unknown"),
+        "{}",
+        run.err.text()
+    );
+    assert_eq!(operation_reads(&b), vec![op]);
+    assert!(b.restart_commands().is_empty());
+}
+
+#[tokio::test]
 async fn a_successor_that_replays_instead_of_snapshotting_is_refused() {
     let env = env();
     let a = core(&env, 7);
@@ -203,7 +273,7 @@ async fn a_lost_connection_without_a_restart_in_progress_is_not_waited_for() {
         "{}",
         run.err.text()
     );
-    assert!(!env.socket.exists(), "no core was started in its place");
+    assert!(env.no_core(), "no core was started in its place");
 }
 
 #[tokio::test]
@@ -223,8 +293,8 @@ async fn with_no_core_running_the_cli_exits_1_and_starts_nothing() {
             run.err.text()
         );
     }
-    assert!(!env.socket.exists());
-    let leftovers: Vec<_> = std::fs::read_dir(env.config.path())
+    assert!(env.no_core());
+    let leftovers: Vec<_> = std::fs::read_dir(env.config_dir())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
@@ -311,7 +381,7 @@ async fn ctrl_c_while_waiting_for_the_successor_exits_130_and_starts_no_core() {
     )
     .await;
     assert_eq!(code, 130);
-    assert!(!env.socket.exists(), "the CLI started nothing");
+    assert!(env.no_core(), "the CLI started nothing");
 }
 
 #[tokio::test(start_paused = true)]
@@ -343,7 +413,7 @@ async fn the_wait_for_the_successor_shows_its_deadline_and_ends_at_120_seconds()
         "{err}"
     );
     assert!(err.contains("not resent"), "{err}");
-    assert!(!env.socket.exists(), "no core was started or killed");
+    assert!(env.no_core(), "no core was started or killed");
 }
 
 #[tokio::test]
@@ -579,14 +649,14 @@ async fn ctrl_c_ends_the_wait_even_while_the_subscription_is_unanswered() {
     )
     .await;
     assert_eq!(code, 130, "{}", run.err.text());
-    assert!(run.err.text().contains("Nothing was cancelled or stopped"));
-    let commands = a.restart_commands();
     assert!(
-        matches!(
-            commands.as_slice(),
-            [RestartCommand::Request(RestartRequest::Planned(_,))]
-        ),
-        "{commands:?}"
+        run.err
+            .text()
+            .contains("before sending the restart request")
+    );
+    assert!(
+        a.restart_commands().is_empty(),
+        "interrupted before the command"
     );
 }
 
@@ -659,4 +729,22 @@ async fn once_the_successor_is_ready_the_30_second_window_is_shown_and_enforced(
     );
     assert!(err.contains("not rebuilt within 30 seconds"), "{err}");
     assert!(b.restart_commands().is_empty(), "nothing was resent");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn late_shutdown_of_the_previous_generation_keeps_the_new_pipe_owner() {
+    let env = env();
+    let previous = core(&env, 7);
+    previous.stop_admitting();
+    let successor = core(&env, 8);
+    previous.stop_by_ref();
+    let run = Run::new();
+    let code = run.drive(&env, AdminCommand::Status, &NONE, never()).await;
+    assert_eq!(code, 0, "{}", run.err.text());
+    assert!(previous.state().served_status.is_empty());
+    assert_eq!(successor.state().served_status.len(), 1);
+    assert!(!env.no_core());
+    successor.stop();
+    assert!(env.no_core());
 }

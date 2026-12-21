@@ -1,4 +1,4 @@
-//! The connection actor itself (`serve`), run against a fake core on a real Unix socket: what
+//! The connection actor itself (`serve`), run against a fake core over the local transport: what
 //! it publishes when the reader already holds several events, and what it sends while a
 //! replacement of the cut on screen is read. Every wait is for a message the core received or
 //! the actor published; the core holds the answers the tests need held.
@@ -21,14 +21,21 @@ use workbench_protocol::{
 const THREAD: &str = "snap-1-p0-i0";
 
 struct World {
-    config: tempfile::TempDir,
-    _sockets: tempfile::TempDir,
+    identity: core_instance::ConfigIdentity,
     socket: std::path::PathBuf,
-    binary: std::path::PathBuf,
-    identity: String,
+    binary: CoreBinary,
+    #[cfg(windows)]
+    endpoint: fake_core::Endpoint,
+    #[cfg(windows)]
+    _pin: std::fs::File,
+    #[cfg(unix)]
+    _sockets: tempfile::TempDir,
+    // Drop directory and executable pins before removing the private tree.
+    _config: tempfile::TempDir,
 }
 
 impl World {
+    #[cfg(unix)]
     fn new() -> Self {
         let config = tempfile::tempdir().unwrap();
         let sockets = tempfile::Builder::new()
@@ -45,16 +52,39 @@ impl World {
         std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        let identity = core_instance::ConfigIdentity::new(config.path())
-            .unwrap()
-            .identity()
-            .to_owned();
         Self {
-            config,
+            identity: core_instance::ConfigIdentity::new(config.path()).unwrap(),
             socket: dir.join("s"),
             _sockets: sockets,
-            binary,
+            binary: CoreBinary::explicit(&binary).unwrap(),
+            _config: config,
+        }
+    }
+
+    #[cfg(windows)]
+    fn new() -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let config = tempfile::tempdir().unwrap();
+        let identity = core_instance::ConfigIdentity::new(&config.path().join("config")).unwrap();
+        let socket = identity.default_socket().unwrap();
+        // The fake is already listening when serve starts. The launcher
+        // needs a validated path but must never start a real executable.
+        let binary = identity.config_dir().join("unused-core.exe");
+        drop(std::fs::File::create_new(&binary).unwrap());
+        const FILE_SHARE_READ: u32 = 1;
+        let pin = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&binary)
+            .unwrap();
+        assert_eq!(pin.metadata().unwrap().len(), 0);
+        Self {
             identity,
+            endpoint: fake_core::Endpoint::new(socket.clone()),
+            socket,
+            binary: CoreBinary::explicit(&binary).unwrap(),
+            _pin: pin,
+            _config: config,
         }
     }
 
@@ -63,7 +93,11 @@ impl World {
         if !capabilities.contains(&Capability::SafeRestart) {
             capabilities.push(Capability::SafeRestart);
         }
-        let core = FakeCore::start_as(&self.socket, 7, capabilities, &self.identity);
+        #[cfg(unix)]
+        let endpoint = self.socket.as_path();
+        #[cfg(windows)]
+        let endpoint = &self.endpoint;
+        let core = FakeCore::start_as(endpoint, 7, capabilities, self.identity.identity());
         {
             let mut state = core.state();
             state.items_per_page = 1;
@@ -83,8 +117,8 @@ impl World {
         );
         client.local_surface = Some(LocalSurface::Desktop);
         Launcher::with_socket(
-            core_instance::ConfigIdentity::new(self.config.path()).unwrap(),
-            CoreBinary::explicit(&self.binary).unwrap(),
+            self.identity.clone(),
+            self.binary.clone(),
             client,
             self.socket.clone(),
         )
@@ -96,12 +130,11 @@ impl World {
 struct Gui {
     shared: Arc<Mutex<Shared>>,
     actions: mpsc::Sender<Action>,
-    actor: tokio::task::JoinHandle<()>,
     told: Arc<Mutex<Vec<String>>>,
 }
 
 impl Gui {
-    fn start(launcher: Launcher) -> Self {
+    async fn run(launcher: Launcher, core: FakeCore, scenario: impl AsyncFnOnce(&Gui, &FakeCore)) {
         let told = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Mutex::new(Shared::default()));
         shared
@@ -110,18 +143,34 @@ impl Gui {
             .features
             .install(Box::new(Probe(told.clone())));
         let (actions, rx) = mpsc::channel(32);
-        let actor = tokio::spawn(serve(
+        let mut actor = tokio::task::JoinSet::new();
+        actor.spawn(serve(
             launcher,
             rx,
             shared.clone(),
             egui::Context::default(),
         ));
-        Self {
+        let gui = Self {
             shared,
             actions,
-            actor,
             told,
+        };
+        // Only a watchdog. Each scenario still waits on protocol events.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            scenario(&gui, &core).await;
+            gui.send(Action::Shutdown).await;
+            actor.join_next().await.unwrap().unwrap();
+        })
+        .await;
+        if result.is_err() {
+            actor.shutdown().await;
         }
+        core.stop();
+        assert!(
+            result.is_ok(),
+            "GUI actor timed out in status {}",
+            gui.shared.lock().unwrap().status
+        );
     }
 
     /// Returns once `ready` holds of what the actor published, or of what the features were told.
@@ -140,11 +189,6 @@ impl Gui {
 
     async fn send(&self, action: Action) {
         self.actions.send(action).await.unwrap();
-    }
-
-    async fn close(self) {
-        self.send(Action::Shutdown).await;
-        self.actor.await.unwrap();
     }
 }
 
@@ -220,7 +264,10 @@ fn history_of(thread: &str) -> Action {
 async fn what_the_reader_holds_while_the_actor_waits_is_published_once_by_the_actor() {
     let world = World::new();
     let core = world.core();
-    let gui = Gui::start(world.launcher());
+    Gui::run(world.launcher(), core, held_events).await;
+}
+
+async fn held_events(gui: &Gui, core: &FakeCore) {
     gui.until(|s, _| s.connected).await;
     let base = gui.shared.lock().unwrap().cache.cursor().unwrap();
 
@@ -271,8 +318,6 @@ async fn what_the_reader_holds_while_the_actor_waits_is_published_once_by_the_ac
     );
     assert_eq!(stops(&core.state(), THREAD), 1, "the stop is sent once");
     assert_eq!(core.state().subscribes.len(), 1, "nothing was read again");
-    gui.close().await;
-    core.stop();
 }
 
 // Given: a replacement of the cut on screen whose last page the core holds back
@@ -286,7 +331,10 @@ async fn nothing_that_changes_state_leaves_between_the_last_page_and_the_new_cut
     let world = World::new();
     let core = world.core();
     core.state().snapshot_continuations = 1;
-    let gui = Gui::start(world.launcher());
+    Gui::run(world.launcher(), core, stale_actions).await;
+}
+
+async fn stale_actions(gui: &Gui, core: &FakeCore) {
     gui.until(|s, _| s.connected && s.cache.threads.contains_key("snap-1-p1-i0"))
         .await;
 
@@ -362,8 +410,6 @@ async fn nothing_that_changes_state_leaves_between_the_last_page_and_the_new_cut
             "the upload that was refused is not left uploading"
         );
     }
-    gui.close().await;
-    core.stop();
 }
 
 fn targets_query(tag: u64) -> Action {
@@ -403,7 +449,10 @@ async fn feature_reads_that_reach_the_actor_during_a_replacement_are_sent_once_a
     let world = World::new();
     let core = world.core();
     core.state().snapshot_continuations = 1;
-    let gui = Gui::start(world.launcher());
+    Gui::run(world.launcher(), core, pending_reads).await;
+}
+
+async fn pending_reads(gui: &Gui, core: &FakeCore) {
     gui.until(|s, _| s.connected && s.cache.threads.contains_key("snap-1-p1-i0"))
         .await;
 
@@ -454,8 +503,6 @@ async fn feature_reads_that_reach_the_actor_during_a_replacement_are_sent_once_a
         ["reply 91 read", "reply 92 read", "reply 93 read"],
         "answered as reads, in the order they were made"
     );
-    gui.close().await;
-    core.stop();
 }
 
 fn history_invalidated(thread: &str) -> UiEvent {
@@ -532,7 +579,10 @@ fn rows_of(shared: &Shared, thread: &str) -> Vec<(u64, String)> {
 async fn a_renumbered_history_is_read_again_without_resubscribing() {
     let world = World::new();
     let core = world.core();
-    let gui = Gui::start(world.launcher());
+    Gui::run(world.launcher(), core, renumbered_history).await;
+}
+
+async fn renumbered_history(gui: &Gui, core: &FakeCore) {
     gui.until(|s, _| s.connected).await;
     gui.send(history_of(THREAD)).await;
     gui.until(|s, _| !rows_of(s, THREAD).is_empty()).await;
@@ -582,8 +632,6 @@ async fn a_renumbered_history_is_read_again_without_resubscribing() {
     }
     assert!(!gui.shared.lock().unwrap().syncing());
     assert_eq!(*gui.told.lock().unwrap(), ["B"]);
-    gui.close().await;
-    core.stop();
 }
 
 // Given: the actor waiting for the answer of a thread's first read, the core having sent a
@@ -595,7 +643,10 @@ async fn a_renumbered_history_is_read_again_without_resubscribing() {
 async fn a_row_after_the_notice_survives_the_read_it_asks_for() {
     let world = World::new();
     let core = world.core();
-    let gui = Gui::start(world.launcher());
+    Gui::run(world.launcher(), core, following_row).await;
+}
+
+async fn following_row(gui: &Gui, core: &FakeCore) {
     gui.until(|s, _| s.connected).await;
 
     core.state().park_history = true;
@@ -619,6 +670,4 @@ async fn a_row_after_the_notice_survives_the_read_it_asks_for() {
     core.wait_for(|s| history_reads(s) == 3).await;
     assert_eq!(core.state().subscribes.len(), 1);
     assert!(!gui.shared.lock().unwrap().syncing());
-    gui.close().await;
-    core.stop();
 }

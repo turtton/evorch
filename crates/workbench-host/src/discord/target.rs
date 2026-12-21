@@ -241,7 +241,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(root.path(), &link).unwrap();
+        test_support::files::symlink_dir(root.path(), &link).unwrap();
         write(
             &dir.path().join("config.toml"),
             &binding(&link, "mine", "2", "my-bot"),

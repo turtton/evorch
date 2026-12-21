@@ -112,14 +112,27 @@ impl GitReader {
         arguments: &[&str],
         limit: usize,
     ) -> Result<GitOutput, GitReadError> {
-        let deadline = self.deadline;
-        let mut command = OwnedCommand::new("git");
-        // Inherited GIT_DIR/GIT_INDEX_FILE must not point the read at another repository.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
+        #[cfg(not(windows))]
+        {
+            let mut command = OwnedCommand::new("git");
+            command.current_dir(dir);
+            self.read(command, arguments, limit)
         }
+        #[cfg(windows)]
+        windows::run(self, dir, arguments, limit)
+    }
+
+    fn read(
+        &self,
+        mut command: OwnedCommand,
+        arguments: &[&str],
+        limit: usize,
+    ) -> Result<GitOutput, GitReadError> {
+        let deadline = self.deadline;
+        // Inherited GIT_DIR/GIT_INDEX_FILE must not point the read at another repository.
+        command.remove_inherited_git_environment();
+        #[cfg(windows)]
+        command.env("GIT_ALLOW_PROTOCOL", "");
         // The user's global config stays readable so its core.excludesFile still
         // hides ignored files; everything that could write, prompt, fetch or run
         // user programs is turned off.
@@ -139,16 +152,22 @@ impl GitReader {
                 "diff.autoRefreshIndex=false",
             ])
             .args(arguments)
-            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(path) = &self.global_config {
             command.env("GIT_CONFIG_GLOBAL", path);
         }
+        if Instant::now() >= deadline {
+            return Err(GitReadError::TimedOut);
+        }
         // The session kills the command's whole group and reaps it when dropped,
         // so a timeout leaves neither the command nor a helper of it behind.
-        let mut child = OwnedSession::spawn_owned(
+        #[cfg(windows)]
+        let spawn = OwnedSession::spawn_single_owned;
+        #[cfg(not(windows))]
+        let spawn = OwnedSession::spawn_owned;
+        let mut child = spawn(
             self.ledger.as_ref(),
             ChildKind::Other,
             Some("git-read"),
@@ -223,6 +242,9 @@ impl GitReader {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,7 +256,7 @@ mod tests {
     #[test]
     fn a_read_registers_its_git_and_the_ledger_sees_it_reaped() {
         let ledger = SpawnLedger::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_support::files::long_tempdir().unwrap();
 
         let output = reader(&ledger)
             .run(directory.path(), &["--version"], 4096)
@@ -249,11 +271,134 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_capture_needs_no_git_on_path_and_rejects_included_filters() {
+        use crate::thread_start::{CAPTURE_DEADLINE, capture, tests::git};
+        use std::fs;
+        use storage::thread_start::{NotReplayableReason, ThreadStartCapture};
+        const CHILD: &str = "EVORCH_TEST_CAPTURE_GIT";
+        if let Some(project) = std::env::var_os(CHILD) {
+            let project = PathBuf::from(project);
+            let start = Instant::now();
+            let ledger = SpawnLedger::new();
+            let capture = || {
+                capture(
+                    &project,
+                    Instant::now() + CAPTURE_DEADLINE,
+                    Some(ledger.clone()),
+                )
+            };
+            let snapshot = match capture() {
+                ThreadStartCapture::Replayable(state) => state,
+                other => panic!("System32-only capture: {other:?}"),
+            };
+            eprintln!("Native thread capture took {:?}", start.elapsed());
+            assert_eq!(snapshot.repo_prefix, "作業/");
+            assert_eq!(
+                snapshot.head_commit,
+                std::env::var("EVORCH_TEST_HEAD").unwrap()
+            );
+            assert!(String::from_utf8_lossy(&snapshot.diff).contains("+after"));
+            assert_eq!(snapshot.untracked.len(), 1);
+            assert_eq!(snapshot.untracked[0].path, "作業/extra.txt");
+            let root = project.parent().unwrap();
+            let status = || {
+                reader(&ledger).run(
+                    root,
+                    &["status", "--porcelain=v1", "--untracked-files=all"],
+                    STDERR_LIMIT,
+                )
+            };
+            let expected = status().unwrap().stdout;
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let global = home.join(".gitconfig");
+            let existing = fs::read_to_string(&global).unwrap();
+            fs::write(&global, format!("{existing}\n[filter \"lfs\"]\nclean=git-lfs clean -- %f\nprocess=git-lfs filter-process\nrequired=true\n")).unwrap();
+            let start = Instant::now();
+            let with_lfs = match capture() {
+                ThreadStartCapture::Replayable(state) => state,
+                other => panic!("unused global filter: {other:?}"),
+            };
+            eprintln!(
+                "Native thread capture with globally configured LFS took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(with_lfs.diff, snapshot.diff);
+            assert_eq!(with_lfs.untracked, snapshot.untracked);
+            assert_eq!(expected, status().unwrap().stdout);
+            fs::write(root.join(".gitattributes"), "*.txt filter=test\n").unwrap();
+            let config = root.join(".git/config");
+            let clean = fs::read_to_string(&config).unwrap();
+            fs::write(&config, format!("{clean}\n[include]\npath=extra-filters\n")).unwrap();
+            for key in ["clean", "process"] {
+                fs::write(
+                    root.join(".git/extra-filters"),
+                    format!("[filter \"test\"]\n{key}=echo unexpected > marker\n"),
+                )
+                .unwrap();
+                assert!(matches!(
+                    capture(),
+                    ThreadStartCapture::NotReplayable(NotReplayableReason::CaptureFailed)
+                ));
+                assert!(status().is_err());
+                assert!(!root.join("marker").exists());
+                assert_eq!(fs::read(project.join("tracked.txt")).unwrap(), b"after!\n");
+            }
+            let stats = ledger.child_stats();
+            assert_eq!(stats.reaped, stats.registered);
+            assert_eq!(stats.unconfirmed, 0);
+            return;
+        }
+        let dir = test_support::files::long_tempdir().unwrap();
+        let directory = windows_security::installation::Directory::pin(dir.path()).unwrap();
+        let home = directory.dos_path().unwrap();
+        let repo = home.join("repository");
+        let sub = repo.join("作業");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("tracked.txt"), "before\n").unwrap();
+        git(&repo, &["init", "--template="]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "initial"]);
+        let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+        // Keep the size unchanged so status must really compare content
+        // instead of deciding from the stat data that this path is dirty.
+        fs::write(sub.join("tracked.txt"), "after!\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(sub.join("tracked.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_675_026_054))
+            .unwrap();
+        fs::write(sub.join("extra.txt"), "extra").unwrap();
+        fs::write(sub.join("omit.tmp"), "ignored").unwrap();
+        fs::write(home.join("excludes"), "*.tmp\n").unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\nexcludesFile = ~/excludes\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, sub.canonicalize().unwrap())
+            .env("HOME", home)
+            .env("EVORCH_TEST_HEAD", head.trim())
+            .env("PATH", windows_security::system_directory().unwrap())
+            .arg("native_capture_needs_no_git_on_path_and_rejects_included_filters")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+
     #[test]
     fn a_closed_fence_starts_no_git() {
         let ledger = SpawnLedger::new();
         ledger.close_fence();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_support::files::long_tempdir().unwrap();
 
         let error = reader(&ledger)
             .run(directory.path(), &["--version"], 4096)

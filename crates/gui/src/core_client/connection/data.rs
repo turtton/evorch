@@ -209,7 +209,10 @@ async fn receive(
     source: DataSource,
 ) -> Result<(), DataClientError> {
     let epoch = client.server_hello().instance_epoch.0;
+    #[cfg(unix)]
     let channel = DataChannel::connect(endpoint).await?;
+    #[cfg(windows)]
+    let channel = DataChannel::from_stream(core_instance::connect_pipe(&endpoint)?.0).await?;
     match source {
         DataSource::AgentFrames {
             scope,

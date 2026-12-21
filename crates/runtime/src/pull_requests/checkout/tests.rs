@@ -7,9 +7,28 @@ const AUTHOR: [&str; 4] = ["-c", "user.name=t", "-c", "user.email=t@example.com"
 
 /// Git for building fixtures: no global or system configuration.
 fn git(dir: &Path, arguments: &[&str]) -> String {
+    #[cfg(windows)]
+    let installation = windows_security::installation::MachineGit::pin().unwrap();
+    #[cfg(windows)]
+    let mut command = Command::new(installation.path());
+    #[cfg(windows)]
+    let pinned = windows_security::installation::Directory::pin(dir).unwrap();
+    #[cfg(windows)]
+    let dir = pinned.dos_path().unwrap();
+    #[cfg(not(windows))]
     let mut command = Command::new("git");
+    #[cfg(not(windows))]
+    let args = arguments;
+    #[cfg(windows)]
+    let args = arguments
+        .iter()
+        .map(|arg| arg.strip_prefix(r"\\?\").unwrap_or(arg));
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
             command.env_remove(name);
         }
     }
@@ -17,7 +36,7 @@ fn git(dir: &Path, arguments: &[&str]) -> String {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(AUTHOR)
-        .args(arguments)
+        .args(args)
         .current_dir(dir)
         .output()
         .unwrap();
@@ -36,8 +55,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let global_config = dir.path().join("global-config");
+        let dir = test_support::files::long_tempdir().unwrap();
+        #[cfg(not(windows))]
+        let parent = dir.path();
+        // Git for Windows exits 128 before discovering the checkout if
+        // GIT_CONFIG_GLOBAL contains the verbatim drive prefix.
+        #[cfg(windows)]
+        let pin = windows_security::installation::Directory::pin(dir.path()).unwrap();
+        #[cfg(windows)]
+        let parent = pin.dos_path().unwrap();
+        let global_config = parent.join("global-config");
         std::fs::write(&global_config, "").unwrap();
         Self { dir, global_config }
     }
@@ -89,6 +116,25 @@ fn missing(resolution: &CheckoutResolution) -> CheckoutMiss {
 }
 
 const ORIGIN: &str = "https://github.com/turtton/evorch.git";
+
+#[cfg(windows)]
+#[test]
+fn windows_git_reads_the_selected_checkout_with_the_isolated_config() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo("project 日本語", "feat/x", ORIGIN);
+    let output = fixture
+        .reader()
+        .run(&repo, &["rev-parse", "--show-toplevel"], SMALL_LIMIT)
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(path.trim_end()).canonicalize().unwrap(), repo);
+}
 
 // Given: a checkout of the head branch / When: resolved / Then: its HEAD commit
 #[test]
@@ -248,7 +294,7 @@ fn a_checkout_reached_in_several_ways_is_one_candidate() {
     let repo = f.repo("project", "feat/x", ORIGIN);
     std::fs::create_dir(repo.join("sub")).unwrap();
     let link = f.path("link-to-project");
-    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    test_support::files::symlink_dir(&repo, &link).unwrap();
 
     let checkout = found(f.resolve(
         &[&repo, &repo, &link, &repo.join("sub"), &repo.join("sub/..")],
@@ -265,7 +311,7 @@ fn a_checkout_reached_in_several_ways_is_one_candidate() {
 fn worktrees_are_found_only_inside_the_given_directories() {
     let f = Fixture::new();
     let repo = f.repo("project", "main", ORIGIN);
-    let inside = repo.join(".worktrees/inside");
+    let inside = repo.join(".worktrees").join("inside 日本語");
     let outside = f.path("outside-worktree");
     git(
         &repo,
@@ -605,7 +651,7 @@ fn a_directory_that_is_not_certainly_the_one_the_call_ran_in_starts_no_git() {
     let (repo, worktree) = f.project_with_worktree();
     let elsewhere = f.repo("elsewhere", "feat/x", ORIGIN);
     let link = f.path("link-to-worktree");
-    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    test_support::files::symlink_dir(&worktree, &link).unwrap();
     std::fs::create_dir_all(worktree.join("sub")).unwrap();
     let dotdot = worktree.join("sub/..");
     let gone = worktree.join("gone");
@@ -633,4 +679,70 @@ fn a_detached_checkout_of_a_call_is_not_named() {
     git(&worktree, &["checkout", "--quiet", "--detach"]);
     let (resolution, _) = f.resolve_call(&[&repo], &worktree, Some("turtton/evorch"), "feat/x");
     assert_eq!(missing(&resolution), CheckoutMiss::Detached);
+}
+
+#[test]
+fn worktree_records_keep_unicode_and_whitespace_independent_of_git_quoting() {
+    let input = "worktree C:/repo/子 work\0HEAD 01\0branch refs/heads/main\0\0worktree C:/bare\0bare\0\0worktree C:/gone\0prunable broken path\0\0";
+    assert_eq!(worktrees(input).unwrap(), ["C:/repo/子 work"]);
+    for invalid in [
+        "",
+        "worktree path\0HEAD 01\0",
+        "worktree \0\0",
+        "worktree one\0worktree two\0\0",
+    ] {
+        assert!(worktrees(invalid).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_checkout_observation_holds_the_selected_path_and_rejects_unrelated_roots() {
+    let f = Fixture::new();
+    let root = f.repo("作業", "main", ORIGIN);
+    let moved = f.path("after");
+    let inner = root.join("child");
+    std::fs::create_dir(&inner).unwrap();
+    let mut paths = Observation::default();
+    let query = paths
+        .authorized(&inner, std::slice::from_ref(&root))
+        .unwrap();
+    let other = f.path("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    assert!(paths.top(&query, &other).is_err());
+    assert_eq!(paths.linked(&query, &root).unwrap(), None);
+    assert_eq!(paths.linked(&query, &other).unwrap(), None);
+    for invalid in [
+        r"\\server\share\repo",
+        r"\\?\UNC\server\share",
+        r"\\.\device",
+        r"C:\repo:meta",
+        r"C:\tmp\..\repo",
+        r"\root-relative",
+        r"C:relative",
+        r"C:\REPO~1",
+    ] {
+        let path = Path::new(invalid);
+        assert!(paths.top(&query, path).is_err());
+        assert!(paths.linked(&query, path).is_err());
+        assert!(
+            paths
+                .authorized(path, std::slice::from_ref(&root))
+                .is_none()
+        );
+    }
+    let result = resolve_observed(
+        &mut paths,
+        &f.reader(),
+        std::slice::from_ref(&inner),
+        Some("turtton/evorch"),
+        "main",
+        &|_, _| {
+            assert!(std::fs::rename(&root, &moved).is_err());
+        },
+    );
+    assert_eq!(found(result).path, root);
+    assert!(std::fs::rename(&root, &moved).is_err());
+    drop(paths);
+    std::fs::rename(root, moved).unwrap();
 }

@@ -7,6 +7,9 @@
 //! that straddles the raw limit, and that cancelling the call ends the child. Every wait is for
 //! an event (a message on a pipe, the end of a stream), never for a duration.
 
+// The fake gh process is a POSIX script synchronized through FIFOs.
+#![cfg(unix)]
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

@@ -27,13 +27,14 @@ pub struct HostBackend {
     connections: Arc<workbench_host::connections::ConnectionHooks>,
     hello: ServerHello,
     closing: AtomicBool,
+    restarting: std::sync::OnceLock<InstanceEpoch>,
     unix_clients: AtomicU32,
     web_enabled: AtomicBool,
     management_advertised: AtomicBool,
     web_clients: Mutex<Option<workbench_web::ActivityObserver>>,
     web_deliveries: workbench_web::RestartTasks,
     endpoint: endpoint::Endpoint,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     update: std::sync::OnceLock<Arc<crate::restart::public::UpdateService>>,
     #[cfg(test)]
     pub(crate) blocking_hooks: Mutex<crate::blocking::testing::Hooks>,
@@ -98,13 +99,14 @@ impl HostBackend {
             status_reader,
             connections,
             closing: AtomicBool::new(false),
+            restarting: Default::default(),
             unix_clients: AtomicU32::new(0),
             web_enabled: AtomicBool::new(false),
             management_advertised: AtomicBool::new(false),
             web_clients: Mutex::new(None),
             web_deliveries: Default::default(),
             endpoint: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             update: Default::default(),
             #[cfg(test)]
             blocking_hooks: Default::default(),
@@ -127,9 +129,26 @@ impl HostBackend {
             },
         }
     }
+    /// A plain shutdown, a cold startup fence and a planned handoff all close
+    /// admission. Only the armed handoff can announce a successor to clients.
+    pub(crate) fn mark_restarting(&self, identity: &str, epoch: u64) -> std::io::Result<()> {
+        if self.identity() != identity || self.instance_epoch() != epoch {
+            return Err(std::io::Error::other(
+                "restart drain belongs to another core/epoch",
+            ));
+        }
+        self.restarting
+            .set(InstanceEpoch(epoch))
+            .map_err(|_| std::io::Error::other("restart drain already started"))
+    }
+
+    pub(crate) fn restarting_epoch(&self) -> Option<InstanceEpoch> {
+        self.restarting.get().copied()
+    }
+
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             if let Some(update) = self.update.get() {
                 update.cancel();
@@ -138,17 +157,17 @@ impl HostBackend {
         self.endpoint.stop();
     }
     /// Registered once by the restart composition; absent where restart is not installed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn install_update(&self, service: Arc<crate::restart::public::UpdateService>) {
         let _ = self.update.set(service);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn with_cold_startup_fence(self) -> Self {
         self.closing.store(true, Ordering::SeqCst);
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn finish_cold_startup(&self) {
         self.closing.store(false, Ordering::SeqCst);
     }
@@ -525,7 +544,7 @@ impl HostBackend {
         body: &RequestBody,
         context: &IngressContext,
     ) -> Option<Result<ReplyPayload, WorkbenchError>> {
-        #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+        #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_imports))]
         use workbench_protocol::{
             commands::{Command, CommandReply, CommandResult},
             namespaces::lifecycle::{
@@ -543,7 +562,7 @@ impl HostBackend {
             }
             _ => return None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let Some(update) = self.update.get() else {
                 return Some(Err(error(
@@ -565,12 +584,12 @@ impl HostBackend {
                 }),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (command, context);
             Some(Err(error(
                 ErrorCode::UnsupportedCapability,
-                "update requires Linux",
+                "update requires Linux or Windows",
             )))
         }
     }
@@ -675,7 +694,7 @@ impl WorkbenchBackend for HostBackend {
     async fn server_hello(&self, context: &IngressContext) -> Result<ServerHello, WorkbenchError> {
         let mut hello = self.hello();
         if !context.authority().is_verified_local() {
-            hello.capabilities.retain(|c| c.name() != "safe_restart.v1");
+            hello.capabilities.retain(|c| *c != Capability::SafeRestart);
         }
         Ok(hello)
     }

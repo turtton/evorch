@@ -1,7 +1,6 @@
 //! [`Grep`] ツールの統合テスト。
 //!
-//! すべて境界付き executor（ファイル境界あり）経由で実行する。境界なしの直接
-//! 呼び出しは末尾のテストだけが確認する。
+//! Exercise the bounded executor and direct calls, including output limits.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +13,7 @@ use tools::{Grep, Tool, ToolError, ToolExecutionContext, ToolExecutor, ToolResul
 
 /// Output lines carry the hit's path, so a long `TMPDIR` (as in `nix develop`)
 /// reaches the byte cap before the 200-line cap these fixtures exercise.
+#[cfg(unix)]
 fn short_tempdir() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let root = dir.path().canonicalize().expect("canonical");
@@ -90,15 +90,20 @@ async fn grep_rejects_invalid_utf8_after_cap() {
 #[tokio::test]
 async fn grep_sorts_paths_without_reordering_line_numbers() {
     let (_dir, root) = tempdir();
-    write(&root, "a:1", "hit\n");
+    #[cfg(unix)]
+    let other = "a:1";
+    #[cfg(windows)]
+    let other = "a-1";
+    write(&root, other, "hit\n");
     write(&root, "a", "hit\n".repeat(12));
     let mut expected = (1..=12)
         .map(|n| format!("{}/a:{n}:hit", root.display()))
         .collect::<Vec<_>>();
-    expected.push(format!("{}/a:1:1:hit", root.display()));
+    expected.push(format!("{}/{other}:1:hit", root.display()));
     assert_eq!(content(&root, "hit", &root).await, expected.join("\n"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn grep_escapes_newlines_in_file_names() {
     let (_dir, root) = tempdir();
@@ -113,6 +118,7 @@ async fn grep_escapes_newlines_in_file_names() {
     assert_eq!(output.lines().count(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn grep_sorts_escaped_paths_for_output() {
     let (_dir, root) = tempdir();
@@ -144,12 +150,35 @@ async fn grep_respects_gitignore() {
     );
 }
 
+// The bounded executor resolves arguments to absolute names. On Windows
+// the user temp path alone can exhaust the byte budget before 200 lines.
+// Give the same search code a short relative display name in a direct
+// call without changing the process-wide cwd.
+#[cfg(windows)]
+fn short_tempdir() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = PathBuf::from(dir.path().file_name().unwrap());
+    (dir, root)
+}
+
+#[cfg(windows)]
+async fn short_content(_: &Path, pattern: &str, path: impl AsRef<Path>) -> String {
+    Grep::default()
+        .execute(serde_json::json!({"pattern":pattern,"path":path.as_ref()}))
+        .await
+        .unwrap()
+        .content
+}
+
+#[cfg(unix)]
+use self::content as short_content;
+
 // Given: far more hits than the cap / When: searching / Then: output stays bounded.
 #[tokio::test]
 async fn grep_many_matches_are_bounded() {
     let (_dir, root) = short_tempdir();
     write(&root, "a", "hit\n".repeat(100_000));
-    let output = content(&root, "hit", &root).await;
+    let output = short_content(&root, "hit", &root).await;
     assert_eq!(output.lines().count(), 200);
     assert!(output.len() <= 8192);
     assert!(output.contains("[truncated:"));
@@ -160,7 +189,7 @@ async fn grep_many_matches_are_bounded() {
 async fn grep_output_truncates_over_max_lines() {
     let (_dir, root) = short_tempdir();
     write(&root, "a", "hit\n".repeat(201));
-    let output = content(&root, "hit", root.join("a")).await;
+    let output = short_content(&root, "hit", root.join("a")).await;
     assert_eq!(output.lines().count(), 200);
     assert!(output.ends_with("[truncated: 2 more lines]"));
 }
@@ -315,7 +344,7 @@ async fn a_parent_gitignore_inside_the_region_applies_to_a_subdirectory_search()
     write(&root, "top.txt", "needle\n");
     assert_eq!(
         content(&root, "needle", root.join("sub")).await,
-        hits(&root, &["sub/b.txt"])
+        hits(&root.join("sub"), &["b.txt"])
     );
 }
 
@@ -494,7 +523,7 @@ async fn matches_and_line_numbers_are_exact_across_chunk_boundaries() {
     let text = rows(4000);
     assert!(text.len() > 3 * (64 << 10));
     write(&root, "rows.txt", &text);
-    let path = root.join("rows.txt");
+    let path = PathBuf::from(format!("{}/rows.txt", root.display()));
     let pattern = r"^row \d+ x{96}$";
     let regex = regex::Regex::new(pattern).unwrap();
     let reference = text
@@ -505,8 +534,8 @@ async fn matches_and_line_numbers_are_exact_across_chunk_boundaries() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(reference.lines().count() > 30 && reference.len() < 8000);
-    assert_eq!(content(&root, pattern, &path).await, reference);
-    assert_eq!(content(&root, pattern, &root).await, reference);
+    assert_eq!(short_content(&root, pattern, &path).await, reference);
+    assert_eq!(short_content(&root, pattern, &root).await, reference);
 }
 
 // Given: a hit straddling the first read boundary and a last line without a newline / When: searching / Then: both are found with exact numbers.
@@ -522,15 +551,15 @@ async fn a_final_line_without_newline_and_a_boundary_hit_are_found() {
     text.push_str("needle-at-boundary\n");
     text.push_str("tail needle");
     write(&root, "f", &text);
-    let path = root.join("f");
+    let path = PathBuf::from(format!("{}/f", root.display()));
     let expected = format!(
         "{0}:{1}:needle-at-boundary\n{0}:{2}:tail needle",
         path.display(),
         lines + 1,
         lines + 2
     );
-    assert_eq!(content(&root, "needle", &path).await, expected);
-    assert_eq!(content(&root, "needle", &root).await, expected);
+    assert_eq!(short_content(&root, "needle", &path).await, expected);
+    assert_eq!(short_content(&root, "needle", &root).await, expected);
 }
 
 // Given: one line of several MiB with a hit, then a short hit / When: searching / Then: the long line counts as a hit too long to show.
@@ -588,6 +617,7 @@ async fn a_long_line_that_is_not_utf8_follows_the_same_rules() {
 }
 
 // Given: links inside the searched tree / When: walking / Then: none is followed or reported.
+#[cfg(unix)]
 #[tokio::test]
 async fn links_found_while_walking_are_not_followed() {
     let (_dir, root) = tempdir();
@@ -599,6 +629,79 @@ async fn links_found_while_walking_are_not_followed() {
     assert_eq!(
         content(&root, "needle", &root).await,
         hits(&root, &["real.txt"])
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn grep_skips_windows_junctions() {
+    let (_dir, root) = tempdir();
+    let project = root.join("project");
+    let outside = root.join("outside");
+    write(&project, "visible", "needle\n");
+    write(&outside, "secret", "needle private\n");
+    let parent = windows_security::installation::Directory::pin(&root).unwrap();
+    let status = std::process::Command::new(
+        windows_security::system_directory()
+            .unwrap()
+            .join("cmd.exe"),
+    )
+    .current_dir(parent.dos_path().unwrap())
+    .args(["/d", "/c", "mklink", "/j", r"project\alias", "outside"])
+    .status()
+    .unwrap();
+    assert!(status.success());
+
+    assert_eq!(
+        fs::read(project.join("alias/secret")).unwrap(),
+        b"needle private\n"
+    );
+    let recorded = Arc::new(executor(&project));
+    recorded.set_workspace_boundary(project.clone()).unwrap();
+    for base in [project.clone(), parent.dos_path().unwrap().join("project")] {
+        let target = base.join("alias").join("missing");
+        assert!(matches!(
+            recorded.validate_call(
+                ToolExecutionContext::default(),
+                "write".into(),
+                "outside".into(),
+                serde_json::json!({"path":target,"content":"blocked"})
+            ),
+            Err(ToolError::ExecutionDenied { .. })
+        ));
+        assert!(!outside.join("missing").exists());
+    }
+    assert_eq!(
+        content(&project, "needle", &project).await,
+        hits(&project, &["visible"])
+    );
+    assert_eq!(
+        fs::read(outside.join("secret")).unwrap(),
+        b"needle private\n"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn grep_refuses_multiply_linked_files_by_name_and_in_a_walk() {
+    let (_dir, root) = tempdir();
+    let project = root.join("project");
+    let outside = root.join("outside");
+    write(&project, "visible", "needle\n");
+    write(&outside, "secret", "needle private\n");
+    fs::hard_link(outside.join("secret"), project.join("link")).unwrap();
+    assert_eq!(
+        content(&project, "needle", &project).await,
+        hits(&project, &["visible"])
+    );
+    assert!(
+        grep(&project, "needle", project.join("link"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(outside.join("secret")).unwrap(),
+        b"needle private\n"
     );
 }
 

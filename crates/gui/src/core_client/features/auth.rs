@@ -1327,6 +1327,8 @@ struct Summary {
     note: Option<&'static str>,
 }
 
+pub(super) const CLAUDE_UNAVAILABLE: &str = "This Core cannot isolate Claude subscription sign-in and restrict its network access. Claude API uses a separate key and billing.";
+
 /// What an Agent SDK provider's slot reads as: why it cannot sign in from here, where it is set
 /// up, or whether its sign-in is there.
 fn sdk_summary(slot: &CredentialSlot, sdk: SdkSlotView) -> Summary {
@@ -1346,7 +1348,7 @@ fn sdk_summary(slot: &CredentialSlot, sdk: SdkSlotView) -> Summary {
             SdkProblem::UnsupportedPlatform => line(
                 Tone::Error,
                 "Claude sign-in is not available on this system",
-                Some("It needs Linux x86_64."),
+                Some(CLAUDE_UNAVAILABLE),
             ),
             SdkProblem::BindingLost => line(
                 Tone::Error,

@@ -39,7 +39,13 @@ impl LoopState {
                     "type": "object", "properties": properties,
                     "required": ["command"], "additionalProperties": false,
                 });
-                tool.description = "Run one synchronous, noninteractive POSIX shell command in the isolated benchmark workspace. Wait for its completion. Use this as the only tool call in its batch. Network access, host access, background jobs and interactive sessions are unavailable.".into();
+                #[cfg(windows)]
+                let dialect = "Windows command (cmd.exe builtins, supported utilities or an explicit relative project executable)";
+                #[cfg(not(windows))]
+                let dialect = "POSIX shell command";
+                tool.description = format!(
+                    "Run one synchronous, noninteractive {dialect} in the isolated benchmark workspace. Wait for its completion. Use this as the only tool call in its batch. Network access, host access, background jobs and interactive sessions are unavailable."
+                );
             } else if matches!(
                 tool.name.as_str(),
                 "read" | "grep" | "code_symbols" | "write" | "edit"

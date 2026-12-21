@@ -6,6 +6,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -233,10 +234,17 @@ fn a_failed_save_sends_no_hint() {
             .lock()
             .unwrap(),
     );
-    std::fs::set_permissions(&f.config, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let writable = std::fs::File::create(f.config.join("probe")).is_ok();
+    #[cfg(windows)]
+    let _held = test_support::files::prevent_replace(&f.config.join("sidebar.json"));
+    #[cfg(unix)]
+    let writable = {
+        std::fs::set_permissions(&f.config, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::File::create(f.config.join("probe")).is_ok()
+    };
     let result = f.archive_with("root", true, &family);
+    #[cfg(unix)]
     std::fs::set_permissions(&f.config, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
     if writable {
         // Running with privileges that ignore permissions: nothing to assert.
         return;
@@ -262,7 +270,7 @@ fn busy_attachments_refuse_the_archive_before_any_hint() {
 
 #[test]
 fn scratch_hints_survive_a_failed_attachment_removal() {
-    use rustix::fs::OFlags;
+    use sandbox::attachments::OFlags;
     use std::io::Write;
     let f = fixture(true);
     let root = f.area_attachment_root();
@@ -272,10 +280,13 @@ fn scratch_hints_survive_a_failed_attachment_removal() {
         .unwrap()
         .write_all(b"old")
         .unwrap();
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let directory = files.path().to_owned();
+    drop(files);
+    let blocked = test_support::files::prevent_removal(&directory, "old.txt");
     let result = f.archive("root", true);
-    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    if std::fs::read_dir(files.path()).is_ok_and(|mut entries| entries.next().is_none()) {
+    drop(blocked);
+    #[cfg(unix)]
+    if std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
         // Running with privileges that ignore permissions: removal succeeded.
         return;
     }

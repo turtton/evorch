@@ -6,9 +6,7 @@
 //! `http` and `https` addresses go to the desktop; any other link is plain text.
 //! Every caller that opens a URL externally goes through this module.
 
-use std::path::Path;
-
-use super::file_viewer::resolve_file_link;
+use super::file_viewer::is_file_link;
 
 /// Whether `url` is an `http` or `https` address the desktop may open.
 pub fn is_web_url(url: &str) -> bool {
@@ -23,16 +21,10 @@ pub fn is_web_url(url: &str) -> bool {
         })
 }
 
-/// A link to a local file: a path, relative or absolute, or a `file:` URL of this
-/// machine. These go to the embedded viewer, never to the desktop.
-fn is_local_link(url: &str) -> bool {
-    resolve_file_link(url, Some(Path::new("/"))).is_some()
-}
-
 /// Whether a markdown link to `destination` is drawn as a link. Anything else, a
 /// `mailto:`, a custom scheme or a bare `#fragment`, is plain text.
 pub fn is_clickable_link(destination: &str) -> bool {
-    is_web_url(destination) || is_local_link(destination)
+    is_web_url(destination) || is_file_link(destination)
 }
 
 /// Drops every `OpenUrl` command emitted since output command `from` that is not a web
@@ -72,7 +64,7 @@ pub fn retain_openable(ctx: &egui::Context, from: usize) {
             index += 1;
             !(eligible
                 && matches!(command, egui::OutputCommand::OpenUrl(open)
-                    if !is_web_url(&open.url) && !is_local_link(&open.url)))
+                    if !is_web_url(&open.url) && !is_file_link(&open.url)))
         });
     });
 }
@@ -80,6 +72,17 @@ pub fn retain_openable(ctx: &egui::Context, from: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOCAL: &str = if cfg!(windows) {
+        "C:/docs/file.txt"
+    } else {
+        "/etc/hosts"
+    };
+    const LOCAL_URL: &str = if cfg!(windows) {
+        "file:///C:/docs/file.txt"
+    } else {
+        "file:///etc/hosts"
+    };
 
     // Given: addresses with web and non-web schemes
     // When: each is checked
@@ -124,8 +127,8 @@ mod tests {
             "https://example.com",
             "src/main.rs#L3",
             "src/main.rs:3",
-            "/etc/hosts",
-            "file:///etc/hosts",
+            LOCAL,
+            LOCAL_URL,
         ] {
             assert!(is_clickable_link(url), "{url}");
         }
@@ -152,7 +155,7 @@ mod tests {
         let from = ctx.output(|output| output.commands.len());
         for url in [
             "https://example.com",
-            "file:///etc/hosts",
+            LOCAL_URL,
             "src/main.rs#L3",
             "file://otherhost/etc/hosts",
             "mailto:me@example.com",
@@ -178,7 +181,7 @@ mod tests {
             [
                 "mailto:early@example.com",
                 "https://example.com",
-                "file:///etc/hosts",
+                LOCAL_URL,
                 "src/main.rs#L3"
             ]
         );

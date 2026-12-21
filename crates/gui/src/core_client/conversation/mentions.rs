@@ -198,7 +198,10 @@ mod tests {
         work.refresh(&ctx, true);
         work.wait();
 
-        let notes = format!("@{}/notes.md", shared.path().display());
+        let notes = format!(
+            "@{}/notes.md",
+            crate::composer_input::mentions::slash_path(shared.path().to_str().unwrap())
+        );
         assert!(labels(&work, "@").contains(&"@README.md".to_owned()));
         assert_eq!(labels(&work, "@notes.md"), [notes]);
     }

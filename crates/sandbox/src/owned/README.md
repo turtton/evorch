@@ -15,13 +15,16 @@ without a ledger):
 - `OwnedSession::spawn_sandboxed(ledger, sandbox, spec)` (piped stdio,
   `ChildKind::SandboxSession`, never a direct-exec fallback) and
   `OwnedSession::spawn_owned(ledger, kind, label, command)` are the typed helpers.
-- LSP (`tools/src/lsp/client.rs`), js-worker owner (`run_js/worker.rs`), the
-  `MinimalSandbox` library listing (`minimal.rs`), the bwrap probe (`bwrap.rs`)
-  and the comment-checker (`post_edit.rs`, started with
-  `OwnedChild::spawn_blocking`, B2b-ii).
-- Closed stdio choices: the listing and the probe pass `/dev/null` as stdin; every
-  other migrated caller pipes all three streams, so none depends on an inherited
-  closed descriptor.
+- LSP, video and the comment checker use `ProcessSpec` and `PipeChild`.
+  Linux starts their pipe sessions through the same controlled guard as
+  other owned children. Windows uses a verified AppContainer and Job.
+- The js-worker owner (`run_js/worker.rs`), the `MinimalSandbox` library
+  listing (`minimal.rs`) and the bwrap probe (`bwrap.rs`) use the owned
+  process APIs directly.
+- The listing, bwrap and video capability probes start with closed or
+  null stdin. A video decoder or format probe receives a seekable file
+  that the read tool already authorized. The other sessions pipe all
+  three streams.
 - A caller that has no bound bundle (a test binary, an example) must be given one
   with `scripts/guard-cargo.sh`; a test that clears its child's environment has to
   pass `EVORCH_PROCESS_GUARD_BUNDLE` through.

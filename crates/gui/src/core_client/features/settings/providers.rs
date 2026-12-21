@@ -193,6 +193,12 @@ impl SettingsFeature {
             None
         };
         let state = self.classify_provider(snapshot, self.form.as_ref(), previous);
+        if state.unsupported(self.form.as_ref()) {
+            self.login_after_save = None;
+            if let Some(form) = self.form.as_mut() {
+                form.signed_in = None;
+            }
+        }
         if self
             .provider_decision(&state, Operation::InvalidateFetch, self.form.as_ref())
             .allowed()
@@ -317,7 +323,14 @@ impl SettingsFeature {
                             FormKind::Cursor,
                             FormKind::Kimi,
                         ] {
-                            if add_item(ui, kind) {
+                            if !state.offers(kind) {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(kind.menu_title())
+                                        .right_text("Unavailable on this Core"),
+                                )
+                                .on_disabled_hover_text(auth_controller::CLAUDE_UNAVAILABLE);
+                            } else if add_item(ui, kind) {
                                 action = Some(ProviderAction::Add(kind));
                                 ui.close();
                             }
@@ -614,7 +627,8 @@ impl SettingsFeature {
         let name_locked = name_locked_for.is_some_and(|view| self.auth.login_of(&view.name));
         // A provider on the Agent SDK has no keychain account to name: its card is all there is.
         let hide_account = form.kind.draft_sign_in().is_some()
-            && (form.original.is_none()
+            && (!state.offers(form.kind)
+                || form.original.is_none()
                 || name_locked_for.is_some_and(|view| self.auth.is_sdk_profile(&view.name)));
         if connection_first {
             ui.label(section("CONNECTION"));
@@ -625,7 +639,13 @@ impl SettingsFeature {
         }
         ui.label(section("ACCOUNT"));
         let profile = name_locked_for;
-        if typed_key && form.is_typed_key() {
+        if !state.offers(form.kind) {
+            ui.label(if state.list.is_some() {
+                auth_controller::CLAUDE_UNAVAILABLE
+            } else {
+                "Checking subscription availability…"
+            });
+        } else if typed_key && form.is_typed_key() {
             soft_frame(palette().SURFACE_RAISED)
                 .stroke(egui::Stroke::new(1.0, palette().BORDER))
                 .show(ui, |ui| {
@@ -937,6 +957,11 @@ impl SettingsFeature {
         };
         let snapshot = self.snapshot.clone();
         let state = self.provider_state(snapshot.as_ref());
+        if let ProviderAction::Add(kind) = &action
+            && !state.offers(*kind)
+        {
+            return;
+        }
         let decision = self.provider_decision(&state, op, self.form.as_ref());
         match decision {
             Decision::Deny | Decision::DeferGone => return,
@@ -1210,10 +1235,19 @@ impl SettingsFeature {
     /// the form learns which sign-in it holds, and the models that sign-in found are asked for
     /// the first time it is seen to have worked.
     pub(super) fn sync_draft_sign_in(&mut self, ctx: &mut FeatureContext<'_>) {
+        let state = self.provider_state(self.snapshot.as_ref());
+        if state.list.is_none()
+            && self
+                .form
+                .as_ref()
+                .is_some_and(|form| form.kind == FormKind::ClaudeSubscription)
+        {
+            return;
+        }
         let open = self
             .form
             .as_ref()
-            .filter(|form| form.kind.draft_sign_in().is_some())
+            .filter(|form| form.kind.draft_sign_in().is_some() && state.offers(form.kind))
             .map(|form| (form.serial, form.original.is_none() && !form.saved));
         self.auth.reconcile_draft(ctx, open);
         let Some((serial, true)) = open else {

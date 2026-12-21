@@ -5,6 +5,18 @@ use sandbox::DirectSandbox;
 use serde_json::json;
 use tools::{Permissions, Tool, ToolError, ToolExecutionContext, ToolExecutor, ToolResult};
 
+fn workspace(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    #[cfg(unix)]
+    let parent = dir.path();
+    #[cfg(windows)]
+    let pinned =
+        windows_security::installation::Directory::pin(&dir.path().canonicalize().unwrap())
+            .unwrap();
+    #[cfg(windows)]
+    let parent = pinned.dos_path().unwrap();
+    parent.join("workspace")
+}
+
 fn context() -> ToolExecutionContext {
     ToolExecutionContext {
         run_id: "candidate".into(),
@@ -17,7 +29,7 @@ fn context() -> ToolExecutionContext {
 #[tokio::test]
 async fn recorded_workspace_allows_local_reads_and_writes_but_denies_future_evidence() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("workspace");
+    let root = workspace(&dir);
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("input.txt"), "checkpoint input").unwrap();
     let future = dir.path().join("baseline.json");
@@ -34,6 +46,59 @@ async fn recorded_workspace_allows_local_reads_and_writes_but_denies_future_evid
         .await
         .unwrap();
     assert!(read.content.contains("checkpoint input"));
+    #[cfg(windows)]
+    {
+        let verbatim = root.canonicalize().unwrap();
+        assert_ne!(verbatim, root);
+        for (i, base) in [&root, &verbatim].into_iter().enumerate() {
+            let read = executor
+                .validate_call(
+                    context(),
+                    "read".into(),
+                    "prepared-read".into(),
+                    json!({"path":base.join("input.txt")}),
+                )
+                .unwrap()
+                .scope_approved()
+                .execute()
+                .await
+                .unwrap();
+            assert!(read.content.contains("checkpoint input"));
+            let new = format!("prepared-{i}.txt");
+            executor
+                .validate_call(
+                    context(),
+                    "write".into(),
+                    "prepared-write".into(),
+                    json!({"path":base.join(&new),"content":"local"}),
+                )
+                .unwrap()
+                .scope_approved()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(root.join(new)).unwrap(), b"local");
+        }
+        let sibling = dir.path().join("workspace-other");
+        std::fs::create_dir(&sibling).unwrap();
+        for path in [
+            sibling.join("new"),
+            dir.path().join("WORKSP~1").join("new"),
+            std::path::PathBuf::from(r"C:input.txt"),
+            std::path::PathBuf::from(r"\input.txt"),
+            std::path::PathBuf::from(r"sub\../input.txt"),
+        ] {
+            assert!(matches!(
+                executor.validate_call(
+                    context(),
+                    "write".into(),
+                    "bad".into(),
+                    json!({"path":path, "content":"blocked"})
+                ),
+                Err(ToolError::ExecutionDenied { .. })
+            ));
+        }
+    }
     executor
         .execute(
             &context(),
@@ -87,25 +152,28 @@ async fn recorded_workspace_allows_local_reads_and_writes_but_denies_future_evid
     ));
     assert!(!dir.path().join("new.txt").exists());
 
-    // A trial-created FIFO must be rejected before a host-side blocking read.
-    let pipe = root.join("blocking-pipe");
-    make_fifo(&pipe);
-    assert!(matches!(
-        executor.validate_call(
-            context(),
-            "read".into(),
-            "pipe".into(),
-            json!({"path":pipe})
-        ),
-        Err(ToolError::ExecutionDenied { .. })
-    ));
+    #[cfg(unix)]
+    {
+        // A trial-created FIFO must be rejected before a host-side blocking read.
+        let pipe = root.join("blocking-pipe");
+        make_fifo(&pipe);
+        assert!(matches!(
+            executor.validate_call(
+                context(),
+                "read".into(),
+                "pipe".into(),
+                json!({"path":pipe})
+            ),
+            Err(ToolError::ExecutionDenied { .. })
+        ));
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn symlinks_cannot_expose_evaluation_artifacts_and_prepared_calls_are_rechecked() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("workspace");
+    let root = workspace(&dir);
     std::fs::create_dir(&root).unwrap();
     let input = root.join("input.txt");
     let future = dir.path().join("baseline.json");
@@ -166,7 +234,7 @@ async fn ordinary_executor_retains_its_existing_path_policy() {
 #[tokio::test]
 async fn fresh_large_outputs_publish_trial_local_artifacts_that_remain_readable() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("workspace");
+    let root = workspace(&dir);
     std::fs::create_dir(&root).unwrap();
     let mut executor = ToolExecutor::with_standard_tools_in(
         Arc::new(EventBus::new(16)),
@@ -182,7 +250,10 @@ async fn fresh_large_outputs_publish_trial_local_artifacts_that_remain_readable(
     let path = result.detail.as_ref().unwrap()["output_artifact"]["path"]
         .as_str()
         .unwrap();
-    assert!(std::path::Path::new(path).starts_with(root.join(".benchmark-tool-output")));
+    assert!(
+        std::path::Path::new(path)
+            .starts_with(root.canonicalize().unwrap().join(".benchmark-tool-output"))
+    );
     assert!(result.content.contains(path));
     let read = executor
         .execute(
@@ -224,6 +295,7 @@ impl Tool for LargeOutput {
 }
 
 /// `rustix::fs::mknodat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+#[cfg(unix)]
 fn make_fifo(path: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();

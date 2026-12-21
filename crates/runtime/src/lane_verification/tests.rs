@@ -193,7 +193,9 @@ impl Fixture {
             model.clone(),
         )
         .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
-        runtime.set_project_root(dir.path().to_owned()).unwrap();
+        runtime
+            .set_project_root(dir.path().canonicalize().unwrap())
+            .unwrap();
         let lead = runtime
             .delegate_chat(
                 "lead",
@@ -787,8 +789,8 @@ async fn pr_requirement_is_explicit_and_lane_never_inherits_parent_pr() {
 }
 #[test]
 fn artifact_paths_are_single_regular_files_inside_allowed_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let dir = test_support::files::long_tempdir().unwrap();
+    let outside = test_support::files::long_tempdir().unwrap();
     let roots = vec![dir.path().to_owned()];
     let file = dir.path().join("one");
     std::fs::write(&file, b"data").unwrap();
@@ -1364,7 +1366,13 @@ async fn untargeted_lead_input_preserves_evidence_but_lane_input_reopens_current
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    #[cfg(windows)]
+    let installation = windows_security::installation::MachineGit::pin().unwrap();
+    #[cfg(windows)]
+    let command = installation.path();
+    #[cfg(not(windows))]
+    let command = "git";
+    let out = std::process::Command::new(command)
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1405,7 +1413,7 @@ fn commit_fixture(f: &Fixture) -> (String, String) {
     let lane = f.storage.handle().lane(&f.lane.lane_id).unwrap().unwrap();
     let mut brief = lane.brief;
     brief.workspace.branch = Some("feature".into());
-    brief.workspace.worktree = Some(dir.to_string_lossy().into());
+    brief.workspace.worktree = Some(dir.canonicalize().unwrap().to_string_lossy().into());
     f.storage
         .handle()
         .revise_lane_brief(&lane.lane_id, lane.brief_revision, brief, 3)

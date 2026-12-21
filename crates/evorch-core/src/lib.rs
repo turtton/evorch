@@ -7,13 +7,13 @@ pub mod connect_stdio;
 pub(crate) mod connection_log;
 pub mod federation;
 pub mod federation_admin;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod handoff_description;
 pub mod instance;
 pub mod lifecycle;
 pub mod logging;
 pub mod malloc_trim;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod planned_bootstrap;
 pub mod restart;
 #[cfg(all(test, target_os = "linux"))]

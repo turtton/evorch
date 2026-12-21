@@ -30,3 +30,5 @@ pub mod theme;
 pub mod ui_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window;
+#[cfg(windows)]
+mod windows_path;

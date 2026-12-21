@@ -11,7 +11,44 @@ use crate::offline::{DISABLE_WEBRTC_SWITCH, WEBRTC_GLOBALS, browser_switches};
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const UI_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(unix)]
 pub const HELPER_NAME: &str = "evorch-cef-helper";
+
+// CEF requires the same sandbox bootstrap executable for browser and child
+// processes on Windows. The pointer belongs to the bootstrap and stays valid
+// only during its RunConsoleMain callback on this thread.
+#[cfg(windows)]
+thread_local! {
+    static SANDBOX: std::cell::Cell<*mut u8> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Dispatch Chromium subprocesses before parsing the renderer's own arguments.
+///
+/// # Safety
+/// `sandbox` must be the Windows sandbox info passed by the matching CEF
+/// bootstrap. Its lifetime must cover this whole call.
+#[cfg(windows)]
+pub unsafe fn windows_main(sandbox: *mut u8, renderer: impl FnOnce() -> u8) -> i32 {
+    if sandbox.is_null() {
+        return 2;
+    }
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+    let mut app = subprocess_app();
+    let code = execute_process(Some(args.as_main_args()), Some(&mut app), sandbox);
+    if code != -1 {
+        return code;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SANDBOX.set(std::ptr::null_mut());
+        }
+    }
+    let _reset = Reset;
+    SANDBOX.set(sandbox);
+    i32::from(renderer())
+}
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -25,9 +62,13 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Offline settings with the helper next to the current executable.
-    /// `EVORCH_CEF_HELPER`, `EVORCH_CEF_NO_SANDBOX` and `EVORCH_CEF_LOG` override them.
+    /// Offline settings. Unix accepts `EVORCH_CEF_HELPER` and
+    /// `EVORCH_CEF_NO_SANDBOX`. Windows always uses its sandbox bootstrap.
+    /// `EVORCH_CEF_LOG` selects the log file on either platform.
     pub fn offline() -> Self {
+        #[cfg(windows)]
+        let helper_path = std::env::current_exe().unwrap_or_default();
+        #[cfg(unix)]
         let helper_path = std::env::var_os("EVORCH_CEF_HELPER")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -40,7 +81,7 @@ impl RuntimeConfig {
             root_cache_path: std::env::temp_dir()
                 .join(format!("evorch-cef-{}", std::process::id())),
             switches: browser_switches(),
-            no_sandbox: std::env::var_os("EVORCH_CEF_NO_SANDBOX").is_some(),
+            no_sandbox: cfg!(unix) && std::env::var_os("EVORCH_CEF_NO_SANDBOX").is_some(),
             log_file: std::env::var_os("EVORCH_CEF_LOG").map(PathBuf::from),
         }
     }
@@ -63,6 +104,14 @@ pub struct CefRuntime {
 
 impl CefRuntime {
     pub fn initialize(config: RuntimeConfig) -> Result<Self, String> {
+        #[cfg(windows)]
+        let sandbox = SANDBOX.get();
+        #[cfg(windows)]
+        if sandbox.is_null() || config.no_sandbox {
+            return Err("Windows rendering requires the CEF sandbox bootstrap".into());
+        }
+        #[cfg(unix)]
+        let sandbox = std::ptr::null_mut();
         if !config.helper_path.is_file() {
             return Err(format!(
                 "CEF helper not found at {}",
@@ -79,6 +128,7 @@ impl CefRuntime {
             windowless_rendering_enabled: 1,
             multi_threaded_message_loop: 1,
             no_sandbox: config.no_sandbox.into(),
+            #[cfg(unix)]
             browser_subprocess_path: path(&config.helper_path),
             root_cache_path: path(&config.root_cache_path),
             log_file: config.log_file.as_deref().map(path).unwrap_or_default(),
@@ -94,7 +144,7 @@ impl CefRuntime {
             Some(args.as_main_args()),
             Some(&settings),
             Some(&mut app),
-            std::ptr::null_mut(),
+            sandbox,
         ) != 1
         {
             return Err(format!(

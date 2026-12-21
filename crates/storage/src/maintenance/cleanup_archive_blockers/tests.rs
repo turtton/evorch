@@ -758,7 +758,10 @@ fn backups_are_never_overwritten_or_aliased() {
     assert!(wal_name.contains("backup path"), "{wal_name}");
 
     let link = f.dir.path().join("link.db");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&f.db, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&f.db, &link).unwrap();
     assert!(apply_archive_blocker_cleanup(&f.options(&path, &link)).is_err());
     let hard = f.dir.path().join("hard.db");
     fs::hard_link(&f.db, &hard).unwrap();

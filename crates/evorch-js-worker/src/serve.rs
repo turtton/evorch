@@ -6,14 +6,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[cfg(target_os = "wasi")]
+use crate::protocol;
 use async_trait::async_trait;
 use js_engine::{HostCalls, RunOptions};
+use protocol::{HostMessage, JsError, WorkerMessage, read_message, write_message};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
-use tools::tools::run_js::protocol::{
-    HostMessage, JsError, WorkerMessage, read_message, write_message,
-};
+#[cfg(unix)]
+use tools::tools::run_js::protocol;
 
 type Reply = Result<Value, String>;
 

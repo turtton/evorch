@@ -6,7 +6,7 @@
 //! workbench crate and carries no database handle or credential: only opaque
 //! ids, bounded requests and replies, and raw BGRA frames.
 //!
-//! Two Unix-socket channels connect the processes. The *control* channel
+//! Two private full-duplex channels connect the processes. The *control* channel
 //! carries requests, responses and events; the *frame* channel carries raw
 //! frames from the helper and the core's acknowledgements. Keeping them apart
 //! means a large frame in flight never delays a response or a shutdown.
@@ -18,7 +18,7 @@
 //! standard streams: [`stdio_channels`] builds the pair and the matching
 //! `Stdio` values.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 pub mod client;
 pub mod codec;
@@ -41,30 +41,49 @@ pub use server::{
 pub use shared::{FRAME_BUDGET_BYTES, FrameBudget, FramePool, ReceivedFrame};
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+pub use std::os::unix::net::UnixStream as Channel;
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+pub use pipe::Channel;
+
 use std::process::Stdio;
 
 /// The core's two ends of a new helper connection, and the descriptors to give
 /// the helper as stdin (control) and stdout (frames).
 pub struct HelperChannels {
-    pub control: UnixStream,
-    pub frames: UnixStream,
+    pub control: Channel,
+    pub frames: Channel,
     pub helper_stdin: Stdio,
     pub helper_stdout: Stdio,
 }
 
-/// Creates the socket pairs for one helper. The core keeps `control` and
+/// Creates the channel pairs for one helper. The core keeps `control` and
 /// `frames`; dropping `helper_stdin` and `helper_stdout` after the spawn
 /// closes the core's copies of the helper's ends, so the helper's exit is seen
 /// as a closed channel.
 pub fn stdio_channels() -> io::Result<HelperChannels> {
-    let (control, helper_control) = UnixStream::pair()?;
-    let (frames, helper_frames) = UnixStream::pair()?;
+    let (control, helper_control) = Channel::pair()?;
+    let (frames, helper_frames) = Channel::pair()?;
     Ok(HelperChannels {
         control,
         frames,
-        helper_stdin: Stdio::from(OwnedFd::from(helper_control)),
-        helper_stdout: Stdio::from(OwnedFd::from(helper_frames)),
+        helper_stdin: child_stdio(helper_control)?,
+        helper_stdout: child_stdio(helper_frames)?,
     })
 }
+
+#[cfg(unix)]
+fn child_stdio(channel: Channel) -> io::Result<Stdio> {
+    Ok(Stdio::from(OwnedFd::from(channel)))
+}
+#[cfg(windows)]
+fn child_stdio(channel: Channel) -> io::Result<Stdio> {
+    channel.into_stdio()
+}
+
+#[cfg(windows)]
+pub mod windows;

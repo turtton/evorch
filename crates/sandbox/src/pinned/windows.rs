@@ -1,0 +1,215 @@
+//! NT handle-relative operations for the shared region walk.
+use super::*;
+use windows_security::relative;
+
+fn child(name: &OsStr) -> io::Result<&Path> {
+    let path = Path::new(name);
+    if !matches!(path.components().next(),Some(Component::Normal(component)) if component==name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path)
+}
+
+fn checked(result: io::Result<File>, name: &OsStr) -> io::Result<File> {
+    result.map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory => changed(Path::new(name)),
+        _ => error,
+    })
+}
+
+pub fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    checked(relative::open_directory(parent, child(name)?), name)
+}
+pub fn open_child_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    checked(relative::open_file(parent, child(name)?), name)
+}
+pub fn open_or_create_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    match open_child_directory(parent, name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match relative::create_directory(parent, child(name)?) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    open_child_directory(parent, name)
+                }
+                result => result,
+            }
+        }
+        result => result,
+    }
+}
+
+fn open_any(dir: &File, name: &OsStr) -> io::Result<File> {
+    let path = child(name)?;
+    match relative::open_directory(dir, path) {
+        Ok(file) => Ok(file),
+        Err(_) => open_child_file(dir, name),
+    }
+}
+
+impl TargetSelection {
+    pub(super) fn open_collecting(
+        &self,
+        before: &mut dyn FnMut(&Path),
+        collect: Option<&mut Vec<Ancestor>>,
+    ) -> io::Result<OpenedTarget> {
+        let (parent, name, mut seen) = self.walk_collecting(before, collect, false)?;
+        let fd = if let Some((parent, name)) = parent.zip(name) {
+            seen.push(&name);
+            before(&seen);
+            open_any(&parent, &name)?
+        } else {
+            before(&seen);
+            relative::open_root(&seen)?
+        };
+        if self.relative.as_os_str().is_empty() {
+            self.check_identity(&fd)?;
+        }
+        self.check_not_shadowed(&fd, &seen)?;
+        let kind = if fd.metadata()?.is_dir() {
+            TargetKind::Directory
+        } else {
+            TargetKind::File
+        };
+        Ok(OpenedTarget { fd, kind })
+    }
+    pub fn open_pass_through_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<File> {
+        let target = self.open_observed(before)?;
+        if target.kind() != TargetKind::Directory {
+            return Err(changed(&self.location()));
+        }
+        Ok(target.into_file())
+    }
+}
+
+pub fn create_child_file(
+    dir: &File,
+    name: &OsStr,
+    permissions: &std::fs::Permissions,
+) -> io::Result<File> {
+    let file = relative::create_new(dir, child(name)?)?;
+    file.set_permissions(permissions.clone())?;
+    Ok(file)
+}
+
+pub fn remove_child_file(dir: &File, name: &OsStr) -> io::Result<()> {
+    relative::remove(dir, child(name)?)
+}
+pub fn rename_child(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    relative::rename(dir, child(from)?, child(to)?)
+}
+
+pub fn stat_child(parent: &File, name: &OsStr) -> io::Result<ChildStat> {
+    let fd = open_any(parent, name)?;
+    let meta = fd.metadata()?;
+    Ok(ChildStat {
+        kind: if meta.is_dir() {
+            ChildKind::Directory
+        } else {
+            ChildKind::File
+        },
+        mode: 0,
+        size: meta.len(),
+    })
+}
+
+pub fn list_directory_names(dir: &File) -> io::Result<Vec<OsString>> {
+    list_directory_names_bounded(dir, usize::MAX)
+}
+
+/// Read a fresh enumeration cursor on the already-pinned object, never its path.
+pub fn list_directory_names_bounded(dir: &File, limit: usize) -> io::Result<Vec<OsString>> {
+    let handle = relative::enumeration_cursor(dir)?;
+    if windows_security::identity(&handle)? != windows_security::identity(dir)? {
+        return Err(changed(Path::new(".")));
+    }
+    enumerate_from_start(&handle, limit)
+}
+
+pub(crate) use windows_security::relative::enumerate_from_start;
+
+/// The Unix mode and uid have no Windows equivalent. Callers must use ACLs,
+/// rather than interpreting these handles as POSIX permission data.
+pub fn stat_fd_meta(fd: &File) -> io::Result<ChildMeta> {
+    let (dev, ino) = windows_security::identity(fd)?;
+    let metadata = fd.metadata()?;
+    let times = windows_security::file_times(fd)?;
+    let (ctime_sec, ctime_nsec) = times.changed;
+    let (mtime_sec, mtime_nsec) = times.modified;
+    Ok(ChildMeta {
+        kind: if metadata.is_dir() {
+            ChildKind::Directory
+        } else {
+            ChildKind::File
+        },
+        size: metadata.len(),
+        dev,
+        ino,
+        ctime_sec,
+        ctime_nsec,
+        mtime_sec,
+        mtime_nsec,
+    })
+}
+
+pub fn stat_child_meta(parent: &File, name: &OsStr) -> io::Result<ChildMeta> {
+    stat_fd_meta(&open_any(parent, name)?)
+}
+
+pub fn open_absolute_directory(path: &Path) -> io::Result<PinnedDirectory> {
+    let root = volume(path)?;
+    let mut fd = relative::open_root(root)?;
+    let mut ancestors = Vec::new();
+    for name in plain_names(
+        path.strip_prefix(root)
+            .map_err(|_| io::ErrorKind::InvalidInput)?,
+    )? {
+        ancestors.push(stat_fd_meta(&fd)?);
+        fd = open_child_directory(&fd, name)?;
+    }
+    let meta = stat_fd_meta(&fd)?;
+    Ok(PinnedDirectory {
+        fd,
+        meta,
+        ancestors,
+    })
+}
+
+/// Materialize the parent directories of *all* links before inspecting any
+/// targets. A link may point at a directory containing only another link.
+pub fn restore_local_links<'a>(
+    root: &Path,
+    links: &[(&'a str, &[u8])],
+) -> Result<(), (&'a str, io::Error)> {
+    restore_local_links_checked(root, links, || Ok(()))
+}
+
+/// Recheck the preparation deadline in both passes before working on a link.
+pub fn restore_local_links_checked<'a>(
+    root: &Path,
+    links: &[(&'a str, &[u8])],
+    check: impl Fn() -> io::Result<()>,
+) -> Result<(), (&'a str, io::Error)> {
+    let parent = |path: &str| -> io::Result<File> {
+        check()?;
+        let mut dir = relative::open_root(root)?;
+        let mut parts = Path::new(path).components();
+        if !matches!(parts.next_back(), Some(Component::Normal(_))) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            dir = open_or_create_child_directory(&dir, name)?;
+        }
+        Ok(dir)
+    };
+    for &(name, _) in links {
+        parent(name).map_err(|error| (name, error))?;
+    }
+    for &(name, target) in links {
+        parent(name)
+            .and_then(|dir| relative::create_local_symlink(root, Path::new(name), &dir, target))
+            .map_err(|error| (name, error))?;
+    }
+    Ok(())
+}

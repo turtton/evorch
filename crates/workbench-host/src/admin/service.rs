@@ -229,6 +229,9 @@ impl AdminService {
         action: AdminAction,
     ) -> Result<(), AdminFailure> {
         self.ensure_published()?;
+        if cfg!(windows) && !context.authority().is_verified_local() {
+            return Err(unpublished());
+        }
         context.authorize().map(|_| ()).map_err(|reason| {
             self.denials.record(context, action, reason);
             failure(
@@ -306,6 +309,9 @@ impl AdminService {
         query: AdminQuery,
     ) -> Result<AuthorizedAdminQuery, AdminFailure> {
         self.ensure_published()?;
+        if cfg!(windows) && matches!(query, AdminQuery::Update(_)) {
+            return Err(unpublished());
+        }
         self.authorize(&context, query.action().ok_or_else(unavailable)?)?;
         Ok(AuthorizedAdminQuery { query, context })
     }
@@ -364,12 +370,12 @@ impl AdminService {
             let _ = tx.send(Ok(AdminAccepted { receipt }));
             return Ok(rx);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         return Err(failure(
             ErrorCode::UnsupportedCapability,
-            "management effects require Linux",
+            "management effects unavailable on this platform",
         ));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let request_slot = self
                 .requests

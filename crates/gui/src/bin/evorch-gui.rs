@@ -11,12 +11,14 @@ use std::path::PathBuf;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 enum GuiError {
     #[error("argument error: {0}")]
     Arguments(String),
     #[error("start-up failed: {0}")]
     Startup(String),
+    #[error("start-up failed: update handoff: {0}")]
+    UpdateHandoff(#[from] std::io::Error),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +134,18 @@ The embedded runtime options (--demo, --legacy-embedded, --settings, --layout,
 }
 
 fn run(arguments: Arguments) -> Result<(), GuiError> {
+    let handoff = arguments
+        .handoff
+        .map(|(fd, pid)| {
+            use gui::core_client::update::handoff::Expect;
+            #[cfg(unix)]
+            let pipe = Expect::from_fd(fd, pid);
+            #[cfg(windows)]
+            // SAFETY: before logging, worker threads and any other use of stdin.
+            let pipe = unsafe { Expect::from_stdin(fd, pid) };
+            pipe
+        })
+        .transpose()?;
     gui::logging::init();
     let directory = arguments
         .config_dir
@@ -140,7 +154,7 @@ fn run(arguments: Arguments) -> Result<(), GuiError> {
         .ok_or_else(|| GuiError::Startup("user config directory is unavailable".into()))?;
     // No fallback: a core that cannot be reached or started ends here (or is shown in
     // the window); there is no runtime in this process to use instead.
-    gui::core_client::run_after_update(directory, arguments.window_title, arguments.handoff)
+    gui::core_client::run_after_update(directory, arguments.window_title, handoff)
         .map_err(GuiError::Startup)
 }
 
@@ -182,12 +196,12 @@ mod tests {
     #[test]
     fn the_client_options_are_read_and_nothing_else_is_needed() {
         assert_eq!(
-            parse(&[]),
-            Ok(Request::Run(Arguments {
+            parse(&[]).unwrap(),
+            Request::Run(Arguments {
                 config_dir: None,
                 window_title: "evorch".into(),
                 handoff: None,
-            }))
+            })
         );
         assert_eq!(
             parse(&[
@@ -196,15 +210,33 @@ mod tests {
                 "/tmp/c",
                 "--window-title",
                 "t"
-            ]),
-            Ok(Request::Run(Arguments {
+            ])
+            .unwrap(),
+            Request::Run(Arguments {
                 config_dir: Some("/tmp/c".into()),
                 window_title: "t".into(),
                 handoff: None,
-            }))
+            })
         );
-        assert_eq!(parse(&["--help"]), Ok(Request::Help));
-        assert_eq!(parse(&["-h"]), Ok(Request::Help));
+        assert_eq!(parse(&["--help"]).unwrap(), Request::Help);
+        assert_eq!(parse(&["-h"]).unwrap(), Request::Help);
+    }
+
+    #[test]
+    fn a_failed_handoff_preserves_its_io_cause() {
+        use std::error::Error;
+        let error = GuiError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let cause = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            error
+                .to_string()
+                .starts_with("start-up failed: update handoff: ")
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use super::*;
 use crate::blocking::testing::Gate;
 use std::{future::Future, path::Path, pin::Pin, sync::Mutex, task::Poll};
-use tokio::sync::oneshot;
+use tokio::{net::UnixStream, sync::oneshot};
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost};
 use workbench_protocol::{
     commands::Command,

@@ -521,9 +521,7 @@ fn show_link_menu(
     }
     // A link that would resolve against any base is a relative path, which only the
     // missing workspace could open.
-    if missing_workspace
-        && super::file_viewer::resolve_file_link(destination, Some(Path::new("/"))).is_some()
-    {
+    if missing_workspace && super::file_viewer::is_file_link(destination) {
         ui.add_enabled(false, egui::Button::new("Open"))
             .on_disabled_hover_text("The workspace is not available on this machine.");
         if ui.button("Copy link").clicked() {

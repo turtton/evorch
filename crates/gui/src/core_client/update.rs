@@ -31,7 +31,9 @@ pub mod install;
 pub mod notice;
 pub mod notice_view;
 pub(super) mod panel;
+#[cfg(unix)]
 pub mod preset;
+#[cfg(unix)]
 pub mod preset_form;
 pub(super) mod record;
 pub(super) mod stop;
@@ -106,17 +108,20 @@ pub fn display_name(path: &Path) -> String {
 
 /// The build this window runs.
 pub fn current_name() -> String {
-    std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map(|exe| {
-            if exe.starts_with("/nix/store") {
-                display_name(&exe)
-            } else {
-                exe.parent()
-                    .map_or_else(|| display_name(&exe), display_name)
-            }
-        })
-        .unwrap_or_else(|_| "this build".into())
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        install::own_exe()
+            .map(|exe| {
+                if exe.starts_with("/nix/store") {
+                    display_name(&exe)
+                } else {
+                    exe.parent()
+                        .map_or_else(|| display_name(&exe), display_name)
+                }
+            })
+            .unwrap_or_else(|| "this build".into())
+    })
+    .clone()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +136,7 @@ pub enum UpdateAction {
     /// Read the update targets (and with them, whether the core offers Update).
     Targets,
     /// Add the target the preset describes to the config file.
+    #[cfg(unix)]
     AddTarget {
         serial: u64,
         input: preset::NixFlake,
@@ -283,7 +289,9 @@ pub struct UpdateState {
     pub unavailable: bool,
     pub selected: Option<String>,
     /// The form that adds a target, while it is open, and whether its save is under way.
+    #[cfg(unix)]
     pub add_form: Option<preset_form::PresetForm>,
+    #[cfg(unix)]
     pub add_saving: bool,
     /// A newer build an Update left, found when the window started.
     pub notice: Option<notice_view::NoticeState>,
@@ -338,7 +346,10 @@ impl UpdateState {
     pub fn connection_ended(&mut self) -> Option<PathBuf> {
         // A save that was under way ends with the connection; the targets are read again on the
         // next one, which shows whether it went through.
-        self.add_saving = false;
+        #[cfg(unix)]
+        {
+            self.add_saving = false;
+        }
         match std::mem::take(&mut self.view) {
             View::Prepared(prepared) | View::Confirming { prepared, .. } => prepared.link,
             View::Flow(flow) => {

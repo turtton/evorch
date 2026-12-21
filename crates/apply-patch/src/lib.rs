@@ -51,3 +51,13 @@ pub struct ApplyPatchArgs {
     pub hunks: Vec<Hunk>,
     pub environment_id: Option<String>,
 }
+
+/// Preview the exact resulting text of an update to a user-selected buffer.
+/// This does no filesystem I/O. The caller chooses the destination separately.
+pub fn preview_update(
+    source: &str,
+    name: &str,
+    chunks: &[UpdateFileChunk],
+) -> Result<String, ApplyPatchError> {
+    file_update::derive_new_contents_from_chunks(source, name, chunks)
+}

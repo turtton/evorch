@@ -210,10 +210,20 @@ fn walk(
     let mut missing = false;
     for component in rest.components() {
         match component {
+            #[cfg(windows)]
+            Component::Prefix(prefix)
+                if rest.is_absolute()
+                    && matches!(
+                        prefix.kind(),
+                        std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                    ) =>
+            {
+                resolved = PathBuf::from(prefix.as_os_str());
+            }
             Component::Prefix(_) => {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
             }
-            Component::RootDir => resolved = PathBuf::from("/"),
+            Component::RootDir => resolved.push(std::path::MAIN_SEPARATOR_STR),
             Component::CurDir => {}
             Component::ParentDir => {
                 if missing {

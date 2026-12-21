@@ -10,7 +10,7 @@ use workbench_host::bootstrap::BootstrappedHost;
 pub mod capability;
 mod recovery;
 mod restart;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl crate::restart::RestartCoordinator {
     /// Invoke the internal shutdown owner with this host's authoritative
     /// bindings. No management operation or protocol command is installed.
@@ -42,7 +42,7 @@ impl crate::restart::RestartCoordinator {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl HostBackend {
     /// Install the management leaves the way the product's `main` does, for a fixture process
     /// that builds its own host, driver and exit context: the old-catalog predecessor of the
@@ -66,12 +66,12 @@ impl HostBackend {
 pub struct Inputs<'a> {
     pub host: &'a BootstrappedHost,
     pub backend: &'a HostBackend,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     finalization: Option<(
         crate::lifecycle::finalization::FinalizationHandle,
         &'a crate::lifecycle::product_exit::ProductExitContext,
     )>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     stop: Option<crate::lifecycle::stop::StopHandle>,
 }
 impl<'a> Inputs<'a> {
@@ -79,13 +79,13 @@ impl<'a> Inputs<'a> {
         Self {
             host,
             backend,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             finalization: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             stop: None,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn with_stop(mut self, handle: crate::lifecycle::stop::StopHandle) -> Self {
         self.stop = Some(handle);
         self
@@ -93,7 +93,7 @@ impl<'a> Inputs<'a> {
     /// Trusted entry-only wiring. Tests/shared callers may omit it; restart
     /// finalization then remains unavailable. Leaf installation uses the same
     /// coordinator, instance, signal reader and control-drain owner as the loop.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn with_finalization(
         mut self,
         handle: crate::lifecycle::finalization::FinalizationHandle,
@@ -102,7 +102,7 @@ impl<'a> Inputs<'a> {
         self.finalization = Some((handle, context));
         self
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn finalization(
         &self,
     ) -> Option<(

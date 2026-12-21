@@ -127,7 +127,11 @@ fn resolve_installed_executable(
         }
         return Ok(path);
     }
-    Ok(current_exe()?.with_file_name("evorch-renderer"))
+    #[cfg(windows)]
+    let candidate = windows_security::installation::renderer_for(&current_exe()?);
+    #[cfg(unix)]
+    let candidate = current_exe()?.with_file_name("evorch-renderer");
+    Ok(candidate)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tab {
@@ -487,6 +491,8 @@ struct Generation {
     ledger: SpawnLedger,
     workers: Vec<sandbox::ledger::WorkerId>,
     profile: Option<Profile>,
+    #[cfg(windows)]
+    _installation: renderer_ipc::windows::RendererInstallation,
 }
 impl Generation {
     /// Synchronous spawn transaction. Admission never crosses an await/Hello.
@@ -494,6 +500,7 @@ impl Generation {
         ledger: &SpawnLedger,
         config: &OwnerConfig,
         generation: u64,
+        #[cfg(windows)] installation: renderer_ipc::windows::RendererInstallation,
     ) -> Result<(Self, Option<OwnerError>), OwnerError> {
         #[cfg(feature = "test-support")]
         let profile = config.remove_profile.map_or_else(
@@ -516,6 +523,16 @@ impl Generation {
             .arg(&profile.path)
             .current_dir(&profile.path)
             .env_clear()
+            .stdin(channels.helper_stdin)
+            .stdout(channels.helper_stdout)
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        command.envs(
+            renderer_ipc::windows::RendererInstallation::environment(&profile.path)
+                .map_err(|_| OwnerError::Unavailable)?,
+        );
+        #[cfg(unix)]
+        command
             .env("HOME", &profile.path)
             .env(
                 "TMPDIR",
@@ -530,11 +547,9 @@ impl Generation {
             .env(
                 "EVORCH_CEF_HELPER",
                 config.executable.with_file_name("evorch-cef-helper"),
-            )
-            .stdin(channels.helper_stdin)
-            .stdout(channels.helper_stdout)
-            .stderr(std::process::Stdio::null());
+            );
         // Loader paths are deployment configuration, never credentials or DISPLAY.
+        #[cfg(unix)]
         for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -557,6 +572,8 @@ impl Generation {
             ledger: ledger.clone(),
             workers: Vec::new(),
             profile: Some(profile),
+            #[cfg(windows)]
+            _installation: installation,
         };
         for (index, job) in jobs.into_iter().enumerate() {
             #[cfg(feature = "test-support")]
@@ -743,7 +760,25 @@ impl Actor {
         self.check_backoff()?;
         self.generation += 1;
         self.phase(Phase::Starting);
-        let (live, error) = Generation::spawn(&self.ledger, &self.config, self.generation)?;
+        // ACL and loader checks can block. No spawn permit or process
+        // crosses this await, even during shutdown or owner cancellation.
+        #[cfg(windows)]
+        let installation = {
+            let executable = self.config.executable.clone();
+            tokio::task::spawn_blocking(move || {
+                renderer_ipc::windows::RendererInstallation::pin(&executable)
+            })
+            .await
+            .map_err(|_| OwnerError::Unavailable)?
+            .map_err(|_| OwnerError::Unavailable)?
+        };
+        let (live, error) = Generation::spawn(
+            &self.ledger,
+            &self.config,
+            self.generation,
+            #[cfg(windows)]
+            installation,
+        )?;
         self.frames.set(self.generation, live.client.clone());
         self.live = Some(live);
         if let Some(error) = error {
@@ -1011,7 +1046,10 @@ mod installation_tests {
     }
     #[test]
     fn startup_override_wins_without_probing_the_running_executable() {
+        #[cfg(unix)]
         let configured = PathBuf::from("/nix/store/distribution/libexec/renderer with spaces");
+        #[cfg(windows)]
+        let configured = PathBuf::from(r"C:\Apps\renderer with spaces.exe");
         let resolved =
             resolve_installed_executable(Some(configured.clone().into_os_string()), || {
                 panic!("an explicit startup path must not need current_exe")
@@ -1031,9 +1069,16 @@ mod installation_tests {
     }
     #[test]
     fn unconfigured_resolution_uses_the_colocated_candidate_and_propagates_failure() {
+        #[cfg(unix)]
+        let (core, helper) = ("/core/bin/core", "/core/bin/evorch-renderer");
+        #[cfg(windows)]
+        let (core, helper) = (
+            r"C:\EvOrch\evorch-core.exe",
+            r"C:\EvOrch\renderer\evorch-renderer.exe",
+        );
         assert_eq!(
-            resolve_installed_executable(None, || Ok("/core/bin/core".into())).unwrap(),
-            PathBuf::from("/core/bin/evorch-renderer")
+            resolve_installed_executable(None, || Ok(core.into())).unwrap(),
+            PathBuf::from(helper)
         );
         assert!(
             resolve_installed_executable(None, || Err(std::io::Error::other("no executable")))

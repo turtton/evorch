@@ -523,18 +523,32 @@ fn the_shared_parity_cases_hold_for_the_core_loader() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/include_parity.toml");
     let cases: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     for case in cases["case"].as_array().unwrap() {
+        if !cfg!(windows) && case.get("windows_only").and_then(toml::Value::as_bool) == Some(true) {
+            continue;
+        }
         let name = case["name"].as_str().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let literal = |base: &Path| {
+            toml::Value::String(base.join("abs/a.toml").display().to_string()).to_string()
+        };
         for (file, text) in case["files"].as_table().unwrap() {
             let text = text
                 .as_str()
                 .unwrap()
-                .replace("{dir}", &dir.path().display().to_string());
+                .replace("{absolute}", &literal(dir.path()))
+                .replace("{canonical}", &literal(&canonical));
             write(&dir.path().join(file), &text);
         }
-        let loaded = Config::load(&options(dir.path()));
+        let loaded = Config::load(&options(&canonical));
         if case["error"].as_bool().unwrap() {
-            assert!(loaded.is_err(), "{name}");
+            assert!(
+                !loaded
+                    .expect_err(name)
+                    .to_string()
+                    .contains("private-value"),
+                "{name}"
+            );
         } else {
             let expected: std::collections::BTreeMap<String, String> =
                 case["expect"].clone().try_into().unwrap();

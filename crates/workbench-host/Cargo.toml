@@ -87,3 +87,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("evorch_lints"))'] }
+
+[target.'cfg(windows)'.dependencies]
+windows-security = { path = "../windows-security" }
+windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_System_IO","Win32_Storage_FileSystem"]}

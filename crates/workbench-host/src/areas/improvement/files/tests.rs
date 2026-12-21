@@ -321,7 +321,7 @@ async fn a_link_in_place_of_the_file_is_not_written_through() {
     let elsewhere = world.root.join("elsewhere.md");
     std::fs::write(&elsewhere, BEFORE).unwrap();
     std::fs::remove_file(world.path()).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, world.path()).unwrap();
+    test_support::files::symlink_file(&elsewhere, world.path()).unwrap();
     let decided = world.review.confirm(&world.root, &seen).unwrap();
     assert_eq!(decided.state, ProposalState::Stale);
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), BEFORE);

@@ -1,4 +1,8 @@
-//! Short temporary directories for Unix domain sockets in tests.
+//! Temporary ownership roots and Unix domain socket directories for tests.
+//!
+//! On Windows, named pipes are independent of the temporary path. The
+//! fixture uses the user temp directory by default and leaves the final
+//! ownership directory for the host to create with its private ACL.
 //!
 //! `bind(2)` rejects a socket path of `sun_path` bytes or more: 108 on Linux,
 //! 104 on macOS. `tempfile::tempdir()` roots its directory at `$TMPDIR`, which
@@ -12,6 +16,7 @@
 //! directory that holds sockets (for example an ownership root) belongs here.
 //! [`SplitDir`] bundles both for a fixture that passes one directory around.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +25,7 @@ pub const BASE_DIR_ENV: &str = "EVORCH_TEST_SOCKET_DIR";
 
 /// Base directory used when [`BASE_DIR_ENV`] is unset. `XDG_RUNTIME_DIR` is
 /// deliberately not consulted: it is neither short nor present everywhere.
+#[cfg(unix)]
 pub const DEFAULT_BASE_DIR: &str = if cfg!(target_vendor = "apple") {
     // `/tmp` is a link to this on Apple systems; code under test resolves
     // paths, so the fixture must hand out the resolved form to compare with.
@@ -30,6 +36,7 @@ pub const DEFAULT_BASE_DIR: &str = if cfg!(target_vendor = "apple") {
 
 /// Bytes a socket path must stay below: `sizeof(sockaddr_un.sun_path)`,
 /// which includes the terminating NUL.
+#[cfg(unix)]
 pub const SUN_PATH_LIMIT: usize = if cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -46,29 +53,39 @@ pub const SUN_PATH_LIMIT: usize = if cfg!(any(
 /// Bytes [`SocketDir::new`] reserves below its directory for sub-directories
 /// and the socket file name. An ownership socket needs `/owners/` plus a
 /// 32-digit id and `.sock`: 45 bytes.
+#[cfg(unix)]
 pub const SUFFIX_BUDGET: usize = 64;
 
-/// A 0700 directory, short enough to hold sockets, removed on drop.
+fn default_base() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(DEFAULT_BASE_DIR)
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// A temporary directory, removed on drop. On Unix its mode is 0700
+/// and it is short enough to hold sockets.
 #[derive(Debug)]
 pub struct SocketDir {
     dir: tempfile::TempDir,
 }
 
 impl SocketDir {
-    /// Creates a directory under `$EVORCH_TEST_SOCKET_DIR`, or `/tmp`.
+    /// Creates a directory under `$EVORCH_TEST_SOCKET_DIR` or the platform default.
     ///
     /// # Panics
     /// Panics when the directory cannot be created or its path is too long to
     /// hold a socket; see [`SocketDir::try_new_in`].
     #[track_caller]
     pub fn new() -> Self {
-        let base = std::env::var_os(BASE_DIR_ENV).map_or_else(
-            || PathBuf::from(DEFAULT_BASE_DIR),
-            |value| {
-                assert!(!value.is_empty(), "{BASE_DIR_ENV} is set but empty");
-                PathBuf::from(value)
-            },
-        );
+        let base = std::env::var_os(BASE_DIR_ENV).map_or_else(default_base, |value| {
+            assert!(!value.is_empty(), "{BASE_DIR_ENV} is set but empty");
+            PathBuf::from(value)
+        });
         Self::new_in(&base)
     }
 
@@ -84,8 +101,8 @@ impl SocketDir {
     /// Creates a directory under `base` and checks that a socket fits in it.
     ///
     /// # Errors
-    /// Returns a message naming the path, its length and the limit when the
-    /// directory plus [`SUFFIX_BUDGET`] bytes would reach [`SUN_PATH_LIMIT`],
+    /// On Unix, returns a message naming the path, its length and the limit when the
+    /// directory plus `SUFFIX_BUDGET` bytes would reach `SUN_PATH_LIMIT`,
     /// and when the directory cannot be created. The directory is removed
     /// again in the first case.
     pub fn try_new_in(base: &Path) -> Result<Self, String> {
@@ -100,10 +117,13 @@ impl SocketDir {
             .prefix("es-")
             .tempdir_in(base)
             .map_err(create_error)?;
-        // The mode follows the umask otherwise.
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(create_error)?;
-        check_directory_length(dir.path())?;
+        #[cfg(unix)]
+        {
+            // The mode follows the umask otherwise.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(create_error)?;
+            check_directory_length(dir.path())?;
+        }
         Ok(Self { dir })
     }
 
@@ -118,19 +138,22 @@ impl SocketDir {
         self.dir
     }
 
-    /// `relative` below the directory, checked to fit in `sun_path`.
+    /// `relative` below the directory, checked to fit in `sun_path` on Unix.
     ///
     /// # Panics
-    /// Panics when the resulting path is `SUN_PATH_LIMIT` bytes or longer.
+    /// Panics on Unix if the resulting path reaches the socket length limit.
     #[track_caller]
     pub fn socket_path(&self, relative: impl AsRef<Path>) -> PathBuf {
         let path = self.dir.path().join(relative);
-        let length = path_len(&path);
-        assert!(
-            length < SUN_PATH_LIMIT,
-            "socket path {} is {length} bytes; the sun_path limit is {SUN_PATH_LIMIT} bytes",
-            path.display()
-        );
+        #[cfg(unix)]
+        {
+            let length = path_len(&path);
+            assert!(
+                length < SUN_PATH_LIMIT,
+                "socket path {} is {length} bytes; the sun_path limit is {SUN_PATH_LIMIT} bytes",
+                path.display()
+            );
+        }
         path
     }
 }
@@ -147,19 +170,24 @@ impl SocketDir {
 pub struct SplitDir {
     data: tempfile::TempDir,
     sockets: SocketDir,
+    #[cfg(windows)]
+    ownership: PathBuf,
 }
 
 impl SplitDir {
-    /// Creates both directories.
+    /// Creates the data directory and the temporary socket directory.
     ///
     /// # Panics
     /// Panics when either cannot be created or the socket directory is too
     /// long; see [`SocketDir::new`].
     #[track_caller]
     pub fn new() -> Self {
+        let sockets = SocketDir::new();
         Self {
             data: tempfile::tempdir().expect("create the data directory below $TMPDIR"),
-            sockets: SocketDir::new(),
+            #[cfg(windows)]
+            ownership: sockets.path().join("ownership"),
+            sockets,
         }
     }
 
@@ -168,9 +196,18 @@ impl SplitDir {
         self.data.path()
     }
 
-    /// The short directory for sockets and ownership roots.
+    /// The short socket directory on Unix. On Windows the host creates
+    /// this directory with its own private ACL under a fresh parent.
     pub fn sockets(&self) -> &Path {
-        self.sockets.path()
+        #[cfg(unix)]
+        {
+            self.sockets.path()
+        }
+        #[cfg(windows)]
+        {
+            debug_assert!(self.ownership.starts_with(self.sockets.path()));
+            &self.ownership
+        }
     }
 }
 
@@ -190,6 +227,7 @@ impl Default for SocketDir {
 
 /// Fails when a socket file name of [`SUFFIX_BUDGET`] bytes below `directory` would reach
 /// [`SUN_PATH_LIMIT`].
+#[cfg(unix)]
 fn check_directory_length(directory: &Path) -> Result<(), String> {
     let length = path_len(directory);
     if length + SUFFIX_BUDGET >= SUN_PATH_LIMIT {
@@ -204,6 +242,7 @@ fn check_directory_length(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn path_len(path: &Path) -> usize {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str().as_bytes().len()
@@ -213,6 +252,7 @@ fn path_len(path: &Path) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn directory_is_private_and_removed_on_drop() {
         let dir = SocketDir::new();
@@ -229,6 +269,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn long_base_fails_with_an_explanation_and_leaves_nothing_behind() {
         let root = tempfile::tempdir().unwrap();
@@ -245,11 +286,19 @@ mod tests {
         let dir = SplitDir::new();
         let sockets = dir.sockets().to_path_buf();
         let data = dir.path().to_path_buf();
-        assert!(sockets.starts_with(
-            std::env::var_os(BASE_DIR_ENV).unwrap_or_else(|| DEFAULT_BASE_DIR.into())
-        ));
+        assert!(
+            sockets.starts_with(
+                std::env::var_os(BASE_DIR_ENV).map_or_else(default_base, PathBuf::from)
+            )
+        );
         assert!(data.starts_with(std::env::temp_dir()));
         assert_ne!(data, sockets);
+        #[cfg(windows)]
+        {
+            assert!(!sockets.exists());
+            assert!(sockets.parent().unwrap().is_dir());
+            std::fs::create_dir(&sockets).unwrap();
+        }
         drop(dir);
         assert!(!sockets.exists() && !data.exists());
     }
@@ -273,6 +322,7 @@ mod tests {
         assert_eq!(names.len(), THREADS);
     }
 
+    #[cfg(unix)]
     #[test]
     fn drop_removes_a_symlink_but_never_what_it_points_to() {
         let outside = tempfile::tempdir().unwrap();
@@ -287,6 +337,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&keep).unwrap(), "outside");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_length_check_is_exclusive_at_the_reserved_budget() {
         let of_len = |length: usize| PathBuf::from(format!("/{}", "d".repeat(length - 1)));
@@ -341,11 +392,12 @@ mod tests {
         };
         // A short fixture base of its own, so a valid override of the process cannot make
         // the child path too long.
-        let chosen = SocketDir::new_in(Path::new(DEFAULT_BASE_DIR));
+        let chosen = SocketDir::new_in(&default_base());
         assert!(run(Some(chosen.path())).starts_with(chosen.path()));
-        assert!(run(None).starts_with(DEFAULT_BASE_DIR));
+        assert!(run(None).starts_with(default_base()));
     }
 
+    #[cfg(unix)]
     #[test]
     #[should_panic(expected = "sun_path limit")]
     fn socket_path_rejects_an_overlong_name() {

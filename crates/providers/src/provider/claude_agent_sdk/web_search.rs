@@ -31,6 +31,9 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
         _auth: &ProviderAuth,
         request: &HostedWebSearchRequest,
     ) -> Result<HostedWebSearchResponse, HostedWebSearchError> {
+        // A provider failure is terminal. Reporting an unsupported search
+        // tool here would authorize a different search provider.
+        super::require_isolation().map_err(unavailable)?;
         let provider = HostedWebSearchError::Provider;
         let Some(observation) = &request.observation else {
             return Err(provider(unavailable(

@@ -1,5 +1,5 @@
 //! Internal preflight helpers. This does not register or advertise restart.
-use super::{CurrentElf, HandoffDescription, HandoffTarget, ProbeLimits};
+use super::{CurrentImage, HandoffDescription, HandoffTarget, ProbeLimits};
 use std::{
     future::Future,
     io,
@@ -27,7 +27,7 @@ pub struct RestartTarget {
     id: String,
     timeout: Duration,
     path: PathBuf,
-    current: bool,
+    recheck_current: bool,
     target: HandoffTarget,
 }
 pub struct CaptureCheckedTarget {
@@ -40,7 +40,7 @@ impl RestartTarget {
     /// boundary; a wire adapter must never construct this from an arbitrary path.
     pub async fn preflight(
         selection: TargetSelection<'_>,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
@@ -52,13 +52,29 @@ impl RestartTarget {
     pub async fn preflight_resolved(
         selection: TargetSelection<'_>,
         output: &Path,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let output = output.canonicalize()?;
-        if !output.is_dir() || selection.id == "current" {
+        #[cfg(target_os = "linux")]
+        let output = output.as_path();
+        #[cfg(target_os = "linux")]
+        let invalid = !output.is_dir();
+        #[cfg(windows)]
+        let invalid = {
+            // Check both original names before opening either. The probe
+            // owner pins and verifies the output and exact executable.
+            windows_security::installation::local_name(output)?;
+            let path = selection
+                .configured_path
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            windows_security::installation::local_name(path)?;
+            path == output || !path.starts_with(output)
+        };
+        if invalid || selection.id == "current" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid resolver output directory",
@@ -66,7 +82,7 @@ impl RestartTarget {
         }
         Self::preflight_within(
             selection,
-            Some(&output),
+            Some(output),
             current,
             requirements,
             limits,
@@ -77,7 +93,7 @@ impl RestartTarget {
     async fn preflight_within(
         selection: TargetSelection<'_>,
         output: Option<&Path>,
-        current: &CurrentElf,
+        current: &CurrentImage,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
@@ -110,9 +126,23 @@ impl RestartTarget {
                     "invalid local target selection",
                 ));
             }
-            (_, Some(path)) => path.to_owned(),
+            (_, Some(path)) => {
+                #[cfg(windows)]
+                current.revalidate()?;
+                path.to_owned()
+            }
         };
-        let target = HandoffTarget::probe_within(&path, output, limits, cancel).await?;
+        let source = match output {
+            Some(root) => super::Source::Resolved {
+                root: root.to_owned(),
+                #[cfg(windows)]
+                id: id.to_owned(),
+            },
+            #[cfg(windows)]
+            None if id != "current" => super::Source::Configured(id.to_owned()),
+            None => super::Source::Direct,
+        };
+        let target = HandoffTarget::probe_within(&path, source, limits, cancel).await?;
         target.description().require(
             requirements.handoff,
             requirements.restart,
@@ -121,14 +151,15 @@ impl RestartTarget {
             requirements.protocol,
             requirements.platform,
         )?;
-        if id == "current" {
+        let recheck_current = cfg!(windows) || id == "current";
+        if recheck_current {
             current.revalidate()?;
         }
         Ok(Self {
             id: id.to_owned(),
             timeout,
             path,
-            current: id == "current",
+            recheck_current,
             target,
         })
     }
@@ -147,11 +178,11 @@ impl RestartTarget {
     /// Stage 2: the last reversible point, before the spawn fence closes.
     pub async fn before_capture(
         self,
-        current: &CurrentElf,
+        current: &CurrentImage,
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<CaptureCheckedTarget> {
-        if self.current {
+        if self.recheck_current {
             current.revalidate()?;
         }
         self.target.reprobe_cancellable(limits, cancel).await?;
@@ -174,11 +205,11 @@ impl CaptureCheckedTarget {
     }
     /// Stage 3: no child is spawned. Any error after capture means FailedClosed,
     /// never permission to return to Running or automatically pick another build.
-    pub fn before_exec(&self, current: &CurrentElf) -> io::Result<&HandoffTarget> {
+    pub fn before_exec(&self, current: &CurrentImage) -> io::Result<&HandoffTarget> {
         if let Some(check) = &self.selection_check {
             check()?;
         }
-        if self.target.current {
+        if self.target.recheck_current {
             current.revalidate()?;
         }
         self.target.target.revalidate()?;

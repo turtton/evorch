@@ -486,3 +486,104 @@ fn retain_allowed_drops_only_entries_outside_the_kept_directories() {
     assert_eq!(nested.entries, alone.entries);
     assert_eq!(labels(&nested, "@"), ["@/work/outer/inner/"]);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_mentions_keep_native_roots_and_insert_drive_paths() {
+    let shared = PathBuf::from(r"\\?\C:\資料\lib");
+    let sibling = PathBuf::from(r"C:\資料\lib-old");
+    let mut index = index(&["src/lib.rs"], &[(r"doc\skill", "description")]);
+    index.add_allowed_directory(&shared, &["src/手順.md".into()]);
+    index.add_allowed_directory(&sibling, &["external.md".into()]);
+    index.allowed = vec![shared.clone(), sibling.clone()];
+    index.retained = index.allowed.clone();
+    for draft in [r"質問 @C:\資料\lib\src\手", r"質問 @\\?\C:\資料\lib\src\手"] {
+        let query = mention_at(draft, draft.len()).unwrap();
+        let items = index.complete(&query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "@C:/資料/lib/src/手順.md");
+        assert_eq!(items[0].replacement, "@C:/資料/lib/src/手順.md ");
+        assert_eq!(items[0].range, "質問 ".len()..draft.len());
+    }
+    assert_eq!(labels(&index, r"@src\li"), ["@src/lib.rs"]);
+    assert_eq!(labels(&index, r"@doc\skill"), [r"@doc\skill"]);
+    assert_eq!(
+        labels(&index, r"@C:\資料\lib\src\"),
+        ["@C:/資料/lib/src/手順.md"]
+    );
+    index.retain_allowed(std::slice::from_ref(&shared));
+    assert_eq!(index.retained, [shared]);
+    assert!(labels(&index, "@external").is_empty());
+    assert_eq!(labels(&index, "@手順"), ["@C:/資料/lib/src/手順.md"]);
+    index.add_allowed_directory(Path::new(r"\\?\D:\"), &["name.rs".into()]);
+    assert_eq!(labels(&index, r"@D:\"), ["@D:/", "@D:/name.rs"]);
+    assert!(!labels(&index, "@D:").contains(&"@D://".into()));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_mentions_exclude_the_project_even_with_a_verbatim_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared");
+    let project = shared.join("project");
+    write_files(&shared, &["project/main.rs", "notes.md"]);
+    let canonical = shared.canonicalize().unwrap();
+    let shared = comparable(&canonical).to_owned();
+    let project = project.canonicalize().unwrap();
+    for from_git in [false, true] {
+        if from_git {
+            git_init(&shared);
+        }
+        let allowed = [shared.clone(), canonical.clone()];
+        let index = build(&project, &allowed, &[], false);
+        assert_eq!(index.root.as_ref().unwrap(), &project);
+        assert_eq!(index.allowed, allowed);
+        let base = base_of(&shared);
+        assert_eq!(
+            values(&index),
+            [
+                (CompletionKind::File, "main.rs".into()),
+                (CompletionKind::Dir, base.clone()),
+                (CompletionKind::File, format!("{base}/notes.md"))
+            ]
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_mentions_skip_junctions_in_both_listings() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    write_files(&project, &["kept.rs", "target/generated.rs", ".gitignore"]);
+    std::fs::write(project.join(".gitignore"), "target/\n").unwrap();
+    write_files(
+        temp.path(),
+        &["outside/other.rs", "outside/subdirectory/deep.rs"],
+    );
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+    let status = std::process::Command::new(system)
+        .current_dir(temp.path())
+        .args(["/d", "/c", "mklink", "/j", r"project\alias", "outside"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let alias = project.join("alias");
+    assert!(alias.join("other.rs").is_file());
+    assert!(!windows::listed_file(&project, "alias/other.rs"));
+    assert!(!windows::listed_file(&project, "../outside/other.rs"));
+    for from_git in [false, true] {
+        if from_git {
+            git_init(&project);
+        }
+        assert_eq!(
+            list_files(&project, &[], 10, false),
+            [".gitignore", "kept.rs"]
+        );
+        assert!(list_files(&alias, &[], 10, false).is_empty());
+        assert!(list_files(&alias, &[], 10, true).is_empty());
+        assert!(list_files(&alias.join("subdirectory"), &[], 10, false).is_empty());
+        assert!(list_files(&alias.join("subdirectory"), &[], 10, true).is_empty());
+    }
+    std::fs::remove_dir(alias).unwrap();
+}

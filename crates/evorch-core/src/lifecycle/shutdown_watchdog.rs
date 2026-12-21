@@ -4,23 +4,32 @@
 use core_instance::handoff::ShutdownInbox;
 use std::{
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+#[cfg(target_os = "linux")]
+use std::{
     os::{
         fd::{AsRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU8, Ordering},
-    },
-    thread::{self, JoinHandle, Thread},
-    time::{Duration, Instant},
+    sync::OnceLock,
+    thread::Thread,
+    time::Duration,
 };
 use tokio::runtime::Runtime;
 mod state;
+#[cfg(target_os = "linux")]
 mod sys;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_clock;
-use state::{COMPLETED, DORMANT, Deadline, EXPIRED, Kind, deadline_of, kind_of};
+#[cfg(target_os = "linux")]
+use state::kind_of;
+use state::{COMPLETED, DORMANT, Deadline, EXPIRED, Kind, deadline_of};
 
 const CAPTURE: u8 = 1;
 const SIGNAL: u8 = 2;
@@ -35,20 +44,20 @@ const WIRED: u8 = HOOK | PUBLISHER | LIFECYCLE;
 #[derive(Clone)]
 enum Clock {
     Real(Instant),
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     Test(Arc<std::sync::atomic::AtomicU64>),
 }
 impl Clock {
     fn now(&self) -> u64 {
         match self {
             Self::Real(base) => base.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             Self::Test(now) => now.load(Ordering::Acquire),
         }
     }
     /// The one value handed to both `poll` and `park_timeout`; -1 waits for a wake.
     fn timeout(&self, deadline: u64) -> i32 {
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if matches!(self, Self::Test(_)) {
             return -1;
         }
@@ -63,10 +72,14 @@ struct Shared {
     observations: AtomicU8,
     wiring: AtomicU8,
     clock: Clock,
+    #[cfg(windows)]
+    console: &'static core_instance::handoff::Console,
+    #[cfg(target_os = "linux")]
     wake: UnixStream,
+    #[cfg(target_os = "linux")]
     thread: OnceLock<Thread>,
     /// Observation only: reports each wait the watcher is about to enter.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
 }
 impl Shared {
@@ -84,17 +97,21 @@ impl Shared {
     fn notify(&self) {
         // Both waits, including capture-free ordinary shutdown, are covered.
         self.unpark();
+        #[cfg(target_os = "linux")]
         sys::wake(self.wake.as_raw_fd());
     }
     fn unpark(&self) {
+        #[cfg(windows)]
+        self.console.wake();
         // Linux std's parker uses atomics/futex, not a mutex or fd I/O.
+        #[cfg(target_os = "linux")]
         if let Some(thread) = self.thread.get() {
             thread.unpark();
         }
     }
     /// Test observation of the wait the watcher is about to enter. It neither
     /// wakes the watcher nor moves a clock.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn report(&self, inbox: bool, deadline: Option<(u64, Kind)>, timeout_ms: i32) {
         if let Some(probe) = &self.probe {
             let _ = probe.send(test_clock::WaitProbe {
@@ -140,12 +157,14 @@ impl Observer {
             self.0.notify();
         }
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn before_read(&self, inbox: RawFd) {
         if sys::pending(inbox) {
             self.0.signal();
             self.0.notify();
         }
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn read_pending<T>(
         &self,
         inbox: RawFd,
@@ -186,10 +205,13 @@ struct Watchdog {
     handle: Option<JoinHandle<()>>,
 }
 impl Watchdog {
+    #[cfg(target_os = "linux")]
     fn prepare(
         inbox: &impl AsRawFd,
         clock: Clock,
-        #[cfg(test)] probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
+        #[cfg(all(test, target_os = "linux"))] probe: Option<
+            std::sync::mpsc::Sender<test_clock::WaitProbe>,
+        >,
     ) -> io::Result<Self> {
         // Before any new fd could reuse a closed stderr.
         let diagnostic = sys::Diagnostic::prepare();
@@ -202,7 +224,7 @@ impl Watchdog {
             clock,
             wake,
             thread: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             probe,
         });
         let (setup, ready) = std::sync::mpsc::sync_channel(1);
@@ -258,6 +280,7 @@ impl Watchdog {
             .map_err(|_| io::Error::other("shutdown watchdog panicked"))
     }
 }
+#[cfg(target_os = "linux")]
 fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: sys::Diagnostic) {
     let mut monitor = Some(inbox.as_raw_fd());
     loop {
@@ -285,7 +308,7 @@ fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: s
             }
         } else if inbox_fd.is_none() {
             // park's token plus re-reading atomics on wake prevents lost wake.
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             shared.report(false, None, -1);
             thread::park();
             continue;
@@ -295,7 +318,7 @@ fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: s
         } else {
             -1
         };
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         shared.report(
             inbox_fd.is_some(),
             armed.then(|| (deadline_of(state), kind_of(state))),
@@ -343,6 +366,7 @@ impl Drop for Lifetime {
 }
 
 /// Both product entries and composition tests use this exact outer lifetime.
+#[cfg(target_os = "linux")]
 pub fn run_with_runtime<C, T, E: From<io::Error>>(
     context: C,
     inbox: ShutdownInbox,
@@ -352,27 +376,52 @@ pub fn run_with_runtime<C, T, E: From<io::Error>>(
         context,
         inbox,
         Clock::Real(Instant::now()),
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         None,
         entry,
     )
 }
+#[cfg(target_os = "linux")]
 fn run<I: AsRawFd, C, T, E: From<io::Error>>(
     context: C,
     inbox: I,
     clock: Clock,
-    #[cfg(test)] probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
+    #[cfg(all(test, target_os = "linux"))] probe: Option<
+        std::sync::mpsc::Sender<test_clock::WaitProbe>,
+    >,
     entry: impl FnOnce(C, &Runtime, I, Observer) -> Result<T, E>,
 ) -> Result<Result<T, E>, SetupFailure<C>> {
-    let mut watchdog = match Watchdog::prepare(
+    let watchdog = match Watchdog::prepare(
         &inbox,
         clock,
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         probe,
     ) {
         Ok(watchdog) => watchdog,
         Err(error) => return Err(SetupFailure { error, context }),
     };
+    drive(context, watchdog, inbox, entry)
+}
+
+#[cfg(windows)]
+pub fn run_with_runtime<C, T, E: From<io::Error>>(
+    context: C,
+    inbox: ShutdownInbox,
+    entry: impl FnOnce(C, &Runtime, ShutdownInbox, Observer) -> Result<T, E>,
+) -> Result<Result<T, E>, SetupFailure<C>> {
+    let watchdog = match prepare_console(inbox) {
+        Ok(watchdog) => watchdog,
+        Err(error) => return Err(SetupFailure { error, context }),
+    };
+    drive(context, watchdog, inbox, entry)
+}
+
+fn drive<C, T, I, E: From<io::Error>>(
+    context: C,
+    mut watchdog: Watchdog,
+    inbox: I,
+    entry: impl FnOnce(C, &Runtime, I, Observer) -> Result<T, E>,
+) -> Result<Result<T, E>, SetupFailure<C>> {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -406,4 +455,55 @@ fn run<I: AsRawFd, C, T, E: From<io::Error>>(
         finish?;
         Ok(value)
     }))
+}
+
+#[cfg(windows)]
+fn prepare_console(inbox: ShutdownInbox) -> io::Result<Watchdog> {
+    let shared = Arc::new(Shared {
+        clock: Clock::Real(Instant::now()),
+        deadline: Deadline::new(),
+        observations: AtomicU8::new(0),
+        wiring: AtomicU8::new(0),
+        console: inbox.console(),
+    });
+    let worker = shared.clone();
+    let handle = thread::Builder::new()
+        .name("core-shutdown".into())
+        .spawn(move || {
+            let mut seen = 0;
+            loop {
+                let state = worker.deadline.get();
+                if state == COMPLETED {
+                    worker.console.complete();
+                    return;
+                }
+                if state == EXPIRED || worker.deadline.expire(state, worker.clock.now()) {
+                    terminate();
+                }
+                let receipts = worker.console.receipts();
+                if receipts != seen {
+                    seen = receipts;
+                    worker.signal();
+                    worker.console.publish();
+                    continue;
+                }
+                let timeout = if state == DORMANT {
+                    -1
+                } else {
+                    worker.clock.timeout(deadline_of(state)).min(1000)
+                };
+                if !worker.console.wait(timeout) {
+                    terminate();
+                }
+            }
+        })?;
+    Ok(Watchdog {
+        observer: Observer(shared),
+        handle: Some(handle),
+    })
+}
+
+#[cfg(windows)]
+fn terminate() -> ! {
+    windows_security::job::exit_immediately(74)
 }

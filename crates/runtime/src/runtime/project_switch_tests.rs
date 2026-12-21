@@ -325,7 +325,7 @@ async fn declared_trust_gates_project_rules_and_repository_skills() {
 fn linked_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let (temp, repo) = canonical_repo();
     let link = temp.path().join("link");
-    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    test_support::files::symlink_dir(&repo, &link).unwrap();
     (temp, repo, link)
 }
 
@@ -627,7 +627,7 @@ async fn untrusted_project_delegate_load_skills_explains_the_trust_gate() {
 /// `link` becomes a symlink to `target`, creating the directories above it.
 fn symlink(target: &std::path::Path, link: &std::path::Path) {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(target, link).unwrap();
+    test_support::files::symlink_existing(target, link).unwrap();
 }
 
 // The trust hint must not report skills outside the project: a symlinked

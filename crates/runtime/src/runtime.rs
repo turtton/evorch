@@ -3,7 +3,7 @@
 mod admission;
 mod artifacts;
 mod benchmark;
-pub(crate) use benchmark::production_executor as benchmark_executor;
+pub use benchmark::production_executor as benchmark_executor;
 mod browser_observation;
 mod cancellation;
 pub use browser_observation::{BrowserExecutionObservation, BrowserExecutionReader};
@@ -63,6 +63,8 @@ mod nested_orchestrator;
 pub(crate) mod output;
 pub use output::HostCompletedOutput;
 pub(crate) use output::{plan_ended, plan_status};
+mod process_owner;
+pub use process_owner::ProcessOwner;
 mod project;
 pub(crate) mod questions;
 pub(crate) mod saved_children;

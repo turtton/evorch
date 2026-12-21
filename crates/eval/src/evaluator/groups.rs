@@ -24,6 +24,9 @@ use crate::output;
 use crate::report::{self, Report};
 use crate::runner::{BASELINE, CANDIDATE};
 
+#[cfg(windows)]
+const CLI: &str = "evorch.exe";
+#[cfg(unix)]
 const CLI: &str = "evorch";
 const COMMON_FILE: &str = "common.toml";
 const TAIL_BYTES: u64 = 16 * 1024;
@@ -42,6 +45,9 @@ use crate::inspection::{
 /// # Errors
 /// Names where it looked when neither has one.
 pub fn find_cli(exe: Option<&Path>, path: Option<&OsStr>) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let executable = |candidate: &Path| windows_security::validate_executable(candidate).is_ok();
+    #[cfg(unix)]
     let executable = |candidate: &Path| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(candidate)

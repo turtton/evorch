@@ -18,10 +18,10 @@ pub struct InheritedHandoffProof {
     successor_epoch: u64,
     nonce_hash: String,
     successor_build: String,
+    predecessor_build: Option<String>,
 }
 impl InheritedHandoffProof {
-    // Production adoption is Linux-only; the shared proof stays portable.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     // 07b-4a calls this only after validating the inherited descriptors.
     pub(crate) fn new(
         restart_id: String,
@@ -36,7 +36,20 @@ impl InheritedHandoffProof {
             successor_epoch,
             nonce_hash,
             successor_build,
+            predecessor_build: None,
         }
+    }
+    #[cfg(any(windows, feature = "recovery-test-support"))]
+    pub(crate) fn with_predecessor(mut self, measured: String) -> Self {
+        self.predecessor_build = Some(measured);
+        self
+    }
+    /// A Windows successor can measure its live predecessor. On exec-based
+    /// systems there is no distinct predecessor process after the transfer.
+    pub fn matches_predecessor(&self, recorded: &str) -> bool {
+        self.predecessor_build
+            .as_deref()
+            .is_none_or(|value| value == recorded)
     }
     pub fn restart_id(&self) -> &str {
         &self.restart_id

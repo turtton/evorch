@@ -81,16 +81,27 @@ impl Args {
 }
 
 pub(crate) fn spec(name: &str) -> ToolSpec {
-    ToolSpec { description_overridden: false, codex_nullable_closed_v1: false, name: name.into(),
-        description: "Generate or edit one PNG material image via the OpenAI API. Reference images are sent to OpenAI without a separate approval. Images consume substantial usage quota. Choose workspace or this thread's $TMPDIR; existing files are overwritten, parents must exist. Up to 5 png/jpeg/gif/webp references, each <=8 MiB, are resized to <=2048px before sending. No masks. Optional variant: max_side 64..2048, jpeg (quality 85) or png; jpeg with transparent_background is rejected. A <=1024px preview is returned. Decide whether to adopt the image or use it only as reference. Do not substitute generated images for UI mocks: build the UI in HTML, reference material variants by relative path, then render_artifact.".into(),
+    let scratch = if cfg!(windows) {
+        crate::scratch::FILE_SCRATCH
+    } else {
+        "this thread's $TMPDIR"
+    };
+    ToolSpec {
+        description_overridden: false,
+        codex_nullable_closed_v1: false,
+        name: name.into(),
+        description: format!(
+            "Generate or edit one PNG material image via the OpenAI API. Reference images are sent to OpenAI without a separate approval. Images consume substantial usage quota. Choose workspace or {scratch}; existing files are overwritten, parents must exist. Up to 5 png/jpeg/gif/webp references, each <=8 MiB, are resized to <=2048px before sending. No masks. Optional variant: max_side 64..2048, jpeg (quality 85) or png; jpeg with transparent_background is rejected. A <=1024px preview is returned. Decide whether to adopt the image or use it only as reference. Do not substitute generated images for UI mocks: build the UI in HTML, reference material variants by relative path, then render_artifact."
+        ),
         input_schema: json!({"type":"object", "properties": {
             "prompt":{"type":"string","minLength":1},
-            "output_path":{"type":"string","description":"Required .png path in workspace or this thread's $TMPDIR"},
+            "output_path":{"type":"string","description":format!("Required .png path in workspace or {scratch}")},
             "reference_image_paths":{"type":"array","maxItems":5,"items":{"type":"string"}},
             "transparent_background":{"type":"boolean"},
             "variant":{"type":"object","properties":{"max_side":{"type":"integer","minimum":64,"maximum":2048},"format":{"type":"string","enum":["jpeg","png"]}},"required":["max_side","format"],"additionalProperties":false},
             "size":{"type":"string"}, "quality":{"type":"string"}
-        },"required":["prompt","output_path"],"additionalProperties":false}) }
+        },"required":["prompt","output_path"],"additionalProperties":false}),
+    }
 }
 
 fn allowed(state: &LoopState) -> bool {

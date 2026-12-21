@@ -70,9 +70,22 @@ mod raw {
             kind: ChildKind,
             label: Option<&str>,
             (mut command, launch): (std::process::Command, process::Launch),
+            #[cfg(windows)] single_process: bool,
         ) -> io::Result<Self> {
-            let mut child = command.spawn()?;
+            let child = command.spawn()?;
+            #[cfg(unix)]
             let group = ProcessGroup::new(Some(child.id()));
+            #[cfg(windows)]
+            let group = {
+                let handle = std::os::windows::io::AsHandle::as_handle(&child);
+                if single_process {
+                    ProcessGroup::assign_single(handle)?
+                } else {
+                    ProcessGroup::assign(handle)?
+                }
+            };
+            #[cfg(target_os = "macos")]
+            let mut child = child;
             #[cfg(target_os = "macos")]
             let (control, entry) = match launch.handshake(child.id(), group.stop_flag(), || {
                 Ok(admission.register_pty_group(kind, label, &group))
@@ -174,7 +187,7 @@ mod raw {
         }
 
         #[cfg(not(target_os = "macos"))]
-        fn wait_for_leader(&mut self, leader: rustix::process::Pid) -> io::Result<ExitStatus> {
+        fn wait_for_leader(&mut self, leader: process::Pid) -> io::Result<ExitStatus> {
             process::wait_for_exit(leader)?;
             let child = &mut self.child;
             let status = self
@@ -270,10 +283,7 @@ mod raw {
         }
 
         #[cfg(not(target_os = "macos"))]
-        fn try_wait_for_leader(
-            &mut self,
-            leader: rustix::process::Pid,
-        ) -> io::Result<Option<ExitStatus>> {
+        fn try_wait_for_leader(&mut self, leader: process::Pid) -> io::Result<Option<ExitStatus>> {
             match process::has_exited(leader) {
                 Ok(false) => Ok(None),
                 Ok(true) => {

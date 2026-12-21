@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
 
 mod args;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod planned_entry;
 fn main() -> std::process::ExitCode {
     let result = run();
@@ -42,14 +42,14 @@ fn main() -> std::process::ExitCode {
     }
 }
 fn run() -> Result<(), BootstrapError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mask = Arc::new(core_instance::handoff::BlockedShutdownSignals::at_entry()?);
     // Before the planned/cold split and before any thread exists; the exec'd image re-enters here.
     evorch_core::allocator::configure_at_entry();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let entry = core_instance::handoff::entry::EntryOptions::parse(std::env::args_os().skip(1))?;
     // Inspect before config/DB/runtime/any new ShutdownInbox. Never fall back to Cold.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let inherited = match entry.mode {
         core_instance::handoff::entry::BootMode::Cold => None,
         core_instance::handoff::entry::BootMode::PlannedHandoff(handoff) => {
@@ -57,7 +57,7 @@ fn run() -> Result<(), BootstrapError> {
             Some(unsafe { handoff.inspect()? })
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let args = args::parse(
         entry
             .args
@@ -65,9 +65,9 @@ fn run() -> Result<(), BootstrapError> {
             .map(|arg| arg.into_string().map_err(|_| "invalid UTF-8 option"))
             .collect::<Result<Vec<_>, _>>()?,
     )?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let args = args::parse(std::env::args().skip(1))?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(inherited) = inherited {
         if args.mode != args::Mode::Serve || args.launch_fd.is_some() {
             return Err("invalid planned handoff mode".into());
@@ -94,16 +94,20 @@ fn run() -> Result<(), BootstrapError> {
             .ok_or("cannot resolve config directory; pass --config-dir")?;
         return Ok(evorch_core::connect_stdio::run(&config_dir)?);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if entry.describe {
-        // The installed guard has already hashed /proc/self/exe to bind this
-        // caller. Do not scan the same ELF again inside the bounded probe.
-        let sha256 = _caller_sha256.ok_or("missing verified caller digest")?;
+        // The Linux guard already hashed the running ELF. On Windows the
+        // mapped PE is verified before publishing the build identity.
+        #[cfg(target_os = "linux")]
+        let build = format!(
+            "sha256:{}",
+            _caller_sha256.ok_or("missing verified caller digest")?
+        );
+        #[cfg(windows)]
+        let build = core_instance::running_build_identity()?;
         serde_json::to_writer(
             std::io::stdout(),
-            &evorch_core::handoff_description::describe_with_verified_identity(format!(
-                "sha256:{sha256}"
-            ))?,
+            &evorch_core::handoff_description::describe_with_verified_identity(build)?,
         )?;
         println!();
         return Ok(());
@@ -134,8 +138,10 @@ fn run() -> Result<(), BootstrapError> {
         Some(fd) => unsafe { LaunchGuard::adopt(&identity, fd)? },
         None => LaunchGuard::acquire(&identity)?,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
+        #[cfg(windows)]
+        core_instance::running_build_identity()?;
         let inbox = mask.inbox()?;
         evorch_core::lifecycle::shutdown_watchdog::run_with_runtime(
             (identity.config_dir().to_path_buf(), args.web, launch, mask),
@@ -146,7 +152,7 @@ fn run() -> Result<(), BootstrapError> {
         )
         .map_err(|failure| -> BootstrapError { failure.error.into() })?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -156,38 +162,36 @@ async fn serve(
     config_dir: PathBuf,
     web: bool,
     launch: LaunchGuard,
-    #[cfg(target_os = "linux")] inbox: core_instance::handoff::ShutdownInbox,
-    #[cfg(target_os = "linux")] observer: evorch_core::lifecycle::shutdown_watchdog::Observer,
-    #[cfg(target_os = "linux")] mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
+    #[cfg(any(target_os = "linux", windows))] inbox: core_instance::handoff::ShutdownInbox,
+    #[cfg(any(target_os = "linux", windows))]
+    observer: evorch_core::lifecycle::shutdown_watchdog::Observer,
+    #[cfg(any(target_os = "linux", windows))] mask: Arc<
+        core_instance::handoff::BlockedShutdownSignals,
+    >,
 ) -> Result<(), BootstrapError> {
     // The runtime exists and the entry work that needs one thread is done.
     // From here the watchdog itself observes a pending signal. A signal during
     // a long boot therefore starts the 85 s shutdown budget before the stop is
     // accepted, which only shortens what is left after acceptance.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     observer.watch_signals();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let teardown = observer.clone();
     evorch_core::logging::start();
     evorch_core::malloc_trim::spawn_periodic();
     let instance = Arc::new(Instance::acquire_default(&launch)?);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let options =
         evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), web);
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/state")))
-        .ok_or("cannot resolve ownership state directory")?
-        .join("evorch");
     // Same owner registry as the unchanged GUI (ADR 0045).
     let bootstrap = BootstrapOptions {
         config_dir,
-        ownership_root: state_dir.join("threads"),
+        ownership_root: core_instance::ownership_root()?,
         project_root: std::env::current_dir()?,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut host = BootstrappedHost::open_cold_product(bootstrap, &instance.identity).await?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let mut host = BootstrappedHost::open_for_core_with_identity(
         bootstrap,
         &CoreGraphRecovery,
@@ -199,17 +203,17 @@ async fn serve(
         tracing::warn!(%error, "orphan scratch collection request failed");
     }
     let backend = HostBackend::new(host.host.clone(), instance.identity.clone());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let backend = backend.with_cold_startup_fence();
     let backend = Arc::new(backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let signals = OperatorSignals::from_inbox(inbox)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let signals = OperatorSignals::new()?;
     let mut lifecycle = LifecycleDriver::new(&host);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     lifecycle.set_shutdown_watchdog(observer)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let exit = evorch_core::lifecycle::product_exit::ProductExitContext::new(
         instance.clone(),
         mask,
@@ -224,19 +228,19 @@ async fn serve(
     let server = match web_access.start_at_boot(&host.config.web, &backend).await {
         Ok(s) => s,
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             teardown.teardown_started();
             host.shutdown().await?;
             return Err(e.into());
         }
     };
-    let listener = match instance.bind().and_then(|l| {
-        l.set_nonblocking(true)?;
-        tokio::net::UnixListener::from_std(l)
-    }) {
+    let bound = instance
+        .bind()
+        .and_then(evorch_core::lifecycle::local_listener);
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             teardown.teardown_started();
             if let Some(s) = server {
                 s.shutdown().await?;
@@ -246,7 +250,7 @@ async fn serve(
         }
     };
     if let Err(e) = backend.publish_endpoint(instance.clone()) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         teardown.teardown_started();
         if let Some(s) = server {
             s.shutdown().await?;
@@ -254,7 +258,7 @@ async fn serve(
         host.shutdown().await?;
         return Err(e.into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Err(error) = host
         .activate_cold_product(&CoreGraphRecovery::for_cold_product(
             instance.clone(),
@@ -262,7 +266,7 @@ async fn serve(
         ))
         .await
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         teardown.teardown_started();
         backend.close();
         if let Some(s) = server {
@@ -273,12 +277,12 @@ async fn serve(
     }
     lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let inputs = inputs
         .with_finalization(lifecycle.finalization(), &exit)
         .with_stop(lifecycle.stop_handle());
     evorch_core::admin_composition::install(&inputs);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     backend.finish_cold_startup();
     drop(launch); // close only; never unlock the parent/child shared OFD
     // Explicit readiness AFTER both listeners bind. stdout is machine-readable.
@@ -293,14 +297,14 @@ async fn serve(
             listener,
             server,
             signals,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             &exit,
         )
         .await;
     host.shutdown().await?;
     drop(backend);
     drop(host); // storage leases before the lifetime lock
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     drop(exit);
     drop(instance);
     outcome?;

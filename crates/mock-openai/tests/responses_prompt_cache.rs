@@ -248,3 +248,7 @@ async fn openai_client_round_trips_tool_calls_with_input_derived_cache() {
     );
     assert_append_only(CacheProtocol::Codex, &requests[0].body, &requests[1].body).unwrap();
 }
+
+#[cfg(windows)]
+#[path = "responses_prompt_cache/windows.rs"]
+mod windows;

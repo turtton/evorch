@@ -58,6 +58,20 @@ impl Sandbox for PlannedSandbox {
         self.active()?.wrap(spec)
     }
 
+    fn prepare_shell(
+        &self,
+        spec: crate::exec::ShellSpec,
+    ) -> Result<crate::exec::ShellLaunch, SandboxError> {
+        self.active()?.prepare_shell(spec)
+    }
+
+    fn prepare_process(
+        &self,
+        spec: crate::exec::ProcessSpec,
+    ) -> Result<crate::exec::ProcessLaunch, SandboxError> {
+        self.active()?.prepare_process(spec)
+    }
+
     fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, SandboxError> {
         self.active()?.with_network_access()
     }

@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_UPDATE_PATH_BYTES: usize = 4096;
 pub const MAX_UPDATE_HOLD_SECS: u32 = 3600;
 
-/// What `stat` reported for a file when Prepare inspected it. A later change is a changed file.
+/// Volume and file index on Windows, device and inode on Unix. Both
+/// represent the metadata change time as Unix seconds and nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileIdentity {
@@ -160,7 +161,11 @@ impl UpdatePrepared {
         if let Some(link) = &self.link {
             absolute_path("update.link", link)?;
             let (parent, name) = link.rsplit_once('/').unwrap_or(("", ""));
-            if !plain(name) || !plain_path(parent) || !parent.ends_with("/update/links") {
+            if !self.root.starts_with('/')
+                || !plain(name)
+                || !plain_path(parent)
+                || !parent.ends_with("/update/links")
+            {
                 return Err(ValidationError::Inconsistent {
                     field: "update.link",
                     reason: "must be a direct child of the update links directory",
@@ -187,7 +192,7 @@ impl UpdatePrepared {
 
 fn absolute_path(field: &'static str, path: &str) -> Result<(), ValidationError> {
     check_line(field, path, MAX_UPDATE_PATH_BYTES, false)?;
-    if !path.starts_with('/') {
+    if !((path.starts_with('/') && !path.starts_with("//")) || windows_disk(path)) {
         return Err(ValidationError::Inconsistent {
             field,
             reason: "must be an absolute path",
@@ -196,8 +201,47 @@ fn absolute_path(field: &'static str, path: &str) -> Result<(), ValidationError>
     Ok(())
 }
 
+// The wire carries canonical paths from one local host. Recognize both
+// representations without depending on the receiver's native separators.
+fn windows_disk(path: &str) -> bool {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
+        return false;
+    }
+    path[3..].split('\\').all(|name| {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        plain(name)
+            && !name.ends_with([' ', '.'])
+            && !name
+                .chars()
+                .any(|c| c.is_control() || "/:<>\"|?*".contains(c))
+            && name.encode_utf16().count() <= 255
+            && !matches!(
+                stem.as_str(),
+                "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            && !port.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    })
+}
+
 /// Lexical containment: the core already resolved symlinks before it wrote these paths.
 fn under(root: &str, path: &str) -> bool {
+    if !root.starts_with('/') {
+        // Both inputs passed windows_disk above. Require the exact canonical
+        // prefix, including a component boundary, even on a case-sensitive volume.
+        return path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('\\'));
+    }
     let root = root.trim_end_matches('/');
     path.strip_prefix(root)
         .and_then(|rest| rest.strip_prefix('/'))
@@ -279,6 +323,38 @@ mod tests {
         let mut value = prepared();
         value.hold_secs = 0;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn windows_updates_use_complete_local_drive_components_and_never_unix_links() {
+        let mut value = prepared();
+        value.root = r"\\?\C:\更新 folder".into();
+        value.gui.path = r"\\?\C:\更新 folder\bin\gui.exe".into();
+        value.core.path = r"\\?\C:\更新 folder\bin\core.exe".into();
+        assert!(value.validate().is_err());
+        value.link = None;
+        value.validate().unwrap();
+        for bad in [
+            r"\\?\C:\更新 folder2\core.exe",
+            r"\\?\C:\更新 folder",
+            r"\\?\C:\更新 folder\..\core.exe",
+            r"\\?\C:\更新 folder\\core.exe",
+            r"\\?\C:\更新 folder\bin\core.exe:stream",
+            r"\\?\C:\更新 folder\NUL.exe",
+            r"\\?\C:\更新 folder\bin.\core.exe",
+            r"\\?\C:\更新 folder\bin/core.exe",
+            r"\\.\C:\更新 folder\bin\core.exe",
+            r"\\host\share\core.exe",
+            r"\\?\UNC\host\share\core.exe",
+            r"\\?\GLOBALROOT\Device\core.exe",
+        ] {
+            value.core.path = bad.into();
+            assert!(value.validate().is_err(), "{bad}");
+        }
+        value.root = r"D:\out".into();
+        value.gui.path = r"D:\out\gui.exe".into();
+        value.core.path = r"D:\out\core.exe".into();
+        value.validate().unwrap();
     }
 
     #[test]

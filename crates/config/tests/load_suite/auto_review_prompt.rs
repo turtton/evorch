@@ -156,12 +156,74 @@ fn saving_sandbox_settings_keeps_the_destination_value() {
     assert!(!loaded.sandbox.web_tools_enabled);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod source {
     use super::*;
 
     const TEXT: &str = "[sandbox]\nauto_review_prompt = \"guidance\"\n";
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_tracks_the_actual_file_and_releases_it_for_settings_saves() {
+        let user = tempfile::tempdir().unwrap();
+        let root = user.path().canonicalize().unwrap();
+        let path = root.join("config.toml");
+        write(&path, TEXT);
+        let load = || Config::load_strict(&options(&root)).unwrap();
+        let identity = load().auto_review_prompt_source.expect("recorded");
+        assert!(identity.still_holds());
+        assert_eq!(identity.real, path.canonicalize().unwrap());
+        write(&path, &format!("{TEXT}# edit\n"));
+        assert!(!identity.still_holds());
+        let before = load().auto_review_prompt_source.unwrap();
+        save_sandbox(
+            &path,
+            config::SandboxConfig {
+                web_tools_enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!before.still_holds());
+        let loaded = load();
+        assert_eq!(prompt(&loaded), Some("guidance"));
+        assert!(!loaded.sandbox.web_tools_enabled);
+        let current = loaded.auto_review_prompt_source.unwrap();
+        assert!(current.still_holds());
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        write(&path, TEXT);
+        assert!(!current.still_holds());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_loads_settings_but_cannot_bind_an_ambiguous_or_writable_file() {
+        let user = tempfile::tempdir().unwrap();
+        let root = user.path().canonicalize().unwrap();
+        let path = root.join("config.toml");
+        write(&path, TEXT);
+        let load = || Config::load_strict(&options(&root)).unwrap();
+        let initial = load().auto_review_prompt_source.unwrap();
+        let alias = root.join("second.toml");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(!initial.still_holds());
+        let linked = load();
+        assert_eq!(prompt(&linked), Some("guidance"));
+        assert!(linked.auto_review_prompt_source.is_none());
+
+        std::fs::remove_file(alias).unwrap();
+        assert!(load().auto_review_prompt_source.is_some());
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let busy = load();
+        assert_eq!(prompt(&busy), Some("guidance"));
+        assert!(busy.auto_review_prompt_source.is_none());
+        drop(writer);
+        assert!(load().auto_review_prompt_source.is_some());
+        write(&root.join("config.toml:alternate"), "stream");
+        assert!(load().auto_review_prompt_source.is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_disk_read_records_the_real_path() {
         let user = tempfile::tempdir().unwrap();

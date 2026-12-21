@@ -59,6 +59,7 @@ pub fn nix_candidates(home: Option<&Path>, is_executable: impl Fn(&Path) -> bool
 }
 
 /// [`nix_candidates`] on this machine.
+#[cfg(unix)]
 pub fn installed_nix() -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let home = std::env::var_os("HOME").map(PathBuf::from);

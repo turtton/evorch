@@ -9,10 +9,17 @@ use std::{
     },
     time::Duration,
 };
-use test_socket_dir::SplitDir;
+#[cfg(windows)]
+use tempfile::TempDir as TestDir;
+#[cfg(unix)]
+use test_socket_dir::SplitDir as TestDir;
+#[cfg(unix)]
+use tokio::net::{UnixListener as Listener, UnixStream as Stream};
+#[cfg(windows)]
+#[path = "mcp_stdio/windows.rs"]
+mod windows;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::mpsc,
 };
 use tools::mcp::{
@@ -24,6 +31,8 @@ use tools::mcp::{
     },
     types::*,
 };
+#[cfg(windows)]
+use windows::{Listener, Stream};
 
 #[derive(Debug)]
 struct TestClock(bool);
@@ -74,10 +83,21 @@ impl McpProcessLimiter for Limiter {
         }))
     }
 }
+// Bound waits for the Windows controls even when a peer fails before
+// announcing itself. The Unix tests retain their event-driven timing.
+async fn within<F: std::future::Future>(future: F) -> F::Output {
+    #[cfg(windows)]
+    return tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .expect("MCP fixture deadline");
+    #[cfg(unix)]
+    future.await
+}
+
 struct Harness {
-    dir: SplitDir,
+    dir: TestDir,
     control: PathBuf,
-    listener: UnixListener,
+    listener: Listener,
     limiter: Arc<Limiter>,
     released: mpsc::UnboundedReceiver<()>,
     ledger: ApprovalLedger,
@@ -87,15 +107,33 @@ impl Harness {
     fn new(steps: &[Value]) -> Self {
         // Keep the Unix socket path below the OS's sockaddr_un limit even when
         // the runner's TMPDIR is a long scratch path.
-        let dir = test_socket_dir::SplitDir::new();
+        #[cfg(unix)]
+        let dir = TestDir::new();
+        #[cfg(windows)]
+        let dir = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(
             root.join("peer.jsonl"),
             steps.iter().map(|s| format!("{s}\n")).collect::<String>(),
         )
         .unwrap();
-        let control = dir.sockets().join("control");
-        let listener = UnixListener::bind(&control).unwrap();
+        #[cfg(unix)]
+        let (control, listener) = {
+            let endpoint = dir.sockets().join("control");
+            let listener = Listener::bind(&endpoint).unwrap();
+            (endpoint, listener)
+        };
+        #[cfg(windows)]
+        let (control, listener) = Listener::new();
+        #[cfg(unix)]
+        let executable = server_binary();
+        #[cfg(windows)]
+        let executable = {
+            // Cargo output may be hard-linked. Use a fresh installed image.
+            let image = root.join("MCP test server.exe");
+            std::fs::copy(server_binary(), &image).unwrap();
+            image
+        };
         let (released, rx) = mpsc::unbounded_channel();
         let ledger = ApprovalLedger::at_user_config_dir(root.join("consent")).unwrap();
         let inspection = McpApprovalInspection {
@@ -106,7 +144,7 @@ impl Harness {
             source_revision: config::mcp::SourceRevision::from_sources(None, Some(b"fixture")),
             fingerprint: ApprovalFingerprint::from_projection(b"stdio-test-fixture"),
             summary: McpApprovalSummary {
-                executable: Some(server_binary()),
+                executable: Some(executable),
                 canonical_cwd: Some(root),
                 destination: None,
                 environment_keys: vec![],
@@ -135,7 +173,7 @@ impl Harness {
             scope: self.inspection.scope.clone(),
             fingerprint: self.inspection.fingerprint,
             transport: ResolvedMcpTransport::Stdio {
-                executable: server_binary(),
+                executable: self.inspection.summary.executable.clone().unwrap(),
                 args: vec![
                     Secret::from(root.join("peer.jsonl").to_string_lossy().into_owned()),
                     Secret::from(self.control.to_string_lossy().into_owned()),
@@ -169,7 +207,7 @@ impl Harness {
         self.connect_cancel(expires, CancelContext::default()).await
     }
     async fn connect_cancel(&self, expires: bool, cancel: CancelContext) -> Arc<StdioTransport> {
-        StdioTransport::connect_with_policy(
+        within(StdioTransport::connect_with_policy(
             self.server(),
             self.approval(),
             self.limiter.clone(),
@@ -179,17 +217,28 @@ impl Harness {
                 term_grace: Duration::ZERO,
                 clock: Arc::new(TestClock(expires)),
             },
-        )
+        ))
         .await
         .unwrap()
     }
-    async fn peer(&self) -> BufReader<UnixStream> {
-        let mut peer = BufReader::new(self.listener.accept().await.unwrap().0);
+    async fn connection(&self, descendant: bool) -> BufReader<Stream> {
+        #[cfg(unix)]
+        let stream = {
+            let _ = descendant;
+            self.listener.accept().await.unwrap().0
+        };
+        #[cfg(windows)]
+        let stream = self.listener.accept(descendant).await;
+        BufReader::new(stream)
+    }
+
+    async fn peer(&self) -> BufReader<Stream> {
+        let mut peer = self.connection(false).await;
         event(&mut peer, "started").await;
         peer
     }
     async fn assert_released(&mut self) {
-        self.released.recv().await.unwrap();
+        within(self.released.recv()).await.unwrap();
         assert_eq!(self.limiter.live.load(Ordering::Acquire), 0);
     }
 }
@@ -207,10 +256,13 @@ fn server_binary() -> PathBuf {
                 .unwrap()
                 .parent()
                 .unwrap()
-                .join("mcp-test-server")
+                .join(format!("mcp-test-server{}", std::env::consts::EXE_SUFFIX))
         })
 }
-async fn event(peer: &mut BufReader<UnixStream>, name: &str) -> Value {
+async fn event(peer: &mut BufReader<Stream>, name: &str) -> Value {
+    within(next_event(peer, name)).await
+}
+async fn next_event(peer: &mut BufReader<Stream>, name: &str) -> Value {
     loop {
         let mut line = String::new();
         assert_ne!(
@@ -260,7 +312,7 @@ async fn golden(name: &str) {
     let mut h = Harness::new(&steps);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    let mut client = tools::mcp::McpClient::connect_transport(
+    let mut client = within(tools::mcp::McpClient::connect_transport(
         transport.clone(),
         "fixture".into(),
         TransportKind::Stdio,
@@ -270,7 +322,7 @@ async fn golden(name: &str) {
         },
         Duration::from_secs(600),
         CancelContext::default(),
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -281,17 +333,18 @@ async fn golden(name: &str) {
             ProtocolEra::Legacy
         }
     );
-    let tools = client.list_tools().await.unwrap();
+    let tools = within(client.list_tools()).await.unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo");
-    let result = client
-        .call_tool("echo", json!({"text":"hello"}))
+    let result = within(client.call_tool("echo", json!({"text":"hello"})))
         .await
         .unwrap();
     assert!(!result.is_error);
     assert_eq!(result.text(), "hello");
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 }
 #[tokio::test]
@@ -314,14 +367,15 @@ async fn stderr_does_not_deadlock() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    let response = transport
-        .exchange(req, CancelContext::default())
+    let response = within(transport.exchange(req, CancelContext::default()))
         .await
         .unwrap();
     assert_eq!(response.frames().len(), 1);
     event(&mut peer, "stderr_drained").await;
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 }
 async fn cancellation(legacy_initialize: bool, sticky: bool) {
@@ -346,30 +400,29 @@ async fn cancellation(legacy_initialize: bool, sticky: bool) {
     let cancel = CancelContext::default();
     let task_transport = transport.clone();
     let task_cancel = cancel.clone();
-    let task = tokio::spawn(async move { task_transport.exchange(req, task_cancel).await });
+    let task = tokio::spawn(async move { within(task_transport.exchange(req, task_cancel)).await });
     event(&mut peer, "read").await;
     if sticky {
         cancel.cancel();
     } else {
-        transport
-            .cancel(cancel_request(
-                1,
-                if legacy_initialize {
-                    ProtocolEra::Legacy
-                } else {
-                    ProtocolEra::Modern
-                },
-                if legacy_initialize {
-                    RequestPhase::Initialize
-                } else {
-                    RequestPhase::Request
-                },
-            ))
-            .await
-            .unwrap();
+        within(transport.cancel(cancel_request(
+            1,
+            if legacy_initialize {
+                ProtocolEra::Legacy
+            } else {
+                ProtocolEra::Modern
+            },
+            if legacy_initialize {
+                RequestPhase::Initialize
+            } else {
+                RequestPhase::Request
+            },
+        )))
+        .await
+        .unwrap();
     }
     assert_eq!(
-        task.await.unwrap().unwrap_err().kind,
+        within(task).await.unwrap().unwrap_err().kind,
         McpErrorKind::Cancelled
     );
     // Script rejects any initialize cancellation, and requires modern cancelled
@@ -401,19 +454,19 @@ async fn completed_ids_are_not_cancelled() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    transport
-        .exchange(req, CancelContext::default())
+    within(transport.exchange(req, CancelContext::default()))
         .await
         .unwrap();
-    transport
-        .cancel(cancel_request(
-            1,
-            ProtocolEra::Modern,
-            RequestPhase::Request,
-        ))
+    within(transport.cancel(cancel_request(
+        1,
+        ProtocolEra::Modern,
+        RequestPhase::Request,
+    )))
+    .await
+    .unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
         .await
         .unwrap();
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
     event(&mut peer, "complete").await;
     h.assert_released().await;
 }
@@ -424,8 +477,7 @@ async fn unknown_call_outcome_is_not_replayed() {
     let transport = h.connect().await;
     let mut peer = h.peer().await;
     assert_eq!(
-        transport
-            .exchange(req, CancelContext::default())
+        within(transport.exchange(req, CancelContext::default()))
             .await
             .unwrap_err()
             .kind,
@@ -436,19 +488,22 @@ async fn unknown_call_outcome_is_not_replayed() {
     h.assert_released().await;
     // An explicit replacement consumes the sole restart. It only launches: no
     // old tools/call may be sent into the replacement process.
-    transport.restart(CancelContext::default()).await.unwrap();
+    within(transport.restart(CancelContext::default()))
+        .await
+        .unwrap();
     let mut peer = h.peer().await;
     assert_eq!(
-        transport
-            .restart(CancelContext::default())
+        within(transport.restart(CancelContext::default()))
             .await
             .unwrap_err()
             .kind,
         McpErrorKind::Unavailable
     );
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     let mut remaining = String::new();
-    peer.read_to_string(&mut remaining).await.unwrap();
+    within(peer.read_to_string(&mut remaining)).await.unwrap();
     assert!(!remaining.contains("\"event\":\"read\""));
     h.assert_released().await;
 }
@@ -461,14 +516,16 @@ async fn stdio_shutdown_reaps_descendants() {
     ]);
     let transport = h.connect_clock(true).await;
     let _peer = h.peer().await;
-    let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
+    let mut descendant = h.connection(true).await;
     event(&mut descendant, "descendant_ready").await;
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 1);
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     // Descendant deliberately holds the inherited stdio pipes and its own
     // control stream. EOF proves group cleanup, not merely leader reap.
     let mut byte = [0];
-    assert_eq!(descendant.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(within(descendant.read(&mut byte)).await.unwrap(), 0);
     h.assert_released().await;
 }
 #[tokio::test]
@@ -480,11 +537,11 @@ async fn owner_drop_reaps_descendants() {
     ]);
     let transport = h.connect_clock(true).await;
     let _peer = h.peer().await;
-    let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
+    let mut descendant = h.connection(true).await;
     event(&mut descendant, "descendant_ready").await;
     drop(transport);
     let mut byte = [0];
-    assert_eq!(descendant.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(within(descendant.read(&mut byte)).await.unwrap(), 0);
     h.assert_released().await;
 }
 #[tokio::test]
@@ -492,12 +549,12 @@ async fn unapproved_stdio_never_spawns() {
     let mut h = Harness::new(&[json!({"event":"close"})]);
     let mut server = h.server();
     server.fingerprint = ApprovalFingerprint::from_projection(b"not-approved");
-    let result = StdioTransport::connect(
+    let result = within(StdioTransport::connect(
         server,
         h.approval(),
         h.limiter.clone(),
         CancelContext::default(),
-    )
+    ))
     .await;
     assert!(matches!(result, Err(error) if error.kind == McpErrorKind::NeedsApproval));
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 0);
@@ -509,8 +566,13 @@ async fn unapproved_stdio_never_spawns() {
         released: h.limiter.released.clone(),
         limit: 0,
     });
-    let result =
-        StdioTransport::connect(h.server(), h.approval(), limited, CancelContext::default()).await;
+    let result = within(StdioTransport::connect(
+        h.server(),
+        h.approval(),
+        limited,
+        CancelContext::default(),
+    ))
+    .await;
     assert!(matches!(result, Err(error) if error.kind == McpErrorKind::ProcessLimitReached));
     assert!(h.released.try_recv().is_err());
 }
@@ -526,12 +588,13 @@ async fn legacy_server_request_is_rejected_without_call_mutex() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    transport
-        .exchange(req, CancelContext::default())
+    within(transport.exchange(req, CancelContext::default()))
         .await
         .unwrap();
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 }
 #[tokio::test]
@@ -556,8 +619,7 @@ async fn malformed_and_oversized_stdout_fail_bounded() {
         let transport = h.connect().await;
         let _peer = h.peer().await;
         assert_eq!(
-            transport
-                .exchange(req, CancelContext::default())
+            within(transport.exchange(req, CancelContext::default()))
                 .await
                 .unwrap_err()
                 .kind,
@@ -577,8 +639,7 @@ async fn unknown_ids_are_ignored_but_bounded() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    let response = transport
-        .exchange(req, CancelContext::default())
+    let response = within(transport.exchange(req, CancelContext::default()))
         .await
         .unwrap();
     assert_eq!(response.frames().len(), 1);
@@ -590,7 +651,9 @@ async fn unknown_ids_are_ignored_but_bounded() {
         }
     ));
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 }
 #[tokio::test]
@@ -611,7 +674,7 @@ async fn environment_is_allowlisted_and_explicit_env_wins() {
             Secret::from("explicit-value".to_owned()),
         );
     }
-    let transport = StdioTransport::connect_with_policy(
+    let transport = within(StdioTransport::connect_with_policy(
         server,
         h.approval(),
         h.limiter.clone(),
@@ -620,12 +683,15 @@ async fn environment_is_allowlisted_and_explicit_env_wins() {
             clock: Arc::new(TestClock(false)),
             ..Default::default()
         },
-    )
+    ))
     .await
     .unwrap();
     let mut peer = h.peer().await;
     let state = event(&mut peer, "environment").await;
+    #[cfg(unix)]
     assert_eq!(state["cwd"], h.dir.path().to_string_lossy().as_ref());
+    #[cfg(windows)]
+    windows::same_cwd(h.dir.path(), state["cwd"].as_str().unwrap());
     assert_eq!(state["env"]["LANG"], "explicit-test-locale");
     assert_eq!(state["env"]["MCP_EXPLICIT"], "explicit-value");
     for key in state["env"].as_object().unwrap().keys() {
@@ -635,7 +701,9 @@ async fn environment_is_allowlisted_and_explicit_env_wins() {
             "unexpected inherited key {key}"
         );
     }
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     event(&mut peer, "complete").await;
     h.assert_released().await;
 }
@@ -655,10 +723,9 @@ async fn request_future_drop_flushes_cancelled_and_reaps() {
         let transport = h.connect().await;
         let mut peer = h.peer().await;
         let task_transport = transport.clone();
-        let task =
-            tokio::spawn(
-                async move { task_transport.exchange(req, CancelContext::default()).await },
-            );
+        let task = tokio::spawn(async move {
+            within(task_transport.exchange(req, CancelContext::default())).await
+        });
         event(&mut peer, "read").await;
         let _owner = if keep_owner {
             Some(transport)
@@ -667,7 +734,7 @@ async fn request_future_drop_flushes_cancelled_and_reaps() {
             None
         };
         task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(within(task).await.unwrap_err().is_cancelled());
         event(&mut peer, "complete").await;
         h.assert_released().await;
     }
@@ -678,27 +745,47 @@ fn runtime_teardown_still_reaps_before_releasing_permit() {
         .enable_all()
         .build()
         .unwrap();
-    let (mut h, transport, _peer, mut descendant) = runtime.block_on(async {
+    let (mut h, transport, witness) = runtime.block_on(async {
         let h = Harness::new(&[
             json!({"event":"spawn_descendant"}),
             json!({"event":"gate","name":"never_continue"}),
             json!({"event":"close"}),
         ]);
         let transport = h.connect().await;
-        let peer = h.peer().await;
-        let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
-        event(&mut descendant, "descendant_ready").await;
-        let descendant = descendant.into_inner().into_std().unwrap();
-        descendant.set_nonblocking(false).unwrap();
-        (h, transport, peer, descendant)
+        #[cfg(unix)]
+        let witness = {
+            let peer = h.peer().await;
+            let mut descendant = h.connection(true).await;
+            event(&mut descendant, "descendant_ready").await;
+            let descendant = descendant.into_inner().into_std().unwrap();
+            descendant.set_nonblocking(false).unwrap();
+            (peer, descendant)
+        };
+        #[cfg(windows)]
+        let witness = windows::Witness::observe(&h).await;
+        (h, transport, witness)
     });
     // Aborts the supervisor rather than calling transport.shutdown/Drop first.
     // Its fallback must use OS wait without relying on that dead runtime.
     drop(runtime);
-    h.released.blocking_recv().unwrap();
+    #[cfg(unix)]
+    {
+        let (_peer, mut descendant) = witness;
+        h.released.blocking_recv().unwrap();
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut descendant, &mut byte).unwrap(), 0);
+    }
+    #[cfg(windows)]
+    {
+        // The expired runtime cannot be used to drive this receiver.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(h.assert_released());
+        witness.assert_gone();
+    }
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 0);
-    let mut byte = [0];
-    assert_eq!(std::io::Read::read(&mut descendant, &mut byte).unwrap(), 0);
     drop(transport);
 }
 #[tokio::test]
@@ -717,13 +804,14 @@ async fn frame_limit_is_inclusive_and_unknown_flood_is_bounded() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    let response = transport
-        .exchange(req, CancelContext::default())
+    let response = within(transport.exchange(req, CancelContext::default()))
         .await
         .unwrap();
     assert_eq!(response.received_bytes, MAX_FRAME_BYTES);
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 
     let req = request(2, "tools/list");
@@ -741,18 +829,17 @@ async fn frame_limit_is_inclusive_and_unknown_flood_is_bounded() {
     // their own backpressure must not obstruct this flood scenario.
     let drain = tokio::spawn(async move {
         let mut discard = Vec::new();
-        peer.read_to_end(&mut discard).await.unwrap();
+        within(peer.read_to_end(&mut discard)).await.unwrap();
     });
     assert_eq!(
-        transport
-            .exchange(req, CancelContext::default())
+        within(transport.exchange(req, CancelContext::default()))
             .await
             .unwrap_err()
             .kind,
         McpErrorKind::LimitExceeded
     );
     h.assert_released().await;
-    drain.await.unwrap();
+    within(drain).await.unwrap();
 }
 
 #[tokio::test]
@@ -776,7 +863,8 @@ async fn owner_cancellation_cleans_up_idle_and_active_sessions() {
             } else {
                 CancelContext::default()
             };
-            let task = tokio::spawn(async move { transport.exchange(req, request_cancel).await });
+            let task =
+                tokio::spawn(async move { within(transport.exchange(req, request_cancel)).await });
             event(&mut peer, "read").await;
             Some(task)
         } else {
@@ -786,7 +874,7 @@ async fn owner_cancellation_cleans_up_idle_and_active_sessions() {
         event(&mut peer, "complete").await;
         if let Some(task) = task {
             assert_eq!(
-                task.await.unwrap().unwrap_err().kind,
+                within(task).await.unwrap().unwrap_err().kind,
                 McpErrorKind::Cancelled
             );
         }
@@ -809,17 +897,14 @@ async fn discover_deadline_drop_quarantines_late_stdio_response() {
     let mut peer = h.peer().await;
     let task_transport = transport.clone();
     let task = tokio::spawn(async move {
-        task_transport
-            .exchange(probe, CancelContext::default())
-            .await
+        within(task_transport.exchange(probe, CancelContext::default())).await
     });
     event(&mut peer, "read").await;
     // A protocol-layer deadline drops this future in exactly the same way.
     // We test the drop boundary, not elapsed time in an external subprocess.
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    let response = transport
-        .exchange(initialize, CancelContext::default())
+    assert!(within(task).await.unwrap_err().is_cancelled());
+    let response = within(transport.exchange(initialize, CancelContext::default()))
         .await
         .unwrap();
     assert_eq!(response.frames().len(), 1);
@@ -831,7 +916,9 @@ async fn discover_deadline_drop_quarantines_late_stdio_response() {
         }
     ));
     event(&mut peer, "complete").await;
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     h.assert_released().await;
 }
 
@@ -847,18 +934,18 @@ async fn server_shutdown_does_not_cancel_the_shared_run() {
     let failed_transport = failed.connect_cancel(false, shared_run.clone()).await;
     let _failed_peer = failed.peer().await;
     assert!(
-        failed_transport
-            .exchange(initialize, CancelContext::default())
+        within(failed_transport.exchange(initialize, CancelContext::default()))
             .await
             .is_err()
     );
     failed.assert_released().await;
     assert!(!shared_run.is_cancelled());
-    failed_transport.restart(shared_run.clone()).await.unwrap();
+    within(failed_transport.restart(shared_run.clone()))
+        .await
+        .unwrap();
     let _replacement_peer = failed.peer().await;
     assert!(!shared_run.is_cancelled());
-    failed_transport
-        .shutdown(ShutdownReason::InitializationFailed)
+    within(failed_transport.shutdown(ShutdownReason::InitializationFailed))
         .await
         .unwrap();
     failed.assert_released().await;
@@ -872,8 +959,12 @@ async fn server_shutdown_does_not_cancel_the_shared_run() {
     ]);
     let transport = healthy.connect_cancel(false, shared_run.clone()).await;
     let mut peer = healthy.peer().await;
-    transport.exchange(req, shared_run.clone()).await.unwrap();
-    transport.shutdown(ShutdownReason::Completed).await.unwrap();
+    within(transport.exchange(req, shared_run.clone()))
+        .await
+        .unwrap();
+    within(transport.shutdown(ShutdownReason::Completed))
+        .await
+        .unwrap();
     event(&mut peer, "complete").await;
     healthy.assert_released().await;
     assert!(!shared_run.is_cancelled());
@@ -893,29 +984,25 @@ async fn legacy_stdio_sends_cancelled_for_calls() {
     ]);
     let transport = h.connect().await;
     let mut peer = h.peer().await;
-    transport
-        .exchange(initialize, CancelContext::default())
+    within(transport.exchange(initialize, CancelContext::default()))
         .await
         .unwrap();
     // Consume initialization's read event before waiting for the call's event.
     event(&mut peer, "read").await;
     let task_transport = transport.clone();
     let task = tokio::spawn(async move {
-        task_transport
-            .exchange(call, CancelContext::default())
-            .await
+        within(task_transport.exchange(call, CancelContext::default())).await
     });
     event(&mut peer, "read").await;
-    transport
-        .cancel(cancel_request(
-            2,
-            ProtocolEra::Legacy,
-            RequestPhase::Request,
-        ))
-        .await
-        .unwrap();
+    within(transport.cancel(cancel_request(
+        2,
+        ProtocolEra::Legacy,
+        RequestPhase::Request,
+    )))
+    .await
+    .unwrap();
     assert_eq!(
-        task.await.unwrap().unwrap_err().kind,
+        within(task).await.unwrap().unwrap_err().kind,
         McpErrorKind::Cancelled
     );
     event(&mut peer, "complete").await;
@@ -927,7 +1014,7 @@ impl Harness {
         &self,
         ledger: &sandbox::SpawnLedger,
     ) -> Result<Arc<StdioTransport>, tools::mcp::McpError> {
-        StdioTransport::connect_owned(
+        within(StdioTransport::connect_owned(
             self.server(),
             self.approval(),
             self.limiter.clone(),
@@ -938,7 +1025,7 @@ impl Harness {
                 clock: Arc::new(TestClock(true)),
             },
             Some(ledger.clone()),
-        )
+        ))
         .await
     }
 }
@@ -960,7 +1047,7 @@ async fn ledger_stops_and_reaps_a_stdio_server_its_descendant_and_supervisor() {
     let ledger = sandbox::SpawnLedger::new();
     let _transport = h.connect_owned(&ledger).await.unwrap();
     let _peer = h.peer().await;
-    let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
+    let mut descendant = h.connection(true).await;
     event(&mut descendant, "descendant_ready").await;
 
     let children = ledger.children();
@@ -971,11 +1058,11 @@ async fn ledger_stops_and_reaps_a_stdio_server_its_descendant_and_supervisor() {
 
     ledger.close_fence();
     assert_eq!(ledger.stop_all_children(), 1);
-    ledger.reap_all_children().await.unwrap();
-    ledger.join_workers().await.unwrap();
+    within(ledger.reap_all_children()).await.unwrap();
+    within(ledger.join_workers()).await.unwrap();
 
     let mut byte = [0];
-    assert_eq!(descendant.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(within(descendant.read(&mut byte)).await.unwrap(), 0);
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 0);
     assert!(ledger.workers().is_empty());
     assert_eq!(ledger.child_stats().reaped, 1);
@@ -992,18 +1079,18 @@ async fn aborting_the_supervisor_still_confirms_reader_drainer_and_cleanup() {
     let ledger = sandbox::SpawnLedger::new();
     let _transport = h.connect_owned(&ledger).await.unwrap();
     let _peer = h.peer().await;
-    let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
+    let mut descendant = h.connection(true).await;
     event(&mut descendant, "descendant_ready").await;
     assert_eq!(ledger.workers().len(), 3);
 
     ledger.close_fence();
     assert_eq!(ledger.abort_workers(), 3);
-    ledger.join_workers().await.unwrap();
-    ledger.reap_all_children().await.unwrap();
+    within(ledger.join_workers()).await.unwrap();
+    within(ledger.reap_all_children()).await.unwrap();
 
     assert!(ledger.workers().is_empty());
     let mut byte = [0];
-    assert_eq!(descendant.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(within(descendant.read(&mut byte)).await.unwrap(), 0);
     assert_eq!(h.limiter.live.load(Ordering::Acquire), 0);
     assert_eq!(ledger.child_stats().reaped, 1);
     h.assert_released().await;
@@ -1017,17 +1104,17 @@ async fn closed_fence_refuses_stdio_connect_and_restart() {
     let ledger = sandbox::SpawnLedger::new();
     let transport = h.connect_owned(&ledger).await.unwrap();
     let mut peer = h.peer().await;
-    let mut descendant = BufReader::new(h.listener.accept().await.unwrap().0);
+    let mut descendant = h.connection(true).await;
     event(&mut descendant, "descendant_ready").await;
 
     ledger.close_fence();
-    let restart = transport.restart(CancelContext::default()).await;
+    let restart = within(transport.restart(CancelContext::default())).await;
 
     assert!(matches!(restart, Err(error) if error.kind == McpErrorKind::Unavailable));
     let mut byte = [0];
-    assert_eq!(descendant.read(&mut byte).await.unwrap(), 0);
-    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
-    ledger.join_workers().await.unwrap();
+    assert_eq!(within(descendant.read(&mut byte)).await.unwrap(), 0);
+    assert_eq!(within(peer.read(&mut byte)).await.unwrap(), 0);
+    within(ledger.join_workers()).await.unwrap();
     assert!(ledger.children().is_empty());
     assert_eq!(ledger.child_stats().registered, 1);
 
@@ -1044,7 +1131,7 @@ struct GatedClock(tokio::sync::watch::Receiver<bool>);
 #[async_trait::async_trait]
 impl StdioShutdownClock for GatedClock {
     async fn expired(&self, _: Duration) {
-        let _ = self.0.clone().wait_for(|released| *released).await;
+        let _ = within(self.0.clone().wait_for(|released| *released)).await;
     }
 }
 
@@ -1060,7 +1147,14 @@ impl McpProcessLimiter for ParkedLimiter {
         if let Some(entered) = self.entered.lock().unwrap().take() {
             let _ = entered.send(());
         }
+        #[cfg(unix)]
         let _ = self.gate.lock().unwrap().recv();
+        #[cfg(windows)]
+        self.gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
         self.inner.try_acquire(root)
     }
 }
@@ -1072,11 +1166,8 @@ impl McpProcessLimiter for ParkedLimiter {
 // released. (A FIFO write end held by both processes ends only when both are gone.)
 #[tokio::test]
 async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releases_the_permit() {
-    let mut h = Harness::new(&[]);
+    let mut h = Harness::new(&descendant_script());
     let ledger = sandbox::SpawnLedger::new();
-    let root = h.inspection.scope.canonical_root.clone();
-    let fifo = root.join("alive.fifo");
-    make_fifo(&fifo);
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (open_gate, gate) = std::sync::mpsc::channel();
     let limiter = Arc::new(ParkedLimiter {
@@ -1085,20 +1176,29 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
         gate: std::sync::Mutex::new(gate),
     });
     let (release_clock, clock) = tokio::sync::watch::channel(false);
-    let server = ResolvedMcpServer {
-        transport: ResolvedMcpTransport::Stdio {
-            executable: "/bin/sh".into(),
-            args: [
-                "-c",
-                "exec 3>\"$0\"; sleep 3600 & echo ready >&3; wait",
-                fifo.to_str().unwrap(),
-            ]
-            .map(|arg| Secret::from(arg.to_owned()))
-            .to_vec(),
-            cwd: root.clone(),
-            env: BTreeMap::new(),
-        },
-        ..h.server()
+    #[cfg(windows)]
+    let server = h.server();
+    #[cfg(unix)]
+    let (server, fifo) = {
+        let root = h.inspection.scope.canonical_root.clone();
+        let fifo = root.join("alive.fifo");
+        make_fifo(&fifo);
+        let server = ResolvedMcpServer {
+            transport: ResolvedMcpTransport::Stdio {
+                executable: "/bin/sh".into(),
+                args: [
+                    "-c",
+                    "exec 3>\"$0\"; sleep 3600 & echo ready >&3; wait",
+                    fifo.to_str().unwrap(),
+                ]
+                .map(|arg| Secret::from(arg.to_owned()))
+                .to_vec(),
+                cwd: root.clone(),
+                env: BTreeMap::new(),
+            },
+            ..h.server()
+        };
+        (server, fifo)
     };
     let approval = h.approval();
     let launch = tokio::spawn(StdioTransport::connect_owned(
@@ -1115,50 +1215,65 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
     ));
 
     // When: the launch is parked and its caller is dropped, then it is released.
-    entered_rx.await.unwrap();
+    within(entered_rx).await.unwrap();
     launch.abort();
-    assert!(launch.await.err().unwrap().is_cancelled());
+    assert!(within(launch).await.err().unwrap().is_cancelled());
     assert_eq!(ledger.child_stats().registered, 0, "nothing started yet");
     open_gate.send(()).unwrap();
 
     // Then: the server and its descendant start despite the abandoned launch.
-    let mut alive = tokio::io::BufReader::new(
-        tokio::net::unix::pipe::OpenOptions::new()
-            .open_receiver(&fifo)
-            .unwrap(),
-    );
-    let mut ready = String::new();
-    alive.read_line(&mut ready).await.unwrap();
-    assert_eq!(ready, "ready\n");
+    #[cfg(windows)]
+    let alive = windows::Witness::observe(&h).await;
+    #[cfg(unix)]
+    let alive = {
+        let mut alive = tokio::io::BufReader::new(
+            tokio::net::unix::pipe::OpenOptions::new()
+                .open_receiver(&fifo)
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        alive.read_line(&mut ready).await.unwrap();
+        assert_eq!(ready, "ready\n");
 
+        alive
+    };
     // The server can write "ready" before the launch thread registers it.
     // Wait for the ledger's own event while the clock still gates shutdown.
-    ledger
-        .watch_children()
-        .wait_for(|activity| activity.live > 0)
-        .await
-        .unwrap();
+    within(
+        ledger
+            .watch_children()
+            .wait_for(|activity| activity.live > 0),
+    )
+    .await
+    .unwrap();
     let children = ledger.children();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].kind, sandbox::ChildKind::McpStdio);
 
     // Releasing the clock lets the supervisor stop and reap them.
+    #[cfg(windows)]
+    alive.assert_live();
     release_clock.send(true).unwrap();
-    assert!(alive.buffer().is_empty());
-    // A blocking read: kqueue does not wake a FIFO reader when its last writer
-    // closes, so on Apple systems Tokio would wait on the end forever.
-    let alive = alive.into_inner().into_blocking_fd().unwrap();
-    let rest = tokio::task::spawn_blocking(move || {
-        let mut rest = Vec::new();
-        std::io::Read::read_to_end(&mut std::fs::File::from(alive), &mut rest).map(|_| rest)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(rest.is_empty());
+    #[cfg(unix)]
+    {
+        assert!(alive.buffer().is_empty());
+        // A blocking read: kqueue does not wake a FIFO reader when its last writer
+        // closes, so on Apple systems Tokio would wait on the end forever.
+        let alive = alive.into_inner().into_blocking_fd().unwrap();
+        let rest = tokio::task::spawn_blocking(move || {
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut std::fs::File::from(alive), &mut rest).map(|_| rest)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(rest.is_empty());
+    }
     h.assert_released().await;
-    ledger.reap_all_children().await.unwrap();
-    ledger.join_workers().await.unwrap();
+    within(ledger.reap_all_children()).await.unwrap();
+    within(ledger.join_workers()).await.unwrap();
+    #[cfg(windows)]
+    alive.assert_gone();
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
@@ -1168,6 +1283,7 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
 }
 
 /// `rustix::fs::mknodat` does not exist on Apple targets, `mkfifo(3)` does on every Unix.
+#[cfg(unix)]
 fn make_fifo(path: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();

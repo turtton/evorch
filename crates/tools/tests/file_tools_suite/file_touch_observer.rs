@@ -1,7 +1,9 @@
 //! The file tools tell the context's observer what they really read and changed, and
 //! nothing else about them changes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use event_bus::EventBus;

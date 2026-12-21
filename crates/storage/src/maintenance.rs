@@ -8,6 +8,8 @@ pub(crate) mod offline;
 pub(crate) mod retention;
 pub(crate) mod retention_events;
 mod vacuum;
+#[cfg(windows)]
+mod windows_identity;
 pub mod writer_leases;
 
 pub use cleanup_archive_blockers::{

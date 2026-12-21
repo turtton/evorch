@@ -2,7 +2,10 @@ use super::*;
 use crate::boundary::{LivePaths, ThreadReadDirectory};
 use crate::pinned::ResolvedRegions;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir as symlink;
 
 struct Layout {
     _dir: tempfile::TempDir,
@@ -28,9 +31,19 @@ impl Layout {
     }
 }
 
+fn create_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    windows_security::create_private(path).unwrap();
+}
+
 fn private_dir(layout: &Layout, name: &str) -> PathBuf {
-    let path = layout.dir(name);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = layout.root.join(name);
+    create_private(&path);
     fs::write(path.join("file"), "pinned").unwrap();
     path
 }
@@ -57,24 +70,54 @@ impl Change {
         Self::SymlinkSubstitution,
     ];
 
-    fn apply(self, layout: &Layout, pinned: &Path) {
+    fn apply(self, layout: &Layout, pinned: &Path) -> bool {
         match self {
             Self::Permission => {
+                #[cfg(unix)]
                 fs::set_permissions(pinned, fs::Permissions::from_mode(0o755)).unwrap();
+                #[cfg(windows)]
+                {
+                    // Add a second trustee to this disposable fixture without
+                    // changing its identity or granting other users access.
+                    let acl = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                        .join(r"System32\icacls.exe");
+                    let path = layout._dir.path().join(pinned.file_name().unwrap());
+                    assert!(
+                        std::process::Command::new(acl)
+                            .arg(path)
+                            .args(["/grant", "*S-1-5-18:(RX)"])
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
             }
             Self::ReplacedRoot => {
                 fs::rename(pinned, layout.root.join("moved")).unwrap();
-                fs::create_dir(pinned).unwrap();
-                fs::set_permissions(pinned, fs::Permissions::from_mode(0o700)).unwrap();
+                create_private(pinned);
                 fs::write(pinned.join("file"), "replacement").unwrap();
             }
             Self::SymlinkSubstitution => {
                 let other = private_dir(layout, "other");
                 fs::rename(pinned, layout.root.join("moved")).unwrap();
-                symlink(other, pinned).unwrap();
+                return link(&other, pinned);
             }
         }
+        true
     }
+}
+
+// Windows developer mode or the link privilege is needed for this one control.
+fn link(target: &Path, name: &Path) -> bool {
+    if let Err(error) = symlink(target, name) {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("Directory link fixture requires link creation privileges");
+            return false;
+        }
+        panic!("cannot create link fixture: {error}");
+    }
+    true
 }
 
 // Given: a private thread directory pinned at run start / When: its permission changes, its root
@@ -94,7 +137,9 @@ fn a_changed_thread_directory_is_left_out_of_the_next_snapshot() {
             Some(PathAccess::ReadOnly)
         );
 
-        change.apply(&layout, &pinned);
+        if !change.apply(&layout, &pinned) {
+            continue;
+        }
 
         let after = boundary.snapshot();
         assert!(
@@ -120,7 +165,9 @@ fn a_thread_directory_changed_after_a_snapshot_cannot_be_opened_through_it() {
         let snapshot = boundary.snapshot();
         open_through(&snapshot, &pinned.join("file")).expect("the pinned directory opens");
 
-        change.apply(&layout, &pinned);
+        if !change.apply(&layout, &pinned) {
+            continue;
+        }
 
         let region = snapshot
             .regions()
@@ -152,7 +199,9 @@ fn a_snapshot_reads_the_declaration_once_and_never_resolves_again() {
 
     paths.set(vec![later.clone()]);
     fs::rename(&allowed, layout.root.join("moved")).unwrap();
-    symlink(&other, &allowed).unwrap();
+    if !link(&other, &allowed) {
+        fs::create_dir(&allowed).unwrap();
+    }
 
     assert_eq!(
         snapshot.access(&allowed.join("x")),
@@ -272,9 +321,9 @@ fn snapshot_regions_keep_the_mount_order() {
     assert_eq!(snapshot_roots, roots);
 }
 
-fn redirect(path: &Path, target: &Path, layout: &Layout) {
+fn redirect(path: &Path, target: &Path, layout: &Layout) -> bool {
     fs::rename(path, layout.root.join("moved")).unwrap();
-    symlink(target, path).unwrap();
+    link(target, path)
 }
 
 // Given: a fixed system root accepted as a developer directory / When: it, or the bundle above
@@ -300,14 +349,18 @@ fn a_fixed_system_root_redirected_later_covers_nothing() {
 
         if swap_bundle {
             let fake = layout.dir("fake.app/Contents");
-            symlink(&home, fake.join("Developer")).unwrap();
-            redirect(
+            if !link(&home, &fake.join("Developer")) {
+                return;
+            }
+            if !redirect(
                 &layout.root.join("Xcode.app"),
                 &layout.root.join("fake.app"),
                 &layout,
-            );
-        } else {
-            redirect(&developer, &home, &layout);
+            ) {
+                return;
+            }
+        } else if !redirect(&developer, &home, &layout) {
+            return;
         }
 
         let after = boundary.snapshot();
@@ -362,9 +415,11 @@ fn a_cache_source_redirected_after_classification_grants_nothing_outside() {
         assert_eq!(classified.access, PathAccess::ReadWrite);
 
         if present {
-            redirect(&source, &outside, &layout);
-        } else {
-            symlink(&outside, &source).unwrap();
+            if !redirect(&source, &outside, &layout) {
+                return;
+            }
+        } else if !link(&outside, &source) {
+            return;
         }
 
         let snapshot = BoundarySnapshot::from_plan(plan);
@@ -377,5 +432,38 @@ fn a_cache_source_redirected_after_classification_grants_nothing_outside() {
             snapshot.access(&shared.join("x")),
             Some(PathAccess::ReadWrite)
         );
+    }
+}
+
+#[test]
+fn scratch_only_and_normal_writes_use_the_same_snapshot_for_file_tools() {
+    use PathAccess::{ReadOnly, ReadWrite};
+    let layout = Layout::new();
+    let project = layout.root.join("project");
+    let declared = layout.dir("declared");
+    let extra = layout.dir("extra");
+    let scratch = layout.dir("scratch");
+    let boundary = layout
+        .boundary()
+        .with_allowed(LivePaths::new(vec![declared.clone()]), ReadWrite)
+        .read_write(&extra)
+        .with_scratch(&scratch);
+    for (boundary, access, extra_access) in [
+        (boundary.clone(), ReadWrite, Some(ReadWrite)),
+        (boundary.scratch_only_writes(), ReadOnly, None),
+    ] {
+        let snapshot = boundary.snapshot();
+        snapshot.require_complete().unwrap();
+        let files = ResolvedRegions::from_snapshot(&snapshot);
+        for (root, expected) in [
+            (&project, Some(access)),
+            (&declared, Some(access)),
+            (&extra, extra_access),
+            (&scratch, Some(ReadWrite)),
+        ] {
+            let location = root.join("child");
+            assert_eq!(snapshot.access(&location), expected);
+            assert_eq!(files.select(&location).unwrap().access(), expected);
+        }
     }
 }

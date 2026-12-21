@@ -261,7 +261,31 @@ fn statfs(path: &Path) -> Result<FsBlocks, String> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn statfs(path: &Path) -> Result<FsBlocks, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut blocks = 0;
+    let mut available_blocks = 0;
+    // SAFETY: NUL-terminated directory path, live output variables.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available_blocks,
+            &mut blocks,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(FsBlocks {
+        blocks,
+        available_blocks,
+        block_size: 1,
+    })
+}
+#[cfg(not(any(unix, windows)))]
 fn statfs(_: &Path) -> Result<FsBlocks, String> {
     Err("file system usage is not read on this platform".to_owned())
 }
@@ -829,8 +853,7 @@ mod tests {
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        ::test_support::files::symlink_dir(&real, &link).unwrap();
         for parent in [real.clone(), link.clone()] {
             let database = parent.join("evorch-events.db");
             let projection = projection(Default::default());
@@ -858,7 +881,7 @@ mod tests {
             drop(watching);
             tasks.shutdown().await.unwrap();
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (a, b) = (statfs(&real).unwrap(), statfs(&link).unwrap());
             assert_eq!(a.blocks, b.blocks);

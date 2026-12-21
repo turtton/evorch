@@ -12,6 +12,7 @@ pub(crate) struct BoundaryMount {
     pub access: PathAccess,
     pub optional: bool,
     pub host_region: bool,
+    #[cfg(unix)]
     pub home_alias: bool,
     pub cache: bool,
     /// Pinned run-start identity of a thread-only directory.
@@ -31,6 +32,7 @@ impl BoundaryMount {
             access,
             optional,
             host_region: true,
+            #[cfg(unix)]
             home_alias: false,
             cache: false,
             identity: None,
@@ -43,12 +45,14 @@ impl BoundaryMount {
         Self {
             sandbox: sandbox.into(),
             host_region: false,
+            #[cfg(unix)]
             home_alias: sandbox.starts_with(SANDBOX_HOME),
             ..Self::direct(host, access, optional)
         }
     }
 
     /// The bubblewrap flag that binds this mount from a descriptor.
+    #[cfg(unix)]
     pub fn fd_flag(&self) -> &'static str {
         match self.access {
             PathAccess::ReadOnly => "--ro-bind-fd",
@@ -109,6 +113,7 @@ impl SandboxBoundary {
         let mut projections = mirrors.clone();
         let mut early = Vec::new();
         let mut late = Vec::new();
+        #[cfg(unix)]
         let homes: Vec<_> = [&self.cargo_home, &self.rustup_home]
             .into_iter()
             .flatten()
@@ -119,6 +124,7 @@ impl SandboxBoundary {
             // was first declared, and the wrap walks the cache below it without
             // following links, from the home it holds to its kept identity.
             let host = cache.host.clone();
+            #[cfg(unix)]
             let Some(anchor) = homes
                 .iter()
                 .find(|(home, _)| host.starts_with(home))
@@ -126,9 +132,13 @@ impl SandboxBoundary {
             else {
                 continue;
             };
+            #[cfg(unix)]
             let Some(anchor) = anchor else {
                 continue;
             };
+            // Only the Unix mount backend pins cache descriptors.
+            #[cfg(windows)]
+            let anchor: Option<super::ToolHomeAnchor> = None;
             // Destination coverage replaces the automatic mount. Canonical
             // source coverage alone must retain its different Cargo/Rustup alias.
             let covered = mirrors
@@ -164,6 +174,7 @@ impl SandboxBoundary {
                 cache: true,
                 anchor: anchor.clone(),
                 fixed_root: !mirrors.is_empty(),
+                #[cfg(unix)]
                 home_alias: source_cover.is_some() && cache.sandbox.starts_with(SANDBOX_HOME),
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
@@ -208,6 +219,7 @@ impl SandboxBoundary {
             .collect();
         if let Some(scratch) = scratch {
             mounts.push(BoundaryMount {
+                #[cfg(unix)]
                 home_alias: false,
                 ..BoundaryMount::alias(scratch, Path::new("/tmp"), ReadWrite, false)
             });
@@ -247,12 +259,7 @@ impl SandboxBoundary {
                 ReadOnly,
                 true,
             );
-            #[cfg(unix)]
-            {
-                mounts[first].identity = Some(directory.identity());
-            }
-            #[cfg(not(unix))]
-            let _ = first;
+            mounts[first].identity = Some(directory.identity());
         }
         mounts.extend(late);
         if !confined {

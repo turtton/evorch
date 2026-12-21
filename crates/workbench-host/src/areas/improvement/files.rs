@@ -385,6 +385,7 @@ impl InstructionReview {
         );
         Ok(match written {
             Ok(apply::Written::Done) => (ApplyResult::Applied, None),
+            #[cfg(unix)]
             Ok(apply::Written::Unresolved(why)) => {
                 return Err(format!(
                     "the file's directory moved while the change was being written and it could not be put back: {why}; the file was not confirmed as written or as untouched"
@@ -397,6 +398,7 @@ impl InstructionReview {
                     "this file system cannot replace a file safely, so nothing was written".into(),
                 ),
             ),
+            #[cfg(unix)]
             Ok(apply::Written::Kept(name)) => (
                 ApplyResult::Stale,
                 Some(format!(
@@ -561,7 +563,7 @@ fn location(root: &Path, target: &storage::file_proposals::FileTarget) -> String
     {
         return relative.display().to_string();
     }
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         && let Ok(relative) = path.strip_prefix(Path::new(&home))
     {
         return format!("~/{}", relative.display());

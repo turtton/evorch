@@ -71,6 +71,18 @@ fn blob(store: &ArtifactStore, record: &ArtifactRecord) -> Result<File, Workbenc
     {
         return Err(not_found());
     }
+    #[cfg(windows)]
+    let file = {
+        let path = store.blob_path(record);
+        let dir = windows_security::relative::open_root(path.parent().ok_or_else(storage_error)?)
+            .map_err(|_| storage_error())?;
+        windows_security::relative::open_file(
+            &dir,
+            std::path::Path::new(path.file_name().ok_or_else(storage_error)?),
+        )
+        .map_err(|_| storage_error())?
+    };
+    #[cfg(unix)]
     let fd = rustix::fs::open(
         store.blob_path(record),
         rustix::fs::OFlags::RDONLY
@@ -80,6 +92,7 @@ fn blob(store: &ArtifactStore, record: &ArtifactRecord) -> Result<File, Workbenc
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| storage_error())?;
+    #[cfg(unix)]
     let file = File::from(fd);
     let info = file.metadata().map_err(|_| storage_error())?;
     if !info.is_file() || info.len() != record.byte_len {
@@ -357,7 +370,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let secret = dir.path().join("secret");
         std::fs::write(&secret, b"secret!").unwrap();
-        std::os::unix::fs::symlink(secret, path).unwrap();
+        test_support::files::symlink_file(secret, path).unwrap();
         assert_eq!(
             read_text(&store, &record, 0, 1024).unwrap_err().code,
             ErrorCode::StorageUnavailable

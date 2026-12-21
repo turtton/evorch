@@ -22,9 +22,14 @@ use std::{
     task::Poll,
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+type OwnedReadHalf = tokio::io::ReadHalf<crate::unix::LocalStream>;
+#[cfg(windows)]
+type OwnedWriteHalf = tokio::io::WriteHalf<crate::unix::LocalStream>;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::unix::{OwnedReadHalf, OwnedWriteHalf},
     sync::watch,
     time::{sleep, timeout},
 };

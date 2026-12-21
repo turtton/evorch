@@ -52,6 +52,7 @@ pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
             defaults::CODEX_DEFAULT_MODELS,
             defaults::CODEX_DEFAULT_MODEL,
         ),
+        #[cfg(not(windows))]
         template(
             ProviderKind::AnthropicSubscription,
             "claude",
@@ -693,7 +694,24 @@ impl ConfigStore {
         original_name: Option<&str>,
         input: &ProviderInput,
     ) -> Result<(), SaveError> {
+        self.check_provider_write(expected, original_name, input)
+            .map(|_| ())
+    }
+
+    fn check_provider_write(
+        &self,
+        expected: &SettingsRevision,
+        original_name: Option<&str>,
+        input: &ProviderInput,
+    ) -> Result<Option<Config>, SaveError> {
         self.check_revision(expected)?;
+        // An old client may submit a Claude plan even without its template.
+        #[cfg(windows)]
+        if input.provider_kind() == ProviderKind::AnthropicSubscription {
+            return Err(SaveError::Invalid(
+                event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE.into(),
+            ));
+        }
         let before = Config::load_unresolved(&self.options()).ok();
         let name = input_name(input);
         if original_name != Some(name)
@@ -705,7 +723,7 @@ impl ConfigStore {
                 "a provider named `{name}` already exists"
             )));
         }
-        Ok(())
+        Ok(before)
     }
 
     /// Write one provider through the configuration crate's typed save.
@@ -715,18 +733,8 @@ impl ConfigStore {
         original_name: Option<&str>,
         input: &ProviderInput,
     ) -> Result<Saved, SaveError> {
-        self.check_revision(expected)?;
-        let before = Config::load_unresolved(&self.options()).ok();
+        let before = self.check_provider_write(expected, original_name, input)?;
         let name = input_name(input);
-        if original_name != Some(name)
-            && before
-                .as_ref()
-                .is_some_and(|config| config.providers.contains_key(name))
-        {
-            return Err(SaveError::Invalid(format!(
-                "a provider named `{name}` already exists"
-            )));
-        }
         let existing = self.existing_models(original_name.unwrap_or_else(|| input_name(input)))?;
         let effective = before
             .as_ref()
@@ -1423,6 +1431,11 @@ impl ConfigStore {
         {
             hook();
         }
+        // A trusted read can still be in flight after a reload. Wait before
+        // checking the final revision and live proofs. Revision reads raw bytes
+        // and includes without opening a trusted guidance source.
+        #[cfg(windows)]
+        let publication = config::save::main_file_write_guard();
         if &self.revision().map_err(remove)? != expected {
             return Err(remove(SaveError::Stale));
         }
@@ -1433,6 +1446,8 @@ impl ConfigStore {
             return Err(remove(SaveError::DiscordBinding));
         }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
+        #[cfg(windows)]
+        drop(publication);
         crate::discord::host::observe_saved(&self.dir);
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
@@ -1489,6 +1504,9 @@ fn create_temporary(
 
 /// A new directory only its owner can enter (the copy of a configuration is
 /// as private as the configuration itself).
+#[cfg(windows)]
+use windows_security::create_private as create_private_dir;
+#[cfg(unix)]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -1764,7 +1782,47 @@ mod tests {
         ConfigStore::new(dir.to_path_buf(), Arc::new(Config::default()))
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_claude_add_is_refused_without_writing_or_losing_api_key_support() {
+        let templates = provider_templates();
+        assert!(
+            !templates
+                .iter()
+                .any(|t| t.kind == ProviderKind::AnthropicSubscription)
+        );
+        assert!(templates.iter().any(|t| t.kind == ProviderKind::Anthropic));
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let before = store.revision().unwrap();
+        let plan = ProviderInput::Subscription {
+            name: "plan".into(),
+            kind: SubscriptionKind::AnthropicSubscription,
+            account: "plan".into(),
+            base_url: String::new(),
+            models: vec![],
+            excluded_models: vec![],
+            default_model: String::new(),
+            show_quota: None,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
+        };
+        for result in [
+            store.precheck_save(&before, None, &plan),
+            store.save_provider(&before, None, &plan).map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(SaveError::Invalid(message))
+                if message == event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE));
+        }
+        assert_eq!(store.revision().unwrap(), before);
+    }
+
+    #[cfg(not(windows))]
     const WITH_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/usr/bin/true\"\n";
+    #[cfg(windows)]
+    const WITH_TARGET: &str =
+        "version = 2\n[core.restart.targets.web]\npath = \"C:/bin/first.exe\"\n";
 
     #[test]
     fn the_wire_inference_of_a_model_kind_is_the_one_of_the_configuration() {
@@ -2126,7 +2184,11 @@ mod tests {
         assert!(store.save_document(&revision, &added, Some(&proof)).is_ok());
     }
 
+    #[cfg(not(windows))]
     const CHANGED_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\n";
+    #[cfg(windows)]
+    const CHANGED_TARGET: &str =
+        "version = 2\n[core.restart.targets.web]\npath = \"C:/bin/second.exe\"\n";
 
     type Proof = crate::issue_submission::VerifiedLocal;
 
@@ -2299,6 +2361,12 @@ mod tests {
     fn a_discord_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was() {
         const BEFORE: &str = "version = 3\n";
         const WITH_BINDING: &str = "version = 3\n[discord.bindings.mine]\nproject_root = \"/work/project\"\nguild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\nintake_thread = \"thread-1\"\ncredential = { type = \"keyring\", service = \"evorch\", account = \"discord\" }\n";
+        #[cfg(windows)]
+        let binding = WITH_BINDING.replace("/work/project", "C:/work/project");
+        #[cfg(windows)]
+        let with_binding = binding.as_str();
+        #[cfg(not(windows))]
+        let with_binding = WITH_BINDING;
         for typed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(CONFIG_FILE), BEFORE).unwrap();
@@ -2306,7 +2374,7 @@ mod tests {
             let (proof, lease) = local_proof();
             *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
             assert!(matches!(
-                save_as(&store, typed, WITH_BINDING, Some(&proof)),
+                save_as(&store, typed, with_binding, Some(&proof)),
                 Err(SaveError::DiscordBinding)
             ));
             assert_eq!(store.read().unwrap(), BEFORE.as_bytes());

@@ -13,6 +13,10 @@ use std::path::PathBuf;
 /// otherwise `<HOME>/.config/evorch`; `None` when neither is usable. A value that is
 /// not valid UTF-8 counts as unset.
 pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(base).join("evorch").join("config"));
+    }
     user_config_dir_from(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),

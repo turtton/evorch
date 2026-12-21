@@ -559,6 +559,18 @@ impl ToolExecutor {
         {
             schema::strip_null_optionals(&registered.schema, &mut args);
         }
+        let files = workspace_boundary::file_path_keys(name);
+        // Preserve invalid input for the normal boundary denial and its
+        // audit record. In particular, joining a verbatim Windows workspace
+        // can silently remove a parent component before the boundary sees it.
+        #[cfg(windows)]
+        if !files.is_empty()
+            && let Some(path) = args.get("path").and_then(serde_json::Value::as_str)
+            && !workspace_boundary::valid_file_path(std::path::Path::new(path))
+            && self.has_file_boundary()
+        {
+            return args;
+        }
         let root = self
             .default_cwd
             .read()
@@ -567,9 +579,8 @@ impl ToolExecutor {
             return args;
         };
         let keys: &[&str] = match name {
-            "read" | "write" | "edit" | "grep" | "code_symbols" => &["path"],
             "shell" | "git_diff" => &["cwd"],
-            _ => &[],
+            _ => files,
         };
         if let Some(object) = args.as_object_mut() {
             for key in keys {

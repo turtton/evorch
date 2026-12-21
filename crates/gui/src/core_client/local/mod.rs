@@ -25,7 +25,7 @@ use crate::diff::{AUTO_REFRESH_INTERVAL, DiffModel, DiffRequest, DiffSource, Git
 use crate::panes::diff::{diff_pane, selected_mode};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::panes::file_viewer::file_viewer_pane;
-use crate::panes::file_viewer::{self, FileLink, resolve_file_link};
+use crate::panes::file_viewer::{self, FileLink};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::panes::terminal::terminal_pane;
 #[cfg(not(target_arch = "wasm32"))]
@@ -68,6 +68,15 @@ impl Default for LocalPanes {
 }
 
 impl LocalPanes {
+    /// Opt in to an interactive local shell when the user opens Terminal.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn desktop() -> Self {
+        Self::new(
+            Arc::new(GitCliDiffSource),
+            Some(Arc::new(crate::pty::ShellSpawner::from_env())),
+        )
+    }
+
     pub fn new(
         #[cfg(not(target_arch = "wasm32"))] diff_source: Arc<dyn DiffSource>,
         #[cfg(not(target_arch = "wasm32"))] spawner: Option<Arc<dyn TerminalSpawner>>,
@@ -327,21 +336,7 @@ impl LocalPanes {
 /// relative link is dropped too: the desktop would resolve it against this process's
 /// working directory.
 pub fn take_links(ctx: &egui::Context, start: usize, base: Option<&Path>) -> Vec<FileLink> {
-    let links = file_viewer::take_file_links(ctx, start, base);
-    if base.is_none() {
-        let any_base = Some(Path::new("/"));
-        ctx.output_mut(|output| {
-            let mut index = 0;
-            output.commands.retain(|command| {
-                let eligible = index >= start;
-                index += 1;
-                !(eligible
-                    && matches!(command, egui::OutputCommand::OpenUrl(url)
-                        if resolve_file_link(&url.url, any_base).is_some()))
-            });
-        });
-    }
-    links
+    file_viewer::take_file_links(ctx, start, base)
 }
 
 fn loading(ui: &mut egui::Ui) {

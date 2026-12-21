@@ -12,7 +12,8 @@ pub mod normalize;
 pub mod protocol;
 mod serve;
 mod summary;
-#[cfg(test)]
+// These fixture programs use sh, POSIX signals and shell builtins.
+#[cfg(all(test, unix))]
 mod tests;
 pub mod typings;
 pub mod worker;
@@ -157,12 +158,14 @@ impl RunJs {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn with_expiry(mut self, expire: Arc<tokio::sync::Notify>) -> Self {
         self.expire = Some(expire);
         self
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn with_bounds(mut self, bounds: serve::Bounds) -> Self {
         self.bounds = Some(bounds);
         self

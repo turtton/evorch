@@ -1,4 +1,4 @@
-use super::ProjectLimit;
+use super::{PREPARE, ProjectLimit, project_resolution, remaining};
 use crate::SpawnLedger;
 use crate::owned::OwnedCommand;
 use process_guard::{LaunchCleanupUnconfirmed, ReadyHelper};
@@ -20,9 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod project_resolution;
-
-const PREPARE: Duration = Duration::from_secs(2);
 const PLACEMENT: Duration = Duration::from_millis(500);
 const REAP: Duration = Duration::from_millis(100);
 const PERIOD: u64 = 100_000;
@@ -1069,13 +1066,6 @@ fn context(error: io::Error, operation: &str) -> io::Error {
     } else {
         io::Error::new(error.kind(), format!("{operation}: {error}"))
     }
-}
-
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
 fn pause(deadline: Instant) -> io::Result<()> {

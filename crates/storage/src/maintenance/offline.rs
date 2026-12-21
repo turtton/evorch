@@ -90,6 +90,8 @@ fn root_lease_file(ownership_root: &Path) -> Result<File, StorageError> {
         fs::set_permissions(ownership_root, fs::Permissions::from_mode(0o700)).map_err(io)?;
     }
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    super::windows_identity::lock_options(&mut options);
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
@@ -251,7 +253,16 @@ pub(super) fn same_lease(file: &File, path: &Path) -> Result<(), StorageError> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use super::windows_identity::{entry_identity, identity};
+        let io = |e: std::io::Error| StorageError::Io(e.to_string());
+        if identity(file).map_err(io)? != entry_identity(path).map_err(io)? {
+            return Err(invalid("recovery startup lease identity mismatch"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, path);
         Err(invalid(
@@ -361,6 +372,8 @@ pub(super) fn sibling_path(path: &Path, suffix: &str) -> Result<PathBuf, Storage
 
 pub(super) fn lease_file(path: &Path) -> Result<File, StorageError> {
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    super::windows_identity::lock_options(&mut options);
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
@@ -528,16 +541,8 @@ pub fn strip_task_progress_cursor(
             .unwrap_or(Path::new("."));
         // Include source scratch too even on the same volume.
         require_space(backup_parent, space_basis.saturating_mul(4))?;
-        let mut file_options = OpenOptions::new();
-        file_options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            file_options.mode(0o600);
-        }
-        let reserved = file_options
-            .open(&backup)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+        let reserved =
+            create_backup(&backup).map_err(|error| StorageError::Io(error.to_string()))?;
         drop(reserved);
         conn.execute(
             "VACUUM INTO ?1",
@@ -550,7 +555,7 @@ pub fn strip_task_progress_cursor(
         if integrity != "ok" {
             return Err(invalid("backup integrity check failed; source unchanged"));
         }
-        File::open(&backup)
+        open_backup_for_sync(&backup)
             .and_then(|file| file.sync_all())
             .map_err(|error| StorageError::Io(error.to_string()))?;
         summary.backup = Some(backup);
@@ -625,6 +630,46 @@ fn strip_batch_after(
     Ok((rows.len() as u64, rows.last().copied().unwrap_or(after)))
 }
 
+pub(super) fn create_backup(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        windows_security::create_file(
+            path,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            CREATE_NEW,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
+pub(super) fn open_backup_for_sync(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        // FlushFileBuffers requires write access. Recheck the backup before flushing.
+        use windows_sys::Win32::Storage::FileSystem::*;
+        windows_security::create_file(
+            path,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        )
+    }
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
 /// Free bytes for an unprivileged writer on the volume of `path`.
 pub(super) fn available_space(path: &Path) -> Result<u64, StorageError> {
     #[cfg(unix)]
@@ -633,7 +678,12 @@ pub(super) fn available_space(path: &Path) -> Result<u64, StorageError> {
             rustix::fs::statvfs(path).map_err(|error| StorageError::Io(error.to_string()))?;
         Ok(info.f_bavail.saturating_mul(info.f_frsize))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        super::windows_identity::available_space(path)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Err(invalid(

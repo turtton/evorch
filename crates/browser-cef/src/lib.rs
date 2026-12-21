@@ -42,6 +42,8 @@ pub use browser::{DialogKind, Dialogs, JsDialog, OsrBrowser, RawFrame, Status};
 pub use card::{CardEnd, CardJob, CardStage};
 #[cfg(feature = "cef")]
 pub use page::{ArtifactPage, PageSpec};
+#[cfg(all(windows, feature = "cef"))]
+pub use runtime::windows_main;
 #[cfg(feature = "cef")]
 pub use runtime::{CefRuntime, RuntimeConfig, subprocess_app};
 #[cfg(feature = "cef")]

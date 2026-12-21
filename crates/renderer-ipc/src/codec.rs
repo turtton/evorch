@@ -17,8 +17,8 @@
 //! allocated, so a corrupt or hostile length cannot make a peer reserve
 //! memory.
 
+use crate::Channel;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use crate::protocol::{MAX_FRAME_BYTES, PROTOCOL_VERSION};
@@ -196,7 +196,7 @@ pub enum Admit {
 /// rest must arrive within `message_timeout`. `body_buf` is reused for the
 /// body so a steady frame stream does not allocate per frame.
 pub fn read_message(
-    stream: &UnixStream,
+    stream: &Channel,
     limits: Limits,
     body_buf: Vec<u8>,
     message_timeout: Duration,
@@ -212,7 +212,7 @@ pub fn read_message(
 /// whether to buffer, discard or reject it. A discarded body comes back empty.
 /// The meta is already bounded by `limits`, so `admit` may decode it freely.
 pub fn read_message_with(
-    stream: &UnixStream,
+    stream: &Channel,
     limits: Limits,
     message_timeout: Duration,
     admit: impl FnOnce(Kind, &[u8], usize) -> Result<Admit, CodecError>,
@@ -246,7 +246,7 @@ pub fn read_message_with(
 /// closed leaves behind. No more bytes can arrive on such a socket, so a read
 /// returns what is buffered and then end of stream without blocking, and the
 /// timeout has nothing left to bound.
-fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+fn set_read_timeout(stream: &Channel, timeout: Option<Duration>) -> io::Result<()> {
     match stream.set_read_timeout(timeout) {
         #[cfg(target_vendor = "apple")]
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
@@ -255,7 +255,7 @@ fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Resul
 }
 
 fn read_rest(
-    reader: &mut &UnixStream,
+    reader: &mut &Channel,
     head: &mut [u8; HEADER_LEN],
     limits: Limits,
     admit: impl FnOnce(Kind, &[u8], usize) -> Result<Admit, CodecError>,
@@ -332,8 +332,8 @@ mod tests {
 
     const SHORT: Duration = Duration::from_secs(30);
 
-    fn pair() -> (UnixStream, UnixStream) {
-        UnixStream::pair().unwrap()
+    fn pair() -> (Channel, Channel) {
+        Channel::pair().unwrap()
     }
 
     #[test]

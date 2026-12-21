@@ -73,7 +73,7 @@ fn seed(w: &World) {
     .unwrap();
     let outside = w.dir.path().join("outside.md");
     std::fs::write(&outside, "# not part of the evaluation").unwrap();
-    std::os::unix::fs::symlink(&outside, root.join("member-c/report.md")).unwrap();
+    test_support::files::symlink_file(&outside, root.join("member-c/report.md")).unwrap();
     std::fs::write(
         group_dir.join("group.json"),
         serde_json::to_vec(&json!({

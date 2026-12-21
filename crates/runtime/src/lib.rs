@@ -49,6 +49,8 @@ pub mod learning_boundary;
 pub mod learning_jobs;
 pub mod learning_manual;
 pub mod learning_suspend;
+#[cfg(windows)]
+mod windows_paths;
 pub use memory_lifecycle::ResumedLearning;
 pub use runtime::DisposalAuthority;
 pub use runtime::{
@@ -161,10 +163,10 @@ pub use runtime::{
     AgentRuntime, AnswerQuestionError, ChatResumeObservation, ColdComponentRejection,
     ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority, EvaluationGroupWatch,
     FollowUpStatus, FollowUpWithdrawalError, GroupAnswerOutcome, HostCompletedOutput, HostSkill,
-    PausedRecoveryComponent, ProjectModelPeek, ProjectModelResolver, ProjectSlugResolver,
-    RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels, RunWait,
-    SandboxFactory, WeakAgentRuntime, WorkspaceMounts, production_executor,
-    production_executor_with_config, production_executor_with_host_tools,
+    PausedRecoveryComponent, ProcessOwner, ProjectModelPeek, ProjectModelResolver,
+    ProjectSlugResolver, RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState,
+    RecoveryModels, RunWait, SandboxFactory, WeakAgentRuntime, WorkspaceMounts, benchmark_executor,
+    production_executor, production_executor_with_config, production_executor_with_host_tools,
     production_executor_with_prepared_sandbox,
     production_executor_with_prepared_sandbox_and_ledger,
 };

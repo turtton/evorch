@@ -5,10 +5,10 @@ use std::time::Duration;
 use event_bus::{AgentRunPhase, Event, EventBus};
 use routing::EnvLookup;
 use runtime::{
-    AgentRuntime, ExecutionPolicy, ModelSource, Role, RunId, RuntimeComposition, compose_runtime,
-    production_executor,
+    AgentRuntime, ModelSource, ProcessOwner, RunId, RuntimeComposition, benchmark_executor,
+    compose_runtime,
 };
-use sandbox::DirectSandbox;
+use sandbox::{DirectSandbox, SpawnLedger};
 use tools::ToolExecutor;
 
 use super::storage::Metrics;
@@ -25,28 +25,16 @@ pub(super) struct Session {
     pub runtime: AgentRuntime,
     events: Arc<Mutex<Vec<Event>>>,
     pub token_usage: tokio::sync::watch::Receiver<BudgetUsage>,
-    stop_events: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    event_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stop_events: tokio::sync::oneshot::Sender<()>,
+    event_task: tokio::task::JoinHandle<()>,
+    owner: ProcessOwner,
 }
 
 impl Session {
-    pub async fn finish_events(&self) -> BenchmarkResult<Vec<Event>> {
-        if let Some(sender) = self
-            .stop_events
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .take()
-        {
-            let _ = sender.send(());
-        }
-        let task = self
-            .event_task
-            .lock()
-            .map_err(|e| invalid(e.to_string()))?
-            .take();
-        if let Some(task) = task {
-            task.await?;
-        }
+    pub async fn finish_events(self) -> BenchmarkResult<Vec<Event>> {
+        self.owner.finish().await?;
+        let _ = self.stop_events.send(());
+        self.event_task.await?;
         Ok(self
             .events
             .lock()
@@ -61,7 +49,6 @@ pub(super) async fn compose(
     model_catalog_dir: Option<PathBuf>,
     env: Arc<dyn EnvLookup>,
     sandbox: SandboxChoice,
-    role: Role,
 ) -> BenchmarkResult<Session> {
     let config = config::Config::load(&config::LoadOptions {
         project_dir: Some(workspace.into()),
@@ -70,19 +57,23 @@ pub(super) async fn compose(
         ..Default::default()
     })?;
     let bus = Arc::new(EventBus::new(65536));
+    let ledger = SpawnLedger::new();
     let executor = match sandbox {
-        SandboxChoice::Production => production_executor(
-            bus.clone(),
-            &ExecutionPolicy::for_role(role),
-            workspace.into(),
-        )?,
-        SandboxChoice::DirectUnchecked => Arc::new(ToolExecutor::with_standard_tools_in(
-            bus.clone(),
-            Arc::new(DirectSandbox::new_unchecked()),
-            Some(workspace.into()),
-        )),
+        SandboxChoice::Production => {
+            benchmark_executor(bus.clone(), workspace.into(), Some(ledger.clone())).await?
+        }
+        SandboxChoice::DirectUnchecked => {
+            let executor = ToolExecutor::with_standard_tools_in(
+                bus.clone(),
+                Arc::new(DirectSandbox::new_unchecked()),
+                Some(workspace.into()),
+            )
+            .with_spawn_ledger(ledger.clone());
+            executor.set_workspace_boundary(workspace.into())?;
+            executor.deny_host_access();
+            Arc::new(executor)
+        }
     };
-    executor.set_workspace_boundary(workspace.into())?;
     let credential_dir = user_config_dir
         .clone()
         .or_else(config::user_config_dir)
@@ -103,6 +94,7 @@ pub(super) async fn compose(
         workspace: None,
     })?
     .runtime
+    .with_spawn_ledger(ledger.clone())
     // Run IDs appear in model context; fixed IDs keep trial prompts comparable.
     .with_sequential_run_ids();
     let runtime = match sandbox {
@@ -139,11 +131,12 @@ pub(super) async fn compose(
         }
     });
     Ok(Session {
+        owner: ProcessOwner::new(ledger, Some(runtime.clone())),
         runtime,
         events,
         token_usage,
-        stop_events: Mutex::new(Some(stop)),
-        event_task: Mutex::new(Some(task)),
+        stop_events: stop,
+        event_task: task,
     })
 }
 
@@ -258,35 +251,64 @@ pub(super) fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-pub(super) struct Lease(PathBuf);
+pub(super) struct Lease {
+    #[cfg(not(windows))]
+    path: PathBuf,
+    #[cfg(windows)]
+    marker: Option<windows_security::relative::Removal>,
+    retain: bool,
+}
+
 impl Lease {
     pub fn acquire(root: &Path) -> BenchmarkResult<Self> {
         let path = root.join("active.lock");
+        let conflict = |error: &dyn std::fmt::Display| {
+            invalid(format!(
+                "benchmark already active or interrupted ({}): {error}",
+                path.display()
+            ))
+        };
+        #[cfg(not(windows))]
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|error| {
-                invalid(format!(
-                    "benchmark already active or interrupted ({}): {error}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self(path))
+            .map_err(|error| conflict(&error))?;
+        #[cfg(windows)]
+        let marker = super::windows::private::lock(root).map_err(|error| conflict(&error))?;
+        Ok(Self {
+            #[cfg(not(windows))]
+            path,
+            #[cfg(windows)]
+            marker: Some(marker),
+            retain: false,
+        })
     }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+
+    // An interrupted future or failed poison publication cannot prove that
+    // another run can safely reuse this workspace.
+    pub fn executing(&mut self) {
+        self.retain = true;
+    }
+
+    pub fn published(&mut self) {
+        self.retain = false;
     }
 }
 
-impl Drop for Session {
+impl Drop for Lease {
     fn drop(&mut self) {
-        if let Ok(task) = self.event_task.get_mut()
-            && let Some(task) = task.take()
-        {
-            task.abort();
+        if self.retain {
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&self.path);
+        #[cfg(windows)]
+        if let Some(marker) = self.marker.take() {
+            let _ = marker.remove();
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

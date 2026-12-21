@@ -7,10 +7,17 @@
 //! in a network-isolated sandbox so repository-defined Git helpers cannot
 //! use the host's environment or filesystem access.
 
+#[cfg(not(windows))]
 use sandbox::owned::{OwnedCommand, OwnedSession};
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(not(windows))]
 use sandbox::{CommandSpec, Sandbox};
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::Stdio;
+#[cfg(windows)]
+pub(crate) use windows::user_config;
 
 const ENV: [(&str, &str); 3] = [
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -37,13 +44,10 @@ pub struct GitError {
     detail: String,
 }
 
+#[cfg(not(windows))]
 fn clean_command(dir: &Path, program: &str) -> OwnedCommand {
     let mut command = OwnedCommand::new(program);
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(name);
-        }
-    }
+    command.remove_inherited_git_environment();
     command
         .envs(ENV)
         .current_dir(dir)
@@ -54,16 +58,19 @@ fn clean_command(dir: &Path, program: &str) -> OwnedCommand {
 }
 
 /// Runs to completion under a guard-owned group, collecting both streams.
+#[cfg(not(windows))]
 fn output(command: &mut OwnedCommand) -> std::io::Result<std::process::Output> {
     OwnedSession::spawn(command)?.output(None)
 }
 
+#[cfg(not(windows))]
 fn hardened_host_command(dir: &Path, program: &str) -> OwnedCommand {
     let mut command = clean_command(dir, program);
     command.envs(ISOLATED_CONFIG_ENV);
     command
 }
 
+#[cfg(not(windows))]
 fn clone_preparation_command(dir: &Path, program: &str) -> OwnedCommand {
     let mut command = hardened_host_command(dir, program);
     // GIT_CONFIG_GLOBAL does not govern the implicit per-user attributes
@@ -93,18 +100,20 @@ fn finish(
     }
 }
 
-pub(crate) fn run(dir: &Path, arguments: &[&str]) -> Result<Vec<u8>, GitError> {
-    Execution::Host.run(dir, arguments)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Execution<'a> {
+    #[cfg(not(windows))]
     Host,
+    #[cfg(not(windows))]
     ClonePreparation,
+    #[cfg(windows)]
+    Prepared(&'a windows::Git),
+    #[cfg(not(windows))]
     Sandboxed(&'a dyn Sandbox),
 }
 
 impl Execution<'_> {
+    #[cfg(not(windows))]
     fn run_command(
         self,
         dir: &Path,
@@ -147,8 +156,16 @@ impl Execution<'_> {
     }
 
     pub(crate) fn run(self, dir: &Path, arguments: &[&str]) -> Result<Vec<u8>, GitError> {
-        let args = [OPTIONS.as_slice(), arguments].concat();
-        self.run_command(dir, "git", &args, arguments)
+        #[cfg(windows)]
+        {
+            let Self::Prepared(git) = self;
+            git.run(dir, arguments)
+        }
+        #[cfg(not(windows))]
+        {
+            let args = [OPTIONS.as_slice(), arguments].concat();
+            self.run_command(dir, "git", &args, arguments)
+        }
     }
 
     pub(crate) fn text(self, dir: &Path, arguments: &[&str]) -> Result<String, GitError> {
@@ -163,6 +180,7 @@ impl Execution<'_> {
     /// Build the tree using a scratch index, including the original index's
     /// tracked files even if they are now ignored. Copy and remove the scratch
     /// index in the same boundary as Git: after replay, `.git` is untrusted.
+    #[cfg(not(windows))]
     pub(crate) fn worktree_tree(self, dir: &Path) -> Result<String, GitError> {
         const SCRIPT: &str = r#"
 set -e
@@ -181,6 +199,7 @@ git "$@" write-tree
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) fn apply_to_clone(dir: &Path, input: &[u8]) -> Result<(), GitError> {
     let arguments = ["apply", "--binary", "--whitespace=nowarn", "-"];
     let mut command = clone_preparation_command(dir, "git");
@@ -191,6 +210,7 @@ pub(crate) fn apply_to_clone(dir: &Path, input: &[u8]) -> Result<(), GitError> {
 
 /// Whether `commit` names a commit object `dir`'s repository holds. A missing
 /// commit is `Ok(false)`; a repository that cannot be read is an error.
+#[cfg(not(windows))]
 pub(crate) fn commit_exists(dir: &Path, commit: &str) -> Result<bool, GitError> {
     let spec = format!("{commit}^{{commit}}");
     let arguments = ["rev-parse", "--verify", "--quiet", spec.as_str()];
@@ -214,6 +234,7 @@ pub(crate) fn commit_exists(dir: &Path, commit: &str) -> Result<bool, GitError> 
     }
 }
 
+#[cfg(not(windows))]
 impl GitError {
     /// Whether git said the directory is no work tree: not a repository, or a
     /// bare one.
@@ -223,11 +244,13 @@ impl GitError {
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) fn text(dir: &Path, arguments: &[&str]) -> Result<String, GitError> {
     Execution::Host.text(dir, arguments)
 }
 
 /// A value from the user's own git config, which [`run`] deliberately ignores.
+#[cfg(not(windows))]
 pub(crate) fn user_config(dir: &Path, key: &str) -> Option<String> {
     let output = output(clean_command(dir, "git").args(["config", "--get", key])).ok()?;
     let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();

@@ -21,14 +21,14 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Seek;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine;
-use sandbox::owned::{OwnedChild, launch_cleanup_unconfirmed};
-use sandbox::{ChildKind, CommandSpec, Sandbox, SpawnLedger};
+use sandbox::exec::{ProcessLaunch, ProcessSpec, VideoCommand, VideoProgram};
+use sandbox::owned::{PipeChild, launch_cleanup_unconfirmed};
+use sandbox::{Sandbox, SpawnLedger};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::oneshot;
 
@@ -49,9 +49,15 @@ const CHUNK: usize = 64 * 1024;
 /// its output, and a process cannot signal "stuck", so a bound is the only guard.
 const SAFETY_DEADLINE: Duration = Duration::from_secs(120);
 
+#[cfg(windows)]
+const TOOLS_MISSING: &str = r"Video reading requires the fd protocol. Install matching static ffmpeg.exe and ffprobe.exe 6.1 or newer in %ProgramFiles%\ffmpeg\bin.";
+#[cfg(not(windows))]
 const TOOLS_MISSING: &str = "Reading videos needs ffmpeg and ffprobe 6.1 or newer on the PATH inside the sandbox, and they were not found there. The sandbox sees PATH directories such as a per-user profile (/etc/profiles/per-user/<user>/bin), /usr/bin and Nix store paths, but not /run/current-system/sw/bin (the system profile) or anything under $HOME outside the workspace (for example ~/.nix-profile). Install them in a visible location.";
 const STOPPED: &str =
     "Video processing stopped working in this run; start a new run to read videos.";
+#[cfg(windows)]
+const UNAVAILABLE: &str = r"The sandbox could not start video processing. Check that %ProgramFiles%\ffmpeg\bin contains both trusted standalone executables.";
+#[cfg(not(windows))]
 const UNAVAILABLE: &str =
     "Video processing is unavailable here: the sandbox could not start ffmpeg.";
 const INTERNAL: &str = "Reading the video failed unexpectedly.";
@@ -539,7 +545,12 @@ fn gone(id: &str) -> String {
 }
 
 impl VideoStore {
-    async fn launch(&self, command: sandbox::owned::OwnedCommand) -> std::io::Result<OwnedChild> {
+    async fn launch(
+        &self,
+        command: ProcessLaunch,
+        run: &mut Running<'_>,
+        deadline: tokio::time::Instant,
+    ) -> std::io::Result<PipeChild> {
         #[cfg(test)]
         if let Some(error) = self
             .hooks
@@ -550,39 +561,37 @@ impl VideoStore {
         {
             return Err(error);
         }
-        let launch = OwnedChild::spawn_blocking(
-            self.ledger.clone(),
-            ChildKind::SandboxSession,
-            Some(self.label.clone()),
-            command,
-        );
+        let (stop, cancelled) = tokio::sync::watch::channel(false);
+        let launch = command.spawn_until(self.ledger.clone(), &cancelled, deadline);
         #[cfg(test)]
-        let launch = {
+        let launch = async {
             let gate = self
                 .hooks
                 .launch_gate
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            match gate {
-                // One poll starts the blocking launch; the gate then holds the task
-                // with the launch already under way.
-                Some((reached, proceed)) => {
-                    let mut launch = Box::pin(launch);
-                    let early =
-                        std::future::poll_fn(|cx| std::task::Poll::Ready(launch.as_mut().poll(cx)))
-                            .await;
-                    reached.notify_one();
-                    proceed.notified().await;
-                    match early {
-                        std::task::Poll::Ready(result) => return result,
-                        std::task::Poll::Pending => launch,
-                    }
-                }
-                None => Box::pin(launch),
+            // Hold the receipt after creation but before delivery. A poll
+            // alone may only queue the worker. Cancellation at that point
+            // can veto creation, leaving no child whose exit can be tested.
+            let result = launch.await;
+            if let Some((reached, proceed)) = gate {
+                reached.notify_one();
+                proceed.notified().await;
             }
+            result
         };
-        launch.await
+        // Even if cancellation races launch, wait for the blocking owner.
+        // A dropped launch must never release the store's serial lock early.
+        tokio::pin!(launch);
+        tokio::select! {
+            biased;
+            result = &mut launch => result,
+            () = run.sender.closed() => {
+                stop.send_replace(true);
+                launch.await
+            }
+        }
     }
 
     /// Runs one command in the run's sandbox with `stdin` as its input and returns
@@ -590,9 +599,7 @@ impl VideoStore {
     async fn drive(
         &self,
         run: &mut Running<'_>,
-        program: &str,
-        arguments: Vec<String>,
-        stdin: File,
+        command: VideoCommand,
         mut sink: Sink,
     ) -> Result<Driven, Unconfirmed> {
         let number = run.number;
@@ -602,25 +609,19 @@ impl VideoStore {
                 sink,
             })
         };
-        let wrapped = match self.sandbox.wrap(CommandSpec {
-            program: program.to_owned(),
-            args: arguments,
-            cwd: None,
-            extra_env: Vec::new(),
+        let command = match self.sandbox.prepare_process(ProcessSpec::Video {
+            command,
+            label: self.label.clone(),
         }) {
-            Ok(wrapped) => wrapped,
+            Ok(command) => command,
             Err(error) => {
                 tracing::debug!(%error, "video: the sandbox could not wrap the command");
                 return not_started(sink);
             }
         };
-        let mut command = wrapped.to_owned_command();
-        command
-            .stdin(Stdio::from(stdin))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let deadline = tokio::time::Instant::now() + SAFETY_DEADLINE;
         self.trace.note(number, Event::SpawnStart);
-        let mut child = match self.launch(command).await {
+        let mut child = match self.launch(command, run, deadline).await {
             Ok(child) => child,
             Err(error) if launch_cleanup_unconfirmed(&error) => {
                 tracing::debug!(%error, "video: launch cleanup is unconfirmed");
@@ -635,9 +636,8 @@ impl VideoStore {
         let mut stderr = child.take_stderr();
         let mut out = vec![0_u8; CHUNK];
         let mut err = [0_u8; 4096];
-        let mut err_log = Vec::new();
         let (mut read_out, mut read_err) = (0_u64, 0_u64);
-        let deadline = tokio::time::sleep(SAFETY_DEADLINE);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         let stop = loop {
             if stdout.is_none() && stderr.is_none() {
@@ -665,8 +665,7 @@ impl VideoStore {
                     Ok(0) => stderr = None,
                     Ok(count) => {
                         read_err += count as u64;
-                        err_log.extend_from_slice(&err[..count]);
-                        if err_log.len() > STDERR_LIMIT {
+                        if read_err > STDERR_LIMIT as u64 {
                             break Stop::Early(Outcome::BadOutput);
                         }
                     }
@@ -697,7 +696,7 @@ impl VideoStore {
         let status = match status {
             Ok(status) => status,
             Err(error) => {
-                tracing::debug!(%error, "video: the child's exit could not be confirmed");
+                tracing::debug!(%error, "video: waiting for the child or its cleanup failed");
                 return Err(Unconfirmed);
             }
         };
@@ -711,8 +710,11 @@ impl VideoStore {
                 stderr: read_err,
             },
         );
-        if !err_log.is_empty() {
-            tracing::debug!(stderr = %String::from_utf8_lossy(&err_log), "video: command stderr");
+        if read_err > 0 {
+            tracing::debug!(
+                stderr_bytes = read_err,
+                "video: command produced diagnostics"
+            );
         }
         Ok(Driven { outcome, sink })
     }
@@ -755,16 +757,11 @@ impl VideoStore {
         }
         // Both programs have to run inside the sandbox and know the `fd` protocol.
         let mut verdict = Some(true);
-        for program in ["ffprobe", "ffmpeg"] {
-            let Ok(null) = File::open("/dev/null") else {
-                return Ok(Tools::Unknown);
-            };
+        for program in [VideoProgram::Ffprobe, VideoProgram::Ffmpeg] {
             let driven = self
                 .drive(
                     run,
-                    program,
-                    args::protocols_args(),
-                    null,
+                    VideoCommand::Protocols(program),
                     Sink::Text(Vec::new()),
                 )
                 .await?;
@@ -812,9 +809,10 @@ impl VideoStore {
         let driven = match self
             .drive(
                 run,
-                "ffprobe",
-                args::probe_args(kind),
-                stdin,
+                VideoCommand::Probe {
+                    args: args::probe_args(kind),
+                    input: stdin,
+                },
                 Sink::Text(Vec::new()),
             )
             .await
@@ -894,9 +892,10 @@ impl VideoStore {
         let driven = match self
             .drive(
                 run,
-                "ffmpeg",
-                args::decode_args(entry.kind, &plan),
-                stdin,
+                VideoCommand::Decode {
+                    args: args::decode_args(entry.kind, &plan),
+                    input: stdin,
+                },
                 Sink::Frames {
                     splitter: FrameSplitter::new(reserve, plan.frames as usize),
                     wanted: plan.frames,

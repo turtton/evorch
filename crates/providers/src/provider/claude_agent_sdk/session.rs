@@ -12,20 +12,24 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(unix)]
 use sandbox::{
-    ChildKind, SpawnLedger,
+    ChildKind,
     egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
     inference::{
         InferenceSandbox, SANDBOX_AUTH_DIR, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET,
         SANDBOX_TMP, SANDBOX_WORK,
     },
+};
+use sandbox::{
+    SpawnLedger,
     owned::{OwnedChild, OwnedGroup},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::{ChildStdin, ChildStdout},
 };
 
@@ -34,17 +38,25 @@ mod tree;
 pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
 
 use super::{
-    auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
-    auth_store::{Generation, PreparedStore},
+    auth::{AuthRefusal, LiveProfile},
     bundle::{BridgeBundle, BundleError},
     protocol::{
-        AccountProof, AccountReport, AuthStart, AuxiliaryStart, BridgeFrame, CatalogTool,
-        CliLaunch, FrameReader, HostFrame, InputKind, Isolation, LoginFrame, McpServerStatus,
-        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode, encode_stream,
-        input_frames, tool_result_frames,
+        AccountProof, AccountReport, BridgeFrame, CatalogTool, FrameReader, HostFrame, InputKind,
+        Isolation, McpServerStatus, PROTOCOL_VERSION, ProtocolError, ToolContent, encode,
+        encode_stream, input_frames, tool_result_frames,
     },
     resident::ResidentPermit,
 };
+#[cfg(unix)]
+use super::{
+    auth::{Endpoints, StoreIdentity},
+    auth_store::{Generation, PreparedStore},
+    protocol::{AuthStart, AuxiliaryStart, CliLaunch, LoginFrame, StartFrame},
+};
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
+use tokio::io::AsyncReadExt;
 
 /// The Claude Code default (`Im=1e8` in the pinned CLI), written out so that no
 /// ambient setting can change it.
@@ -198,6 +210,7 @@ impl LoopbackUpstream {
         Ok(Self { addr, ca_file })
     }
 
+    #[cfg(unix)]
     fn connector(&self) -> Connector {
         let addr = self.addr;
         Arc::new(move |_, _| Box::pin(async move { tokio::net::TcpStream::connect(addr).await }))
@@ -220,6 +233,7 @@ impl AuthLaunch {
     }
 
     /// The destinations the egress relay allows for this launch.
+    #[cfg(unix)]
     pub fn egress_policy(&self) -> EgressPolicy {
         match self {
             Self::Offline(_) => EgressPolicy::anthropic_inference(),
@@ -227,6 +241,7 @@ impl AuthLaunch {
         }
     }
 
+    #[cfg(unix)]
     fn connector(&self) -> Connector {
         match self {
             Self::Offline(upstream) => upstream.connector(),
@@ -240,6 +255,7 @@ impl AuthLaunch {
 
     /// The CA file the child is told to trust in addition to the public roots: only the
     /// loopback mock has one. The official live launch has none.
+    #[cfg(unix)]
     fn ca_file(&self) -> Option<&std::path::Path> {
         match self {
             Self::Offline(upstream) => Some(&upstream.ca_file),
@@ -251,6 +267,7 @@ impl AuthLaunch {
         }
     }
 
+    #[cfg(unix)]
     fn auth_start(&self, store: Option<&StoreIdentity>) -> AuthStart {
         match (self, store) {
             (Self::Live(_), Some(store)) => AuthStart::Profile {
@@ -266,6 +283,7 @@ impl AuthLaunch {
     /// namespace, and Node needs a home directory. Only the offline launch carries a
     /// credential (the dummy one); a live launch carries none: the child reads the profile's
     /// store itself, and no token ever travels in the environment, argv or a frame.
+    #[cfg(unix)]
     pub fn child_env(&self) -> Vec<(String, String)> {
         let mut env = vec![
             ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
@@ -488,8 +506,10 @@ pub struct BridgeSession {
     reader: FrameReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
     relay: Arc<EgressRelay>,
     /// A live session's pinned store and the generation the account was shown for.
+    #[cfg(unix)]
     guard: Option<CredentialGuard>,
     pending: BTreeSet<String>,
     identity: BridgeIdentity,
@@ -514,6 +534,19 @@ pub struct BridgeSession {
 }
 
 impl BridgeSession {
+    #[cfg(windows)]
+    pub(super) async fn start_admitted(
+        _config: BridgeConfig,
+        _permit: ResidentPermit,
+    ) -> Result<Self, BridgeError> {
+        Err(BridgeError::Startup(super::NO_ISOLATION.into()))
+    }
+
+    #[cfg(windows)]
+    async fn credential_gate(&mut self) -> Result<(), BridgeError> {
+        Err(BridgeError::Startup(super::NO_ISOLATION.into()))
+    }
+
     /// Launches and handshakes. Any failure kills what was started; there is no
     /// weaker retry, and a missing bubblewrap, relay or bundle never falls back
     /// to an unsandboxed or networked launch.
@@ -534,6 +567,7 @@ impl BridgeSession {
     ///
     /// # Errors
     /// See [`BridgeError`].
+    #[cfg(unix)]
     pub(super) async fn start_admitted(
         config: BridgeConfig,
         permit: ResidentPermit,
@@ -544,6 +578,7 @@ impl BridgeSession {
     /// [`start`](Self::start) over a store that is already pinned (the one a running session
     /// holds), instead of opening the profile's path again: whatever sits at the path now is
     /// not what this launch is for. `None` pins the profile's path, as a first launch does.
+    #[cfg(unix)]
     async fn start_over(
         config: BridgeConfig,
         pinned: Option<Arc<PreparedStore>>,
@@ -687,6 +722,7 @@ impl BridgeSession {
 
     /// One launch: sandbox, bridge process, handshake and the checks of what `ready` reports.
     /// Any failure kills what was started.
+    #[cfg(unix)]
     async fn launch(
         config: &BridgeConfig,
         config_dir: &std::path::Path,
@@ -897,6 +933,7 @@ impl BridgeSession {
         }
     }
 
+    #[cfg(unix)]
     async fn handshake(
         &mut self,
         config: &BridgeConfig,
@@ -1088,6 +1125,7 @@ impl BridgeSession {
     /// function is synchronous and the write follows it without awaiting, so what is written is
     /// written under the version that was proven. Only one such check is made per hand-over: a
     /// credential that changes again while it is checked is refused, not followed.
+    #[cfg(unix)]
     async fn credential_gate(&mut self) -> Result<(), BridgeError> {
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
@@ -1144,6 +1182,7 @@ impl BridgeSession {
     /// it, and they write below the area. A tree that is not confirmed gone leaves the area (a
     /// refusal as unverifiable, with the fixed reason); an area that cannot be removed is named
     /// in a warning and in the refusal, and a check that passed stays passed.
+    #[cfg(unix)]
     async fn prove_again(
         config: &BridgeConfig,
         store: Arc<PreparedStore>,
@@ -1421,6 +1460,7 @@ impl BridgeSession {
         self.child.id()
     }
 
+    #[cfg(unix)]
     pub fn egress_stats(&self) -> sandbox::egress::EgressStats {
         self.relay.stats()
     }
@@ -1605,6 +1645,7 @@ impl BridgeSession {
 }
 
 /// What ties a live session to the credential its account was shown for.
+#[cfg(unix)]
 struct CredentialGuard {
     store: Arc<PreparedStore>,
     generation: Generation,
@@ -1724,6 +1765,7 @@ fn shown(profile: Option<&std::path::Path>) -> String {
     profile.map_or_else(String::new, |dir| dir.display().to_string())
 }
 
+#[cfg(unix)]
 pub(super) fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -1912,6 +1954,7 @@ mod tests {
         not(target_os = "linux"),
         ignore = "the Claude Agent SDK provider runs on Linux only"
     )]
+    #[cfg(unix)]
     fn the_relay_socket_of_a_check_binds_wherever_the_sessions_own_does() {
         use std::os::unix::net::UnixListener;
         let base = tempfile::Builder::new()

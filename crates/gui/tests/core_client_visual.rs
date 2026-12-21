@@ -412,9 +412,15 @@ fn a_drawn_path_of_the_process_is_a_leak() {
 // Given: fc-match answers / Then: no answer or a failure is an error and a path is its output
 #[test]
 fn the_font_query_needs_an_answer() {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
     let output = |code: i32, stdout: &str| std::process::Output {
+        #[cfg(unix)]
         status: std::process::ExitStatus::from_raw(code << 8),
+        #[cfg(windows)]
+        status: std::process::ExitStatus::from_raw(code as u32),
         stdout: stdout.as_bytes().to_vec(),
         stderr: Vec::new(),
     };
