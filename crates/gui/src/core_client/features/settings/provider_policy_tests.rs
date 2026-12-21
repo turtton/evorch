@@ -547,3 +547,53 @@ fn a_snapshot_that_arrives_before_rename_completion_is_not_a_deletion() {
         }
     }
 }
+
+#[test]
+fn subscription_actions_follow_the_current_core_and_drop_stale_results() {
+    let mut list = listing();
+    let kind = FormKind::ClaudeSubscription;
+    let draft = new_form(&list, kind);
+    let target = FetchTarget::of_draft(&draft);
+    let activity = Activity {
+        fetch_target: Some(&target),
+        ..Activity::default()
+    };
+    assert!(classify(Some(&list), None, None, false, None).offers(kind));
+    list.provider_templates
+        .retain(|t| t.kind != ProviderKind::AnthropicSubscription);
+    let state = classify(Some(&list), Some(&draft), None, false, None);
+    assert!(!state.offers(kind));
+    assert!(state.offers(FormKind::ClaudeApi));
+    for op in [
+        Operation::Save,
+        Operation::SaveAndSignIn,
+        Operation::Edit,
+        Operation::Fetch,
+        Operation::FetchPanel,
+        Operation::KeepAsNew,
+    ] {
+        assert!(
+            !state.decide(op, Some(&draft), &activity).allowed(),
+            "{op:?}"
+        );
+    }
+    for op in [Operation::InvalidateFetch, Operation::Discard] {
+        assert!(state.decide(op, Some(&draft), &activity).allowed());
+    }
+    list.providers[0].kind = ProviderKind::AnthropicSubscription;
+    let saved = classify(Some(&list), None, Some("existing"), false, None);
+    assert!(saved.decide(Operation::Delete, None, &activity).allowed());
+    assert!(
+        !saved
+            .decide(Operation::Duplicate, None, &activity)
+            .allowed()
+    );
+    let mut feature = SettingsFeature {
+        snapshot: Some(list),
+        ..SettingsFeature::default()
+    };
+    let mut frame = FeatureFrame::default();
+    dispatch(&mut feature, &mut frame, ProviderAction::Add(kind));
+    assert!(feature.form.is_none());
+    assert!(frame.actions.is_empty());
+}

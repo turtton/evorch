@@ -4552,3 +4552,41 @@ fn switching_off_archiving_of_closed_lanes_saves_only_that_value() {
     assert_eq!(cleanup.archived_delete_after_days, 0);
     assert!(save.changes.pull_requests.is_none());
 }
+
+#[test]
+fn the_connected_core_decides_whether_the_add_menu_offers_a_claude_plan() {
+    for supported in [false, true] {
+        let mut ui = screen(Box::<SettingsFeature>::default(), None);
+        let first = asked(&mut ui);
+        let mut reply = snapshot('a', 'a');
+        let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(list)))) =
+            &mut reply
+        else {
+            unreachable!()
+        };
+        if !supported {
+            list.provider_templates
+                .retain(|t| t.kind != ProviderKind::AnthropicSubscription);
+        }
+        answer(&mut ui, first[0].tag, reply);
+        open_modal(&mut ui, "Providers");
+        ui.get_by_label("Add").click();
+        ui.run();
+        let label = if supported {
+            "Claude"
+        } else {
+            "Claude Unavailable on this Core"
+        };
+        assert_eq!(
+            ui.get_by_role_and_label(Role::Button, label)
+                .accesskit_node()
+                .is_disabled(),
+            !supported
+        );
+        assert!(
+            !ui.get_by_role_and_label(Role::Button, "Claude API")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+}

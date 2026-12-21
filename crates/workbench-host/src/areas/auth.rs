@@ -317,7 +317,13 @@ fn sdk_slot(profile: &Profile, sdk: &ClaudeSdk) -> CredentialSlot {
             },
         }
     } else {
-        (CredentialState::Unknown, None)
+        // A manual setup does not supply the isolation boundary the platform lacks.
+        let problem = if cfg!(windows) {
+            sdk.static_problem()
+        } else {
+            None
+        };
+        (CredentialState::Unknown, problem)
     };
     CredentialSlot {
         sdk: Some(SdkSlotView {
@@ -1534,4 +1540,46 @@ impl Inner {
 
 fn digest_matches(view: &AuthOperationView, profile: &str) -> bool {
     view.kind == AuthOperationKind::Login && view.profile.as_deref() == Some(profile)
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_claude_slots_and_login_refuse_before_launch() {
+    use workbench_protocol::namespaces::auth::SdkProblem;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = sandbox::SpawnLedger::new();
+    let sdk = ClaudeSdk::product(dir.path().to_owned(), ledger.clone());
+    for (class, source) in [
+        (SdkClass::Managed, SdkSlotSource::Managed),
+        (SdkClass::ConfigFile, SdkSlotSource::ConfigFile),
+    ] {
+        let profile = Profile {
+            name: "plan".into(),
+            kind: config::ProviderTypeConfig::AnthropicSubscription,
+            credential: config::CredentialRefConfig::Env {
+                var: "IGNORED".into(),
+            },
+            login: Some(LoginMethod::ClaudeAgentSdk),
+            sdk: Some(class),
+        };
+        let slot = sdk_slot(&profile, &sdk);
+        assert!(slot.login.is_none());
+        let info = slot.sdk.unwrap();
+        assert_eq!(info.source, source);
+        assert_eq!(info.problem, Some(SdkProblem::UnsupportedPlatform));
+    }
+    for target in [
+        SdkTarget::Draft,
+        SdkTarget::Saved {
+            profile: "plan".into(),
+        },
+    ] {
+        assert!(matches!(
+            sdk.begin(OperationId::new("sign-in").unwrap(), target)
+                .await,
+            Err(LoginFailure::ClaudeUnsupportedSystem)
+        ));
+    }
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

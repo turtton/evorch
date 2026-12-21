@@ -254,6 +254,13 @@ impl SettingsFeature {
         else {
             return;
         };
+        if provider.kind
+            == workbench_protocol::namespaces::settings::ProviderKind::AnthropicSubscription
+            && !provider_policy::offers_claude(&snapshot)
+        {
+            ui.label(auth_controller::CLAUDE_UNAVAILABLE);
+            return;
+        }
         let ready = ctx.connected()
             && self.current_routing_snapshot(&snapshot.revision, Some(&provider.name))
             && !self.running()

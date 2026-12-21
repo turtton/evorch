@@ -283,7 +283,13 @@ fn build_agent_sdk(
             providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
         ))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // Preserve imported profiles without preventing other providers from starting.
+        let _ = (setup, event_bus);
+        Ok(Box::new(sdk_not_set_up(profile)))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (setup, event_bus);
         Err(RoutingError::InvalidProfile {

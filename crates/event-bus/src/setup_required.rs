@@ -24,10 +24,17 @@ pub fn sign_in_unusable(profile: &str) -> String {
     )
 }
 
+/// The Windows package cannot yet give Claude Code its required restricted network.
+#[cfg(windows)]
+pub const WINDOWS_SDK_UNAVAILABLE: &str = "This Windows Core cannot isolate Claude subscription sign-in and restrict its network access. Claude API uses a separate key and billing.";
+
 /// Why `profile` cannot serve a run in a build that carries no Claude Code for the Agent SDK
 /// backend, or on a system it does not run on.
 #[must_use]
 pub fn sign_in_unavailable(profile: &str) -> String {
+    #[cfg(windows)]
+    return format!("{profile} cannot sign in to Claude here. {WINDOWS_SDK_UNAVAILABLE}");
+    #[cfg(not(windows))]
     format!(
         "{profile} cannot sign in to Claude here: it needs the Nix build of evorch on Linux x86_64."
     )
@@ -48,6 +55,10 @@ pub fn run_refusal(reason: &str) -> String {
 
 /// The summary of the report a lane's chat gets when its saved run was refused for a missing
 /// set-up (reason code `setup_required`). The lane is not retried: a human resumes it.
+#[cfg(windows)]
+pub const LANE_SETUP_REQUIRED_SUMMARY: &str = "Windows Core cannot run this lane's Claude subscription with restricted network access. The lane needs a Core that supports Claude subscriptions.";
+
+#[cfg(not(windows))]
 pub const LANE_SETUP_REQUIRED_SUMMARY: &str =
     "This lane's provider needs a Claude sign-in. Sign in, then resume from the lane chat.";
 

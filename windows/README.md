@@ -605,7 +605,16 @@ for diagnosis and use a new output directory.
 * Opening HTML in the system default app requires NTFS zone streams.
   The verified page is saved in a private temporary directory and marked
   as Internet content before the Windows shell receives it.
-* Claude Agent SDK isolation is unavailable.
+* Windows Core cannot sign in to a Claude subscription or run a Claude
+  Agent SDK session. The pinned bridge needs a private connection to a
+  relay that allows only the required official destinations. The offline
+  AppContainer cannot open the local proxy socket. Enabling general
+  Internet access would defeat this restriction. Installing Claude Code
+  on the host does not supply this boundary.
+  Settings leaves existing plans visible and disables adding one when
+  the connected Core does not offer it. A Windows desktop connected to
+  a supported Linux Core can use that Core's sign-in. Claude API uses
+  an API key and has separate billing. No plan falls back to it.
 * Replaying untracked symbolic links requires Developer Mode or the
   Windows privilege to create links. Only relative links to existing
   local files and directories inside the clone are supported. Dangling

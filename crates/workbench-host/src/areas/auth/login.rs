@@ -138,6 +138,9 @@ impl LoginFailure {
                 "Claude sign-in is not available in this build. Use the Nix build of evorch."
             }
             Self::ClaudeUnsupportedSystem => {
+                #[cfg(windows)]
+                return event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE;
+                #[cfg(not(windows))]
                 "Claude sign-in is not available on this system. It needs Linux x86_64."
             }
         }

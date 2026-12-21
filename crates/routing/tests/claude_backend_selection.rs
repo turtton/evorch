@@ -536,3 +536,34 @@ async fn a_managed_profile_gives_new_runs_the_sdk() {
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
     assert_eq!(ledger.child_stats().registered, 0);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_claude_rejects_both_setups_without_contacting_the_api() {
+    let server = endpoint().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = credential_store(directory.path());
+    let manual = format!(
+        r#"backend = {{ type = "agent-sdk", offline_mock = {{ bundle = "/nix/store/mock-bridge", address = "{}", ca_file = "C:/ca.pem" }} }}"#,
+        server.address()
+    );
+    for backend in ["", manual.as_str()] {
+        let config = subscription(&server.uri(), backend);
+        let profile = ProviderProfile::try_from(("claude", &config)).unwrap();
+        assert_eq!(profile.sdk_setup.is_some(), !backend.is_empty());
+        let client =
+            build_provider_client(&profile, store.clone(), None, &FactoryOptions::default())
+                .unwrap();
+        let reason = client.setup_readiness().unwrap_err().reason;
+        assert!(reason.contains(event_bus::setup_required::WINDOWS_SDK_UNAVAILABLE));
+        assert!(
+            client
+                .send(&ProviderAuth::new(""), &request())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(&reason)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

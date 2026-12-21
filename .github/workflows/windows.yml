@@ -215,6 +215,10 @@ jobs:
           $hostTests = @('--include-ignored', $nativeMcp, 'windows_checks_every_context_selector_and_place_regardless_of_case', 'issue_submission::', 'areas::browser::renderer::installation_tests::', 'fresh_state_root_is_private_and_ready_without_owner_artifacts', 'windows_learning_origins_preserve_legacy_rows_and_never_replay_started_jobs')
           $env:EVORCH_TEST_CHECKER = Join-Path $PWD 'target/debug/comment-checker-test-fixture.exe'
           $runtimeTests = @(
+            'a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_only_by_a_human',
+            'windows_claude_slots_and_login_refuse_before_launch',
+            'windows_claude_add_is_refused_without_writing_or_losing_api_key_support',
+            'windows_claude_rejects_both_setups_without_contacting_the_api',
             'ordinary_tool_turns_reuse_all_previous_wire_input',
             'openai_responses_tool_turns_reuse_all_previous_wire_input',
             'codex_developer_instructions_are_a_stable_input_prefix_across_tool_turns',
@@ -258,7 +262,7 @@ jobs:
             'attachment_capture_uses_the_run_start_identity_and_is_read_only',
             'per_run_composition_honors_config_trust_and_policy_without_dialogs'
           )
-          cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @hostTests @runtimeTests | Tee-Object -Variable lines
+          cargo test --locked --no-fail-fast -p workbench-host -p runtime -p evorch-offline -p routing --features runtime/recovery-test-support --lib --test cache_preservation_e2e --test claude_backend_selection -- @hostTests @runtimeTests | Tee-Object -Variable lines
           if ($LASTEXITCODE) { throw 'Workbench host and runtime tests failed' }
           if (-not ($lines -match "$nativeMcp .* ok")) {
             throw 'The approved MCP stdio test did not run'
