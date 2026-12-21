@@ -260,6 +260,17 @@ fn cache_alias_classification_covers_destination_and_canonical_source_relationsh
             for access in [ReadOnly, ReadWrite] {
                 let b = boundary(&home).with_allowed(LivePaths::new(vec![allowed.clone()]), access);
                 let plan = b.mount_plan(None, false);
+                if different_destination {
+                    // The cache is a link: the plan never resolves it, and the wrap refuses it.
+                    assert!(
+                        !plan
+                            .mounts
+                            .iter()
+                            .any(|m| m.cache && m.host.starts_with(&source)),
+                        "relation={relation}, access={access:?}"
+                    );
+                    continue;
+                }
                 let cache_at = plan.mounts.iter().position(|m| {
                     m.cache && m.sandbox == Path::new("/tmp/home/.cargo/registry/src")
                 });

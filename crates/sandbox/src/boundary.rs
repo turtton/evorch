@@ -272,8 +272,8 @@ impl SandboxBoundary {
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
             read_write: Vec::new(),
-            cargo_home: tool_home("CARGO_HOME", ".cargo"),
-            rustup_home: tool_home("RUSTUP_HOME", ".rustup"),
+            cargo_home: tool_home("CARGO_HOME", ".cargo").map(|home| resolve_declared(&home)),
+            rustup_home: tool_home("RUSTUP_HOME", ".rustup").map(|home| resolve_declared(&home)),
             scratch: None,
             scratch_only_writes: false,
             host_home: canonical_home(std::env::var_os("HOME").as_deref().map(Path::new)),
@@ -350,7 +350,7 @@ impl SandboxBoundary {
 
     #[must_use]
     pub fn cargo_cache(mut self, path: impl Into<PathBuf>) -> Self {
-        self.cargo_home = Some(path.into());
+        self.cargo_home = Some(resolve_declared(&path.into()));
         self
     }
 
@@ -413,6 +413,23 @@ fn canonical_home(home: Option<&Path>) -> Option<PathBuf> {
     (home.parent().is_some() && home.is_dir()).then_some(home)
 }
 
+/// A tool home as declared on the host: its longest existing ancestor replaced
+/// by that ancestor's real path, once, when it is declared. The caches below it
+/// are never resolved by name afterwards; a wrap walks them without following
+/// any link (ADR 0052 shell boundary, PR #1959).
+fn resolve_declared(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            Some(
+                ancestor
+                    .canonicalize()
+                    .ok()?
+                    .join(path.strip_prefix(ancestor).ok()?),
+            )
+        })
+        .unwrap_or_else(|| path.into())
+}
+
 fn tool_home(variable: &str, default: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .map(PathBuf::from)
@@ -438,7 +455,7 @@ mod tests {
     fn regions_list_every_mount_by_host_path_in_mount_order() {
         // Given: a boundary with every kind of region.
         let boundary = SandboxBoundary::new(PathBuf::from("/project"))
-            .cargo_cache("/home/u/.cargo")
+            .cargo_cache("/evorch-absent/u/.cargo")
             .read_only("/var/tmp/out")
             .read_write("/srv/rw")
             .with_scratch("/var/tmp/scratch/t-1");
@@ -471,15 +488,19 @@ mod tests {
         }
         for path in [
             "/var/tmp/out",
-            "/home/u/.cargo/registry/src",
-            "/home/u/.cargo/git/checkouts",
-            "/home/u/.cargo/bin",
+            "/evorch-absent/u/.cargo/registry/src",
+            "/evorch-absent/u/.cargo/git/checkouts",
+            "/evorch-absent/u/.cargo/bin",
             "/home/u/.rustup/toolchains",
         ] {
             assert!(read_only.iter().any(|listed| listed == path), "{path}");
         }
         assert!(!read_only.iter().any(|path| path.starts_with("/tmp/home")));
-        assert!(!read_only.iter().any(|path| path == "/home/u/.cargo"));
+        assert!(
+            !read_only
+                .iter()
+                .any(|path| path == "/evorch-absent/u/.cargo")
+        );
         assert_eq!(regions.last().unwrap().path, Path::new("/project"));
     }
 

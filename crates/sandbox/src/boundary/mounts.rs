@@ -107,11 +107,9 @@ impl SandboxBoundary {
         let mut early = Vec::new();
         let mut late = Vec::new();
         for cache in caches {
-            let host = if mirrors.is_empty() {
-                cache.host.clone()
-            } else {
-                resolve_existing(&cache.host)
-            };
+            // Never resolved by name here: the tool home was resolved when it was
+            // declared, and the wrap walks the cache below it without following links.
+            let host = cache.host.clone();
             // Destination coverage replaces the automatic mount. Canonical
             // source coverage alone must retain its different Cargo/Rustup alias.
             let covered = mirrors
@@ -254,22 +252,6 @@ impl SandboxBoundary {
     }
 }
 
-/// `path` with its longest existing ancestor replaced by that ancestor's real
-/// path, so a cache absent below a linked tool home stays absent instead of
-/// passing through the link.
-fn resolve_existing(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find_map(|ancestor| {
-            Some(
-                ancestor
-                    .canonicalize()
-                    .ok()?
-                    .join(path.strip_prefix(ancestor).ok()?),
-            )
-        })
-        .unwrap_or_else(|| path.into())
-}
-
 fn sort_aliases(aliases: &mut Vec<BoundaryMount>) {
     aliases.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
     aliases.dedup_by(|a, b| a.sandbox == b.sandbox);
@@ -346,10 +328,14 @@ fn append_region(
             .iter()
             .filter(|m| m.host_region && (!m.cache || m.host.exists()))
         {
-            let host = region
-                .host
-                .canonicalize()
-                .unwrap_or_else(|_| region.host.clone());
+            let host = if region.cache {
+                region.host.clone()
+            } else {
+                region
+                    .host
+                    .canonicalize()
+                    .unwrap_or_else(|_| region.host.clone())
+            };
             if let Some(alias) = project(mirror, &host, region.access, region.optional) {
                 restored.push(alias);
             }

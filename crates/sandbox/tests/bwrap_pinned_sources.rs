@@ -155,3 +155,56 @@ fn a_read_only_child_stays_read_only_after_its_writable_parent_is_renamed_away()
     assert!(!moved.join("locked/inside").exists());
     assert!(!source.join("locked/inside").exists());
 }
+
+// Given: a Cargo cache inside a writable allowed HOME subtree, wrapped and run once / When: the
+// cache is replaced by a link to a directory outside, as a sandboxed command could do, and a fresh
+// sandbox is wrapped from the same configuration / Then: that wrap leaves the cache out instead of
+// following the link: nothing it binds is the outside directory, and a write at the cache's place
+// does not reach it.
+#[test]
+fn a_cache_replaced_by_a_link_is_not_followed_by_the_next_fresh_wrap() {
+    let Some(root) =
+        fixture_root("a_cache_replaced_by_a_link_is_not_followed_by_the_next_fresh_wrap")
+    else {
+        return;
+    };
+    let shared = root.join("home/shared");
+    let source = shared.join("cargo/registry/src");
+    let outside = root.join("outside");
+    let project = root.join("project");
+    for dir in [&source, &outside, &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let boundary = || {
+        SandboxBoundary::new(project.clone())
+            .with_allowed(LivePaths::new(vec![shared.clone()]), PathAccess::ReadWrite)
+    };
+    let script =
+        "mkdir -p /tmp/home/.cargo/registry/src && echo x > /tmp/home/.cargo/registry/src/written";
+    let Some((wrapped, _sandbox)) = wrap(boundary(), script) else {
+        return;
+    };
+    let output = run(&wrapped);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        source.join("written").exists(),
+        "the first wrap shares the cache"
+    );
+    std::fs::remove_file(source.join("written")).unwrap();
+
+    std::fs::remove_dir(&source).unwrap();
+    std::os::unix::fs::symlink(&outside, &source).unwrap();
+
+    let Some((fresh, _sandbox)) = wrap(boundary(), script) else {
+        return;
+    };
+    let real_outside = outside.canonicalize().unwrap();
+    for fd in &fresh.fds.0 {
+        use std::os::fd::AsRawFd;
+        let named = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+        assert!(!named.starts_with(&real_outside), "{named:?} is bound");
+    }
+    let output = run(&fresh);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!outside.join("written").exists());
+}

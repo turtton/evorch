@@ -105,19 +105,20 @@ impl BwrapSandbox {
     /// Links: a declaration is resolved by whoever declares it, on the host,
     /// when it is declared. From then on only a link outside every writable
     /// tree is followed, since nothing inside the sandbox can change one:
-    /// - A fixed source (the real path the plan found) and every writable
-    ///   source pass through no link at all.
+    /// - A fixed source (the real path the plan found), every writable source
+    ///   and every cache source pass through no link at all. A cache lives
+    ///   below a tool home that was resolved when it was declared, usually in
+    ///   the writable HOME, so a link at or below it may be the command's.
     /// - Any other read-only source may follow a link (`/bin` is `usr/bin` on
     ///   many systems), once, unless the link lies at or below the source of a
     ///   writable mount of this plan.
     ///
-    /// Passing through a refused link fails the wrap.
-    ///
-    /// A source that cannot be pinned fails the wrap, except where leaving it
-    /// out only withholds access:
-    /// - An absent automatic cache source is left out, with every mount of its
-    ///   family. A restriction under it is not exempt: it is pinned on its own
-    ///   and fails the wrap when it is absent too.
+    /// A source that cannot be pinned, including one behind a refused link,
+    /// fails the wrap, except where leaving it out only withholds access:
+    /// - An automatic cache source that is absent, or behind a refused link, is
+    ///   left out, with every mount of its family, unless that mount is itself
+    ///   a restriction. A restriction under it is not exempt: it is pinned on
+    ///   its own and fails the wrap when it cannot be.
     /// - An absent optional source that is not a restriction is left out.
     ///
     /// A restriction is a read-only mount inside an earlier writable one other
@@ -150,13 +151,14 @@ impl BwrapSandbox {
                         && earlier.host != self.scratch
                         && mount.sandbox.starts_with(&earlier.sandbox)
                 });
-            let links = (!mount.fixed_root && mount.access == PathAccess::ReadOnly)
+            let links = (!mount.fixed_root && !mount.cache && mount.access == PathAccess::ReadOnly)
                 .then_some(writable.as_slice());
             let fd = match tree.pin(&mount.host, links) {
                 Ok(fd) => fd,
-                Err(PinError { kind, .. })
-                    if kind == std::io::ErrorKind::NotFound
-                        && (mount.cache || (mount.optional && !restricts)) =>
+                Err(PinError { kind, link, .. })
+                    if (kind == std::io::ErrorKind::NotFound
+                        && (mount.cache || (mount.optional && !restricts)))
+                        || (link && mount.cache && !restricts) =>
                 {
                     continue;
                 }
@@ -211,6 +213,8 @@ impl BwrapSandbox {
 struct PinError {
     kind: std::io::ErrorKind,
     message: String,
+    /// The path passes through a link it may not follow.
+    link: bool,
 }
 
 impl PinError {
@@ -218,6 +222,14 @@ impl PinError {
         Self {
             kind,
             message: message.to_owned(),
+            link: false,
+        }
+    }
+
+    fn link(message: String) -> Self {
+        Self {
+            link: true,
+            ..Self::new(std::io::ErrorKind::Other, &message)
         }
     }
 }
@@ -228,6 +240,7 @@ impl From<rustix::io::Errno> for PinError {
         Self {
             kind: error.kind(),
             message: error.to_string(),
+            link: false,
         }
     }
 }
@@ -312,23 +325,17 @@ impl<'a> SourceTree<'a> {
                     .iter()
                     .find(|root| current.starts_with(root));
                 if let Some(root) = inside {
-                    return Err(PinError::new(
-                        std::io::ErrorKind::Other,
-                        &format!(
-                            "{} is a link inside the writable {}, which is never followed",
-                            current.display(),
-                            root.display()
-                        ),
-                    ));
+                    return Err(PinError::link(format!(
+                        "{} is a link inside the writable {}, which is never followed",
+                        current.display(),
+                        root.display()
+                    )));
                 }
                 if !follow || links > 40 {
-                    return Err(PinError::new(
-                        std::io::ErrorKind::Other,
-                        &format!(
-                            "{} is a link, which this source may not pass",
-                            current.display()
-                        ),
-                    ));
+                    return Err(PinError::link(format!(
+                        "{} is a link, which this source may not pass",
+                        current.display()
+                    )));
                 }
                 current.pop();
                 if target.is_absolute() {
@@ -1404,8 +1411,8 @@ mod tests {
     // Given: a Cargo cache inside a writable allowed HOME subtree, so the plan classifies its
     // source writable / When: the source is swapped for a link to a directory outside, after the
     // descriptors were opened, and then the same plan is wrapped again / Then: the bind is made
-    // from a descriptor of the original source, and the later wrap fails instead of following or
-    // dropping the replaced source.
+    // from a descriptor of the original source, and the later wrap leaves the replaced cache out
+    // instead of following the link.
     #[test]
     fn a_writable_cache_source_is_pinned_and_a_swap_cannot_redirect_it() {
         let (_dir, root) = real_dir();
@@ -1435,11 +1442,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &source).unwrap();
 
         assert_eq!(identity(pinned), identity_of(&moved));
-        let error = sandbox
-            .argv_for_mounts(&spec(None), &plan.mounts)
-            .unwrap_err();
-        assert!(matches!(error, SandboxError::InvalidSpec { .. }), "{error}");
-        assert!(error.to_string().contains("link"), "{error}");
+        let (args, fds) = sandbox.argv_for_mounts(&spec(None), &plan.mounts).unwrap();
+        let mounted = mounts(&args, &fds);
+        assert!(
+            !mounted.iter().any(|m| m[2] == text(destination)),
+            "{mounted:?}"
+        );
+        assert!(
+            !mounted
+                .iter()
+                .any(|m| Path::new(&m[1]).starts_with(&outside))
+        );
     }
 
     // Given: a source mounted writable and then read-only at the same destination over the
