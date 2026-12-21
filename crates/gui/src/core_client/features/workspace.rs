@@ -3742,10 +3742,19 @@ mod tests {
     fn a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed() {
         use egui_kittest::kittest::Queryable;
         let mut harness = screen(false);
-        harness.state_mut().feature.host.home = Some("/home/u".into());
+        let (home, typed, expected) = if cfg!(windows) {
+            (
+                r"C:\Users\利用者",
+                r"~\src\repo",
+                r"C:\Users\利用者\src\repo",
+            )
+        } else {
+            ("/home/u", "~/src/repo", "/home/u/src/repo")
+        };
+        harness.state_mut().feature.host.home = Some(home.into());
         harness.state_mut().feature.dialog = Some(Dialog::AddProject);
         harness.run();
-        for (label, text) in [("Project name", "repo"), ("Project path", "~/src/repo")] {
+        for (label, text) in [("Project name", "repo"), ("Project path", typed)] {
             harness.get_by_label(label).focus();
             harness.run();
             harness.get_by_label(label).type_text(text);
@@ -3763,11 +3772,11 @@ mod tests {
         harness.run();
         assert_eq!(
             registrations(harness.state()),
-            [("repo".to_owned(), "/home/u/src/repo".to_owned())]
+            [("repo".to_owned(), expected.to_owned())]
         );
         assert_eq!(
             harness.get_by_label("Project path").value().as_deref(),
-            Some("~/src/repo")
+            Some(typed)
         );
     }
 

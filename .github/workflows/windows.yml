@@ -188,7 +188,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::', 'ui_settings::tests::')
+          $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::', 'ui_settings::tests::', 'core_client::features::workspace::')
           # A missing fixture should fail its own test and leave the GUI
           # and the other host checks running after earlier step failures.
           $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
@@ -248,6 +248,9 @@ jobs:
             cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
+          if (-not ($lines -match 'a_tilde_path_is_sent_as_the_home_directory_and_shown_as_typed .* ok')) {
+            throw 'The New project dialog test did not run'
+          }
           if (-not ($lines -match 'the_shared_parity_cases_hold_for_the_window_reader .* ok')) {
             throw 'The GUI configuration parity test did not run'
           }
