@@ -238,6 +238,15 @@ const MAX_BYTES: u64 = 1_048_576;
 fn open_document_file(scope: &FileScope, path: &Path) -> Result<File, LspError> {
     match scope.referent(NAME, path).map_err(LspError::Denied)? {
         Some(selection) => {
+            // The server sees the requested URI. On Windows a redirected
+            // name must not become valid just because resolving the boundary
+            // selected its real target. Still open only the pinned selection.
+            #[cfg(windows)]
+            if !sandbox::windows::local_relative_path(path, &selection.location())
+                .is_some_and(|rest| rest.as_os_str().is_empty())
+            {
+                return Err(LspError::Path);
+            }
             let opened = open_selected(selection)?;
             if opened.kind() != TargetKind::File {
                 return Err(LspError::Path);

@@ -457,19 +457,67 @@ async fn ambiguous_windows_document_names_never_start_a_server() {
             std::fs::hard_link(&target, &link).unwrap();
         }
         let (dir, tool, _) = fixture("ok");
+        let ledger = sandbox::SpawnLedger::new();
+        tool.set_spawn_ledger(ledger.clone());
         let result = tool
             .execute(serde_json::json!({"path":link}))
             .await
             .unwrap();
         assert!(result.is_error);
         assert!(!dir.path().join("pid").exists());
-        let executor = executor_over(&root, tool);
+        let executor = executor_over(&root, tool).with_spawn_ledger(ledger.clone());
         let result = through(&executor, &link).await;
         assert!(
             matches!(&result, Err(tools::ToolError::ExecutionDenied { .. }))
                 || result.as_ref().is_ok_and(|r| r.is_error),
             "{result:?}"
         );
+        assert_eq!(ledger.child_stats().registered, 0);
         assert!(!dir.path().join("pid").exists());
+        assert!(!dir.path().join("pid.opened").exists());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn bounded_windows_diagnostics_accept_drive_prefixes_but_not_redirected_parents() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let parent = windows_security::installation::Directory::pin(&root).unwrap();
+    let dos = parent.dos_path().unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let document = r"docs\確認.rs";
+    std::fs::write(root.join(document), "approved text").unwrap();
+    let status = std::process::Command::new(
+        windows_security::system_directory()
+            .unwrap()
+            .join("cmd.exe"),
+    )
+    .current_dir(dos)
+    .args(["/d", "/c", "mklink", "/j", "alias", "docs"])
+    .status()
+    .unwrap();
+    assert!(status.success());
+    let alias = root.join(r"alias\確認.rs");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "approved text");
+    for path in [root.join(document), dos.join(document)] {
+        let (dir, tool, _) = fixture("ok");
+        let ledger = sandbox::SpawnLedger::new();
+        let executor = executor_over(&root, tool).with_spawn_ledger(ledger.clone());
+        let refused = through(&executor, &alias).await;
+        assert!(
+            matches!(&refused, Err(tools::ToolError::ExecutionDenied { .. }))
+                || refused.as_ref().is_ok_and(|result| result.is_error),
+            "{refused:?}"
+        );
+        assert_eq!(ledger.child_stats().registered, 0);
+        assert!(!dir.path().join("pid").exists());
+        assert!(!dir.path().join("pid.opened").exists());
+        let result = through(&executor, &path).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let document = opened(&dir);
+        assert_eq!(document["uri"], file_uri(&path));
+        assert_eq!(document["text"], "approved text");
+        assert_eq!(ledger.child_stats().registered, 1);
     }
 }
