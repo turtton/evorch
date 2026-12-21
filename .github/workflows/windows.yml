@@ -145,6 +145,9 @@ jobs:
           $runtimeTests = @(
             'pull_requests::environment::tests::',
             'git_read::tests::',
+            'artifact_paths_are_single_regular_files_inside_allowed_roots',
+            'windows_lane_files_keep_their_names_and_identities_through_verification',
+            'verify_starts_a_reviewer_with_a_caveat_when_the_artifact_changed',
             'native_capture_needs_no_git_on_path_and_rejects_included_filters',
             'inventory_is_bounded_and_preserves_the_exact_driver_name',
             'only_the_single_process_session_blocks_a_helper_start',

@@ -193,7 +193,9 @@ impl Fixture {
             model.clone(),
         )
         .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
-        runtime.set_project_root(dir.path().to_owned()).unwrap();
+        runtime
+            .set_project_root(dir.path().canonicalize().unwrap())
+            .unwrap();
         let lead = runtime
             .delegate_chat(
                 "lead",
@@ -787,8 +789,8 @@ async fn pr_requirement_is_explicit_and_lane_never_inherits_parent_pr() {
 }
 #[test]
 fn artifact_paths_are_single_regular_files_inside_allowed_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let dir = test_support::files::long_tempdir().unwrap();
+    let outside = test_support::files::long_tempdir().unwrap();
     let roots = vec![dir.path().to_owned()];
     let file = dir.path().join("one");
     std::fs::write(&file, b"data").unwrap();

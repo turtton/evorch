@@ -14,6 +14,10 @@ use storage::lanes::LaneRecord;
 
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::file_digest;
 
 #[cfg(test)]
 thread_local! {
@@ -366,6 +370,9 @@ impl AgentRuntime {
                         return Err(fail());
                     }
                     let path = PathBuf::from(&refs[0]);
+                    #[cfg(windows)]
+                    let path = windows::resolve(workspace.as_deref(), &path)?;
+                    #[cfg(not(windows))]
                     let path = if path.is_absolute() {
                         path
                     } else {
@@ -456,8 +463,8 @@ fn allowed_path(path: &Path, dirs: &[PathBuf]) -> Result<PathBuf, LaneError> {
     }
     Ok(path)
 }
+#[cfg(not(windows))]
 fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let path = allowed_path(path, dirs)?;
     // NONBLOCK avoids hanging if a path is exchanged for a FIFO between metadata
     // and open. NOFOLLOW + descriptor identity checks fence path substitution.
@@ -465,7 +472,7 @@ fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
         return Err(operation(LaneOperationError::EvidenceUnavailable));
     }
     #[cfg(unix)]
-    let mut file: std::fs::File = rustix::fs::open(
+    let file: std::fs::File = rustix::fs::open(
         &path,
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::CLOEXEC
@@ -476,7 +483,7 @@ fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
     .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?
     .into();
     #[cfg(not(unix))]
-    let mut file = std::fs::File::open(&path)
+    let file = std::fs::File::open(&path)
         .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?;
     #[cfg(target_os = "linux")]
     {
@@ -490,7 +497,7 @@ fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
     let before = file
         .metadata()
         .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?;
-    if !before.is_file() || before.len() > MAX_BYTES {
+    if !before.is_file() {
         return Err(operation(LaneOperationError::EvidenceUnavailable));
     }
     let opened_path = allowed_path(&path, dirs)?;
@@ -498,6 +505,24 @@ fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
         .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?;
     if !same_file_state(&before, &path_metadata) {
         return Err(operation(LaneOperationError::ArtifactChanged));
+    }
+    let digest = hash_file(&file, before.len())?;
+    let after = file
+        .metadata()
+        .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?;
+    if !same_file_state(&before, &after)
+        || !std::fs::metadata(&path).is_ok_and(|current| same_file_state(&after, &current))
+        || path.canonicalize().ok().as_deref() != Some(path.as_path())
+    {
+        return Err(operation(LaneOperationError::ArtifactChanged));
+    }
+    Ok(digest)
+}
+
+fn hash_file(mut file: &std::fs::File, expected_len: u64) -> Result<String, LaneError> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    if expected_len > MAX_BYTES {
+        return Err(operation(LaneOperationError::EvidenceUnavailable));
     }
     let mut digest = Sha256::new();
     let mut bytes = 0;
@@ -515,18 +540,12 @@ fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
         }
         digest.update(&buffer[..n]);
     }
-    let after = file
-        .metadata()
-        .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?;
-    if bytes != before.len()
-        || !same_file_state(&before, &after)
-        || !std::fs::metadata(&path).is_ok_and(|current| same_file_state(&after, &current))
-        || path.canonicalize().ok().as_deref() != Some(path.as_path())
-    {
+    if bytes != expected_len {
         return Err(operation(LaneOperationError::ArtifactChanged));
     }
     Ok(format!("{:x}", digest.finalize()))
 }
+#[cfg(not(windows))]
 fn same_file_state(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
