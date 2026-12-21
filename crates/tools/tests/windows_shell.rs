@@ -12,6 +12,8 @@ mod executable;
 mod file_paths;
 #[path = "windows_shell/formatter.rs"]
 mod formatter;
+#[path = "windows_shell/git_host.rs"]
+mod git_host;
 #[path = "windows_shell/lsp.rs"]
 mod lsp;
 #[path = "windows_shell/network.rs"]
@@ -60,6 +62,7 @@ impl ShellEscalationGate for Review {
 async fn isolated_pipes_and_approved_host_scripts_have_distinct_authority() {
     let root = tempfile::tempdir().unwrap();
     tools::set_shell_job_handle_dir(root.path().join("handles")).unwrap();
+    git_host::approved_local_round_trip().await;
     let project = root.path().join("試行 with spaces");
     std::fs::create_dir(&project).unwrap();
     let ledger = SpawnLedger::new();

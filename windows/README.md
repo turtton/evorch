@@ -723,6 +723,12 @@ for diagnosis and use a new output directory.
   review. User review prompts for permission, off refuses and yolo skips
   review. Host commands inherit the Core environment and have the user's
   file and network access. There is no fallback from isolated to host.
+  For Git writes such as `git add`, `git commit` and `git push`, or for
+  `git fetch`, explicitly request `sandbox_access=unsandboxed` and review
+  the full PowerShell command, repository and destination. Use the trusted
+  Git for Windows installation. Host Git can run repository hooks and
+  filters and can use your configured credentials. The isolated Git worker
+  cannot modify your index, refs or remotes.
   In native Windows testing, the Rust 1.99.0 MSVC build of `rustfmt`
   reports access denied when formatting in isolation. It needs to resolve
   a Windows drive path to load its configuration,
