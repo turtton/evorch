@@ -8,6 +8,8 @@ mod directory;
 mod edits;
 #[path = "windows_shell/executable.rs"]
 mod executable;
+#[path = "windows_shell/file_paths.rs"]
+mod file_paths;
 #[path = "windows_shell/lsp.rs"]
 mod lsp;
 #[path = "windows_shell/network.rs"]
