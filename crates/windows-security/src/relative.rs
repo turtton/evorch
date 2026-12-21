@@ -263,6 +263,21 @@ pub fn open_file(root: &File, path: &Path) -> io::Result<File> {
         FILE_OPEN,
     )
 }
+/// Create a fresh single component with an explicit user owner and DACL.
+/// A process with an elevated token can have Administrators as default owner.
+pub fn create_private_file(dir: &File, name: &Path) -> io::Result<File> {
+    let file = StagedObjects::with_acl("", |objects| objects.create(dir, name, false))?;
+    super::validate_private_file(&file)?;
+    Ok(file)
+}
+
+/// The directory counterpart to create_private_file. ACLs apply at creation.
+pub fn create_private_directory(dir: &File, name: &Path) -> io::Result<File> {
+    let child = StagedObjects::with_acl("", |objects| objects.create(dir, name, true))?;
+    verify_private_directory(&child)?;
+    Ok(child)
+}
+
 pub fn create_new(dir: &File, name: &Path) -> io::Result<File> {
     child(
         dir,

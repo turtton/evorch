@@ -296,6 +296,25 @@ records a conversation, changes the live checkout, then verifies both
 runs against a local mock provider. It also checks that missing measurement
 or verification tools stop the comparison before any provider request.
 
+## Prepare a run-js evaluation configuration
+
+From the repository root, use the shared Rust example to create a new
+private configuration with a pinned worker model. Choose the model from
+an existing personal profile. For example, in PowerShell run
+
+```powershell
+cargo run --locked -p config --example eval_overlay -- `
+  --source "$env:LOCALAPPDATA\evorch\config" --profile codex-personal `
+  --model "gpt-6-luna+fast" --effort high `
+  --out "$env:LOCALAPPDATA\evorch-eval\trial-01" --forbid "$PWD"
+```
+
+Use absolute long names on local NTFS. The source and excluded directories
+must exist. The output must be new and outside all of them. The example
+copies the included settings in loader order, adds the evaluation layer
+and reloads the result strictly. It leaves an unfinished directory in
+place on failure. The Bash evaluation scripts still need a Unix shell.
+
 ## Frozen benchmark runs
 
 Install Git for Windows for all users under Program Files. Run

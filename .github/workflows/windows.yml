@@ -7,6 +7,10 @@ on:
       - crates/**/Cargo.toml
       - crates/**/build.rs
       - crates/core-launcher/harness/**
+      - crates/config/examples/eval_overlay.rs
+      - crates/config/examples/eval_overlay/**
+      - crates/config/tests/load_suite/auto_review_prompt.rs
+      - crates/config/tests/load_suite/eval_overlay.rs
       - crates/evorch-core/tests/support/windows*.rs
       - crates/**/tests/**windows*
       - crates/**/tests/windows*/**
@@ -64,7 +68,7 @@ jobs:
       - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
-      - run: cargo test --locked -p config --test settings_suite --test load_suite -- "core::" "auto_review_prompt::"
+      - run: cargo test --locked -p config --test settings_suite --test load_suite -- "core::" "auto_review_prompt::" "eval_overlay::"
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows

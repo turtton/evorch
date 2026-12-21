@@ -6,8 +6,6 @@
 mod auto_review_prompt;
 mod chain_migration_precedence;
 mod discord;
-// Tests for the Unix evals/run-js/scripts/make-overlay.sh builder.
-#[cfg(unix)]
 mod eval_overlay;
 mod explicit_include;
 mod issue_submission;

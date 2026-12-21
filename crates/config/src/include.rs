@@ -206,10 +206,13 @@ fn check_syntax(entry: &str, directory: &Path, name: &str) -> Result<(), &'stati
     if entry.contains("**") || entry.contains(['[', '{']) {
         return Err("`**`, character classes and braces are not supported; use `*` and `?`");
     }
-    if directory
-        .to_str()
-        .is_some_and(|dir| dir.contains(['*', '?']))
-    {
+    if directory.to_str().is_some_and(|dir| {
+        // A canonical Windows path can begin with the verbatim path prefix.
+        // Its question mark is not a wildcard in a directory component.
+        #[cfg(windows)]
+        let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+        dir.contains(['*', '?'])
+    }) {
         return Err("only the file name may contain `*` or `?`; the directory must be fixed");
     }
     if name.is_empty() {
