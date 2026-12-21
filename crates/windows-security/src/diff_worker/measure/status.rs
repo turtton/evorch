@@ -77,8 +77,15 @@ pub(in crate::diff_worker) fn run(
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
-    let base =
-        staged::head(&git, &store, settings.format, &mut budget, coverage)?.unwrap_or_default();
+    let base = staged::head(
+        &git,
+        &store,
+        settings.format,
+        &mut budget,
+        coverage,
+        tree::Gitlinks::Reject,
+    )?
+    .unwrap_or_default();
     let mut attributes =
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let require_ignored_target =

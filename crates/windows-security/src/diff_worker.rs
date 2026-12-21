@@ -204,6 +204,8 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let purpose = match operation {
         Query::Index(..) => config::Purpose::IndexOnly,
         Query::Diff(source, _, output) if source.names_from_index(output) => config::Purpose::Head,
+        // The internal link marker is never a patch or a worktree request.
+        Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),
         Query::Diff(Source::Worktree, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };
@@ -236,7 +238,13 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     coverage.check(entries.iter().map(|entry| entry.path.as_str()))?;
     let mut patch = patch::Patch::default();
     let (filter, output) = match operation {
-        Query::Diff(source @ (Source::Index { .. } | Source::Head { .. }), filter, output) => {
+        Query::Diff(
+            source @ (Source::Index { .. }
+            | Source::IndexIgnoringSubmodules { .. }
+            | Source::Head { .. }),
+            filter,
+            output,
+        ) => {
             return measure::staged::run(
                 root, &settings, &entries, filter, source, coverage, output,
             );

@@ -951,6 +951,13 @@ mod tests {
             "git branch --show-current >file",
             "echo x | git branch --show-current",
             "git diff --name-status --name-status",
+            "git diff --cached --ignore-submodules=all",
+            "git diff --ignore-submodules=all --name-only",
+            "git diff --ignore-submodules=all --name-only HEAD",
+            "git diff --staged --name-only --ignore-submodules",
+            "git diff --cached --name-status --ignore-submodules=dirty",
+            "git diff --cached --name-only --ignore-submodules=all --ignore-submodules=all",
+            "git status -s --ignore-submodules=all",
             "git diff --cached --name-status --name-only",
             "git diff --name-only HEAD --name-only",
             "git diff --name-only --patch",
@@ -1008,6 +1015,14 @@ mod tests {
         for (command, metadata) in [
             ("git diff --name-only --staged", true),
             ("git diff --cached --name-status -- src", true),
+            (
+                "git diff --ignore-submodules=all --staged --name-only",
+                true,
+            ),
+            (
+                "git diff --cached --no-renames --name-status --ignore-submodules=all -- src",
+                true,
+            ),
             ("git diff --cached", false),
             ("git diff --name-status HEAD", false),
             ("git diff --name-only -- src", false),

@@ -135,7 +135,12 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
         HeadQuery::Blob(path) => {
             let tip = head.tip.ok_or_else(unsupported)?;
             // flatten accepts only regular blobs, with unique long names.
-            let tree = tree::flatten(&store, tip.commit.tree(), &mut budget)?;
+            let tree = tree::flatten(
+                &store,
+                tip.commit.tree(),
+                &mut budget,
+                tree::Gitlinks::Reject,
+            )?;
             let (_, id) = tree.get(&path).ok_or_else(unsupported)?;
             output.extend_from_slice(original(&store, *id, &mut Vec::new())?);
         }

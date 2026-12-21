@@ -5,6 +5,7 @@
 pub(crate) enum Source {
     Worktree,
     Index { no_renames: bool },
+    IndexIgnoringSubmodules { no_renames: bool },
     Head { no_renames: bool },
 }
 
@@ -16,13 +17,17 @@ const HEAD: &str = "--diff-head";
 const HEAD_SEPARATE: &str = "--diff-head --no-renames";
 const STAGED: &str = "--cached";
 const SEPARATE: &str = "--cached --no-renames";
+const IGNORE_LINKS: &str = "--cached --ignore-submodules=all";
+const SEPARATE_IGNORE_LINKS: &str = "--cached --no-renames --ignore-submodules=all";
 
 impl Source {
     /// Both sides of a cached name comparison are stored in .git.
     /// Patches still need the working tree's presentation rules.
     pub(crate) fn names_from_index(self, output: Output) -> bool {
-        matches!(self, Self::Index { .. })
-            && matches!(output, Output::NameOnly | Output::NameStatus)
+        matches!(
+            self,
+            Self::Index { .. } | Self::IndexIgnoringSubmodules { .. }
+        ) && matches!(output, Output::NameOnly | Output::NameStatus)
     }
 
     pub(crate) fn marker(self) -> Option<&'static str> {
@@ -32,6 +37,8 @@ impl Source {
             Self::Head { no_renames: true } => Some(HEAD_SEPARATE),
             Self::Index { no_renames: false } => Some(STAGED),
             Self::Index { no_renames: true } => Some(SEPARATE),
+            Self::IndexIgnoringSubmodules { no_renames: false } => Some(IGNORE_LINKS),
+            Self::IndexIgnoringSubmodules { no_renames: true } => Some(SEPARATE_IGNORE_LINKS),
         }
     }
 
@@ -41,6 +48,10 @@ impl Source {
             Self::Head { no_renames: false }
         } else if marker == HEAD_SEPARATE {
             Self::Head { no_renames: true }
+        } else if marker == IGNORE_LINKS {
+            Self::IndexIgnoringSubmodules { no_renames: false }
+        } else if marker == SEPARATE_IGNORE_LINKS {
+            Self::IndexIgnoringSubmodules { no_renames: true }
         } else if marker == STAGED {
             Self::Index { no_renames: false }
         } else if marker == SEPARATE {

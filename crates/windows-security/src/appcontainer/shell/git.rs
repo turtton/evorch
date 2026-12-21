@@ -56,13 +56,14 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD] [-- literal-relative-path]",
+                "use git diff [--name-only | --name-status] [--no-renames] [--cached | HEAD] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
         let mut head = false;
         let mut cached = false;
         let mut no_renames = false;
+        let mut ignore_submodules = false;
         let mut path = None;
         let mut words = args.iter();
         while let Some(arg) = words.next() {
@@ -71,6 +72,7 @@ impl Operation {
                 "--name-status" if output == Output::Patch => output = Output::NameStatus,
                 "--cached" | "--staged" if !cached && !head => cached = true,
                 "--no-renames" if !no_renames && !head => no_renames = true,
+                "--ignore-submodules=all" if !ignore_submodules => ignore_submodules = true,
                 "HEAD" if !cached && !head => head = true,
                 "--" => {
                     let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
@@ -95,7 +97,12 @@ impl Operation {
                 _ => return Err(invalid()),
             }
         }
-        let source = if head {
+        let source = if ignore_submodules {
+            if !cached || !matches!(output, Output::NameOnly | Output::NameStatus) {
+                return Err(invalid());
+            }
+            Source::IndexIgnoringSubmodules { no_renames }
+        } else if head {
             Source::Head { no_renames }
         } else if cached {
             Source::Index { no_renames }

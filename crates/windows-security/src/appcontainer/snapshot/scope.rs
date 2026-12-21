@@ -27,6 +27,8 @@ pub(in crate::appcontainer) enum Scope<'a> {
     },
     /// Queries that need the repository and cwd but no worktree contents.
     GitMetadata(&'a Path),
+    /// Metadata queries never read the nested repositories in .git/modules.
+    GitDirectory,
     /// Project-relative paths to the working directory and the filter.
     /// The nearest repository is resolved again inside the staged tree.
     Git {
@@ -97,6 +99,17 @@ impl Scope<'_> {
         *remaining -= listing.len();
         let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
+            Self::GitDirectory => {
+                if optional(dir, &listing, OsStr::new("modules"))? {
+                    check()?;
+                    let modules = relative::open_source(dir, Path::new("modules"))?;
+                    if !modules.metadata()?.is_dir() {
+                        return Err(denied());
+                    }
+                    listing.retain(|name| name != "modules");
+                }
+                return Ok(listing);
+            }
             Self::CommonGit | Self::WorktreeGit => {
                 return self.metadata(dir, &listing, check);
             }
@@ -222,7 +235,7 @@ impl Scope<'_> {
         let part = Path::new(name);
         match self {
             Self::Worktree(Some(_)) if name == "target" => Ok(Scope::EmptyTarget),
-            Self::Full | Self::Worktree(_) => Ok(Scope::Full),
+            Self::Full | Self::Worktree(_) | Self::GitDirectory => Ok(Scope::Full),
             Self::CommonGit if self.requires_directory(name) => Ok(Scope::Full),
             Self::CommonGit | Self::WorktreeGit => Err(denied()),
             Self::Linked { inner, .. } => inner.child(name),
@@ -230,7 +243,7 @@ impl Scope<'_> {
             Self::Search { cwd, roots, whole } => search::child(cwd, roots, *whole, name),
             Self::GitMetadata(cwd) => {
                 if name == ".git" {
-                    return Ok(Scope::Full);
+                    return Ok(Scope::GitDirectory);
                 }
                 // At the cwd still check for a nested repository marker.
                 Ok(Scope::GitMetadata(
@@ -257,6 +270,28 @@ mod tests {
     use super::*;
     use crate::appcontainer::Invocation;
     use std::fs;
+
+    #[test]
+    fn metadata_excludes_only_the_exact_modules_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = relative::open_root(root.path()).unwrap();
+        let select = || Scope::GitDirectory.select(&dir, &mut 12, &mut || Ok(()));
+        for name in ["objects", "index.lock", "other"] {
+            fs::write(root.path().join(name), b"x").unwrap();
+        }
+        let modules = root.path().join("modules");
+        fs::create_dir(&modules).unwrap();
+        assert_eq!(
+            select().unwrap(),
+            ["index.lock", "objects", "other"].map(OsString::from)
+        );
+        fs::remove_dir(&modules).unwrap();
+        fs::write(&modules, b"file").unwrap();
+        assert!(select().is_err());
+        fs::remove_file(&modules).unwrap();
+        fs::create_dir(root.path().join("Modules")).unwrap();
+        assert!(select().is_err());
+    }
 
     #[test]
     fn filtered_selection_checks_the_cwd_and_filter_independently() {

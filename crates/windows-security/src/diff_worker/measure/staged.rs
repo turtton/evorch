@@ -32,9 +32,10 @@ pub(super) fn head(
     hash: Kind,
     budget: &mut Budget,
     coverage: Coverage,
+    links: tree::Gitlinks,
 ) -> io::Result<Option<tree::Base>> {
     let base = refs::head_tree(git, store, hash, budget)?
-        .map(|tree| tree::flatten(store, tree, budget))
+        .map(|tree| tree::flatten(store, tree, budget, links))
         .transpose()?;
     if let Some(base) = &base {
         coverage.check(base.keys().map(String::as_str))?;
@@ -131,6 +132,40 @@ fn version<'a>(
     Ok(Some(Version { mode, id, data }))
 }
 
+// Verify every link before filtering. With --ignore-submodules=all a
+// changed pointer at the same path is omitted, but type changes and
+// unresolved or one-sided links need different comparison semantics.
+fn check_cached_names(
+    base: &tree::Base,
+    entries: &[index::Entry],
+    links: tree::Gitlinks,
+) -> io::Result<()> {
+    if base.values().any(|(_, id)| id.is_null()) {
+        return Err(unsupported());
+    }
+    let mut paired = 0;
+    for entry in entries {
+        if entry.id.is_null() {
+            return Err(unsupported());
+        }
+        match entry.mode {
+            0o100644 | 0o100755 => (),
+            0o160000
+                if links == tree::Gitlinks::Opaque
+                    && entry.stage == 0
+                    && matches!(base.get(&entry.path), Some((0o160000, _))) =>
+            {
+                paired += 1
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    if paired != base.values().filter(|(mode, _)| *mode == 0o160000).count() {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 pub(in crate::diff_worker) fn run(
     root: &Path,
     settings: &config::Settings,
@@ -143,9 +178,16 @@ pub(in crate::diff_worker) fn run(
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
     let mut budget = Budget(512 << 20);
-    let head = head(&git, &store, settings.format, &mut budget, coverage)?;
+    let links = if matches!(source, Source::IndexIgnoringSubmodules { .. }) {
+        tree::Gitlinks::Opaque
+    } else {
+        tree::Gitlinks::Reject
+    };
+    let head = head(&git, &store, settings.format, &mut budget, coverage, links)?;
     let (base, cached, no_renames) = match source {
-        Source::Index { no_renames } => (head.unwrap_or_default(), true, no_renames),
+        Source::Index { no_renames } | Source::IndexIgnoringSubmodules { no_renames } => {
+            (head.unwrap_or_default(), true, no_renames)
+        }
         Source::Head { no_renames } => (
             head.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
             false,
@@ -153,6 +195,9 @@ pub(in crate::diff_worker) fn run(
         ),
         Source::Worktree => return Err(unsupported()),
     };
+    if source.names_from_index(presentation) {
+        check_cached_names(&base, entries, links)?;
+    }
     // With HEAD, only the effective working versions determine ambiguous
     // pairs. An indexed addition may have disappeared in the meantime.
     let pairs = compare(
@@ -166,15 +211,11 @@ pub(in crate::diff_worker) fn run(
         // The index checksum and all tree hashes have been verified. Git
         // compares modes and IDs here, even if a promised blob is absent.
         // No checkout, attribute driver or working conflict can affect it.
-        if entries
-            .iter()
-            .any(|e| !matches!(e.mode, 0o100644 | 0o100755) || e.id.is_null())
-            || base.values().any(|(_, id)| id.is_null())
-        {
-            return Err(unsupported());
-        }
         let mut output = patch::Patch::default();
         for (path, pair) in pairs {
+            if pair.entry.is_some_and(|entry| entry.mode == 0o160000) {
+                continue;
+            }
             let code = if pair.conflict != 0 { 'U' } else { pair.code() };
             if code != ' ' {
                 output.named(settings, presentation, code, path)?;

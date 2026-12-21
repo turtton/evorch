@@ -5,10 +5,17 @@ use gix_object::{Tree, TreeRef, WriteTo, tree::Entry};
 
 pub(super) type Base = BTreeMap<String, (u32, ObjectId)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gitlinks {
+    Reject,
+    Opaque,
+}
+
 pub(super) fn flatten(
     store: &gix_odb::Handle,
     start: ObjectId,
     budget: &mut Budget,
+    links: Gitlinks,
 ) -> io::Result<Base> {
     flatten_roots(
         store,
@@ -16,6 +23,7 @@ pub(super) fn flatten(
         budget,
         Budget(MAX_ENTRIES),
         Budget(32 << 20),
+        links,
     )
 }
 
@@ -43,7 +51,15 @@ pub(super) fn expand_with_limits(
             roots.push((entry.path.clone(), entry.id, depth));
         }
     }
-    let expanded = flatten_roots(store, roots, &mut Budget(512 << 20), remaining, paths)?;
+    // Apply the same opaque gitlink treatment as a full logical index.
+    let expanded = flatten_roots(
+        store,
+        roots,
+        &mut Budget(512 << 20),
+        remaining,
+        paths,
+        Gitlinks::Opaque,
+    )?;
     entries.retain(|e| !e.sparse_directory());
     entries.extend(expanded.into_iter().map(|(path, (mode, id))| index::Entry {
         path,
@@ -69,6 +85,7 @@ fn flatten_roots(
     budget: &mut Budget,
     mut remaining: Budget,
     mut path_bytes: Budget,
+    links: Gitlinks,
 ) -> io::Result<Base> {
     let mut base = Base::new();
     let mut buf = Vec::new();
@@ -102,7 +119,8 @@ fn flatten_roots(
             let mode = u32::from(entry.mode.value());
             match mode {
                 0o040000 => pending.push((format!("{name}/"), entry.oid.to_owned(), depth + 1)),
-                0o100644 | 0o100755 => {
+                0o160000 if links == Gitlinks::Reject => return Err(unsupported()),
+                0o100644 | 0o100755 | 0o160000 => {
                     if base.insert(name, (mode, entry.oid.to_owned())).is_some() {
                         return Err(unsupported());
                     }

@@ -201,6 +201,7 @@ jobs:
               'isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks',
               'isolated_sparse_directory_queries_expand_only_the_index_trees',
               'partial_clones_only_expose_available_verified_objects',
+              'cached_name_reports_ignore_only_paired_submodule_pointers_when_requested',
               'filter_commands_are_inert_for_raw_metadata_and_never_for_comparisons',
               'repeated_sparse_trees_share_one_traversal_and_path_budget',
               'only_index_queries_admit_gitlinks_and_precise_skip_worktree_flags',
