@@ -1,6 +1,10 @@
 //! Direct file tools stay inside the sandbox boundary unless one call is
 //! reviewed through the shared escalation gate (ADR 0033).
 
+#[cfg(unix)]
+use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+#[cfg(windows)]
+use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +17,32 @@ use tools::tools::{Edit, Grep, Read, Write};
 use tools::{ToolError, ToolExecutionContext, ToolExecutor};
 
 const SECRET: &str = "outside-secret-token";
+
+fn link_to_existing(target: &Path, link: &Path) {
+    if target.is_dir() {
+        symlink_dir(target, link).unwrap();
+    } else {
+        symlink_file(target, link).unwrap();
+    }
+    assert_eq!(link.canonicalize().unwrap(), target.canonicalize().unwrap());
+}
+
+// PathBuf::push on a verbatim drive would remove the component under test.
+fn parent_escape(layout: &Layout) -> PathBuf {
+    let mut path = layout.project.as_os_str().to_owned();
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push("..");
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push(layout.outside.file_name().unwrap());
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push("secret.txt");
+    let path = PathBuf::from(path);
+    assert!(
+        path.components()
+            .any(|part| part == std::path::Component::ParentDir)
+    );
+    path
+}
 
 fn context() -> ToolExecutionContext {
     ToolExecutionContext {
@@ -233,22 +263,20 @@ async fn parent_components_links_and_special_files_cannot_leave_the_boundary() {
     // Given: links between the project and an outside directory.
     let layout = layout();
     let (executor, _) = executor(&layout);
-    std::os::unix::fs::symlink(&layout.outside, layout.project.join("escape")).unwrap();
-    std::os::unix::fs::symlink(
+    symlink_dir(&layout.outside, layout.project.join("escape")).unwrap();
+    symlink_file(
         layout.outside.join("missing.txt"),
         layout.project.join("dangling"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(&layout.project, layout.outside.join("into-project")).unwrap();
+    symlink_dir(&layout.project, layout.outside.join("into-project")).unwrap();
+    #[cfg(unix)]
     let socket = layout.project.join("agent.sock");
+    #[cfg(unix)]
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 
     // When / Then: `..`, a link out of the project and a dangling link are outside.
-    let parent = layout
-        .project
-        .join("..")
-        .join(layout.outside.file_name().unwrap())
-        .join("secret.txt");
+    let parent = parent_escape(&layout);
     for path in [
         parent.clone(),
         layout.project.join("escape/secret.txt"),
@@ -281,12 +309,15 @@ async fn parent_components_links_and_special_files_cannot_leave_the_boundary() {
         .unwrap();
     assert!(through.content.contains("project file"));
 
-    // Then: special files are refused even inside the project.
-    let reason = denial(read(&executor, &socket).await);
-    assert!(
-        reason.contains("not a regular file or directory"),
-        "{reason}"
-    );
+    // Then: Unix sockets are refused even inside the project.
+    #[cfg(unix)]
+    {
+        let reason = denial(read(&executor, &socket).await);
+        assert!(
+            reason.contains("not a regular file or directory"),
+            "{reason}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -294,12 +325,16 @@ async fn grep_does_not_follow_links_out_of_the_boundary() {
     // Given: a project directory containing links to an outside file and directory.
     let layout = layout();
     let (executor, _) = executor(&layout);
-    std::os::unix::fs::symlink(
+    symlink_file(
         layout.outside.join("secret.txt"),
         layout.project.join("link.txt"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(&layout.outside, layout.project.join("linked-dir")).unwrap();
+    symlink_dir(&layout.outside, layout.project.join("linked-dir")).unwrap();
+    assert_eq!(
+        layout.project.join("linked-dir").canonicalize().unwrap(),
+        layout.outside
+    );
 
     // When: searching the project for the outside content.
     let result = executor
@@ -691,7 +726,7 @@ async fn write_escalation_shows_bounded_change_to_the_reviewer() {
     let layout = layout();
     let (executor, _) = executor(&layout);
     let gate = with_gate(&executor, true);
-    std::os::unix::fs::symlink(&layout.outside, layout.project.join("escape")).unwrap();
+    symlink_dir(&layout.outside, layout.project.join("escape")).unwrap();
     let content = "x".repeat(10_000);
 
     // When: writing and editing outside the boundary with escalation.
@@ -927,7 +962,11 @@ async fn explicit_home_cache_permissions_follow_live_declarations_and_runtime_ro
         assert!(output.status.success(), "{output:?}");
         return;
     }
-    let home = PathBuf::from(std::env::var_os("EVORCH_FILE_HOME_FIXTURE").unwrap());
+    // Live declarations use canonical host paths, including the verbatim
+    // drive spelling that canonical_home captures on Windows.
+    let home = PathBuf::from(std::env::var_os("EVORCH_FILE_HOME_FIXTURE").unwrap())
+        .canonicalize()
+        .unwrap();
     let layout = layout();
     let (executor, _) = executor(&layout);
     let cargo = home.join(".cargo");
@@ -1043,7 +1082,7 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
     // Given: a run boundary, a link inside it that points outside, and a
     // browser page with a file input.
     let layout = layout();
-    std::os::unix::fs::symlink(
+    symlink_file(
         layout.outside.join("secret.txt"),
         layout.project.join("escape.txt"),
     )
@@ -1242,12 +1281,16 @@ async fn code_symbols_does_not_follow_links_out_of_the_boundary() {
     let (executor, _) = executor(&layout);
     std::fs::write(layout.outside.join("secret.rs"), "fn outside_symbol() {}\n").unwrap();
     std::fs::write(layout.project.join("own.rs"), "fn outside_symbol() {}\n").unwrap();
-    std::os::unix::fs::symlink(
+    symlink_file(
         layout.outside.join("secret.rs"),
         layout.project.join("link.rs"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(&layout.outside, layout.project.join("linked-dir")).unwrap();
+    symlink_dir(&layout.outside, layout.project.join("linked-dir")).unwrap();
+    assert_eq!(
+        layout.project.join("linked-dir").canonicalize().unwrap(),
+        layout.outside
+    );
 
     // When: searching the project, and naming a path through a link.
     let searched = symbols(
@@ -1367,20 +1410,16 @@ async fn unresolvable_paths_are_refused_before_any_review_even_unsandboxed() {
     let layout = layout();
     let (executor, _) = executor(&layout);
     let gate = with_gate(&executor, true);
-    std::os::unix::fs::symlink(
+    symlink_file(
         layout.outside.join("missing.txt"),
         layout.project.join("dangling"),
     )
     .unwrap();
-    let parent_dir = layout
-        .project
-        .join("..")
-        .join(layout.outside.file_name().unwrap())
-        .join("secret.txt");
+    let parent_dir = parent_escape(&layout);
     let below_a_file = layout.project.join("inside.txt/child.txt");
 
     for tool in ["read", "write", "code_symbols"] {
-        for path in [&parent_dir, &layout.project.join("dangling"), &below_a_file] {
+        for path in [&parent_dir, &below_a_file, &layout.project.join("dangling")] {
             let reason = denial(
                 executor
                     .execute(&context(), tool, "call", arguments_for_review(tool, path))
@@ -1410,6 +1449,71 @@ async fn unresolvable_paths_are_refused_before_any_review_even_unsandboxed() {
         std::fs::read_to_string(layout.project.join("inside.txt")).unwrap(),
         "project file"
     );
+}
+
+// Windows may report a missing child even when a regular file occupies
+// one of its parent components. There is no directory to bind a review to.
+#[tokio::test]
+async fn missing_descendants_of_regular_files_never_reach_review_or_commit() {
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let gate = with_gate(&executor, true);
+    let inside = layout.project.join("inside.txt");
+    let outside = layout.outside.join("secret.txt");
+    for parent in [&inside, &outside] {
+        for name in ["child", "missing/child"] {
+            let path = parent.join(name);
+            for tool in ["read", "write", "code_symbols"] {
+                let reason = denial(
+                    executor
+                        .execute(&context(), tool, "child", arguments_for_review(tool, &path))
+                        .await,
+                );
+                assert!(reason.contains("no review can be requested"), "{reason}");
+                assert!(!reason.contains(SECRET));
+            }
+        }
+    }
+    let patch = json!({"input":"*** Begin Patch\n*** Add File: first.txt\n+first\n*** Add File: inside.txt/missing/child\n+blocked\n*** End Patch"});
+    std::fs::write(layout.project.join("src.txt"), b"old\n").unwrap();
+    let moved = json!({"input":"*** Begin Patch\n*** Add File: first.txt\n+first\n*** Update File: src.txt\n*** Move to: inside.txt/missing/child\n@@\n-old\n+new\n*** End Patch"});
+    for batch in [&patch, &moved] {
+        let reason = denial(
+            executor
+                .execute(&context(), "apply_patch", "batch", batch.clone())
+                .await,
+        );
+        assert!(reason.contains("no review can be requested"), "{reason}");
+        assert!(!layout.project.join("first.txt").exists());
+        assert_eq!(
+            std::fs::read(layout.project.join("src.txt")).unwrap(),
+            b"old\n"
+        );
+    }
+    executor
+        .set_workspace_boundary(layout.project.clone())
+        .unwrap();
+    for (tool, args) in [
+        ("read", json!({"path":"inside.txt/child"})),
+        (
+            "write",
+            json!({"path":"inside.txt/missing/child", "content":"blocked"}),
+        ),
+        ("apply_patch", patch),
+        ("apply_patch", moved),
+    ] {
+        assert!(
+            matches!(
+                executor.validate_call(context(), tool.into(), "prepare".into(), args),
+                Err(ToolError::ExecutionDenied { .. })
+            ),
+            "{tool}"
+        );
+    }
+    assert!(gate.requests.lock().unwrap().is_empty());
+    assert!(!layout.project.join("first.txt").exists());
+    assert_eq!(std::fs::read_to_string(inside).unwrap(), "project file");
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), SECRET);
 }
 
 // Given: a directory that does not exist yet below an existing one
@@ -1510,7 +1614,7 @@ async fn a_name_replaced_while_a_review_is_pending_is_not_approved_for_other_con
                 let moved = moved.clone();
                 move || {
                     std::fs::rename(&moved, moved.with_extension("moved")).unwrap();
-                    std::os::unix::fs::symlink(&replacement, &moved).unwrap();
+                    link_to_existing(&replacement, &moved);
                 }
             }))),
             reviews: Mutex::new(0),
@@ -1576,7 +1680,7 @@ async fn a_name_replaced_while_a_write_review_is_pending_is_not_written_through(
                 let moved = moved.clone();
                 move || {
                     std::fs::rename(&moved, moved.with_extension("moved")).unwrap();
-                    std::os::unix::fs::symlink(&replacement, &moved).unwrap();
+                    link_to_existing(&replacement, &moved);
                 }
             }))),
             reviews: Mutex::new(0),
@@ -1720,8 +1824,10 @@ async fn a_confined_run_writes_only_in_its_scratch() {
 
     let link_to_project = layout.scratch.join("to-project");
     let link_to_outside = layout.scratch.join("to-outside");
-    std::os::unix::fs::symlink(layout.project.join("inside.txt"), &link_to_project).unwrap();
-    std::os::unix::fs::symlink(layout.outside.join("secret.txt"), &link_to_outside).unwrap();
+    symlink_file(layout.project.join("inside.txt"), &link_to_project).unwrap();
+    symlink_file(layout.outside.join("secret.txt"), &link_to_outside).unwrap();
+    assert_eq!(std::fs::read(&link_to_outside).unwrap(), SECRET.as_bytes());
+    assert_eq!(std::fs::read(&link_to_project).unwrap(), b"project file");
     let refused = [
         (
             "write",
@@ -1802,7 +1908,17 @@ async fn a_confined_run_refuses_every_escalation_without_a_review() {
     let fork = executor.fork_with_run_tools(std::iter::empty()).unwrap();
     let ctx = context();
     let marker = layout.scratch.join("host-ran");
+    #[cfg(unix)]
     let command = format!("touch '{}'", marker.display());
+    #[cfg(windows)]
+    let command = {
+        let scratch = windows_security::installation::Directory::pin(&layout.scratch).unwrap();
+        let path = scratch.dos_path().unwrap().join("host-ran");
+        format!(
+            "[IO.File]::WriteAllText('{}','ok')",
+            path.display().to_string().replace('\'', "''")
+        )
+    };
     for executor in [&executor, &fork] {
         let inside = layout.project.join("inside.txt");
         let outside = layout.outside.join("secret.txt");

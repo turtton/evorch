@@ -21,6 +21,7 @@ on:
       - crates/tools/tests/mcp_approval/**
       - crates/tools/tests/mcp_suite/**
       - crates/tools/tests/file_tools_suite/**
+      - crates/tools/tests/file_boundary.rs
       - crates/tools/tests/support/mcp_registry.rs
       - crates/tools/tests/mcp_stdio.rs
       - crates/tools/tests/mcp_stdio/**
@@ -92,12 +93,16 @@ jobs:
       - if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite | Tee-Object -Variable cases
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary | Tee-Object -Variable cases
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
             'write_creates_then_replaces_entire_file_byte_exactly',
             'edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file',
             'patches_inside_the_boundary_are_applied',
+            'a_name_replaced_while_a_review_is_pending_is_not_approved_for_other_content',
+            'a_name_replaced_while_a_write_review_is_pending_is_not_written_through',
+            'a_confined_run_writes_only_in_its_scratch',
+            'missing_descendants_of_regular_files_never_reach_review_or_commit',
             'grep_skips_windows_junctions',
             'grep_refuses_multiply_linked_files_by_name_and_in_a_walk'
           )) {

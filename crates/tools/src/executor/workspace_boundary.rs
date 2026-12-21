@@ -119,6 +119,7 @@ impl ToolExecutor {
             reason: "benchmark tool access must stay inside the recorded workspace".into(),
             guidance: None,
         };
+        let file_target = is_file_tool(name);
         let paths: Vec<PathBuf> = match name {
             "shell" | "git_diff" => args
                 .get("cwd")
@@ -126,7 +127,7 @@ impl ToolExecutor {
                 .map(PathBuf::from)
                 .into_iter()
                 .collect(),
-            _ if is_file_tool(name) => self
+            _ if file_target => self
                 .file_targets(name, args)
                 .map_err(|_| deny())?
                 .into_iter()
@@ -151,13 +152,12 @@ impl ToolExecutor {
             // only here. Every resolution and handle check still follows.
             #[cfg(windows)]
             let inside = inside
-                || (is_file_tool(name)
-                    && sandbox::windows::local_relative_path(path, root).is_some());
+                || (file_target && sandbox::windows::local_relative_path(path, root).is_some());
             if !path.is_absolute()
                 || path.components().any(|part| part == Component::ParentDir)
                 || !inside
-                || !existing_ancestor_is_inside(path, root)?
-                || (is_file_tool(name)
+                || !existing_ancestor_is_inside(path, root, file_target)?
+                || (file_target
                     && !canonical_entry_location(path).is_some_and(|entry| entry.starts_with(root)))
                 || std::fs::metadata(path)
                     .is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir())
@@ -659,6 +659,11 @@ fn canonical_location(path: &Path) -> Option<PathBuf> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
             Ok(mut resolved) => {
+                // A missing descendant can be created only below a directory.
+                // Windows also reports NotFound for a child of an ordinary file.
+                if !missing.is_empty() && !resolved.is_dir() {
+                    return None;
+                }
                 resolved.extend(missing.iter().rev());
                 return Some(resolved);
             }
@@ -884,10 +889,20 @@ fn bounded(text: &str, max: usize) -> String {
     format!("{}…[{} more bytes]", &text[..end], text.len() - end)
 }
 
-fn existing_ancestor_is_inside(path: &Path, root: &Path) -> Result<bool, ToolError> {
+fn existing_ancestor_is_inside(
+    path: &Path,
+    root: &Path,
+    file_target: bool,
+) -> Result<bool, ToolError> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
-            Ok(resolved) => return Ok(resolved.starts_with(root)),
+            Ok(resolved) => {
+                return Ok(resolved.starts_with(root)
+                    && (!file_target || ancestor == path || resolved.is_dir()));
+            }
+            Err(error) if file_target && error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Ok(false);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A dangling link must not be treated as a new file.
                 if std::fs::symlink_metadata(ancestor).is_ok() {
