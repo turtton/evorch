@@ -62,7 +62,12 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
     let (ctx, ctx_hint) = context_metric(context);
-    ui.horizontal_wrapped(|ui| {
+    // The metric labels are one short line each: keep the row pitch to the text, so the card's
+    // actions stay in the list of the default dock at 1024×768 without scrolling.
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 14.0;
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+        ui.horizontal_wrapped(|ui| {
         let show = |ui: &mut egui::Ui, label: &str, hint: &str| {
             metric_detailed(ui, label, hint, false);
         };
@@ -105,6 +110,7 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
         show(ui, &ctx, &ctx_hint);
         show(ui, &wall_text(wall.as_ref(), now), RUN_WALL_HINT);
         crate::core_client::idle_countdown::show(ui, idle_compact_due_at);
+        });
     });
 }
 
@@ -317,7 +323,9 @@ mod tests {
                 tokens_per_second_x10: Some(333),
                 ttft_ms: Some(840),
                 generation_tokens_per_second_x10: Some(1_234),
-                generation_ttft_ms: Some(840),
+                // Deliberately different from `ttft_ms` (840): the card shows the
+                // generation-inclusive TTFT.
+                generation_ttft_ms: Some(500),
                 input_tokens: Some(200),
                 cache_read_tokens: Some(150),
             },
@@ -325,7 +333,8 @@ mod tests {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
                 generation_tokens_per_second_x10: Some(987),
-                generation_ttft_ms: Some(1_200),
+                // Deliberately different from `ttft_ms` (1_200).
+                generation_ttft_ms: Some(900),
                 ..Default::default()
             },
         };
@@ -354,7 +363,7 @@ mod tests {
         harness.get_by_label("cache 75.0%");
         harness.get_by_label("Effective avg 50.0 tok/s");
         harness.get_by_label("Generation avg ~98.7 tok/s");
-        harness.get_by_label("TTFT avg 1.2s");
+        harness.get_by_label("TTFT avg 900ms");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("33.3 tok/s").is_none());
         assert!(harness.query_by_label("TTFT 840ms").is_none());
@@ -375,9 +384,9 @@ mod tests {
         harness.get_by_label_contains("Latest request: ~123.4 tok/s");
         harness.hover_at(away);
         harness.run();
-        harness.get_by_label("TTFT avg 1.2s").hover();
+        harness.get_by_label("TTFT avg 900ms").hover();
         harness.run();
-        harness.get_by_label_contains("Latest request: 840ms");
+        harness.get_by_label_contains("Latest request: 500ms");
         assert!(harness.query_by_label("cache 30.0%").is_none());
         harness.get_by_label("cache 75.0%").hover();
         harness.run();

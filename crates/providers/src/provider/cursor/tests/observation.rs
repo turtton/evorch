@@ -358,11 +358,13 @@ async fn completed_attempt_reports_measured_transport_fields() {
     let first_body = run.first_body_byte_ms.expect("body arrived");
     let first_reasoning = run.first_reasoning_ms.expect("reasoning arrived");
     assert!(first_body <= first_reasoning, "a chunk precedes its parse");
-    // The generation observation of the same attempt starts no later than the reasoning delta
-    // it counts as the first output. Whether the span is usable depends on the wall-clock gap
-    // between chunks, which this real-socket test does not control.
+    // The generation observation of the same attempt starts at or after the reasoning delta's
+    // own timestamp: the transport records the reasoning first, then the observer notes the
+    // generation delta against its own clock, so `first_ms >= first_reasoning_ms` holds. Whether
+    // the span is usable depends on the wall-clock gap between chunks, which this real-socket
+    // test does not control.
     let generation = observed.generations[0].expect("the reasoning and text were observed");
-    assert!(generation.first_ms <= first_reasoning);
+    assert!(generation.first_ms >= first_reasoning);
     // The opening append plus the reply to the blob request.
     assert_eq!(fixture.state.appends.load(Ordering::SeqCst), 2);
     assert_eq!(run.append_count, 2);

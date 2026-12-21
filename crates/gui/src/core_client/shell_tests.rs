@@ -1255,7 +1255,7 @@ mod progress_band {
     //       opened
     // Then: from the top the question comes first, then the plan, then the composer, which stays
     //       whole on screen; the details open inside the band without overlapping any of them.
-    //       At the smallest size the named metrics make the status line wrap, so the band
+    //       At the smallest size the three named metrics wrap the status line, so the band
     //       scrolls: the plan is scrolled into view before its place is checked.
     #[test]
     fn the_question_sits_above_the_plan_and_the_plan_above_the_composer() {

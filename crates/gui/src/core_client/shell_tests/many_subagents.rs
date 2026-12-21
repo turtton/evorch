@@ -354,7 +354,9 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                         tokens_per_second_x10: Some(333),
                                         ttft_ms: Some(840),
                                         generation_tokens_per_second_x10: Some(450),
-                                        generation_ttft_ms: Some(840),
+                                        // Deliberately different from `ttft_ms` (840):
+                                        // the status line shows the new TTFT.
+                                        generation_ttft_ms: Some(300),
                                         ..Default::default()
                                     },
                                 }),
@@ -362,7 +364,8 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                     tokens_per_second_x10: Some(500),
                                     ttft_ms: Some(1_200),
                                     generation_tokens_per_second_x10: Some(750),
-                                    generation_ttft_ms: Some(1_200),
+                                    // Deliberately different from `ttft_ms` (1_200).
+                                    generation_ttft_ms: Some(900),
                                     ..Default::default()
                                 },
                                 lanes: Default::default(),
@@ -395,7 +398,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     screen
         .harness
         .get_by_label("Generation ~45.0 tok/s (avg ~75.0)");
-    screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
+    screen.harness.get_by_label("TTFT 300ms (avg 900ms)");
     // The runs list is scrolled with the wheel until its tail comes into view and asks for the
     // next page.
     for _ in 0..40 {
@@ -497,14 +500,17 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                                 tokens_per_second_x10: Some(333),
                                 ttft_ms: Some(840),
                                 generation_tokens_per_second_x10: Some(450),
-                                generation_ttft_ms: Some(840),
+                                // Deliberately different from `ttft_ms` (840): the card
+                                // shows the new TTFT.
+                                generation_ttft_ms: Some(300),
                                 ..Default::default()
                             },
                             average: RequestTiming {
                                 tokens_per_second_x10: Some(500),
                                 ttft_ms: Some(1_200),
                                 generation_tokens_per_second_x10: Some(750),
-                                generation_ttft_ms: Some(1_200),
+                                // Deliberately different from `ttft_ms` (1_200).
+                                generation_ttft_ms: Some(900),
                                 ..Default::default()
                             },
                         }),
@@ -515,7 +521,7 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
     }
     // The list card and the stacked pane both carry the name.
     assert!(screen.harness.get_all_by_label("kid 0").count() >= 1);
-    screen.harness.get_by_label("TTFT avg 1.2s");
+    screen.harness.get_by_label("TTFT avg 900ms");
     screen
         .harness
         .get_by_label("Generation avg ~75.0 tok/s")
@@ -763,11 +769,8 @@ fn the_status_line_and_a_card_show_their_own_running_wall_time_moving_with_the_c
     let after = |screen: &Screen, ctx: &str, wall: &str| {
         let ctx = screen.harness.get_by_label(ctx).rect();
         let wall = screen.harness.get_by_label(wall).rect();
-        // The row wraps when the three named metrics make it long: the wall time is still
-        // read after its ctx, either to its right on the same row or on a later row.
-        let same_row = (ctx.center().y - wall.center().y).abs() < 4.0;
         assert!(
-            (same_row && ctx.max.x <= wall.min.x) || wall.min.y > ctx.max.y,
+            ctx.max.x <= wall.min.x && (ctx.center().y - wall.center().y).abs() < 4.0,
             "{wall:?} follows {ctx:?} on its row"
         );
     };

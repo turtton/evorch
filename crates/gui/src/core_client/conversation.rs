@@ -1822,29 +1822,34 @@ fn status_strip(
     shown: StatusUsage<'_>,
 ) {
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(SP_2);
-        let phase = thread_phase(cache, thread, root, activity);
-        phase_circle(ui, phase);
-        let state = status_label(cache, thread, root, phase);
-        ui.label(muted(state).size(FONT_SMALL));
-        status_metrics(ui, cache, thread, root, current, &shown);
-        // A conversation the core has not seen yet has run for no time; a known one the core
-        // has not answered for shows a dash.
-        let known = cache.threads.contains_key(thread.as_str());
-        let wall_label = if known || shown.wall.is_some() {
-            wall_text(shown.wall.as_ref(), shown.now)
-        } else {
-            NEW_CONVERSATION_WALL.to_owned()
-        };
-        metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
-        crate::core_client::idle_countdown::show(
-            ui,
-            current.and_then(|run| run.idle_compact_due_at),
-        );
-        if shown.wall.is_some_and(|wall| wall.running()) {
-            ui.ctx().request_repaint_after(WALL_REPAINT);
-        }
+    // The three named metrics make the row longer than the unnamed rates they replaced; a
+    // tighter gap between items keeps them on the row the unnamed rates shared.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(SP_2);
+            let phase = thread_phase(cache, thread, root, activity);
+            phase_circle(ui, phase);
+            let state = status_label(cache, thread, root, phase);
+            ui.label(muted(state).size(FONT_SMALL));
+            status_metrics(ui, cache, thread, root, current, &shown);
+            // A conversation the core has not seen yet has run for no time; a known one the core
+            // has not answered for shows a dash.
+            let known = cache.threads.contains_key(thread.as_str());
+            let wall_label = if known || shown.wall.is_some() {
+                wall_text(shown.wall.as_ref(), shown.now)
+            } else {
+                NEW_CONVERSATION_WALL.to_owned()
+            };
+            metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
+            crate::core_client::idle_countdown::show(
+                ui,
+                current.and_then(|run| run.idle_compact_due_at),
+            );
+            if shown.wall.is_some_and(|wall| wall.running()) {
+                ui.ctx().request_repaint_after(WALL_REPAINT);
+            }
+        });
     });
 }
 
@@ -2034,7 +2039,9 @@ mod tests {
                     tokens_per_second_x10: Some(333),
                     ttft_ms: Some(840),
                     generation_tokens_per_second_x10: Some(456),
-                    generation_ttft_ms: Some(840),
+                    // Deliberately different from `ttft_ms` (840): the strip must show the
+                    // generation-inclusive TTFT.
+                    generation_ttft_ms: Some(300),
                     ..Default::default()
                 },
             }),
@@ -2042,7 +2049,9 @@ mod tests {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
                 generation_tokens_per_second_x10: Some(789),
-                generation_ttft_ms: Some(1_200),
+                // Deliberately different from `ttft_ms` (1_200): the strip must show the
+                // generation-inclusive TTFT.
+                generation_ttft_ms: Some(900),
                 ..Default::default()
             },
             lanes: Default::default(),
@@ -2067,13 +2076,17 @@ mod tests {
         harness.run();
         harness.get_by_label("Effective — tok/s (avg 50.0)");
         harness.get_by_label("Generation — tok/s (avg ~78.9)");
-        harness.get_by_label("TTFT — (avg 1.2s)");
+        harness.get_by_label("TTFT — (avg 900ms)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
         assert!(
             harness
                 .query_by_label("Generation — tok/s (avg 45.6)")
                 .is_none()
+        );
+        assert!(
+            harness.query_by_label("TTFT — (avg 1.2s)").is_none(),
+            "the old ttft_ms is not what the strip shows"
         );
         assert_eq!(harness.query_all_by_label("$—").count(), 1);
     }

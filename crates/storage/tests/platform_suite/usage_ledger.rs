@@ -544,6 +544,72 @@ fn a_generation_observation_round_trips_and_an_impossible_one_is_dropped_alone()
     assert_eq!(impossible.cost_usd, Some(0.1));
 }
 
+// Given: a stored request whose generation columns hold a value the writer cannot produce
+//        (a negative first ms, a non-integer span flag) next to an ordinary row
+// When: the request list is read back
+// Then: the whole list still loads, only that observation is absent, and the row's own
+//       fields and price are intact
+#[test]
+fn a_corrupt_stored_generation_column_only_drops_that_observation() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config(&temp_dir);
+    let storage = Storage::open(config.clone()).unwrap();
+    let now = SystemTime::now();
+    storage
+        .handle()
+        .record_usage_requests(vec![
+            UsageRequestRecord {
+                generation: Some(event_bus::GenerationObservation {
+                    first_ms: 200,
+                    usable_span: true,
+                }),
+                ..record("healthy", now, Some(0.2))
+            },
+            UsageRequestRecord {
+                generation: Some(event_bus::GenerationObservation {
+                    first_ms: 100,
+                    usable_span: false,
+                }),
+                ..record("corrupt", now, Some(0.3))
+            },
+        ])
+        .unwrap();
+    storage.close();
+    {
+        let conn = Connection::open(&config.db_path).unwrap();
+        conn.execute(
+            "UPDATE usage_requests SET generation_ttft_ms = -5, generation_span_usable = 'yes' \
+             WHERE request_id = 'corrupt'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let rows = Database::open_unchecked(&config)
+        .unwrap()
+        .usage_requests_between(0, i64::MAX)
+        .unwrap();
+    let by_id = |id: &str| {
+        rows.iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap_or_else(|| panic!("{id} is still listed"))
+            .record
+            .clone()
+    };
+    assert_eq!(
+        by_id("healthy").generation,
+        Some(event_bus::GenerationObservation {
+            first_ms: 200,
+            usable_span: true,
+        })
+    );
+    let corrupt = by_id("corrupt");
+    assert_eq!(corrupt.generation, None);
+    assert_eq!(corrupt.cost_usd, Some(0.3));
+    assert_eq!(corrupt.output_tokens, 20);
+    assert_eq!(corrupt.ttft_ms, Some(300));
+}
+
 #[test]
 fn a_usage_commit_is_announced_after_the_rows_are_visible_and_only_when_the_write_succeeded() {
     use std::sync::{Arc, Mutex};

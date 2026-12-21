@@ -273,15 +273,18 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                         name,
                         input,
                     } => {
-                        let empty_input = input.is_empty();
+                        // An added item with neither a name nor an input only opens the wrapper
+                        // JSON; the name alone is a received start of the call and is counted.
+                        let synthesized = name.is_empty() && input.is_empty();
                         let event = self
                             .custom_tool(&id, event.output_index)
                             .item(call_id, name, &input, done)?;
                         Ok(FrameInterpretation {
                             events: vec![event],
                             completion: None,
-                            // done closes the wrapper JSON; an empty input only opens it.
-                            generation_excluded: done || empty_input,
+                            // done closes the wrapper JSON and restates the name; only an added
+                            // item without a name or an input is pure synthesis.
+                            generation_excluded: done || synthesized,
                         })
                     }
                     OutputItem::Other => Ok(FrameInterpretation::default()),

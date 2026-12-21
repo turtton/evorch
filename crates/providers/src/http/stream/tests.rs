@@ -442,6 +442,78 @@ async fn generation_ttft_follows_the_reasoning_chunk_while_the_old_ttft_waits_fo
     );
 }
 
+// Given: a Responses custom tool call whose named start arrives with an empty input, then an
+//        input fragment in a later chunk, then the completion
+// When: the pump runs on paused time
+// Then: the new TTFT is the named start (not the fragment), the span is usable, and the old
+//       TTFT still fires at the tool-call delta the start carries
+#[tokio::test(start_paused = true)]
+async fn a_named_custom_tool_start_sets_the_generation_ttft_before_its_input_fragment() {
+    let bus = Arc::new(EventBus::new(16));
+    let mut rx = bus.subscribe();
+    let mut observer = observer(Some(bus));
+    observer.emit_started();
+    let _ = next_provider_event(&mut rx).await;
+    let mut pump = SsePump::new(
+        crate::wire::responses::ResponsesStreamInterpreter::new(),
+        UsageEmitter::new(None, "test"),
+        "model-a".to_string(),
+        observer,
+    );
+
+    tokio::time::advance(Duration::from_millis(4)).await;
+    pump.push_chunk(
+        concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,",
+            "\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",",
+            "\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"\"}}\n\n"
+        )
+        .as_bytes(),
+    );
+    let first = next_provider_event(&mut rx).await;
+    assert!(matches!(
+        first,
+        ProviderEvent::FirstTokenObserved { ttft_ms: 4, .. }
+    ));
+    tokio::time::advance(Duration::from_millis(11)).await;
+    pump.push_chunk(
+        b"data: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc_1\",\"output_index\":0,\"delta\":\"*** Begin Patch\"}\n\n",
+    );
+    tokio::time::advance(Duration::from_millis(20)).await;
+    pump.push_chunk(
+        b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+    );
+
+    let completed = loop {
+        match rx
+            .recv()
+            .await
+            .expect("\u{89b3}\u{6e2c}\u{30a4}\u{30d9}\u{30f3}\u{30c8}")
+            .kind
+        {
+            EventKind::Provider(event @ ProviderEvent::RequestCompleted { .. }) => break event,
+            EventKind::Provider(_) | EventKind::Usage(_) | EventKind::Diagnostic(_) => continue,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    };
+    let ProviderEvent::RequestCompleted {
+        duration_ms,
+        generation,
+        ..
+    } = completed
+    else {
+        unreachable!()
+    };
+    assert_eq!(duration_ms, 35);
+    assert_eq!(
+        generation,
+        Some(event_bus::GenerationObservation {
+            first_ms: 4,
+            usable_span: true,
+        })
+    );
+}
+
 // Given: 1 つの chunk に reasoning と text の両方が入る pump / When: 完了する
 // Then: 新 TTFT は観測されるが、同じ受信単位だけでは生成区間は使えない
 #[tokio::test(start_paused = true)]

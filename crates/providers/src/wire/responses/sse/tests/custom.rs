@@ -343,3 +343,44 @@ fn done_restatements_and_synthesized_json_are_excluded_from_the_generation_obser
         );
     }
 }
+
+// Given: a custom tool call whose start frame carries the received name with an empty input,
+//        followed by an input fragment, and another whose added frame carries neither a name
+//        nor an input
+// When: each frame is interpreted
+// Then: the named start is counted (it is the received start of the call, not synthesis), the
+//       nameless empty added frame is excluded, and the done frame is always excluded
+#[test]
+fn a_named_custom_tool_start_is_counted_and_a_nameless_empty_one_is_synthesis() {
+    use crate::http::stream::WireStreamInterpreter;
+    let mut interpreter = ResponsesStreamInterpreter::new();
+    let named_start = frame(
+        "response.output_item.added",
+        json!({"output_index": 0, "item": {
+            "type": "custom_tool_call", "id": "custom_0",
+            "call_id": "call_0", "name": "apply_patch", "input": ""
+        }}),
+    );
+    let fragment = delta("*** Begin Patch", 0);
+    let nameless_start = frame(
+        "response.output_item.added",
+        json!({"output_index": 1, "item": {
+            "type": "custom_tool_call", "id": "custom_1",
+            "call_id": "call_1", "name": "", "input": ""
+        }}),
+    );
+    let named_done = done("*** Begin Patch", 0);
+    for (label, f, counted) in [
+        ("named start", named_start, true),
+        ("input fragment", fragment, true),
+        ("nameless empty start", nameless_start, false),
+        ("done restatement", named_done, false),
+    ] {
+        let interpreted = interpreter.interpret(f).unwrap();
+        assert_eq!(
+            interpreted.generation_excluded, !counted,
+            "{label}: events {:?}",
+            interpreted.events
+        );
+    }
+}

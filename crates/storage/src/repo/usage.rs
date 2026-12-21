@@ -590,15 +590,46 @@ fn request_record(row: &Row<'_>) -> Result<UsageRequestRecord, StorageError> {
         service_tier: row.get(20)?,
         usage_reported: row.get(25)?,
         context_tokens: optional(26, "context tokens")?,
-        generation: optional(27, "generation ttft")?
-            .map(|first_ms| -> Result<_, StorageError> {
-                Ok(event_bus::GenerationObservation {
-                    first_ms,
-                    usable_span: row.get(28)?,
-                })
-            })
-            .transpose()?,
+        generation: stored_generation(row)?,
     })
+}
+
+/// Read the generation observation of a row. A value the schema cannot hold (a negative
+/// or non-integer column, a type the reader rejects) only invalidates that observation:
+/// the rest of the row and the rest of the list stay readable, with a diagnostic that
+/// carries no body.
+fn stored_generation(
+    row: &Row<'_>,
+) -> Result<Option<event_bus::GenerationObservation>, StorageError> {
+    let first = match row.get::<_, Option<i64>>(27) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, "stored generation ttft is unreadable; ignored");
+            return Ok(None);
+        }
+    };
+    let first_ms = match u64::try_from(first) {
+        Ok(value) => value,
+        Err(_) => {
+            tracing::warn!(
+                first_ms = first,
+                "stored generation ttft is negative; ignored"
+            );
+            return Ok(None);
+        }
+    };
+    let usable_span = match row.get::<_, bool>(28) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "stored generation span flag is unreadable; ignored");
+            return Ok(None);
+        }
+    };
+    Ok(Some(event_bus::GenerationObservation {
+        first_ms,
+        usable_span,
+    }))
 }
 
 fn non_empty(value: String) -> Option<String> {
