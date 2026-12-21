@@ -443,8 +443,8 @@ fn portable_fixture(args: &[String]) {
     let scratch = std::path::PathBuf::from(std::env::var_os("EVORCH_SCRATCH").unwrap());
     std::fs::write(scratch.join("created"), b"scratch").unwrap();
     if args == ["wait"] {
-        println!("portable-ready");
-        std::io::stdout().flush().unwrap();
+        // The pipeline's sort is waiting for EOF. Stderr is independent.
+        eprintln!("portable-ready");
         std::thread::sleep(std::time::Duration::from_secs(60));
         panic!("should have been stopped");
     }

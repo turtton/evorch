@@ -232,7 +232,12 @@ mod tests {
         let cmd = r#"argv ["@my-tool_1","x & echo fake","", "二"]"#;
         assert!(Invocation::replay(cmd.into()).is_err());
         assert!(Invocation::parse(cmd.into()).is_err());
-        assert!(Invocation::shell(format!("{cmd} | sort")).is_err());
+        let mut pipe = Invocation::shell(format!("{cmd} | findstr /i item | sort")).unwrap();
+        assert!(pipe.requires_pipes() && pipe.requires_project());
+        pipe.allow_project_edits();
+        let layout = pipe.layout(Path::new("sub")).unwrap().unwrap();
+        assert!(layout.nested && layout.data_only && !layout.edit_data);
+        assert!(Invocation::replay(format!("{cmd} | sort")).is_err());
         let mut plan = Invocation::shell(cmd.into()).unwrap();
         plan.allow_project_edits();
         assert!(plan.requires_pipes() && plan.requires_project() && !plan.ordinary_git());

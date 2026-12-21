@@ -132,7 +132,11 @@ impl Invocation {
                     "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe or @tool",
                 )
             };
-            let words: Vec<String> = serde_json::from_str(rest).map_err(|_| error())?;
+            // Decode exactly one array before looking for shell operators.
+            // Pipes and escaped quotes in JSON remain literal argv bytes.
+            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
+            let words = stream.next().ok_or_else(error)?.map_err(|_| error())?;
+            let suffix = rest[stream.byte_offset()..].trim_matches([' ', '\t']);
             if words.is_empty() || words.len() > 257 || words.iter().any(|arg| arg.contains('\0')) {
                 return Err(error());
             }
@@ -148,12 +152,18 @@ impl Invocation {
             } else {
                 Command::project(words.into_iter().map(OsString::from))?
             };
-            return Ok(Self {
-                first,
-                tail: Vec::new(),
-                edit_data: false,
-                cargo_offline: false,
-            });
+            let filters = if suffix.is_empty() {
+                Vec::new()
+            } else {
+                let text = suffix.strip_prefix('|').ok_or_else(invalid)?;
+                if text.contains("||") {
+                    return Err(invalid());
+                }
+                let (filter, mut more) = split_pipeline(text)?;
+                more.insert(0, filter.trim_matches([' ', '\t']));
+                more
+            };
+            return Self::pipeline(first, filters);
         }
         if text
             .get(..4)
@@ -185,6 +195,13 @@ impl Invocation {
                 return Err(invalid());
             }
             literal_arguments(args)?;
+        }
+        Self::pipeline(first, consumers)
+    }
+
+    fn pipeline(first: Command, consumers: Vec<&str>) -> io::Result<Self> {
+        if consumers.len() >= crate::job::JobSession::MAX_PIPELINE_STAGES {
+            return Err(invalid());
         }
         let tail = consumers
             .into_iter()
@@ -939,6 +956,20 @@ mod tests {
     }
 
     #[test]
+    fn literal_argv_splits_filters_only_after_the_array() {
+        let cmd = r#"argv ["./x.exe","a\"b", "二]|sort", "||", "", "x\\", "%TEMP%"]|findstr /i x | sort | sort"#;
+        assert!(Invocation::replay(cmd.into()).is_err());
+        let mut plan = Invocation::shell(cmd.into()).unwrap();
+        let Kind::WorkspaceExecutable { args, .. } = &plan.first.0 else {
+            panic!()
+        };
+        assert_eq!(args, &["a\"b", "二]|sort", "||", "", "x\\", "%TEMP%"]);
+        assert_eq!(plan.tail.len(), 3);
+        plan.allow_project_edits();
+        assert!(plan.requires_project() && plan.edit_data && !plan.data_only());
+    }
+
+    #[test]
     fn literal_argv_never_enters_a_command_interpreter_or_a_replay() {
         let text =
             r#" aRgV ["./試験/run tool.EXE","", "a & b | c", "a\"b", "trail\\", "%TEMP%", "↑\n"]"#;
@@ -978,7 +1009,18 @@ mod tests {
             r#"argv ["./a.cmd"]"#,
             r#"argv ["./x.exe","\u0000"]"#,
             r#"argv ["./x.exe"] && echo hidden"#,
-            r#"argv ["./x.exe"] | sort"#,
+            r#"argv ["./x.exe"] |"#,
+            r#"argv ["./x.exe"] | | sort"#,
+            r#"argv ["./x.exe"] || sort"#,
+            r#"argv ["./x.exe"] | sort || findstr test"#,
+            r#"argv ["./x.exe"] extra | sort"#,
+            r#"argv ["./x.exe"][] | sort"#,
+            r#"argv ["./x.exe"] | sort | sort | sort | sort"#,
+            r#"argv ["./x.exe"] | sort > output"#,
+            r#"argv ["./x.exe"] | echo fail"#,
+            r#"argv ["./x.exe"] | argv ["@reader"]"#,
+            r#"argv ["./x.exe"] | .\other.exe"#,
+            r#"echo data | argv ["./x.exe"]"#,
             r#"argv ["C:\\Windows\\system32\\cmd.exe"]"#,
             r#"argv ["./x.exe"] ["./other.exe"]"#,
             r#"argv ["\\server\\x.exe"]"#,

@@ -126,6 +126,19 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     interactive["interactive"] = json!(true);
     assert!(shell.execute(interactive).await.is_err());
 
+    let pipeline = format!("argv {args} | findstr /i portable-ok | sort");
+    assert!(
+        shell
+            .execute(json!({"command":pipeline,"cwd":"試験","interactive":true}))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        shell
+            .execute(json!({"command":format!("argv {args} | sort | cmd"),"cwd":"試験"}))
+            .await,
+        Err(tools::ToolError::SandboxUnavailable { .. })
+    ));
     let blocked = sandbox::SandboxBoundary::new(project.clone()).with_scratch(short_path(&folder));
     let policy = platform::detect_owned(SandboxConfig::from_boundary(blocked), &ledger).unwrap();
     let protected = Shell::new(policy)
@@ -134,9 +147,19 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     refused(protected.execute(request).await);
     assert_eq!(ledger.child_stats().registered, 1);
 
+    let result = shell
+        .execute(json!({"command":pipeline,"cwd":"試験"}))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error && result.content.contains("portable-ok"),
+        "{}",
+        result.content
+    );
+    assert_eq!(fs::read(cwd.join("data.txt")).unwrap(), b"original");
     let job = shell
         .execute(
-            json!({"command":r#"argv ["@fixture","--portable-fixture","wait"]"#,
+            json!({"command":r#"argv ["@fixture","--portable-fixture","wait"] | sort"#,
         "cwd":"試験","yield_ms":0,"timeout_ms":30000}),
         )
         .await
@@ -161,7 +184,7 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (2, 2, 0)
+        (3, 3, 0)
     );
     fs::rename(&folder, directory.join("retired")).unwrap();
     for name in ["tool.json", "included.dll", "check.exe"] {

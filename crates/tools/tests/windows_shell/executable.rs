@@ -56,6 +56,19 @@ pub(super) async fn run_nested_project_tool(shell: &Shell, ledger: &SpawnLedger,
         direct.content
     );
     assert!(!direct.content.contains("hidden"));
+    for (filter, expected) in [
+        ("findstr project-literal-ok | sort", "project-literal-ok"),
+        ("findstr absent | sort", "exit_code: 1"),
+    ] {
+        let result = shell
+            .execute(json!({
+                "cwd":"試験", "command":format!("argv {argv} | {filter}")
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, filter.contains("absent"));
+        assert!(result.content.contains(expected), "{}", result.content);
+    }
     let nonzero = shell
         .execute(json!({
             "cwd":"試験", "command":format!("{command} --exit")
@@ -97,5 +110,5 @@ pub(super) async fn run_nested_project_tool(shell: &Shell, ledger: &SpawnLedger,
     }
     assert_eq!(fs::read(cwd.join("example.txt")).unwrap(), b"original");
     assert!(!cwd.join("escaped").exists());
-    assert_eq!(ledger.child_stats().registered, before + 5);
+    assert_eq!(ledger.child_stats().registered, before + 7);
 }

@@ -524,8 +524,9 @@ for diagnosis and use a new output directory.
   JSON escaping only applies inside this array. The launcher uses Windows CRT
   quoting and sends arguments directly, including pipes and percent signs,
   without variable expansion. The tool itself determines how to interpret
-  them. The command must fit on one line of 8,191 UTF-16 units. Neither
-  pipelines nor replay and benchmark verification accept this form.
+  them. The command must fit on one line of 8,191 UTF-16 units. You may
+  pipe this command's output to the filters below. Replay and benchmark
+  verification do not accept this form.
 * To run a local, self-contained Windows tool, choose its EXE and the
   DLLs it needs. Verify their origin first. From the archive root, use
   PowerShell 7 to register a fresh alias in the directory containing Core.
@@ -549,11 +550,13 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
-* Pipe output from a project program, `type`, `dir`, `echo` or a supported
-  utility through up to three
+* Pipe output from a project program, registered tool, `type`, `dir`, `echo`
+  or a supported utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern
   and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
   Try `type README.md | findstr /i build | sort` or `dir /b | sort`.
+  For example, `argv ["@lua","script.lua","a|b"] | findstr /i total | sort`
+  passes `a|b` intact. Only the pipes after the array start filters.
   All stages share a snapshot and a time limit. A pipeline reports
   the first nonzero exit code in command order.
 * Isolation requires a local fixed NTFS volume and a registered, zero-capability
