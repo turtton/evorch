@@ -1486,10 +1486,17 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         with:
           tool: cargo-nextest
-      - name: Seatbelt cases, ignored ones included
+      - name: Seatbelt unit cases
         if: steps.scope.outputs.run == 'true'
         run: >-
-          cargo nextest run --locked -p sandbox --run-ignored all
+          cargo nextest run --locked -p sandbox
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/thread_identity_tests/)'
+          --success-output immediate --no-tests fail
+      # Its own step, so a missing or empty ignored suite fails on its own.
+      - name: Seatbelt cases with real profiles (the ignored suite)
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox --run-ignored only
           -E 'binary(=seatbelt) | test(/^seatbelt::/)'
           --success-output immediate --no-tests fail
 

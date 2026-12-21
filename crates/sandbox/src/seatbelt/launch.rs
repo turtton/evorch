@@ -218,17 +218,18 @@ pub(super) fn classify_probe(status: ExitStatus, stderr: &[u8]) -> Result<(), Sa
     }
     let error = String::from_utf8_lossy(stderr);
     let error = error.trim();
-    let detail = if error.contains("sandbox_apply") {
-        if error.contains("Operation not permitted") {
-            format!(
-                "sandbox-exec could not apply the profile ({error}); this process probably \
-                 runs inside another sandbox (Claude Code, Codex, a Nix Darwin build), \
-                 which cannot be nested"
-            )
-        } else {
-            format!("sandbox-exec could not apply the profile: {error}")
-        }
-    } else if status.code() == Some(65) && error.starts_with("sandbox-exec:") {
+    let from_sandbox_exec = |code: i32, prefix: &str| {
+        status.code() == Some(code) && error.starts_with(&format!("sandbox-exec: {prefix}"))
+    };
+    let detail = if from_sandbox_exec(71, "sandbox_apply: Operation not permitted") {
+        format!(
+            "sandbox-exec could not apply the profile ({error}); this process probably \
+             runs inside another sandbox (Claude Code, Codex, a Nix Darwin build), \
+             which cannot be nested"
+        )
+    } else if from_sandbox_exec(71, "sandbox_apply:") {
+        format!("sandbox-exec could not apply the profile: {error}")
+    } else if from_sandbox_exec(65, "") {
         format!("sandbox-exec rejected the probe profile: {error}")
     } else {
         format!("the probe target {PROBE_TARGET} failed under the profile ({status}): {error}")

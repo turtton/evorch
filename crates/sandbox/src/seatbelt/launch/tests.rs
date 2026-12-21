@@ -50,6 +50,20 @@ fn probe_failures_are_reported_by_cause() {
         assert!(detail.contains(expected), "{detail}");
         assert!(detail.ends_with("tools stay disabled"), "{detail}");
     }
+    for (status, stderr) in [
+        (
+            exited(1),
+            &b"sandbox-exec: sandbox_apply: Operation not permitted"[..],
+        ),
+        (exited(71), b"probe: sandbox_apply: Operation not permitted"),
+        (exited(65), b"rejected"),
+    ] {
+        let detail = detail(classify_probe(status, stderr));
+        assert!(
+            detail.contains("the probe target /usr/bin/true failed"),
+            "{detail}"
+        );
+    }
     let nested = detail(classify_probe(
         exited(71),
         b"sandbox-exec: sandbox_apply: Operation not permitted",

@@ -17,6 +17,7 @@ use std::{
 
 use sandbox::{
     CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary, SandboxConfig, SandboxError,
+    ThreadReadDirectory,
     owned::{OwnedCommand, OwnedSession},
     seatbelt::{SeatbeltSandbox, system_arg_max},
 };
@@ -98,12 +99,7 @@ fn reads(label: &str, n: usize, allowed: bool) -> Vec<Case> {
 /// Runs every case in one sandboxed shell, with `paths` as `$1`, `$2`, ...,
 /// and fails with the list of cases whose outcome differs from the expected one.
 fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
-    assert_cases_after(sandbox, ":", paths, cases);
-}
-
-/// [`assert_cases`] after `setup` ran in the same shell, whatever its outcome.
-fn assert_cases_after(sandbox: &dyn Sandbox, setup: &str, paths: &[&Path], cases: &[Case]) {
-    let mut script = format!("( {setup} ) >/dev/null 2>&1\n");
+    let mut script = String::new();
     for (index, (_, operation, _)) in cases.iter().enumerate() {
         script.push_str(&format!(
             "if ( {operation} ) >/dev/null 2>&1; then echo {index}=1; else echo {index}=0; fi\n"
@@ -288,6 +284,42 @@ fn subpath_boundaries_hold_for_sibling_prefixes_and_trailing_slashes() {
     );
 }
 
+// Given: a boundary confined to scratch-only writes, with a project root, a read-write allowed
+// directory and an extra read-write region / When: the sandboxed shell writes in each / Then: only
+// the scratch (also reached as `$TMPDIR`) is writable; the project root and the allowed directory
+// are read-only and the extra read-write region is not visible at all, as in the mount plan.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn scratch_only_writes_leave_only_the_scratch_writable() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let allowed = fixture.dir("allowed");
+    let extra = fixture.dir("extra");
+    let boundary = fixture
+        .boundary(&workspace)
+        .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite)
+        .read_write(&extra)
+        .scratch_only_writes();
+    let scratch = boundary.scratch().unwrap().to_owned();
+    let sandbox = detect(boundary);
+    let mut cases = Vec::new();
+    for (label, n) in [("project root", 1), ("allowed", 2)] {
+        cases.extend(reads(label, n, true));
+        cases.extend(writes(label, n, false));
+    }
+    cases.extend(reads("extra read-write", 3, false));
+    cases.extend(writes("extra read-write", 3, false));
+    cases.extend(reads("scratch", 4, true));
+    cases.extend(writes("scratch", 4, true));
+    cases.push(case(
+        "TMPDIR is the scratch",
+        "test \"$TMPDIR\" = \"$4\" && echo x > \"$TMPDIR/tmp\"",
+        true,
+    ));
+    assert_cases(&sandbox, &[&workspace, &allowed, &extra, &scratch], &cases);
+    assert!(scratch.join("tmp").is_file() && !workspace.join("new").exists());
+}
+
 /// `path` with every letter in upper case: the same file on a case-insensitive volume.
 fn upper(path: &Path) -> PathBuf {
     PathBuf::from(path.to_str().unwrap().to_uppercase())
@@ -369,27 +401,80 @@ fn case_insensitive_aliases_of_a_denied_path_stay_denied() {
     assert_cases(&sandbox, &paths, &cases);
     assert_eq!(fs::read(open.join("f")).unwrap(), b"content\nx\nx\n");
     assert!(locked.join("f").is_file() && !secret.join("new").exists());
+}
 
-    // Seatbelt may allow renaming the read-only root to another case of its name inside its
-    // writable parent (seen on macOS 26.7.3, depending on earlier lookups): only the entry of the
-    // parent changes. The contract is that the directory stays read-only under every alias.
-    let renamed = allowed.join("LOCKED");
-    let after: Vec<&Path> = vec![
-        &locked,
-        &renamed,
-        &aliases_of_locked[1],
-        &aliases_of_locked[2],
-    ];
-    let mut cases = Vec::new();
-    for (n, alias) in after.iter().enumerate() {
-        let label = format!("after a case rename, locked as {}", alias.display());
-        cases.extend(writes(&label, n + 1, false));
-        cases.push(case(label, format!("cat \"${{{}}}/f\"", n + 1), true));
+/// How the stored entry of `parent` that matches `name` in any case is spelled.
+fn stored_name(parent: &Path, name: &str) -> String {
+    fs::read_dir(parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|entry| entry.eq_ignore_ascii_case(name))
+        .unwrap()
+}
+
+// Given: a read-only directory (an ordinary one, then a pinned thread directory) inside a writable
+// allowed directory / When: its name is changed to another case, by the sandboxed process where
+// Seatbelt allows it and otherwise on the host, and later commands get fresh wraps / Then: the
+// rename really happened, the file-tool check still selects the read-only region at the new
+// spelling, and every later wrap keeps it read-only under every spelling, so the writable parent
+// never takes it over.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
+    for thread in [false, true] {
+        let kind = if thread {
+            "thread directory"
+        } else {
+            "read-only directory"
+        };
+        let fixture = Fixture::new();
+        let workspace = fixture.dir("Work");
+        let allowed = fixture.dir("Allowed");
+        let locked = fixture.dir("Allowed/Locked");
+        let boundary = fixture
+            .boundary(&workspace)
+            .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite);
+        let boundary = if thread {
+            boundary.with_thread_read_directory(ThreadReadDirectory::capture(&locked).unwrap())
+        } else {
+            boundary.read_only(&locked)
+        };
+        let sandbox = detect(boundary.clone());
+        let renamed = allowed.join("LOCKED");
+        let output = run(sandbox
+            .wrap(CommandSpec {
+                program: "/bin/mv".to_owned(),
+                args: [&locked, &renamed]
+                    .map(|path| path.to_str().unwrap().to_owned())
+                    .to_vec(),
+                cwd: None,
+                extra_env: Vec::new(),
+            })
+            .unwrap()
+            .to_owned_command());
+        let by_sandbox = output.status.success();
+        if !by_sandbox {
+            fs::rename(&locked, &renamed).unwrap();
+        }
+        assert_eq!(stored_name(&allowed, "locked"), "LOCKED", "{kind}");
+        let file = renamed.join("f").canonicalize().unwrap();
+        assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
+
+        let lower = allowed.join("locked");
+        let spellings: [&Path; 4] = [&renamed, &locked, &lower, &upper(&locked)];
+        let mut cases = Vec::new();
+        for (index, spelling) in spellings.iter().enumerate() {
+            let label = format!("{kind} renamed by case, as {}", spelling.display());
+            cases.extend(writes(&label, index + 1, false));
+            cases.push(case(label, format!("cat \"${{{}}}/f\"", index + 1), true));
+        }
+        for _fresh_wrap in 0..2 {
+            assert_cases(&sandbox, &spellings, &cases);
+        }
+        assert_eq!(fs::read(renamed.join("f")).unwrap(), b"content\n", "{kind}");
+        assert!(renamed.join("del").is_file() && !renamed.join("new").exists());
+        eprintln!("{kind}: the sandboxed rename succeeded: {by_sandbox}");
     }
-    let setup = format!("mv \"{}\" \"{}\"", locked.display(), renamed.display());
-    assert_cases_after(&sandbox, &setup, &after, &cases);
-    assert_eq!(fs::read(locked.join("f")).unwrap(), b"content\n");
-    assert!(locked.join("del").is_file() && !locked.join("new").exists());
 }
 
 /// Directory names that would change an SBPL profile if they were spliced into its source, or
@@ -460,7 +545,7 @@ fn hostile_parameter_values_grant_exactly_their_own_path() {
 }
 
 // Given: the real ARG_MAX / When: the command grows one byte at a time around the limit / Then: the
-// largest command the wrap accepts launches and runs through sandbox-exec, and one byte more is
+// largest command the wrap accepts launches and runs through sandbox-exec with its argument whole, and one byte more is
 // refused before launch with an error that names the limit; nothing is truncated.
 #[test]
 #[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
@@ -474,7 +559,7 @@ fn launches_are_limited_by_arg_max_before_they_start() {
             program: "/bin/sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "test ${#1} -gt 0".to_owned(),
+                format!("test ${{#1}} -eq {pad}"),
                 "sh".to_owned(),
                 "x".repeat(pad),
             ],

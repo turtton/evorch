@@ -5,6 +5,10 @@
 //! `(deny default)`; the workloads of later steps (Cargo, git, compilers, the
 //! Mach services of step 8) add to it with their own reasons. None of these
 //! rules names a boundary path, so they hold no `(param ...)`.
+//!
+//! One exception goes beyond the boundary: dyld needs to read `/`, so a sandboxed
+//! process can list the names of the top-level directories (not their contents).
+//! The macOS user documentation of step 8 lists it with the other gaps.
 
 /// Placed before the regions, so that a region's rules win where they overlap.
 pub(super) const BEFORE_REGIONS: &str = concat!(
