@@ -70,7 +70,7 @@ fn cargo_builds_and_tests_a_crate_in_the_workspace() {
         &fixture,
         &workspace,
         "cargo",
-        r#"set -e; cd "$1/probe"; cargo build --offline -q; cargo test --offline -q"#,
+        r#"set -e; command -v cargo > /dev/null || { echo "PATH=$PATH"; ls -la "$HOME/.cargo/" "$HOME/.cargo/bin/" 2>&1; exit 127; }; cd "$1/probe"; cargo build --offline -q; cargo test --offline -q"#,
     );
 }
 
