@@ -3,12 +3,13 @@
 //! Each rule names its reason. The set is the minimum that starts a process,
 //! runs `/bin/sh` and the base system commands, measured on macOS 26 with
 //! `(deny default)`; the workloads of later steps (Cargo, git, compilers, the
-//! Mach services of step 8) add to it with their own reasons. None of these
+//! Mach services) add to it with their own reasons. None of these
 //! rules names a boundary path, so they hold no `(param ...)`.
 //!
 //! One exception goes beyond the boundary: dyld needs to read `/`, so a sandboxed
 //! process can list the names of the top-level directories (not their contents).
-//! The macOS user documentation of step 8 lists it with the other gaps.
+//! The macOS user documentation (`docs/config/evorch-core.md`) lists it with the
+//! other gaps.
 
 /// Placed before the regions, so that a region's rules win where they overlap.
 pub(super) const BEFORE_REGIONS: &str = concat!(
@@ -57,6 +58,15 @@ pub(super) const BEFORE_REGIONS: &str = concat!(
     "  (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack64\")\n",
     "  (sysctl-name \"kern.version\")\n",
     "  (sysctl-name \"sysctl.proc_cputype\") (sysctl-name \"sysctl.proc_translated\"))\n",
+    // Mach services (ADR 0052, profile item 6): only these exact names, each
+    // measured with ordinary command-line tools. User and group names
+    // (`getpwuid`, `getgrgid`, `ls -l`, `id`, `whoami`, Python's `pwd`) come
+    // from opendirectoryd, and group membership (`id -G`, `initgroups`) from
+    // its membership service. Both answer user and group lookups (of a bound
+    // network directory too); neither reads files or keychain items for the caller.
+    "(allow mach-lookup\n",
+    "  (global-name \"com.apple.system.opendirectoryd.libinfo\")\n",
+    "  (global-name \"com.apple.system.opendirectoryd.membership\"))\n",
     // Processes see and signal only processes of the same sandbox.
     "(allow process-info* (target same-sandbox))\n",
     "(allow signal (target same-sandbox))\n",

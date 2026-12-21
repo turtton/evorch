@@ -40,33 +40,39 @@ fn home_requires_an_absolute_existing_directory_other_than_root() {
     let real = temp.path().join("real");
     fs::create_dir(&real).unwrap();
     symlink(&real, &link).unwrap();
-    assert_eq!(canonical_home(Some(&link)), Some(real));
+    assert_eq!(
+        canonical_home(Some(&link)),
+        Some(real.canonicalize().unwrap())
+    );
 }
 
 #[test]
 fn only_strict_canonical_home_descendants_are_mirrored() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("user");
+    let dir = tempfile::tempdir().unwrap();
+    // Canonical, as the host canonicalizes declarations (`/var` is `/private/var` on macOS).
+    let temp = dir.path().canonicalize().unwrap();
+    let temp = temp.as_path();
+    let home = temp.join("user");
     let child = home.join(".cache/tool/data");
-    let sibling = temp.path().join("userX/data");
+    let sibling = temp.join("userX/data");
     fs::create_dir_all(&child).unwrap();
     fs::create_dir_all(&sibling).unwrap();
     symlink(&sibling, home.join("out")).unwrap();
-    symlink(&child, temp.path().join("in")).unwrap();
-    symlink(&home, temp.path().join("home-link")).unwrap();
+    symlink(&child, temp.join("in")).unwrap();
+    symlink(&home, temp.join("home-link")).unwrap();
     let declared = vec![
         home.clone(),
-        temp.path().into(),
+        temp.into(),
         sibling.clone(),
         home.join("out").canonicalize().unwrap(),
-        temp.path().join("in").canonicalize().unwrap(),
+        temp.join("in").canonicalize().unwrap(),
     ];
     for access in [PathAccess::ReadOnly, PathAccess::ReadWrite] {
-        let mut boundary = boundary(&temp.path().join("home-link"))
+        let mut boundary = boundary(&temp.join("home-link"))
             .without_tool_caches()
             .with_allowed(LivePaths::new(declared.clone()), access);
         // A workspace outside HOME avoids a deliberate final workspace alias.
-        boundary.workspace_root = temp.path().join("project");
+        boundary.workspace_root = temp.join("project");
         assert_eq!(
             aliases(&boundary),
             [(
@@ -453,12 +459,16 @@ fn scratch_only_writes_leaves_the_scratch_as_the_only_writable_mount() {
     allowed.set(vec![outside.clone(), home.join("scratch")]);
     assert!(only_scratch(writable(&boundary)));
     for region in boundary.regions() {
+        if region.access.is_none() {
+            assert!(boundary.excluded.contains(&region.path));
+            continue;
+        }
         let expected = if region.path == scratch {
             PathAccess::ReadWrite
         } else {
             PathAccess::ReadOnly
         };
-        assert_eq!(region.access, expected, "{}", region.path.display());
+        assert_eq!(region.access, Some(expected), "{}", region.path.display());
     }
     assert_eq!(
         boundary.access(&scratch.join("file")),

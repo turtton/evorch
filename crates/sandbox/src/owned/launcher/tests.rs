@@ -741,4 +741,5 @@ async fn a_truncated_exec_report_stays_unconfirmed_after_the_reap() {
     );
 }
 
+mod ports;
 mod pty;

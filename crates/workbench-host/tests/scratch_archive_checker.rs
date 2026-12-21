@@ -107,7 +107,9 @@ impl World {
     /// A scratch directory with content, owned by this process.
     fn scratch(&self, thread: &str) -> PathBuf {
         let dir = self.scratch.thread_dir(thread);
-        let name = dir.file_name().unwrap().to_str().unwrap();
+        let name = sandbox::scratch::ScratchRoot::name_of_entry(
+            dir.file_name().unwrap().to_str().unwrap(),
+        );
         // Same identity-marked root `ThreadScratch::for_ownership_root` builds, so
         // the owner treats the parent as its own.
         let canonical = self.sockets.path().canonicalize().unwrap();

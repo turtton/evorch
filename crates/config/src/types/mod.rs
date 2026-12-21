@@ -92,7 +92,7 @@ pub use routing::{
     ChainPurpose, CooldownConfig, FallbackConfig, RouteCandidateConfig, RoutingConfig,
 };
 pub use rules::RulesConfig;
-pub use sandbox::{EscalationApproval, SandboxConfig};
+pub use sandbox::{EscalationApproval, SandboxConfig, SandboxMacosConfig};
 pub use storage::{
     DEFAULT_ARCHIVED_DELETE_AFTER_DAYS, DEFAULT_THREAD_INDEX_MAX_BYTES, MAX_THREAD_INDEX_MAX_BYTES,
     MIN_THREAD_INDEX_MAX_BYTES, StorageConfig, ThreadIndexConfig, ThreadRetentionConfig,

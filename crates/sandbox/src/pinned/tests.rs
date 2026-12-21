@@ -32,7 +32,7 @@ fn layout() -> Layout {
 fn region(path: &Path, access: PathAccess) -> BoundaryRegion {
     BoundaryRegion {
         path: path.to_owned(),
-        access,
+        access: Some(access),
         identity: None,
         fixed_root: false,
     }

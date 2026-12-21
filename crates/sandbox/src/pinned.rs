@@ -161,7 +161,7 @@ pub struct ResolvedRegions(Vec<ResolvedRegion>);
 #[derive(Debug, Clone)]
 struct ResolvedRegion {
     root: PathBuf,
-    access: PathAccess,
+    access: Option<PathAccess>,
     identity: Option<RegionIdentity>,
     /// The directory found at `root` when the regions were resolved.
     entry: Option<Entry>,
@@ -208,7 +208,7 @@ impl ResolvedRegions {
     pub fn single(root: &Path, access: PathAccess) -> Self {
         Self(vec![ResolvedRegion {
             root: root.to_owned(),
-            access,
+            access: Some(access),
             identity: None,
             entry: None,
         }])
@@ -246,7 +246,7 @@ impl ResolvedRegions {
             Some(index) if !refused => Some(TargetSelection {
                 root: self.0[index].root.clone(),
                 relative: location.strip_prefix(&self.0[index].root).ok()?.to_owned(),
-                access: Some(self.0[index].access),
+                access: self.0[index].access,
                 identity: self.0[index].identity,
                 shadowing,
             }),

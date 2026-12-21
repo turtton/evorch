@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <libproc.h>
 #include <limits.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -100,6 +101,22 @@ static void close_other_descriptors(int control) {
             }
         }
     }
+}
+
+/*
+ * Leaves the task only its bootstrap port among the Mach ports a child
+ * inherits (ADR 0052, profile item 6): no exception port and no registered
+ * port, so every service the target reaches goes through the profile's
+ * `mach-lookup` rule. The target inherits this state from the launcher.
+ */
+static int reset_inherited_ports(void) {
+    mach_port_t task = mach_task_self();
+    kern_return_t result = task_set_exception_ports(
+        task, EXC_MASK_ALL, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+    if (result == KERN_SUCCESS) {
+        result = mach_ports_register(task, NULL, 0);
+    }
+    return result == KERN_SUCCESS;
 }
 
 /*
@@ -212,7 +229,7 @@ int main(int argc, char **argv, char **envp) {
     }
     signal(SIGCHLD, SIG_DFL);
     close_other_descriptors(control);
-    if (exit_before_ready) {
+    if (exit_before_ready || !reset_inherited_ports()) {
         _exit(LAUNCHER_FAILED);
     }
     if (!send_message(control, READY, (int)getpid())) {

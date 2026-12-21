@@ -39,6 +39,25 @@ pub struct SandboxConfig {
     /// location an agent can write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_review_prompt: Option<String>,
+    /// Settings of the macOS tool sandbox (Seatbelt); other platforms ignore them.
+    #[serde(default)]
+    pub macos: SandboxMacosConfig,
+}
+
+/// Settings of the macOS tool sandbox (Seatbelt, ADR 0052).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxMacosConfig {
+    /// Lets sandboxed commands and file tools read and run what Homebrew installed (its prefix,
+    /// without `var/`). `false` removes the prefix; declare the parts you need as allowed
+    /// directories instead. Read when the core starts.
+    pub homebrew: bool,
+}
+
+impl Default for SandboxMacosConfig {
+    fn default() -> Self {
+        Self { homebrew: true }
+    }
 }
 
 impl Default for SandboxConfig {
@@ -49,6 +68,7 @@ impl Default for SandboxConfig {
             escalation_approval: EscalationApproval::default(),
             escalate_to_user_on_deny: false,
             auto_review_prompt: None,
+            macos: SandboxMacosConfig::default(),
         }
     }
 }

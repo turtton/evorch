@@ -124,7 +124,9 @@ impl World {
         let dir = self.boot.scratch.clone().thread_dir(thread);
         let canonical = self.owners.canonicalize().unwrap();
         let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-        let name = dir.file_name().unwrap().to_str().unwrap();
+        let name = sandbox::scratch::ScratchRoot::name_of_entry(
+            dir.file_name().unwrap().to_str().unwrap(),
+        );
         let prepared = sandbox::scratch::ScratchRoot::fixed(&digest[..8], &digest)
             .unwrap()
             .prepare(name)

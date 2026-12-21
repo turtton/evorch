@@ -14,7 +14,10 @@ pub(crate) use mounts::SANDBOX_HOME;
 pub(crate) use mounts::{BoundaryMount, MountPlan};
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
-pub(crate) use system::{SYSTEM_ROOTS_ARE_FIXED, platform_system_regions};
+pub use system::set_homebrew_regions;
+pub(crate) use system::{
+    SYSTEM_ROOTS_ARE_FIXED, platform_excluded_regions, platform_system_regions,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -65,7 +68,9 @@ impl RegionIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundaryRegion {
     pub path: PathBuf,
-    pub access: PathAccess,
+    /// `None` for an excluded region: nothing below it is granted, whatever
+    /// an earlier region covering it grants.
+    pub access: Option<PathAccess>,
     /// Set for a thread-only directory: opening the region verifies it.
     pub identity: Option<RegionIdentity>,
     /// `path` is already the real path chosen for this region: it is never
@@ -251,6 +256,8 @@ pub struct SandboxBoundary {
     pub(crate) system: Vec<PathBuf>,
     /// See [`SYSTEM_ROOTS_ARE_FIXED`].
     pub(crate) system_fixed: bool,
+    /// Paths below the system regions that grant nothing, right after them.
+    pub(crate) excluded: Vec<PathBuf>,
     pub(crate) allowed: Option<AllowedRegions>,
     pub(crate) read_only: Vec<PathBuf>,
     pub(crate) thread_read_only: Vec<ThreadReadDirectory>,
@@ -270,6 +277,7 @@ impl SandboxBoundary {
             workspace_root,
             system: platform_system_regions(),
             system_fixed: SYSTEM_ROOTS_ARE_FIXED,
+            excluded: platform_excluded_regions(),
             allowed: None,
             read_only: Vec::new(),
             thread_read_only: Vec::new(),
@@ -391,8 +399,8 @@ impl SandboxBoundary {
             .into_iter()
             .filter(|mount| mount.host_region)
             .map(|mount| BoundaryRegion {
+                access: (!mount.excluded).then_some(mount.access),
                 path: mount.host,
-                access: mount.access,
                 identity: mount.identity,
                 fixed_root: mount.fixed_root,
             })
@@ -527,7 +535,7 @@ mod tests {
         let listed = |access| {
             regions
                 .iter()
-                .filter(|region| region.access == access)
+                .filter(|region| region.access == Some(access))
                 .map(|region| region.path.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
@@ -560,6 +568,46 @@ mod tests {
         assert_eq!(regions.last().unwrap().path, Path::new("/project"));
     }
 
+    // Given: a read-only system prefix with an excluded directory inside it, and an allowed
+    // directory declared inside the excluded one / When: the regions, the snapshot and the
+    // file-tool selection are taken / Then: the exclusion comes right after the system regions with
+    // no access, grants nothing below it, and the allowed directory still wins below its root.
+    #[test]
+    fn an_excluded_system_path_grants_nothing_until_a_later_region() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let prefix = root.join("brew");
+        let data = prefix.join("var");
+        let declared = data.join("project");
+        std::fs::create_dir_all(&declared).unwrap();
+        let mut boundary = SandboxBoundary::new(root.join("workspace"))
+            .without_tool_caches()
+            .with_allowed(LivePaths::new(vec![declared.clone()]), PathAccess::ReadOnly);
+        boundary.system = vec![prefix.clone()];
+        boundary.system_fixed = true;
+        boundary.excluded = vec![data.clone()];
+        let regions = boundary.regions();
+        assert_eq!(regions[0].path, prefix);
+        assert_eq!(regions[0].access, Some(PathAccess::ReadOnly));
+        assert_eq!(regions[1].path, data);
+        assert_eq!(regions[1].access, None);
+        let snapshot = boundary.snapshot();
+        let selected = crate::pinned::ResolvedRegions::from_snapshot(&snapshot);
+        for (path, expected) in [
+            (prefix.join("bin/tool"), Some(PathAccess::ReadOnly)),
+            (data.join("db/secret"), None),
+            (declared.join("file"), Some(PathAccess::ReadOnly)),
+        ] {
+            assert_eq!(snapshot.access(&path), expected, "{}", path.display());
+            assert_eq!(
+                selected.select(&path).and_then(|s| s.access()),
+                expected,
+                "{}",
+                path.display()
+            );
+        }
+    }
+
     // Given: allowed directories shared with the host, one of them a parent of the runtime's paths
     // When: the host replaces the list after the boundary was built
     // Then: regions list the current directories right after the system paths, before the
@@ -579,7 +627,7 @@ mod tests {
         };
         let regions = boundary.regions();
         let allowed_at = index(&regions, "/var");
-        assert_eq!(regions[allowed_at].access, PathAccess::ReadWrite);
+        assert_eq!(regions[allowed_at].access, Some(PathAccess::ReadWrite));
         let last_system = platform_system_regions().pop().unwrap();
         assert!(index(&regions, last_system.to_str().unwrap()) < allowed_at);
         for later in ["/var/tmp/scratch/t-1", "/var/tmp/out", "/var/project"] {
@@ -596,7 +644,7 @@ mod tests {
         );
         assert_eq!(
             regions[index(&regions, "/srv/reference")].access,
-            PathAccess::ReadWrite
+            Some(PathAccess::ReadWrite)
         );
     }
 
@@ -653,7 +701,7 @@ mod thread_identity_tests {
         assert_eq!(renamed.join("f").canonicalize().unwrap(), renamed.join("f"));
         let snapshot = boundary.snapshot();
         assert!(snapshot.regions().iter().any(|r| r.root == renamed
-            && r.access == PathAccess::ReadOnly
+            && r.access == Some(PathAccess::ReadOnly)
             && r.identity.is_some()));
         assert_eq!(
             snapshot.access(&renamed.join("f")),
@@ -706,7 +754,7 @@ mod thread_identity_tests {
             allowed
                 .regions()
                 .iter()
-                .any(|r| r.path == root && r.access == PathAccess::ReadWrite)
+                .any(|r| r.path == root && r.access == Some(PathAccess::ReadWrite))
         );
     }
 }

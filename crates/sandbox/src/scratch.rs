@@ -682,7 +682,9 @@ pub(crate) fn mark_attachments(directory: impl std::os::fd::AsFd, owner: &Path) 
     Ok(())
 }
 
-/// Keep HOME and Cargo's lock directory on disk.
+/// Keep HOME and, for bubblewrap's cache mounts, Cargo's lock directory on
+/// disk. Seatbelt leaves `.cargo` to Cargo and to the links of the private
+/// HOME, so an explicit `~/.cargo` mirror can be linked in its place.
 pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
     fs::DirBuilder::new()
@@ -693,7 +695,12 @@ pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
     let mut fd = open(dir, flags, Mode::empty())?;
     // Shells can replace HOME entries between commands. Never let layout
     // preparation create host directories through such a link.
-    for name in ["home", ".cargo"] {
+    let layout: &[&str] = if cfg!(target_os = "macos") {
+        &["home"]
+    } else {
+        &["home", ".cargo"]
+    };
+    for &name in layout {
         match mkdirat(&fd, name, Mode::RWXU) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
@@ -835,7 +842,8 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = ScratchRoot::at(base.path().join("scratch"));
         let dir = root.prepare("t-thread").unwrap();
-        assert!(dir.join("home/.cargo").is_dir());
+        assert!(dir.join("home").is_dir());
+        assert_eq!(dir.join("home/.cargo").is_dir(), !cfg!(target_os = "macos"));
         assert_eq!(
             fs::metadata(root.parent()).unwrap().permissions().mode() & 0o777,
             0o700

@@ -92,11 +92,78 @@ only a reviewed escalation runs such a command on the host.
 
 - **Linux** uses bubblewrap ([ADR 0021](../adr/0021-bwrap-linux-sandbox.md)). When bubblewrap is
   missing or does not work, a configured core does not run tools.
-- **macOS has no tool sandbox yet**, so a configured core does not run tools there. The planned macOS
-  sandbox uses Seatbelt and is **an explicitly weaker guarantee level than the Linux sandbox**
-  ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md)). For example, it has no private
-  loopback (local test servers need a reviewed network escalation, which comes in a later step than
-  the sandbox itself), no process namespace, and no path remapping. ADR 0052 lists every gap.
+- **macOS has no tool sandbox yet**, so a configured core does not run tools there. The macOS
+  sandbox uses Seatbelt (`sandbox-exec`) and is **an explicitly weaker guarantee level than the Linux
+  sandbox** ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md)). It is built but stays disabled
+  until the shared test suites guard it (ADR 0052, step 8b). The core's startup log line
+  `tool sandbox backend` names it: `unavailable; the seatbelt (reduced guarantees) backend is not
+  enabled yet` on macOS, `bubblewrap` on Linux.
+
+### The macOS sandbox (Seatbelt)
+
+What follows describes the macOS sandbox once it is enabled. It keeps the Linux rules that matter
+most: there is no fallback to running unsandboxed, the environment is an allowlist, and the
+boundary (project root, scratch, allowed directories, thread read-only directories, tool caches) is
+the one the file tools use. Where Seatbelt cannot be applied (for example inside another sandbox such
+as Claude Code, Codex or a Nix Darwin build), tools stay disabled.
+
+What a sandboxed command can reach besides the boundary:
+
+- **System files**, read-only: `/usr/bin`, `/usr/lib`, `/usr/libexec`, `/usr/share`, `/bin`,
+  `/sbin`, `/System/Library`, the Cryptexes, `/private/etc`, the dyld and timezone databases, the
+  selected developer directory (the Command Line Tools, or an Xcode bundle's whole `Contents`),
+  `/nix/store`, and the Homebrew prefix (below). `/System/Volumes/Data` and the other volume paths
+  stay out.
+- **The names of the top-level directories.** dyld reads `/` when a process starts, so a command can
+  list the names directly under `/` (not their contents). The ancestors of every region can also be
+  `stat`ed (not listed or read), so that `getcwd` and `realpath` work.
+- **Homebrew** (owner decision): the prefix (`/opt/homebrew` on Apple Silicon, `/usr/local` on Intel,
+  when Homebrew is installed there) is readable and executable and never writable, so tools installed
+  with Homebrew work without configuration. Its `var/`, the data of Homebrew services (databases,
+  logs), cannot be read. Readable as a consequence: every installed formula and cask, and `etc/`
+  under the prefix, which can hold service configuration with passwords; on Intel, whatever other
+  installers put in `/usr/local`. To remove the prefix:
+
+  ```toml
+  [sandbox.macos]
+  homebrew = false
+  ```
+
+  The setting only narrows the boundary and is read when the core starts. Declare the parts you
+  need as allowed directories instead. A directory you declare yourself (an allowed directory, or a
+  project inside the prefix) keeps the access you gave it.
+- **Mach services**: only user and group lookups (`com.apple.system.opendirectoryd.libinfo` and
+  `com.apple.system.opendirectoryd.membership`), so `id`, `whoami` and `ls -l` show names. Through
+  them a command can look up the users and groups of this Mac (and of a directory service it is bound
+  to). The keychain, Launch Services, the pasteboard, Apple Events, preferences (`cfprefsd`) and
+  logging are denied. The launcher clears the exception and registered ports, so a command keeps only
+  the bootstrap port, and every service goes through this list.
+- **Terminals**: a PTY job uses the terminal it was given; it cannot open another one.
+
+Gaps against the Linux sandbox:
+
+1. **No private loopback.** The sandbox denies all loopback, so tests that start a local server need
+   the network escalation, which macOS does not offer yet.
+2. **No process namespace.** Host processes stay hidden and cannot be signalled, and there is no
+   `/proc`, but a descendant that leaves its process group survives when the command is stopped.
+   Each new owner of a scratch gets it at a new path, so such a descendant cannot follow it. `ps`
+   and `top` do not run.
+3. **No remapping.** `HOME` is `$TMPDIR/home` and `TMPDIR` the scratch, both real paths; a fixed
+   `/tmp` path cannot be written; HOME mirrors and caches appear as links in that HOME, and layouts
+   that would overlay one another are refused; tools reached only through a Nix profile link outside
+   `/nix/store` are missing (as with bubblewrap).
+4. **Path rules, not bound directories.** A running command follows a host path that is replaced
+   while it runs.
+5. **Ancestor names are visible** to `stat` (not listed or read), and so are the top-level names.
+6. **Mach and XPC services** are a new surface, closed by default and opened only for the list above.
+7. **Hard links** between two writable regions (the project and the scratch, say) are allowed, which
+   bubblewrap refuses.
+8. **No nesting.** Inside another Seatbelt sandbox a configured core does not run tools.
+9. **Deprecated, undocumented interface.** Each macOS release is supported only after the macOS CI
+   suite passes on it.
+10. **No CPU limit** (`cpu_limit` uses systemd and cgroups).
+11. **Fewer features.** `run_js`, the Claude Agent SDK child, the Planner's own scratch, evaluation
+    and benchmarks are unavailable on macOS.
 
 ## CPU limit for the sandbox shell
 

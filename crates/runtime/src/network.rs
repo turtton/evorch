@@ -192,7 +192,7 @@ mod tests {
         for (path, access) in [
             (outputs.as_path(), sandbox::PathAccess::ReadOnly),
             (Path::new("/opt/reference"), sandbox::PathAccess::ReadOnly),
-            (Path::new("/usr"), sandbox::PathAccess::ReadOnly),
+            (Path::new("/bin"), sandbox::PathAccess::ReadOnly),
             (Path::new("/opt/shared"), sandbox::PathAccess::ReadWrite),
             (
                 Path::new("/var/tmp/evo-test/thread-1"),
@@ -204,7 +204,7 @@ mod tests {
             assert!(
                 regions
                     .iter()
-                    .any(|region| region.path == path && region.access == access),
+                    .any(|region| region.path == path && region.access == Some(access)),
                 "{}",
                 path.display()
             );

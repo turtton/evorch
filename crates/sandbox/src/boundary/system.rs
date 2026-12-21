@@ -6,7 +6,8 @@
 //! Linux keeps the literal bubblewrap binds. macOS uses narrow subtrees,
 //! resolved once per process to their real paths (`/etc` is `/private/etc`);
 //! a path missing on this machine is left out. The Homebrew prefix joins them
-//! when the macOS backend is enabled (ADR 0052, step 8).
+//! read-only, with its `var/` excluded (ADR 0052, owner decision 3), unless
+//! the configuration opts out before the first boundary is built.
 
 #[cfg(target_os = "macos")]
 use std::path::Path;
@@ -54,29 +55,96 @@ const MACOS_SYSTEM: [(&str, &str); 13] = [
 pub(crate) fn platform_system_regions() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        static RESOLVED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-        RESOLVED
-            .get_or_init(|| {
-                let real = |path: &Path| path.canonicalize().ok();
-                let mut regions = fixed_regions(&MACOS_SYSTEM, real);
-                let selected = developer_dir(
-                    std::env::var_os("DEVELOPER_DIR"),
-                    std::fs::read_link("/var/db/xcode_select_link").ok(),
-                    real,
-                );
-                regions.extend(
-                    selected
-                        .map(developer_region)
-                        .filter(|dir| !regions.contains(dir)),
-                );
-                regions
-            })
-            .clone()
+        resolved().system.clone()
     }
     #[cfg(not(target_os = "macos"))]
     {
         DEFAULT_RO_BINDS.into_iter().map(PathBuf::from).collect()
     }
+}
+
+/// The paths below the system regions that grant nothing, placed right after
+/// them in the mount order: the Homebrew prefix's `var/` on macOS.
+pub(crate) fn platform_excluded_regions() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        resolved().excluded.clone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Whether the Homebrew prefix is a system region: `true` unless the
+/// configuration opted out with `sandbox.macos.homebrew = false`.
+#[cfg(target_os = "macos")]
+static HOMEBREW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets whether the Homebrew prefix is a system region on macOS, before the
+/// first boundary of the process is built. Returns `false`, and changes
+/// nothing, when the regions were already chosen otherwise; elsewhere it has
+/// no effect and returns `true`.
+pub fn set_homebrew_regions(enabled: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        *HOMEBREW.get_or_init(|| enabled) == enabled
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct PlatformRegions {
+    system: Vec<PathBuf>,
+    excluded: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+fn resolved() -> &'static PlatformRegions {
+    static RESOLVED: std::sync::OnceLock<PlatformRegions> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(|| {
+        let real = |path: &Path| path.canonicalize().ok();
+        let mut system = fixed_regions(&MACOS_SYSTEM, real);
+        let selected = developer_dir(
+            std::env::var_os("DEVELOPER_DIR"),
+            std::fs::read_link("/var/db/xcode_select_link").ok(),
+            real,
+        );
+        system.extend(
+            selected
+                .map(developer_region)
+                .filter(|dir| !system.contains(dir)),
+        );
+        let mut excluded = Vec::new();
+        if *HOMEBREW.get_or_init(|| true)
+            && let Some((prefix, data)) = homebrew(Path::new(HOMEBREW_PREFIX), real)
+        {
+            system.push(prefix);
+            excluded.push(data);
+        }
+        PlatformRegions { system, excluded }
+    })
+}
+
+/// Where Homebrew installs on this architecture.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const HOMEBREW_PREFIX: &str = "/opt/homebrew";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const HOMEBREW_PREFIX: &str = "/usr/local";
+
+/// The Homebrew prefix and its `var/` (the data of Homebrew services), when
+/// `prefix` is a real directory holding `bin/brew`. Without Homebrew nothing
+/// is granted, so an Intel `/usr/local` filled by other installers stays out.
+#[cfg(target_os = "macos")]
+fn homebrew(prefix: &Path, real: impl Fn(&Path) -> Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+    if real(prefix).as_deref() != Some(prefix) || !prefix.join("bin/brew").exists() {
+        return None;
+    }
+    Some((prefix.to_owned(), prefix.join("var")))
 }
 
 /// The expected real paths of `entries` whose path resolves exactly there, in order.
@@ -206,8 +274,6 @@ mod tests {
             PathBuf::from("/Applications"),
             PathBuf::from("/private/tmp/evorch"),
             PathBuf::from("/private/var/db/evorch"),
-            PathBuf::from("/usr/local/evorch"),
-            PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/nix/var/nix/daemon-socket/socket"),
             home.join("evorch"),
             tmpdir.join("evorch"),
@@ -215,6 +281,15 @@ mod tests {
         for path in outside {
             assert_eq!(boundary.access(&path), None, "{}", path.display());
         }
+        // The Homebrew prefix is read-only where Homebrew is installed, and outside otherwise; its
+        // `var/` is outside either way.
+        let prefix = Path::new(HOMEBREW_PREFIX);
+        let homebrew = prefix.join("bin/brew").exists();
+        assert_eq!(
+            boundary.access(&prefix.join("bin/evorch")),
+            homebrew.then_some(PathAccess::ReadOnly)
+        );
+        assert_eq!(boundary.access(&prefix.join("var/evorch")), None);
         for region in &boundary.system {
             assert!(
                 region.is_absolute() && region.exists(),
@@ -259,6 +334,30 @@ mod tests {
             let real = |path: &Path| path.canonicalize().ok();
             assert_eq!(developer_dir(variable, selected, real), expected);
         }
+    }
+
+    // Given: a directory holding `bin/brew`, one without it, and a link to the first / When: each
+    // is checked as the Homebrew prefix / Then: only the real directory with Homebrew counts, and
+    // its `var/` is the excluded region.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_real_prefix_with_homebrew_is_a_region() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let brew = root.join("brew");
+        let bare = root.join("bare");
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        std::fs::write(brew.join("bin/brew"), "").unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&brew, &link).unwrap();
+        let real = |path: &Path| path.canonicalize().ok();
+        assert_eq!(
+            homebrew(&brew, real),
+            Some((brew.clone(), brew.join("var")))
+        );
+        assert_eq!(homebrew(&bare, real), None);
+        assert_eq!(homebrew(&link, real), None);
     }
 
     // Given: an Xcode bundle's developer directory and the Command Line Tools / When: choosing

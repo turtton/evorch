@@ -167,7 +167,7 @@ fn a_non_utf8_parameter_is_refused_by_the_wrap_and_carried_exactly_by_the_profil
         .to_vec();
     regions.push(SnapshotRegion {
         root: raw,
-        access: PathAccess::ReadWrite,
+        access: Some(PathAccess::ReadWrite),
         identity: None,
     });
     let snapshot = BoundarySnapshot::from_regions(regions);
