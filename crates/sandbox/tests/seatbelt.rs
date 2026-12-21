@@ -870,3 +870,53 @@ fn killing_the_owner_stops_its_sandboxed_group() {
     owner.wait().unwrap();
     wait_until_gone(&pids);
 }
+
+/// This user's cache directory, where the owner installs the launcher.
+fn user_cache_directory() -> PathBuf {
+    let mut buffer = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: writes at most `buffer.len()` bytes into the buffer.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    assert!(
+        length > 0 && length <= buffer.len(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    PathBuf::from(
+        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&buffer[..length - 1]),
+    )
+    .canonicalize()
+    .unwrap()
+}
+
+// Given: a boundary whose read-write allowed directory holds the launcher (the user cache
+// directory) / When: a command is wrapped / Then: the wrap is refused, because a sandboxed command
+// could replace the launcher, which runs outside the sandbox; without that directory it is not.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn a_boundary_that_can_write_the_launcher_is_refused() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let spec = || CommandSpec {
+        program: "/usr/bin/true".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        extra_env: Vec::new(),
+    };
+    detect(fixture.boundary(&workspace)).wrap(spec()).unwrap();
+    let sandbox = detect(fixture.boundary(&workspace).with_allowed(
+        LivePaths::new(vec![user_cache_directory()]),
+        PathAccess::ReadWrite,
+    ));
+    match sandbox.wrap(spec()) {
+        Err(SandboxError::Unavailable { detail }) => {
+            assert!(detail.contains("launcher"), "{detail}");
+        }
+        other => panic!("a boundary that can write the launcher was not refused: {other:?}"),
+    }
+}

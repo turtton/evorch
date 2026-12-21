@@ -2,8 +2,8 @@
 //!
 //! Every non-PTY launch of the macOS owner adapter goes through it. The
 //! launcher is a small C program (`launcher/launcher.c`) that the build
-//! compiles and this library embeds; the first launch of a process writes it
-//! into a directory only this user can write, named by its digest. The
+//! compiles and this library embeds, installed in the user's cache directory
+//! and verified before every launch (see `Installation`). The
 //! standard library forks, sets up the standard streams, the directory and the
 //! environment of the target, and executes the launcher with the fault seam,
 //! the control descriptor and the target's program and arguments, all prepared
@@ -79,21 +79,31 @@ const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evorch-sandbox-la
 /// A failure injected into the launcher for the lifetime tests, passed to it
 /// as its second argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Fault {
     None,
-    #[cfg_attr(not(test), allow(dead_code))]
     ExitBeforeReady,
+    /// Exits after the acknowledgement without any execution report.
+    ExitAfterAck,
+    /// Sends part of the execution report, then exits.
+    TruncateExecReport,
 }
 
 impl Fault {
-    const NONE: &CStr = c"run";
-    const EXIT_BEFORE_READY: &CStr = c"exit-before-ready";
+    const ARGUMENTS: [&CStr; 4] = [
+        c"run",
+        c"exit-before-ready",
+        c"exit-after-ack",
+        c"truncate-exec-report",
+    ];
 
     fn argument(self) -> &'static CStr {
-        match self {
-            Self::None => Self::NONE,
-            Self::ExitBeforeReady => Self::EXIT_BEFORE_READY,
-        }
+        Self::ARGUMENTS[match self {
+            Self::None => 0,
+            Self::ExitBeforeReady => 1,
+            Self::ExitAfterAck => 2,
+            Self::TruncateExecReport => 3,
+        }]
     }
 }
 
@@ -120,6 +130,15 @@ pub(crate) fn prepare_with(
     command: &mut OwnedCommand,
     fault: Fault,
 ) -> io::Result<(Command, Pending)> {
+    prepare_in(installation()?, command, fault)
+}
+
+/// [`prepare_with`], with the launcher of `installation`.
+pub(crate) fn prepare_in(
+    installation: &Installation,
+    command: &mut OwnedCommand,
+    fault: Fault,
+) -> io::Result<(Command, Pending)> {
     let (owner, launcher) = UnixStream::pair()?;
     // Above the standard streams, which the child's stdio setup replaces.
     // Close-on-exec, so no other child keeps it; only this launch's child
@@ -128,7 +147,7 @@ pub(crate) fn prepare_with(
     let control = launcher.as_raw_fd();
     let control_argument = control.to_string();
     let mut raw = command.raw_through(
-        launcher_executable()?,
+        &installation.executable()?,
         &[
             OsStr::new(fault.argument().to_str().expect("ASCII")),
             OsStr::new(&control_argument),
@@ -154,61 +173,153 @@ pub(crate) fn prepare_with(
 /// # Errors
 /// The launcher cannot be installed.
 pub(crate) fn exec_prefix() -> io::Result<Vec<std::ffi::OsString>> {
-    let widest_fault = [Fault::NONE, Fault::EXIT_BEFORE_READY]
+    let widest_fault = Fault::ARGUMENTS
         .into_iter()
         .max_by_key(|fault| fault.to_bytes().len())
-        .unwrap_or(Fault::NONE);
+        .unwrap_or(c"run");
     Ok(vec![
-        launcher_executable()?.as_os_str().to_owned(),
+        installation()?.executable()?.into_os_string(),
         OsStr::from_bytes(widest_fault.to_bytes()).to_owned(),
         libc::c_int::MAX.to_string().into(),
     ])
 }
 
-/// The installed launcher, installed once per process.
-fn launcher_executable() -> io::Result<&'static Path> {
-    static EXECUTABLE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    EXECUTABLE
-        .get_or_init(|| install(&std::env::temp_dir()).map_err(|error| error.to_string()))
-        .as_deref()
+/// Refuses a sandboxed launch whose boundary lets the sandbox write the
+/// launcher or one of its ancestors: the launcher runs outside the sandbox, so
+/// a sandbox that could replace it would escape. Paths are compared as they
+/// are and ignoring case (APFS is usually case-insensitive), so a mismatch
+/// refuses rather than allows.
+///
+/// # Errors
+/// The launcher cannot be installed, or lies inside one of `writable`.
+pub(crate) fn check_outside<'a>(writable: impl IntoIterator<Item = &'a Path>) -> io::Result<()> {
+    outside(&installation()?.executable()?, writable)
+}
+
+fn outside<'a>(launcher: &Path, writable: impl IntoIterator<Item = &'a Path>) -> io::Result<()> {
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    for root in writable {
+        if launcher.starts_with(root) || folded(launcher).starts_with(folded(root)) {
+            return Err(io::Error::other(format!(
+                "the sandbox launcher {} lies inside the writable region {}; \
+                 a sandboxed command could replace it",
+                launcher.display(),
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Where the launcher is installed, and the copy in use.
+///
+/// The launcher runs outside the sandbox with the user's rights, and a
+/// sandboxed command runs as the same user, so ownership alone does not keep
+/// it from the sandbox; its location does. It is installed in the user's
+/// cache directory (`confstr(_CS_DARWIN_USER_CACHE_DIR)`), apart from the
+/// temporary directory that holds the scratch, and every sandboxed launch
+/// refuses a boundary that could write it ([`check_outside`]). Every launch
+/// verifies the copy again before executing it: no link on its path, every
+/// ancestor a directory that only its owner (the user or root) can write, the
+/// file a regular file of the user that no one else can write, and its bytes
+/// those of this build's image. A copy that fails is replaced; a directory
+/// that fails fails the launch.
+#[derive(Debug)]
+pub(crate) struct Installation {
+    directory: PathBuf,
+    installed: Mutex<Option<PathBuf>>,
+}
+
+/// The installation in the user's cache directory, found once per process.
+fn installation() -> io::Result<&'static Installation> {
+    static DEFAULT: OnceLock<Result<Installation, String>> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            user_cache_directory()
+                .map(|cache| Installation::new(cache.join("evorch-sandbox-launcher")))
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
         .map_err(|error| {
-            io::Error::other(format!("the sandbox launcher cannot be installed: {error}"))
+            io::Error::other(format!(
+                "the user cache directory for the sandbox launcher cannot be found: {error}"
+            ))
         })
 }
 
-/// Writes the launcher into `<base>/evorch-sandbox-launcher-<uid>`, a directory
-/// only this user can write, under the digest of the image, unless an
-/// identical copy is there already. A file is replaced by a rename, so a
+fn user_cache_directory() -> io::Result<PathBuf> {
+    let mut buffer = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: writes at most `buffer.len()` bytes into the buffer.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if length == 0 || length > buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&buffer[..length - 1])))
+}
+
+impl Installation {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            installed: Mutex::new(None),
+        }
+    }
+
+    /// The launcher for one launch, verified now and installed when the copy
+    /// in use is missing or fails verification.
+    ///
+    /// # Errors
+    /// The directory fails verification, or the launcher cannot be written.
+    pub(crate) fn executable(&self) -> io::Result<PathBuf> {
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(path) = installed.as_ref().filter(|path| verify(path).is_ok()) {
+            return Ok(path.clone());
+        }
+        *installed = None;
+        let path = install(&self.directory).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the sandbox launcher cannot be installed: {error}"),
+            )
+        })?;
+        *installed = Some(path.clone());
+        Ok(path)
+    }
+}
+
+/// Writes the launcher into `directory` under the digest of the image, unless
+/// a copy there passes verification. A file is replaced by a rename, so a
 /// launch that runs the old copy is not disturbed.
-fn install(base: &Path) -> io::Result<PathBuf> {
+fn install(directory: &Path) -> io::Result<PathBuf> {
     use sha2::Digest as _;
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     if IMAGE.is_empty() {
         return Err(io::Error::other(
             "this build has no launcher image (it was not built on macOS)",
         ));
     }
-    // SAFETY: reads this process's real user id.
-    let uid = unsafe { libc::getuid() };
-    let directory = base.join(format!("evorch-sandbox-launcher-{uid}"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
     }
-    let metadata = std::fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
-        return Err(io::Error::other(format!(
-            "{} is not a directory that only this user can write",
-            directory.display()
-        )));
-    }
+    let directory = directory.canonicalize()?;
+    private_directories(&directory)?;
     let digest: String = sha2::Sha256::digest(IMAGE)
         .iter()
         .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let path = directory.join(format!("launcher-{digest}"));
-    if std::fs::read(&path).is_ok_and(|installed| installed == IMAGE) {
+    if verify(&path).is_ok() {
         return Ok(path);
     }
     let mut staged = tempfile::Builder::new()
@@ -219,7 +330,65 @@ fn install(base: &Path) -> io::Result<PathBuf> {
         .as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o500))?;
     staged.persist(&path).map_err(|error| error.error)?;
+    verify(&path)?;
     Ok(path)
+}
+
+/// The launcher at `path` may be executed: see [`Installation`]. The file is
+/// opened without following a link, and its kind, owner, mode and bytes are
+/// read from that one open file.
+fn verify(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    private_directories(path.parent().unwrap_or(path))?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: reads this process's real user id.
+    let uid = unsafe { libc::getuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file of this user that only this user can write",
+            path.display()
+        )));
+    }
+    let mut contents = Vec::with_capacity(IMAGE.len());
+    file.read_to_end(&mut contents)?;
+    if contents != IMAGE {
+        return Err(io::Error::other(format!(
+            "{} is not this build's launcher",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// `directory` and each of its ancestors is a directory, not a link, owned by
+/// this user or root and writable by no one else.
+fn private_directories(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if !directory.is_absolute() {
+        return Err(io::Error::other(format!(
+            "{} is not an absolute path",
+            directory.display()
+        )));
+    }
+    // SAFETY: reads this process's real user id.
+    let uid = unsafe { libc::getuid() };
+    for ancestor in directory.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
+        if !metadata.file_type().is_dir()
+            || (metadata.uid() != uid && metadata.uid() != 0)
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(io::Error::other(format!(
+                "{} is not a directory that only its owner (this user or root) can change",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn dup_above_standard_streams(fd: &UnixStream) -> io::Result<OwnedFd> {
@@ -233,12 +402,16 @@ fn dup_above_standard_streams(fd: &UnixStream) -> io::Result<OwnedFd> {
 }
 
 /// A launch that failed after the launcher started, with what was registered
-/// for it: the caller kills and reaps the launcher and only then confirms the
-/// registration, so a failed launch never leaves the ledger unconfirmed.
+/// for it. The caller kills and reaps the launcher, and only then settles the
+/// registration: confirmed when the launcher reported that the target could
+/// not be executed, unconfirmed when the report is missing or cut short, since
+/// the target may then have been started (ADR 0052, Launcher).
 #[derive(Debug)]
 pub(crate) struct Failed<R> {
     pub(crate) error: io::Error,
     pub(crate) registered: Option<R>,
+    /// Whether nothing can have been executed, so a reap confirms the stop.
+    pub(crate) confirmable: bool,
 }
 
 impl Pending {
@@ -267,6 +440,7 @@ impl Pending {
         let failed = |error| Failed {
             error,
             registered: None,
+            confirmable: true,
         };
         let mut ready = [0; MESSAGE];
         owner.read_exact(&mut ready).map_err(|error| {
@@ -283,35 +457,50 @@ impl Pending {
         let registered = register().map_err(failed)?;
         match acknowledge(&mut owner) {
             Ok(target) => Ok((Control::new(owner, stop, target), registered)),
-            Err(error) => Err(Failed {
+            Err(Unacknowledged { error, confirmable }) => Err(Failed {
                 error,
                 registered: Some(registered),
+                confirmable,
             }),
         }
     }
 }
 
+/// Why an acknowledged launch did not reach a running, watched target.
+struct Unacknowledged {
+    error: io::Error,
+    /// The launcher reported the exec error itself: nothing was executed.
+    confirmable: bool,
+}
+
 /// Step 2's acknowledgement and step 3's report, which carries the target's pid.
-fn acknowledge(owner: &mut UnixStream) -> io::Result<Arc<Target>> {
-    owner.write_all(&[ACK])?;
+fn acknowledge(owner: &mut UnixStream) -> Result<Arc<Target>, Unacknowledged> {
+    let unconfirmed = |error| Unacknowledged {
+        error,
+        confirmable: false,
+    };
+    owner.write_all(&[ACK]).map_err(unconfirmed)?;
     let mut executed = [0; MESSAGE];
     owner.read_exact(&mut executed).map_err(|error| {
-        io::Error::new(
+        unconfirmed(io::Error::new(
             error.kind(),
-            format!("the launcher stopped before the target was executed: {error}"),
-        )
+            format!("the launcher gave no complete execution report: {error}"),
+        ))
     })?;
     match executed[0] {
         EXECUTED => {
-            owner.set_nonblocking(true)?;
-            Target::watch(i32::from_le_bytes(payload(&executed))).map(Arc::new)
+            owner.set_nonblocking(true).map_err(unconfirmed)?;
+            Target::watch(i32::from_le_bytes(payload(&executed)))
+                .map(Arc::new)
+                .map_err(unconfirmed)
         }
-        EXEC_FAILED => Err(io::Error::from_raw_os_error(i32::from_le_bytes(payload(
-            &executed,
-        )))),
-        _ => Err(io::Error::other(
+        EXEC_FAILED => Err(Unacknowledged {
+            error: io::Error::from_raw_os_error(i32::from_le_bytes(payload(&executed))),
+            confirmable: true,
+        }),
+        _ => Err(unconfirmed(io::Error::other(
             "the launcher sent an unexpected execution report",
-        )),
+        ))),
     }
 }
 

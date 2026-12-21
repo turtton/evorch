@@ -420,10 +420,19 @@ without review.
   and 6.
 
   As built (step 5): the launcher is a small C program that the `sandbox` build compiles and the
-  library embeds. The first launch of a process writes it under the digest of the image into
-  `evorch-sandbox-launcher-<uid>` in the temporary directory. That directory must belong to the user
-  and must not be writable by others; the file is read-only, and a copy that differs is replaced by a
-  rename. Nothing is installed beside the core, and the core, the CLI and the test harnesses all
+  library embeds. A sandboxed command runs as the same user, so the launcher, which runs outside
+  the sandbox, is protected by its location, not by its owner. It is written under the digest of the
+  image into `evorch-sandbox-launcher` in the user's cache directory
+  (`confstr(_CS_DARWIN_USER_CACHE_DIR)`), apart from the temporary directory that holds the scratch.
+  Every Seatbelt wrap refuses a boundary whose writable regions hold the launcher or one of its
+  ancestors, comparing paths both as they are and ignoring case. Every launch verifies the copy before
+  executing it:
+  - no link on its path;
+  - every ancestor is a directory owned by the user or root that no one else can write;
+  - the file is a regular file of the user that no one else can write;
+  - its bytes are this build's image, read from the same open file.
+
+  A copy that fails is replaced by a rename; a directory that fails fails the launch. Nothing is installed beside the core, and the core, the CLI and the test harnesses all
   carry the same reviewed program. A re-exec of the current executable was tried first and dropped:
   the kernel validates the whole image on every exec, at about a millisecond per megabyte, which
   added up to half a second to every launch from a debug test binary and timed out the runtime
@@ -443,8 +452,10 @@ without review.
   stays to report how it ended. Every non-PTY launch of the macOS owner adapter goes through it, the
   probe included, and the size check against `ARG_MAX` counts the launcher's own arguments.
 
-  The owner keeps the ledger entry of a launch until it reaped the launcher, an exec failure included,
-  so an ordinary missing program ends confirmed. A loss of the launcher is latched the first time it
+  The owner keeps the ledger entry of a launch until it reaped the launcher. An exec error that the
+  launcher reports itself is confirmed by that reap, so an ordinary missing program ends confirmed. An
+  execution report that is missing or cut short after the acknowledgement stays unconfirmed after the
+  reap, because the target may have been started. A loss of the launcher is latched the first time it
   is observed, as lost with or without a stop request, so a later stop does not turn it into a
   confirmed one; a loss without a stop request fails the wait and leaves the entry unconfirmed. A
   status message cut short by end-of-file is a loss. The forwarded result is kept, so a repeated wait

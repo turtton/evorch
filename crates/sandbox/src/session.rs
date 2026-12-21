@@ -83,7 +83,11 @@ mod raw {
                 }
                 Err(failed) => {
                     let reaped = group.kill_and_reap(|| child.wait().map(Some));
-                    if let (Ok(Some(_)), Some(Some(entry))) = (reaped, failed.registered) {
+                    // Without the launcher's own exec report the target may have
+                    // run: the entry stays unconfirmed even after the reap.
+                    if let (Ok(Some(_)), Some(Some(entry)), true) =
+                        (reaped, failed.registered, failed.confirmable)
+                    {
                         entry.reaped();
                     }
                     return Err(failed.error);

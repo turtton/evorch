@@ -486,30 +486,103 @@ fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-// Given: an empty base directory / When: the launcher is installed twice, then over a damaged copy,
-// then into a directory others can write / Then: one private, read-only copy of the image is
-// reused, a damaged copy is replaced, and a shared directory is refused.
+// Given: a private installation directory / When: launches run through it, after its copy was
+// tampered with, made writable by others, replaced by a link to a copy elsewhere, and after the
+// directory itself was made writable by others / Then: a second launch reuses the same file; a
+// changed or relocated copy is never executed but replaced by a fresh one; a shared directory
+// fails the launch.
 #[test]
-fn the_launcher_is_installed_once_in_a_private_directory() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let base = tempfile::tempdir().unwrap();
-    let first = install(base.path()).unwrap();
-    assert_eq!(install(base.path()).unwrap(), first);
-    assert_eq!(std::fs::read(&first).unwrap(), IMAGE);
-    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
-    assert_eq!(mode(&first) & 0o777, 0o500);
-    let directory = first.parent().unwrap();
-    assert_eq!(mode(directory) & 0o777, 0o700);
-    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+fn the_cached_launcher_is_verified_on_every_launch() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    // Below the user cache directory, as in production: a shared temporary
+    // directory such as /private/tmp is refused as an ancestor.
+    let temp = tempfile::tempdir_in(user_cache_directory().unwrap()).unwrap();
+    let installation = Installation::new(temp.path().join("launcher"));
+    let marker = temp.path().join("tampered-ran");
+    let launch = |installation: &Installation| {
+        let (mut raw, pending) =
+            prepare_in(installation, &mut shell("echo launched"), Fault::None).unwrap();
+        let mut child = raw.spawn().unwrap();
+        let (control, ()) = pending.handshake(child.id(), no_stop(), || Ok(())).unwrap();
+        assert_eq!(first_line(&mut child), "launched");
+        assert!(matches!(control.wait_blocking(), Outcome::Exited(status) if status.success()));
+        drop(control);
+        child.wait().unwrap();
+    };
+    let mode = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+    };
+    let inode = |path: &Path| std::fs::symlink_metadata(path).unwrap().ino();
 
-    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(&first, b"#!/bin/sh\n").unwrap();
-    assert_eq!(install(base.path()).unwrap(), first);
-    assert_eq!(std::fs::read(&first).unwrap(), IMAGE);
+    launch(&installation);
+    let path = installation.executable().unwrap();
+    let first = inode(&path);
+    launch(&installation);
+    assert_eq!(installation.executable().unwrap(), path);
+    assert_eq!(inode(&path), first, "a verified copy is reused");
+    assert_eq!(mode(&path) & 0o777, 0o500);
+    assert_eq!(mode(path.parent().unwrap()) & 0o777, 0o700);
 
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let error = install(base.path()).unwrap_err();
-    assert!(error.to_string().contains("only this user"), "{error}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    launch(&installation);
+    assert!(!marker.exists(), "a tampered launcher was executed");
+    assert_eq!(std::fs::read(&path).unwrap(), IMAGE);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o520)).unwrap();
+    launch(&installation);
+    assert_eq!(
+        mode(&path) & 0o777,
+        0o500,
+        "a copy others can write is replaced"
+    );
+
+    let elsewhere = temp.path().join("elsewhere");
+    std::fs::write(&elsewhere, IMAGE).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    launch(&installation);
+    assert!(
+        std::fs::symlink_metadata(&path).unwrap().is_file(),
+        "a relocated launcher is replaced by a regular file"
+    );
+
+    std::fs::set_permissions(
+        path.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let error = prepare_in(&installation, &mut shell("true"), Fault::None).unwrap_err();
+    assert!(error.to_string().contains("only its owner"), "{error}");
+}
+
+// Given: a launcher path / When: a boundary's writable regions are checked against it / Then: a
+// region holding the launcher or one of its ancestors is refused, under any letter case, and an
+// unrelated region is not.
+#[test]
+fn a_boundary_that_could_write_the_launcher_is_refused() {
+    let launcher = Path::new("/Users/someone/Library/Caches/evorch-sandbox-launcher/launcher-x");
+    for root in [
+        "/Users/someone",
+        "/Users/someone/Library/Caches/evorch-sandbox-launcher",
+        "/users/SOMEONE/library",
+    ] {
+        let error = outside(launcher, [Path::new(root)]).unwrap_err();
+        assert!(error.to_string().contains("writable region"), "{error}");
+    }
+    outside(
+        launcher,
+        [Path::new("/Users/someone/work"), Path::new("/private/tmp")],
+    )
+    .unwrap();
 }
 
 /// Whether `pid` is a process that has not exited: gone and zombie processes
@@ -573,4 +646,58 @@ fn a_target_that_left_the_group_is_stopped_with_it() {
     let pid = reported_pid(session.take_stdout().unwrap());
     session.kill_and_wait().unwrap();
     assert!(!running(pid), "the target {pid} still runs");
+}
+
+/// Launches `/usr/bin/true` with `fault` through both adapters, registered in a fresh ledger;
+/// returns the ledger's (registered, reaped, unconfirmed) once nothing is live.
+async fn ledger_after_failed_launches(fault: Fault) -> (u64, u64, u64) {
+    let ledger = crate::SpawnLedger::new();
+    let mut children = ledger.watch_children();
+    let admission = ledger.admit().unwrap();
+    let command = || OwnedCommand::new("/usr/bin/true");
+    let error = crate::session::StdioSession::spawn_command_in(
+        &admission,
+        crate::ChildKind::Other,
+        None,
+        prepare_with(&mut command(), fault).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("execution report"), "{error}");
+    let error = admission
+        .spawn_group(
+            crate::ChildKind::Other,
+            None,
+            prepare_with(&mut command(), fault).unwrap(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("execution report"), "{error}");
+    drop(admission);
+    children
+        .wait_for(|activity| activity.live == 0)
+        .await
+        .unwrap();
+    let stats = ledger.child_stats();
+    (stats.registered, stats.reaped, stats.unconfirmed)
+}
+
+// Given: a launcher that exits after the acknowledgement without an execution report / When: the
+// launch fails and the owner reaps it, in the pipe session and in the Tokio child / Then: both
+// entries stay unconfirmed: without the launcher's own report the target may have run.
+#[tokio::test]
+async fn a_missing_exec_report_stays_unconfirmed_after_the_reap() {
+    assert_eq!(
+        ledger_after_failed_launches(Fault::ExitAfterAck).await,
+        (2, 0, 2)
+    );
+}
+
+// Given: a launcher that sends only part of its execution report / When: the launch fails and the
+// owner reaps it, in both adapters / Then: both entries stay unconfirmed, unlike an explicit exec
+// error, which the reap confirms.
+#[tokio::test]
+async fn a_truncated_exec_report_stays_unconfirmed_after_the_reap() {
+    assert_eq!(
+        ledger_after_failed_launches(Fault::TruncateExecReport).await,
+        (2, 0, 2)
+    );
 }

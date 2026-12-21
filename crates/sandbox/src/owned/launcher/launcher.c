@@ -193,6 +193,8 @@ int main(int argc, char **argv, char **envp) {
         _exit(LAUNCHER_FAILED);
     }
     int exit_before_ready = strcmp(argv[1], "exit-before-ready") == 0;
+    int exit_after_ack = strcmp(argv[1], "exit-after-ack") == 0;
+    int truncate_exec_report = strcmp(argv[1], "truncate-exec-report") == 0;
     char *end = NULL;
     errno = 0;
     long parsed = strtol(argv[2], &end, 10);
@@ -218,6 +220,14 @@ int main(int argc, char **argv, char **envp) {
     }
     unsigned char ack = 0;
     if (read_byte(control, &ack) != 1 || ack != ACK) {
+        _exit(LAUNCHER_FAILED);
+    }
+    if (exit_after_ack) {
+        _exit(LAUNCHER_FAILED);
+    }
+    if (truncate_exec_report) {
+        const unsigned char part[2] = {EXECUTED, 0};
+        write_all(control, part, sizeof part);
         _exit(LAUNCHER_FAILED);
     }
     int queue = kqueue();

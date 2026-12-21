@@ -278,7 +278,9 @@ mod legacy {
                         group.kill_and_release();
                         // A registered launch leaves the ledger only once its
                         // launcher is reaped; otherwise Tokio reaps the dropped child.
-                        if let Some(Some(entry)) = failed.registered {
+                        // Without the launcher's own exec report the target
+                        // may have run: the dropped entry stays unconfirmed.
+                        if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
                             entry.reap_in_background(child);
                         }
                         return Err(failed.error);
