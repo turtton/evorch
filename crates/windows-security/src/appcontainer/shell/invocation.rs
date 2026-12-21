@@ -5,7 +5,7 @@ use super::{
         process::Program,
         snapshot::{Layout, Scope},
     },
-    Image, git,
+    Image, git, portable,
     search::{Arguments, Search},
 };
 use std::{ffi::OsString, fs::File, io, path::PathBuf, sync::Arc};
@@ -67,7 +67,7 @@ impl Stage {
 enum Kind {
     Verifier(Arc<Verifier>),
     Portable {
-        alias: super::portable::Alias,
+        alias: portable::Alias,
         args: Vec<OsString>,
     },
     Script(OsString),
@@ -126,44 +126,7 @@ impl Invocation {
             if !shell {
                 return Err(invalid());
             }
-            let error = || {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe or @tool",
-                )
-            };
-            // Decode exactly one array before looking for shell operators.
-            // Pipes and escaped quotes in JSON remain literal argv bytes.
-            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
-            let words = stream.next().ok_or_else(error)?.map_err(|_| error())?;
-            let suffix = rest[stream.byte_offset()..].trim_matches([' ', '\t']);
-            if words.is_empty() || words.len() > 257 || words.iter().any(|arg| arg.contains('\0')) {
-                return Err(error());
-            }
-            // The whole input has already been bounded. No expansion or
-            // splitting after decoding, even for empty strings and pipes.
-            // The launch checks the final, quoted UTF-16 length as well.
-            let first = if let Some(alias) = words[0].strip_prefix('@') {
-                let alias = super::portable::Alias::parse(alias)?;
-                Command(Kind::Portable {
-                    alias,
-                    args: words.into_iter().skip(1).map(OsString::from).collect(),
-                })
-            } else {
-                Command::project(words.into_iter().map(OsString::from))?
-            };
-            let filters = if suffix.is_empty() {
-                Vec::new()
-            } else {
-                let text = suffix.strip_prefix('|').ok_or_else(invalid)?;
-                if text.contains("||") {
-                    return Err(invalid());
-                }
-                let (filter, mut more) = split_pipeline(text)?;
-                more.insert(0, filter.trim_matches([' ', '\t']));
-                more
-            };
-            return Self::pipeline(first, filters);
+            return Self::direct_pipeline(rest);
         }
         if text
             .get(..4)
@@ -196,17 +159,53 @@ impl Invocation {
             }
             literal_arguments(args)?;
         }
-        Self::pipeline(first, consumers)
+        Self::pipeline(first, Vec::new(), consumers)
     }
 
-    fn pipeline(first: Command, consumers: Vec<&str>) -> io::Result<Self> {
-        if consumers.len() >= crate::job::JobSession::MAX_PIPELINE_STAGES {
+    fn direct_pipeline(rest: &str) -> io::Result<Self> {
+        let (first, mut suffix) = Command::direct(rest)?;
+        let mut tail = Vec::new();
+        while !suffix.is_empty() {
+            if tail.len() + 1 >= crate::job::JobSession::MAX_PIPELINE_STAGES {
+                return Err(invalid());
+            }
+            let text = suffix
+                .strip_prefix('|')
+                .ok_or_else(invalid)?
+                .trim_start_matches([' ', '\t']);
+            let (name, args) = split_name(text);
+            if !name.eq_ignore_ascii_case("argv") {
+                // Only the ordinary filters can follow a filter. The rest
+                // of this suffix is outside all of the JSON arrays.
+                if text.contains("||") {
+                    return Err(invalid());
+                }
+                let (filter, mut more) = split_pipeline(text)?;
+                more.insert(0, filter.trim_matches([' ', '\t']));
+                return Self::pipeline(first, tail, more);
+            }
+            // The first command determines the snapshot's execution and
+            // write permissions. Never mix aliases with project images.
+            if !matches!(first.0, Kind::Portable { .. }) {
+                return Err(invalid());
+            }
+            let (consumer, remaining) = Command::direct(args)?;
+            if !matches!(consumer.0, Kind::Portable { .. }) {
+                return Err(invalid());
+            }
+            tail.push(consumer);
+            suffix = remaining;
+        }
+        Self::pipeline(first, tail, Vec::new())
+    }
+
+    fn pipeline(first: Command, mut tail: Vec<Command>, consumers: Vec<&str>) -> io::Result<Self> {
+        if tail.len() + consumers.len() >= crate::job::JobSession::MAX_PIPELINE_STAGES {
             return Err(invalid());
         }
-        let tail = consumers
-            .into_iter()
-            .map(Command::consumer)
-            .collect::<io::Result<_>>()?;
+        for consumer in consumers {
+            tail.push(Command::consumer(consumer)?);
+        }
         Ok(Self {
             first,
             tail,
@@ -453,16 +452,19 @@ impl Invocation {
         preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Pinned> {
         stage.cargo_offline = self.cargo_offline;
+        let mut budget = portable::Budget::new();
         Ok(Pinned {
             requires_pipes: self.requires_pipes(),
-            first: self.first.pin(stage, workspace, 0, preparation)?,
+            first: self
+                .first
+                .pin(stage, workspace, 0, &mut budget, preparation)?,
             tail: self
                 .tail
                 .into_iter()
                 .enumerate()
                 .map(|(index, command)| {
                     preparation.check()?;
-                    command.pin(stage, workspace, index + 1, preparation)
+                    command.pin(stage, workspace, index + 1, &mut budget, preparation)
                 })
                 .collect::<io::Result<_>>()?,
         })
@@ -566,6 +568,36 @@ fn split_pipeline(text: &str) -> io::Result<(&str, Vec<&str>)> {
 }
 
 impl Command {
+    fn direct(rest: &str) -> io::Result<(Self, &str)> {
+        let error = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe or @tool",
+            )
+        };
+        // Decode exactly one array before looking for shell operators.
+        // Pipes and escaped quotes in JSON remain literal argv bytes.
+        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
+        let words = stream.next().ok_or_else(error)?.map_err(|_| error())?;
+        let suffix = rest[stream.byte_offset()..].trim_matches([' ', '\t']);
+        if words.is_empty() || words.len() > 257 || words.iter().any(|arg| arg.contains('\0')) {
+            return Err(error());
+        }
+        // The whole input has already been bounded. No expansion or
+        // splitting after decoding, even for empty strings and pipes.
+        // The launch checks the final, quoted UTF-16 length as well.
+        let first = if let Some(alias) = words[0].strip_prefix('@') {
+            let alias = portable::Alias::parse(alias)?;
+            Command(Kind::Portable {
+                alias,
+                args: words.into_iter().skip(1).map(OsString::from).collect(),
+            })
+        } else {
+            Command::project(words.into_iter().map(OsString::from))?
+        };
+        Ok((first, suffix))
+    }
+
     fn project(mut words: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let program = words.next().ok_or_else(invalid)?;
         let name = program.to_str().ok_or_else(invalid)?;
@@ -685,14 +717,16 @@ impl Command {
         stage: &mut super::super::stage::Stage,
         workspace: (u64, u64),
         slot: usize,
+        budget: &mut portable::Budget,
         preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Stage> {
         let check = &mut || preparation.check();
         let mut input = None;
         let (image, command) = match self.0 {
-            Kind::Portable { alias, args } => {
-                (alias.install(stage, preparation)?, Bound::Executable(args))
-            }
+            Kind::Portable { alias, args } => (
+                alias.install(stage, slot, budget, preparation)?,
+                Bound::Executable(args),
+            ),
             Kind::Video {
                 tool,
                 args,
@@ -988,6 +1022,67 @@ mod tests {
         assert_eq!(plan.tail.len(), 3);
         plan.allow_project_edits();
         assert!(plan.requires_project() && plan.edit_data && !plan.data_only());
+    }
+
+    #[test]
+    fn consecutive_aliases_preserve_each_json_array_and_one_read_only_layout() {
+        let script = r#"argv ["@emit","x|y"]|Argv ["@read","||","\"|sort","", "二"] | argv ["@read"] | sort"#;
+        let mut plan = Invocation::shell(script.into()).unwrap();
+        assert!(matches!(plan.first.0, Kind::Portable { .. }));
+        let Kind::Portable { args, .. } = &plan.tail[0].0 else {
+            panic!();
+        };
+        assert_eq!(args, &["||", "\"|sort", "", "二"]);
+        assert!(matches!(plan.tail[1].0, Kind::Portable { .. }));
+        assert!(matches!(
+            plan.tail[2].0,
+            Kind::Utility {
+                image: "sort.exe",
+                ..
+            }
+        ));
+        plan.allow_project_edits();
+        assert!(plan.requires_pipes() && plan.requires_project());
+        let layout = plan
+            .layout(std::path::Path::new("nested"))
+            .unwrap()
+            .unwrap();
+        assert!(layout.nested && layout.data_only && !layout.edit_data);
+        assert!(layout.image.is_none() && layout.create.is_none());
+        assert!(Invocation::parse(script.into()).is_err());
+        assert!(Invocation::replay(script.into()).is_err());
+    }
+
+    #[test]
+    fn portable_chains_reject_mixed_producers_gaps_and_excess_stages() {
+        let cmd = r#"argv ["@emit"]"#;
+        let four = [cmd; 4].join(" | ");
+        assert!(Invocation::shell(four.clone()).is_ok());
+        assert!(Invocation::shell(format!("{four} | {cmd}")).is_err());
+        assert!(Invocation::shell(format!("{four} | sort")).is_err());
+        for script in [
+            r#"argv ["@emit"] | argv ["./read.exe"]"#,
+            r#"echo item | argv ["@read"]"#,
+            r#"sort | argv ["@read"]"#,
+            r#"argv ["./emit.exe"] | argv ["@read"]"#,
+            r#"argv ["@emit"] | sort | argv ["@read"]"#,
+            r#"argv ["@emit"] || argv ["@read"]"#,
+            r#"argv ["@emit"] | argv ["@read"] || sort"#,
+            r#"argv ["@emit"] | argv ["@read"] |"#,
+            r#"argv ["@emit"] | argv ["@read"] | | sort"#,
+            r#"argv ["@emit"] | argv ["@read"] | sort | sort | sort"#,
+            r#"argv ["@emit"] | argv ["@read"] | sort && echo wrong"#,
+            r#"argv ["@emit"] | argv ["@read"] ["@read"]"#,
+            r#"argv ["@emit"] | argv ["@read",0]"#,
+            r#"argv ["@emit"] | argv ["@read","\u0000"]"#,
+            r#"argv ["@emit"] | argv ["@read"] | argv["@read"]"#,
+            r#"argv ["@emit"] | argv ["@../other"]"#,
+        ] {
+            assert!(Invocation::shell(script.into()).is_err(), "{script}");
+        }
+        let args = |n| format!(r#"{cmd} | argv ["@read"{}]"#, r#","""#.repeat(n));
+        assert!(Invocation::shell(args(256)).is_ok());
+        assert!(Invocation::shell(args(257)).is_err());
     }
 
     #[test]

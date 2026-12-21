@@ -22,6 +22,30 @@ const MAX_MANIFEST: u64 = 16 * 1024;
 const MAX_IMAGES: usize = 32;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+// A job owns each staged copy, even for a repeated alias. Keep the
+// aggregate staging cost bounded by the single-tool byte limit.
+pub(super) struct Budget(u64);
+
+impl Budget {
+    pub(super) fn new() -> Self {
+        Self(MAX_BYTES)
+    }
+
+    fn charge(&mut self, bytes: u64) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(())
+    }
+}
+
+fn loader(slot: usize) -> io::Result<&'static str> {
+    const DIRECTORIES: [&str; crate::job::JobSession::MAX_PIPELINE_STAGES] =
+        ["tool", "tool-1", "tool-2", "tool-3"];
+    DIRECTORIES.get(slot).copied().ok_or_else(invalid)
+}
+
 pub(super) struct Alias(String);
 
 #[derive(Deserialize)]
@@ -101,6 +125,7 @@ impl Manifest {
     fn components<'a>(
         &'a self,
         base: &Directory,
+        budget: &mut Budget,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Vec<Component<'a>>> {
         let cursor = relative::enumeration_cursor(base.handle())?;
@@ -108,7 +133,6 @@ impl Manifest {
         if names.len() != self.files.len() + 1 || !names.iter().any(|n| n == "tool.json") {
             return Err(invalid());
         }
-        let mut remaining = MAX_BYTES;
         let mut components = Vec::with_capacity(self.files.len());
         for (index, part) in self.files.iter().enumerate() {
             check()?;
@@ -131,9 +155,7 @@ impl Manifest {
             if !metadata.is_file() || metadata.len() == 0 {
                 return Err(invalid());
             }
-            remaining = remaining
-                .checked_sub(metadata.len())
-                .ok_or(io::ErrorKind::FileTooLarge)?;
+            budget.charge(metadata.len())?;
             components.push(Component {
                 name,
                 file,
@@ -168,9 +190,12 @@ impl Alias {
     pub(super) fn install(
         self,
         stage: &stage::Stage,
+        slot: usize,
+        budget: &mut Budget,
         preparation: &mut (impl Preparation + ?Sized),
     ) -> io::Result<Image> {
         preparation.check()?;
+        let directory = loader(slot)?;
         let location = std::env::current_exe()?.with_file_name("shell-tools");
         let tools = Directory::pin(&location)?;
         preparation.authorize_tools(&tools)?;
@@ -186,12 +211,12 @@ impl Alias {
         preparation.check()?;
         let (manifest, record) = Manifest::open(&base)?;
         let check = &mut || preparation.check();
-        let components = manifest.components(&base, check)?;
+        let components = manifest.components(&base, budget, check)?;
         let sources = components
             .iter()
             .map(|c| c.file.try_clone())
             .collect::<io::Result<Vec<_>>>()?;
-        let mut image = Image::install_bundle(stage, Some("tool"), components, check)?;
+        let mut image = Image::install_bundle(stage, Some(directory), components, check)?;
         image._pins.extend(sources);
         image._pins.push(record);
         image._pins.extend(base.into_pins());
@@ -244,6 +269,25 @@ mod tests {
         let layout = plan.layout(Path::new("sub")).unwrap().unwrap();
         assert!(layout.nested && layout.data_only && !layout.edit_data);
         assert!(layout.image.is_none() && layout.create.is_none());
+    }
+
+    #[test]
+    fn portable_stages_have_separate_loader_paths_and_share_one_byte_limit() {
+        let stages = crate::job::JobSession::MAX_PIPELINE_STAGES;
+        let dirs = (0..stages)
+            .map(|i| loader(i).unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(dirs.len(), stages);
+        assert!(loader(stages).is_err());
+        let mut budget = Budget::new();
+        for _ in 0..stages {
+            budget.charge(MAX_BYTES / stages as u64).unwrap();
+        }
+        assert_eq!(
+            budget.charge(1).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(Budget::new().charge(MAX_BYTES).is_ok());
     }
 
     #[test]

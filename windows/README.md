@@ -557,13 +557,24 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
+* To connect registered programs, use one JSON array per stage.
+  For example, with both tools installed,
+  `argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort`
+  sends the first program's stdout to the second program's stdin.
+  Pipes inside JSON strings are literal arguments. Up to four stages
+  can share one Job, read-only project and scratch directory. Stages
+  can see each other's files there. Each registered program has its own
+  loader directory. All copies together must fit in 256 MiB, including
+  repeated aliases. Core verifies every copy before starting the first
+  program. Use registered programs consecutively at the beginning of the
+  pipeline. Only the filters below can follow them.
 * Pipe output from a project program, registered tool, `type`, `dir`, `echo`
   or a supported utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern
   and optional `/i`, `/n`, `/l`, `/v`, `/r`, `/x` switches).
   Try `type README.md | findstr /i build | sort` or `dir /b | sort`.
   For example, `argv ["@lua","script.lua","a|b"] | findstr /i total | sort`
-  passes `a|b` intact. Only the pipes after the array start filters.
+  passes `a|b` intact.
   All stages share a snapshot and a time limit. A pipeline reports
   the first nonzero exit code in command order.
 * Isolation requires a local fixed NTFS volume and a registered, zero-capability

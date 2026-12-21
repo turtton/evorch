@@ -262,6 +262,10 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(
             description(name).contains(r#"argv ["@lua","script.lua"] | findstr /i total | sort"#)
         );
+        assert!(
+            description(name)
+                .contains(r#"argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort"#)
+        );
         assert!(description(name).contains("git branch --show-current"));
         assert!(description(name).contains("git rev-parse HEAD"));
         assert!(description(name).contains("git diff -- src/main.rs"));

@@ -424,7 +424,12 @@ fn benchmark_fixture(args: &[String]) {
 #[cfg(windows)]
 fn portable_fixture(args: &[String]) {
     let exe = std::env::current_exe().unwrap();
-    assert!(exe.ends_with("workspace/tool/check.exe"));
+    let (slot, expected): (&str, &[u8]) = match args.first().map(String::as_str) {
+        Some("pass" | "reject") => ("tool-1", b"the other selected bytes"),
+        Some("accept") => ("tool-2", b"only the selected bytes"),
+        _ => ("tool", b"only the selected bytes"),
+    };
+    assert!(exe.ends_with(format!("workspace/{slot}/check.exe")));
     assert!(
         std::env::current_dir()
             .unwrap()
@@ -432,7 +437,7 @@ fn portable_fixture(args: &[String]) {
     );
     assert_eq!(
         std::fs::read(exe.with_file_name("included.dll")).unwrap(),
-        b"only the selected bytes"
+        expected
     );
     assert!(std::fs::read(exe.with_file_name("tool.json")).is_err());
     assert!(std::fs::write(exe.with_file_name("extra.dll"), b"bad").is_err());
@@ -441,9 +446,34 @@ fn portable_fixture(args: &[String]) {
     assert!(std::fs::write("data.txt", b"changed").is_err());
     assert!(std::fs::File::create_new("created").is_err());
     let scratch = std::path::PathBuf::from(std::env::var_os("EVORCH_SCRATCH").unwrap());
-    std::fs::write(scratch.join("created"), b"scratch").unwrap();
+    std::fs::write(scratch.join(slot), b"scratch").unwrap();
+    // More than one pipe buffer, including invalid UTF-8 and embedded NULs.
+    let bytes = || [0, 255, b'|', b'\r', b'\n'].repeat(32 * 1024);
+    if args == ["emit"] || args == ["fail"] {
+        std::io::stdout().write_all(&bytes()).unwrap();
+        std::io::stdout().flush().unwrap();
+        if args == ["fail"] {
+            std::process::exit(19);
+        }
+        return;
+    }
+    if args == ["accept"] || args == ["reject"] || args == ["pass", "||", "a\"|b", ""] {
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(256 * 1024)
+            .read_to_end(&mut input)
+            .unwrap();
+        assert_eq!(input.len(), bytes().len());
+        assert!(input == bytes());
+        match args[0].as_str() {
+            "reject" => std::process::exit(23),
+            "accept" => println!("bytes-intact"),
+            _ => std::io::stdout().write_all(&input).unwrap(),
+        }
+        return;
+    }
     if args == ["wait"] {
-        // The pipeline's sort is waiting for EOF. Stderr is independent.
+        // The downstream stages are waiting for EOF. Stderr is independent.
         eprintln!("portable-ready");
         std::thread::sleep(std::time::Duration::from_secs(60));
         panic!("should have been stopped");

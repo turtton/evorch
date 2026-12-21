@@ -75,6 +75,23 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     };
     let doc = json!({"version":1,"program":"check.exe","files":[entry(&program),entry(&dll)]});
     fs::write(&record, doc.to_string()).unwrap();
+    // Same names, different bytes. A shared loader directory cannot satisfy both.
+    let reader = directory.join("reader");
+    windows_security::create_private(&reader).unwrap();
+    let other_program = reader.join("check.exe");
+    let other_dll = reader.join("included.dll");
+    let other_record = reader.join("tool.json");
+    fs::copy(&program, &other_program).unwrap();
+    fs::write(&other_dll, "the other selected bytes").unwrap();
+    fs::write(
+        &other_record,
+        json!({
+            "version":1,"program":"check.exe","files":[entry(&other_program),entry(&other_dll)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
     let ledger = SpawnLedger::new();
     let scratch = test.path().join("long scratch directory");
     windows_security::create_private(&scratch).unwrap();
@@ -139,6 +156,28 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
             .await,
         Err(tools::ToolError::SandboxUnavailable { .. })
     ));
+    let emit = r#"argv ["@fixture","--portable-fixture","emit"]"#;
+    let pass = r#"argv ["@reader","--portable-fixture","pass","||","a\"|b",""]"#;
+    let accept = r#"argv ["@fixture","--portable-fixture","accept"]"#;
+    let chain = json!({"command":format!("{emit} | {pass} | {accept} | sort"),"cwd":"試験"});
+    for path in [&other_dll, &other_record, &other_program] {
+        let original = fs::read(path).unwrap();
+        fs::write(path, b"changed").unwrap();
+        refused(shell.execute(chain.clone()).await);
+        fs::write(path, original).unwrap();
+    }
+    let mut terminal = chain.clone();
+    terminal["interactive"] = json!(true);
+    assert!(shell.execute(terminal).await.is_err());
+    for invalid in [
+        format!("{emit} | sort | {pass}"),
+        format!(r#"{emit} | argv ["./check.exe"]"#),
+    ] {
+        assert!(matches!(
+            shell.execute(json!({"command":invalid,"cwd":"試験"})).await,
+            Err(tools::ToolError::SandboxUnavailable { .. })
+        ));
+    }
     let blocked = sandbox::SandboxBoundary::new(project.clone()).with_scratch(short_path(&folder));
     let policy = platform::detect_owned(SandboxConfig::from_boundary(blocked), &ledger).unwrap();
     let protected = Shell::new(policy)
@@ -157,9 +196,27 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
         result.content
     );
     assert_eq!(fs::read(cwd.join("data.txt")).unwrap(), b"original");
+    let roundtrip = shell.execute(chain).await.unwrap();
+    assert!(
+        !roundtrip.is_error && roundtrip.content.contains("bytes-intact"),
+        "{}",
+        roundtrip.content
+    );
+    let failure = shell.execute(json!({
+        "command":r#"argv ["@fixture","--portable-fixture","fail"] | argv ["@reader","--portable-fixture","reject"]"#,
+        "cwd":"試験",
+    })).await.unwrap();
+    assert!(
+        failure.is_error && failure.content.contains("exit_code: 19"),
+        "{}",
+        failure.content
+    );
+    assert_eq!(fs::read(cwd.join("data.txt")).unwrap(), b"original");
+    assert!(!cwd.join("created").exists());
+
     let job = shell
         .execute(
-            json!({"command":r#"argv ["@fixture","--portable-fixture","wait"] | sort"#,
+            json!({"command":format!(r#"argv ["@fixture","--portable-fixture","wait"] | {pass} | sort"#),
         "cwd":"試験","yield_ms":0,"timeout_ms":30000}),
         )
         .await
@@ -171,7 +228,14 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
         "{}",
         ready.content
     );
-    for path in [&dll, &record, &program] {
+    for path in [
+        &dll,
+        &record,
+        &program,
+        &other_dll,
+        &other_record,
+        &other_program,
+    ] {
         assert!(fs::write(path, "replaced").is_err());
     }
     let stopped = shell
@@ -184,8 +248,12 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (3, 3, 0)
+        (5, 5, 0)
     );
+    for path in [&other_dll, &other_record, &other_program] {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(reader).unwrap();
     fs::rename(&folder, directory.join("retired")).unwrap();
     for name in ["tool.json", "included.dll", "check.exe"] {
         fs::remove_file(directory.join("retired").join(name)).unwrap();
