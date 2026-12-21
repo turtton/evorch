@@ -141,6 +141,41 @@ fn home_links_reach_their_host_paths_and_cannot_be_changed() {
     }
 }
 
+// Given: the host's whole `~/.cargo` declared as a read-only allowed directory / When: two commands
+// are wrapped one after the other, the first running Cargo's home as its own / Then: both read the
+// host's Cargo home through the one link that replaces the private `.cargo`, and neither writes it.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn an_allowed_cargo_home_is_linked_in_place_of_the_private_one() {
+    let Some(home) = fixture_home("an_allowed_cargo_home_is_linked_in_place_of_the_private_one")
+    else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let cargo = fixture.dir(home.join(".cargo"));
+    let sandbox = detect(
+        fixture
+            .boundary(&fixture.dir("w"))
+            .cargo_cache(&cargo)
+            .with_allowed(LivePaths::new(vec![cargo.clone()]), PathAccess::ReadOnly),
+    );
+    for _ in 0..2 {
+        assert_cases(
+            &sandbox,
+            &[],
+            &[
+                case("read through CARGO_HOME", r#"cat "$CARGO_HOME/f""#, true),
+                case(
+                    "write the host home",
+                    r#"echo x > "$CARGO_HOME/new""#,
+                    false,
+                ),
+            ],
+        );
+    }
+    assert!(!cargo.join("new").exists());
+}
+
 // Given: the layout of `explicit_mirrors_win_over_custom_cache_aliases`: a custom Cargo home whose
 // registry sources alias `~/.cargo/registry/src`, and an allowed directory below the real one /
 // When: a command is wrapped / Then: the wrap is refused before anything runs, naming the two

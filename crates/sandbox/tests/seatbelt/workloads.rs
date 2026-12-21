@@ -3,20 +3,15 @@
 
 use std::{fs, path::Path};
 
-use sandbox::{LivePaths, PathAccess, SandboxBoundary};
+use sandbox::SandboxBoundary;
 
 use super::{Fixture, detect, run, sandboxed_shell};
 
 /// The boundary of an ordinary run: the workspace, a scratch, and the host's
-/// own Cargo and rustup caches, linked into the private HOME. A Homebrew prefix
-/// on this host is declared read-only until step 8 makes it a system region, so
-/// a Homebrew rustup (the hosted runner's Cargo) is reachable.
+/// own Cargo and rustup caches, linked into the private HOME. A Homebrew
+/// rustup (the hosted runner's Cargo) is reached through the Homebrew region.
 fn ordinary(fixture: &Fixture, workspace: &Path) -> SandboxBoundary {
-    let boundary = SandboxBoundary::new(workspace.to_owned()).with_scratch(fixture.dir("scratch"));
-    match Path::new("/opt/homebrew").canonicalize() {
-        Ok(prefix) => boundary.with_allowed(LivePaths::new(vec![prefix]), PathAccess::ReadOnly),
-        Err(_) => boundary,
-    }
+    SandboxBoundary::new(workspace.to_owned()).with_scratch(fixture.dir("scratch"))
 }
 
 fn assert_runs(fixture: &Fixture, workspace: &Path, label: &str, script: &str) -> String {
@@ -94,4 +89,22 @@ fn the_command_line_tools_compiler_builds_and_runs_a_program() {
         "cc",
         r#"set -e; printf 'int main(void) { return 0; }\n' > "$TMPDIR/m.c"; /usr/bin/cc "$TMPDIR/m.c" -o "$TMPDIR/m"; "$TMPDIR/m""#,
     );
+}
+
+// Given: a scratch / When: `make`, an `xcrun` shim, runs / Then: it prints no cache error and its
+// cache lands in the scratch, not in the host's per-user temporary directory.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn the_xcrun_shims_cache_into_the_scratch() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let sandbox = detect(ordinary(&fixture, &workspace));
+    let output = run(sandboxed_shell(
+        &sandbox,
+        r#"/usr/bin/make --version > /dev/null && test -e "$TMPDIR/xcrun_db" && test "$xcrun_db" = "$TMPDIR/xcrun_db""#,
+        &[],
+    ));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?}: {stderr}", output.status);
+    assert!(!stderr.contains("cache file"), "{stderr}");
 }

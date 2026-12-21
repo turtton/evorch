@@ -6833,7 +6833,9 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
     let scratch_root = sandbox::scratch::ScratchRoot::at(scratch.parent().to_owned());
     assert_eq!(
         scratch_root
-            .prepare(dir.file_name().unwrap().to_str().unwrap())
+            .prepare(sandbox::scratch::ScratchRoot::name_of_entry(
+                dir.file_name().unwrap().to_str().unwrap()
+            ))
             .unwrap(),
         dir
     );

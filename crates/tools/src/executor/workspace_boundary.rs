@@ -952,7 +952,7 @@ mod allowed_identity_compatibility_tests {
             identity: None,
             fixed_root: false,
             path: allowed.clone(),
-            access: PathAccess::ReadWrite,
+            access: Some(PathAccess::ReadWrite),
         }];
         let file = other.canonicalize().unwrap().join("secret");
         assert_eq!(region_access(&regions, &file), None);

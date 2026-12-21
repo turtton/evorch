@@ -292,7 +292,9 @@ mod tests {
             &canonical,
         )
         .unwrap()
-        .prepare(thread.file_name().unwrap().to_str().unwrap())
+        .prepare(sandbox::scratch::ScratchRoot::name_of_entry(
+            thread.file_name().unwrap().to_str().unwrap(),
+        ))
         .unwrap();
         assert_eq!(prepared, thread);
         let marker = thread.join("sentinel");
@@ -359,7 +361,9 @@ mod tests {
             &canonical,
         )
         .unwrap()
-        .prepare(dir.file_name().unwrap().to_str().unwrap())
+        .prepare(sandbox::scratch::ScratchRoot::name_of_entry(
+            dir.file_name().unwrap().to_str().unwrap(),
+        ))
         .unwrap();
         let marker = dir.join("sentinel");
         std::fs::write(&marker, thread).unwrap();

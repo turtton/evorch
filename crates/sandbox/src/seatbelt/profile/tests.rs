@@ -103,7 +103,7 @@ fn snapshot(regions: &[(&str, PathAccess)]) -> BoundarySnapshot {
             .iter()
             .map(|(root, access)| SnapshotRegion {
                 root: root.into(),
-                access: *access,
+                access: Some(*access),
                 identity: None,
             })
             .collect(),
@@ -206,7 +206,7 @@ fn paths_reach_the_profile_only_as_parameters() {
             .cloned()
             .chain([SnapshotRegion {
                 root: raw.clone(),
-                access: ReadWrite,
+                access: Some(ReadWrite),
                 identity: None,
             }])
             .collect(),
@@ -514,6 +514,25 @@ fn a_launch_profile_adds_only_the_reviewed_base_rules_around_the_regions() {
                             || targets.ends_with(" (literal \"/dev/tty\"))"),
                         "a write beyond the null devices and /dev/tty: {rule}"
                     );
+                } else if *operation == "mach-lookup" {
+                    let names: Vec<&str> = rule
+                        .split("(global-name \"")
+                        .skip(1)
+                        .map(|name| name.split('"').next().unwrap())
+                        .collect();
+                    assert_eq!(
+                        names,
+                        [
+                            "com.apple.system.opendirectoryd.libinfo",
+                            "com.apple.system.opendirectoryd.membership"
+                        ],
+                        "an unreviewed Mach service: {rule}"
+                    );
+                    assert_eq!(
+                        rule.matches('(').count(),
+                        names.len(),
+                        "a Mach rule beyond exact global names: {rule}"
+                    );
                 } else if *operation == "file-ioctl" {
                     assert!(
                         targets.ends_with(" (literal \"/dev/tty\"))")
@@ -568,4 +587,39 @@ fn protected_paths_are_denied_writes_after_every_region() {
         SeatbeltProfile::compile_launch_protecting(&snapshot, &[PathBuf::from("home/link")]),
         Err(SandboxError::InvalidSpec { .. })
     ));
+}
+
+// Given: a read-only prefix, an excluded directory inside it, and a read-write region declared
+// later inside the excluded one / When: compiled / Then: the excluded directory can be neither read
+// nor written, the prefix around it stays read-only, and the later region wins below its root, as
+// the file-tool check of the same snapshot says.
+#[test]
+fn an_excluded_region_grants_nothing_and_a_later_region_still_wins() {
+    let region = |root: &str, access| SnapshotRegion {
+        root: root.into(),
+        access,
+        identity: None,
+    };
+    let snapshot = BoundarySnapshot::from_regions(vec![
+        region("/opt/brew", Some(ReadOnly)),
+        region("/opt/brew/var", None),
+        region("/opt/brew/var/project", Some(ReadWrite)),
+    ]);
+    let profile = SeatbeltProfile::compile(&snapshot).unwrap();
+    let table = [
+        ("/opt/brew/bin", Expect::ReadOnly),
+        ("/opt/brew/variant", Expect::ReadOnly),
+        ("/opt/brew/var", Expect::None),
+        ("/opt/brew/var/db/secret", Expect::None),
+        ("/opt/brew/var/project/file", Expect::ReadWrite),
+    ];
+    assert_access(&profile, &table);
+    for (path, expected) in table {
+        let tool = match snapshot.access(Path::new(path)) {
+            None => Expect::None,
+            Some(ReadOnly) => Expect::ReadOnly,
+            Some(ReadWrite) => Expect::ReadWrite,
+        };
+        assert_eq!(tool, expected, "{path}");
+    }
 }

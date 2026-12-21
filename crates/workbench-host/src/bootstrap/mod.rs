@@ -637,6 +637,18 @@ impl BootstrappedHost {
         let credentials =
             tokio::task::spawn_blocking(move || sandbox::credential::open_default(credential_dir))
                 .await??;
+        tracing::info!(
+            sandbox = %sandbox::platform::description(),
+            "tool sandbox backend"
+        );
+        // The Homebrew opt-out narrows the system regions of every boundary this process builds,
+        // so it is applied before the first one is built (ADR 0052, owner decision 3).
+        if !sandbox::set_homebrew_regions(config.sandbox.macos.homebrew) {
+            tracing::warn!(
+                "sandbox.macos.homebrew differs from the system regions this process already \
+                 chose; the change applies after the core restarts"
+            );
+        }
         let mcp = match mcp {
             Some(mcp) => mcp,
             None => host_services::mcp(&options.config_dir, spawn_ledger.clone()).await?,

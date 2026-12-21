@@ -18,7 +18,8 @@ use crate::SandboxError;
 pub struct SnapshotRegion {
     /// The canonical root, validated when the snapshot was taken.
     pub root: PathBuf,
-    pub access: PathAccess,
+    /// `None` for an excluded region, which grants nothing below `root`.
+    pub access: Option<PathAccess>,
     /// Set for a thread read-only directory; opening below it verifies it again.
     pub identity: Option<RegionIdentity>,
 }
@@ -42,7 +43,7 @@ impl BoundarySnapshot {
             .iter()
             .rev()
             .find(|region| path.starts_with(&region.root))
-            .map(|region| region.access)
+            .and_then(|region| region.access)
     }
 
     /// Required roots (the project root, the scratch, read-write regions) that did not resolve.
@@ -90,7 +91,7 @@ impl BoundarySnapshot {
             match resolve_root(&mount.host, mount.identity, mount.fixed_root) {
                 Some(root) => snapshot.regions.push(SnapshotRegion {
                     root,
-                    access: mount.access,
+                    access: (!mount.excluded).then_some(mount.access),
                     identity: mount.identity,
                 }),
                 None if mount.optional

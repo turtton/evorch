@@ -40,7 +40,7 @@ pub use approval::{ApprovalGate, ApprovalOutcome};
 
 pub use boundary::{
     AllowedRegions, BoundaryRegion, BoundarySnapshot, LivePaths, PathAccess, RegionIdentity,
-    SandboxBoundary, SnapshotRegion, ThreadReadDirectory,
+    SandboxBoundary, SnapshotRegion, ThreadReadDirectory, set_homebrew_regions,
 };
 pub use bwrap::BwrapSandbox;
 pub use composition::production_sandbox;

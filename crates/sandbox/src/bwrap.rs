@@ -148,6 +148,16 @@ impl BwrapSandbox {
         let boundary = &self.config.boundary;
         let mut emitted = Vec::<&BoundaryMount>::new();
         for mount in mounts {
+            // An excluded region (the macOS Homebrew `var/`; Linux builds none)
+            // is covered by an empty tmpfs, so nothing of the host shows there
+            // and a later mount still binds on top of it.
+            if mount.excluded {
+                args.extend([
+                    "--tmpfs".to_owned(),
+                    mount.sandbox.to_string_lossy().into_owned(),
+                ]);
+                continue;
+            }
             let restricts = mount.access == PathAccess::ReadOnly
                 && emitted.iter().any(|earlier| {
                     earlier.access == PathAccess::ReadWrite
@@ -823,7 +833,11 @@ mod tests {
                 && m[1] == text(&scratch)
                 && m[2] == text(&sandbox.scratch))
         );
-        assert!(!argv.iter().any(|arg| arg == "--tmpfs"));
+        assert!(
+            !argv
+                .windows(2)
+                .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/tmp")
+        );
         assert!(!argv.iter().any(|arg| matches!(
             arg.as_str(),
             "--bind" | "--ro-bind" | "--bind-try" | "--ro-bind-try"
@@ -1102,7 +1116,7 @@ mod tests {
             .boundary()
             .regions()
             .into_iter()
-            .filter_map(|region| Some((region.path.canonicalize().ok()?, region.access)))
+            .filter_map(|region| Some((region.path.canonicalize().ok()?, region.access?)))
             .collect();
         let sandbox = BwrapSandbox {
             program: PathBuf::from("bwrap"),
@@ -1175,7 +1189,10 @@ mod tests {
             config,
         };
         let wrapped = sandbox.wrap(spec(None)).unwrap();
-        assert!(path.join("home/.cargo").is_dir());
+        assert_eq!(
+            path.join("home/.cargo").is_dir(),
+            !cfg!(target_os = "macos")
+        );
         let host = text(&path);
         let mounted = mounts(&wrapped.args, &wrapped.fds);
         let position = |flag: &str, source: &str, destination: &str| {
@@ -1352,6 +1369,7 @@ mod tests {
         let regions = boundary
             .regions()
             .into_iter()
+            .filter(|region| region.access.is_some())
             .filter_map(|region| region.path.canonicalize().ok())
             .map(|path| text(&path))
             .collect::<Vec<_>>();
@@ -1420,6 +1438,7 @@ mod tests {
             identity: None,
             anchor: None,
             fixed_root: true,
+            excluded: false,
         }
     }
 

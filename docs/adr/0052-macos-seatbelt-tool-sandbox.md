@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-20). Nothing is implemented yet. It follows up
+Accepted (2026-12-20). Steps 1 to 7 and 8a are implemented; production on macOS turns on with step
+8b. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
@@ -324,6 +325,54 @@ never lends that region's access to the new name.
    handled there. The plan's fallback (allocate the PTY before the profile is compiled and pass its
    device as a parameter, changing the order in `shell.rs`) was not needed (step 6).
 
+As built (step 8a):
+
+- **Mach allowlist.** Measured with the shell, git, Cargo, the compilers, Python, Perl, `make`,
+  `sqlite3`, `ssh`, `tar`, `zip` and Node under the profile, the only failures were user and group
+  names (`whoami` printed the uid, Python's `pwd` raised). The allowlist is exactly
+  `com.apple.system.opendirectoryd.libinfo` and `com.apple.system.opendirectoryd.membership`, in
+  the base rules; the reviewed-rules test refuses any other name or filter. Logging, notifications
+  and preferences (`cfprefsd`) are not needed by those tools and stay denied: `defaults` and other
+  CoreFoundation tools fall back to reading their files, and log messages are dropped. `ps` and `top`
+  (setuid) do not run under the profile, which matches the hidden process table. Tests: user and
+  group names resolve as on the host; a password item of a keychain file in the workspace (so the
+  file itself is readable) is read by the host and not by the sandboxed command, because both need
+  `com.apple.SecurityServer`; `lsappinfo` reaches Launch Services from the host and not from the
+  sandbox. Apple Events and the pasteboard have no rule and no separate test.
+- **Inherited ports.** The launcher sets every task exception port to null and registers no ports
+  (`task_set_exception_ports`, `mach_ports_register`) before it reports ready, and refuses to
+  continue if either call fails; the target inherits that state. The test installs an exception port
+  and a registered port in the owner and has a probe report what it holds: a child started directly
+  (the positive control) holds both, the target started through the launcher neither.
+- **`xcrun` cache.** The `xcrun` shims (`make`, `python3`, `cc`) cache into the host's per-user
+  temporary directory, which the profile does not let them write, and printed an error on every run.
+  The wrap sets `xcrun_db` to a file in the scratch unless the command sets it.
+- **Homebrew regions.** The prefix is the architecture's prefix when it is a real directory holding
+  `bin/brew`, so an Intel `/usr/local` without Homebrew grants nothing. The excluded region is a
+  region whose access is `None`: `BoundaryRegion`, `SnapshotRegion` and the file tools' resolved
+  regions carry `Option<PathAccess>`, so every consumer treats it as outside the boundary, the
+  compiler emits `deny file-read*` and `deny file-write*` for it, and it takes part in the last-wins
+  order like any region. bubblewrap covers an excluded region with an empty tmpfs (Linux builds
+  none; its unit tests run on macOS too).
+  `sandbox.macos.homebrew` is applied once per process, before the first boundary, through
+  `sandbox::set_homebrew_regions`, because the system regions are resolved once per process; a
+  changed value applies after the core restarts, and the core logs that. Tests: the compiler's
+  effective access and the file-tool selection for a later region inside the excluded one, prefix
+  detection, and real profiles on the host's Homebrew (a Homebrew tool runs, nothing under the
+  prefix can be written, `var/` cannot be listed, and with the opt-out the prefix cannot be listed).
+- **Wording.** `sandbox::platform::description()` names the backend and its level, and the core
+  logs it at startup (`tool sandbox backend`); until step 8b it says that the `seatbelt (reduced
+  guarantees)` backend is not enabled. The status field of the protocol comes with the GUI label in
+  step 8b. `docs/config/evorch-core.md` has the macOS section with the gaps and the root listing.
+- **Folded in from the step 7 review.** The scratch layout no longer precreates `.cargo` in the
+  private HOME on macOS, so an explicit `~/.cargo` allowed directory is linked in its place (tested
+  across two wraps); Cargo creates its home itself when nothing is declared. Noted, not changed: two
+  processes that reserve a generation of one scratch name in the same minute before either creates
+  it get the same path. A preview reservation runs no command, and two owners of one scratch at once
+  are excluded by the parent's lease, so this needs two concurrent owners. A project root or allowed
+  directory inside the excluded `var/` keeps its own access, but `getcwd` through `var/` itself fails,
+  because the exclusion also takes the metadata of `var/` away.
+
 ### Loopback (owner decision)
 
 Linux allows loopback in every mode, but in the isolated sandbox it is private (see
@@ -372,27 +421,25 @@ without review.
 - HOME mirrors of allowed directories and the automatic cache aliases become symbolic links under the
   private HOME that point at the host paths. A link grants nothing, because the target's own rule
   decides.
-- Links are changed only while no tracked sandboxed command of that scratch is running:
+- Links are put in place at every wrap, also while earlier commands of the scratch run (the plan
+  first waited for a wrap with no running command; see "As built (step 7)" below):
   - The host opens each parent from the scratch root one component at a time with
     `O_NOFOLLOW | O_DIRECTORY`. `symlinkat` and `unlinkat` act on the last component without following
     it. An existing entry that is not the expected link is an error, and nothing is changed through it.
   - Every profile denies writes to each link path and to its ancestors below HOME as literal paths (the
     entries themselves, not what is inside them), so a command cannot move, delete or replace a link
     or its parents, nor leave one replaced for the next change, and can still create files next to them.
-  - When a declaration changes while commands run, the change of links waits for the next wrap with no
-    running command. Until then a newly allowed directory is reachable at its host path (its rule
-    applies at once), only its HOME alias is missing; a link left for a withdrawn directory grants
-    nothing, because the target's rule is gone.
-  - An escaped descendant (gap 2) is not tracked, so it may still run during a change, and its older
-    profile may not protect the parents of a new link. The design does not rely on its absence. A link
+  - When a declaration changes while commands run, the next wrap puts the new links in place. A
+    link left for a withdrawn directory grants nothing, because the target's rule is gone.
+  - A running command, tracked or an escaped descendant (gap 2), may run during a change, and its
+    older profile may not protect the parents of a new link. The design does not rely on its absence. A link
     grants nothing by construction, every host operation goes through descriptors opened without
     following links, and such a process can only move directories within the writable regions of its
     own run. So the worst case is a link created, or an entry the host checked as its own link and that
     was replaced just before removal, in a writable region the process could already change itself.
     Nothing outside those regions is touched, and no access is granted.
-  - Tests build the interference with barriers: a parent renamed, replaced by a symlink or pre-created
-    as a file before a change, a declaration change while a command runs, and an untracked process
-    renaming a parent during a change.
+  - Tests build the interference with a hook after each directory the walk opens: a parent renamed
+    during the walk, a parent replaced by a link, and a file in a parent's or a link's place.
 - Layouts that need an overlay, where a subtree of one alias has a different source (an explicit mirror
   inside a cache alias, overlapping mirrors), cannot be expressed with one link. They are rejected
   before launch with an error naming the conflict, and listed as a compatibility gap.
@@ -437,8 +484,8 @@ As built (step 7):
   commits; Cargo builds and tests a crate, whether it is a rustup proxy (settings and toolchains through
   the private HOME's links) or a devShell's Cargo in `/nix/store`; the Command Line Tools driver
   `/usr/bin/cc` (an `xcrun` shim) compiles, links and runs a program. On the hosted runner Cargo is a
-  Homebrew rustup, so the workload boundary declares `/opt/homebrew` as a read-only allowed directory
-  until step 8 adds the Homebrew regions. Two findings from the runner, where Xcode is selected with
+  Homebrew rustup, reached through the Homebrew region of step 8a (until then the workload boundary
+  declared `/opt/homebrew` as a read-only allowed directory). Two findings from the runner, where Xcode is selected with
   `xcode-select -s`: `xcrun` reads the link `/private/var/select/developer_dir`, and the bundle's
   tools read the accepted license version from `/Library/Preferences/com.apple.dt.Xcode.plist`; the
   base rules now allow both literal paths. Also, an Xcode bundle's tools read `Contents/Info.plist` and the frameworks next to
@@ -709,11 +756,15 @@ unavailable until step 8.
    (see Escaped descendants) with its escaped-descendant test. This must exist before step 8.
 4a. **macOS CI job** (owner decision): the hosted macOS runner job, added together with step 4 so that
    every later step runs on it.
-8. **Enable production on macOS**: the shared suite's isolated assertions, browser upload staging, the
-   exact Mach allowlist with the launcher's reset of exception and registered ports and its test, the
-   Homebrew regions and their opt-out, and the user-facing wording of the
-   weaker level (documentation, GUI label, core status). `with_network_access()` still fails
-   closed on macOS, so a network escalation is refused.
+8. **Enable production on macOS**, in two PRs (owner decision when step 8 started):
+   - **8a**, with production still disabled: the exact Mach allowlist with the launcher's reset of
+     exception and registered ports and its test, the Homebrew regions and their opt-out, the user
+     documentation, and the backend's wording in the core's startup log.
+   - **8b**: the shared suite's isolated assertions, browser upload staging, the GUI label and the
+     core status (a protocol field), and the platform function returning Seatbelt on macOS, so that
+     production turns on together with the shared suites that guard it.
+
+   `with_network_access()` still fails closed on macOS, so a network escalation is refused.
 9. **Network variant**: the network-variant assertions of the shared suite (for example the second
    half of `credentials_are_isolated`, split from the isolated half), and the Unix-socket, DNS and IPC
    tests, after the filesystem boundary is proven.

@@ -264,6 +264,9 @@
       "default": {
         "escalate_to_user_on_deny": false,
         "escalation_approval": "auto",
+        "macos": {
+          "homebrew": true
+        },
         "web_tools_enabled": true
       }
     },
@@ -2882,8 +2885,27 @@
           "$ref": "#/$defs/EscalationApproval",
           "default": "auto"
         },
+        "macos": {
+          "description": "Settings of the macOS tool sandbox (Seatbelt); other platforms ignore them.",
+          "$ref": "#/$defs/SandboxMacosConfig",
+          "default": {
+            "homebrew": true
+          }
+        },
         "web_tools_enabled": {
           "description": "Enables Web tools exposed by a role; each call still follows its tool policy.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SandboxMacosConfig": {
+      "description": "Settings of the macOS tool sandbox (Seatbelt, ADR 0052).",
+      "type": "object",
+      "properties": {
+        "homebrew": {
+          "description": "Lets sandboxed commands and file tools read and run what Homebrew installed (its prefix,\nwithout `var/`). `false` removes the prefix; declare the parts you need as allowed\ndirectories instead. Read when the core starts.",
           "type": "boolean",
           "default": true
         }

@@ -58,6 +58,7 @@ impl SeatbeltProfile {
         let roots: BTreeSet<&Path> = effective.iter().map(|r| r.root.as_path()).collect();
         let ancestors: BTreeSet<&Path> = effective
             .iter()
+            .filter(|region| region.access.is_some())
             .flat_map(|region| region.root.ancestors().skip(1))
             .filter(|ancestor| !roots.contains(ancestor))
             .collect();
@@ -72,12 +73,13 @@ impl SeatbeltProfile {
         }
         for region in effective {
             let name = params.name(&region.root);
-            let write = match region.access {
-                PathAccess::ReadWrite => "allow",
-                PathAccess::ReadOnly => "deny",
+            let (read, write) = match region.access {
+                Some(PathAccess::ReadWrite) => ("allow", "allow"),
+                Some(PathAccess::ReadOnly) => ("allow", "deny"),
+                None => ("deny", "deny"),
             };
             source.push_str(&format!(
-                "(allow file-read* (subpath (param \"{name}\")))\n\
+                "({read} file-read* (subpath (param \"{name}\")))\n\
                  ({write} file-write* (subpath (param \"{name}\")))\n"
             ));
         }

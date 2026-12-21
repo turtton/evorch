@@ -195,7 +195,7 @@ mod tests {
             for access in [PathAccess::ReadOnly, PathAccess::ReadWrite] {
                 let regions = [BoundaryRegion {
                     path: path.clone(),
-                    access,
+                    access: Some(access),
                     identity: None,
                     fixed_root: false,
                 }];

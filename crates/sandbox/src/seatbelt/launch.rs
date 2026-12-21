@@ -29,6 +29,8 @@ const PROBE_TARGET: &str = "/usr/bin/true";
 
 const OUTPUT_DIR_ENV: &str = "EVORCH_OUTPUT_DIR";
 
+const XCRUN_CACHE_ENV: &str = "xcrun_db";
+
 /// A probed Seatbelt sandbox for pipe (non-PTY) launches.
 #[derive(Debug, Clone)]
 pub struct SeatbeltSandbox {
@@ -147,7 +149,7 @@ impl SeatbeltSandbox {
             snapshot
                 .regions()
                 .iter()
-                .filter(|region| region.access == PathAccess::ReadWrite)
+                .filter(|region| region.access == Some(PathAccess::ReadWrite))
                 .map(|region| region.root.as_path()),
         )
         .map_err(|error| SandboxError::Unavailable {
@@ -176,6 +178,12 @@ impl SeatbeltSandbox {
         ]);
         // The host's tool output root is not writable, so an evorch started
         // inside the sandbox stores its outputs in the scratch, as with bwrap.
+        // The `xcrun` shims (`make`, `python3`, `cc`) otherwise cache into the
+        // host's per-user temporary directory, which is not writable, and
+        // print an error on every run.
+        if !env.iter().any(|(key, _)| key == XCRUN_CACHE_ENV) {
+            env.push((XCRUN_CACHE_ENV.to_owned(), format!("{scratch}/xcrun_db")));
+        }
         if !env.iter().any(|(key, _)| key == OUTPUT_DIR_ENV) {
             env.push((OUTPUT_DIR_ENV.to_owned(), scratch));
         }
@@ -240,7 +248,7 @@ fn probe_snapshot() -> BoundarySnapshot {
             .into_iter()
             .map(|root| SnapshotRegion {
                 root,
-                access: PathAccess::ReadOnly,
+                access: Some(PathAccess::ReadOnly),
                 identity: None,
             })
             .collect(),

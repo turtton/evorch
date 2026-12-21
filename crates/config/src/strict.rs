@@ -214,7 +214,9 @@ const SANDBOX_KEYS: &[&str] = &[
     "escalation_approval",
     "escalate_to_user_on_deny",
     "auto_review_prompt",
+    "macos",
 ];
+const SANDBOX_MACOS_KEYS: &[&str] = &["homebrew"];
 const COMMENT_CHECKER_KEYS: &[&str] = &["enabled", "binary", "timeout_ms", "prompt"];
 const TOOLS_KEYS: &[&str] = &["browser", "run_js"];
 const BROWSER_TOOLS_KEYS: &[&str] = &[
@@ -386,6 +388,11 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
         && let Some(browser) = tools.get("browser").and_then(toml::Value::as_table)
     {
         check_keys(browser, "tools.browser", BROWSER_TOOLS_KEYS)?;
+    }
+    if let Some(sandbox) = root.get("sandbox").and_then(toml::Value::as_table)
+        && let Some(macos) = sandbox.get("macos").and_then(toml::Value::as_table)
+    {
+        check_keys(macos, "sandbox.macos", SANDBOX_MACOS_KEYS)?;
     }
     if let Some(tools) = root.get("tools").and_then(toml::Value::as_table)
         && let Some(run_js) = tools.get("run_js").and_then(toml::Value::as_table)
@@ -635,6 +642,14 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
         .and_then(toml::Value::as_table_mut)
     {
         retain_known(browser, "tools.browser", BROWSER_TOOLS_KEYS, &mut ignored);
+    }
+    if let Some(macos) = root
+        .get_mut("sandbox")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|sandbox| sandbox.get_mut("macos"))
+        .and_then(toml::Value::as_table_mut)
+    {
+        retain_known(macos, "sandbox.macos", SANDBOX_MACOS_KEYS, &mut ignored);
     }
     if let Some(run_js) = root
         .get_mut("tools")

@@ -28,6 +28,10 @@ use tempfile::TempDir;
 
 #[path = "seatbelt/home.rs"]
 mod home;
+#[path = "seatbelt/homebrew.rs"]
+mod homebrew;
+#[path = "seatbelt/mach.rs"]
+mod mach;
 #[path = "seatbelt/workloads.rs"]
 mod workloads;
 

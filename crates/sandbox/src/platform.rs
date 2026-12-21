@@ -11,6 +11,22 @@ use std::sync::Arc;
 
 use crate::{config::SandboxConfig, error::SandboxError, exec::Sandbox};
 
+/// The wording for the Seatbelt backend wherever it is named: its guarantee
+/// level is explicitly weaker than the Linux sandbox (ADR 0052).
+pub const SEATBELT_LEVEL: &str = "seatbelt (reduced guarantees)";
+
+/// This platform's tool sandbox backend and its guarantee level, as the
+/// core's startup log names it.
+pub fn description() -> String {
+    if cfg!(target_os = "linux") {
+        "bubblewrap".to_owned()
+    } else if cfg!(target_os = "macos") {
+        format!("unavailable; the {SEATBELT_LEVEL} backend is not enabled yet")
+    } else {
+        "unavailable".to_owned()
+    }
+}
+
 /// Detect this platform's backend for `config`, probing it without a spawn ledger.
 pub fn detect(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
     #[cfg(target_os = "linux")]
@@ -53,6 +69,22 @@ fn unsupported() -> SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: this platform / When: its backend is described / Then: Linux names bubblewrap, and
+    // macOS names Seatbelt with its reduced guarantee level and says it is not enabled.
+    #[test]
+    fn the_description_names_the_backend_and_its_level() {
+        let description = description();
+        if cfg!(target_os = "linux") {
+            assert_eq!(description, "bubblewrap");
+        } else if cfg!(target_os = "macos") {
+            assert!(
+                description.contains("seatbelt (reduced guarantees)"),
+                "{description}"
+            );
+            assert!(description.starts_with("unavailable"), "{description}");
+        }
+    }
 
     // Given: a closed ledger fence and a recording bwrap first on PATH / When: the platform backend
     // is detected with that ledger / Then: detection fails and no bwrap ran, so the probe went

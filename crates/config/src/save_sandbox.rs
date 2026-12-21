@@ -30,6 +30,10 @@ pub(crate) fn save_sandbox_in_scope(
     {
         section.insert("auto_review_prompt", prompt.clone());
     }
+    // The macOS settings are edited by hand as well.
+    if let Some(macos) = doc.get("sandbox").and_then(|item| item.get("macos")) {
+        section.insert("macos", macos.clone());
+    }
     section.insert(
         "web_tools_enabled",
         toml_edit::value(sandbox.web_tools_enabled),

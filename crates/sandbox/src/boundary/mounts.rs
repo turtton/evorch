@@ -21,6 +21,9 @@ pub(crate) struct BoundaryMount {
     /// `host` is the real path found when the plan was made (or the source that
     /// was missing then): it is used verbatim and never resolved again.
     pub fixed_root: bool,
+    /// An excluded region: it grants nothing below `host`, and a later region
+    /// still wins over it.
+    pub excluded: bool,
 }
 
 impl BoundaryMount {
@@ -36,6 +39,7 @@ impl BoundaryMount {
             identity: None,
             anchor: None,
             fixed_root: false,
+            excluded: false,
         }
     }
 
@@ -206,6 +210,11 @@ impl SandboxBoundary {
                 ..BoundaryMount::direct(p, ReadOnly, true)
             })
             .collect();
+        mounts.extend(self.excluded.iter().map(|p| BoundaryMount {
+            fixed_root: self.system_fixed,
+            excluded: true,
+            ..BoundaryMount::direct(p, ReadOnly, true)
+        }));
         if let Some(scratch) = scratch {
             mounts.push(BoundaryMount {
                 home_alias: false,

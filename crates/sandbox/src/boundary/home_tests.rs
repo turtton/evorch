@@ -453,12 +453,16 @@ fn scratch_only_writes_leaves_the_scratch_as_the_only_writable_mount() {
     allowed.set(vec![outside.clone(), home.join("scratch")]);
     assert!(only_scratch(writable(&boundary)));
     for region in boundary.regions() {
+        if region.access.is_none() {
+            assert!(boundary.excluded.contains(&region.path));
+            continue;
+        }
         let expected = if region.path == scratch {
             PathAccess::ReadWrite
         } else {
             PathAccess::ReadOnly
         };
-        assert_eq!(region.access, expected, "{}", region.path.display());
+        assert_eq!(region.access, Some(expected), "{}", region.path.display());
     }
     assert_eq!(
         boundary.access(&scratch.join("file")),
