@@ -150,11 +150,15 @@ fn exclusive_lock_is_free(path: &Path) -> bool {
         .env(PROBE_DB, path)
         .output()
         .unwrap();
+    assert!(output.status.success(), "lock probe failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     // The harness prints "test <name> ... " before the first line.
-    match stdout.split_once("ACK ").map(|(_, rest)| rest.trim_start()) {
-        Some(rest) if rest.starts_with("free") => true,
-        Some(rest) if rest.starts_with("busy") => false,
+    match stdout
+        .split_once("ACK ")
+        .and_then(|(_, rest)| rest.lines().next())
+    {
+        Some("free") => true,
+        Some("busy") => false,
         _ => panic!("probe gave no answer: {stdout}"),
     }
 }
@@ -169,8 +173,15 @@ fn lock_probe_child() {
         .write(true)
         .open(path)
         .unwrap();
+    #[cfg(unix)]
     let free =
         rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok();
+    #[cfg(windows)]
+    let free = match file.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(std::fs::TryLockError::Error(error)) => panic!("exclusive lock probe: {error}"),
+    };
     println!("ACK {}", if free { "free" } else { "busy" });
 }
 
@@ -192,10 +203,16 @@ fn inspecting_leaves_the_locks_other_connections_hold_in_this_process_alone() {
     drop(inspected);
     assert!(!exclusive_lock_is_free(&path), "inspection released a lock");
 
-    // Control: closing a descriptor of our own is what would have released it.
+    // POSIX locks belong to the process. Windows byte-range locks stay
+    // with the original handle when an unrelated handle is closed.
     drop(std::fs::File::open(&path).unwrap());
+    #[cfg(unix)]
     assert!(exclusive_lock_is_free(&path));
+    #[cfg(windows)]
+    assert!(!exclusive_lock_is_free(&path));
     drop(reading);
+    drop(writer);
+    assert!(exclusive_lock_is_free(&path));
 }
 
 #[test]
