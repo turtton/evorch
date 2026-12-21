@@ -649,6 +649,15 @@ for diagnosis and use a new output directory.
   them. The command must fit on one line of 8,191 UTF-16 units. You may
   pipe this command's output to the filters below. Replay and benchmark
   verification do not accept this form.
+* Use `argv` after a pipe to send input to another project executable.
+  For example, `type rows.csv | argv ["./parse.exe"] | argv ["./report.exe"]`
+  connects three processes. Core checks every executable in one private
+  copy before starting the first process. You can use the same executable
+  more than once. The limit is four stages including filters.
+  When a project program follows a pipe, the full project stays read-only
+  for all stages. Write temporary files under `EVORCH_SCRATCH`.
+  These pipelines require ordinary pipes and cannot start with a search
+  or include Git queries or registered tools.
 * To run a local, self-contained Windows tool, choose its EXE and the
   DLLs it needs. Verify their origin first. From the archive root, use
   PowerShell 7 to register a fresh alias in the directory containing Core.

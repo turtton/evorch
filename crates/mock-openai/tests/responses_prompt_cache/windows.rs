@@ -283,6 +283,11 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("git show :2:./main.rs"));
         assert!(description(name).contains("git log -5 --oneline"));
         assert!(description(name).contains(r#"argv ["./tool.exe","a&b"]"#));
+        assert!(
+            description(name)
+                .contains(r#"type rows.csv | argv ["./parse.exe"] | argv ["./report.exe"]"#)
+        );
+        assert!(description(name).contains("read-only project copy for every stage"));
         assert!(description(name).contains("With the desktop package aliases installed"));
         assert!(!description(name).contains("@jq"));
         assert!(!description(name).contains("@python"));

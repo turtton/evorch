@@ -16,6 +16,9 @@ pub(super) struct Roots {
     pub scratch: (u64, u64),
 }
 
+/// The same positions as the primary processes in the supervised Job.
+pub(super) type ImageSlots<T> = [Option<T>; crate::job::JobSession::MAX_PIPELINE_STAGES];
+
 pub(super) struct Stage {
     pub workspace: PathBuf,
     pub cwd: PathBuf,
@@ -24,8 +27,8 @@ pub(super) struct Stage {
     pub package: Package,
     pub cpu: Option<crate::job::CpuQuota>,
     pub cargo_offline: bool,
-    /// Identity of the one explicitly selected executable copy, if any.
-    pub selected_image: Option<(u64, u64)>,
+    /// Capture the creation identity for each selected project executable.
+    pub selected_images: ImageSlots<(u64, u64)>,
     /// Retain the exact imported directory, which may be nested beside loader images.
     pub(super) edits: Option<(super::snapshot::Manifest, File)>,
     pub(super) snapshot: File,
@@ -76,7 +79,7 @@ impl Stage {
             snapshot: work,
             cpu: None,
             cargo_offline: false,
-            selected_image: None,
+            selected_images: ImageSlots::default(),
             edits: None,
             _pins: pins,
         })

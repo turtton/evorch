@@ -28,6 +28,7 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
         for command in [
             r".\input.exe",
             r#"type input.txt | argv ["@read"]"#,
+            r#"type input.txt | sort | argv ["./input.exe"]"#,
             "git diff",
             "git diff --cached",
             "git diff --staged",

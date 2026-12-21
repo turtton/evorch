@@ -1,7 +1,7 @@
 //! A bounded, privately staged snapshot of one previously selected project root.
 //! The source handles stay pinned through the membership check. The child
 //! sees only new objects with the stage ACL and no source handles.
-use super::stage::Stage;
+use super::stage::{ImageSlots, Stage};
 use crate::{denied, identity, open_private, relative};
 use std::{
     ffi::OsString,
@@ -38,7 +38,7 @@ pub(super) type Inventory = std::collections::BTreeMap<PathBuf, Option<[u8; 32]>
 pub(super) struct Layout<'a> {
     pub expected: Option<&'a Inventory>,
     pub cwd: &'a Path,
-    pub image: Option<&'a Path>,
+    pub images: ImageSlots<&'a Path>,
     pub edit_data: bool,
     pub data_only: bool,
     pub create: Option<&'a Path>,
@@ -94,7 +94,7 @@ impl Project {
             expected,
             Layout {
                 cwd,
-                image: None,
+                images: ImageSlots::default(),
                 expected: None,
                 edit_data: false,
                 data_only: false,
@@ -120,17 +120,25 @@ impl Project {
     ) -> io::Result<Self> {
         check()?;
         let ceiling = Limits::default();
+        let consumer = layout.images[1..].iter().any(Option::is_some);
+        let has_images = layout.images[0].is_some() || consumer;
         if limits.depth > ceiling.depth
             || limits.entries > ceiling.entries
             || limits.bytes > ceiling.bytes
             || (layout.data_only && (!layout.nested || layout.edit_data))
-            || layout.expected.is_some() && (!layout.data_only || layout.image.is_none())
-            || !matches!(layout.scope, Scope::Full) && (layout.edit_data || layout.image.is_some())
+            || layout.expected.is_some() && (!layout.data_only || layout.images[0].is_none())
+            || layout.data_only && has_images && layout.expected.is_none()
+            || consumer
+                && (!layout.nested
+                    || layout.edit_data
+                    || layout.data_only
+                    || layout.create.is_some())
+            || !matches!(layout.scope, Scope::Full) && (layout.edit_data || has_images)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let linked = layout.linked;
-        if linked.is_some() && (!layout.nested || layout.edit_data || layout.image.is_some()) {
+        if linked.is_some() && (!layout.nested || layout.edit_data || has_images) {
             return Err(denied());
         }
         let root_scope = linked.map(|link| Scope::Linked {
@@ -150,7 +158,11 @@ impl Project {
                 // A separate read-only subtree keeps imported project
                 // files out of the worker's loader directory.
                 let nested;
-                let selection = layout.image.map(|name| layout.cwd.join(name));
+                let selection = has_images.then(|| {
+                    layout
+                        .images
+                        .map(|image| image.map(|name| layout.cwd.join(name)))
+                });
                 let (destination, depth) = if layout.nested {
                     nested = objects.create(&stage.snapshot, Path::new("source"), true)?;
                     stage.cwd.push("source");
@@ -164,7 +176,7 @@ impl Project {
                         let mut import = Import {
                             remaining: limits,
                             buffer: vec![0u8; 64 * 1024],
-                            selected: None,
+                            selected: ImageSlots::default(),
                             objects,
                             files,
                             expected: layout.expected,
@@ -181,7 +193,9 @@ impl Project {
                             source_dir,
                             destination,
                             depth,
-                            selection.as_deref(),
+                            selection
+                                .as_ref()
+                                .map(|paths| paths.each_ref().map(Option::as_deref)),
                             scope,
                             check,
                         )?;
@@ -199,9 +213,12 @@ impl Project {
                         {
                             return Err(denied());
                         }
-                        if selection.is_some() {
-                            stage.selected_image = Some(import.selected.ok_or_else(denied)?);
+                        if layout.images.map(|path| path.is_some())
+                            != import.selected.map(|id| id.is_some())
+                        {
+                            return Err(denied());
                         }
+                        stage.selected_images = import.selected;
                         if let Some(manifest) = import.edits {
                             stage.edits = Some((manifest, destination.try_clone()?));
                         }
@@ -387,7 +404,7 @@ struct Import<'a> {
     create: Option<PathBuf>,
     remaining: Limits,
     buffer: Vec<u8>,
-    selected: Option<Object>,
+    selected: ImageSlots<Object>,
 }
 
 impl Import<'_> {
@@ -396,7 +413,7 @@ impl Import<'_> {
         source: &File,
         destination: &File,
         depth: usize,
-        selected: Option<&Path>,
+        selected: Option<ImageSlots<&Path>>,
         scope: &Scope<'_>,
         check: Check<'_>,
     ) -> io::Result<Vec<Item>> {
@@ -416,7 +433,12 @@ impl Import<'_> {
             // Only follow the exact enumerated spelling, never a Win32 short
             // name or case alias. Remember the *copy* while its creation
             // handle is still open. A later name lookup cannot select a peer.
-            let tail = selected.and_then(|path| path.strip_prefix(&name).ok());
+            // Stop comparing selectors when the subtree cannot contain a
+            // requested image. Repeated stages share one copy, not a walk.
+            let tail = selected.and_then(|paths| {
+                let next = paths.map(|p| p.and_then(|path| path.strip_prefix(&name).ok()));
+                next.iter().any(Option::is_some).then_some(next)
+            });
             let mut handle = relative::open_source(source, path)?;
             let meta = handle.metadata()?;
             if scope.requires_directory(&name) && !meta.is_dir() {
@@ -510,8 +532,13 @@ impl Import<'_> {
                         )?;
                     }
                 }
-                if tail.is_some_and(|rest| rest.as_os_str().is_empty()) {
-                    self.selected = Some(identity(&out)?);
+                if let Some(paths) = tail {
+                    let id = identity(&out)?;
+                    for (slot, rest) in self.selected.iter_mut().zip(paths) {
+                        if rest.is_some_and(|path| path.as_os_str().is_empty()) {
+                            *slot = Some(id);
+                        }
+                    }
                 }
                 None
             } else {

@@ -131,7 +131,7 @@ impl Verifier {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Image> {
         let source = relative::open_file(&stage.snapshot, &Path::new("source").join(&self.image))?;
-        if Some(identity(&source)?) != stage.selected_image {
+        if Some(identity(&source)?) != stage.selected_images[0] {
             return Err(denied());
         }
         Image::install(

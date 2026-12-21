@@ -133,22 +133,26 @@ impl Invocation {
             }
             let next = suffix.strip_prefix('|').ok_or_else(invalid)?;
             let (consumer, rest) = Command::stage(next, allow_argv, true)?;
-            // A project executable needs a different snapshot grant.
-            // Never make executable project files visible to an alias.
-            if matches!(consumer.0, Kind::Portable { .. })
-                && matches!(first.0, Kind::WorkspaceExecutable { .. })
-            {
-                return Err(invalid());
-            }
             tail.push(consumer);
             suffix = rest;
         }
-        Ok(Self {
+        let plan = Self {
             first,
             tail,
             edit_data: false,
             cargo_offline: false,
-        })
+        };
+        // Check the entire pipeline. An intervening filter never makes
+        // executable project files available to a data-only alias or
+        // broadens the selection of a search producer.
+        let consumer = plan.has_project_consumer();
+        if (consumer && matches!(plan.first.0, Kind::Search(..) | Kind::Git(..)))
+            || (consumer || matches!(plan.first.0, Kind::WorkspaceExecutable { .. }))
+                && plan.data_only()
+        {
+            return Err(invalid());
+        }
+        Ok(plan)
     }
 
     /// The only extra setting admitted to the isolated environment.
@@ -273,6 +277,7 @@ impl Invocation {
     /// the repository view never receive the data-file grant.
     pub fn allow_project_edits(&mut self) {
         self.edit_data = !self.data_only()
+            && !self.has_project_consumer()
             && matches!(
                 self.first.0,
                 Kind::Script(_) | Kind::WorkspaceExecutable { .. }
@@ -285,6 +290,12 @@ impl Invocation {
             .any(|item| matches!(item.0, Kind::Search(..)))
     }
 
+    fn has_project_consumer(&self) -> bool {
+        self.tail
+            .iter()
+            .any(|item| matches!(item.0, Kind::WorkspaceExecutable { .. }))
+    }
+
     // Never grant execution on project files merely to check them.
     fn data_only(&self) -> bool {
         matches!(self.first.0, Kind::Verifier(_))
@@ -295,7 +306,7 @@ impl Invocation {
 
     /// Typed project checks use ordinary pipes, never a terminal.
     pub fn requires_pipes(&self) -> bool {
-        self.data_only() || matches!(self.first.0, Kind::Git(..))
+        self.data_only() || self.has_project_consumer() || matches!(self.first.0, Kind::Git(..))
     }
 
     /// Keep project binaries, Git and bundled search commands out
@@ -335,6 +346,13 @@ impl Invocation {
             }
             _ => None,
         };
+        let mut images = super::super::stage::ImageSlots::default();
+        images[0] = image;
+        for (offset, command) in self.tail.iter().enumerate() {
+            if let Kind::WorkspaceExecutable { image, .. } = &command.0 {
+                *images.get_mut(offset + 1).ok_or_else(invalid)? = Some(image.as_path());
+            }
+        }
         let expected = match &self.first.0 {
             Kind::Verifier(plan) => Some(&plan.expected),
             _ => None,
@@ -343,7 +361,7 @@ impl Invocation {
             linked: None,
             expected,
             cwd,
-            image,
+            images,
             edit_data: self.edit_data,
             create: match &self.first.0 {
                 Kind::Script(script) if self.edit_data && self.tail.is_empty() => {
@@ -507,11 +525,7 @@ impl Command {
             if !shell {
                 return Err(invalid());
             }
-            let (cmd, suffix) = Self::direct(rest)?;
-            if consumer && !matches!(cmd.0, Kind::Portable { .. }) {
-                return Err(invalid());
-            }
-            return Ok((cmd, suffix));
+            return Self::direct(rest);
         }
         if text
             .get(..4)
@@ -731,9 +745,10 @@ impl Command {
                 plan.install(stage, check)?,
                 Bound::Executable(plan.args.clone()),
             ),
-            Kind::WorkspaceExecutable { image, args } => {
-                (Image::workspace(stage, &image)?, Bound::Executable(args))
-            }
+            Kind::WorkspaceExecutable { image, args } => (
+                Image::workspace(stage, slot, &image)?,
+                Bound::Executable(args),
+            ),
             Kind::Search(tool, args) => (
                 tool.pin(stage, workspace, slot, check)?,
                 Bound::Executable(args.argv),
@@ -1089,7 +1104,11 @@ mod tests {
             assert_eq!(plan.tail.len(), 3);
             assert!(plan.ordinary_git() && plan.requires_project() && plan.requires_pipes());
             let layout = plan.layout(cwd).unwrap().unwrap();
-            assert!(!layout.edit_data && layout.image.is_none() && layout.create.is_none());
+            assert!(
+                !layout.edit_data
+                    && layout.images.iter().all(Option::is_none)
+                    && layout.create.is_none()
+            );
             match producer {
                 "git diff -- src" => assert!(
                     matches!(layout.scope, Scope::Git {cwd: Some(base), target: Some(target)}
@@ -1202,7 +1221,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(layout.nested && layout.data_only && !layout.edit_data);
-        assert!(layout.image.is_none() && layout.create.is_none());
+        assert!(layout.images.iter().all(Option::is_none) && layout.create.is_none());
         assert!(Invocation::parse(script.into()).is_err());
         assert!(Invocation::replay(script.into()).is_err());
     }
@@ -1228,7 +1247,7 @@ mod tests {
             assert!(plan.requires_pipes() && plan.requires_project());
             let layout = plan.layout(std::path::Path::new("")).unwrap().unwrap();
             assert!(layout.nested && layout.data_only && !layout.edit_data);
-            assert!(layout.image.is_none() && layout.create.is_none());
+            assert!(layout.images.iter().all(Option::is_none) && layout.create.is_none());
             assert_eq!(
                 matches!(layout.scope, Scope::Search { .. }),
                 producer == "rg --files src"
@@ -1243,6 +1262,52 @@ mod tests {
                 panic!()
             };
             assert_eq!(original, standalone);
+        }
+    }
+
+    #[test]
+    fn project_consumers_keep_exact_slots_and_read_only_project_boundaries() {
+        use std::path::Path;
+        let x = Some(Path::new("bin/x.exe"));
+        let y = Some(Path::new("y.exe"));
+        for (script, expected) in [
+            (r#"echo data | argv ["./bin/x.exe"]"#, [None, x, None, None]),
+            (
+                r#"type data.txt | argv ["./bin/x.exe","a|b",""] | sort | argv ["./bin/x.exe"]"#,
+                [None, x, None, x],
+            ),
+            (
+                r#".\y.exe | sort | argv ["./bin/x.exe"]"#,
+                [y, None, x, None],
+            ),
+            (
+                r#"argv ["./y.exe"] | argv ["./bin/x.exe"] | argv ["./y.exe"] | argv ["./bin/x.exe"]"#,
+                [y, x, y, x],
+            ),
+        ] {
+            let mut plan = Invocation::shell(script.into()).unwrap();
+            plan.allow_project_edits();
+            assert!(plan.requires_pipes() && plan.requires_project());
+            let layout = plan.layout(Path::new("試験")).unwrap().unwrap();
+            assert!(matches!(layout.scope, Scope::Full));
+            assert!(!layout.edit_data && !layout.data_only && layout.nested);
+            assert!(layout.create.is_none() && layout.expected.is_none());
+            assert_eq!(layout.images, expected);
+            assert!(Invocation::parse(script.into()).is_err());
+            assert!(Invocation::replay(script.into()).is_err());
+        }
+        for script in [
+            r#"type data | argv ["./x.exe"] | sort | argv ["@read"]"#,
+            r#"type data | argv ["@read"] | sort | argv ["./x.exe"]"#,
+            r#"git diff | sort | argv ["./x.exe"]"#,
+            r#"fd -e rs | argv ["./x.exe"]"#,
+            r#"rg --files | argv ["./x.exe"]"#,
+            r#"type data | .\x.exe"#,
+            r#"type data | argv ["./x.exe"] & echo wrong"#,
+            r#"type data | argv ["./x.exe"] > changed"#,
+            r#"type data | sort | sort | sort | argv ["./x.exe"]"#,
+        ] {
+            assert!(Invocation::shell(script.into()).is_err(), "{script}");
         }
     }
 
@@ -1337,7 +1402,7 @@ mod tests {
             r#"argv ["./x.exe"] | echo fail"#,
             r#"argv ["./x.exe"] | argv ["@reader"]"#,
             r#"argv ["./x.exe"] | .\other.exe"#,
-            r#"echo data | argv ["./x.exe"]"#,
+            r#"rg --files src | sort | argv ["./x.exe"]"#,
             r#"argv ["C:\\Windows\\system32\\cmd.exe"]"#,
             r#"argv ["./x.exe"] ["./other.exe"]"#,
             r#"argv ["\\server\\x.exe"]"#,
@@ -1494,7 +1559,7 @@ mod tests {
         let mut plan = Invocation::parse(r".\tool.exe | rg marker -".into()).unwrap();
         plan.allow_project_edits();
         let layout = plan.layout(std::path::Path::new("sub")).unwrap().unwrap();
-        assert!(layout.nested && layout.edit_data && layout.image.is_some());
+        assert!(layout.nested && layout.edit_data && layout.images[0].is_some());
         assert!(matches!(layout.scope, Scope::Full));
         for command in ["fd", "rg --files | sort", "fd | rg doc -"] {
             let plan = Invocation::parse(command.to_owned()).unwrap();

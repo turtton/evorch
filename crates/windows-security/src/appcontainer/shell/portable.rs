@@ -268,7 +268,7 @@ mod tests {
         assert!(plan.requires_pipes() && plan.requires_project() && !plan.ordinary_git());
         let layout = plan.layout(Path::new("sub")).unwrap().unwrap();
         assert!(layout.nested && layout.data_only && !layout.edit_data);
-        assert!(layout.image.is_none() && layout.create.is_none());
+        assert!(layout.images.iter().all(Option::is_none) && layout.create.is_none());
     }
 
     #[test]

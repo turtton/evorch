@@ -93,6 +93,10 @@ fn main() {
         return portable_fixture(&args[1..]);
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--project-pipe") {
+        return workspace_pipe(&args[1..]);
+    }
+    #[cfg(windows)]
     if args.first().is_some_and(|arg| arg == "--project-fixture") {
         return workspace_fixture(&args[1..]);
     }
@@ -274,6 +278,56 @@ fn main() {
         std::process::exit(2);
     }
     println!("ignored stdout");
+}
+
+#[cfg(windows)]
+fn workspace_pipe(args: &[String]) {
+    let role = args[0].as_str();
+    let name = match role {
+        "middle" | "fail" => "試験/second.exe",
+        _ => "試験/bin/check tool.exe",
+    };
+    assert!(
+        std::env::current_dir()
+            .unwrap()
+            .ends_with("workspace/source/試験")
+    );
+    assert!(std::env::current_exe().unwrap().ends_with(name));
+    assert_eq!(std::fs::read("example.txt").unwrap(), b"original");
+    assert!(std::fs::write("example.txt", b"changed").is_err());
+    assert!(std::fs::File::create_new("escaped").is_err());
+    assert!(std::fs::write("second.exe", b"changed").is_err());
+    if role == "produce" {
+        println!("first");
+        return;
+    }
+    if role == "wait" {
+        eprintln!("pipeline-ready");
+    }
+    let mut input = String::new();
+    std::io::stdin()
+        .take(4096)
+        .read_to_string(&mut input)
+        .unwrap();
+    match role {
+        "start" => {
+            assert_eq!(&args[1..], ["a|b & c", "", "%PATH%"]);
+            assert_eq!(input.trim_end(), "original");
+            println!("first");
+        }
+        "middle" | "fail" => {
+            assert_eq!(input.trim_end(), "first");
+            if role == "fail" {
+                std::process::exit(19);
+            }
+            println!("second");
+        }
+        "end" => {
+            assert_eq!(input.trim_end(), "second");
+            println!("project-pipeline-ok");
+        }
+        _ => panic!("unexpected input for {role}"),
+    }
 }
 
 #[cfg(windows)]

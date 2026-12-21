@@ -105,6 +105,79 @@ fn explicit_workspace_image_is_pinned_to_the_selected_copy() {
 }
 
 #[test]
+fn each_pipeline_executable_is_bound_to_its_own_staged_copy() {
+    let f = Fixture::new();
+    let cwd = f.project.join("日本語");
+    fs::create_dir(cwd.join("bin")).unwrap();
+    let first = "bin/standalone program.exe";
+    let second = "second.exe";
+    fs::write(cwd.join(first), b"first").unwrap();
+    fs::write(cwd.join(second), b"second").unwrap();
+    let expected = crate::identity(&crate::relative::open_root(&f.project).unwrap()).unwrap();
+    let prepare = |script: &str| {
+        Session::prepare(
+            &f.parent,
+            &f.project,
+            expected,
+            Path::new("日本語"),
+            Invocation::shell(script.into())?,
+            None,
+            &mut || Ok(()),
+        )
+    };
+    let pipeline = |end: &str| {
+        format!(r#"type data.txt | argv ["./{first}"] | argv ["./{second}"] | argv ["./{end}"]"#)
+    };
+    for bad in [
+        "missing.exe",
+        "Second.exe",
+        "bin/STANDA~1.EXE",
+        "Bin/standalone program.exe",
+    ] {
+        assert!(prepare(&pipeline(bad)).is_err(), "{bad}");
+        f.clean();
+    }
+    let script = pipeline(first);
+    let stream = cwd.join("second.exe:extra");
+    fs::write(&stream, b"other").unwrap();
+    assert!(prepare(&script).is_err());
+    f.clean();
+    fs::remove_file(&stream).unwrap();
+    let alias = f._dir.path().join("alias");
+    fs::hard_link(cwd.join(second), &alias).unwrap();
+    assert!(prepare(&script).is_err());
+    f.clean();
+    fs::remove_file(alias).unwrap();
+
+    let mut session = prepare(&script).unwrap();
+    let stage = &mut session.resources.as_mut().unwrap().project.stage;
+    let id = |name| Some(crate::identity(&fs::File::open(stage.cwd.join(name)).unwrap()).unwrap());
+    let (a, b) = (id(first), id(second));
+    assert_ne!(a, b);
+    assert_eq!(stage.selected_images, [None, a, b, a]);
+    for name in [first, second] {
+        let path = stage.cwd.join(name);
+        let original = fs::read(&path).unwrap();
+        fs::write(cwd.join(name), b"changed").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(fs::write(&path, b"replacement").is_err());
+        assert!(fs::remove_file(&path).is_err());
+    }
+    // Keep the first slot valid. An incorrect identity late in the plan
+    // must reject the complete invocation before any process can start.
+    stage.selected_images.swap(2, 3);
+    assert!(
+        Invocation::shell(script)
+            .unwrap()
+            .pin(stage, expected, &mut || Ok(()))
+            .is_err()
+    );
+    stage.selected_images.swap(2, 3);
+    drop(session);
+    f.clean();
+}
+
+#[test]
 fn session_cancellation_never_resumes_a_suspended_child() {
     let f = Fixture::new();
     let mut calls = 0;

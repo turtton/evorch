@@ -21,8 +21,13 @@ pub(super) struct Component<'a> {
 impl Image {
     /// This executable and its siblings are untrusted project content.
     /// Only the restricted LPAC loader receives the private staged path.
-    pub(super) fn workspace(stage: &stage::Stage, image: &Path) -> io::Result<Self> {
-        let expected = stage.selected_image.ok_or_else(denied)?;
+    pub(super) fn workspace(stage: &stage::Stage, slot: usize, image: &Path) -> io::Result<Self> {
+        let expected = stage
+            .selected_images
+            .get(slot)
+            .copied()
+            .flatten()
+            .ok_or_else(denied)?;
         let path = stage.cwd.join(image);
         let mut pins = relative::pin_parents(&path)?;
         let file = File::options()
