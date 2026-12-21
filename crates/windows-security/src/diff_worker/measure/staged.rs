@@ -24,11 +24,10 @@ pub(super) fn head(
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
-) -> io::Result<tree::Base> {
-    match refs::head_tree(git, store, hash, budget)? {
-        Some(tree) => tree::flatten(store, tree, budget),
-        None => Ok(BTreeMap::new()),
-    }
+) -> io::Result<Option<tree::Base>> {
+    refs::head_tree(git, store, hash, budget)?
+        .map(|tree| tree::flatten(store, tree, budget))
+        .transpose()
 }
 
 pub(super) fn compare<'a>(
@@ -63,12 +62,16 @@ pub(super) fn compare<'a>(
         pair.entry = Some(entry);
     }
     if !no_renames && added && pairs.values().any(|pair| pair.entry.is_none()) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "possible rename, use --no-renames for separate additions and deletions",
-        ));
+        return Err(ambiguous_rename());
     }
     Ok(pairs)
+}
+
+fn ambiguous_rename() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "possible rename, use --no-renames for separate additions and deletions",
+    )
 }
 
 // A local diff driver can change the presentation of staged data. The
@@ -113,36 +116,64 @@ pub(in crate::diff_worker) fn run(
     settings: &config::Settings,
     entries: &[index::Entry],
     filter: Option<&str>,
-    no_renames: bool,
+    source: Source,
 ) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
     let mut budget = Budget(512 << 20);
-    let base = head(&git, &store, settings.format, &mut budget)?;
+    let head = head(&git, &store, settings.format, &mut budget)?;
+    let (base, cached, no_renames) = match source {
+        Source::Index { no_renames } => (head.unwrap_or_default(), true, no_renames),
+        Source::Head { no_renames } => (
+            head.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
+            false,
+            no_renames,
+        ),
+        Source::Worktree => return Err(unsupported()),
+    };
+    // With HEAD, only the effective working versions determine ambiguous
+    // pairs. An indexed addition may have disappeared in the meantime.
     let pairs = compare(
         &base,
         entries,
         &mut index::Names::default(),
         filter,
-        no_renames,
+        !cached || no_renames,
     )?;
-    attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
+    let mut directories = Directories::default();
+    let mut attributes =
+        attributes::Attributes::load(root, &mut directories, entries, &store, settings)?;
     let mut checked = HashSet::new();
     let mut output = patch::Patch::default();
     let mut old = Vec::new();
     let mut new = Vec::new();
+    let (mut added, mut deleted) = (false, false);
     for (path, pair) in pairs {
-        if pair.code() == ' ' {
+        if cached && pair.code() == ' ' {
             continue;
         }
         check_parents(root, path, &mut checked)?;
         let before = version(&store, pair.previous, &mut old, &mut budget)?;
-        let after = version(
-            &store,
-            pair.entry.map(|e| (e.mode, e.id)),
-            &mut new,
-            &mut budget,
-        )?;
+        let indexed = match (before, pair.entry) {
+            (Some(v), Some(e)) if v.id == e.id => Some(Version { mode: e.mode, ..v }),
+            (_, entry) => version(&store, entry.map(|e| (e.mode, e.id)), &mut new, &mut budget)?,
+        };
+        let mut data;
+        let after = match (cached, indexed) {
+            (true, _) => indexed,
+            // Even a recreated file is untracked after a staged deletion.
+            (false, None) => None,
+            (false, Some(indexed)) => {
+                data = directories.worktree(root, path)?;
+                budget.consume(data.as_ref().map_or(0, Vec::len))?;
+                working_version(indexed, data.as_mut(), &mut attributes, path)?
+            }
+        };
+        added |= before.is_none() && after.is_some();
+        deleted |= before.is_some() && after.is_none();
+        if !no_renames && added && deleted {
+            return Err(ambiguous_rename());
+        }
         output.change(
             patch::Format::Display(&store, settings),
             path,

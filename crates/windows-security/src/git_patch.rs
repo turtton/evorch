@@ -5,8 +5,11 @@
 pub(crate) enum Source {
     Worktree,
     Index { no_renames: bool },
+    Head { no_renames: bool },
 }
 
+const HEAD: &str = "--diff-head";
+const HEAD_SEPARATE: &str = "--diff-head --no-renames";
 const STAGED: &str = "--cached";
 const SEPARATE: &str = "--cached --no-renames";
 
@@ -14,6 +17,8 @@ impl Source {
     pub(crate) fn marker(self) -> Option<&'static str> {
         match self {
             Self::Worktree => None,
+            Self::Head { no_renames: false } => Some(HEAD),
+            Self::Head { no_renames: true } => Some(HEAD_SEPARATE),
             Self::Index { no_renames: false } => Some(STAGED),
             Self::Index { no_renames: true } => Some(SEPARATE),
         }
@@ -21,7 +26,11 @@ impl Source {
 
     #[cfg(feature = "diff-worker")]
     pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
-        if marker == STAGED {
+        if marker == HEAD {
+            Self::Head { no_renames: false }
+        } else if marker == HEAD_SEPARATE {
+            Self::Head { no_renames: true }
+        } else if marker == STAGED {
             Self::Index { no_renames: false }
         } else if marker == SEPARATE {
             Self::Index { no_renames: true }

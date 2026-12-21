@@ -473,3 +473,103 @@ fn staged_patch_uses_only_head_and_index_even_when_working_files_differ() {
         assert!(query(root, Query::Diff(Source::Index { no_renames: false }, None)).is_err());
     }
 }
+
+#[test]
+fn head_patch_uses_index_membership_and_worktree_content() {
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run = |args: &[&str]| git(root, args, &[]);
+        let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
+        let head = |path: Option<&str>, no_renames| {
+            query(root, Query::Diff(Source::Head { no_renames }, path))
+        };
+        let check = |path: Option<&str>, no_renames: bool| {
+            let mut args = vec!["diff"];
+            if no_renames {
+                args.push("--no-renames");
+            }
+            args.push("HEAD");
+            if let Some(name) = path {
+                args.extend(["--", name]);
+            }
+            let expected = git_bytes(root, &args, &[]);
+            let index = root.join(".git/index");
+            let before = fs::read(&index).ok();
+            let got = head(path, no_renames).unwrap();
+            assert_eq!(got, expected, "{args:?}");
+            assert_eq!(before, fs::read(index).ok());
+        };
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        for key in ["core.autocrlf", "core.filemode"] {
+            run(&["config", key, "false"]);
+        }
+        assert!(head(None, false).is_err());
+        fs::create_dir(root.join("sub")).unwrap();
+        put("sub/one 子", b"first\n");
+        put("sub/binary", b"\0before");
+        put("preserve.txt", b"old\n");
+        put("restore", b"restore\n");
+        put("mode", b"same\n");
+        put("gone", b"original\n");
+        run(&["add", "."]);
+        assert!(head(None, false).is_err());
+        run(&["commit", "-qm", "start"]);
+        run(&["repack", "-ad"]);
+        run(&["pack-refs", "--all"]);
+        check(None, false);
+        put("sub/one 子", b"index\n");
+        put("restore", b"index\n");
+        put("preserve.txt", b"index\r\n");
+        put("added", b"original\n");
+        run(&["add", "."]);
+        put(".gitattributes", b"*.txt text=auto\n");
+        run(&["add", ".gitattributes"]);
+        put("preserve.txt", b"still CRLF\r\n");
+        put("sub/one 子", b"worktree\n");
+        put("sub/binary", b"\0after");
+        put("restore", b"restore\n");
+        run(&["update-index", "--chmod=+x", "mode"]);
+        check(None, false);
+        assert!(head(Some("restore"), false).unwrap().is_empty());
+        run(&["update-index", "--force-remove", "gone"]);
+        put("gone", b"untracked replacement\n");
+        assert!(head(None, false).is_err());
+        for filter in [
+            "sub",
+            "sub/one 子",
+            "restore",
+            "gone",
+            "added",
+            "mode",
+            "absent",
+        ] {
+            check(Some(filter), false);
+        }
+        check(None, true);
+        fs::remove_file(root.join("added")).unwrap();
+        check(Some("added"), false);
+        run(&["update-index", "--force-remove", ".gitattributes"]);
+        fs::remove_file(root.join(".gitattributes")).unwrap();
+        check(None, false);
+        let oid = run(&["rev-parse", "HEAD"]);
+        put(".git/HEAD", format!("{oid}\n").as_bytes());
+        check(None, false);
+        put("sub/.gitattributes", b"* diff=custom\n");
+        assert!(head(Some("sub"), false).is_err());
+        fs::remove_file(root.join("sub/.gitattributes")).unwrap();
+        fs::remove_file(root.join("mode")).unwrap();
+        fs::create_dir(root.join("mode")).unwrap();
+        assert!(head(Some("mode"), false).is_err());
+        check(Some("sub"), false);
+        fs::remove_dir(root.join("mode")).unwrap();
+        check(None, false);
+        fs::remove_file(root.join(".git/index")).unwrap();
+        check(None, false);
+    }
+}

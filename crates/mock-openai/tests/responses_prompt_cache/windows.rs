@@ -253,6 +253,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("up to eight existing"));
         assert!(description(name).contains("build.rs"));
         assert!(description(name).contains("git diff --cached"));
+        assert!(description(name).contains("git diff HEAD"));
         assert!(description(name).contains("git diff -- src/main.rs"));
         assert!(description(name).contains("--no-renames"));
     }

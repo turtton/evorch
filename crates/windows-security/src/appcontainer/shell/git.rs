@@ -20,17 +20,19 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--cached] [--no-renames] [-- literal-relative-path]",
+                "use git diff [--no-renames] [--cached | HEAD] [-- literal-relative-path]",
             )
         };
+        let mut head = false;
         let mut cached = false;
         let mut no_renames = false;
         let mut path = None;
         let mut words = args.iter();
         while let Some(arg) = words.next() {
             match arg.to_str().ok_or_else(invalid)? {
-                "--cached" | "--staged" if !cached => cached = true,
-                "--no-renames" if !no_renames => no_renames = true,
+                "--cached" | "--staged" if !cached && !head => cached = true,
+                "--no-renames" if !no_renames && !head => no_renames = true,
+                "HEAD" if !cached && !head => head = true,
                 "--" => {
                     let name = words.next().and_then(|s| s.to_str()).ok_or_else(invalid)?;
                     if words.next().is_some() || name.contains(['[', ']']) {
@@ -54,9 +56,9 @@ impl Operation {
                 _ => return Err(invalid()),
             }
         }
-        // A supported worktree comparison has no new index paths, so
-        // rename detection can only affect a staged comparison.
-        let source = if cached {
+        let source = if head {
+            Source::Head { no_renames }
+        } else if cached {
             Source::Index { no_renames }
         } else {
             Source::Worktree

@@ -371,16 +371,20 @@ for diagnosis and use a new output directory.
   Each object or working file and the entire patch must fit in 16 MiB.
 * Run `git diff` for unstaged changes in the nearest project repository.
   Use `git diff --cached` (or `--staged`) to compare HEAD with the index.
-  Until the first commit this shows staged additions. Limit either diff to
+  Until the first commit this shows staged additions. After the first commit,
+  use `git diff HEAD` for the combined changes to tracked files. Files
+  removed from the index stay deleted even if an untracked copy remains.
+  Limit any diff to
   one literal file or directory relative to the current directory, as in
   `git diff -- src/main.rs` or `git diff --cached -- "sub folder"`. Use the
   exact name. Globs, parent traversal and pathspec magic are refused.
   Paths in the patch remain repository-relative. When the selection contains
-  both staged additions and deletions, use `git diff --cached --no-renames`
-  to see separate patches. Place this flag before the optional path filter.
+  both additions and deletions, use `git diff --cached --no-renames` or
+  `git diff --no-renames HEAD` to see separate patches. Place the flag
+  before HEAD and any path filter.
   Use `git ls-files` to list tracked names relative to the current directory,
   including paths deleted from the working tree. Run each command alone
-  without pipes or a terminal. The same pinned worker handles all three
+  without pipes or a terminal. The same pinned worker handles these commands
   without writing the index.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.

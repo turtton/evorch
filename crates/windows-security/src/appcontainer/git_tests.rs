@@ -662,6 +662,7 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         fs::write(path("binary"), b"\0start").unwrap();
         f.git(&["add", "."]);
         check("--cached");
+        query("git diff HEAD", false);
         assert_eq!(
             query("git diff --cached -- 例.txt", true),
             f.git(&["diff", "--cached", "--", "sub folder/例.txt"])
@@ -675,9 +676,20 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         f.git(&["update-index", "--force-remove", "empty"]);
         fs::write(path("main"), b"other\r\n").unwrap();
         check("--staged");
+        fs::write(path("empty"), b"recreated after removal").unwrap();
+        check("HEAD");
         fs::write(path("added"), b"extra").unwrap();
         f.git(&["add", "added"]);
         query("git diff --cached", false);
+        query("git diff HEAD", false);
+        assert_eq!(
+            query("git diff --no-renames HEAD", true),
+            f.git(&["diff", "--no-renames", "HEAD"])
+        );
+        assert_eq!(
+            query("git diff HEAD -- .", true),
+            f.git(&["-C", "sub folder", "diff", "HEAD", "--", "."])
+        );
         assert_eq!(
             query("git diff --staged -- .", true),
             f.git(&["-C", "sub folder", "diff", "--staged", "--", "."])
@@ -702,6 +714,8 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
                 expected
             );
         }
+        fs::remove_file(path("added")).unwrap();
+        check("HEAD");
         f.git(&["update-index", "--force-remove", "added"]);
         // A late missing blob must not leak the patch for "binary".
         let unknown = "f".repeat(if format == "sha1" { 40 } else { 64 });

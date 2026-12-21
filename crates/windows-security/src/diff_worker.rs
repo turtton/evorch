@@ -108,13 +108,35 @@ enum Query<'a> {
     Status(crate::git_status::Options, &'a str),
 }
 
+// Worktree bytes are cleaned relative to the index even when the
+// original side of the requested patch comes from a different tree.
+fn working_version<'a>(
+    indexed: patch::Version<'_>,
+    data: Option<&'a mut Vec<u8>>,
+    attributes: &mut attributes::Attributes,
+    path: &str,
+) -> io::Result<Option<patch::Version<'a>>> {
+    let Some(data) = data else { return Ok(None) };
+    attributes::clean(data, indexed.data, attributes.digest(path))?;
+    let id = if data == indexed.data {
+        indexed.id
+    } else {
+        blob_id(indexed.id.kind(), data)?
+    };
+    Ok(Some(patch::Version {
+        id,
+        mode: indexed.mode,
+        data,
+    }))
+}
+
 fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
     let settings = repository::validate(
         &git,
         matches!(
             operation,
-            Query::Status(..) | Query::Diff(Source::Index { .. }, _)
+            Query::Status(..) | Query::Diff(Source::Index { .. } | Source::Head { .. }, _)
         ),
     )?;
     let index = git.join("index");
@@ -125,8 +147,8 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
     };
     let mut patch = patch::Patch::default();
     let filter = match operation {
-        Query::Diff(Source::Index { no_renames }, filter) => {
-            return measure::staged::run(root, &settings, &entries, filter, no_renames);
+        Query::Diff(source @ (Source::Index { .. } | Source::Head { .. }), filter) => {
+            return measure::staged::run(root, &settings, &entries, filter, source);
         }
         Query::Status(options, cwd) => {
             return measure::status::run(root, &settings, &entries, options, cwd);
@@ -164,23 +186,12 @@ fn query(root: &Path, operation: Query<'_>) -> io::Result<Vec<u8>> {
         remaining = remaining
             .checked_sub(original.len() + new.as_ref().map_or(0, Vec::len))
             .ok_or(io::ErrorKind::FileTooLarge)?;
-        if let Some(data) = &mut new {
-            attributes::clean(data, original, attributes.digest(&entry.path))?;
-        }
         let before = patch::Version {
             id: entry.id,
             mode: entry.mode,
             data: original,
         };
-        let after = match new.as_deref() {
-            Some(data) if data == original => continue,
-            Some(data) => Some(patch::Version {
-                id: blob_id(settings.format, data)?,
-                mode: entry.mode,
-                data,
-            }),
-            None => None,
-        };
+        let after = working_version(before, new.as_mut(), &mut attributes, &entry.path)?;
         patch.change(
             patch::Format::Display(&store, &settings),
             &entry.path,

@@ -76,7 +76,7 @@ pub(in crate::diff_worker) fn run(
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
-    let base = staged::head(&git, &store, settings.format, &mut budget)?;
+    let base = staged::head(&git, &store, settings.format, &mut budget)?.unwrap_or_default();
     let mut attributes =
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let files = files::collect(root, entries, settings.ignore_case)?;
