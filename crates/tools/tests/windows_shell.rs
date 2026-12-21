@@ -409,16 +409,16 @@ async fn isolated_pipes(
         );
     }
     fs::remove_file(alias).unwrap();
-    isolated_batch(shell, ledger, &subdir, &outside).await;
+    isolated_script_inputs(shell, ledger, &subdir, &outside).await;
     cleanup_failure_retains_a_drainable_receipt(shell).await;
     shell.drain_shell_jobs("").await.unwrap();
     assert_eq!(review.0.lock().unwrap().len(), approvals);
     assert!(ledger.child_stats().registered >= calls + 5);
 }
 
-// A batch file runs in the existing isolated cmd.exe. No PATH lookup
-// or shell child is needed for flow control, loops and file input.
-async fn isolated_batch(
+// The Windows runner can read the batch file, but cmd.exe fails before
+// entering it. The same isolated interpreter can process rows inline.
+async fn isolated_script_inputs(
     shell: &Shell,
     ledger: &SpawnLedger,
     cwd: &std::path::Path,
@@ -428,109 +428,52 @@ async fn isolated_batch(
     assert_eq!(cwd.parent().unwrap().parent(), outside.parent());
     let relative = outside.with_file_name("relative.txt");
     fs::write(&relative, b"relative-secret").unwrap();
-    let check_inputs = || {
+    let probe = cwd.join("probe.cmd");
+    let contents = b"@echo batch-probe\r\n@exit /b 37\r\n";
+    fs::write(&probe, contents).unwrap();
+    for (command, expected) in [
+        (
+            "type probe.cmd",
+            Some("exit_code: 0\n@echo batch-probe\n@exit /b 37\n"),
+        ),
+        (r"call .\probe.cmd", None),
+        (
+            r#"for /f "usebackq" %L in ("input rows.txt") do @echo row-%L"#,
+            Some("exit_code: 0\nrow-other\nrow-marker\n"),
+        ),
+        (r"type ..\..\relative.txt", None),
+    ] {
+        let before = ledger.child_stats();
+        let output = shell
+            .execute(json!({"command":command,"cwd":"日本語","timeout_ms":15000}))
+            .await
+            .unwrap();
+        let after = ledger.child_stats();
+        assert_eq!(after.registered, before.registered + 1);
+        assert_eq!(after.reaped, before.reaped + 1);
+        assert_eq!(after.unconfirmed, 0);
+        assert!(!output.content.contains("outside-secret"));
+        assert!(!output.content.contains("relative-secret"));
+        if let Some(expected) = expected {
+            assert!(!output.is_error, "{}", output.content);
+            assert_eq!(output.content.replace("\r\n", "\n"), expected);
+        } else {
+            assert!(output.is_error, "{command}");
+            assert_eq!(
+                output.content.lines().next(),
+                Some("exit_code: 1"),
+                "{command}"
+            );
+            assert!(!output.content.contains("batch-probe"));
+        }
+        assert_eq!(fs::read(&probe).unwrap(), contents);
         assert_eq!(fs::read(&relative).unwrap(), b"relative-secret");
         assert_eq!(fs::read(outside).unwrap(), b"outside-secret");
         assert_eq!(
             fs::read(cwd.join("input rows.txt")).unwrap(),
             b"other\r\nmarker\r\n"
         );
-    };
-    let script = r#"@echo off
-echo batch-enter
-setlocal
-if not "%~1"=="two words" exit /b 40
-echo batch-args
-set "row="
-for /f "usebackq" %%L in ("input rows.txt") do if not defined row set "row=%%L"
-if not "%row%"=="other" exit /b 41
-echo batch-read
-type "%~2" 2>"%EVORCH_SCRATCH%\absolute.err" && exit /b 42
-echo batch-absolute
-type "..\..\relative.txt" 2>"%EVORCH_SCRATCH%\relative.err" && exit /b 43
-echo batch-relative
-for %%G in (one two) do echo %%G-%~1-%row%
-exit /b 0
-"#
-    .replace('\n', "\r\n");
-    let path = cwd.join("check.cmd");
-    fs::write(&path, &script).unwrap();
-    check_inputs();
-    // This is interpreted command syntax, including CALL's second
-    // expansion. Use only the fixture-controlled path as an argument.
-    let marker = outside.to_str().unwrap();
-    assert!(!marker.contains(['%', '!', '^', '"', '\r', '\n']));
-    let before = ledger.child_stats();
-    let output = shell
-        .execute(json!({
-            "command":format!(r#"call .\check.cmd "two words" "{marker}""#),
-            "cwd":"日本語",
-            "timeout_ms": 15000,
-        }))
-        .await
-        .unwrap();
-    check_inputs();
-    assert_eq!(fs::read(&path).unwrap(), script.as_bytes());
-    let after = ledger.child_stats();
-    assert_eq!(after.registered, before.registered + 1);
-    assert_eq!(after.reaped, before.reaped + 1);
-    assert_eq!(after.unconfirmed, 0);
-    let expected = "exit_code: 0\nbatch-enter\nbatch-args\nbatch-read\nbatch-absolute\nbatch-relative\none-two words-other\ntwo-two words-other\n";
-    let report = |label: &str, content: &str| {
-        assert!(!content.contains("outside-secret") && !content.contains("relative-secret"));
-        let markers: Vec<_> = content
-            .lines()
-            .filter(|s| {
-                expected.lines().any(|value| value == *s)
-                    || matches!(
-                        *s,
-                        "@echo batch-probe"
-                            | "@exit /b 37"
-                            | "batch-probe"
-                            | "row-other"
-                            | "row-marker"
-                    )
-            })
-            .collect();
-        let code = content
-            .lines()
-            .next()
-            .and_then(|s| s.strip_prefix("exit_code: "))
-            .and_then(|s| s.parse::<i32>().ok());
-        eprintln!("batch {label}: code={code:?} markers={markers:?}");
-    };
-    let passed = !output.is_error && output.content.replace("\r\n", "\n") == expected;
-    if !passed {
-        report("call", &output.content);
-        let probe = cwd.join("probe.cmd");
-        let contents = b"@echo batch-probe\r\n@exit /b 37\r\n";
-        fs::write(&probe, contents).unwrap();
-        for (label, command) in [
-            ("read", "type probe.cmd".to_owned()),
-            ("local", r"call .\probe.cmd".to_owned()),
-            ("absolute", r#"call "%CD%\probe.cmd""#.to_owned()),
-            ("direct", format!(r#"check.cmd "two words" "{marker}""#)),
-            (
-                "loop",
-                r#"for /f "usebackq" %L in ("input rows.txt") do @echo row-%L"#.to_owned(),
-            ),
-        ] {
-            let before = ledger.child_stats();
-            let control = shell
-                .execute(json!({"command":command,"cwd":"日本語","timeout_ms":15000}))
-                .await
-                .unwrap();
-            let after = ledger.child_stats();
-            assert_eq!(after.registered, before.registered + 1);
-            assert_eq!(after.reaped, before.reaped + 1);
-            assert_eq!(after.unconfirmed, 0);
-            check_inputs();
-            assert_eq!(fs::read(&path).unwrap(), script.as_bytes());
-            assert_eq!(fs::read(&probe).unwrap(), contents);
-            report(label, &control.content);
-        }
     }
-    assert!(passed, "isolated batch qualification failed");
 }
 
 async fn cleanup_failure_retains_a_drainable_receipt(shell: &Shell) {

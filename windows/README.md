@@ -561,7 +561,11 @@ for diagnosis and use a new output directory.
   list files and directories by name without querying the volume root.
   This also applies to
   `tools.shell` in JavaScript. For example, run `type README.md` from the
-  project root. A command can redirect temporary output to
+  project root. To process lines, use a single percent sign in an inline
+  loop, for example `for /f "usebackq" %L in ("input rows.txt") do @echo row-%L`.
+  On the Windows runner, `call .\probe.cmd` failed before the first line
+  even though the file was readable. For a multi-line script, see the
+  Lua example below. A command can redirect temporary output to
   `"%EVORCH_SCRATCH%\result.txt"`. This directory is private to one job.
 * In a writable project, a successful isolated command can update up to
   eight existing files in one transaction. Each file must fit in 4 MiB.
@@ -639,6 +643,19 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
+* A standalone Lua 5.4.8 executable built with the static MSVC runtime
+  passed the Windows isolation tests. After registering it as `lua`,
+  save this example as `report.lua` next to `rows.csv`.
+
+  ```lua
+  local rows = (arg[1] == "file") and io.lines("rows.csv") or io.lines()
+  local count = 0
+  for _ in rows do count = count + 1 end
+  print(count)
+  ```
+
+  Run `argv ["@lua","report.lua","file"]` or
+  `type rows.csv | argv ["@lua","report.lua","pipe"]` to count lines.
 * **Python compatibility is unconfirmed.** The Windows runner denied
   access when the isolated process tried to load the CPython 3.14.11
   DLL. The following steps reproduce the registration for testing.
