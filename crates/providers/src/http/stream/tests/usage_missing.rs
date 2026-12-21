@@ -22,6 +22,7 @@ impl WireStreamInterpreter for Reporting {
         Ok(FrameInterpretation {
             events: Vec::new(),
             completion: Some((usage, FinishReason::Stop)),
+            generation_excluded: false,
         })
     }
 

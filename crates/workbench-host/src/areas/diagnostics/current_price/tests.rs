@@ -95,6 +95,7 @@ fn request(profile: Option<&str>, model: &str, tokens: Tokens) -> UsageRequestRo
             cache_write_tokens: tokens.cache_write,
             reasoning_tokens: None,
             ttft_ms: None,
+            generation: None,
             context_tokens: None,
             duration_ms: 0,
             cost_usd: None,

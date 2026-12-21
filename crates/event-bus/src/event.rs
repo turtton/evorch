@@ -1859,6 +1859,29 @@ pub enum CacheBaselineMissing {
     InvalidUsage,
 }
 
+/// The first streamed generation output of an attempt and whether its span is usable
+/// for a generation-rate estimate.
+///
+/// Carried by [`ProviderEvent::RequestCompleted`] only, and only for a streaming
+/// attempt whose wire stream produced an observed generation delta. It is an
+/// observation of the client's own receive side (the same monotonic clock as
+/// `FirstTokenObserved`), not a provider-reported figure: `first_ms` is the time from
+/// the attempt start to the first observed generation delta (a nonempty reasoning or
+/// text delta, or a tool-call delta with a nonempty name or argument fragment), and
+/// `usable_span` says that at least one further nonempty generation delta was observed
+/// in a later receive unit, after `first_ms`, so the time after the first output can be
+/// told apart from a single burst. Only timings and a flag are carried: no delta text,
+/// token list, tool id or other body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationObservation {
+    /// Milliseconds from the attempt start to the first observed generation delta.
+    pub first_ms: u64,
+    /// Whether a later receive unit carried a further nonempty generation delta after
+    /// `first_ms`. `false` when the whole output arrived as one unit or only one delta
+    /// was observed: the generation rate is then not measured for this attempt.
+    pub usable_span: bool,
+}
+
 /// プロバイダ切替とリクエスト attempt 観測に関するイベント。
 ///
 /// attempt 観測イベント (`RequestStarted` / `FirstTokenObserved` /
@@ -2014,6 +2037,10 @@ pub enum ProviderEvent {
         /// Cursor の開始済み attempt の通信計測。他 provider と旧形式ペイロードでは `None`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor_transport: Option<CursorTransportObservation>,
+        /// The streamed generation observation of this attempt, when one was made.
+        /// Non-streaming attempts and old payloads have `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<GenerationObservation>,
     },
     /// 完了した attempt の prompt cache 再利用を直近 attempt と比較した。
     ///
@@ -3464,6 +3491,7 @@ mod tests {
             (
                 "RequestCompleted",
                 ProviderEvent::RequestCompleted {
+                    generation: None,
                     cursor_transport: None,
                     usage_reported: true,
                     request_id: "req-1700000000000-3".into(),
@@ -3567,6 +3595,7 @@ mod tests {
     #[test]
     fn request_completed_round_trips_unreported_usage_and_defaults_old_payloads_to_reported() {
         let completed = |usage_reported| ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported,
             request_id: "req-1".into(),
@@ -3603,6 +3632,101 @@ mod tests {
         );
         let restored: Event = serde_json::from_value(old).expect("legacy payload");
         assert_eq!(restored.kind, EventKind::Provider(completed(true)));
+    }
+
+    // Given: a completed attempt with a generation observation, one without it, and a payload
+    //        written before the observation existed.
+    // When: they round-trip through JSON / Then: the observation survives only when it was set,
+    //       is omitted from the wire when absent, and an old payload reads as `None`.
+    #[test]
+    fn request_completed_round_trips_the_generation_observation_and_defaults_old_payloads_to_none()
+    {
+        let completed = |generation| ProviderEvent::RequestCompleted {
+            cursor_transport: None,
+            usage_reported: true,
+            generation,
+            request_id: "req-1".into(),
+            provider: "openai".into(),
+            profile: None,
+            protocol: "openai-chat-completions".into(),
+            model: "gpt-test".into(),
+            streaming: true,
+            duration_ms: 1_200,
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            finish_reason: "stop".into(),
+            service_tier: None,
+            run_id: None,
+            purpose: None,
+            reasoning_tokens: None,
+            access_program: None,
+        };
+        let observed = Event::new(completed(Some(crate::GenerationObservation {
+            first_ms: 250,
+            usable_span: true,
+        })));
+        let json = serde_json::to_value(&observed).expect("serialize");
+        assert_eq!(
+            json["kind"]["payload"]["payload"]["generation"],
+            serde_json::json!({"first_ms": 250, "usable_span": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<Event>(json).expect("deserialize"),
+            observed
+        );
+
+        let absent = serde_json::to_value(Event::new(completed(None))).expect("serialize");
+        assert!(
+            !absent["kind"]["payload"]["payload"]
+                .as_object()
+                .unwrap()
+                .contains_key("generation"),
+            "an absent observation is omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<Event>(absent)
+                .expect("deserialize")
+                .kind,
+            Event::new(completed(None)).kind
+        );
+
+        let legacy = r#"{
+            "meta": {
+                "schema_version": 1,
+                "monotonic": {"secs": 0, "nanos": 0},
+                "wall_clock": {"secs_since_epoch": 0, "nanos_since_epoch": 0}
+            },
+            "kind": {
+                "kind": "Provider",
+                "payload": {
+                    "kind": "RequestCompleted",
+                    "payload": {
+                        "request_id": "req-old",
+                        "provider": "openai",
+                        "profile": null,
+                        "protocol": "openai-chat-completions",
+                        "model": "gpt-test",
+                        "streaming": true,
+                        "duration_ms": 500,
+                        "input_tokens": 10,
+                        "output_tokens": 20,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "finish_reason": "stop"
+                    }
+                }
+            }
+        }"#;
+        let restored: Event = serde_json::from_str(legacy).expect("legacy payload");
+        assert!(matches!(
+            restored.kind,
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                generation: None,
+                ..
+            })
+        ));
     }
 
     // Given: 失敗分類の全 ProviderFailureKind バリアント。
@@ -3981,6 +4105,7 @@ mod tests {
         assert_eq!(
             restored.kind,
             EventKind::Provider(ProviderEvent::RequestCompleted {
+                generation: None,
                 cursor_transport: None,
                 usage_reported: true,
                 request_id: "req-1700000000000-3".into(),

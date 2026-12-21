@@ -213,6 +213,7 @@ fn request(id: &str, purpose: &str, tokens: u64) -> storage::usage::UsageRequest
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: Some(0.0),
         service_tier: None,

@@ -261,6 +261,7 @@ fn old_request(id: &str, run: &str, at_ns: i64) -> UsageRequestRecord {
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 5,
         cost_usd: Some(0.5),
         usage_reported: true,

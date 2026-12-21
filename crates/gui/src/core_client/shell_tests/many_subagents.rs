@@ -353,12 +353,19 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                     latest: RequestTiming {
                                         tokens_per_second_x10: Some(333),
                                         ttft_ms: Some(840),
+                                        generation_tokens_per_second_x10: Some(450),
+                                        // Deliberately different from `ttft_ms` (840):
+                                        // the status line shows the new TTFT.
+                                        generation_ttft_ms: Some(300),
                                         ..Default::default()
                                     },
                                 }),
                                 conversation_average: RequestTiming {
                                     tokens_per_second_x10: Some(500),
                                     ttft_ms: Some(1_200),
+                                    generation_tokens_per_second_x10: Some(750),
+                                    // Deliberately different from `ttft_ms` (1_200).
+                                    generation_ttft_ms: Some(900),
                                     ..Default::default()
                                 },
                                 lanes: Default::default(),
@@ -385,8 +392,13 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
         let (_, queries) = screen.flush_recording(ROWS);
         inspect(&screen, queries);
     }
-    screen.harness.get_by_label("33.3 tok/s (avg 50.0 tok/s)");
-    screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
+    screen
+        .harness
+        .get_by_label("Effective 33.3 tok/s (avg 50.0)");
+    screen
+        .harness
+        .get_by_label("Generation ~45.0 tok/s (avg ~75.0)");
+    screen.harness.get_by_label("TTFT 300ms (avg 900ms)");
     // The runs list is scrolled with the wheel until its tail comes into view and asks for the
     // next page.
     for _ in 0..40 {
@@ -487,11 +499,18 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                             latest: RequestTiming {
                                 tokens_per_second_x10: Some(333),
                                 ttft_ms: Some(840),
+                                generation_tokens_per_second_x10: Some(450),
+                                // Deliberately different from `ttft_ms` (840): the card
+                                // shows the new TTFT.
+                                generation_ttft_ms: Some(300),
                                 ..Default::default()
                             },
                             average: RequestTiming {
                                 tokens_per_second_x10: Some(500),
                                 ttft_ms: Some(1_200),
+                                generation_tokens_per_second_x10: Some(750),
+                                // Deliberately different from `ttft_ms` (1_200).
+                                generation_ttft_ms: Some(900),
                                 ..Default::default()
                             },
                         }),
@@ -502,8 +521,11 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
     }
     // The list card and the stacked pane both carry the name.
     assert!(screen.harness.get_all_by_label("kid 0").count() >= 1);
-    screen.harness.get_by_label("TTFT 1.2s");
-    screen.harness.get_by_label("50.0 tok/s").hover();
+    screen.harness.get_by_label("TTFT avg 900ms");
+    screen
+        .harness
+        .get_by_label("Generation avg ~75.0 tok/s")
+        .hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(

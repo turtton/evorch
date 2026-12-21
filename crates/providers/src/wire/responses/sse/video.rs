@@ -92,6 +92,8 @@ impl ResponsesStreamInterpreter {
                 arguments_delta: item.to_string(),
             }],
             completion: None,
+            // The item's whole JSON is replayed at its done event, not a received delta.
+            generation_excluded: true,
         }))
     }
 }

@@ -63,6 +63,29 @@ struct Timing<'a> {
     request_ms: u128,
     ttft_ms: u128,
     ttft_count: u128,
+    /// Numerator and denominator of the generation rate, summed over the rows that qualify.
+    generation_output: u128,
+    generation_ms: u128,
+    /// Observed first generation output times.
+    generation_ttft_ms: u128,
+    generation_ttft_count: u128,
+}
+
+/// The generation span of `row`: `(output_tokens - 1, duration_ms - generation_ttft_ms)` when
+/// the request observed a usable streamed generation span, reported usage and has more than
+/// one output token, and `None` otherwise. The first observed output counts as one token, and
+/// the span is the time after it, ending at completion. An inconsistent observation is not
+/// corrected into a measurement.
+fn generation_span(row: &UsageRequestRecord) -> Option<(u128, u128)> {
+    let observation = row.generation?;
+    let duration_ms = request_ms(row)?;
+    if !observation.usable_span || row.output_tokens <= 1 || observation.first_ms >= duration_ms {
+        return None;
+    }
+    Some((
+        u128::from(row.output_tokens - 1),
+        u128::from(duration_ms - observation.first_ms),
+    ))
 }
 
 impl<'a> Timing<'a> {
@@ -85,6 +108,18 @@ impl<'a> Timing<'a> {
             self.ttft_ms += u128::from(ttft);
             self.ttft_count += 1;
         }
+        // An observation later than the request duration is not a measurement of it; the
+        // first output time is still counted only when it is within the duration.
+        if let Some(observation) = row.generation
+            && observation.first_ms <= row.duration_ms
+        {
+            self.generation_ttft_ms += u128::from(observation.first_ms);
+            self.generation_ttft_count += 1;
+        }
+        if let Some((output, span_ms)) = generation_span(row) {
+            self.generation_output += output;
+            self.generation_ms += span_ms;
+        }
     }
 
     fn latest(&self) -> RequestTiming {
@@ -93,6 +128,12 @@ impl<'a> Timing<'a> {
                 tokens_per_second_x10: request_ms(row)
                     .and_then(|ms| rate(u128::from(row.output_tokens), u128::from(ms))),
                 ttft_ms: row.ttft_ms,
+                generation_tokens_per_second_x10: generation_span(row)
+                    .and_then(|(output, span_ms)| rate(output, span_ms)),
+                generation_ttft_ms: row
+                    .generation
+                    .filter(|observation| observation.first_ms <= row.duration_ms)
+                    .map(|observation| observation.first_ms),
                 input_tokens: row.usage_reported.then_some(row.input_tokens),
                 cache_read_tokens: row.usage_reported.then_some(row.cache_read_tokens),
             })
@@ -102,6 +143,8 @@ impl<'a> Timing<'a> {
         RequestTiming {
             tokens_per_second_x10: rate(self.output, self.request_ms),
             ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
+            generation_tokens_per_second_x10: rate(self.generation_output, self.generation_ms),
+            generation_ttft_ms: rounded_ratio(self.generation_ttft_ms, self.generation_ttft_count),
             ..RequestTiming::default()
         }
     }

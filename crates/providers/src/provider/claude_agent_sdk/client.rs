@@ -4369,8 +4369,11 @@ async fn pump(
         match frame {
             BridgeFrame::StreamEvent { event, .. } => {
                 output_seen = true;
+                // One bridge stream event is one receive unit of the generation observation.
+                observer.begin_generation_batch();
                 for delta in convert::deltas(&event) {
                     observer.note_delta(&delta);
+                    observer.note_generation(&delta);
                     let _ = tx.send(Ok(delta)).await;
                 }
             }

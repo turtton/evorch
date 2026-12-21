@@ -192,6 +192,7 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 Ok(FrameInterpretation {
                     events: vec![StreamEvent::ReasoningDelta { text: event.delta }],
                     completion: None,
+                    ..Default::default()
                 })
             }
             "response.output_text.delta" => {
@@ -208,6 +209,7 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 Ok(FrameInterpretation {
                     events: vec![StreamEvent::TextDelta { text: event.delta }],
                     completion: None,
+                    ..Default::default()
                 })
             }
             "response.output_item.added" | "response.output_item.done" => {
@@ -260,6 +262,9 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                                 arguments_delta,
                             }],
                             completion: None,
+                            // The done item restates the name and completes the arguments
+                            // from the whole text: only the added item is a received delta.
+                            generation_excluded: done,
                         })
                     }
                     OutputItem::CustomToolCall {
@@ -268,12 +273,18 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                         name,
                         input,
                     } => {
+                        // An added item with neither a name nor an input only opens the wrapper
+                        // JSON; the name alone is a received start of the call and is counted.
+                        let synthesized = name.is_empty() && input.is_empty();
                         let event = self
                             .custom_tool(&id, event.output_index)
                             .item(call_id, name, &input, done)?;
                         Ok(FrameInterpretation {
                             events: vec![event],
                             completion: None,
+                            // done closes the wrapper JSON and restates the name; only an added
+                            // item without a name or an input is pure synthesis.
+                            generation_excluded: done || synthesized,
                         })
                     }
                     OutputItem::Other => Ok(FrameInterpretation::default()),
@@ -294,6 +305,7 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                         arguments_delta: event.delta,
                     }],
                     completion: None,
+                    ..Default::default()
                 })
             }
             "response.function_call_arguments.done" => {
@@ -308,16 +320,21 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                         arguments_delta,
                     }],
                     completion: None,
+                    // The done event restates the whole arguments; its suffix is completion.
+                    generation_excluded: true,
                 })
             }
             "response.custom_tool_call_input.delta" => {
                 let event: FunctionArgumentsDelta = parse(value)?;
+                let empty = event.delta.is_empty();
                 let event = self
                     .custom_tool(&event.item_id, event.output_index)
                     .delta(&event.delta)?;
                 Ok(FrameInterpretation {
                     events: vec![event],
                     completion: None,
+                    // An empty input still opens the wrapper JSON around it.
+                    generation_excluded: empty,
                 })
             }
             "response.custom_tool_call_input.done" => {
@@ -328,6 +345,8 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 Ok(FrameInterpretation {
                     events: event.into_iter().collect(),
                     completion: None,
+                    // Closing the wrapper JSON is synthesis, not a received delta.
+                    generation_excluded: true,
                 })
             }
             "response.completed" => {
@@ -348,6 +367,7 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 Ok(FrameInterpretation {
                     events: Vec::new(),
                     completion: Some((usage, self.natural_finish_reason())),
+                    ..Default::default()
                 })
             }
             "response.incomplete" => {
@@ -381,6 +401,7 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                 Ok(FrameInterpretation {
                     events: Vec::new(),
                     completion: Some((usage, finish_reason)),
+                    ..Default::default()
                 })
             }
             "response.failed" => {

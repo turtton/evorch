@@ -58,6 +58,19 @@ pub(crate) struct AttemptObserver {
     started_emitted: bool,
     first_token_emitted: bool,
     terminal_emitted: bool,
+    /// Receive-unit counter for the streamed generation observation. Bumped once per
+    /// unit of bytes/frames the provider hands the observer, so deltas interpreted from
+    /// one unit never count as time-separated observations of each other.
+    generation_batch: u64,
+    /// Time from the attempt start to the first observed generation delta.
+    generation_first_ms: Option<u64>,
+    /// The receive unit the first generation delta was observed in.
+    generation_first_batch: u64,
+    /// A further nonempty generation delta was observed in a later unit, at a later
+    /// millisecond than `generation_first_ms`.
+    generation_span_usable: bool,
+    /// At least one nonempty reasoning delta was observed in this attempt.
+    generation_reasoning_seen: bool,
     /// provider が終端で usage を報告しなかった。ゼロを実測として cache 観測へ流さない。
     usage_missing: bool,
     cache: Option<cache::CacheObservation>,
@@ -99,6 +112,11 @@ impl AttemptObserver {
             started_emitted: false,
             first_token_emitted: false,
             terminal_emitted: false,
+            generation_batch: 0,
+            generation_first_ms: None,
+            generation_first_batch: 0,
+            generation_span_usable: false,
+            generation_reasoning_seen: false,
             usage_missing: false,
             cache: None,
             cache_input_candidate: None,
@@ -204,6 +222,61 @@ impl AttemptObserver {
         });
     }
 
+    /// Start a new receive unit of the streamed generation observation. Every canonical
+    /// delta interpreted from the bytes that follow belongs to this one unit; a delta of
+    /// another unit is a separate observation in time.
+    pub(crate) fn begin_generation_batch(&mut self) {
+        self.generation_batch = self.generation_batch.wrapping_add(1);
+    }
+
+    /// Record a canonical delta for the streamed generation observation.
+    ///
+    /// Independent of [`Self::note_delta`]: the old TTFT fires once and returns, while this
+    /// keeps watching for a later delta and for reasoning until its evidence is complete.
+    /// Counts only nonempty reasoning and text deltas and tool-call deltas that carry a
+    /// nonempty name or argument fragment; the clock is read only while evidence is still
+    /// missing.
+    pub(crate) fn note_generation(&mut self, event: &StreamEvent) {
+        if !self.streaming {
+            return;
+        }
+        let (nonempty, reasoning) = match event {
+            StreamEvent::ReasoningDelta { text } => (!text.is_empty(), true),
+            StreamEvent::TextDelta { text } => (!text.is_empty(), false),
+            StreamEvent::ToolCallDelta {
+                name,
+                arguments_delta,
+                ..
+            } => (
+                name.as_deref().is_some_and(|name| !name.is_empty()) || !arguments_delta.is_empty(),
+                false,
+            ),
+            StreamEvent::Completed { .. } => return,
+        };
+        if !nonempty {
+            return;
+        }
+        if reasoning {
+            self.generation_reasoning_seen = true;
+        }
+        match self.generation_first_ms {
+            None => {
+                self.generation_first_ms = Some(self.elapsed_ms());
+                self.generation_first_batch = self.generation_batch;
+            }
+            Some(first) if !self.generation_span_usable => {
+                if self.generation_batch != self.generation_first_batch {
+                    let now = self.elapsed_ms();
+                    // Equal milliseconds cannot be told apart at this precision.
+                    if now > first {
+                        self.generation_span_usable = true;
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
     /// canonical 差分を TTFT 観測へ反映する。
     pub(crate) fn note_delta(&mut self, event: &StreamEvent) {
         if !self.streaming || self.first_token_emitted {
@@ -251,7 +324,19 @@ impl AttemptObserver {
             FinishReason::Other(_) => "other".to_string(),
         };
         let finish_reason_label = finish_reason.clone();
+        // The reasoning breakdown is only known here: a request that reports reasoning
+        // tokens whose deltas never reached us was not observed generating them, so its
+        // span cannot be used to rate the visible output.
+        let generation = self.generation_first_ms.map(|first_ms| {
+            let unobserved_reasoning = usage.reasoning_tokens.is_some_and(|tokens| tokens > 0)
+                && !self.generation_reasoning_seen;
+            event_bus::GenerationObservation {
+                first_ms,
+                usable_span: self.generation_span_usable && !unobserved_reasoning,
+            }
+        });
         self.emit(ProviderEvent::RequestCompleted {
+            generation,
             request_id: self.request_id.clone(),
             provider: self.provider.clone(),
             profile: self.profile.clone(),
@@ -343,6 +428,11 @@ impl AttemptObserver {
         self.first_token_emitted = false;
         self.terminal_emitted = false;
         self.usage_missing = false;
+        self.generation_batch = 0;
+        self.generation_first_ms = None;
+        self.generation_first_batch = 0;
+        self.generation_span_usable = false;
+        self.generation_reasoning_seen = false;
     }
 
     fn emit_failed_kind(&mut self, failure: ProviderFailureKind, detail: Option<String>) {
@@ -847,6 +937,354 @@ mod tests {
         observer.note_delta(&StreamEvent::TextDelta {
             text: "x".to_string(),
         });
+        observer.note_generation(&StreamEvent::TextDelta {
+            text: "x".to_string(),
+        });
         observer.emit_failed(&ProviderError::Timeout);
+    }
+
+    fn reasoning(text: &str) -> StreamEvent {
+        StreamEvent::ReasoningDelta {
+            text: text.to_string(),
+        }
+    }
+
+    fn text(text: &str) -> StreamEvent {
+        StreamEvent::TextDelta {
+            text: text.to_string(),
+        }
+    }
+
+    fn usage(output_tokens: u64, reasoning_tokens: Option<u64>) -> Usage {
+        Usage {
+            context_tokens: None,
+            input_tokens: 10,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens,
+        }
+    }
+
+    fn completed_generation(event: &ProviderEvent) -> Option<event_bus::GenerationObservation> {
+        match event {
+            ProviderEvent::RequestCompleted { generation, .. } => *generation,
+            other => panic!("RequestCompleted を期待: {other:?}"),
+        }
+    }
+
+    /// Drains the attempt events up to and including `RequestCompleted`.
+    async fn next_completed(rx: &mut event_bus::EventReceiver) -> ProviderEvent {
+        loop {
+            match rx.recv().await.expect("観測イベントを受信できる").kind {
+                EventKind::Provider(event @ ProviderEvent::RequestCompleted { .. }) => {
+                    return event;
+                }
+                EventKind::Provider(_) | EventKind::Diagnostic(_) => continue,
+                other => panic!("attempt 以外のイベントを受信しました: {other:?}"),
+            }
+        }
+    }
+
+    // Given: paused time 上の streaming attempt で reasoning が先に届き text が後から届く
+    // When: 各受信単位を分けて記録し完了する
+    // Then: 新 TTFT は reasoning 到達時点、従来 TTFT は text 到達時点で、別々に観測される
+    #[tokio::test(start_paused = true)]
+    async fn generation_ttft_counts_reasoning_while_the_old_ttft_waits_for_visible_text() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(4)).await;
+        observer.begin_generation_batch();
+        let first = reasoning("考察");
+        observer.note_delta(&first);
+        observer.note_generation(&first);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), rx.recv())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_millis(7)).await;
+        observer.begin_generation_batch();
+        let visible = text("答え");
+        observer.note_delta(&visible);
+        observer.note_generation(&visible);
+        assert!(matches!(
+            next_provider_event(&mut rx).await,
+            ProviderEvent::FirstTokenObserved { ttft_ms: 12, .. }
+        ));
+        tokio::time::advance(Duration::from_millis(89)).await;
+
+        observer.emit_completed(&usage(20, Some(5)), FinishReason::Stop);
+
+        assert_eq!(
+            completed_generation(&next_completed(&mut rx).await),
+            Some(event_bus::GenerationObservation {
+                first_ms: 4,
+                usable_span: true,
+            })
+        );
+    }
+
+    // Given: 同一の受信単位に複数の有効差分が入っている attempt
+    // When: その単位だけを記録し、後続の単位で別の差分を記録せずに完了する
+    // Then: 新 TTFT は観測されるが、生成区間は使えない（単発のまとめ送りを速度と誤認しない）
+    #[tokio::test(start_paused = true)]
+    async fn deltas_in_one_receive_unit_do_not_make_a_usable_span() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        observer.begin_generation_batch();
+        for event in [reasoning("考"), reasoning("察"), text("答え")] {
+            observer.note_delta(&event);
+            observer.note_generation(&event);
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+
+        observer.emit_completed(&usage(40, Some(2)), FinishReason::Stop);
+
+        assert_eq!(
+            completed_generation(&next_completed(&mut rx).await),
+            Some(event_bus::GenerationObservation {
+                first_ms: 30,
+                usable_span: false,
+            })
+        );
+    }
+
+    // Given: 同一の受信単位の差分の後に、同じ ms のまま別単位の差分が届く attempt
+    // When: 完了する / Then: ms 精度で区別できないので生成区間は使えない
+    #[tokio::test(start_paused = true)]
+    async fn a_later_unit_in_the_same_millisecond_is_not_a_usable_span() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        observer.begin_generation_batch();
+        let first = reasoning("考");
+        observer.note_generation(&first);
+        observer.begin_generation_batch();
+        let second = text("え");
+        observer.note_generation(&second);
+        tokio::time::advance(Duration::from_millis(100)).await;
+
+        observer.emit_completed(&usage(10, Some(2)), FinishReason::Stop);
+
+        assert_eq!(
+            completed_generation(&next_completed(&mut rx).await),
+            Some(event_bus::GenerationObservation {
+                first_ms: 30,
+                usable_span: false,
+            })
+        );
+    }
+
+    // Given: usage が正の reasoning 内訳を報告したが reasoning 差分は一度も届かなかった attempt
+    // When: 完了する / Then: 新 TTFT は観測されても生成区間は使えない（隠れた推論を可視出力の時間だけで割らない）
+    #[tokio::test(start_paused = true)]
+    async fn unobserved_reasoning_makes_the_span_unusable() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        observer.begin_generation_batch();
+        let first = text("答え");
+        observer.note_delta(&first);
+        observer.note_generation(&first);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        observer.begin_generation_batch();
+        let second = text("の続き");
+        observer.note_generation(&second);
+        tokio::time::advance(Duration::from_millis(250)).await;
+
+        observer.emit_completed(&usage(30, Some(20)), FinishReason::Stop);
+
+        assert_eq!(
+            completed_generation(&next_completed(&mut rx).await),
+            Some(event_bus::GenerationObservation {
+                first_ms: 50,
+                usable_span: false,
+            })
+        );
+    }
+
+    // Given: 非 streaming の attempt に有効差分を記録する / When: 完了する
+    // Then: 生成の観測は作られない
+    #[tokio::test(start_paused = true)]
+    async fn non_streaming_attempt_observes_no_generation() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), false);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
+        observer.begin_generation_batch();
+        let first = text("a");
+        observer.note_generation(&first);
+        tokio::time::advance(Duration::from_millis(5)).await;
+        observer.begin_generation_batch();
+        let second = text("b");
+        observer.note_generation(&second);
+
+        observer.emit_completed(&usage(10, None), FinishReason::Stop);
+
+        assert_eq!(completed_generation(&next_completed(&mut rx).await), None);
+    }
+
+    // Given: 空差分と ID だけの tool 差分だけが届く attempt
+    // When: 完了する / Then: 生成の観測は作られない
+    #[tokio::test(start_paused = true)]
+    async fn empty_deltas_and_bare_tool_ids_are_not_generation_output() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
+        observer.begin_generation_batch();
+        for event in [
+            text(""),
+            reasoning(""),
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call-1".to_string()),
+                name: None,
+                arguments_delta: String::new(),
+            },
+        ] {
+            observer.note_delta(&event);
+            observer.note_generation(&event);
+        }
+
+        observer.emit_completed(&usage(0, None), FinishReason::ToolUse);
+
+        assert_eq!(completed_generation(&next_completed(&mut rx).await), None);
+    }
+
+    // Given: tool 呼び出しの名前だけが先に届き、後から引数断片が別の受信単位で届く attempt
+    // When: 完了する / Then: 名前の断片を最初の生成出力として観測し、後続の引数断片で区間が使えるようになる
+    #[tokio::test(start_paused = true)]
+    async fn a_tool_name_then_argument_fragment_is_a_usable_generation_span() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(12)).await;
+        observer.begin_generation_batch();
+        let name = StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call-1".to_string()),
+            name: Some("read_file".to_string()),
+            arguments_delta: String::new(),
+        };
+        observer.note_delta(&name);
+        observer.note_generation(&name);
+        tokio::time::advance(Duration::from_millis(60)).await;
+        observer.begin_generation_batch();
+        let arguments = StreamEvent::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            arguments_delta: "{\"path\":".to_string(),
+        };
+        observer.note_generation(&arguments);
+
+        observer.emit_completed(&usage(15, None), FinishReason::ToolUse);
+
+        assert_eq!(
+            completed_generation(&next_completed(&mut rx).await),
+            Some(event_bus::GenerationObservation {
+                first_ms: 12,
+                usable_span: true,
+            })
+        );
+    }
+
+    // Given: 使えていた attempt を再送する
+    // When: restart_attempt の後に新しい attempt を完了する
+    // Then: 前の attempt の観測は持ち越されない
+    #[tokio::test(start_paused = true)]
+    async fn restart_attempt_discards_the_generation_observation() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        observer.begin_generation_batch();
+        let first = reasoning("考");
+        observer.note_generation(&first);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        observer.begin_generation_batch();
+        let second = text("え");
+        observer.note_generation(&second);
+
+        observer.restart_attempt();
+        observer.emit_started();
+        let started = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        observer.emit_completed(&usage(10, None), FinishReason::Stop);
+
+        let ProviderEvent::RequestStarted { request_id, .. } = started else {
+            panic!("started を期待")
+        };
+        let ProviderEvent::RequestCompleted {
+            request_id: completed_id,
+            generation,
+            ..
+        } = next_provider_event(&mut rx).await
+        else {
+            panic!("completed を期待")
+        };
+        assert_eq!(completed_id, request_id);
+        assert_eq!(generation, None);
+    }
+
+    // Given: usage 未報告で終端する streaming attempt
+    // When: 有効差分を時間を分けて記録して完了する
+    // Then: 新 TTFT は観測され、usage 未報告のフラグは変わらない
+    #[tokio::test(start_paused = true)]
+    async fn generation_ttft_is_observed_even_when_usage_is_missing() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut rx = bus.subscribe();
+        let mut observer = observer(Some(bus), true);
+        observer.emit_started();
+        let _ = next_provider_event(&mut rx).await;
+        tokio::time::advance(Duration::from_millis(9)).await;
+        observer.begin_generation_batch();
+        let first = reasoning("考");
+        observer.note_generation(&first);
+        tokio::time::advance(Duration::from_millis(40)).await;
+        observer.mark_usage_missing();
+
+        observer.emit_completed(&usage(0, None), FinishReason::Stop);
+
+        let event = next_completed(&mut rx).await;
+        let ProviderEvent::RequestCompleted {
+            generation,
+            usage_reported,
+            ..
+        } = event
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            generation,
+            Some(event_bus::GenerationObservation {
+                first_ms: 9,
+                usable_span: false,
+            })
+        );
+        assert!(!usage_reported);
     }
 }

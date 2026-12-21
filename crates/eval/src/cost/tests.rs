@@ -170,6 +170,7 @@ async fn unreported_requests_make_the_cost_incomplete_but_reported_zeros_do_not(
 fn event_and_record_inputs_both_keep_the_unreported_flag() {
     let completed = |usage_reported| {
         EventKind::Provider(ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             usage_reported,
             request_id: "r".into(),
@@ -223,6 +224,7 @@ fn event_and_record_inputs_both_keep_the_unreported_flag() {
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: None,
         service_tier: None,

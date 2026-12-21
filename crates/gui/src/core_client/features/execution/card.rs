@@ -5,8 +5,9 @@ use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
-        RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-        context_metric, rate_text, ttft_text, wall_text,
+        GENERATION_HINT, RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint,
+        cache_notice, cache_text, context_metric, generation_rate_value, rate_value, ttft_text,
+        wall_text,
     },
 };
 use crate::core_client::subagent_panes::scope::role_name;
@@ -61,7 +62,12 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
     let (ctx, ctx_hint) = context_metric(context);
-    ui.horizontal_wrapped(|ui| {
+    // The metric labels are one short line each: keep the row pitch to the text, so the card's
+    // actions stay in the list of the default dock at 1024×768 without scrolling.
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 14.0;
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+        ui.horizontal_wrapped(|ui| {
         let show = |ui: &mut egui::Ui, label: &str, hint: &str| {
             metric_detailed(ui, label, hint, false);
         };
@@ -71,25 +77,40 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
             let (label, hint) = cache_notice(notice);
             metric_detailed(ui, &label, &hint, true);
         }
-        show(
+        metric_detailed(
             ui,
-            &rate_text(average.tokens_per_second_x10),
+            &format!("Effective avg {} tok/s", rate_value(average.tokens_per_second_x10)),
             &format!(
-                "{RATE_HINT}\nShown: average of the run's retained requests. Latest request: {}",
-                rate_text(latest.tokens_per_second_x10)
+                "{RATE_HINT}\nShown: average of the run's retained requests. Latest request: {} tok/s",
+                rate_value(latest.tokens_per_second_x10)
             ),
+            false,
         );
-        show(
+        metric_detailed(
             ui,
-            &format!("TTFT {}", ttft_text(average.ttft_ms)),
+            &format!(
+                "Generation avg {} tok/s",
+                generation_rate_value(average.generation_tokens_per_second_x10)
+            ),
+            &format!(
+                "{GENERATION_HINT}\nShown: average of the run's retained requests. Latest request: {} tok/s",
+                generation_rate_value(latest.generation_tokens_per_second_x10)
+            ),
+            false,
+        );
+        metric_detailed(
+            ui,
+            &format!("TTFT avg {}", ttft_text(average.generation_ttft_ms)),
             &format!(
                 "{TTFT_HINT}\nShown: average of the run's retained requests. Latest request: {}",
-                ttft_text(latest.ttft_ms)
+                ttft_text(latest.generation_ttft_ms)
             ),
+            false,
         );
         show(ui, &ctx, &ctx_hint);
         show(ui, &wall_text(wall.as_ref(), now), RUN_WALL_HINT);
         crate::core_client::idle_countdown::show(ui, idle_compact_due_at);
+        });
     });
 }
 
@@ -278,10 +299,11 @@ mod tests {
         namespaces::diagnostics::{RequestTiming, UsageTotals, UsageValue},
     };
 
-    // Given: a run whose latest request and retained-request average differ
-    // When: its metric row is drawn and the throughput and TTFT are hovered
+    // Given: a run whose latest request and retained-request average differ, including both
+    //        rate measures and the TTFT
+    // When: its metric row is drawn and the rates and TTFT are hovered
     // Then: the row shows the averages and the latest request's cache rate, and the hovers name
-    //       the latest request and the cumulative cache tokens
+    //       the latest request, the estimate and the cumulative cache tokens
     #[test]
     fn a_wrapped_metric_row_shows_averages_and_hovers_the_latest_request() {
         let usage = RunUsage {
@@ -300,12 +322,19 @@ mod tests {
             latest: RequestTiming {
                 tokens_per_second_x10: Some(333),
                 ttft_ms: Some(840),
+                generation_tokens_per_second_x10: Some(1_234),
+                // Deliberately different from `ttft_ms` (840): the card shows the
+                // generation-inclusive TTFT.
+                generation_ttft_ms: Some(500),
                 input_tokens: Some(200),
                 cache_read_tokens: Some(150),
             },
             average: RequestTiming {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
+                generation_tokens_per_second_x10: Some(987),
+                // Deliberately different from `ttft_ms` (1_200).
+                generation_ttft_ms: Some(900),
                 ..Default::default()
             },
         };
@@ -332,17 +361,73 @@ mod tests {
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
-        harness.get_by_label("TTFT 1.2s");
+        harness.get_by_label("Effective avg 50.0 tok/s");
+        harness.get_by_label("Generation avg ~98.7 tok/s");
+        harness.get_by_label("TTFT avg 900ms");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("33.3 tok/s").is_none());
         assert!(harness.query_by_label("TTFT 840ms").is_none());
-        harness.get_by_label("50.0 tok/s").hover();
+        // Each hover moves the pointer off the row first: an open tooltip would otherwise stay
+        // under the pointer and be the one read.
+        let away = egui::pos2(220.0, 200.0);
+        harness.get_by_label("Effective avg 50.0 tok/s").hover();
         harness.run();
         harness.get_by_label_contains("Latest request: 33.3 tok/s");
+        harness.hover_at(away);
+        harness.run();
+        {
+            // A wrapped label's centre falls between its two lines; hover its first line.
+            let rect = harness.get_by_label("Generation avg ~98.7 tok/s").rect();
+            harness.hover_at(egui::pos2(rect.left() + 30.0, rect.bottom() - 5.0));
+        }
+        harness.run();
+        harness.get_by_label_contains("Latest request: ~123.4 tok/s");
+        harness.hover_at(away);
+        harness.run();
+        harness.get_by_label("TTFT avg 900ms").hover();
+        harness.run();
+        harness.get_by_label_contains("Latest request: 500ms");
         assert!(harness.query_by_label("cache 30.0%").is_none());
         harness.get_by_label("cache 75.0%").hover();
         harness.run();
         harness.get_by_label_contains("Cumulative cached / all input tokens: 30 / 100");
+    }
+
+    // Given: a run with no observed generation span or generation TTFT
+    // When: its metric row is drawn
+    // Then: the missing values are dashes, never a fake zero or a `~` before a dash
+    #[test]
+    fn a_missing_generation_is_a_dash_without_the_estimate_mark() {
+        let usage = RunUsage {
+            measured: None,
+            wall_ms: 0,
+            running: false,
+            run: RunId::new("child").unwrap(),
+            total: Default::default(),
+            latest: Default::default(),
+            average: Default::default(),
+        };
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(230.0, 220.0))
+            .build_ui(|ui| {
+                metrics(
+                    ui,
+                    CardMetrics {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                        context: None,
+                        notice: None,
+                        idle_compact_due_at: None,
+                    },
+                );
+            });
+        harness.run();
+        harness.get_by_label("Effective avg — tok/s");
+        harness.get_by_label("Generation avg — tok/s");
+        harness.get_by_label("TTFT avg —");
+        assert!(harness.query_by_label("Generation avg ~— tok/s").is_none());
     }
 
     // Given: a run whose latest request changed an input nothing explains
@@ -397,12 +482,12 @@ mod tests {
             run: RunId::new("child").unwrap(),
             total: UsageValue::default(),
             latest: RequestTiming {
-                ttft_ms: latest_ttft_ms,
+                generation_ttft_ms: latest_ttft_ms,
                 ..Default::default()
             },
             average: RequestTiming {
                 tokens_per_second_x10: Some(500),
-                ttft_ms: Some(1_200),
+                generation_ttft_ms: Some(1_200),
                 ..Default::default()
             },
         };
@@ -429,7 +514,7 @@ mod tests {
                     );
                 });
             harness.run();
-            harness.get_by_label("TTFT 1.2s").hover();
+            harness.get_by_label("TTFT avg 1.2s").hover();
             harness.run();
             harness.get_by_label_contains(hover);
         }

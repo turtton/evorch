@@ -33,6 +33,7 @@ fn event(kind: impl Into<event_bus::EventKind>, seconds: u64) -> Event {
 
 fn completed(request_id: &str, run_id: Option<&str>) -> ProviderEvent {
     ProviderEvent::RequestCompleted {
+        generation: None,
         cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
@@ -77,6 +78,7 @@ fn record(request_id: &str, at: SystemTime, cost_usd: Option<f64>) -> UsageReque
         cache_write_tokens: 5,
         reasoning_tokens: None,
         ttft_ms: Some(300),
+        generation: None,
         duration_ms: 900,
         cost_usd,
         service_tier: None,
@@ -461,6 +463,151 @@ fn reported_requests_read_back_as_reported() {
         .usage_requests_between(0, i64::MAX)
         .unwrap();
     assert!(rows[0].record.usage_reported);
+}
+
+// Given: a stored request with a generation observation, a stored one without it, and a row
+//        whose observation is later than its own duration in the same batch
+// When: the batch is recorded and the rows are read back
+// Then: the observation survives a reopen, the row without one stays empty, and the abnormal
+//       observation is dropped without losing the row, its price or its old TTFT
+#[test]
+fn a_generation_observation_round_trips_and_an_impossible_one_is_dropped_alone() {
+    use event_bus::GenerationObservation;
+    let temp_dir = TempDir::new().unwrap();
+    let config = config(&temp_dir);
+    let storage = Storage::open(config.clone()).unwrap();
+    let now = SystemTime::now();
+    let observed = |id, generation| UsageRequestRecord {
+        generation,
+        ..record(id, now, Some(0.1))
+    };
+    storage
+        .handle()
+        .record_usage_requests(vec![
+            observed(
+                "observed",
+                Some(GenerationObservation {
+                    first_ms: 250,
+                    usable_span: true,
+                }),
+            ),
+            observed("old", None),
+            observed(
+                "impossible",
+                Some(GenerationObservation {
+                    first_ms: 901,
+                    usable_span: true,
+                }),
+            ),
+            observed(
+                "burst",
+                Some(GenerationObservation {
+                    first_ms: 0,
+                    usable_span: false,
+                }),
+            ),
+        ])
+        .unwrap();
+    storage.close();
+
+    let rows = Database::open_unchecked(&config)
+        .unwrap()
+        .usage_requests_between(0, i64::MAX)
+        .unwrap();
+    let by_id = |id: &str| {
+        rows.iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap_or_else(|| panic!("{id} is stored"))
+            .record
+            .clone()
+    };
+    assert_eq!(
+        by_id("observed").generation,
+        Some(GenerationObservation {
+            first_ms: 250,
+            usable_span: true,
+        })
+    );
+    assert_eq!(by_id("old").generation, None);
+    assert_eq!(
+        by_id("burst").generation,
+        Some(GenerationObservation {
+            first_ms: 0,
+            usable_span: false,
+        }),
+        "a real zero is kept"
+    );
+    let impossible = by_id("impossible");
+    assert_eq!(impossible.generation, None);
+    assert_eq!(impossible.ttft_ms, Some(300));
+    assert_eq!(impossible.output_tokens, 20);
+    assert_eq!(impossible.cost_usd, Some(0.1));
+}
+
+// Given: a stored request whose generation columns hold a value the writer cannot produce
+//        (a negative first ms, a non-integer span flag) next to an ordinary row
+// When: the request list is read back
+// Then: the whole list still loads, only that observation is absent, and the row's own
+//       fields and price are intact
+#[test]
+fn a_corrupt_stored_generation_column_only_drops_that_observation() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config(&temp_dir);
+    let storage = Storage::open(config.clone()).unwrap();
+    let now = SystemTime::now();
+    storage
+        .handle()
+        .record_usage_requests(vec![
+            UsageRequestRecord {
+                generation: Some(event_bus::GenerationObservation {
+                    first_ms: 200,
+                    usable_span: true,
+                }),
+                ..record("healthy", now, Some(0.2))
+            },
+            UsageRequestRecord {
+                generation: Some(event_bus::GenerationObservation {
+                    first_ms: 100,
+                    usable_span: false,
+                }),
+                ..record("corrupt", now, Some(0.3))
+            },
+        ])
+        .unwrap();
+    storage.close();
+    {
+        let conn = Connection::open(&config.db_path).unwrap();
+        conn.execute(
+            "UPDATE usage_requests SET generation_ttft_ms = -5, generation_span_usable = 'yes' \
+             WHERE request_id = 'corrupt'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let rows = Database::open_unchecked(&config)
+        .unwrap()
+        .usage_requests_between(0, i64::MAX)
+        .unwrap();
+    let by_id = |id: &str| {
+        rows.iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap_or_else(|| panic!("{id} is still listed"))
+            .record
+            .clone()
+    };
+    assert_eq!(
+        by_id("healthy").generation,
+        Some(event_bus::GenerationObservation {
+            first_ms: 200,
+            usable_span: true,
+        })
+    );
+    let corrupt = by_id("corrupt");
+    assert_eq!(corrupt.generation, None);
+    assert_eq!(corrupt.cost_usd, Some(0.3));
+    assert_eq!(corrupt.output_tokens, 20);
+    assert_eq!(corrupt.ttft_ms, Some(300));
 }
 
 #[test]

@@ -67,6 +67,7 @@ impl Fixture {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../undo/undo_v121.sql"),
             include_str!("../undo/undo_v120.sql"),
             include_str!("../undo/undo_v119.sql"),
             include_str!("../undo/undo_v118.sql"),
@@ -752,6 +753,7 @@ fn v46_upgrade_does_not_route_existing_questions_or_backfill_terminal_reports() 
     drop(storage);
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../undo/undo_v121.sql"),
         include_str!("../undo/undo_v120.sql"),
         include_str!("../undo/undo_v119.sql"),
         include_str!("../undo/undo_v118.sql"),

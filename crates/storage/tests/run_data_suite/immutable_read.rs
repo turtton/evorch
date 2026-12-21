@@ -27,6 +27,7 @@ fn request(id: &str) -> UsageRequestRecord {
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: None,
         service_tier: None,

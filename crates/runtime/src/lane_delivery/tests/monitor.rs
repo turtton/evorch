@@ -727,6 +727,7 @@ async fn provider_exit_before_startup_scan_still_grants_exact_five_minute_grace(
         .shared
         .bus
         .emit(Event::new(event_bus::ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             request_id: "pre-bind-request".into(),
             provider: "test".into(),

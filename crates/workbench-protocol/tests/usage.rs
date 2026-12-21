@@ -529,3 +529,67 @@ fn the_time_of_a_runs_measured_size_is_one_short_line() {
     assert!(usage(&"x".repeat(33)).validate().is_err());
     assert!(usage("").validate().is_err());
 }
+
+// Given: an old RequestTiming payload without the generation fields, one with them, and a
+//        payload carrying an unknown field
+// When: each is deserialized and the new one round-trips
+// Then: the old payload reads with both new fields absent, the new values survive the round
+//       trip without disturbing the old fields, a measured zero stays present, and the
+//       strict unknown-field refusal is unchanged
+#[test]
+fn a_request_timing_reads_the_generation_fields_additively_and_keeps_its_old_ones() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::RequestTiming;
+    let old: RequestTiming =
+        serde_json::from_value(json!({"tokens_per_second_x10": 333, "ttft_ms": 840})).unwrap();
+    assert_eq!(old.tokens_per_second_x10, Some(333));
+    assert_eq!(old.ttft_ms, Some(840));
+    assert_eq!(old.generation_tokens_per_second_x10, None);
+    assert_eq!(old.generation_ttft_ms, None);
+
+    let new = RequestTiming {
+        tokens_per_second_x10: Some(333),
+        ttft_ms: Some(840),
+        generation_tokens_per_second_x10: Some(0),
+        generation_ttft_ms: Some(0),
+        input_tokens: Some(200),
+        cache_read_tokens: Some(150),
+    };
+    let wire = serde_json::to_value(new).unwrap();
+    assert_eq!(wire["generation_tokens_per_second_x10"], 0);
+    assert_eq!(wire["generation_ttft_ms"], 0);
+    assert_eq!(wire["ttft_ms"], 840);
+    assert_eq!(wire["tokens_per_second_x10"], 333);
+    assert_eq!(serde_json::from_value::<RequestTiming>(wire).unwrap(), new);
+
+    // Absent generation fields are omitted from the wire, not sent as nulls.
+    let old_wire = serde_json::to_value(old).unwrap();
+    assert!(
+        !old_wire
+            .as_object()
+            .unwrap()
+            .contains_key("generation_ttft_ms")
+    );
+    assert!(
+        !old_wire
+            .as_object()
+            .unwrap()
+            .contains_key("generation_tokens_per_second_x10")
+    );
+
+    // The two TTFTs are distinct fields: a new TTFT never stands in for the old one.
+    let split: RequestTiming =
+        serde_json::from_value(json!({"ttft_ms": 840, "generation_ttft_ms": 300})).unwrap();
+    assert_eq!(
+        (split.ttft_ms, split.generation_ttft_ms),
+        (Some(840), Some(300))
+    );
+
+    assert!(
+        serde_json::from_value::<RequestTiming>(
+            json!({"tokens_per_second_x10": 333, "unexpected": 1})
+        )
+        .is_err(),
+        "unknown fields are still refused"
+    );
+}

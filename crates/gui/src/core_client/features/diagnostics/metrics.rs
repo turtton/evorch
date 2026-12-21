@@ -45,8 +45,9 @@ pub(crate) fn cache_notice(notice: &CacheMissNoticeView) -> (String, String) {
 
 pub(crate) const CACHE_HINT: &str =
     "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";
-pub(crate) const RATE_HINT: &str = "Effective request throughput: reported output tokens / total request time, including the time to first output. Output tokens may include reasoning produced before that first output. The average is weighted by request duration. TTFT is shown separately.";
-pub(crate) const TTFT_HINT: &str = "Time to first token, when observed on a completed response.";
+pub(crate) const RATE_HINT: &str = "Effective: reported output / total API time, including the initial wait. Output tokens may include reasoning produced before that first output. Average: total output / total API time.";
+pub(crate) const GENERATION_HINT: &str = "Generation (estimated, ~): (output - 1) / time from the first streamed output to completion, including reasoning and the final wait. Average: sums over measurable streams only. Not available for old history, single-output bursts, non-streaming requests or unobserved reasoning.";
+pub(crate) const TTFT_HINT: &str = "TTFT: time to the first observed reasoning, text or tool-call output (unlike the usage analysis' TTFT, which counts only visible output). Average: mean of the requests that observed one.";
 
 /// The cache hit rate of the latest request, `cache 80.0%`: `cache —` when no request
 /// reported its tokens, `cache 0%` when it hit nothing.
@@ -95,11 +96,14 @@ fn cache_percent(cached: u64, input: u64) -> String {
     format!("cache {}.{}%", tenths / 10, tenths % 10)
 }
 
-pub(crate) fn rate_text(tenths: Option<u64>) -> String {
-    tenths.map_or_else(
-        || "— tok/s".into(),
-        |n| format!("{}.{} tok/s", n / 10, n % 10),
-    )
+/// The numeric part of a rate, `33.3` or `—`, so a label can name the metric in front of it.
+pub(crate) fn rate_value(tenths: Option<u64>) -> String {
+    tenths.map_or_else(|| "—".into(), |n| format!("{}.{}", n / 10, n % 10))
+}
+
+/// An estimated rate's numeric part, marked with `~`; a missing one stays a bare dash.
+pub(crate) fn generation_rate_value(tenths: Option<u64>) -> String {
+    tenths.map_or_else(|| "—".into(), |n| format!("~{}.{}", n / 10, n % 10))
 }
 
 pub(crate) fn ttft_text(ms: Option<u64>) -> String {

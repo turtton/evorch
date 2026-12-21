@@ -211,6 +211,7 @@ async fn core_catalog_prices_usage_and_diagnostics_are_flushed_once() {
     }));
     bus.emit(event_bus::Event::new(
         event_bus::ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport: None,
             request_id: "core-priced".into(),
             provider: "openai".into(),

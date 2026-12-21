@@ -262,7 +262,11 @@ impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
         } else {
             None
         };
-        Ok(FrameInterpretation { events, completion })
+        Ok(FrameInterpretation {
+            events,
+            completion,
+            generation_excluded: false,
+        })
     }
 
     fn finish(&mut self) -> Result<FrameInterpretation, ProviderError> {

@@ -149,7 +149,9 @@ impl ProtocolVersion {
     /// denies unknown fields).
     /// Version 62 adds `RunWaitingKind::ResidentSession` (a running run queued for a Claude Agent SDK resident place),
     /// which an earlier peer cannot decode (it denies unknown variants).
-    pub const CURRENT: Self = Self(62);
+    /// Version 63 adds `RequestTiming::generation_tokens_per_second_x10` and `RequestTiming::generation_ttft_ms`,
+    /// which an earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(63);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

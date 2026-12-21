@@ -16,8 +16,9 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-    context_metric, rate_text, ttft_text, wall_text,
+    GENERATION_HINT, RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint,
+    cache_notice, cache_text, context_metric, generation_rate_value, rate_value, ttft_text,
+    wall_text,
 };
 use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -1821,29 +1822,34 @@ fn status_strip(
     shown: StatusUsage<'_>,
 ) {
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(SP_2);
-        let phase = thread_phase(cache, thread, root, activity);
-        phase_circle(ui, phase);
-        let state = status_label(cache, thread, root, phase);
-        ui.label(muted(state).size(FONT_SMALL));
-        status_metrics(ui, cache, thread, root, current, &shown);
-        // A conversation the core has not seen yet has run for no time; a known one the core
-        // has not answered for shows a dash.
-        let known = cache.threads.contains_key(thread.as_str());
-        let wall_label = if known || shown.wall.is_some() {
-            wall_text(shown.wall.as_ref(), shown.now)
-        } else {
-            NEW_CONVERSATION_WALL.to_owned()
-        };
-        metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
-        crate::core_client::idle_countdown::show(
-            ui,
-            current.and_then(|run| run.idle_compact_due_at),
-        );
-        if shown.wall.is_some_and(|wall| wall.running()) {
-            ui.ctx().request_repaint_after(WALL_REPAINT);
-        }
+    // The three named metrics make the row longer than the unnamed rates they replaced; a
+    // tighter gap between items keeps them on the row the unnamed rates shared.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(SP_2);
+            let phase = thread_phase(cache, thread, root, activity);
+            phase_circle(ui, phase);
+            let state = status_label(cache, thread, root, phase);
+            ui.label(muted(state).size(FONT_SMALL));
+            status_metrics(ui, cache, thread, root, current, &shown);
+            // A conversation the core has not seen yet has run for no time; a known one the core
+            // has not answered for shows a dash.
+            let known = cache.threads.contains_key(thread.as_str());
+            let wall_label = if known || shown.wall.is_some() {
+                wall_text(shown.wall.as_ref(), shown.now)
+            } else {
+                NEW_CONVERSATION_WALL.to_owned()
+            };
+            metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
+            crate::core_client::idle_countdown::show(
+                ui,
+                current.and_then(|run| run.idle_compact_due_at),
+            );
+            if shown.wall.is_some_and(|wall| wall.running()) {
+                ui.ctx().request_repaint_after(WALL_REPAINT);
+            }
+        });
     });
 }
 
@@ -1879,21 +1885,37 @@ fn status_metrics(
     metric_detailed(
         ui,
         &format!(
-            "{} (avg {})",
-            rate_text(latest.tokens_per_second_x10),
-            rate_text(average.tokens_per_second_x10),
+            "Effective {} tok/s (avg {})",
+            rate_value(latest.tokens_per_second_x10),
+            rate_value(average.tokens_per_second_x10),
         ),
-        RATE_HINT,
+        &format!(
+            "{RATE_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
+        false,
+    );
+    metric_detailed(
+        ui,
+        &format!(
+            "Generation {} tok/s (avg {})",
+            generation_rate_value(latest.generation_tokens_per_second_x10),
+            generation_rate_value(average.generation_tokens_per_second_x10),
+        ),
+        &format!(
+            "{GENERATION_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
         false,
     );
     metric_detailed(
         ui,
         &format!(
             "TTFT {} (avg {})",
-            ttft_text(latest.ttft_ms),
-            ttft_text(average.ttft_ms),
+            ttft_text(latest.generation_ttft_ms),
+            ttft_text(average.generation_ttft_ms),
         ),
-        TTFT_HINT,
+        &format!(
+            "{TTFT_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
+        ),
         false,
     );
     let (label, hint) = context_metric(current.and_then(|run| run.context));
@@ -2016,12 +2038,20 @@ mod tests {
                 latest: RequestTiming {
                     tokens_per_second_x10: Some(333),
                     ttft_ms: Some(840),
+                    generation_tokens_per_second_x10: Some(456),
+                    // Deliberately different from `ttft_ms` (840): the strip must show the
+                    // generation-inclusive TTFT.
+                    generation_ttft_ms: Some(300),
                     ..Default::default()
                 },
             }),
             conversation_average: RequestTiming {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
+                generation_tokens_per_second_x10: Some(789),
+                // Deliberately different from `ttft_ms` (1_200): the strip must show the
+                // generation-inclusive TTFT.
+                generation_ttft_ms: Some(900),
                 ..Default::default()
             },
             lanes: Default::default(),
@@ -2044,10 +2074,20 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
-        harness.get_by_label("TTFT — (avg 1.2s)");
+        harness.get_by_label("Effective — tok/s (avg 50.0)");
+        harness.get_by_label("Generation — tok/s (avg ~78.9)");
+        harness.get_by_label("TTFT — (avg 900ms)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
+        assert!(
+            harness
+                .query_by_label("Generation — tok/s (avg 45.6)")
+                .is_none()
+        );
+        assert!(
+            harness.query_by_label("TTFT — (avg 1.2s)").is_none(),
+            "the old ttft_ms is not what the strip shows"
+        );
         assert_eq!(harness.query_all_by_label("$—").count(), 1);
     }
 

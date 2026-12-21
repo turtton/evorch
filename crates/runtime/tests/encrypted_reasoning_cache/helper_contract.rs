@@ -26,6 +26,7 @@ fn started(id: &str) -> Event {
 
 fn completed(id: &str, input_tokens: u64, cache_read_tokens: u64) -> Event {
     Event::new(EventKind::Provider(ProviderEvent::RequestCompleted {
+        generation: None,
         cursor_transport: None,
         usage_reported: true,
         request_id: id.into(),

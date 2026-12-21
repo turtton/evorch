@@ -550,6 +550,7 @@ fn usage_request(request_id: &str, run_id: &str, at_ns: i64, purpose: &str) -> U
         cache_write_tokens: 0,
         reasoning_tokens: None,
         ttft_ms: None,
+        generation: None,
         duration_ms: 1,
         cost_usd: None,
         service_tier: None,
@@ -1512,6 +1513,7 @@ fn provider_terminal(
         })
     } else {
         Event::new(event_bus::ProviderEvent::RequestCompleted {
+            generation: None,
             cursor_transport,
             usage_reported: true,
             request_id: request_id.into(),

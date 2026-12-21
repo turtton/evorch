@@ -517,6 +517,7 @@ mod tests {
             (
                 "RequestCompleted.finish_reason",
                 ProviderEvent::RequestCompleted {
+                    generation: None,
                     cursor_transport: None,
                     usage_reported: true,
                     request_id: "q".into(),

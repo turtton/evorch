@@ -416,7 +416,11 @@ impl WireStreamInterpreter for AnthropicInterpreterAdapter {
     fn interpret(&mut self, frame: SseFrame) -> Result<FrameInterpretation, ProviderError> {
         let events = self.inner.interpret(&frame)?;
         let completion = self.inner.is_done().then(|| self.inner.take_result());
-        Ok(FrameInterpretation { events, completion })
+        Ok(FrameInterpretation {
+            events,
+            completion,
+            generation_excluded: false,
+        })
     }
 
     fn finish(&mut self) -> Result<FrameInterpretation, ProviderError> {

@@ -27,11 +27,13 @@ pub fn insert_requests(
             "INSERT OR IGNORE INTO usage_requests (request_id, at_ns, provider, profile, model, \
              run_id, parent_run_id, role, purpose, status, failure, finish_reason, input_tokens, \
              output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, \
-             duration_ms, cost_usd, service_tier, usage_reported, context_tokens) \
+             duration_ms, cost_usd, service_tier, usage_reported, context_tokens, \
+             generation_ttft_ms, generation_span_usable) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         )?;
         for record in records {
+            let generation = storable_generation(record);
             inserted += statement.execute(params![
                 record.request_id,
                 record.at_ns,
@@ -65,6 +67,10 @@ pub fn insert_requests(
                     .context_tokens
                     .map(|value| to_i64(value, "context tokens"))
                     .transpose()?,
+                generation
+                    .map(|observation| to_i64(observation.first_ms, "generation ttft"))
+                    .transpose()?,
+                generation.is_some_and(|observation| observation.usable_span),
             ])?;
         }
     }
@@ -172,7 +178,8 @@ const REQUEST_COLUMNS: &str = "SELECT r.request_id, r.at_ns, r.provider, r.profi
      r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, \
      r.reasoning_tokens, r.ttft_ms, r.duration_ms, r.cost_usd, r.service_tier, NULL, NULL, \
      date(r.at_ns / 1000000000, 'unixepoch', 'localtime'), \
-     time(r.at_ns / 1000000000, 'unixepoch', 'localtime'), r.usage_reported, r.context_tokens \
+     time(r.at_ns / 1000000000, 'unixepoch', 'localtime'), r.usage_reported, r.context_tokens, \
+     r.generation_ttft_ms, r.generation_span_usable \
      FROM usage_requests r";
 
 /// Requests in `[from_ns, to_ns)` ordered by time, joined with their owner.
@@ -533,6 +540,26 @@ pub fn list_daily(
     Ok(result)
 }
 
+/// The observation as it may be stored: a row whose first output is later than the
+/// request's own duration is not a measurement of this attempt. Only that observation is
+/// dropped (with a diagnostic that carries no body); the row, its price and the rest of
+/// the batch are kept.
+fn storable_generation(record: &UsageRequestRecord) -> Option<event_bus::GenerationObservation> {
+    let observation = record.generation?;
+    if observation.first_ms > record.duration_ms {
+        tracing::warn!(
+            request_id = %record.request_id,
+            provider = %record.provider,
+            model = %record.model,
+            first_ms = observation.first_ms,
+            duration_ms = record.duration_ms,
+            "generation observation is later than the request duration; dropped"
+        );
+        return None;
+    }
+    Some(observation)
+}
+
 fn request_record(row: &Row<'_>) -> Result<UsageRequestRecord, StorageError> {
     let optional = |index: usize, name: &'static str| -> Result<Option<u64>, StorageError> {
         row.get::<_, Option<i64>>(index)?
@@ -563,7 +590,46 @@ fn request_record(row: &Row<'_>) -> Result<UsageRequestRecord, StorageError> {
         service_tier: row.get(20)?,
         usage_reported: row.get(25)?,
         context_tokens: optional(26, "context tokens")?,
+        generation: stored_generation(row)?,
     })
+}
+
+/// Read the generation observation of a row. A value the schema cannot hold (a negative
+/// or non-integer column, a type the reader rejects) only invalidates that observation:
+/// the rest of the row and the rest of the list stay readable, with a diagnostic that
+/// carries no body.
+fn stored_generation(
+    row: &Row<'_>,
+) -> Result<Option<event_bus::GenerationObservation>, StorageError> {
+    let first = match row.get::<_, Option<i64>>(27) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, "stored generation ttft is unreadable; ignored");
+            return Ok(None);
+        }
+    };
+    let first_ms = match u64::try_from(first) {
+        Ok(value) => value,
+        Err(_) => {
+            tracing::warn!(
+                first_ms = first,
+                "stored generation ttft is negative; ignored"
+            );
+            return Ok(None);
+        }
+    };
+    let usable_span = match row.get::<_, bool>(28) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "stored generation span flag is unreadable; ignored");
+            return Ok(None);
+        }
+    };
+    Ok(Some(event_bus::GenerationObservation {
+        first_ms,
+        usable_span,
+    }))
 }
 
 fn non_empty(value: String) -> Option<String> {
