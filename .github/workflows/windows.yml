@@ -10,6 +10,8 @@ on:
       - crates/config/examples/eval_overlay.rs
       - crates/config/examples/eval_overlay/**
       - crates/config/tests/load_suite/auto_review_prompt.rs
+      - crates/config/tests/load_suite/explicit_include.rs
+      - crates/config/tests/fixtures/include_parity.toml
       - crates/config/tests/load_suite/eval_overlay.rs
       - crates/evorch-core/tests/support/windows*.rs
       - crates/**/tests/**windows*
@@ -82,7 +84,7 @@ jobs:
       - run: cargo test --locked -p core-launcher -p workbench-protocol --lib --features core-instance/recovery-test-support -- handoff update_paths lifecycle::update successor
       - run: cargo test --locked -p core-launcher --test windows_successor --features core-instance/recovery-test-support
       - run: cargo test --locked --no-fail-fast --features core-instance/recovery-test-support -p core-instance -p renderer-ipc -p workbench-client -p evorch
-      - run: cargo test --locked -p config --test settings_suite --test load_suite -- "core::" "auto_review_prompt::" "eval_overlay::"
+      - run: cargo test --locked -p config --lib --test settings_suite --test load_suite -- "include::tests::" the_shared_parity_cases_hold_for_the_core_loader "core::" "auto_review_prompt::" "eval_overlay::"
       - run: cargo test --locked -p test-socket-dir --lib
       - run: cargo test --locked -p test-support --lib state_directory_is_removed_when_the_process_exits
       - run: cargo test --locked -p apply-patch --test windows
@@ -186,7 +188,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::')
+          $gui = @('core_client::connection::data::', 'core_client::update::', 'core_client::clean_stop::', 'theme::fonts::', 'ui_settings::tests::')
           # A missing fixture should fail its own test and leave the GUI
           # and the other host checks running after earlier step failures.
           $env:EVORCH_TEST_MCP_SERVER = Join-Path $PWD 'target/debug/mcp-test-server.exe'
@@ -246,6 +248,9 @@ jobs:
             cargo test --locked --no-fail-fast -p gui -p workbench-host -p runtime -p evorch-offline --features runtime/recovery-test-support --lib --test cache_preservation_e2e -- @gui @hostTests @runtimeTests | Tee-Object -Variable lines
           }
           if ($guiExit -or $LASTEXITCODE) { throw 'Workbench tests failed' }
+          if (-not ($lines -match 'the_shared_parity_cases_hold_for_the_window_reader .* ok')) {
+            throw 'The GUI configuration parity test did not run'
+          }
           if (-not ($lines -match 'blob_completes_in_a_slot_and_old_epoch_header_is_rejected_without_reading_body .* ok')) {
             throw 'The GUI data channel test did not run'
           }

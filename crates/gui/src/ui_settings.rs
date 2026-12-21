@@ -317,11 +317,23 @@ fn env_keybinds(
     Ok(keybinds)
 }
 
+fn directory_has_pattern(directory: &Path) -> bool {
+    directory.components().any(|part| {
+        !matches!(part, std::path::Component::Prefix(p)
+                if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+            && part.as_os_str().to_string_lossy().contains(['*', '?'])
+    })
+}
+
 /// The files of the `include` list in the root of `main`, in the order the core merges them.
 /// The same rules as the core's loader (relative to `config_dir`, `~/`, a pattern only in the
 /// last component, each real file once, a missing direct file skipped), kept here because the
 /// GUI has no configuration type; the fixture of both is `config/tests/fixtures/include_parity.toml`.
-fn include_paths(config_dir: &Path, main: &toml::Table) -> Result<Vec<PathBuf>, String> {
+fn include_paths(
+    config_dir: &Path,
+    main: &toml::Table,
+    home: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
     use std::collections::BTreeSet;
     let Some(list) = main.get("include") else {
         return Ok(Vec::new());
@@ -332,36 +344,58 @@ fn include_paths(config_dir: &Path, main: &toml::Table) -> Result<Vec<PathBuf>, 
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let mut seen = BTreeSet::from([real(&config_dir.join("config.toml"))]);
     let mut files = Vec::new();
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
+        let unsupported = || format!("unsupported include entry at index {index}");
+        let inaccessible = |error: std::io::Error| {
+            format!(
+                "cannot read include entry at index {index} ({})",
+                error.kind()
+            )
+        };
         let entry = entry
             .as_str()
             .filter(|entry| !entry.trim().is_empty())
             .ok_or("include entries must be non-empty strings")?;
-        if entry.ends_with('/') || entry.contains("**") || entry.contains(['[', '{']) {
-            return Err(format!("unsupported include entry: {entry}"));
+        if entry.ends_with(std::path::is_separator)
+            || entry.contains("**")
+            || entry.contains(['[', '{'])
+        {
+            return Err(unsupported());
         }
-        let path = if let Some(rest) = entry.strip_prefix("~/") {
-            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .ok_or("include uses ~/ but HOME is not set")?;
-            PathBuf::from(home).join(rest)
+        let relative = entry.strip_prefix("~/");
+        let path = Path::new(relative.unwrap_or(entry));
+        // Joining to a verbatim Windows base can erase a wildcard before ..
+        if path.parent().is_some_and(directory_has_pattern) {
+            return Err(unsupported());
+        }
+        #[cfg(windows)]
+        if (relative.is_some() || !path.is_absolute())
+            && matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+            )
+        {
+            return Err(unsupported());
+        }
+        let path = if let Some(rest) = relative {
+            home.filter(|dir| !dir.as_os_str().is_empty())
+                .ok_or("include uses ~/ but the home directory is not set")?
+                .join(rest)
         } else if entry.starts_with('~') {
-            return Err(format!("unsupported include entry: {entry}"));
-        } else if Path::new(entry).is_absolute() {
-            PathBuf::from(entry)
+            return Err(unsupported());
+        } else if path.is_absolute() {
+            path.to_owned()
         } else {
-            config_dir.join(entry)
+            config_dir.join(path)
         };
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("include entry must name a file: {entry}"))?
+            .ok_or_else(unsupported)?
             .to_owned();
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
-        if directory
-            .to_str()
-            .is_some_and(|dir| dir.contains(['*', '?']))
-        {
-            return Err(format!("unsupported include entry: {entry}"));
+        if directory_has_pattern(directory) {
+            return Err(unsupported());
         }
         let direct = !name.contains(['*', '?']);
         let candidates = if direct {
@@ -370,24 +404,33 @@ fn include_paths(config_dir: &Path, main: &toml::Table) -> Result<Vec<PathBuf>, 
             }
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => vec![path],
-                Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+                Ok(_) => {
+                    return Err(format!(
+                        "include entry at index {index} is not a regular file"
+                    ));
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("{}: {error}", path.display())),
+                Err(error) => return Err(inaccessible(error)),
             }
         } else {
             let entries = match std::fs::read_dir(directory) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("{}: {error}", directory.display())),
+                Err(error) => return Err(inaccessible(error)),
             };
-            let mut found: Vec<(String, PathBuf)> = entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let file = entry.file_name().to_string_lossy().into_owned();
-                    (glob_matches(&name, &file) && entry.path().is_file())
-                        .then(|| (file, entry.path()))
-                })
-                .collect();
+            let mut found = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(inaccessible)?;
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if glob_matches(&name, &file) {
+                    match std::fs::metadata(entry.path()) {
+                        Ok(metadata) if metadata.is_file() => found.push((file, entry.path())),
+                        Ok(_) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(inaccessible(error)),
+                    }
+                }
+            }
             found.sort();
             found.into_iter().map(|(_, path)| path).collect()
         };
@@ -472,7 +515,11 @@ fn panel_table(
     let mut layers = Vec::new();
     let main_table = read(&main)?;
     let included = match &main_table {
-        Some(table) => include_paths(config_dir, table)?,
+        Some(table) => {
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(PathBuf::from);
+            include_paths(config_dir, table, home.as_deref())?
+        }
         None => Vec::new(),
     };
     layers.extend(main_table.map(|table| (main.clone(), table)));
@@ -851,6 +898,14 @@ mod tests {
         assert_eq!(config_dir_from(None, None), None);
     }
 
+    #[test]
+    fn empty_home_cannot_turn_an_include_into_a_cwd_lookup() {
+        let table = toml::from_str("include = ['~/missing.toml']").unwrap();
+        for home in [None, Some(Path::new(""))] {
+            assert!(include_paths(Path::new("."), &table, home).is_err());
+        }
+    }
+
     /// The cases the core loader (`config` load_suite) runs as well: same files, same result.
     #[test]
     fn the_shared_parity_cases_hold_for_the_window_reader() {
@@ -858,20 +913,31 @@ mod tests {
             .join("../config/tests/fixtures/include_parity.toml");
         let cases: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         for case in cases["case"].as_array().unwrap() {
+            if !cfg!(windows)
+                && case.get("windows_only").and_then(toml::Value::as_bool) == Some(true)
+            {
+                continue;
+            }
             let name = case["name"].as_str().unwrap();
             let dir = tempfile::tempdir().unwrap();
+            let canonical = dir.path().canonicalize().unwrap();
+            let literal = |base: &Path| {
+                toml::Value::String(base.join("abs/a.toml").display().to_string()).to_string()
+            };
             for (file, text) in case["files"].as_table().unwrap() {
                 let text = text
                     .as_str()
                     .unwrap()
-                    .replace("{dir}", &dir.path().display().to_string());
+                    .replace("{absolute}", &literal(dir.path()))
+                    .replace("{canonical}", &literal(&canonical));
                 let target = dir.path().join(file);
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 std::fs::write(target, text).unwrap();
             }
-            let read = panel_table(dir.path(), []);
+            let read = panel_table(&canonical, []);
             if case["error"].as_bool().unwrap() {
-                assert!(read.is_err(), "{name}");
+                let error = read.expect_err(name);
+                assert!(!error.contains("private-value"), "{name}");
             } else {
                 let expected: BTreeMap<String, String> = case["expect"].clone().try_into().unwrap();
                 assert_eq!(read.expect(name), expected, "{name}");
