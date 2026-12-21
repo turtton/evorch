@@ -269,6 +269,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         );
         assert!(description(name).contains("git diff --cached --name-status"));
         assert!(description(name).contains("git diff --numstat"));
+        assert!(description(name).contains("git diff --stat for graphs"));
         assert!(description(name).contains("git diff --shortstat"));
         assert!(description(name).contains("Add --minimal"));
         assert!(description(name).contains("--ignore-submodules=all for paired pointers"));

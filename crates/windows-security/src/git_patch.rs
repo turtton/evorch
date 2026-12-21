@@ -126,6 +126,13 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Stat {
+    Numbers,
+    Summary,
+    Graph,
+}
+
 /// A display format changes only the rendering of verified differences.
 /// Replay patches and status never accept these request markers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,8 +140,7 @@ pub(crate) enum Output {
     Patch,
     NameOnly,
     NameStatus,
-    Numstat { minimal: bool },
-    Shortstat { minimal: bool },
+    Stats { kind: Stat, minimal: bool },
 }
 
 impl Output {
@@ -147,26 +153,31 @@ impl Output {
             Self::Patch => None,
             Self::NameOnly => Some("--diff-name-only"),
             Self::NameStatus => Some("--diff-name-status"),
-            Self::Numstat { minimal: false } => Some("--diff-numstat"),
-            Self::Shortstat { minimal: false } => Some("--diff-shortstat"),
-            Self::Numstat { minimal: true } => Some("--diff-numstat --minimal"),
-            Self::Shortstat { minimal: true } => Some("--diff-shortstat --minimal"),
+            Self::Stats { kind, minimal } => Some(match (kind, minimal) {
+                (Stat::Numbers, false) => "--diff-numstat",
+                (Stat::Summary, false) => "--diff-shortstat",
+                (Stat::Graph, false) => "--diff-stat",
+                (Stat::Numbers, true) => "--diff-numstat --minimal",
+                (Stat::Summary, true) => "--diff-shortstat --minimal",
+                (Stat::Graph, true) => "--diff-stat --minimal",
+            }),
         }
     }
 
     #[cfg(feature = "diff-worker")]
+    pub(crate) fn statistics() -> impl Iterator<Item = Self> {
+        [Stat::Numbers, Stat::Summary, Stat::Graph]
+            .into_iter()
+            .flat_map(|kind| [false, true].map(|minimal| Self::Stats { kind, minimal }))
+    }
+
+    #[cfg(feature = "diff-worker")]
     pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
-        [
-            Self::NameOnly,
-            Self::NameStatus,
-            Self::Numstat { minimal: false },
-            Self::Shortstat { minimal: false },
-            Self::Numstat { minimal: true },
-            Self::Shortstat { minimal: true },
-        ]
-        .into_iter()
-        .find(|o| o.marker().is_some_and(|m| marker == m))
-        .unwrap_or(Self::Patch)
+        [Self::NameOnly, Self::NameStatus]
+            .into_iter()
+            .chain(Self::statistics())
+            .find(|o| o.marker().is_some_and(|m| marker == m))
+            .unwrap_or(Self::Patch)
     }
 }
 
@@ -233,12 +244,7 @@ fn only_cached_ancestor_name_comparisons_are_metadata_only() {
 #[cfg(all(test, feature = "diff-worker"))]
 #[test]
 fn statistic_formats_need_both_blobs_and_their_attributes() {
-    for output in [
-        Output::Numstat { minimal: false },
-        Output::Shortstat { minimal: false },
-        Output::Numstat { minimal: true },
-        Output::Shortstat { minimal: true },
-    ] {
+    for output in Output::statistics() {
         let marker = output.marker().unwrap();
         assert_eq!(Output::from_marker(marker.as_ref()), output);
         assert_eq!(

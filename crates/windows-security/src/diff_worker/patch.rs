@@ -3,6 +3,7 @@
 mod replay;
 mod stats;
 use super::{Output, config::Settings, repository::unsupported};
+use crate::git_patch::Stat;
 use gix_hash::{Kind, ObjectId, Prefix};
 use similar::TextDiff;
 use std::io::{self, Write};
@@ -85,7 +86,7 @@ pub(super) enum Format<'a> {
 
 impl Patch {
     pub(super) fn finish(mut self) -> io::Result<Vec<u8>> {
-        self.summary.write_to(&mut self.bytes)?;
+        std::mem::take(&mut self.summary).write_to(&mut self)?;
         Ok(self.bytes)
     }
 
@@ -99,7 +100,7 @@ impl Patch {
         match output {
             Output::NameStatus => write!(self, "{code}\t")?,
             Output::NameOnly => (),
-            Output::Patch | Output::Numstat { .. } | Output::Shortstat { .. } => {
+            Output::Patch | Output::Stats { .. } => {
                 return Err(unsupported());
             }
         }
@@ -128,12 +129,7 @@ impl Patch {
             };
             return self.named(settings, output, code, path);
         }
-        if let Format::Display(
-            _,
-            settings,
-            output @ (Output::Numstat { minimal } | Output::Shortstat { minimal }),
-        ) = format
-        {
+        if let Format::Display(_, settings, Output::Stats { kind, minimal }) = format {
             let old = before.map_or(&[][..], |v| v.data);
             let new = after.map_or(&[][..], |v| v.data);
             let counts = if binary_diff || binary(old) || binary(new) {
@@ -146,10 +142,14 @@ impl Patch {
                     Instant::now() + LINE_TIMEOUT,
                 )?)
             };
-            return match output {
-                Output::Numstat { .. } => stats::row(self, counts, &settings.quote(path)),
-                Output::Shortstat { .. } => self.summary.add(counts),
-                _ => unreachable!(),
+            return match kind {
+                Stat::Numbers => stats::row(self, counts, &settings.quote(path)),
+                Stat::Summary => self.summary.add(counts),
+                Stat::Graph => {
+                    let sizes = (before.map(|v| v.id) != after.map(|v| v.id))
+                        .then_some((old.len(), new.len()));
+                    self.summary.graph(settings.quote(path), counts, sizes)
+                }
             };
         }
         let quote = |prefix| {

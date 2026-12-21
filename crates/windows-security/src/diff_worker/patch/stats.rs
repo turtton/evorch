@@ -1,8 +1,9 @@
 //! Count the same line operations used to render a patch. Never generate
 //! a patch to parse it again, or expose the totals of a rejected query.
+mod graph;
 use super::{Instant, Patch, Write, io, line_diff};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Counts {
     added: usize,
     deleted: usize,
@@ -58,6 +59,7 @@ pub(super) fn row(out: &mut Patch, counts: Option<Counts>, path: &str) -> io::Re
 pub(super) struct Summary {
     files: usize,
     lines: Counts,
+    graph: Option<Box<graph::Graph>>,
 }
 
 impl Summary {
@@ -70,14 +72,27 @@ impl Summary {
         Ok(())
     }
 
-    pub(super) fn write_to(&self, out: &mut Vec<u8>) -> io::Result<()> {
+    pub(super) fn graph(
+        &mut self,
+        path: String,
+        counts: Option<Counts>,
+        sizes: Option<(usize, usize)>,
+    ) -> io::Result<()> {
+        self.add(counts)?;
+        self.graph
+            .get_or_insert_with(Box::default)
+            .push(path, counts, sizes)
+    }
+
+    pub(super) fn write_to(self, out: &mut Patch) -> io::Result<()> {
         if self.files == 0 {
             return Ok(());
         }
-        // A short summary is the entire result, including for binary-only
-        // and mode-only changes. A clean comparison has no summary.
-        if !out.is_empty() {
+        if !out.bytes.is_empty() {
             return Err(super::unsupported());
+        }
+        if let Some(graph) = self.graph {
+            graph.write_to(out)?;
         }
         let suffix = |n| if n == 1 { "" } else { "s" };
         let files = self.files;

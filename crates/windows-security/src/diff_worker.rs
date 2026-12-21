@@ -289,11 +289,9 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         // The internal link marker is never a patch or a worktree request.
         Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),
         // Do not report line counts for a custom diff algorithm or driver.
-        Query::Diff(
-            Source::Worktree { .. },
-            _,
-            Output::Numstat { .. } | Output::Shortstat { .. },
-        ) => config::Purpose::Comparison,
+        Query::Diff(Source::Worktree { .. }, _, Output::Stats { .. }) => {
+            config::Purpose::Comparison
+        }
         Query::Diff(Source::Worktree { .. }, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };

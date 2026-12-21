@@ -55,11 +55,11 @@ impl Operation {
     }
 
     pub(super) fn diff(args: &[OsString]) -> io::Result<Self> {
-        use crate::git_patch::{Output, Source};
+        use crate::git_patch::{Output, Source, Stat};
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status | --numstat [--minimal] | --shortstat [--minimal]] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
+                "use git diff [--name-only | --name-status | --numstat [--minimal] | --shortstat [--minimal] | --stat [--minimal]] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
@@ -75,8 +75,24 @@ impl Operation {
             match arg.to_str().ok_or_else(invalid)? {
                 "--name-only" if output == Output::Patch => output = Output::NameOnly,
                 "--name-status" if output == Output::Patch => output = Output::NameStatus,
-                "--numstat" if output == Output::Patch => output = Output::Numstat { minimal },
-                "--shortstat" if output == Output::Patch => output = Output::Shortstat { minimal },
+                "--numstat" if output == Output::Patch => {
+                    output = Output::Stats {
+                        kind: Stat::Numbers,
+                        minimal,
+                    }
+                }
+                "--shortstat" if output == Output::Patch => {
+                    output = Output::Stats {
+                        kind: Stat::Summary,
+                        minimal,
+                    }
+                }
+                "--stat" if output == Output::Patch => {
+                    output = Output::Stats {
+                        kind: Stat::Graph,
+                        minimal,
+                    }
+                }
                 "--minimal" if !minimal => minimal = true,
                 "--cached" | "--staged" if !cached && base.is_none() => cached = true,
                 "--no-renames" if !no_renames && base.is_none() => no_renames = true,
@@ -117,7 +133,7 @@ impl Operation {
         }
         if minimal {
             match &mut output {
-                Output::Numstat { minimal } | Output::Shortstat { minimal } => *minimal = true,
+                Output::Stats { minimal, .. } => *minimal = true,
                 _ => return Err(invalid()),
             }
         }

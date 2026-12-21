@@ -1,5 +1,6 @@
 //! Git is an independent oracle here, on disposable test data only.
 use super::*;
+use crate::git_patch::Stat;
 use std::process::{Command, Stdio};
 
 fn git(repo: &Path, args: &[&str], input: &[u8]) -> String {
@@ -796,10 +797,11 @@ fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
     let git = |args: &[&str]| git_bytes(root, args, &[]);
     let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
     let check = |source, args: &[&str], filters: &[Option<&str>]| {
-        for (flag, format) in [
-            ("--numstat", Output::Numstat { minimal: true }),
-            ("--shortstat", Output::Shortstat { minimal: true }),
-        ] {
+        for (flag, kind) in [("--numstat", Stat::Numbers), ("--shortstat", Stat::Summary)] {
+            let format = Output::Stats {
+                kind,
+                minimal: true,
+            };
             for &filter in filters {
                 let mut cmd = vec!["--no-optional-locks", "diff", "--minimal", flag];
                 cmd.extend(args);
@@ -856,18 +858,28 @@ fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
         Some("文 字.txt"),
     ];
     check(staged, &["--cached", "--no-renames"], &filters);
-    for format in [
-        Output::Numstat { minimal: false },
-        Output::Shortstat { minimal: false },
-    ] {
+    let graph = Output::Stats {
+        kind: Stat::Graph,
+        minimal: true,
+    };
+    assert_eq!(
+        query(root, Query::Diff(staged, None, graph)).unwrap(),
+        git(&["diff", "--no-renames", "--cached", "--minimal", "--stat"])
+    );
+    for kind in [Stat::Numbers, Stat::Summary, Stat::Graph] {
+        let format = Output::Stats {
+            kind,
+            minimal: false,
+        };
         let error = query(root, Query::Diff(staged, None, format)).unwrap_err();
         assert!(error.to_string().contains("--minimal"));
         assert!(query(root, Query::Diff(staged, Some("repeat"), format)).is_err());
     }
-    for output in [
-        Output::Numstat { minimal: true },
-        Output::Shortstat { minimal: true },
-    ] {
+    for kind in [Stat::Numbers, Stat::Summary, Stat::Graph] {
+        let output = Output::Stats {
+            kind,
+            minimal: true,
+        };
         let source = Source::Index { no_renames: false };
         assert!(query(root, Query::Diff(source, None, output)).is_err());
     }
@@ -879,6 +891,10 @@ fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
     let base = crate::git_head::Revision::parse("HEAD~1").unwrap();
     let short = &[None, Some("文 字.txt")];
     check(work, &[], short);
+    // After a valid deletion row, the unquoted multibyte path prevents
+    // a graph. Numeric reports above still have the exact same bytes.
+    let error = query(root, Query::Diff(work, None, graph)).unwrap_err();
+    assert!(error.to_string().contains("--numstat"));
     check(Source::Head { no_renames: false }, &["HEAD"], short);
     check(
         Source::Commits {
@@ -898,11 +914,82 @@ fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
         short,
     );
     git(&["config", "diff.algorithm", "histogram"]);
-    for format in [
-        Output::Numstat { minimal: true },
-        Output::Shortstat { minimal: true },
-    ] {
+    for kind in [Stat::Numbers, Stat::Summary, Stat::Graph] {
+        let format = Output::Stats {
+            kind,
+            minimal: true,
+        };
         assert!(query(root, Query::Diff(work, Some("文 字.txt"), format)).is_err());
+    }
+}
+
+#[test]
+fn graph_widths_match_git_for_scaled_shortened_and_mixed_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git = |args: &[&str]| git_bytes(root, args, &[]);
+    git(&["init", "--template=", "--initial-branch=main"]);
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["config", "core.filemode", "false"]);
+    let long = "a".repeat(72);
+    let cut = "b".repeat(73);
+    let parent = "sub".repeat(20);
+    fs::create_dir(root.join(&parent)).unwrap();
+    let nested = format!("{parent}/subfile");
+    for (name, rows) in [
+        ("tie", 5),
+        ("more", 11),
+        ("less", 12),
+        ("mixed", 1),
+        ("removed", 120),
+    ] {
+        fs::write(root.join(name), b"old\n".repeat(rows)).unwrap();
+    }
+    fs::write(root.join("mode"), b"binary\0data").unwrap();
+    fs::write(root.join("binary"), b"binary\0before").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    for (name, rows) in [
+        ("tie", 5),
+        ("more", 12),
+        ("less", 11),
+        ("mixed", 1),
+        ("removed", 0),
+        ("added", 1200),
+        ("empty", 0),
+        ("quoted 日本語", 3),
+        (&long, 1),
+        (&cut, 1),
+        (&nested, 2),
+    ] {
+        fs::write(root.join(name), b"new\n".repeat(rows)).unwrap();
+    }
+    fs::write(root.join("binary"), b"\0after").unwrap();
+    git(&["add", "."]);
+    git(&["update-index", "--chmod=+x", "mode"]);
+    let source = Source::Index { no_renames: false };
+    let output = Output::Stats {
+        kind: Stat::Graph,
+        minimal: false,
+    };
+    for filter in [
+        None,
+        Some(long.as_str()),
+        Some(cut.as_str()),
+        Some("mode"),
+        Some("binary"),
+        Some("missing"),
+        Some("tie"),
+    ] {
+        let mut cmd = vec!["diff", "--cached", "--stat"];
+        if let Some(path) = filter {
+            cmd.extend(["--", path]);
+        }
+        assert_eq!(
+            query(root, Query::Diff(source, filter, output)).unwrap(),
+            git(&cmd),
+            "{cmd:?}"
+        );
     }
 }
 
@@ -1441,11 +1528,7 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
                 let actual = query(&root, Query::Diff(source, None, output)).unwrap();
                 assert_eq!(actual, expected, "{format} {args:?}");
             }
-            for output in [
-                Output::Patch,
-                Output::Numstat { minimal: true },
-                Output::Shortstat { minimal: false },
-            ] {
+            for output in std::iter::once(Output::Patch).chain(Output::statistics()) {
                 for filter in [None, Some("sub dir/3-例")] {
                     assert!(query(&root, Query::Diff(source, filter, output)).is_err());
                 }

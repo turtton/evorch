@@ -202,6 +202,7 @@ jobs:
               'linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files',
               'diff_name_reports_follow_git_byte_order_modes_and_quoting',
               'line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines',
+              'graph_widths_match_git_for_scaled_shortened_and_mixed_changes',
               'isolated_git_show_reads_the_committed_blob_without_a_working_file',
               'isolated_index_queries_read_the_requested_stage_and_never_fall_back',
               'isolated_full_index_reads_skipped_files_and_lists_opaque_gitlinks',

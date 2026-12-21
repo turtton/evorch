@@ -500,8 +500,11 @@ for diagnosis and use a new output directory.
   Resolve conflicts before requesting a patch, counting lines or comparing with `HEAD`.
   For line counts by file, run `git diff --numstat`. A pair of dashes
   indicates a binary change. For totals, try `git diff --shortstat HEAD`
-  or `git diff --cached --shortstat`. Both forms need the same files
-  and attributes as a patch. When a file has multiple changed spans,
+  or `git diff --cached --shortstat`. Use `git diff --stat` for a graph
+  with the default non-terminal width. Long paths may be shortened.
+  Use `--numstat` for full names or if `core.quotePath=false` leaves
+  non-ASCII names unquoted. These reports need the same files and
+  attributes as a patch. When a file has multiple changed spans,
   request a minimal edit script, for example `git diff --minimal --numstat`.
   Git can use a longer edit script by default on repetitive files.
   The worker refuses ambiguous counts, custom algorithms and expired
