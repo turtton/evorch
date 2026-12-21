@@ -1,4 +1,6 @@
 //! Git is an independent oracle here, on disposable test data only.
+mod labels;
+
 use super::*;
 use crate::git_patch::Stat;
 use std::process::{Command, Stdio};

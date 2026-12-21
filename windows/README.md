@@ -488,6 +488,10 @@ for diagnosis and use a new output directory.
   Its name reports do not parse the copied index. Both trees
   must fit the shared traversal limits. File-to-directory changes between
   the commits, submodules and partial clones are unsupported.
+  A comparison of two commits can report an old file such as
+  `nix/pod/aux.sh` that Windows cannot check out. The worker reads
+  that file by Git object ID. Device names are still refused in
+  directories, explicit path arguments and working or staged files.
   To see only changed paths, add `--name-only`. For a list prefixed
   with `A`, `D`, `M` or `U`, use `--name-status`. For example, run
   `git diff --cached --name-status`. During a regular-file merge in a

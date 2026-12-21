@@ -465,8 +465,19 @@ pub fn create_directory(dir: &File, name: &Path) -> io::Result<File> {
     child(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
-pub fn check_name(name: &str) -> io::Result<()> {
+fn check_syntax(name: &str) -> io::Result<()> {
     component(Path::new(name))?;
+    if name
+        .chars()
+        .any(|c| c.is_control() || "<>\"|?*".contains(c))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub fn check_name(name: &str) -> io::Result<()> {
+    check_syntax(name)?;
     let stem = name
         .split('.')
         .next()
@@ -480,9 +491,6 @@ pub fn check_name(name: &str) -> io::Result<()> {
         stem.as_str(),
         "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
     ) || number.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-        || name
-            .chars()
-            .any(|c| c.is_control() || "<>\"|?*".contains(c))
     {
         return Err(denied());
     }
@@ -493,6 +501,18 @@ pub fn check_name(name: &str) -> io::Result<()> {
 /// spelling may resolve to an existing object as the tree is populated.
 pub fn check_long_name(name: &str) -> io::Result<()> {
     check_name(name)?;
+    reject_short_alias(name)
+}
+
+/// An opaque regular-file label in a comparison of two Git trees can
+/// describe a DOS device name from another OS. Never use for an OS path.
+#[cfg(feature = "diff-worker")]
+pub(crate) fn check_git_label(name: &str) -> io::Result<()> {
+    check_syntax(name)?;
+    reject_short_alias(name)
+}
+
+fn reject_short_alias(name: &str) -> io::Result<()> {
     let stem = name.split('.').next().unwrap_or_default();
     if stem
         .rsplit_once('~')

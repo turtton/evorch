@@ -52,11 +52,22 @@ fn retained<'a>(data: &mut &[u8], previous: &'a str) -> io::Result<&'a [u8]> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Labels {
+    #[default]
+    Checkout,
+    // The only mode where the leaf is always read by object ID.
+    CommitFiles,
+}
+
 // Intern each component under its own parent. A directory has exactly
 // one spelling and can never also be an ordinary file, including paths
 // that no longer exist in the worktree or are outside the requested filter.
 #[derive(Default)]
-pub(super) struct Names<'a>(HashMap<(usize, String), Component<'a>>);
+pub(super) struct Names<'a> {
+    components: HashMap<(usize, String), Component<'a>>,
+    labels: Labels,
+}
 struct Component<'a> {
     id: usize,
     spelling: &'a str,
@@ -64,6 +75,13 @@ struct Component<'a> {
     conflicted: bool,
 }
 impl<'a> Names<'a> {
+    pub(super) fn new(labels: Labels) -> Self {
+        Self {
+            labels,
+            ..Self::default()
+        }
+    }
+
     /// Compare only existing prefixes. The worktree can turn a file
     /// into a directory or remove it, but can't alias its spelling.
     pub(super) fn check_spelling(&self, path: &str) -> io::Result<()> {
@@ -76,7 +94,7 @@ impl<'a> Names<'a> {
         let mut parent = 0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
-            let Some(component) = self.0.get(&(parent, part.to_uppercase())) else {
+            let Some(component) = self.components.get(&(parent, part.to_uppercase())) else {
                 break;
             };
             if component.spelling != part
@@ -97,7 +115,12 @@ impl<'a> Names<'a> {
         let mut parent = 0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
-            crate::relative::check_name(part)?;
+            let directory = parts.peek().is_some();
+            if self.labels == Labels::CommitFiles && !directory {
+                crate::relative::check_git_label(part)?;
+            } else {
+                crate::relative::check_name(part)?;
+            }
             let folded = part.to_uppercase();
             if folded == ".GIT"
                 || (folded == ".GITATTRIBUTES"
@@ -105,14 +128,16 @@ impl<'a> Names<'a> {
             {
                 return Err(unsupported());
             }
-            let id = self.0.len() + 1;
-            let directory = parts.peek().is_some();
-            let component = self.0.entry((parent, folded)).or_insert(Component {
-                id,
-                spelling: part,
-                directory,
-                conflicted: false,
-            });
+            let id = self.components.len() + 1;
+            let component = self
+                .components
+                .entry((parent, folded))
+                .or_insert(Component {
+                    id,
+                    spelling: part,
+                    directory,
+                    conflicted: false,
+                });
             component.conflicted |= conflicted;
             if component.id > 65_536
                 || component.spelling != part

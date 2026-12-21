@@ -24,6 +24,7 @@ pub(super) fn flatten(
         &mut Budget(MAX_ENTRIES),
         &mut Budget(32 << 20),
         links,
+        index::Labels::Checkout,
     )
 }
 
@@ -44,6 +45,7 @@ pub(super) fn pair(
             &mut remaining,
             &mut paths,
             Gitlinks::Reject,
+            index::Labels::CommitFiles,
         )
     };
     Ok((read(trees.0)?, read(trees.1)?))
@@ -81,6 +83,7 @@ pub(super) fn expand_with_limits(
         &mut remaining,
         &mut paths,
         Gitlinks::Opaque,
+        index::Labels::Checkout,
     )?;
     entries.retain(|e| !e.sparse_directory());
     entries.extend(expanded.into_iter().map(|(path, (mode, id))| index::Entry {
@@ -110,6 +113,7 @@ fn flatten_roots(
     remaining: &mut Budget,
     path_bytes: &mut Budget,
     links: Gitlinks,
+    labels: index::Labels,
 ) -> io::Result<Base> {
     let mut base = Base::new();
     let mut buf = Vec::new();
@@ -132,10 +136,14 @@ fn flatten_roots(
         }
         for entry in tree.entries {
             let part = std::str::from_utf8(entry.filename).map_err(|_| unsupported())?;
-            crate::relative::check_long_name(part)?;
+            let mode = u32::from(entry.mode.value());
+            if labels == index::Labels::CommitFiles && matches!(mode, 0o100644 | 0o100755) {
+                crate::relative::check_git_label(part)?;
+            } else {
+                crate::relative::check_long_name(part)?;
+            }
             let name = format!("{prefix}{part}");
             path_bytes.consume(name.len())?;
-            let mode = u32::from(entry.mode.value());
             if part.eq_ignore_ascii_case(".git")
                 || (part.eq_ignore_ascii_case(attributes::NAME)
                     && (part != attributes::NAME || !matches!(mode, 0o100644 | 0o100755)))
@@ -154,7 +162,7 @@ fn flatten_roots(
             }
         }
     }
-    let mut names = index::Names::default();
+    let mut names = index::Names::new(labels);
     for name in base.keys() {
         names.insert(name)?;
     }

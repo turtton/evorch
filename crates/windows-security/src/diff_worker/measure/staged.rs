@@ -203,8 +203,17 @@ pub(in crate::diff_worker) fn run(
             if settings.partial || base == crate::git_head::Revision::HEAD {
                 return Err(unsupported());
             }
+            if let Some(path) = filter
+                && path != "."
+            {
+                // Only labels read from verified trees may be device names.
+                crate::git_head::check_blob_path(path)?;
+            }
             let ids = refs::comparison_trees(&git, &store, settings.format, &mut budget, base)?;
             let (before, after) = tree::pair(&store, ids, &mut budget)?;
+            // Both leaves are object labels, never working paths. Only
+            // strict directory prefixes participate in check_parents.
+            names = index::Names::new(index::Labels::CommitFiles);
             coverage.check(before.keys().chain(after.keys()).map(String::as_str))?;
             // The newer tree has exactly one resolved version of each file.
             // Compare through the same path ordering and rename checks as
