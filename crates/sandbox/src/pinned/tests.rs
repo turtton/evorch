@@ -697,11 +697,11 @@ fn a_region_root_is_selected_as_an_entry_from_above() {
 
 // Given: regions resolved while a read-only directory (ordinary, then pinned) inside a writable one
 // still had its first name / When: only the case of that name changes and a target below it is
-// selected by its new real path / Then: the read-only region is selected, not the writable parent,
-// and opening goes through the very directory it was given.
+// selected by its new real path / Then: neither the writable parent nor the read-only region
+// grants anything there and opening is refused; a fresh snapshot follows the new spelling.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_case_only_rename_after_resolution_still_selects_the_read_only_region() {
+fn a_case_only_rename_after_resolution_gives_no_access_until_the_next_snapshot() {
     for pinned in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().canonicalize().unwrap().join("Allowed");
@@ -725,21 +725,102 @@ fn a_case_only_rename_after_resolution_still_selects_the_read_only_region() {
         for selection in [
             regions.select(&file).unwrap(),
             regions.select_entry(&file).unwrap(),
+            regions.select(&renamed).unwrap(),
+            regions.select_entry(&renamed).unwrap(),
         ] {
-            assert_eq!(
-                selection.access(),
-                Some(PathAccess::ReadOnly),
-                "pinned: {pinned}"
-            );
+            assert_eq!(selection.access(), None, "pinned: {pinned}");
         }
-        let mut text = String::new();
-        let opened = regions.select(&file).unwrap().open().unwrap();
-        opened.into_file().read_to_string(&mut text).unwrap();
-        assert_eq!(text, "x");
+        let error = regions.select(&file).unwrap().open().unwrap_err();
+        assert!(is_path_changed(&error), "pinned: {pinned}: {error}");
+
+        let fresh = ResolvedRegions::from_snapshot(&boundary.snapshot());
+        let selection = fresh.select(&file).unwrap();
         assert_eq!(
-            regions.select(&renamed).unwrap().access(),
-            Some(PathAccess::ReadOnly)
+            selection.access(),
+            Some(PathAccess::ReadOnly),
+            "pinned: {pinned}"
         );
+        assert_eq!(read_text(selection.open().unwrap()), "x");
+    }
+}
+
+// Given: regions resolved with a writable directory W / When: W is moved to the ungranted X and a
+// new W is made in its place / Then: X and everything below it get no access by being W's old
+// directory, and opening through X is refused, while the new W keeps W's access by name.
+#[test]
+fn a_moved_region_directory_lends_no_access_to_its_new_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let writable = base.join("w");
+    let moved = base.join("x");
+    std::fs::create_dir(&writable).unwrap();
+    std::fs::write(writable.join("f"), b"x").unwrap();
+    let regions = ResolvedRegions::resolve(&[region(&writable, PathAccess::ReadWrite)]);
+
+    std::fs::rename(&writable, &moved).unwrap();
+    std::fs::create_dir(&writable).unwrap();
+    for selection in [
+        regions.select(&moved.join("f")).unwrap(),
+        regions.select_entry(&moved.join("f")).unwrap(),
+        regions.select(&moved).unwrap(),
+        regions.select_entry(&moved).unwrap(),
+    ] {
+        assert_eq!(selection.access(), None, "{:?}", selection.location());
+    }
+    let error = regions
+        .select(&moved.join("f"))
+        .unwrap()
+        .open()
+        .unwrap_err();
+    assert!(is_path_changed(&error), "{error}");
+    let error = regions
+        .select_entry(&moved.join("f"))
+        .unwrap()
+        .open_entry()
+        .unwrap_err();
+    assert!(is_path_changed(&error), "{error}");
+    assert_eq!(
+        regions.select(&writable.join("f")).unwrap().access(),
+        Some(PathAccess::ReadWrite)
+    );
+}
+
+// Given: a writable region and a read-only region with precedence / When: after the selection, the
+// read-only directory is moved in under the name of the walk's region root, or of the target
+// opened for reading or as a pass-through directory / Then: each open is refused.
+#[test]
+fn a_region_with_precedence_moved_onto_the_root_or_the_target_is_refused() {
+    for case in ["root", "target", "pass-through"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let writable = base.join("w");
+        let locked = base.join("locked");
+        for dir in [&writable, &locked, &writable.join("d")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("f"), b"x").unwrap();
+        }
+        let regions = ResolvedRegions::resolve(&[
+            region(&writable, PathAccess::ReadWrite),
+            region(&locked, PathAccess::ReadOnly),
+        ]);
+        let (target, swapped) = match case {
+            "root" => (writable.join("f"), writable.clone()),
+            _ => (writable.join("d"), writable.join("d")),
+        };
+        let selection = regions.select(&target).unwrap();
+        assert_eq!(selection.access(), Some(PathAccess::ReadWrite), "{case}");
+        let mut swap = |path: &Path| {
+            if path == swapped {
+                std::fs::rename(&swapped, base.join("aside")).unwrap();
+                std::fs::rename(&locked, &swapped).unwrap();
+            }
+        };
+        let error = if case == "pass-through" {
+            selection.open_pass_through_observed(&mut swap).unwrap_err()
+        } else {
+            selection.open_observed(&mut swap).unwrap_err()
+        };
+        assert!(is_path_changed(&error), "{case}: {error}");
     }
 }
 

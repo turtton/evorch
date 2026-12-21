@@ -132,7 +132,7 @@ pub struct TargetSelection {
     access: Option<PathAccess>,
     identity: Option<RegionIdentity>,
     /// The directories of the regions that take precedence over this one. A walk
-    /// below the root that reaches one of them under another name is refused.
+    /// from the root down that reaches one of them under another name is refused.
     shadowing: Vec<Entry>,
 }
 
@@ -218,10 +218,12 @@ impl ResolvedRegions {
     /// covers it, or below `/` with no access when none does. `None` for a
     /// location that is not absolute.
     ///
-    /// A region covers a location by name, or by passing through its directory
-    /// under another name: on a case-insensitive volume a case-only rename made
-    /// after the regions were resolved gives the same directory a new real path,
-    /// and the region that holds it must still decide, not a writable parent.
+    /// Regions are chosen by name only. A location that passes through the
+    /// directory of a region with precedence under another name (moved,
+    /// relinked or respelled since the regions were resolved) gets no access
+    /// at all: an identity match may only take access away, never let a path
+    /// borrow the access of a region it is not declared under. Opening such a
+    /// selection refuses that directory as well.
     pub fn select(&self, location: &Path) -> Option<TargetSelection> {
         if !location.is_absolute() {
             return None;
@@ -231,47 +233,30 @@ impl ResolvedRegions {
             .iter()
             .rposition(|region| location.starts_with(&region.root));
         let later = by_name.map_or(0, |index| index + 1);
-        if self.0[later..].iter().any(|region| region.entry.is_some()) {
-            let passed: Vec<(&Path, Option<Entry>)> = location
+        let shadowing: Vec<Entry> = self.0[later..]
+            .iter()
+            .filter_map(|region| region.entry)
+            .collect();
+        let refused = !shadowing.is_empty()
+            && location
                 .ancestors()
-                .map(|ancestor| (ancestor, entry_of(ancestor)))
-                .collect();
-            for index in (later..self.0.len()).rev() {
-                let Some(entry) = self.0[index].entry else {
-                    continue;
-                };
-                if let Some((ancestor, _)) = passed.iter().find(|(_, e)| *e == Some(entry)) {
-                    return Some(self.selection(index, ancestor, location));
-                }
-            }
-        }
+                .filter_map(entry_of)
+                .any(|entry| shadowing.contains(&entry));
         match by_name {
-            Some(index) => Some(self.selection(index, &self.0[index].root, location)),
-            None => Some(TargetSelection {
+            Some(index) if !refused => Some(TargetSelection {
+                root: self.0[index].root.clone(),
+                relative: location.strip_prefix(&self.0[index].root).ok()?.to_owned(),
+                access: Some(self.0[index].access),
+                identity: self.0[index].identity,
+                shadowing,
+            }),
+            _ => Some(TargetSelection {
                 root: PathBuf::from("/"),
                 relative: location.strip_prefix("/").ok()?.to_owned(),
                 access: None,
                 identity: None,
                 shadowing: self.0.iter().filter_map(|region| region.entry).collect(),
             }),
-        }
-    }
-
-    /// The selection of `location`, whose directory `base` is region `index`'s root.
-    fn selection(&self, index: usize, base: &Path, location: &Path) -> TargetSelection {
-        let region = &self.0[index];
-        TargetSelection {
-            root: region.root.clone(),
-            relative: location
-                .strip_prefix(base)
-                .expect("base is an ancestor of location")
-                .to_owned(),
-            access: Some(region.access),
-            identity: region.identity,
-            shadowing: self.0[index + 1..]
-                .iter()
-                .filter_map(|region| region.entry)
-                .collect(),
         }
     }
 
@@ -392,6 +377,7 @@ impl TargetSelection {
         if self.relative.as_os_str().is_empty() {
             self.check_identity(&fd)?;
         }
+        self.check_not_shadowed(&fd, &seen)?;
         classify(fd, Some((&parent, &name)))
     }
 
@@ -420,6 +406,7 @@ impl TargetSelection {
         if self.relative.as_os_str().is_empty() {
             self.check_identity(&fd)?;
         }
+        self.check_not_shadowed(&fd, &seen)?;
         Ok(fd)
     }
 
@@ -539,18 +526,17 @@ impl TargetSelection {
             if index + 1 == root.len() {
                 self.check_identity(&current)?;
             }
-            if index + 1 > root.len() {
-                self.check_not_shadowed(&current, &seen)?;
-            }
             if index + 1 >= root.len() {
+                self.check_not_shadowed(&current, &seen)?;
                 keep(&seen, &current)?;
             }
         }
         Ok((Some(current), Some((*last).to_owned()), seen))
     }
 
-    /// Refuses a directory below the root that is the directory of a region with
-    /// precedence, reached under another name since the selection was made.
+    /// Refuses a directory from the region root down to the target that is the
+    /// directory of a region with precedence, reached under another name since
+    /// the selection was made.
     fn check_not_shadowed(&self, fd: &OwnedFd, path: &Path) -> io::Result<()> {
         if self.shadowing.is_empty() {
             return Ok(());

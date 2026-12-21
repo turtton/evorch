@@ -11,6 +11,7 @@
 
 use std::{
     fs,
+    io::{BufRead as _, BufReader, Read as _},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -112,7 +113,7 @@ fn assert_cases_once_started(
     cases: &[Case],
     between: impl FnOnce(),
 ) {
-    let mut script = String::from("read _started\n");
+    let mut script = String::from("echo started\nread _go\n");
     for (index, (_, operation, _)) in cases.iter().enumerate() {
         script.push_str(&format!(
             "if ( {operation} ) >/dev/null 2>&1; then echo {index}=1; else echo {index}=0; fi\n"
@@ -134,10 +135,29 @@ fn assert_cases_once_started(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let session = OwnedSession::spawn(&mut command).unwrap();
+    let mut session = OwnedSession::spawn(&mut command).unwrap();
+    // The shell prints `started` under its profile and then blocks on its standard
+    // input, so `between` runs only once the profile applies to it.
+    let mut lines = BufReader::new(session.take_stdout().unwrap());
+    let mut started = String::new();
+    lines.read_line(&mut started).unwrap();
+    if started != "started\n" {
+        let output = session.output(None).unwrap();
+        panic!(
+            "the sandboxed shell did not start: {:?} {started:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     between();
-    let output = session.output(Some(b"go\n")).unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (output, stdout) = std::thread::scope(|scope| {
+        let rest = scope.spawn(move || {
+            let mut rest = String::new();
+            lines.read_to_string(&mut rest).map(|_| rest)
+        });
+        let output = session.output(Some(b"go\n")).unwrap();
+        (output, rest.join().unwrap().unwrap())
+    });
     assert!(
         output.status.success() && stdout.ends_with("done\n"),
         "the sandboxed shell did not finish: {:?} {stdout} {}",
@@ -436,8 +456,9 @@ fn stored_name(parent: &Path, name: &str) -> String {
 // allowed directory, a shell already running under the profile compiled with its first name, and
 // file-tool regions resolved then / When: its name is changed to another case, by a sandboxed
 // process where Seatbelt allows it and otherwise on the host / Then: the rename really happened;
-// the running shell (same profile), the stale and fresh file-tool selections, and two later fresh
-// wraps all keep it read-only under every spelling, so the writable parent never takes it over.
+// the running shell (same profile), a fresh file-tool selection and two later fresh wraps all keep
+// it read-only under every spelling, the stale selection grants nothing there, and the writable
+// parent never takes it over.
 #[test]
 #[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
 fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
@@ -495,7 +516,14 @@ fn a_case_only_rename_leaves_a_read_only_directory_read_only_in_later_wraps() {
         assert!(file.starts_with(&renamed), "{file:?}");
         assert_eq!(boundary.access(&file), Some(PathAccess::ReadOnly), "{kind}");
         let stale = before_rename.select(&file).unwrap();
-        assert_eq!(stale.access(), Some(PathAccess::ReadOnly), "{kind}");
+        assert_eq!(stale.access(), None, "{kind}");
+        assert!(stale.open().is_err(), "{kind}");
+        let fresh = ResolvedRegions::from_snapshot(&boundary.snapshot());
+        assert_eq!(
+            fresh.select(&file).unwrap().access(),
+            Some(PathAccess::ReadOnly),
+            "{kind}"
+        );
         for _fresh_wrap in 0..2 {
             assert_cases(&sandbox, &spellings, &cases);
         }
