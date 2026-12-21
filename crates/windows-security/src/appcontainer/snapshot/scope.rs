@@ -29,13 +29,17 @@ pub(in crate::appcontainer) enum Scope<'a> {
     },
     /// Queries that need the repository and cwd but no worktree contents.
     GitMetadata(&'a Path),
-    /// Metadata queries never read the nested repositories in .git/modules.
+    /// Metadata and filtered queries never import repositories in .git/modules.
     GitDirectory,
     /// Project-relative paths to the working directory and the filter.
     /// The nearest repository is resolved again inside the staged tree.
     Git {
-        cwd: &'a Path,
-        target: PathBuf,
+        /// None off the path to cwd. Only its ancestors and cwd itself
+        /// participate in nearest-repository discovery.
+        cwd: Option<&'a Path>,
+        /// None once the whole selected directory is in scope. An empty
+        /// path means that only the path to cwd remains to be copied.
+        target: Option<PathBuf>,
     },
 }
 
@@ -144,7 +148,21 @@ impl Scope<'_> {
             Self::Search { cwd, roots, whole } => {
                 return Self::select_operands(listing, cwd, roots, *whole, check);
             }
-            Self::Git { cwd, target } => (*cwd, Some(OsStr::new(".gitattributes")), first(target)?),
+            Self::Git { cwd, target } => {
+                // Never import a nested checkout on the way to the operand
+                // or anywhere within it. Verification repeats this check.
+                if cwd.is_none() && optional(dir, &listing, OsStr::new(".git"))? {
+                    return Err(denied());
+                }
+                let Some(target) = target else {
+                    return Ok(listing);
+                };
+                (
+                    cwd.unwrap_or(Path::new("")),
+                    Some(OsStr::new(".gitattributes")),
+                    first(target)?,
+                )
+            }
             Self::GitMetadata(cwd) => (*cwd, None, None),
         };
         let mut selected = Vec::new();
@@ -154,12 +172,10 @@ impl Scope<'_> {
             }
             selected.push(name.to_owned());
         }
-        // Keep all repository markers for nearest-ancestor discovery.
-        // A filtered diff also needs the worktree's attribute rules.
-        for name in [Some(OsStr::new(".git")), attributes, target]
-            .into_iter()
-            .flatten()
-        {
+        // Only cwd and its ancestors need repository discovery. A
+        // filtered diff also needs each directory's attribute rules.
+        let marker = (!matches!(self, Self::Git { cwd: None, .. })).then_some(OsStr::new(".git"));
+        for name in [marker, attributes, target].into_iter().flatten() {
             check()?;
             if optional(dir, &listing, name)? {
                 selected.push(name.to_owned());
@@ -269,14 +285,21 @@ impl Scope<'_> {
                 ))
             }
             Self::Git { cwd, target } => {
-                if name == ".git" || name == ".gitattributes" || part == target {
-                    return Ok(Scope::Full);
+                if name == ".git" {
+                    return if cwd.is_some() {
+                        Ok(Scope::GitDirectory)
+                    } else {
+                        Err(denied())
+                    };
                 }
-                let cwd = cwd.strip_prefix(part).unwrap_or(Path::new(""));
+                if name == ".gitattributes" {
+                    return Err(denied());
+                }
+                let cwd = cwd.and_then(|path| path.strip_prefix(part).ok());
                 let target = target
-                    .strip_prefix(part)
-                    .unwrap_or(Path::new(""))
-                    .to_owned();
+                    .as_ref()
+                    .filter(|path| part != path.as_path())
+                    .map(|path| path.strip_prefix(part).unwrap_or(Path::new("")).to_owned());
                 Ok(Scope::Git { cwd, target })
             }
         }
@@ -312,6 +335,44 @@ mod tests {
     }
 
     #[test]
+    fn filtered_git_never_descends_into_a_nested_repository_off_the_cwd_path() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join("src");
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        let root = relative::open_root(project.path()).unwrap();
+        let src = relative::open_directory(&root, Path::new("src")).unwrap();
+        let nested = relative::open_directory(&src, Path::new("nested")).unwrap();
+        let marker = dir.join("nested/.git");
+        let select = |cwd: &str, target: &str| {
+            let plan = Invocation::git_diff(Some(target.into()));
+            let scope = plan.layout(Path::new(cwd)).unwrap().unwrap().scope;
+            let first = scope.child(OsStr::new("src")).unwrap();
+            let child = first.child(OsStr::new("nested")).unwrap();
+            child.select(&nested, &mut 12, &mut || Ok(()))
+        };
+        // From a directory to an individual file, the rule applies on
+        // the path to the target and inside a fully selected subtree.
+        for target in ["src", "src/nested", "src/nested/file"] {
+            assert!(select("", target).unwrap().is_empty());
+        }
+        fs::write(&marker, b"gitdir: other").unwrap();
+        for target in ["src", "src/nested", "src/nested/file"] {
+            assert!(select("", target).is_err());
+        }
+        assert_eq!(
+            select("src/nested", "file").unwrap(),
+            [OsString::from(".git")]
+        );
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(select("", "src").is_err());
+        assert_eq!(
+            select("src/nested", "..").unwrap(),
+            [OsString::from(".git")]
+        );
+    }
+
+    #[test]
     fn filtered_selection_checks_the_cwd_and_filter_independently() {
         let project = tempfile::tempdir().unwrap();
         for p in [".git", "work", "src", "target"] {
@@ -332,7 +393,7 @@ mod tests {
         assert_eq!(left, 7);
         assert!(matches!(
             selection.child(OsStr::new(".git")).unwrap(),
-            Scope::Full
+            Scope::GitDirectory
         ));
         let src = relative::open_directory(&root, Path::new("src")).unwrap();
         let subset = selection.child(OsStr::new("src")).unwrap();

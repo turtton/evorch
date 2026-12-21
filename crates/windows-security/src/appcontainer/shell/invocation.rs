@@ -370,7 +370,10 @@ impl Invocation {
                     if target.as_os_str().is_empty() {
                         Scope::Full
                     } else {
-                        Scope::Git { cwd, target }
+                        Scope::Git {
+                            cwd: Some(cwd),
+                            target: Some(target),
+                        }
                     }
                 }
                 _ => Scope::Full,
@@ -1088,8 +1091,10 @@ mod tests {
             let layout = plan.layout(cwd).unwrap().unwrap();
             assert!(!layout.edit_data && layout.image.is_none() && layout.create.is_none());
             match producer {
-                "git diff -- src" => assert!(matches!(layout.scope, Scope::Git {cwd: base, target}
-                    if base == cwd && target == cwd.join("src"))),
+                "git diff -- src" => assert!(
+                    matches!(layout.scope, Scope::Git {cwd: Some(base), target: Some(target)}
+                    if base == cwd && target == cwd.join("src"))
+                ),
                 "git diff HEAD" | "git status --short" => {
                     assert!(matches!(layout.scope, Scope::Worktree(None)));
                 }

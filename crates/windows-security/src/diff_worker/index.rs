@@ -135,17 +135,24 @@ fn entries(input: &[u8]) -> io::Result<Vec<Entry>> {
 enum Mode {
     Resolved,
     WithConflicts,
+    Filtered { conflicts: bool },
     IndexOnly,
     SparseIndex,
 }
 
-// Patches and replay require exactly one regular file per tracked path.
+// Unfiltered patches and replay require exactly one regular file per tracked path.
 pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
     decode(input, kind, Mode::Resolved)
 }
 
 pub(super) fn with_conflicts(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
     decode(input, kind, Mode::WithConflicts)
+}
+
+// Only after proving disjointness may a path comparison ignore a
+// gitlink. This does not grant access to sparse or extended entries.
+pub(super) fn filtered(input: &[u8], kind: Kind, conflicts: bool) -> io::Result<Vec<Entry>> {
+    decode(input, kind, Mode::Filtered { conflicts })
 }
 
 // Listing or looking up staged data never needs to compare a skipped
@@ -200,14 +207,19 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
         let flags = u16::from_be_bytes([header[id_end], header[id_end + 1]]);
         match mode {
             0o100644 | 0o100755 => (),
-            0o160000 if inspect => (),
+            0o160000 if inspect || matches!(operation, Mode::Filtered { .. }) => (),
             0o040000 if operation == Mode::SparseIndex && flags & 0x4000 != 0 => {
                 has_directories = true;
             }
             _ => return Err(unsupported()),
         }
         let stage = ((flags >> 12) & 3) as u8;
-        if flags & 0x8000 != 0 || (operation == Mode::Resolved && stage != 0) {
+        if flags & 0x8000 != 0
+            || (matches!(
+                operation,
+                Mode::Resolved | Mode::Filtered { conflicts: false }
+            ) && stage != 0)
+        {
             return Err(unsupported());
         }
         // An extended flag word precedes the pathname (or v4 prefix).
@@ -379,13 +391,57 @@ mod tests {
     }
 
     #[test]
-    fn only_index_queries_admit_gitlinks_and_precise_skip_worktree_flags() {
+    fn a_path_filter_must_be_disjoint_from_every_valid_gitlink() {
+        let make = |path: &str| Entry {
+            path: path.into(),
+            id: ObjectId::empty_blob(Kind::Sha1),
+            mode: 0o160000,
+            stage: 0,
+            skip_worktree: false,
+            stat_size: 0,
+        };
+        let check = |links: &[Entry], path| super::super::check_disjoint_links(links, path);
+        let mut links = [make("unrelated"), make("deps/Líb")];
+        for path in ["src", "deps/other", "deps/Líbs", "deps-extra/Líb"] {
+            assert!(check(&links, path).is_ok(), "{path}");
+        }
+        for path in [
+            ".",
+            "",
+            "deps",
+            "DEPS",
+            "deps/Líb",
+            "DEPS/LÍB",
+            "deps/líb/child",
+            "deps/LÍB~1/data",
+            "deps/../other",
+            "deps/.git",
+            "unrelated/a",
+        ] {
+            assert!(check(&links, path).is_err(), "{path}");
+        }
+        links[1].stage = 2;
+        assert!(check(&links, "src").is_err());
+        links[1].stage = 0;
+        links[1].skip_worktree = true;
+        assert!(check(&links, "src").is_err());
+        links[1].skip_worktree = false;
+        links[1].id = ObjectId::null(Kind::Sha1);
+        assert!(check(&links, "src").is_err());
+    }
+
+    #[test]
+    fn filtered_queries_accept_gitlinks_without_granting_sparse_access() {
         let inspect = |data: &[u8]| super::inspect(data, Kind::Sha1, false);
         let link = fixture("lib", 0o160000, b"");
         assert_eq!(inspect(&link).unwrap()[0].mode, 0o160000);
         assert!(inspect(&fixture("dir/.gitattributes", 0o160000, b"")).is_err());
         assert!(entries(&link).is_err());
         assert!(with_conflicts(&link, Kind::Sha1).is_err());
+        assert_eq!(
+            filtered(&link, Kind::Sha1, false).unwrap()[0].mode,
+            0o160000
+        );
         for mode in [0o120000, 0o040000, 0o160001] {
             assert!(inspect(&fixture("lib", mode, b"")).is_err());
         }
@@ -404,6 +460,8 @@ mod tests {
             let inspected = inspect(&data).unwrap();
             assert_eq!(inspected[0].path, "a");
             assert!(inspected[0].skip_worktree);
+            assert!(filtered(&data, Kind::Sha1, false).is_err());
+            assert!(filtered(&data, Kind::Sha1, true).is_err());
             assert!(entries(&data).is_err());
             assert!(with_conflicts(&data, Kind::Sha1).is_err());
             for word in [0, 1, 0x2000, 0x4001, 0x6000, 0x8000u16] {

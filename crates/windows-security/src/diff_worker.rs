@@ -127,6 +127,60 @@ fn selected(filter: Option<&str>, path: &str) -> bool {
     })
 }
 
+// An ordinary literal filter can exclude a submodule completely. This
+// never authorizes a comparison inside it or changes explicit ignore mode.
+fn scoped_links<'a>(
+    source: Source,
+    filter: Option<&'a str>,
+    settings: &config::Settings,
+) -> Option<&'a str> {
+    if settings.partial
+        || settings.worktree_config
+        || !matches!(
+            source,
+            Source::Worktree { .. }
+                | Source::Index { .. }
+                | Source::Head { .. }
+                | Source::Against {
+                    base: crate::git_head::Revision::HEAD,
+                    ..
+                }
+        )
+    {
+        return None;
+    }
+    filter.filter(|path| !matches!(*path, "" | "."))
+}
+
+fn check_disjoint_links(entries: &[index::Entry], filter: &str) -> io::Result<()> {
+    let mut links = entries.iter().filter(|e| e.mode == 0o160000).peekable();
+    if links.peek().is_none() {
+        return Ok(());
+    }
+    for part in filter.split('/') {
+        crate::relative::check_long_name(part)?;
+        if part.eq_ignore_ascii_case(".git") || part.contains(['[', ']']) {
+            return Err(unsupported());
+        }
+    }
+    let filter = filter.to_uppercase();
+    for link in links {
+        for part in link.path.split('/') {
+            crate::relative::check_long_name(part)?;
+        }
+        let name = link.path.to_uppercase();
+        if link.stage != 0
+            || link.skip_worktree
+            || link.id.is_null()
+            || selected(Some(&filter), &name)
+            || selected(Some(&name), &filter)
+        {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
+}
+
 enum Query<'a> {
     Diff(Source, Option<&'a str>, Output),
     Index(IndexQuery, &'a str),
@@ -244,12 +298,21 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         // Tree-to-tree names never depend on the checkout or its index.
         return measure::staged::run(root, &settings, &[], filter, source, coverage, output);
     }
+    let scoped = match operation {
+        Query::Diff(source, filter, _) => scoped_links(source, filter, &settings),
+        _ => None,
+    };
     let index = git.join("index");
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
             _ if purpose.metadata_only() || settings.worktree_config => {
                 index::inspect(&bytes, settings.format, settings.sparse_index)?
+            }
+            Query::Diff(source, _, output) if scoped.is_some() => {
+                let conflicts =
+                    matches!(source, Source::Worktree { .. }) && output != Output::Patch;
+                index::filtered(&bytes, settings.format, conflicts)?
             }
             Query::Status(..)
             | Query::Diff(Source::Worktree { .. }, _, Output::NameOnly | Output::NameStatus) => {
@@ -260,6 +323,9 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     } else {
         Vec::new()
     };
+    if let Some(path) = scoped {
+        check_disjoint_links(&entries, path)?;
+    }
     let mut sparse_store = None;
     let entries = if settings.sparse_index && entries.iter().any(index::Entry::sparse_directory) {
         // Git for Windows can return an empty diff for a literal path

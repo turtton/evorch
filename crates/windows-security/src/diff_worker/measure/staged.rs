@@ -146,7 +146,7 @@ fn version<'a>(
 // Verify every link before filtering. With --ignore-submodules=all a
 // changed pointer at the same path is omitted, but type changes and
 // unresolved or one-sided links need different comparison semantics.
-fn check_cached_names(
+fn check_endpoints(
     base: &tree::Base,
     entries: &[index::Entry],
     links: tree::Gitlinks,
@@ -189,7 +189,8 @@ pub(in crate::diff_worker) fn run(
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
     let mut budget = Budget(512 << 20);
-    let links = if matches!(source, Source::IndexIgnoringSubmodules { .. }) {
+    let scoped = scoped_links(source, filter, settings).is_some();
+    let links = if scoped || matches!(source, Source::IndexIgnoringSubmodules { .. }) {
         tree::Gitlinks::Opaque
     } else {
         tree::Gitlinks::Reject
@@ -257,8 +258,8 @@ pub(in crate::diff_worker) fn run(
         ),
         Source::Worktree { .. } => return Err(unsupported()),
     };
-    if source.metadata_names(presentation) || matches!(source, Source::Commits { .. }) {
-        check_cached_names(&base, entries, links)?;
+    if scoped || source.metadata_names(presentation) || matches!(source, Source::Commits { .. }) {
+        check_endpoints(&base, entries, links)?;
     }
     // For working comparisons only the effective versions determine ambiguous
     // pairs. An indexed addition may have disappeared in the meantime.

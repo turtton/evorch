@@ -555,6 +555,12 @@ for diagnosis and use a new output directory.
   command with `--name-only` to omit pointers present at matching paths in
   both HEAD and the index, even when their IDs differ. Added, removed,
   unresolved or type-changing pointers stop the query before path filtering.
+  To inspect an unrelated file or directory in a full checkout,
+  use `git_diff` with a literal path or run, for example, `git diff -- src`,
+  `git diff --cached -- src` or `git diff HEAD -- src`. The selected path
+  must be outside every submodule and contain none. Comparisons against
+  HEAD require matching pointer paths in HEAD and the index. The worker
+  never opens the submodule to compare an ordinary file.
   Other comparisons require a checkout without submodules.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.

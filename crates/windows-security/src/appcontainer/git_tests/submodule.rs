@@ -46,6 +46,22 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
             assert_eq!(invoke(cmd, true), f.git(&args));
         }
         stage("lib", "160000", &"2".repeat(width));
+        fs::write(root.join("sub folder/例"), b"working\n").unwrap();
+        let selected = [
+            "diff -- 例",
+            "diff --name-only -- 例",
+            "diff --cached -- 例",
+            "diff --cached --name-status -- 例",
+            "diff HEAD -- 例",
+            "diff --name-status HEAD -- 例",
+        ]
+        .map(|command| {
+            let mut args = vec!["--no-optional-locks", "-C", "sub folder"];
+            args.extend(command.split_ascii_whitespace());
+            let expected = f.git(&args);
+            assert!(!expected.is_empty());
+            (command, expected)
+        });
         let command = "diff --cached --ignore-submodules=all --name-status";
         let mut args = vec!["--no-optional-locks", "-C", "sub folder"];
         args.extend(command.split_ascii_whitespace());
@@ -56,6 +72,15 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
         invoke("diff --cached --name-only", false);
         invoke("diff --cached", false);
         invoke("status -s", false);
+        // The gitlink has no working directory. It is still not an
+        // ordinary file, and a request cannot traverse it.
+        for command in [
+            "git diff -- lib",
+            "git diff HEAD -- lib/child",
+            "git diff --cached -- LIB",
+        ] {
+            f.execute("", Invocation::shell(command.into()).unwrap(), false);
+        }
         // A full snapshot of either nested repository would fail.
         let outside = f.temp.path().join("not imported");
         fs::write(&outside, b"unchanged").unwrap();
@@ -63,6 +88,10 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
             fs::create_dir_all(root.join(path)).unwrap();
             fs::hard_link(&outside, root.join(path).join("unrelated")).unwrap();
         }
+        for (cmd, bytes) in &selected {
+            assert_eq!(&invoke(cmd, true), bytes, "{cmd}");
+        }
+        assert_eq!(f.worker("sub folder", Some("例"), true), selected[0].1);
         assert_eq!(invoke(command, true), expected);
         assert_eq!(
             invoke("show HEAD:./例", true),
@@ -76,10 +105,16 @@ fn cached_name_reports_ignore_only_paired_submodule_pointers_when_requested() {
         let scoped = format!("{command} -- 例");
         stage("other", "160000", &"1".repeat(width));
         invoke(&scoped, false);
+        invoke("diff --cached -- 例", false);
+        invoke("diff HEAD -- 例", false);
         f.git(&["update-index", "--force-remove", "other", "lib"]);
         invoke(&scoped, false);
+        invoke("diff --cached -- 例", false);
+        invoke("diff HEAD -- 例", false);
         stage("lib", "100644", blob.trim());
         invoke(&scoped, false);
+        invoke("diff --cached -- 例", false);
+        invoke("diff HEAD -- 例", false);
         stage("lib", "160000", blob.trim());
         f.git(&["commit", "-qm", "gitlink points at real blob"]);
         invoke("show HEAD:lib", false);
