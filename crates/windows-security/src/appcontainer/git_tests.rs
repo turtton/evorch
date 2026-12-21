@@ -1,6 +1,8 @@
 //! Git for Windows is the host-side oracle on a synthetic repository.
 //! The LPAC uses the Rust worker and never starts Git or reads host config.
 use super::*;
+#[path = "git_tests/linked.rs"]
+mod linked;
 use std::{fs::File, path::PathBuf};
 
 struct Fixture {

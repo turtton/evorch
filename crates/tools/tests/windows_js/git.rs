@@ -13,11 +13,26 @@ fn seed(workspace: &Path) {
     let git = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
         .join(r"Git\cmd\git.exe");
     windows_security::validate_installation(&git).unwrap();
+    let pinned =
+        windows_security::installation::Directory::pin(&workspace.canonicalize().unwrap()).unwrap();
+    let workspace = pinned.dos_path().unwrap();
     for args in [
         &["init", "--template="][..],
         &["config", "core.autocrlf", "true"],
         &["config", "core.filemode", "false"],
-        &["add", "."],
+        &["add", "--", "sibling.txt", "下"],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+        &["worktree", "add", "-q", "-b", "linked", "tree 日本語"],
+        &["add", "--", "staged.txt"],
     ] {
         let mut cmd = Command::new(&git);
         for (key, _) in std::env::vars_os() {
@@ -109,6 +124,15 @@ async fn packaged_worker_reports_unstaged_changes() {
         return;
     }
     assert_eq!(tool.execute(json!({})).await.unwrap().content, "");
+    let linked = workspace.join("tree 日本語").join("下");
+    fs::write(linked.join("項目 1.txt"), "secondary\r\n").unwrap();
+    let diff = tool
+        .execute(json!({"cwd":linked, "path":"項目 1.txt"}))
+        .await
+        .unwrap()
+        .content;
+    assert!(diff.contains("+secondary\n"), "{diff}");
+    assert!(!diff.contains("tree 日本語"));
     fs::write(workspace.join("sibling.txt"), "elsewhere\r\n").unwrap();
     fs::write(sub.join("項目 1.txt"), "after\r\n").unwrap();
     fs::write(workspace.join("evorch-git-worker.exe"), "shadow").unwrap();
@@ -138,7 +162,7 @@ async fn packaged_worker_reports_unstaged_changes() {
     assert_eq!(fs::read(git.join("index")).unwrap(), index);
     assert!(!git.join("index.lock").exists());
     let count = ledger.child_stats().registered;
-    assert_eq!(count, 6);
+    assert_eq!(count, 7);
     for request in [
         json!({"cwd":".."}),
         json!({"cwd":".git"}),

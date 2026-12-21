@@ -401,10 +401,14 @@ for diagnosis and use a new output directory.
   runs in a separate AppContainer. It never starts Git, hooks or external
   diff programs. Set `cwd` inside the selected project. The optional
   `path` is a literal file or subtree relative to that directory. A
-  checkout needs its own `.git` directory and a regular v2, v3 or v4 SHA-1
-  or SHA-256 index. The primary checkout can own other worktrees. Secondary
-  checkouts with a `.git` file, sparse indexes, submodules, external objects,
-  attribute filters and merge conflicts are unsupported. An unchanged,
+  checkout needs a regular v2, v3 or v4 SHA-1 or SHA-256 index.
+  For a linked worktree, select the folder containing both checkouts and
+  set `cwd` inside the linked worktree. Git for Windows must have written
+  matching absolute local paths in both worktree records. Core stages the
+  linked checkout with its own HEAD and index and the shared object database
+  and refs. It excludes the primary working files and other worktree records.
+  Separate worktree configuration, sparse indexes, submodules, external
+  objects, attribute filters and merge conflicts are unsupported. An unchanged,
   tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
   `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
   use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.

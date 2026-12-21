@@ -4,7 +4,7 @@ use super::{
     process::Suspended,
     profile::Profile,
     shell::{Invocation, Pinned},
-    snapshot::{Limits, Project},
+    snapshot::{Limits, Linked, Project},
     token::Package,
 };
 use crate::denied;
@@ -65,20 +65,31 @@ impl Session {
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         check()?;
+        // Determine the effective checkout before calculating literal path
+        // filters and the root-only Cargo output omission proof.
+        let linked = if command.git_checkout() {
+            Linked::find(source, expected, cwd, check)?
+        } else {
+            None
+        };
+        let (source, root_id, cwd, limits) = match &linked {
+            Some(link) => (
+                link.root.as_path(),
+                link.id,
+                link.cwd.as_path(),
+                link.remaining,
+            ),
+            None => (source, expected, cwd, Limits::default()),
+        };
         let profile = Profile::new()?;
         let mut prepare = |command: &Invocation| {
             let package = Package::derive(profile.id)?;
             match command.layout(cwd)? {
                 None => Project::empty(parent, package),
-                Some(layout) => Project::for_package(
-                    parent,
-                    source,
-                    expected,
-                    layout,
-                    Limits::default(),
-                    check,
-                    package,
-                ),
+                Some(mut layout) => {
+                    layout.linked = linked.as_ref();
+                    Project::for_package(parent, source, root_id, layout, limits, check, package)
+                }
             }
         };
         let mut project = match prepare(&command) {

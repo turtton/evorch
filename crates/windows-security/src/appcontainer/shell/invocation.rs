@@ -335,6 +335,11 @@ impl Invocation {
             || self.uses_search()
     }
 
+    // Replay measurement uses only the reconstructed standalone repository.
+    pub(in crate::appcontainer) fn git_checkout(&self) -> bool {
+        matches!(&self.first.0, Kind::Git(operation, _) if !matches!(operation, git::Operation::Measure(_)))
+    }
+
     pub(in crate::appcontainer) fn layout<'a>(
         &'a self,
         cwd: &'a std::path::Path,
@@ -354,6 +359,7 @@ impl Invocation {
             _ => None,
         };
         Ok(Some(Layout {
+            linked: None,
             expected,
             cwd,
             image,

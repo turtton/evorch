@@ -8,6 +8,14 @@ pub(in crate::appcontainer) use search::SearchRoots;
 
 pub(in crate::appcontainer) enum Scope<'a> {
     Full,
+    /// Reuse the ordinary worktree selection, substituting a projected
+    /// directory for the original .git record only at this checkout root.
+    Linked {
+        marker: &'a File,
+        inner: &'a Scope<'a>,
+    },
+    CommonGit,
+    WorktreeGit,
     /// The root of an unfiltered diff or status query. Only its second, prelaunch
     /// attempt can have a pin. Its children are normally full snapshots.
     Worktree(Option<&'a File>),
@@ -41,7 +49,7 @@ fn exact(names: &[OsString], name: &OsStr) -> bool {
 
 /// An absent tracked file can be a deletion. A different spelling that
 /// opens, including an NTFS short name, must never be reported as deleted.
-fn optional(dir: &File, names: &[OsString], name: &OsStr) -> io::Result<bool> {
+pub(super) fn optional(dir: &File, names: &[OsString], name: &OsStr) -> io::Result<bool> {
     if names
         .iter()
         .any(|part| part != name && part.eq_ignore_ascii_case(name))
@@ -71,11 +79,28 @@ impl Scope<'_> {
             check()?;
             return Ok(Vec::new());
         }
+        if let Self::Linked { marker, inner } = self {
+            let mut listing = inner.select(dir, remaining, check)?;
+            let index = listing
+                .iter()
+                .position(|name| name == ".git")
+                .ok_or_else(denied)?;
+            listing.remove(index);
+            if listing.iter().any(|name| name.eq_ignore_ascii_case(".git"))
+                || identity(&relative::open_source(dir, Path::new(".git"))?)? != identity(marker)?
+            {
+                return Err(denied());
+            }
+            return Ok(listing);
+        }
         let mut listing = names(dir, *remaining, check)?;
         *remaining -= listing.len();
         let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
-            Self::EmptyTarget => unreachable!(),
+            Self::CommonGit | Self::WorktreeGit => {
+                return self.metadata(dir, &listing, check);
+            }
+            Self::EmptyTarget | Self::Linked { .. } => unreachable!(),
             Self::Worktree(pin) => {
                 // Finish every other entry first, including the entire
                 // repository. Copy and verification use identical ordering.
@@ -127,11 +152,77 @@ impl Scope<'_> {
         Ok(selected)
     }
 
+    /// Select both halves on copy and again on verification. Refuse
+    /// layouts that would change the meaning of the projection. The
+    /// worker also examines info, objects, config and all of the refs.
+    fn metadata(
+        &self,
+        dir: &File,
+        listing: &[OsString],
+        check: Check<'_>,
+    ) -> io::Result<Vec<OsString>> {
+        let mut has = |name: &str| {
+            check()?;
+            optional(dir, listing, OsStr::new(name))
+        };
+        for name in [
+            "index.lock",
+            "HEAD.lock",
+            "config.worktree",
+            "config.lock",
+            "packed-refs.lock",
+        ] {
+            if has(name)? {
+                return Err(denied());
+            }
+        }
+        let (required, extra): (&[&str], &[&str]) = if matches!(self, Self::CommonGit) {
+            if has("commondir")? || has("gitdir")? || !has("worktrees")? {
+                return Err(denied());
+            }
+            (&["objects", "refs"], &["config", "info", "packed-refs"])
+        } else {
+            if !has("commondir")? || !has("gitdir")? {
+                return Err(denied());
+            }
+            for name in ["config", "info", "objects", "packed-refs"] {
+                if has(name)? {
+                    return Err(denied());
+                }
+            }
+            (&["HEAD", "index"], &[])
+        };
+        let mut selected = Vec::new();
+        for name in required {
+            if !has(name)? {
+                return Err(denied());
+            }
+            selected.push(OsString::from(name));
+        }
+        for name in extra {
+            if has(name)? {
+                selected.push(OsString::from(name));
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn can_retry_target(&self) -> bool {
+        match self {
+            Self::Worktree(None) => true,
+            Self::Linked { inner, .. } => inner.can_retry_target(),
+            _ => false,
+        }
+    }
+
     pub(super) fn child(&self, name: &OsStr) -> io::Result<Scope<'_>> {
         let part = Path::new(name);
         match self {
             Self::Worktree(Some(_)) if name == "target" => Ok(Scope::EmptyTarget),
             Self::Full | Self::Worktree(_) => Ok(Scope::Full),
+            Self::CommonGit if self.requires_directory(name) => Ok(Scope::Full),
+            Self::CommonGit | Self::WorktreeGit => Err(denied()),
+            Self::Linked { inner, .. } => inner.child(name),
             Self::EmptyTarget => Err(denied()),
             Self::Search { cwd, roots, whole } => search::child(cwd, roots, *whole, name),
             Self::GitMetadata(cwd) => {

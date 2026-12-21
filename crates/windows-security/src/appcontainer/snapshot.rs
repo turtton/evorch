@@ -45,6 +45,7 @@ pub(super) struct Layout<'a> {
     /// Reserve sibling directories for verified loader images.
     pub nested: bool,
     pub scope: Scope<'a>,
+    pub linked: Option<&'a Linked>,
 }
 
 pub(super) struct Project {
@@ -60,6 +61,8 @@ struct Area {
 }
 
 mod cleanup;
+mod linked;
+pub(super) use linked::Linked;
 mod edits;
 pub(super) use edits::Manifest;
 pub use edits::PendingEdit;
@@ -98,6 +101,7 @@ impl Project {
                 create: None,
                 nested: false,
                 scope: Scope::Full,
+                linked: None,
             },
             limits,
             check,
@@ -125,15 +129,28 @@ impl Project {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let linked = layout.linked;
+        if linked.is_some() && (!layout.nested || layout.edit_data || layout.image.is_some()) {
+            return Err(denied());
+        }
+        let root_scope = linked.map(|link| Scope::Linked {
+            marker: &link.marker,
+            inner: &layout.scope,
+        });
+        let scope = root_scope.as_ref().unwrap_or(&layout.scope);
         let roots = relative::pin_directory(source)?;
         let source_dir = roots.last().ok_or_else(denied)?;
         if identity(source_dir)? != expected || !relative::local_ntfs(source, source_dir)? {
             return Err(denied());
         }
         relative::require_unnamed_stream(source_dir)?;
-        Self::build(parent, package, Some((&roots, expected)), |stage| {
+        // A linked root is a pinned descendant of the workspace. Exclude
+        // the entire workspace from the destination chain, including
+        // siblings of that checkout and the original .git directory.
+        let workspace_id = linked.map_or(expected, |link| link.workspace_id);
+        Self::build(parent, package, Some((&roots, workspace_id)), |stage| {
             let grant = super::stage::read_grant(&stage.package)?;
-            let tree = relative::StagedObjects::with_acl(&grant, |objects| {
+            let (tree, metadata) = relative::StagedObjects::with_acl(&grant, |objects| {
                 // A separate read-only subtree keeps imported project
                 // files out of the worker's loader directory.
                 let nested;
@@ -161,12 +178,15 @@ impl Project {
                             edits: writable.map(|_| Manifest::new(source, expected)),
                             create: layout.create.map(|name| layout.cwd.join(name)),
                         };
+                        let metadata = linked
+                            .map(|link| link.project(&mut import, destination, depth, check))
+                            .transpose()?;
                         let tree = import.copy_dir(
                             source_dir,
                             destination,
                             depth,
                             selection.as_deref(),
-                            &layout.scope,
+                            scope,
                             check,
                         )?;
                         #[cfg(test)]
@@ -189,7 +209,7 @@ impl Project {
                         if let Some(manifest) = import.edits {
                             stage.edits = Some((manifest, destination.try_clone()?));
                         }
-                        Ok(tree)
+                        Ok((tree, metadata))
                     };
                 if layout.edit_data {
                     let grant = format!("(A;;GRGW;;;{})S:(ML;;NW;;;LW)", stage.package.string()?);
@@ -204,7 +224,10 @@ impl Project {
                 }
             })?;
             let mut remaining = limits.entries;
-            verify(source_dir, &tree, &layout.scope, &mut remaining, check)?;
+            verify(source_dir, &tree, scope, &mut remaining, check)?;
+            if let Some((link, copied)) = linked.zip(metadata.as_ref()) {
+                link.verify(copied, &mut remaining, check)?;
+            }
             relative::require_unnamed_stream(source_dir)?;
             // Reject aliases, absolute paths and short-name spellings. Do not
             // resolve the working directory again through the live host path.
@@ -218,6 +241,14 @@ impl Project {
                     .find(|item| item.name == name)
                     .ok_or_else(denied)?;
                 entries = selected.children.as_deref().ok_or_else(denied)?;
+                if linked.is_some()
+                    && entries
+                        .iter()
+                        .any(|item| item.name.eq_ignore_ascii_case(".git"))
+                {
+                    // A nearer repository appeared after discovery.
+                    return Err(denied());
+                }
                 stage.cwd.push(name);
             }
             check()?;
@@ -416,7 +447,7 @@ impl Import<'_> {
                 match self.copy_dir(&handle, &dest, depth + 1, tail, &child, check) {
                     Ok(children) => Some(children),
                     Err(source)
-                        if matches!(scope, Scope::Worktree(None))
+                        if scope.can_retry_target()
                             && name == "target"
                             && source.get_ref().is_some_and(|e| {
                                 e.is::<Capacity>() || e.is::<crate::MultipleLinks>()
