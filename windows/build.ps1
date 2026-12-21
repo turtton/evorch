@@ -66,10 +66,12 @@ if ($TestWorker -or $TestRecovery) {
                 $harness = Join-Path $install.FullName 'windows_js.exe'
                 Copy-Item $test[0].executable $harness
                 & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install.FullName -Name local-rg -Program (Join-Path $install.FullName 'search\rg.exe')
+                & "$PSScriptRoot/qualify-python.ps1" -Installation $install.FullName
                 $env:EVORCH_TEST_JS_REQUIRED = "1"
                 $suite = & $harness --list
                 if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or
                     !($suite -match 'search::packaged_search_uses_only_the_verified_images: test') -or
+                    !($suite -match 'python::portable_python_uses_the_pinned_standard_library: test') -or
                     !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {
                     throw 'A packaged worker test is missing'
                 }

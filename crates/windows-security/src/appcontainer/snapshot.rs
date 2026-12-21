@@ -213,7 +213,7 @@ impl Project {
                 } else if layout.data_only {
                     // Permit directory traversal, but never load code from the
                     // working directory. Only separately pinned code gets GX.
-                    let grant = format!("(A;;GR;;;{})", stage.package.string()?);
+                    let grant = super::stage::data_grant(&stage.package)?;
                     relative::StagedObjects::with_acl(&grant, |files| copy(None, files))
                 } else {
                     copy(None, objects)

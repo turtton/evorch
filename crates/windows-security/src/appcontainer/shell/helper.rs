@@ -1,5 +1,5 @@
 //! Never let a configurable helper search a project for dependencies.
-//! Copy only pinned executables and approved libraries into the loader directory.
+//! Stage only pinned images and explicitly approved read-only resources.
 use super::{super::stage, *};
 use crate::{denied, identity, installation};
 use sha2::{Digest, Sha256};
@@ -11,7 +11,14 @@ pub(super) enum Standalone {
     LanguageServer,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Image,
+    Data,
+}
+
 pub(super) struct Component<'a> {
+    pub access: Access,
     pub name: &'a str,
     pub file: File,
     pub budget: u64,
@@ -127,6 +134,7 @@ impl Image {
             stage,
             subdirectory,
             vec![Component {
+                access: Access::Image,
                 name,
                 file,
                 budget,
@@ -144,7 +152,11 @@ impl Image {
         components: Vec<Component<'_>>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
-        let program = components.first().ok_or_else(denied)?.name;
+        let program = components
+            .first()
+            .filter(|c| c.access == Access::Image)
+            .ok_or_else(denied)?
+            .name;
         let count = components.len();
         if count > 1
             && (subdirectory.is_none() || components.iter().any(|file| file.digest.is_none()))
@@ -166,6 +178,7 @@ impl Image {
             };
             let mut buf = vec![0u8; 64 * 1024];
             for Component {
+                access,
                 name,
                 mut file,
                 budget,
@@ -177,7 +190,19 @@ impl Image {
                 if size == 0 || size > budget {
                     return Err(io::ErrorKind::FileTooLarge.into());
                 }
-                let mut target = objects.create(&dir, Path::new(name), false)?;
+                let (mut target, rights) = match access {
+                    Access::Image => (
+                        objects.create(&dir, Path::new(name), false)?,
+                        FILE_GENERIC_READ | FILE_EXECUTE,
+                    ),
+                    Access::Data => {
+                        let grant = stage::data_grant(&stage.package)?;
+                        let target = relative::StagedObjects::with_acl(&grant, |files| {
+                            files.create(&dir, Path::new(name), false)
+                        })?;
+                        (target, FILE_GENERIC_READ)
+                    }
+                };
                 let mut remaining = size;
                 while remaining > 0 {
                     check()?;
@@ -189,7 +214,7 @@ impl Image {
                 let id = identity(&target)?;
                 drop(target);
                 let mut pin = File::options()
-                    .access_mode(FILE_GENERIC_READ | FILE_EXECUTE)
+                    .access_mode(rights)
                     .share_mode(FILE_SHARE_READ)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(base.join(name))?;

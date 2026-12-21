@@ -424,6 +424,29 @@ fn benchmark_fixture(args: &[String]) {
 #[cfg(windows)]
 fn portable_fixture(args: &[String]) {
     let exe = std::env::current_exe().unwrap();
+    if args == ["resources"] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_EXECUTE;
+        assert!(exe.ends_with("workspace/tool/python.exe"));
+        for (name, data) in [
+            ("python314.zip", "library"),
+            ("python314._pth", "python314.zip\n"),
+        ] {
+            let file = exe.with_file_name(name);
+            assert_eq!(std::fs::read(&file).unwrap(), data.as_bytes());
+            assert!(std::fs::write(&file, b"modified").is_err());
+            assert_eq!(
+                std::fs::File::options()
+                    .access_mode(FILE_EXECUTE)
+                    .open(file)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        println!("resources-read-only");
+        return;
+    }
     let (slot, expected): (&str, &[u8]) = match args.first().map(String::as_str) {
         Some("pass" | "reject") => ("tool-1", b"the other selected bytes"),
         Some("accept") => ("tool-2", b"only the selected bytes"),

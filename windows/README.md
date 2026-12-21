@@ -210,6 +210,11 @@ GitHub releases using curl.exe. The version and SHA-256 digests of the
 archives and executables come from crates/windows-security/search-tools.txt.
 Keep the bundled executables unchanged and retain their license files.
 
+The optional `-TestWorker` check also downloads the official x64 CPython
+3.14.11 embeddable test package from python.org and verifies its SHA-256.
+The isolated shell runs two processes connected by an ordinary pipe.
+The test installation is removed afterward. Python is not bundled.
+
 The optional `-TestRecovery` check runs the packaged CLI and Core against
 a local mock provider and isolated databases. It checks that an agent can
 read a project file through the isolated shell and that its next request
@@ -572,6 +577,26 @@ for diagnosis and use a new output directory.
   and network restrictions apply. Neither the host PATH nor the tool's
   original folder is available inside the job. A tool that expects a full
   desktop installation, a terminal or auxiliary data files may fail.
+* To run Python scripts in isolation, extract a verified
+  [Windows embeddable package (64-bit)](https://www.python.org/downloads/windows/).
+  The following example uses CPython 3.14.11. From the evorch archive root
+  in PowerShell 7, register the interpreter and its matching standard library.
+
+  ```powershell
+  $py = 'C:\Tools\python-3.14.11-embed-amd64'
+  $dlls = 'python314.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll' |
+      ForEach-Object { Join-Path $py $_ }
+  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name python -Program "$py\python.exe" -Library $dlls -PythonZip "$py\python314.zip"
+  ```
+
+  Run `argv ["@python","report.py","data.csv"]` from the directory
+  containing the script, or `argv ["@python","-c","print(6 * 7)"]`.
+  The installer generates a new `python314._pth` containing only the ZIP
+  name and a newline. The ZIP and path file are both pinned and read-only.
+  The initial import path excludes the project and user site packages.
+  A script can change its own import path inside the sandbox. Only built-in
+  modules and the archived standard library are provided. Modules that need
+  extra `.pyd` files, pip, child processes or network access are unavailable.
 * To connect registered programs, use one JSON array per stage.
   For example, with both tools installed,
   `argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort`

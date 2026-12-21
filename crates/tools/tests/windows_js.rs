@@ -2,6 +2,8 @@
 #![cfg(windows)]
 #[path = "windows_js/git.rs"]
 mod git;
+#[path = "windows_js/python.rs"]
+mod python;
 #[path = "windows_js/search.rs"]
 mod search;
 use sandbox::SpawnLedger;

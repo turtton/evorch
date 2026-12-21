@@ -186,6 +186,58 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     refused(protected.execute(request).await);
     assert_eq!(ledger.child_stats().registered, 1);
 
+    // This local stand-in checks the ACL on both resources. The package
+    // suite separately starts an actual interpreter with the same layout.
+    let python = directory.join("library");
+    windows_security::create_private(&python).unwrap();
+    let exe = python.join("python.exe");
+    let runtime = python.join("python314.dll");
+    let zip = python.join("python314.zip");
+    let pth = python.join("python314._pth");
+    fs::copy(&program, &exe).unwrap();
+    fs::write(&runtime, b"runtime").unwrap();
+    fs::write(&zip, b"library").unwrap();
+    fs::write(&pth, b"python314.zip\n").unwrap();
+    let record_python = python.join("tool.json");
+    let resource_doc = || {
+        json!({"version":2, "program":"python.exe","files":[entry(&exe),entry(&runtime),entry(&zip),entry(&pth)]}).to_string()
+    };
+    fs::write(&record_python, resource_doc()).unwrap();
+    let resources = || {
+        shell.execute(
+            json!({"command":r#"argv ["@library","--portable-fixture","resources"]"#,"cwd":"試験"}),
+        )
+    };
+    fs::write(&pth, b"python314.zip\n.\n").unwrap();
+    fs::write(&record_python, resource_doc()).unwrap();
+    refused(resources().await);
+    fs::write(&pth, b"python314.zip\n").unwrap();
+    fs::write(&record_python, resource_doc()).unwrap();
+    for resource in [&zip, &pth] {
+        let original = fs::read(resource).unwrap();
+        fs::remove_file(resource).unwrap();
+        refused(resources().await);
+        fs::write(resource, b"tampered").unwrap();
+        refused(resources().await);
+        fs::write(resource, original).unwrap();
+        let link = test.path().join("elsewhere");
+        fs::hard_link(resource, &link).unwrap();
+        refused(resources().await);
+        fs::remove_file(link).unwrap();
+        let mut stream = resource.as_os_str().to_owned();
+        stream.push(":extra");
+        fs::write(&stream, b"other").unwrap();
+        refused(resources().await);
+        fs::remove_file(&stream).unwrap();
+    }
+    assert_eq!(ledger.child_stats().registered, 1);
+    let result = resources().await.unwrap();
+    assert!(
+        !result.is_error && result.content.contains("resources-read-only"),
+        "{}",
+        result.content
+    );
+
     let result = shell
         .execute(json!({"command":pipeline,"cwd":"試験"}))
         .await
@@ -248,7 +300,7 @@ async fn portable_tools_are_pinned_until_the_job_retires() {
     let stats = ledger.child_stats();
     assert_eq!(
         (stats.registered, stats.reaped, stats.unconfirmed),
-        (5, 5, 0)
+        (6, 6, 0)
     );
     for path in [&other_dll, &other_record, &other_program] {
         fs::remove_file(path).unwrap();
