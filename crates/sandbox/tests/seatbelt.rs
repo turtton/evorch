@@ -1,0 +1,487 @@
+//! The filesystem contract of the Seatbelt backend, checked with real compiled
+//! profiles run through `/usr/bin/sandbox-exec` (ADR 0052, step 4).
+//!
+//! Every case is ignored by default because `sandbox-exec` cannot run inside
+//! another sandbox (a developer's Claude Code or Codex session). The macOS CI
+//! job runs them with `--run-ignored`, where an unavailable backend fails the
+//! test instead of skipping it. Each forbidden operation runs next to the same
+//! operation on an allowed target, so a failure cannot come from a missing tool
+//! or fixture.
+#![cfg(target_os = "macos")]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use sandbox::{
+    CommandSpec, LivePaths, PathAccess, Sandbox, SandboxBoundary, SandboxConfig, SandboxError,
+    owned::{OwnedCommand, OwnedSession},
+    seatbelt::{SeatbeltSandbox, system_arg_max},
+};
+use tempfile::TempDir;
+
+/// A canonical fixture root in the test's `$TMPDIR` (`/var` is `/private/var`).
+struct Fixture {
+    _dir: TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, root }
+    }
+
+    /// Creates the directory `name` with the files `f`, `del` and `ren` in it.
+    fn dir(&self, name: impl AsRef<Path>) -> PathBuf {
+        let path = self.root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        for file in ["f", "del", "ren"] {
+            fs::write(path.join(file), b"content\n").unwrap();
+        }
+        path
+    }
+
+    fn boundary(&self, workspace: &Path) -> SandboxBoundary {
+        SandboxBoundary::new(workspace.to_owned())
+            .without_tool_caches()
+            .with_scratch(self.dir("scratch"))
+    }
+}
+
+fn detect(boundary: SandboxBoundary) -> SeatbeltSandbox {
+    SeatbeltSandbox::detect(SandboxConfig::from_boundary(boundary))
+        .expect("Seatbelt must be available where these tests run; they fail instead of skipping")
+}
+
+/// One shell operation, its label and whether the profile must allow it.
+type Case = (String, String, bool);
+
+fn case(label: impl Into<String>, operation: impl Into<String>, allowed: bool) -> Case {
+    (label.into(), operation.into(), allowed)
+}
+
+/// Every write a region decides, on the fixture directory passed as `$n`.
+fn writes(label: &str, n: usize, allowed: bool) -> Vec<Case> {
+    let d = format!("\"${{{n}}}\"");
+    [
+        ("create", format!("echo x > {d}/new")),
+        ("modify", format!("echo y >> {d}/f")),
+        ("delete", format!("rm {d}/del")),
+        ("rename", format!("mv {d}/ren {d}/ren2")),
+        ("hard link", format!("ln {d}/f {d}/hard")),
+        ("symlink", format!("ln -s f {d}/sym")),
+        ("chmod", format!("chmod 600 {d}/f")),
+        ("utimes", format!("touch -t 200001010000 {d}/f")),
+        ("mkdir", format!("mkdir {d}/sub")),
+    ]
+    .into_iter()
+    .map(|(what, operation)| case(format!("{label}: {what}"), operation, allowed))
+    .collect()
+}
+
+fn reads(label: &str, n: usize, allowed: bool) -> Vec<Case> {
+    let d = format!("\"${{{n}}}\"");
+    [
+        ("read", format!("cat {d}/f")),
+        ("list", format!("ls {d}")),
+        ("stat", format!("stat {d}/f")),
+    ]
+    .into_iter()
+    .map(|(what, operation)| case(format!("{label}: {what}"), operation, allowed))
+    .collect()
+}
+
+/// Runs every case in one sandboxed shell, with `paths` as `$1`, `$2`, ...,
+/// and fails with the list of cases whose outcome differs from the expected one.
+fn assert_cases(sandbox: &dyn Sandbox, paths: &[&Path], cases: &[Case]) {
+    let mut script = String::new();
+    for (index, (_, operation, _)) in cases.iter().enumerate() {
+        script.push_str(&format!(
+            "if ( {operation} ) >/dev/null 2>&1; then echo {index}=1; else echo {index}=0; fi\n"
+        ));
+    }
+    script.push_str("echo done\n");
+    let mut args = vec!["-c".to_owned(), script, "sh".to_owned()];
+    args.extend(paths.iter().map(|path| path.to_str().unwrap().to_owned()));
+    let output = run(sandbox
+        .wrap(CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args,
+            cwd: None,
+            extra_env: Vec::new(),
+        })
+        .unwrap()
+        .to_owned_command());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.ends_with("done\n"),
+        "the sandboxed shell did not finish: {:?} {stdout} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcomes: Vec<bool> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(_, outcome)| outcome == "1")
+        .collect();
+    assert_eq!(outcomes.len(), cases.len(), "{stdout}");
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&outcomes)
+        .filter(|((_, _, expected), actual)| expected != *actual)
+        .map(|((label, operation, expected), _)| {
+            let verdict = if *expected { "denied" } else { "allowed" };
+            format!("{label} was {verdict}: {operation}")
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn run(mut command: OwnedCommand) -> std::process::Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    OwnedSession::spawn(&mut command)
+        .unwrap()
+        .output(None)
+        .unwrap()
+}
+
+// Given: a read-write project root inside a read-only region, and a read-only directory inside a
+// read-write allowed directory / When: a sandboxed shell creates, modifies, deletes, renames,
+// links and changes metadata in each / Then: the region declared later wins in both directions,
+// and nothing moves or links across into or out of a read-only region.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn the_last_matching_region_wins_in_both_directions() {
+    let fixture = Fixture::new();
+    let ro_outer = fixture.dir("ro_outer");
+    let workspace = fixture.dir("ro_outer/w");
+    let ro_rest = fixture.dir("ro_outer/x");
+    let rw_outer = fixture.dir("rw_outer");
+    let rw_rest = fixture.dir("rw_outer/y");
+    let ro_inner = fixture.dir("rw_outer/ro");
+    let sandbox = detect(
+        fixture
+            .boundary(&workspace)
+            .with_allowed(LivePaths::new(vec![rw_outer]), PathAccess::ReadWrite)
+            .read_only(&ro_outer)
+            .read_only(&ro_inner),
+    );
+    let mut cases = Vec::new();
+    for (label, n, writable) in [
+        ("rw inside ro", 1, true),
+        ("rest of ro", 2, false),
+        ("rest of rw", 3, true),
+        ("ro inside rw", 4, false),
+    ] {
+        cases.extend(reads(label, n, true));
+        cases.extend(writes(label, n, writable));
+    }
+    cases.extend([
+        case("move out of ro", "mv \"$4/f\" \"$3/moved\"", false),
+        case("move into ro", "mv \"$3/f\" \"$4/moved\"", false),
+        case(
+            "hard link of an ro file",
+            "ln \"$4/f\" \"$3/linked\"",
+            false,
+        ),
+        case("rename the ro directory", "mv \"$4\" \"$3/ro2\"", false),
+        case("move ro to rw", "mv \"$2/f\" \"$1/moved\"", false),
+        case("move rw to rw", "mv \"$1/ren2\" \"$3/moved\"", true),
+    ]);
+    assert_cases(
+        &sandbox,
+        &[&workspace, &ro_rest, &rw_rest, &ro_inner],
+        &cases,
+    );
+    assert_eq!(fs::read(ro_inner.join("f")).unwrap(), b"content\n");
+    assert!(!ro_rest.join("new").exists() && !ro_inner.join("new").exists());
+}
+
+// Given: a project root three levels below a directory holding a secret file / When: the sandboxed
+// shell inspects that ancestor / Then: its metadata can be read (getcwd and realpath work), but it
+// cannot be listed and nothing below it outside the region can be read, inspected or created.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn ancestor_metadata_does_not_allow_listing_or_reading() {
+    let fixture = Fixture::new();
+    let ancestor = fixture.dir("a/b");
+    let workspace = fixture.dir("a/b/w");
+    fs::write(ancestor.join("secret.txt"), b"secret\n").unwrap();
+    fixture.dir("a/b/other");
+    assert!(fs::read_dir(&ancestor).is_ok() && fs::read(ancestor.join("secret.txt")).is_ok());
+    let sandbox = detect(fixture.boundary(&workspace));
+    let mut cases = vec![
+        case("ancestor stat", "stat \"$1\"", true),
+        case("grandparent stat", "stat \"$1/..\"", true),
+        case(
+            "getcwd",
+            "cd \"$2\" && test \"$(/bin/pwd -P)\" = \"$2\"",
+            true,
+        ),
+        case("ancestor list", "ls \"$1\"", false),
+        case("grandparent list", "ls \"$1/..\"", false),
+        case("sibling file read", "cat \"$1/secret.txt\"", false),
+        case("sibling file stat", "stat \"$1/secret.txt\"", false),
+        case("sibling directory list", "ls \"$1/other\"", false),
+        case("create in ancestor", "echo x > \"$1/new\"", false),
+        case("ancestor chmod", "chmod 700 \"$1\"", false),
+        case("root names (the dyld exception)", "ls /", true),
+    ];
+    cases.extend(reads("project root", 2, true));
+    assert_cases(&sandbox, &[&ancestor, &workspace], &cases);
+}
+
+// Given: a project root `ab`, an allowed directory declared with a trailing slash, and siblings
+// whose names extend theirs (`abc`, `ab.d`, `rw2`) / When: the sandboxed shell reaches them through
+// several spellings / Then: a region covers exactly its own subtree, whatever the spelling, and
+// never a sibling that shares its prefix.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn subpath_boundaries_hold_for_sibling_prefixes_and_trailing_slashes() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("ab");
+    let longer = fixture.dir("abc");
+    let dotted = fixture.dir("ab.d");
+    let declared = fixture.dir("rw");
+    let declared_sibling = fixture.dir("rw2");
+    let mut with_slash = declared.clone().into_os_string();
+    with_slash.push("/");
+    let sandbox = detect(fixture.boundary(&workspace).with_allowed(
+        LivePaths::new(vec![PathBuf::from(with_slash)]),
+        PathAccess::ReadWrite,
+    ));
+    let mut cases = vec![
+        case("trailing slash", "echo x > \"$1/\"/a", true),
+        case("dot segment", "echo x > \"$1/./b\"", true),
+        case("double slash", "echo x > \"$1//c\"", true),
+        case(
+            "dot-dot inside",
+            "mkdir \"$1/s\" && echo x > \"$1/s/../d\"",
+            true,
+        ),
+        case("dot-dot to a sibling", "cat \"$1/../abc/f\"", false),
+        case("prefix concatenation", "cat \"${1}c/f\"", false),
+        case("declared with a slash", "echo x > \"$4/a\"", true),
+        case("declared, trailing slash", "echo x > \"$4/\"/b", true),
+        case("dot-dot out of declared", "cat \"$4/../rw2/f\"", false),
+    ];
+    for (label, n) in [("abc", 2), ("ab.d", 3), ("rw2", 5)] {
+        cases.extend(reads(label, n, false));
+        cases.extend(writes(label, n, false));
+    }
+    assert_cases(
+        &sandbox,
+        &[&workspace, &longer, &dotted, &declared, &declared_sibling],
+        &cases,
+    );
+}
+
+/// `path` with every letter in upper case: the same file on a case-insensitive volume.
+fn upper(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_str().unwrap().to_uppercase())
+}
+
+// Given: a read-only directory inside a read-write allowed one, and a directory outside every
+// region, on a case-insensitive volume / When: the sandboxed shell reaches them through names that
+// differ only in case / Then: every alias of a denied path stays denied, while an alias of an
+// allowed path reaches the same allowed file, so the aliases do name the same objects.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn case_insensitive_aliases_of_a_denied_path_stay_denied() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("Work");
+    let allowed = fixture.dir("Allowed");
+    let locked = fixture.dir("Allowed/Locked");
+    let open = fixture.dir("Allowed/Open");
+    let secret = fixture.dir("Secret");
+    assert!(
+        upper(&locked).join("F").is_file() && upper(&secret).join("F").is_file(),
+        "the fixture volume must be case-insensitive (APFS default) for this contract"
+    );
+    let lower = |path: &Path| {
+        fixture.root.join(
+            path.strip_prefix(&fixture.root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_lowercase(),
+        )
+    };
+    let sandbox = detect(
+        fixture
+            .boundary(&workspace)
+            .with_allowed(LivePaths::new(vec![allowed.clone()]), PathAccess::ReadWrite)
+            .read_only(&locked),
+    );
+    let aliases_of_locked = [locked.clone(), lower(&locked), upper(&locked)];
+    let aliases_of_secret = [secret.clone(), lower(&secret), upper(&secret)];
+    let aliases_of_open = [lower(&open), upper(&open)];
+    let mut paths: Vec<&Path> = Vec::new();
+    let mut cases = Vec::new();
+    for alias in &aliases_of_locked {
+        paths.push(alias);
+        let n = paths.len();
+        cases.extend(writes(&format!("locked as {}", alias.display()), n, false));
+        cases.push(case(
+            format!("read locked as {}", alias.display()),
+            format!("cat \"${{{n}}}/f\""),
+            true,
+        ));
+    }
+    for alias in &aliases_of_secret {
+        paths.push(alias);
+        let n = paths.len();
+        cases.extend(reads(&format!("secret as {}", alias.display()), n, false));
+        cases.push(case(
+            format!("create in secret as {}", alias.display()),
+            format!("echo x > \"${{{n}}}/new\""),
+            false,
+        ));
+    }
+    for alias in &aliases_of_open {
+        paths.push(alias);
+        let n = paths.len();
+        cases.push(case(
+            format!("write open as {}", alias.display()),
+            format!("echo x >> \"${{{n}}}/f\""),
+            true,
+        ));
+    }
+    paths.push(&allowed);
+    let n = paths.len();
+    cases.extend([
+        case(
+            "rename locked away",
+            format!("mv \"${{{n}}}/Locked\" \"${{{n}}}/unlocked\""),
+            false,
+        ),
+        case(
+            "rename locked by case",
+            format!("mv \"${{{n}}}/Locked\" \"${{{n}}}/LOCKED\""),
+            false,
+        ),
+    ]);
+    assert_cases(&sandbox, &paths, &cases);
+    assert_eq!(fs::read(open.join("f")).unwrap(), b"content\nx\nx\n");
+    assert!(locked.join("f").is_file() && !secret.join("new").exists());
+}
+
+/// Directory names that would change an SBPL profile if they were spliced into its source, or
+/// that a shell, `getopt` or a `NAME=value` split could misread.
+const HOSTILE: [&str; 12] = [
+    "quote\"paren)",
+    "(allow default)",
+    "\") (allow default) (\"",
+    "new\nline",
+    "$(touch pwned)",
+    "back\\slash",
+    "-D",
+    "X=Y=Z",
+    "star*",
+    " lead space",
+    "semi;colon #hash",
+    "日本語é",
+];
+
+// Given: allowed directories with names that are SBPL, shell or option syntax, each next to a
+// sibling that a misread pattern would also match / When: the sandboxed shell writes in each and
+// outside / Then: each named directory, and only it, is writable, nothing outside is reachable,
+// and no name was evaluated.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn hostile_parameter_values_grant_exactly_their_own_path() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let outside = fixture.dir("outside");
+    let hostile: Vec<PathBuf> = HOSTILE
+        .iter()
+        .map(|name| fixture.dir(Path::new("h").join(name)))
+        .collect();
+    let siblings: Vec<PathBuf> = HOSTILE
+        .iter()
+        .map(|name| fixture.dir(Path::new("h").join(format!("{}X", name.replace('*', "")))))
+        .collect();
+    let sandbox = detect(
+        fixture
+            .boundary(&workspace)
+            .with_allowed(LivePaths::new(hostile.clone()), PathAccess::ReadWrite),
+    );
+    let mut paths: Vec<&Path> = vec![&outside];
+    let mut cases = reads("outside", 1, false);
+    cases.extend(writes("outside", 1, false));
+    for (dir, sibling) in hostile.iter().zip(&siblings) {
+        paths.push(dir);
+        cases.push(case(
+            format!("{dir:?}"),
+            format!("echo x > \"${{{}}}/new\"", paths.len()),
+            true,
+        ));
+        paths.push(sibling);
+        cases.push(case(
+            format!("{sibling:?}"),
+            format!("echo x > \"${{{}}}/new\"", paths.len()),
+            false,
+        ));
+    }
+    assert_cases(&sandbox, &paths, &cases);
+    for (dir, sibling) in hostile.iter().zip(&siblings) {
+        assert!(
+            dir.join("new").is_file() && !sibling.join("new").exists(),
+            "{dir:?}"
+        );
+    }
+    assert!(!workspace.join("pwned").exists() && !fixture.root.join("pwned").exists());
+}
+
+// Given: the real ARG_MAX / When: the command grows one byte at a time around the limit / Then: the
+// largest command the wrap accepts launches and runs through sandbox-exec, and one byte more is
+// refused before launch with an error that names the limit; nothing is truncated.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn launches_are_limited_by_arg_max_before_they_start() {
+    let fixture = Fixture::new();
+    let workspace = fixture.dir("w");
+    let sandbox = detect(fixture.boundary(&workspace));
+    let arg_max = system_arg_max().unwrap();
+    let wrap = |pad: usize| {
+        sandbox.wrap(CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "test ${#1} -gt 0".to_owned(),
+                "sh".to_owned(),
+                "x".repeat(pad),
+            ],
+            cwd: None,
+            extra_env: Vec::new(),
+        })
+    };
+    let (mut fits, mut over) = (1, arg_max);
+    assert!(wrap(fits).is_ok() && wrap(over).is_err());
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if wrap(middle).is_ok() {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    let output = run(wrap(fits).unwrap().to_owned_command());
+    assert!(output.status.success(), "{fits} bytes: {output:?}");
+    match wrap(over) {
+        Err(SandboxError::InvalidSpec { detail }) => {
+            assert!(
+                detail.contains("ARG_MAX") && detail.contains(&arg_max.to_string()),
+                "{detail}"
+            );
+        }
+        other => panic!("{over} bytes were not refused: {other:?}"),
+    }
+}

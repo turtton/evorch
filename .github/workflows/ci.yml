@@ -1440,6 +1440,59 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/core-browser-sigkill
 
+  # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
+  # compiled profiles through /usr/bin/sandbox-exec. They are ignored elsewhere,
+  # because sandbox-exec cannot run inside another sandbox (a developer's agent
+  # session); here an unavailable backend fails them instead of skipping. Pull
+  # requests run it when they touch the sandbox, the tools, the runtime launch
+  # paths or the build; pushes to main always run it.
+  macos-seatbelt:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: scope
+        name: Whether this change touches the launch paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "no launch path changed: the Seatbelt cases do not run"
+          fi
+      - name: macOS release
+        if: steps.scope.outputs.run == 'true'
+        run: sw_vers
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        if: steps.scope.outputs.run == 'true'
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.run == 'true'
+        with:
+          shared-key: ${{ runner.os }}-seatbelt-v1
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: steps.scope.outputs.run == 'true'
+        with:
+          tool: cargo-nextest
+      - name: Seatbelt cases, ignored ones included
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox --run-ignored all
+          -E 'binary(=seatbelt) | test(/^seatbelt::/)'
+          --success-output immediate --no-tests fail
+
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
   # (two worker cells) and `core_browser_expiry` (two real Chromium and two real

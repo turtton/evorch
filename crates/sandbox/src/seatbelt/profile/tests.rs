@@ -463,3 +463,64 @@ fn the_evaluator_rejects_malformed_rules() {
         ("deny", "file-write*", "literal", "P7")
     );
 }
+
+// Given: a launch profile / When: its rules are read / Then: the regions keep their order between
+// the base rules, every base operation is one of the reviewed kinds, the base writes only the null
+// and zero devices, names no boundary path, and allows no network, Mach or Apple Events access.
+#[test]
+fn a_launch_profile_adds_only_the_reviewed_base_rules_around_the_regions() {
+    let regions = compile(&[("/w", ReadWrite), ("/w/ro", ReadOnly)]);
+    let launch =
+        SeatbeltProfile::compile_launch(&snapshot(&[("/w", ReadWrite), ("/w/ro", ReadOnly)]))
+            .unwrap();
+    assert_eq!(launch.params(), regions.params());
+    let body = &regions.source()[HEADER.len()..];
+    assert_eq!(
+        launch.source(),
+        format!(
+            "{HEADER}{}{body}{}",
+            super::super::base::BEFORE_REGIONS,
+            super::super::base::AFTER_REGIONS
+        )
+    );
+    let reviewed = [
+        "process-fork",
+        "process-exec",
+        "file-map-executable",
+        "file-read-data",
+        "file-read-metadata",
+        "file-read*",
+        "sysctl-read",
+        "process-info*",
+        "signal",
+    ];
+    for base in [
+        super::super::base::BEFORE_REGIONS,
+        super::super::base::AFTER_REGIONS,
+    ] {
+        assert!(!base.contains("(param"), "{base}");
+        assert!(!base.contains("(deny"), "{base}");
+        for rule in base.split("(allow ").skip(1) {
+            let operations: Vec<&str> = rule
+                .split([' ', '\n', ')'])
+                .take_while(|word| !word.is_empty() && !word.starts_with('('))
+                .collect();
+            for operation in &operations {
+                if *operation == "file-write-data" {
+                    let targets: Vec<&str> = rule.matches("(literal \"").collect();
+                    assert!(
+                        rule.trim_end()
+                            .ends_with("(literal \"/dev/null\") (literal \"/dev/zero\"))")
+                            && targets.len() == 2,
+                        "a write beyond the null devices: {rule}"
+                    );
+                } else {
+                    assert!(
+                        reviewed.contains(operation),
+                        "unreviewed {operation} in {rule}"
+                    );
+                }
+            }
+        }
+    }
+}
