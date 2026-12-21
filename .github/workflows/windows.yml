@@ -340,6 +340,8 @@ jobs:
             if (-not ($offline -match "$case .* ok")) { throw "Missing offline test $case" }
           }
           Write-Host "Offline and replay checks including build took $($timer.ElapsedMilliseconds) ms"
+  # The WASI guest and browser workbench have independent build inputs.
+  # Build them in parallel and require both artifacts before the desktop.
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -347,7 +349,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Build the isolated QuickJS guest
         run: |
-          rustup target add wasm32-wasip1 wasm32-unknown-unknown
+          rustup target add wasm32-wasip1
           curl --fail --location --retry 3 --output wasi.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-24/wasi-sdk-24.0-x86_64-linux.tar.gz
           echo 'c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5  wasi.tar.gz' | sha256sum -c -
           tar -xf wasi.tar.gz -C "$RUNNER_TEMP"
@@ -359,6 +361,12 @@ jobs:
           path: target/wasm32-wasip1/release/evorch-js-worker.wasm
           if-no-files-found: error
           retention-days: 1
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: rustup target add wasm32-unknown-unknown
       # Use the Linux product's web build. The CLI must match Cargo.lock.
       - uses: ./.github/actions/apt-install
         with:
@@ -384,7 +392,7 @@ jobs:
           retention-days: 1
           overwrite: true
   windows:
-    needs: guest
+    needs: [guest, web]
     runs-on: windows-latest
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 55 || 35 }}
     env:
