@@ -248,6 +248,15 @@ fn reversible_measurement_matches_git_for_both_object_formats() {
             baseline.decode(&super::run(&root, baseline.clone())?)
         };
         assert_eq!(measure().unwrap().final_tree, start);
+        let rules = fs::read(root.join(".gitattributes")).unwrap();
+        for assignment in ["-diff", "-whitespace"] {
+            put(".gitattributes", format!("*.txt {assignment}\n").as_bytes());
+            run(&["add", ".gitattributes"]);
+            assert!(measure().is_err());
+        }
+        put(".gitattributes", &rules);
+        run(&["add", ".gitattributes"]);
+        assert_eq!(measure().unwrap().final_tree, start);
         fs::remove_file(root.join("remove.txt")).unwrap();
         fs::remove_file(root.join("old.bin")).unwrap();
         put("change.bin", &(0u8..=255).collect::<Vec<_>>());
@@ -1385,6 +1394,7 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         for path in [
             "blocked/child",
             ".gitattributes",
+            "sub dir/.gitattributes",
             ".gitignore",
             "sub dir/.gitignore",
         ] {
@@ -1417,6 +1427,7 @@ fn repeated_sparse_trees_share_one_traversal_and_path_budget() {
     let dir = |path: String, id| index::Entry {
         path,
         mode: 0o040000,
+        stat_size: 0,
         id,
         stage: 0,
         skip_worktree: true,

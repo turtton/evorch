@@ -187,6 +187,7 @@ jobs:
               'isolated_git_shell_diff_and_list_match_nearest_repository_without_writes',
               'status_matches_git_for_unborn_packed_loose_and_detached_heads',
               'branch_status_reports_only_verified_local_origin_refs',
+              'nested_checkout_attributes_match_git_for_windows',
               'conflicts_have_one_status_per_path_and_remain_tracked',
               'portable_inventory_has_one_program_and_bounded_unique_libraries',
               'a_late_portable_stage_preserves_search_scope_and_prevents_project_edits',

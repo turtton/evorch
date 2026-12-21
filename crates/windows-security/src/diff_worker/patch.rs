@@ -91,6 +91,7 @@ impl Patch {
         path: &str,
         before: Option<Version<'_>>,
         after: Option<Version<'_>>,
+        binary_diff: bool,
     ) -> io::Result<()> {
         if before.map(|v| (v.id, v.mode)) == after.map(|v| (v.id, v.mode)) {
             return Ok(());
@@ -157,7 +158,7 @@ impl Patch {
         if old.is_empty() && new.is_empty() {
             return Ok(());
         }
-        let is_binary = binary(old) || binary(new);
+        let is_binary = binary_diff || binary(old) || binary(new);
         if matches!(format, Format::Display(..)) {
             if is_binary {
                 return writeln!(self, "Binary files {from} and {to} differ");

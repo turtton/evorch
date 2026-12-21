@@ -86,6 +86,7 @@ pub(super) fn expand_with_limits(
     entries.extend(expanded.into_iter().map(|(path, (mode, id))| index::Entry {
         path,
         mode,
+        stat_size: 0,
         id,
         stage: 0,
         skip_worktree: true,
@@ -134,12 +135,13 @@ fn flatten_roots(
             crate::relative::check_long_name(part)?;
             let name = format!("{prefix}{part}");
             path_bytes.consume(name.len())?;
+            let mode = u32::from(entry.mode.value());
             if part.eq_ignore_ascii_case(".git")
-                || (part.eq_ignore_ascii_case(".gitattributes") && name != ".gitattributes")
+                || (part.eq_ignore_ascii_case(attributes::NAME)
+                    && (part != attributes::NAME || !matches!(mode, 0o100644 | 0o100755)))
             {
                 return Err(unsupported());
             }
-            let mode = u32::from(entry.mode.value());
             match mode {
                 0o040000 => pending.push((format!("{name}/"), entry.oid.to_owned(), depth + 1)),
                 0o160000 if links == Gitlinks::Reject => return Err(unsupported()),

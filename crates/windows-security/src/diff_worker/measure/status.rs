@@ -94,8 +94,14 @@ pub(in crate::diff_worker) fn run(
         }
     }
     let base = head.base.unwrap_or_default();
-    let mut attributes =
-        attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
+    let mut attributes = attributes::Attributes::load(
+        root,
+        &mut Directories::default(),
+        entries,
+        &store,
+        settings,
+        attributes::Usage::Report(None),
+    )?;
     let require_ignored_target =
         coverage == Coverage::OmittedTarget && options.untracked != Untracked::No;
     let rule_store =
@@ -134,8 +140,12 @@ pub(in crate::diff_worker) fn run(
             if files.contains_key(path) {
                 let mut data = read(&root.join(path), MAX_FILE as u64)?;
                 budget.consume(data.len())?;
-                attributes::clean(&mut data, old, attributes.digest(path))?;
-                if old == data { ' ' } else { 'M' }
+                // Git status notices a size change even when LF conversion
+                // produces the same blob. Never trust the stat cache to
+                // certify a clean file. Tree-only entries lack this field.
+                let resized = entry.stat_size != 0 && entry.stat_size as usize != data.len();
+                attributes::clean(&mut data, old, attributes.for_path(path).eol)?;
+                if resized || old != data { 'M' } else { ' ' }
             } else {
                 'D'
             }

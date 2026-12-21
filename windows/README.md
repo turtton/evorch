@@ -428,10 +428,15 @@ for diagnosis and use a new output directory.
   see the command-specific limits below.
   Patches require a resolved index. Working comparisons, status and
   patches require local objects, regular files and supported attributes.
-  An unchanged, tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
-  `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
-  use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.
-  Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
+  Unchanged, tracked `.gitattributes` files in the root and subdirectories
+  can set `text`, `-text`, `text=auto`, `eol=lf`, `eol=crlf`, `!text` and `!eol`.
+  Rules apply relative to each directory. For example, `*.txt -diff -text`
+  preserves bytes and shows a binary summary for changed text files in that
+  subtree. The reports also accept `-whitespace`. They do no whitespace checks.
+  A filtered comparison uses the selected subtree and its ancestors.
+  Together the rule files must fit in 64 KiB, 64 files and 256 rules.
+  Quoted or escaped patterns, macros, skipped rule files and other
+  attributes are refused. Replay still requires root-only rules. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
   In a built Rust checkout, hard links or the entry or byte limit inside
@@ -563,6 +568,8 @@ for diagnosis and use a new output directory.
   up to 4,096 parent links. If the comparison exceeds that bound, the
   short name is ambiguous or the configuration is unsupported, request
   `git branch --show-current` and `git status -s` separately.
+  Changing only line endings can make status report a modified file
+  when its size changes, even if the normalized diff is empty.
   Untracked directories appear once by default. Add `-uall` for individual
   files or `-uno` to hide untracked files. Append `--no-renames`
   for separate additions and deletions when both are staged. The worker

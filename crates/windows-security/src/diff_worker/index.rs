@@ -6,6 +6,8 @@ use std::{collections::HashMap, io};
 pub(super) struct Entry {
     pub path: String,
     pub mode: u32,
+    /// Raw worktree size at the last index refresh. Zero can mean unknown.
+    pub stat_size: u32,
     pub id: ObjectId,
     pub stage: u8,
     pub skip_worktree: bool,
@@ -97,7 +99,10 @@ impl<'a> Names<'a> {
         while let Some(part) = parts.next() {
             crate::relative::check_name(part)?;
             let folded = part.to_uppercase();
-            if folded == ".GIT" || (folded == ".GITATTRIBUTES" && path != ".gitattributes") {
+            if folded == ".GIT"
+                || (folded == ".GITATTRIBUTES"
+                    && (part != super::attributes::NAME || parts.peek().is_some()))
+            {
                 return Err(unsupported());
             }
             let id = self.0.len() + 1;
@@ -239,6 +244,8 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
         // sequence of nonzero stages. Charge every entry, including a
         // fully prefix-compressed repeat, against the decoded name limit.
         if path.is_empty()
+            || (!matches!(mode, 0o100644 | 0o100755)
+                && super::attributes::rule_directory(path.trim_end_matches('/')).is_some())
             || path.as_str() < previous
             || path.split('/').count() > 64
             || entries
@@ -250,6 +257,7 @@ fn decode(input: &[u8], kind: Kind, operation: Mode) -> io::Result<Vec<Entry>> {
         entries.push(Entry {
             path,
             mode,
+            stat_size: u32::from_be_bytes(header[36..40].try_into().unwrap()),
             id,
             stage,
             skip_worktree,
@@ -375,6 +383,7 @@ mod tests {
         let inspect = |data: &[u8]| super::inspect(data, Kind::Sha1, false);
         let link = fixture("lib", 0o160000, b"");
         assert_eq!(inspect(&link).unwrap()[0].mode, 0o160000);
+        assert!(inspect(&fixture("dir/.gitattributes", 0o160000, b"")).is_err());
         assert!(entries(&link).is_err());
         assert!(with_conflicts(&link, Kind::Sha1).is_err());
         for mode in [0o120000, 0o040000, 0o160001] {
@@ -504,12 +513,14 @@ mod tests {
             "a./b",
             "sub/AUX.txt",
             "COM1",
-            "dir/.gitattributes",
+            "dir/.GitAttributes",
+            "dir/.gitattributes/child",
             ".GitAttributes",
             ".gitattributes/dir",
         ] {
             assert!(check(&fixture(name, 0o100644, b"")).is_err(), "{name}");
         }
+        check(&fixture("dir/.gitattributes", 0o100644, b"")).unwrap();
         for mode in [0o160000, 0o120000, 0o040000] {
             assert!(check(&fixture("a", mode, b"")).is_err());
         }

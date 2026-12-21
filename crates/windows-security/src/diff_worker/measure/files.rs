@@ -130,7 +130,8 @@ impl Selection<'_> {
             self.path_bytes.consume(path.len())?;
             if depth >= MAX_DEPTH
                 || leaf.eq_ignore_ascii_case(".git")
-                || (leaf.eq_ignore_ascii_case(".gitattributes") && path != ".gitattributes")
+                || (leaf.eq_ignore_ascii_case(attributes::NAME)
+                    && (leaf != attributes::NAME || !self.tracked.contains_key(path.as_str())))
                 || (leaf.eq_ignore_ascii_case(".gitignore") && leaf != ".gitignore")
                 || !names.insert(leaf.to_uppercase())
             {

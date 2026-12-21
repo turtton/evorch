@@ -102,9 +102,14 @@ pub(in crate::diff_worker) fn ambiguous_rename() -> io::Error {
 }
 
 // A local diff driver can change the presentation of staged data. The
-// index and HEAD validators already rule out nested tracked attributes.
-// Check for untracked overrides without loading any working-file contents.
-fn check_parents(root: &Path, path: &str, checked: &mut HashSet<PathBuf>) -> io::Result<()> {
+// verified index rules are already loaded. Check for untracked overrides
+// even when there is no need to open the working file itself.
+fn check_parents(
+    root: &Path,
+    path: &str,
+    checked: &mut HashSet<PathBuf>,
+    directories: &Directories,
+) -> io::Result<()> {
     for (end, _) in path.match_indices('/') {
         let dir = root.join(&path[..end]);
         if checked.contains(&dir) {
@@ -116,7 +121,7 @@ fn check_parents(root: &Path, path: &str, checked: &mut HashSet<PathBuf>) -> io:
             Ok(meta) if !meta.is_dir() => break,
             Ok(_) => (),
         }
-        if dir.join(".gitattributes").try_exists()? {
+        if !directories.rule_dirs.contains(&dir) && dir.join(attributes::NAME).try_exists()? {
             return Err(unsupported());
         }
         checked.insert(dir);
@@ -209,6 +214,7 @@ pub(in crate::diff_worker) fn run(
                 .map(|(path, (mode, id))| index::Entry {
                     path,
                     mode,
+                    stat_size: 0,
                     id,
                     stage: 0,
                     skip_worktree: false,
@@ -275,8 +281,14 @@ pub(in crate::diff_worker) fn run(
     let mut directories = Directories::default();
     // Attribute selection depends on the actual checkout even when
     // the patch compares two immutable trees.
-    let mut attributes =
-        attributes::Attributes::load(root, &mut directories, actual_index, &store, settings)?;
+    let mut attributes = attributes::Attributes::load(
+        root,
+        &mut directories,
+        actual_index,
+        &store,
+        settings,
+        attributes::Usage::Report(filter),
+    )?;
     let mut checked = HashSet::new();
     let mut output = patch::Patch::default();
     let mut old = Vec::new();
@@ -292,7 +304,8 @@ pub(in crate::diff_worker) fn run(
         if use_index && pair.code() == ' ' {
             continue;
         }
-        check_parents(root, path, &mut checked)?;
+        check_parents(root, path, &mut checked, &directories)?;
+        let rules = attributes.for_path(path);
         let before = version(&store, pair.previous, &mut old, &mut budget)?;
         let indexed = match (before, pair.entry) {
             (Some(v), Some(e)) if v.id == e.id => Some(Version { mode: e.mode, ..v }),
@@ -306,7 +319,7 @@ pub(in crate::diff_worker) fn run(
             (false, Some(indexed)) => {
                 data = directories.worktree(root, path)?;
                 budget.consume(data.as_ref().map_or(0, Vec::len))?;
-                working_version(indexed, data.as_mut(), &mut attributes, path)?
+                working_version(indexed, data.as_mut(), rules.eol)?
             }
         };
         added |= before.is_none() && after.is_some();
@@ -319,6 +332,7 @@ pub(in crate::diff_worker) fn run(
             path,
             before,
             after,
+            rules.binary_diff,
         )?;
     }
     Ok(output.0)

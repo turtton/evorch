@@ -42,10 +42,23 @@ fn compare(
         ignore_case: true,
         ..Default::default()
     };
-    let mut rules =
-        attributes::Attributes::load(root, &mut Directories::default(), &index, store, &settings)?;
+    // Replay keeps its original root-only restriction for reversible patches.
+    let mut rules = attributes::Attributes::load(
+        root,
+        &mut Directories::default(),
+        &index,
+        store,
+        &settings,
+        attributes::Usage::Replay,
+    )?;
     let files = files::collect(root, &index, settings.ignore_case, false, None)?;
     let base = tree::flatten(store, start, budget, tree::Gitlinks::Reject)?;
+    if base
+        .keys()
+        .any(|name| attributes::rule_directory(name).is_some_and(|d| !d.is_empty()))
+    {
+        return Err(unsupported());
+    }
     let mut patch = patch::Patch::default();
     let mut result = tree::Builder::default();
     let mut buf = Vec::new();
@@ -66,7 +79,7 @@ fn compare(
         let after = if let Some(&mode) = files.get(path) {
             bytes = read(&root.join(path), MAX_FILE as u64)?;
             budget.consume(bytes.len())?;
-            let digest = rules.digest(path);
+            let digest = rules.for_path(path).eol;
             // Under text=auto Git preserves CRLF already in the current
             // index, which can differ from both the base and the worktree.
             let indexed = if digest.is_auto_text()
@@ -97,7 +110,7 @@ fn compare(
         } else {
             None
         };
-        patch.change(patch::Format::Replay(hash), path, before, after)?;
+        patch.change(patch::Format::Replay(hash), path, before, after, false)?;
     }
     Ok((result.finish(hash)?, patch.0))
 }

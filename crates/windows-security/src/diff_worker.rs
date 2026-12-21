@@ -27,7 +27,10 @@ fn blob_id(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
 // Only names enumerated in this immutable snapshot may be opened. Reject
 // short names and case aliases, even when the filesystem resolves them.
 #[derive(Default)]
-struct Directories(HashMap<PathBuf, HashSet<OsString>>);
+struct Directories {
+    listing: HashMap<PathBuf, HashSet<OsString>>,
+    rule_dirs: HashSet<PathBuf>,
+}
 
 impl Directories {
     fn worktree(&mut self, root: &Path, path: &str) -> io::Result<Option<Vec<u8>>> {
@@ -51,15 +54,16 @@ impl Directories {
     fn locate(&mut self, root: &Path, path: &str) -> io::Result<Option<PathBuf>> {
         let mut current = root.to_owned();
         for part in path.split('/') {
-            let names = match self.0.entry(current.clone()) {
+            let names = match self.listing.entry(current.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let names = fs::read_dir(&current)?
                         .map(|item| item.map(|f| f.file_name()))
                         .collect::<io::Result<HashSet<_>>>()?;
                     if names.iter().any(|name| {
-                        name.eq_ignore_ascii_case(".gitattributes")
-                            && (current != root || name != ".gitattributes")
+                        name.eq_ignore_ascii_case(attributes::NAME)
+                            && (name != attributes::NAME
+                                || (current != root && !self.rule_dirs.contains(&current)))
                     }) {
                         return Err(unsupported());
                     }
@@ -134,11 +138,10 @@ enum Query<'a> {
 fn working_version<'a>(
     indexed: patch::Version<'_>,
     data: Option<&'a mut Vec<u8>>,
-    attributes: &mut attributes::Attributes,
-    path: &str,
+    digest: gix_filter::eol::AttributesDigest,
 ) -> io::Result<Option<patch::Version<'a>>> {
     let Some(data) = data else { return Ok(None) };
-    attributes::clean(data, indexed.data, attributes.digest(path))?;
+    attributes::clean(data, indexed.data, digest)?;
     let id = if data == indexed.data {
         indexed.id
     } else {
@@ -182,12 +185,16 @@ impl Coverage {
 // depending on how the installed Git refreshes or expands its index.
 fn check_sparse(root: &Path, entries: &[index::Entry], filter: Option<&str>) -> io::Result<()> {
     let mut dirs = Directories::default();
+    // A skipped subtree can have a materialized ancestor with its own
+    // tracked rules. Permit the same paths during absence checks. The
+    // content query still verifies every applicable rule before use.
+    attributes::inventory(root, &mut dirs, entries, attributes::Usage::Report(filter))?;
     for entry in entries {
         if entry.stage != 0 || !matches!(entry.mode, 0o100644 | 0o100755) || entry.id.is_null() {
             return Err(unsupported());
         }
         if entry.skip_worktree
-            && (entry.path.eq_ignore_ascii_case(".gitattributes")
+            && (attributes::rule_directory(&entry.path).is_some()
                 || (selected(filter, &entry.path) && dirs.locate(root, &entry.path)?.is_some()))
         {
             return Err(unsupported());
@@ -350,8 +357,14 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     };
     let store = objects(&git, settings.format)?;
     let mut directories = Directories::default();
-    let mut attributes =
-        attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
+    let mut attributes = attributes::Attributes::load(
+        root,
+        &mut directories,
+        &entries,
+        &store,
+        &settings,
+        attributes::Usage::Report(filter),
+    )?;
     let mut buf = Vec::new();
     let mut remaining = 512usize << 20;
     let mut deleted = false;
@@ -385,12 +398,14 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             mode: entry.mode,
             data: original,
         };
-        let after = working_version(before, new.as_mut(), &mut attributes, &entry.path)?;
+        let rules = attributes.for_path(&entry.path);
+        let after = working_version(before, new.as_mut(), rules.eol)?;
         patch.change(
             patch::Format::Display(&store, &settings, output),
             &entry.path,
             Some(before),
             after,
+            rules.binary_diff,
         )?;
     }
     // An unmerged path with working bytes can be the destination of
