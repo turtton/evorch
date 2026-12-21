@@ -226,6 +226,8 @@ async fn isolated_pipes(
     let calls = ledger.child_stats().registered;
     for command in [
         "git diff",
+        "git diff --cached",
+        "git diff --staged",
         "git ls-files",
         "git status --short --untracked-files=all",
     ] {

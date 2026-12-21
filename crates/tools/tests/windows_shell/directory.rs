@@ -28,6 +28,8 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
         for command in [
             r".\input.exe",
             "git diff",
+            "git diff --cached",
+            "git diff --staged",
             "git ls-files",
             "git status --short --untracked-files=all",
         ] {
