@@ -810,3 +810,111 @@ fn git_show_checks_blob_mode_identity_ambiguity_and_size_before_output() {
     fs::rename(object(&other), object(&id)).unwrap();
     assert!(show().is_err());
 }
+
+#[test]
+fn bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks() {
+    use crate::git_head::Query;
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".git");
+        let run = |args: &[&str]| git(root, args, &[]);
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        run(&["config", "core.filemode", "false"]);
+        let query = |s: &str| query_head(root, Query::parse(s).unwrap());
+        let compare = |s: &str| {
+            let args = s.split_ascii_whitespace().collect::<Vec<_>>();
+            assert_eq!(
+                query(s).unwrap(),
+                git_bytes(root, &args, &[]),
+                "{format} {s}"
+            );
+        };
+        assert!(query("log -1 --oneline").is_err());
+        let tree = git(root, &["mktree"], &[]);
+        let make = |parents: &[&str], message: &str| {
+            let mut text = format!("tree {tree}\n");
+            for parent in parents {
+                text.push_str(&format!("parent {parent}\n"));
+            }
+            for key in ["author", "committer"] {
+                text.push_str(&format!(
+                    "{key} Test <example@example.org> 1577836800 +0000\n"
+                ));
+            }
+            text.push('\n');
+            text.push_str(message);
+            git(
+                root,
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                text.as_bytes(),
+            )
+        };
+        let base = make(&[], "");
+        let mid = make(&[&base], "  \n subject \t\nsecond \r\n\nbody\n");
+        let tip = make(&[&mid], "日本語\n\nwithout final newline");
+        let head = dir.join("refs/heads/main");
+        fs::write(&head, format!("{tip}\n")).unwrap();
+        for style in [
+            "--format=%s",
+            "--format=%H",
+            "--format=%B",
+            "--format=oneline",
+            "--oneline",
+        ] {
+            compare(&format!("log -100 {style}"));
+        }
+        let parent = dir.join("objects").join(&base[..2]).join(&base[2..]);
+        fs::rename(&parent, root.join("removed")).unwrap();
+        assert!(query("log -3 --format=%s").is_err());
+        fs::rename(root.join("removed"), &parent).unwrap();
+        let side = make(&[&base], "side\n");
+        let merge = make(&[&tip, &side], "merge\n");
+        fs::write(&head, format!("{merge}\n")).unwrap();
+        compare("log -1 --oneline");
+        assert!(query("log -2 --oneline").is_err());
+        compare("log --first-parent -n 4 --oneline");
+        run(&["pack-refs", "--all"]);
+        run(&["repack", "-ad"]);
+        compare("log --first-parent --max-count=100 --format=%s");
+        fs::write(dir.join("HEAD"), format!("{merge}\n")).unwrap();
+        compare("log --first-parent -n5 --oneline");
+        // Abbreviation considers the whole object inventory. The commit is
+        // packed. A synthetic, unused loose name shares its first seven
+        // digits. Neither implementation should need the other payload.
+        let digit = if merge.as_bytes()[7] == b'0' {
+            '1'
+        } else {
+            '0'
+        };
+        let extra = dir.join("objects").join(&merge[..2]).join(format!(
+            "{}{digit}{}",
+            &merge[2..7],
+            &merge[8..]
+        ));
+        fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        fs::write(&extra, b"unused name").unwrap();
+        compare("log -1 --oneline");
+        assert!(
+            query("log -1 --oneline")
+                .unwrap()
+                .starts_with(&merge.as_bytes()[..8])
+        );
+        fs::remove_file(extra).unwrap();
+        for file in ["shallow", "info/grafts"] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("{tip}\n")).unwrap();
+            assert!(query("log -1 --oneline").is_err());
+            fs::remove_file(path).unwrap();
+        }
+        run(&["config", "log.decorate", "full"]);
+        assert!(query("log -1 --oneline").is_err());
+        compare("rev-parse --verify HEAD");
+    }
+}

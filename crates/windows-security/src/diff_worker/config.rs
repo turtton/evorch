@@ -9,6 +9,7 @@ pub(super) struct Settings {
     pub autocrlf: bool,
     pub quote_path: bool,
     pub ignore_case: bool,
+    pub custom_history: bool,
 }
 
 impl Default for Settings {
@@ -19,6 +20,7 @@ impl Default for Settings {
             autocrlf: true,
             quote_path: true,
             ignore_case: false,
+            custom_history: false,
         }
     }
 }
@@ -80,6 +82,10 @@ impl Settings {
                 current = match section {
                     "core" if header.trim() == "core" => Section::Core,
                     "status" | "color" | "diff" if status => return Err(unsupported()),
+                    "log" | "i18n" | "pretty" | "notes" | "format" | "gpg" => {
+                        settings.custom_history = true;
+                        Section::Other
+                    }
                     "extensions" if header.trim() == "extensions" => {
                         has_extensions = true;
                         Section::Extensions
@@ -135,6 +141,7 @@ impl Settings {
                     return Err(unsupported());
                 }
                 "abbrev" | "excludesfile" if status => return Err(unsupported()),
+                "notesref" => settings.custom_history = true,
                 "worktree" | "attributesfile" => return Err(unsupported()),
                 _ => (),
             }
@@ -184,6 +191,7 @@ mod tests {
                 autocrlf: false,
                 quote_path: false,
                 ignore_case: true,
+                custom_history: false,
             }
         );
         assert!(parse(b"[core]\nautocrlf = input").unwrap().autocrlf);

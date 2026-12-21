@@ -430,9 +430,14 @@ for diagnosis and use a new output directory.
   unless you explicitly hide all untracked paths with `-uno`.
 * Use `git branch --show-current` to get the local branch name, even
   before the first commit. It prints nothing for a detached HEAD.
-  Use `git rev-parse HEAD` for the full commit ID. It requires a verified
-  local commit and refuses ambiguous HEAD names. Neither query takes a
-  revision, a file path or other options.
+  Use `git rev-parse HEAD` or `git rev-parse --verify HEAD` for the full
+  commit ID. Both forms require an unambiguous, verified local commit.
+* Use `git log --first-parent -5 --oneline` for recent commits, or
+  `git log -1 --format=%B` for the latest commit message. Supply a count
+  from 1 to 100 and one format. Other supported formats are `--format=%H`
+  (full ID), `--format=%s` (subject) and `--format=oneline` (both).
+  Add `--first-parent` to walk past a merge. Shallow histories, replacement
+  refs, grafts, custom log settings and non-UTF-8 messages are refused.
 * Read a regular file from the current commit with `git show HEAD:src/main.rs`.
   Use `git show HEAD:./main.rs` for a path relative to `cwd`, or quote an
   operand with spaces, for example `git show "HEAD:sub folder/file.txt"`.
@@ -457,7 +462,7 @@ for diagnosis and use a new output directory.
   Use `git ls-files` to list tracked names relative to the current directory,
   including paths deleted from the working tree. Run each command alone
   without pipes or a terminal. The same pinned worker handles these commands
-  without writing the index. For `ls-files`, `show`, `branch --show-current` and
+  without writing the index. For `ls-files`, `log`, `show`, `branch --show-current` and
   `rev-parse HEAD` only the working directory path and the complete `.git`
   directories along it are staged. Unrelated build trees stay on the host.
 * Run `git status --short` (or `-s`) for names relative to the current

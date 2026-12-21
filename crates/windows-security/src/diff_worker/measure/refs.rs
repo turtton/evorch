@@ -1,5 +1,6 @@
 //! The prepared origin uses the files backend. Loose refs take precedence
 //! over packed values. Never resolve symbolic refs or follow an alternate.
+mod history;
 use super::*;
 use crate::git_head::Query as HeadQuery;
 use crate::measurement::{MAX_REFS, check_ref, oid};
@@ -98,33 +99,54 @@ pub(super) fn collect(origin: &Path, hash: Kind, budget: &mut Budget) -> io::Res
     Ok(refs)
 }
 
-struct Tip {
+struct Tip<'a> {
     id: ObjectId,
-    tree: ObjectId,
+    commit: gix_object::CommitRef<'a>,
 }
 
-struct Head {
+struct Head<'a> {
     branch: Option<String>,
-    tip: Option<Tip>,
+    tip: Option<Tip<'a>>,
 }
 
 // HEAD queries never need the index or working files. Only a blob lookup
 // needs the tree, with the same object and traversal bounds as status.
 pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::Result<Vec<u8>> {
     let git = root.join(".git");
-    let hash = repository::validate(&git, true)?.format;
+    let settings = repository::validate(&git, true)?;
+    if matches!(query, HeadQuery::Log(_)) && settings.custom_history {
+        return Err(unsupported());
+    }
+    let hash = settings.format;
     let store = objects(&git, hash)?;
     let mut budget = Budget(512 << 20);
-    let head = resolve(&git, &store, hash, &mut budget, query != HeadQuery::Branch)?;
+    let mut buf = Vec::new();
+    let head = resolve(
+        &git,
+        &store,
+        hash,
+        &mut budget,
+        query != HeadQuery::Branch,
+        &mut buf,
+    )?;
     let mut output = Vec::new();
     match query {
         HeadQuery::Commit => writeln!(output, "{}", head.tip.ok_or_else(unsupported)?.id)?,
         HeadQuery::Blob(path) => {
             let tip = head.tip.ok_or_else(unsupported)?;
             // flatten accepts only regular blobs, with unique long names.
-            let tree = tree::flatten(&store, tip.tree, &mut budget)?;
+            let tree = tree::flatten(&store, tip.commit.tree(), &mut budget)?;
             let (_, id) = tree.get(&path).ok_or_else(unsupported)?;
             output.extend_from_slice(original(&store, *id, &mut Vec::new())?);
+        }
+        HeadQuery::Log(options) => {
+            return history::report(
+                &git,
+                &store,
+                head.tip.ok_or_else(unsupported)?,
+                options,
+                &mut budget,
+            );
         }
         HeadQuery::Branch => {
             if let Some(branch) = head.branch {
@@ -141,21 +163,22 @@ pub(super) fn head_tree(
     hash: Kind,
     budget: &mut Budget,
 ) -> io::Result<Option<ObjectId>> {
-    Ok(resolve(git, store, hash, budget, false)?
+    Ok(resolve(git, store, hash, budget, false, &mut Vec::new())?
         .tip
-        .map(|t| t.tree))
+        .map(|t| t.commit.tree()))
 }
 
 /// Resolve only HEAD. Do not walk remote refs, use the reflog, or ask
 /// Git to fetch a missing object. A missing branch ref is unborn. A
 /// missing commit object is an error, even for a branch-name request.
-fn resolve(
+fn resolve<'a>(
     git: &Path,
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
     require_unambiguous: bool,
-) -> io::Result<Head> {
+    buf: &'a mut Vec<u8>,
+) -> io::Result<Head<'a>> {
     let packed = packed(git, hash)?;
     if require_unambiguous {
         // Git also tries each of these spellings for a revision token.
@@ -241,8 +264,20 @@ fn resolve(
         return Err(unsupported());
     }
     let id = ObjectId::from_hex(value.as_bytes()).map_err(|_| unsupported())?;
-    let mut buf = Vec::new();
-    let object = store.find(&id, &mut buf).map_err(|_| unsupported())?;
+    Ok(Head {
+        branch,
+        tip: Some(verified_commit(store, id, budget, buf)?),
+    })
+}
+
+fn verified_commit<'a>(
+    store: &gix_odb::Handle,
+    id: ObjectId,
+    budget: &mut Budget,
+    buf: &'a mut Vec<u8>,
+) -> io::Result<Tip<'a>> {
+    let hash = id.kind();
+    let object = store.find(&id, buf).map_err(|_| unsupported())?;
     budget.consume(object.data.len())?;
     if object.kind != gix_object::Kind::Commit
         || gix_object::compute_hash(hash, object.kind, object.data).map_err(|_| unsupported())?
@@ -251,11 +286,5 @@ fn resolve(
         return Err(unsupported());
     }
     let commit = gix_object::CommitRef::from_bytes(object.data, hash).map_err(|_| unsupported())?;
-    Ok(Head {
-        branch,
-        tip: Some(Tip {
-            id,
-            tree: commit.tree(),
-        }),
-    })
+    Ok(Tip { id, commit })
 }

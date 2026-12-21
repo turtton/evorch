@@ -251,6 +251,8 @@ async fn separate_project(primary: &Path) {
     paths.set(vec![primary.canonicalize().unwrap()]);
     let queries = [
         ("git branch --show-current", "linked"),
+        ("git log -1 --oneline", "initial"),
+        ("git log -1 --format=%s", "initial"),
         (r#"git show "HEAD:下/項目 1.txt""#, "initial"),
         ("git diff --cached", ""),
         ("git diff --name-status", "M\t"),

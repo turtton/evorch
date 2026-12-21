@@ -180,12 +180,15 @@ impl Scope<'_> {
             if has("commondir")? || has("gitdir")? || !has("worktrees")? {
                 return Err(denied());
             }
-            (&["objects", "refs"], &["config", "info", "packed-refs"])
+            (
+                &["objects", "refs"],
+                &["config", "info", "packed-refs", "shallow"],
+            )
         } else {
             if !has("commondir")? || !has("gitdir")? {
                 return Err(denied());
             }
-            for name in ["config", "info", "objects", "packed-refs"] {
+            for name in ["config", "info", "objects", "packed-refs", "shallow"] {
                 if has(name)? {
                     return Err(denied());
                 }

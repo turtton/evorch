@@ -60,6 +60,7 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         };
         query("tree 日本語", "git branch --show-current");
         query(sub, "git ls-files");
+        query(sub, "git log --oneline -2");
         query(sub, "git show HEAD:./変更.txt");
         query(sub, "git show HEAD:deleted");
         query(sub, "git rev-parse HEAD");
@@ -87,7 +88,12 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         f.git(&["worktree", "add", "-q", "--detach", detached, "topic"]);
         query(detached, "git branch --show-current");
         query(detached, "git rev-parse HEAD");
+        query(detached, "git rev-parse --verify HEAD");
+        query(detached, "git log --first-parent -2 --format=%s");
         assert_eq!(primary, f.git(&["rev-parse", "HEAD"]));
+        fs::write(primary_metadata.join("shallow"), &primary).unwrap();
+        let log = Invocation::shell("git log -2 --oneline".into()).unwrap();
+        f.execute(sub, log, false);
     }
 }
 
