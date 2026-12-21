@@ -66,6 +66,10 @@ impl Stage {
 
 enum Kind {
     Verifier(Arc<Verifier>),
+    Portable {
+        alias: super::portable::Alias,
+        args: Vec<OsString>,
+    },
     Script(OsString),
     // Only a tagged prelaunch copy failure can attach a target directory pin.
     Git(git::Operation, Option<File>),
@@ -125,7 +129,7 @@ impl Invocation {
             let error = || {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe",
+                    "expected argv followed by a JSON array of strings beginning with ./path/to/program.exe or @tool",
                 )
             };
             let words: Vec<String> = serde_json::from_str(rest).map_err(|_| error())?;
@@ -135,8 +139,17 @@ impl Invocation {
             // The whole input has already been bounded. No expansion or
             // splitting after decoding, even for empty strings and pipes.
             // The launch checks the final, quoted UTF-16 length as well.
+            let first = if let Some(alias) = words[0].strip_prefix('@') {
+                let alias = super::portable::Alias::parse(alias)?;
+                Command(Kind::Portable {
+                    alias,
+                    args: words.into_iter().skip(1).map(OsString::from).collect(),
+                })
+            } else {
+                Command::project(words.into_iter().map(OsString::from))?
+            };
             return Ok(Self {
-                first: Command::project(words.into_iter().map(OsString::from))?,
+                first,
                 tail: Vec::new(),
                 edit_data: false,
                 cargo_offline: false,
@@ -319,7 +332,7 @@ impl Invocation {
 
     // Never grant execution on project files merely to check them.
     fn data_only(&self) -> bool {
-        matches!(self.first.0, Kind::Verifier(_))
+        matches!(self.first.0, Kind::Verifier(_) | Kind::Portable { .. })
     }
 
     /// Typed project checks use ordinary pipes, never a terminal.
@@ -419,19 +432,19 @@ impl Invocation {
         self,
         stage: &mut super::super::stage::Stage,
         workspace: (u64, u64),
-        check: &mut dyn FnMut() -> io::Result<()>,
+        preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Pinned> {
         stage.cargo_offline = self.cargo_offline;
         Ok(Pinned {
             requires_pipes: self.requires_pipes(),
-            first: self.first.pin(stage, workspace, 0, check)?,
+            first: self.first.pin(stage, workspace, 0, preparation)?,
             tail: self
                 .tail
                 .into_iter()
                 .enumerate()
                 .map(|(index, command)| {
-                    check()?;
-                    command.pin(stage, workspace, index + 1, check)
+                    preparation.check()?;
+                    command.pin(stage, workspace, index + 1, preparation)
                 })
                 .collect::<io::Result<_>>()?,
         })
@@ -653,10 +666,14 @@ impl Command {
         stage: &mut super::super::stage::Stage,
         workspace: (u64, u64),
         slot: usize,
-        check: &mut dyn FnMut() -> io::Result<()>,
+        preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Stage> {
+        let check = &mut || preparation.check();
         let mut input = None;
         let (image, command) = match self.0 {
+            Kind::Portable { alias, args } => {
+                (alias.install(stage, preparation)?, Bound::Executable(args))
+            }
             Kind::Video {
                 tool,
                 args,

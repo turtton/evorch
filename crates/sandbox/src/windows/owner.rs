@@ -351,6 +351,27 @@ impl Preparation for Prepare<'_> {
         Ok(())
     }
 
+    fn authorize_tools(
+        &mut self,
+        directory: &windows_security::installation::Directory,
+    ) -> io::Result<()> {
+        self.check()?;
+        if self.external.is_some() || self.git_access.is_some() || self.launch.permit.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let boundary = &self.workspace.boundary;
+        for path in std::iter::once(self.workspace.root.as_path())
+            .chain(boundary.scratch())
+            .chain(boundary.thread_read_only.iter().map(|d| d.path()))
+        {
+            self.check()?;
+            if directory.overlaps_existing(path)? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(())
+    }
+
     fn pin_git_common(&mut self, path: &std::path::Path) -> io::Result<super::Object> {
         if self.external.is_some() || self.launch.permit.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());

@@ -187,6 +187,10 @@ impl Directory {
         Ok(path)
     }
 
+    pub(crate) fn into_pins(self) -> Vec<File> {
+        self._pins
+    }
+
     /// A traversal handle. Keep the directory pinned through the operation.
     pub fn handle(&self) -> &File {
         // pin requires a final handle even for the volume root.
@@ -207,6 +211,21 @@ impl Directory {
     /// Deny comparison for agent-writable roots, including a lazy scratch
     /// directory below a short TEMP spelling. Never use this to grant access.
     pub fn in_writable_region(&self, region: &Path) -> io::Result<bool> {
+        match Self::comparison_root(region)? {
+            Some(long) => long.contains_directory(self),
+            None => Ok(false),
+        }
+    }
+
+    /// Exclude an existing protected root in either direction. Only this
+    /// deny comparison accepts a TEMP alias. Installations still require
+    /// their original long names.
+    pub fn overlaps_existing(&self, region: &Path) -> io::Result<bool> {
+        let long = Self::comparison_root(region)?.ok_or_else(denied)?;
+        Ok(long.contains_directory(self)? || self.contains_directory(&long)?)
+    }
+
+    fn comparison_root(region: &Path) -> io::Result<Option<Self>> {
         fixed(region)?;
         let root = region.ancestors().last().ok_or_else(denied)?;
         let volume = relative::open_root(root)?;
@@ -218,14 +237,14 @@ impl Directory {
             Ok(pins) => pins,
             // A missing child under an existing, verified parent cannot
             // contain the already pinned directory. A missing drive failed above.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         let long = Self::pin(&region.canonicalize()?)?;
         if identity(pins.last().ok_or_else(denied)?)? != identity(long.handle())? {
             return Err(denied());
         }
-        long.contains_directory(self)
+        Ok(Some(long))
     }
 
     /// Return the suffix below this *object* if it is in the other
@@ -343,6 +362,20 @@ mod tests {
                 .unwrap()
         );
         assert!(!pinned.in_writable_region(&dir.path().join("lazy")).unwrap());
+        assert!(pinned.overlaps_existing(&dir.path().join("lazy")).is_err());
+        let child = dir.path().join("a child with a long name");
+        std::fs::create_dir(&child).unwrap();
+        assert!(pinned.overlaps_existing(&child).unwrap());
+        assert!(
+            pinned
+                .overlaps_existing(dir.path().parent().unwrap())
+                .unwrap()
+        );
+        assert!(
+            !pinned
+                .overlaps_existing(tempfile::tempdir().unwrap().path())
+                .unwrap()
+        );
         for invalid in [r"\\peer\share", r"C:relative", r"C:\dir\..\other"] {
             assert!(pinned.in_writable_region(Path::new(invalid)).is_err());
         }

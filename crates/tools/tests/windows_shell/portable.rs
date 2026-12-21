@@ -1,0 +1,170 @@
+//! Install a disposable copy of this test harness, separate from the
+//! project, to exercise current_exe and the real sandbox owner.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Command};
+
+// GetShortPathNameW returns the long name on volumes with 8.3 generation
+// disabled. Verify identity in either case and use the actual TEMP spelling.
+fn short_path(path: &Path) -> std::path::PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: the input is terminated and the output buffer has the stated length.
+    let size =
+        unsafe { GetShortPathNameW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(
+        size > 0 && size < buf.len(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..size]));
+    assert_eq!(short.canonicalize().unwrap(), path.canonicalize().unwrap());
+    short
+}
+
+#[tokio::test]
+async fn portable_tools_are_pinned_until_the_job_retires() {
+    const RUN: &str = "portable::portable_tools_are_pinned_until_the_job_retires";
+    let current = std::env::current_exe().unwrap();
+    if current.file_name().unwrap() != "portable-harness.exe" {
+        let install = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+        let target = install.path().join("portable-harness.exe");
+        fs::copy(&current, &target).unwrap();
+        let temp = install.path().join("private long temp directory");
+        windows_security::create_private(&temp).unwrap();
+        let temp = short_path(&temp);
+        let output = Command::new(target)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .args(["--exact", RUN, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let test = tempfile::tempdir().unwrap();
+    tools::set_shell_job_handle_dir(test.path().join("handles")).unwrap();
+    let project = test.path().join("project");
+    let cwd = project.join("試験");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(cwd.join("data.txt"), "original").unwrap();
+    fs::write(cwd.join("included.dll"), "project").unwrap();
+    fs::write(cwd.join("check.exe"), "project shadow").unwrap();
+    let directory = current.with_file_name("shell-tools");
+    fs::create_dir(&directory).unwrap();
+    let folder = directory.join("fixture");
+    windows_security::create_private(&folder).unwrap();
+    let program = folder.join("check.exe");
+    let dll = folder.join("included.dll");
+    let record = folder.join("tool.json");
+    fs::copy(env!("CARGO_BIN_EXE_comment-checker-test-fixture"), &program).unwrap();
+    fs::write(&dll, "only the selected bytes").unwrap();
+    let entry = |path: &Path| {
+        json!({
+            "name":path.file_name().unwrap().to_str().unwrap(),
+            "sha256":format!("{:x}",Sha256::digest(fs::read(path).unwrap()))
+        })
+    };
+    let doc = json!({"version":1,"program":"check.exe","files":[entry(&program),entry(&dll)]});
+    fs::write(&record, doc.to_string()).unwrap();
+    let ledger = SpawnLedger::new();
+    let scratch = test.path().join("long scratch directory");
+    windows_security::create_private(&scratch).unwrap();
+    let boundary =
+        sandbox::SandboxBoundary::new(project.clone()).with_scratch(short_path(&scratch));
+    let policy = platform::detect_owned(SandboxConfig::from_boundary(boundary), &ledger).unwrap();
+    let shell = Shell::new(policy)
+        .with_spawn_ledger(ledger.clone())
+        .with_default_cwd(project.clone());
+    let args = json!([
+        "@fixture",
+        "--portable-fixture",
+        "two words",
+        "x & echo hidden",
+        "|",
+        "",
+        "文字"
+    ]);
+    let request = json!({"command":format!("argv {args}"),"cwd":"試験"});
+    let out = shell.execute(request.clone()).await.unwrap();
+    assert!(
+        !out.is_error && out.content.contains("portable-ok"),
+        "{}",
+        out.content
+    );
+    assert_eq!(fs::read(cwd.join("data.txt")).unwrap(), b"original");
+    assert!(!cwd.join("created").exists());
+
+    let refused = |result| {
+        assert!(
+            matches!(result, Err(tools::ToolError::SpawnFailed { .. })),
+            "{result:?}"
+        )
+    };
+    for changed in [&dll, &record, &program] {
+        let original = fs::read(changed).unwrap();
+        fs::write(changed, b"changed").unwrap();
+        refused(shell.execute(request.clone()).await);
+        fs::write(changed, original).unwrap();
+    }
+    let extra = folder.join("unexpected.dll");
+    fs::write(&extra, "other").unwrap();
+    refused(shell.execute(request.clone()).await);
+    fs::remove_file(&extra).unwrap();
+    fs::hard_link(&dll, test.path().join("elsewhere")).unwrap();
+    refused(shell.execute(request.clone()).await);
+    fs::remove_file(test.path().join("elsewhere")).unwrap();
+    let mut interactive = request.clone();
+    interactive["interactive"] = json!(true);
+    assert!(shell.execute(interactive).await.is_err());
+
+    let blocked = sandbox::SandboxBoundary::new(project.clone()).with_scratch(short_path(&folder));
+    let policy = platform::detect_owned(SandboxConfig::from_boundary(blocked), &ledger).unwrap();
+    let protected = Shell::new(policy)
+        .with_spawn_ledger(ledger.clone())
+        .with_default_cwd(project);
+    refused(protected.execute(request).await);
+    assert_eq!(ledger.child_stats().registered, 1);
+
+    let job = shell
+        .execute(
+            json!({"command":r#"argv ["@fixture","--portable-fixture","wait"]"#,
+        "cwd":"試験","yield_ms":0,"timeout_ms":30000}),
+        )
+        .await
+        .unwrap();
+    let id = &job.detail.as_ref().unwrap()["shell_job"]["job_id"];
+    let ready = shell.execute(json!({"action":"poll","job_id":id,"return_on":"output","cursor":0,"max_wait_ms":15000})).await.unwrap();
+    assert!(
+        ready.content.contains("portable-ready"),
+        "{}",
+        ready.content
+    );
+    for path in [&dll, &record, &program] {
+        assert!(fs::write(path, "replaced").is_err());
+    }
+    let stopped = shell
+        .execute(json!({"action":"stop","job_id":id,"yield_ms":15000}))
+        .await
+        .unwrap();
+    assert_eq!(stopped.detail.unwrap()["shell_job"]["status"], "cancelled");
+    shell.drain_shell_jobs("").await.unwrap();
+    ledger.join_workers().await.unwrap();
+    let stats = ledger.child_stats();
+    assert_eq!(
+        (stats.registered, stats.reaped, stats.unconfirmed),
+        (2, 2, 0)
+    );
+    fs::rename(&folder, directory.join("retired")).unwrap();
+    for name in ["tool.json", "included.dll", "check.exe"] {
+        fs::remove_file(directory.join("retired").join(name)).unwrap();
+    }
+}

@@ -12,7 +12,7 @@ pub(super) enum Standalone {
 }
 
 pub(super) struct Component<'a> {
-    pub name: &'static str,
+    pub name: &'a str,
     pub file: File,
     pub budget: u64,
     pub digest: Option<&'a str>,
@@ -126,7 +126,7 @@ impl Image {
         Self::install_bundle(
             stage,
             subdirectory,
-            [Component {
+            vec![Component {
                 name,
                 file,
                 budget,
@@ -138,18 +138,20 @@ impl Image {
 
     /// Create a fresh loader directory. The first component is the only
     /// program. Never discover adjacent libraries by enumerating a host path.
-    pub(super) fn install_bundle<const N: usize>(
+    pub(super) fn install_bundle(
         stage: &stage::Stage,
         subdirectory: Option<&'static str>,
-        components: [Component<'_>; N],
+        components: Vec<Component<'_>>,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let program = components.first().ok_or_else(denied)?.name;
-        if N > 1 && (subdirectory.is_none() || components.iter().any(|file| file.digest.is_none()))
+        let count = components.len();
+        if count > 1
+            && (subdirectory.is_none() || components.iter().any(|file| file.digest.is_none()))
         {
             return Err(denied());
         }
-        let names = components.each_ref().map(|c| OsStr::new(c.name));
+        let names: Vec<_> = components.iter().map(|c| OsStr::new(c.name)).collect();
         let grant = stage::read_grant(&stage.package)?;
         let mut pins = vec![];
         let mut base = stage.workspace.clone();
@@ -216,10 +218,10 @@ impl Image {
                 }
                 pins.push(pin);
             }
-            if N > 1 {
+            if subdirectory.is_some() {
                 let cursor = relative::enumeration_cursor(&dir)?;
-                let files = relative::enumerate_checked(&cursor, N + 1, check)?;
-                if files.len() != N
+                let files = relative::enumerate_checked(&cursor, count + 1, check)?;
+                if files.len() != count
                     || !names
                         .iter()
                         .all(|name| files.iter().any(|file| file == name))

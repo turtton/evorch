@@ -65,6 +65,7 @@ if ($TestWorker -or $TestRecovery) {
                 if ($test.Count -ne 1) { throw 'Expected one Windows JS test binary' }
                 $harness = Join-Path $install.FullName 'windows_js.exe'
                 Copy-Item $test[0].executable $harness
+                & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install.FullName -Name local-rg -Program (Join-Path $install.FullName 'search\rg.exe')
                 $env:EVORCH_TEST_JS_REQUIRED = "1"
                 $suite = & $harness --list
                 if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or

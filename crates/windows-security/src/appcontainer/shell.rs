@@ -4,6 +4,7 @@ pub(super) mod formatter;
 pub(super) mod git;
 mod helper;
 mod invocation;
+mod portable;
 mod search;
 use crate::{executable::system_directory, relative, validate_executable};
 pub(in crate::appcontainer) use invocation::Pinned;

@@ -318,7 +318,7 @@ impl Sandbox for WindowsSandbox {
     fn prepare_shell(&self, spec: ShellSpec) -> Result<ShellLaunch, SandboxError> {
         let command = parse_shell(spec.script, &spec.extra_env)?;
         if spec.interactive && command.requires_pipes() {
-            return Err(unavailable("Isolated Git commands require ordinary pipes"));
+            return Err(unavailable("This isolated command requires ordinary pipes"));
         }
         let workspace = self
             .workspace

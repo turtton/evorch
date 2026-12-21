@@ -45,7 +45,7 @@ pub(in crate::appcontainer) fn pin(
             digest: Some(digest),
         })
     };
-    let files = [component(true)?, component(false)?];
+    let files = vec![component(true)?, component(false)?];
     if rows.next().is_some() {
         return Err(denied());
     }

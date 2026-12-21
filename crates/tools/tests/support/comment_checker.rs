@@ -89,6 +89,10 @@ fn main() {
     // Reuse this standalone test binary in the project-executable smoke
     // test, without linking another fixture into every tools test build.
     #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--portable-fixture") {
+        return portable_fixture(&args[1..]);
+    }
+    #[cfg(windows)]
     if args.first().is_some_and(|arg| arg == "--project-fixture") {
         return workspace_fixture(&args[1..]);
     }
@@ -415,4 +419,35 @@ fn benchmark_fixture(args: &[String]) {
         std::process::exit(7);
     }
     println!("verified");
+}
+
+#[cfg(windows)]
+fn portable_fixture(args: &[String]) {
+    let exe = std::env::current_exe().unwrap();
+    assert!(exe.ends_with("workspace/tool/check.exe"));
+    assert!(
+        std::env::current_dir()
+            .unwrap()
+            .ends_with("workspace/source/試験")
+    );
+    assert_eq!(
+        std::fs::read(exe.with_file_name("included.dll")).unwrap(),
+        b"only the selected bytes"
+    );
+    assert!(std::fs::read(exe.with_file_name("tool.json")).is_err());
+    assert!(std::fs::write(exe.with_file_name("extra.dll"), b"bad").is_err());
+    assert_eq!(std::fs::read("included.dll").unwrap(), b"project");
+    assert_eq!(std::fs::read("data.txt").unwrap(), b"original");
+    assert!(std::fs::write("data.txt", b"changed").is_err());
+    assert!(std::fs::File::create_new("created").is_err());
+    let scratch = std::path::PathBuf::from(std::env::var_os("EVORCH_SCRATCH").unwrap());
+    std::fs::write(scratch.join("created"), b"scratch").unwrap();
+    if args == ["wait"] {
+        println!("portable-ready");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("should have been stopped");
+    }
+    assert_eq!(args, ["two words", "x & echo hidden", "|", "", "文字"]);
+    println!("portable-ok");
 }

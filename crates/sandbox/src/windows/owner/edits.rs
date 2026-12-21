@@ -74,7 +74,7 @@ impl Permit {
             return None;
         };
         if !matches!(shell.purpose, super::super::Purpose::Shell(_))
-            || shell.git_access.is_some()
+            || shell.command.requires_pipes()
             || !matches!(shell.cwd, super::Directory::Project(_))
             || shell.workspace.boundary.is_scratch_only_writes()
         {

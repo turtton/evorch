@@ -16,6 +16,8 @@ mod formatter;
 mod lsp;
 #[path = "windows_shell/network.rs"]
 mod network;
+#[path = "windows_shell/portable.rs"]
+mod portable;
 #[path = "windows_shell/video.rs"]
 mod video;
 

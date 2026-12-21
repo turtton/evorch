@@ -53,6 +53,12 @@ pub struct RetiredProject {
 pub trait Preparation {
     fn check(&mut self) -> io::Result<()>;
 
+    /// Portable tools can come only from the installation outside the
+    /// project, attachments and thread scratch. Deny for all other owners.
+    fn authorize_tools(&mut self, _directory: &crate::installation::Directory) -> io::Result<()> {
+        Err(denied())
+    }
+
     /// Authorize this exact common Git directory before any lookup. Keep
     /// its full chain pinned through admission and guard revocation when
     /// resuming the Job. The return value is the selected directory ID.
@@ -125,7 +131,7 @@ impl Session {
             }
         };
         project.stage.cpu = cpu;
-        let command = command.pin(&mut project.stage, expected, check)?;
+        let command = command.pin(&mut project.stage, expected, preparation)?;
         Ok(Self {
             resources: Some(Resources {
                 profile,

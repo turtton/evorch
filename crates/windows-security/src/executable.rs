@@ -34,12 +34,16 @@ pub fn validate_library(path: &Path) -> io::Result<()> {
 /// An alternate Core also needs a trusted loader directory. Check who
 /// can add a DLL or an executable next to the selected image.
 pub fn validate_installation(path: &Path) -> io::Result<()> {
+    validate_component(path, "exe")
+}
+
+pub(crate) fn validate_component(path: &Path, extension: &str) -> io::Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(denied)?;
     relative::check_name(name)?;
-    validate(path, "exe", true)
+    validate(path, extension, true)
 }
 fn validate(path: &Path, extension: &str, installation: bool) -> io::Result<()> {
     if !path.is_absolute()

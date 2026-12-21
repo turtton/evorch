@@ -518,6 +518,29 @@ for diagnosis and use a new output directory.
   without variable expansion. The tool itself determines how to interpret
   them. The command must fit on one line of 8,191 UTF-16 units. Neither
   pipelines nor replay and benchmark verification accept this form.
+* To run a local, self-contained Windows tool, choose its EXE and the
+  DLLs it needs. Verify their origin first. From the archive root, use
+  PowerShell 7 to register a fresh alias in the directory containing Core.
+
+  ```powershell
+  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name lua -Program C:\Tools\lua.exe -Library C:\Tools\lua54.dll
+  ```
+
+  Then run `argv ["@lua","script.lua","an argument"]` with the desired
+  project `cwd`. Omit `-Library` for a standalone program. The script
+  copies the specified local files without running them. It records their
+  SHA-256 hashes in `shell-tools\lua\tool.json`. To replace a registered
+  tool, use a new alias or move the old directory out first. Keep this
+  directory outside your projects, thread attachments and scratch.
+  The installer accepts one EXE and up to 31 DLLs totaling at most 256 MiB.
+  Use simple ASCII filenames with no spaces. A hash checks the installed
+  files against the local manifest. It cannot verify their publisher.
+  Core copies just these files into a private loader directory, runs the
+  program with ordinary pipes and passes a read-only project snapshot.
+  Write temporary files under `EVORCH_SCRATCH`. The same child process
+  and network restrictions apply. Neither the host PATH nor the tool's
+  original folder is available inside the job. A tool that expects a full
+  desktop installation, a terminal or auxiliary data files may fail.
 * Pipe output from a project program, `type`, `dir`, `echo` or a supported
   utility through up to three
   filters. Each filter can be `sort` (no options), `rg PATTERN -` or `findstr` (one pattern

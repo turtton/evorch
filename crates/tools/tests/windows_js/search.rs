@@ -123,6 +123,25 @@ async fn packaged_search_uses_only_the_verified_images() {
         return;
     }
     let start = Instant::now();
+    // The same program, installed with the local tool script. These
+    // arguments use JSON, outside the built-in search command grammar.
+    let run = json!([
+        "@local-rg",
+        "--fixed-strings",
+        "--color=never",
+        "-n",
+        "matching-line",
+        "needle 項目.txt"
+    ]);
+    let result = shell
+        .execute(json!({"command":format!("argv {run}"),"cwd":"sub"}))
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error && result.content.contains("2:matching-line"),
+        "{}",
+        result.content
+    );
     for (cmd, expected) in [
         ("rg -n matching-line", "2:matching-line"),
         ("rg --files -g *needle*", "needle 項目.txt"),
