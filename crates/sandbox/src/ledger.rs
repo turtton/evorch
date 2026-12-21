@@ -246,9 +246,8 @@ impl Admission<'_> {
         self.managed.as_ref().map(|(ledger, _)| *ledger)
     }
 
-    /// Spawn `command` as a `GroupChild` and register it (non-Linux adapter only).
-    ///
-    /// `command` must carry the launch policy.
+    /// Spawn `command` as a `GroupChild` under the launch policy and register
+    /// it before anything is executed (non-Linux adapter only).
     ///
     /// # Errors
     /// The spawn error of `GroupChild::spawn`.
@@ -257,13 +256,12 @@ impl Admission<'_> {
         &self,
         kind: ChildKind,
         label: Option<&str>,
-        command: &mut tokio::process::Command,
+        command: std::process::Command,
+        inherit_env: bool,
     ) -> io::Result<GroupChild> {
-        let mut child = GroupChild::spawn(command)?;
-        if let Some(entry) = self.register_pty_group(kind, label, child.group()) {
-            child.attach(entry);
-        }
-        Ok(child)
+        GroupChild::spawn(command, inherit_env, |group| {
+            self.register_pty_group(kind, label, group)
+        })
     }
 
     /// Register a group started by the private non-Linux owner backend inside

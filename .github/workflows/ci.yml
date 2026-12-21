@@ -1490,7 +1490,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox
-          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/thread_identity_tests/)'
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/thread_identity_tests/)'
           --success-output immediate --no-tests fail
       # Its own step, so a missing or empty ignored suite fails on its own.
       - name: Seatbelt cases with real profiles (the ignored suite)

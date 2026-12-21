@@ -418,6 +418,19 @@ without review.
   A lost launcher after step 2 is treated like a lost guard on Linux (unconfirmed stop). Tests cover
   each transition with pipe and PTY launches, including core death during step 2 and between steps 5
   and 6.
+
+  As built (step 5): the launcher is the process the owner forks, running in the pre-exec hook of the
+  standard library's spawn and never returning from it, so there is no separate binary to locate or
+  replace. Between that fork and its exit it makes only async-signal-safe system calls on memory
+  prepared before the fork. It lists its descriptors from the kernel (`PROC_PIDLISTFDS`) and closes
+  all but its standard streams and the control channel, which also releases the owner's spawn. It
+  executes the target itself and reports either that the target was executed or the error of
+  executing it, which the owner returns as the launch error, as a direct spawn would. After the fork
+  it keeps no standard stream, so a reader of the target's output sees end-of-file when the target's
+  side is gone. Besides `SIGPIPE` it ignores the stop signals, so that a group terminate reaches the
+  target and the launcher stays to report how it ended. A launcher lost without a stop request fails
+  the wait and leaves its ledger entry unconfirmed. Every non-PTY launch of the macOS owner adapter
+  goes through it, the probe included.
 - **Escaped descendants.** A descendant that changes its process group (job control in a shell, or
   `setsid`) leaves the group the owner kills, and keeps the sandbox's permissions after the run ends.
   Confirming that the group stopped does not prove it is gone. ADR 0033 restores a scratch at the same
@@ -547,14 +560,16 @@ unavailable until step 8.
 4. **Darwin probe and non-PTY launch** behind the disabled production path, with the filesystem
    contract tests on macOS.
 5. **Descriptor policy and the launcher** with its state machine, ledger integration and the lifetime
-   tests.
+   tests, for every non-PTY launch of the macOS owner adapter (the probe included). PTY launches get
+   the launcher, and the PTY transitions of the lifetime tests, in step 6.
 6. **PTY** confinement and the terminal tests.
 7. **HOME, TMPDIR and caches**: link projections, the overlay rejection, platform-aware model text,
    PATH and workload tests.
 4a. **macOS CI job** (owner decision): the hosted macOS runner job, added together with step 4 so that
    every later step runs on it.
 8. **Enable production on macOS**: the shared suite's isolated assertions, browser upload staging, the
-   exact Mach allowlist, the Homebrew regions and their opt-out, and the user-facing wording of the
+   exact Mach allowlist with the launcher's reset of exception and registered ports and its test, the
+   Homebrew regions and their opt-out, and the user-facing wording of the
    weaker level (documentation, GUI label, core status). `with_network_access()` still fails
    closed on macOS, so a network escalation is refused.
 9. **Network variant**: the network-variant assertions of the shared suite (for example the second

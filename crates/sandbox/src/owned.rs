@@ -28,6 +28,8 @@
 //! let _ = sandbox::ledger::Admission::register_pty_group;
 //! ```
 mod command;
+#[cfg(target_os = "macos")]
+pub(crate) mod launcher;
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};

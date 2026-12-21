@@ -48,6 +48,9 @@ mod raw {
         child: Child,
         group: ProcessGroup,
         entry: Option<ChildEntry>,
+        /// The launcher's control channel, which carries the target's status.
+        #[cfg(target_os = "macos")]
+        control: crate::owned::launcher::Control,
     }
 
     impl StdioSession {
@@ -64,15 +67,33 @@ mod raw {
             kind: ChildKind,
             label: Option<&str>,
             mut command: std::process::Command,
+            inherit_env: bool,
         ) -> io::Result<Self> {
             process::apply_launch_policy(&mut command);
-            let child = command.spawn()?;
+            #[cfg(target_os = "macos")]
+            let pending = crate::owned::launcher::prepare(&mut command, inherit_env)?;
+            #[cfg(not(target_os = "macos"))]
+            let _ = inherit_env;
+            let mut child = command.spawn()?;
             let group = ProcessGroup::new(Some(child.id()));
+            #[cfg(target_os = "macos")]
+            let (control, entry) = match pending.handshake(child.id(), || {
+                Ok(admission.register_pty_group(kind, label, &group))
+            }) {
+                Ok(launched) => launched,
+                Err(error) => {
+                    let _ = group.kill_and_reap(|| child.wait().map(Some));
+                    return Err(error);
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
             let entry = admission.register_pty_group(kind, label, &group);
             Ok(Self {
                 child,
                 group,
                 entry,
+                #[cfg(target_os = "macos")]
+                control,
             })
         }
 
@@ -127,6 +148,17 @@ mod raw {
             let Some(leader) = self.group.leader() else {
                 return self.child.wait();
             };
+            self.wait_for_leader(leader)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn wait_for_leader(&mut self, _leader: rustix::process::Pid) -> io::Result<ExitStatus> {
+            let outcome = self.control.wait_blocking();
+            self.reap_launcher(outcome)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn wait_for_leader(&mut self, leader: rustix::process::Pid) -> io::Result<ExitStatus> {
             process::wait_for_exit(leader)?;
             let child = &mut self.child;
             let status = self
@@ -165,6 +197,27 @@ mod raw {
             }
         }
 
+        /// Kills what is left of the group, reaps the launcher and returns the
+        /// target's status (see [`crate::owned::launcher::result`]).
+        #[cfg(target_os = "macos")]
+        fn reap_launcher(
+            &mut self,
+            outcome: crate::owned::launcher::Outcome,
+        ) -> io::Result<ExitStatus> {
+            let stopped = self.group.stop_requested();
+            if outcome == crate::owned::launcher::Outcome::Lost && !stopped {
+                // Reaped below, but the ledger keeps the stop unconfirmed.
+                drop(self.entry.take());
+            }
+            let child = &mut self.child;
+            let launcher = self
+                .group
+                .kill_and_reap(|| child.wait().map(Some))?
+                .ok_or_else(|| io::Error::other("the launcher was not reapable"))?;
+            self.note_reaped();
+            crate::owned::launcher::result(outcome, stopped, launcher)
+        }
+
         /// Polls and reaps an exited child without blocking on a running child.
         ///
         /// The exit is observed first without reaping, so what is left of the
@@ -173,6 +226,25 @@ mod raw {
             let Some(leader) = self.group.leader() else {
                 return self.child.try_wait();
             };
+            self.try_wait_for_leader(leader)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn try_wait_for_leader(
+            &mut self,
+            _leader: rustix::process::Pid,
+        ) -> io::Result<Option<ExitStatus>> {
+            self.control
+                .poll()
+                .map(|outcome| self.reap_launcher(outcome))
+                .transpose()
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn try_wait_for_leader(
+            &mut self,
+            leader: rustix::process::Pid,
+        ) -> io::Result<Option<ExitStatus>> {
             match process::has_exited(leader) {
                 Ok(false) => Ok(None),
                 Ok(true) => {

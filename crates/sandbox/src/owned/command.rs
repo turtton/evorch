@@ -368,6 +368,11 @@ impl OwnedCommand {
         Ok(command)
     }
     #[cfg(not(target_os = "linux"))]
+    /// Whether the target starts from the owner's environment.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn inherits_env(&self) -> bool {
+        self.inherit_env
+    }
     pub(super) fn raw(&mut self) -> std::io::Result<Command> {
         self.check_nul()?;
         let mut command = Command::new(self.command.get_program());
