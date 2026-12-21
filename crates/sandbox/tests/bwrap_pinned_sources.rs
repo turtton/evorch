@@ -115,7 +115,8 @@ fn a_cache_source_swapped_after_wrapping_still_binds_the_original() {
 // Given: a writable Cargo cache with a read-only child region, wrapped while both were in place /
 // When: the cache source is renamed out of the allowed subtree and replaced by an empty directory
 // before the command runs / Then: the command still writes beside the child in the original
-// source, but cannot write into the child, which stays read-only.
+// source, but cannot write into the child, which stays read-only. The child is also bound, from
+// the original, at its declared path, so the replacement gets at most an empty mount point there.
 #[test]
 fn a_read_only_child_stays_read_only_after_its_writable_parent_is_renamed_away() {
     let Some(root) =
@@ -152,5 +153,5 @@ fn a_read_only_child_stays_read_only_after_its_writable_parent_is_renamed_away()
         "beside\n"
     );
     assert!(!moved.join("locked/inside").exists());
-    assert!(!source.join("locked").exists());
+    assert!(!source.join("locked/inside").exists());
 }
