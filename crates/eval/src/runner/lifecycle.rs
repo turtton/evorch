@@ -239,14 +239,21 @@ async fn a_failed_setup_can_flush_after_all_other_bus_owners_have_gone() {
         Duration::from_millis(1),
     )
     .unwrap();
-    let recording = Recording { bridge, _bus: bus };
+    // Wait for the storage thread to finish startup, including its
+    // temporary upgrade of the weak bus reference.
+    let recording = tokio::task::spawn_blocking(move || {
+        let mut recording = Recording { bridge, _bus: bus };
+        recording.bridge.flush().unwrap();
+        recording
+    })
+    .await
+    .unwrap();
     // A failed setup hands the owner a recording but no running agent.
     let owner = ProcessOwner::with_cleanup(SpawnLedger::new(), None, move |confirmed| {
         assert!(confirmed);
         recording.finish()
     });
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(weak.upgrade().is_some());
+    assert_eq!(weak.strong_count(), 1);
     owner.finish().await.unwrap();
     assert!(weak.upgrade().is_none());
 }
