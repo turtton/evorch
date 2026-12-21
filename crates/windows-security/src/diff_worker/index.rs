@@ -1,4 +1,4 @@
-//! Parse only regular stage-zero entries. No repository bytes are
+//! Parse regular files with explicitly selected index stages. No repository bytes are
 //! interpreted on Core's side of the process boundary.
 use gix_hash::{Kind, ObjectId};
 use std::{collections::HashMap, io};
@@ -7,6 +7,7 @@ pub(super) struct Entry {
     pub path: String,
     pub mode: u32,
     pub id: ObjectId,
+    pub stage: u8,
 }
 
 fn checksum(kind: Kind, data: &[u8]) -> io::Result<ObjectId> {
@@ -107,7 +108,16 @@ fn entries(input: &[u8]) -> io::Result<Vec<Entry>> {
     parse(input, Kind::Sha1)
 }
 
+// Ordinary diffs and replay require exactly one entry per tracked path.
 pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
+    decode(input, kind, false)
+}
+
+pub(super) fn with_conflicts(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
+    decode(input, kind, true)
+}
+
+fn decode(input: &[u8], kind: Kind, conflicts: bool) -> io::Result<Vec<Entry>> {
     let id_end = 40 + kind.len_in_bytes();
     let header_size = id_end + 2;
     let mut data = input
@@ -140,8 +150,9 @@ pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
             return Err(unsupported());
         }
         let flags = u16::from_be_bytes([header[id_end], header[id_end + 1]]);
-        // No assume-valid, extended (including intent and skip), or merge stages.
-        if flags & 0xf000 != 0 {
+        // Never allow assume-valid or extended (including intent and skip).
+        let stage = ((flags >> 12) & 3) as u8;
+        if flags & 0xc000 != 0 || (!conflicts && stage != 0) {
             return Err(unsupported());
         }
         let id = ObjectId::try_from(&header[40..id_end]).map_err(|_| unsupported())?;
@@ -163,10 +174,24 @@ pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
         // The shared byte prefix can end inside a UTF-8 character.
         let path = String::from_utf8([prefix, take(&mut data, suffix_len)?].concat())
             .map_err(|_| unsupported())?;
-        if path.as_str() <= previous || path.split('/').count() > 64 {
+        // Equal path bytes are legal only for a strictly increasing
+        // sequence of nonzero stages. Charge every entry, including a
+        // fully prefix-compressed repeat, against the decoded name limit.
+        if path.is_empty()
+            || path.as_str() < previous
+            || path.split('/').count() > 64
+            || entries
+                .last()
+                .is_some_and(|last| path == last.path && (last.stage == 0 || last.stage >= stage))
+        {
             return Err(unsupported());
         }
-        entries.push(Entry { path, mode, id });
+        entries.push(Entry {
+            path,
+            mode,
+            id,
+            stage,
+        });
         // Version four omits alignment padding but still has the NUL.
         let padding = if version == 4 {
             1
@@ -178,8 +203,8 @@ pub(super) fn parse(input: &[u8], kind: Kind) -> io::Result<Vec<Entry>> {
         }
     }
     let mut names = Names::default();
-    for entry in &entries {
-        names.insert(&entry.path)?;
+    for group in entries.chunk_by(|a, b| a.path == b.path) {
+        names.insert(&group[0].path)?;
     }
     while !data.is_empty() {
         // Cache tree, resolve undo and index read optimizations only.
@@ -209,6 +234,53 @@ mod tests {
         data.extend(extension);
         data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
         data
+    }
+
+    #[test]
+    fn only_inspection_accepts_sorted_nonzero_stages_for_one_regular_path() {
+        let build = |items: &[(&str, u8)]| {
+            let mut data = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
+            data[11] = u8::try_from(items.len()).unwrap();
+            for &(path, stage) in items {
+                let mut entry = fixture(path, 0o100644, b"");
+                entry[12 + 60] |= stage << 4;
+                data.extend(&entry[12..entry.len() - 20]);
+            }
+            data.extend(checksum(Kind::Sha1, &data).unwrap().as_bytes());
+            data
+        };
+        let inspect = |data: &[u8]| with_conflicts(data, Kind::Sha1);
+        for mask in 1..=7 {
+            let mut parts = vec![("a", 0)];
+            for stage in 1..=3 {
+                if mask & (1 << (stage - 1)) != 0 {
+                    parts.push(("b", stage));
+                }
+            }
+            let data = build(&parts);
+            assert!(entries(&data).is_err());
+            let parsed = inspect(&data).unwrap();
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|e| (e.path.as_str(), e.stage))
+                    .collect::<Vec<_>>(),
+                parts
+            );
+        }
+        for items in [
+            [("a", 0), ("a", 1)],
+            [("a", 1), ("a", 0)],
+            [("a", 2), ("a", 2)],
+            [("a", 3), ("a", 2)],
+            [("A", 1), ("a", 2)],
+            [("a", 1), ("a/b", 2)],
+            [("b", 1), ("a", 2)],
+            [("a", 0), ("b", 4)],
+            [("a", 0), ("b", 8)],
+        ] {
+            assert!(inspect(&build(&items)).is_err(), "{items:?}");
+        }
     }
 
     #[test]

@@ -980,3 +980,61 @@ fn isolated_git_show_reads_the_committed_blob_without_a_working_file() {
         }
     }
 }
+
+#[test]
+fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
+    if !requested() {
+        return;
+    }
+    for (hash, version) in [("sha1", "2"), ("sha256", "4")] {
+        let f = Fixture::with_format(hash);
+        let file = f.workspace.join("sub folder/変更.txt");
+        fs::write(f.workspace.join("sub folder/ok"), "stable\n").unwrap();
+        for label in ["base", "theirs", "ours"] {
+            fs::write(&file, format!("{label}\0\r\n")).unwrap();
+            f.git(&["add", "."]);
+            f.git(&["commit", "-qm", label]);
+        }
+        // Assemble a three-way conflict in the index. The working bytes
+        // differ from every stage, and are never used for these queries.
+        f.git(&["read-tree", "-m", "HEAD~2", "HEAD", "HEAD~1"]);
+        f.git(&["update-index", "--index-version", version]);
+        fs::write(&file, b"working bytes").unwrap();
+        let path = f.workspace.join(".git/index");
+        let before = fs::read(&path).unwrap();
+        let query = |command: &str, ok| {
+            f.execute("sub folder", Invocation::shell(command.into()).unwrap(), ok)
+        };
+        for command in [
+            "ls-files",
+            "ls-files --unmerged",
+            "ls-files -s",
+            "show :./ok",
+            "show :0:./ok",
+            "show :1:./変更.txt",
+            "show :2:./変更.txt",
+            "show :3:./変更.txt",
+        ] {
+            let mut args = vec!["-C", "sub folder"];
+            args.extend(command.split_ascii_whitespace());
+            let expected = f.git(&args);
+            assert!(!expected.is_empty(), "{command}");
+            assert_eq!(
+                query(&format!("git {command}"), true),
+                expected,
+                "{command}"
+            );
+        }
+        for command in [
+            "git show :./変更.txt",
+            "git show :2:./ok",
+            "git show :3:./missing",
+            "git diff",
+        ] {
+            query(command, false);
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&file).unwrap(), b"working bytes");
+        assert!(!f.workspace.join(".git/index.lock").exists());
+    }
+}

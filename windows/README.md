@@ -412,7 +412,8 @@ for diagnosis and use a new output directory.
   linked checkout with its own HEAD and index and the shared object database
   and refs. It excludes the primary working files and other worktree records.
   Separate worktree configuration, sparse indexes, submodules, external
-  objects, attribute filters and merge conflicts are unsupported. An unchanged,
+  objects and attribute filters are unsupported. Patches require a resolved
+  index. An unchanged,
   tracked root `.gitattributes` supports `text`, `-text`, `text=auto`,
   `eol=lf`, `eol=crlf` and explicit `!text` and `!eol` resets. For example,
   use `* text=auto` with `*.bat text eol=crlf` and `/fixtures/** -text`.
@@ -462,7 +463,13 @@ for diagnosis and use a new output directory.
   `git diff --no-renames HEAD` to see separate patches. Place the flag
   before HEAD and any path filter.
   Use `git ls-files` to list tracked names relative to the current directory,
-  including paths deleted from the working tree. Run each command alone
+  including paths deleted from the working tree. An unresolved path appears once
+  per index entry. Add `--stage` (`-s`) for modes, object IDs and stage numbers
+  or `--unmerged` (`-u`) for just the conflicting entries.
+  Read a staged file with `git show :src/main.rs` or `git show :0:./main.rs`.
+  During a merge, use `git show :1:src/main.rs` for the common ancestor,
+  `:2:` for our side and `:3:` for their side. Missing stages return an error.
+  Run each command alone
   without pipes or a terminal. The same pinned worker handles these commands
   without writing the index. For `ls-files`, `log`, `show`, `branch --show-current` and
   `rev-parse HEAD` only the working directory path and the complete `.git`

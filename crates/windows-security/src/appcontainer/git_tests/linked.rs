@@ -60,6 +60,8 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         };
         query("tree 日本語", "git branch --show-current");
         query(sub, "git ls-files");
+        query(sub, "git ls-files --stage");
+        query(sub, "git show :./変更.txt");
         query(sub, "git log --oneline -2");
         query(sub, "git show HEAD:./変更.txt");
         query(sub, "git show HEAD:deleted");

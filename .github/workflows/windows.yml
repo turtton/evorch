@@ -193,6 +193,8 @@ jobs:
               'linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files',
               'diff_name_reports_follow_git_byte_order_modes_and_quoting',
               'isolated_git_show_reads_the_committed_blob_without_a_working_file',
+              'isolated_index_queries_read_the_requested_stage_and_never_fall_back',
+              'only_inspection_accepts_sorted_nonzero_stages_for_one_regular_path',
               'git_show_checks_blob_mode_identity_ambiguity_and_size_before_output',
               'bounded_history_matches_verified_git_commits_and_refuses_incomplete_walks',
               'incomplete_or_unsupported_linked_metadata_cannot_use_the_primary_checkout',

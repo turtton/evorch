@@ -314,11 +314,14 @@ fn primary_checkout_ignores_secondary_worktree_pointers() {
             query(&root, Query::Status(status, ".")).unwrap(),
             expect_status
         );
-        assert_eq!(query(&root, Query::ListFiles(".")).unwrap(), b"data\n");
+        assert_eq!(
+            query(&root, Query::Index(IndexQuery::Names, ".")).unwrap(),
+            b"data\n"
+        );
     };
     check();
     assert!(query(&other, Query::Diff(Source::Worktree, None, Output::Patch)).is_err());
-    assert!(query(&other, Query::ListFiles(".")).is_err());
+    assert!(query(&other, Query::Index(IndexQuery::Names, ".")).is_err());
     // The snapshot still describes the main checkout if the external
     // worktree vanished. A redirect at its own root remains forbidden.
     fs::rename(&other, temp.path().join("moved")).unwrap();

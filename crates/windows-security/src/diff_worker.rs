@@ -90,7 +90,10 @@ fn objects(git: &Path, hash: gix_hash::Kind) -> io::Result<gix_odb::Handle> {
     )
 }
 
-use crate::git_patch::{Output, Source};
+use crate::{
+    git_index::Query as IndexQuery,
+    git_patch::{Output, Source},
+};
 
 fn selected(filter: Option<&str>, path: &str) -> bool {
     filter.is_none_or(|name| {
@@ -104,7 +107,7 @@ fn selected(filter: Option<&str>, path: &str) -> bool {
 
 enum Query<'a> {
     Diff(Source, Option<&'a str>, Output),
-    ListFiles(&'a str),
+    Index(IndexQuery, &'a str),
     Status(crate::git_status::Options, &'a str),
 }
 
@@ -190,7 +193,11 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     )?;
     let index = git.join("index");
     let entries = if index.try_exists()? {
-        index::parse(&read(&index, 64 << 20)?, settings.format)?
+        let bytes = read(&index, 64 << 20)?;
+        match operation {
+            Query::Index(..) => index::with_conflicts(&bytes, settings.format)?,
+            _ => index::parse(&bytes, settings.format)?,
+        }
     } else {
         Vec::new()
     };
@@ -207,7 +214,21 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         }
         Query::Diff(Source::Worktree, ..) if entries.is_empty() => return Ok(Vec::new()),
         Query::Diff(Source::Worktree, path, output) => (path, output),
-        Query::ListFiles(cwd) => {
+        Query::Index(IndexQuery::Blob(stage), path) => {
+            crate::git_head::check_blob_path(path)?;
+            let position = entries
+                .binary_search_by(|entry| (entry.path.as_str(), entry.stage).cmp(&(path, stage)))
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no such path at the selected Git index stage",
+                    )
+                })?;
+            let store = objects(&git, settings.format)?;
+            let mut buf = Vec::new();
+            return Ok(original(&store, entries[position].id, &mut buf)?.to_vec());
+        }
+        Query::Index(listing, cwd) => {
             let prefix = if cwd == "." {
                 String::new()
             } else {
@@ -216,7 +237,13 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
             // The validated index is already in Git's byte order. A
             // deleted worktree file remains tracked until removed there.
             for entry in entries {
+                if listing == IndexQuery::Unmerged && entry.stage == 0 {
+                    continue;
+                }
                 if let Some(name) = entry.path.strip_prefix(&prefix) {
+                    if listing != IndexQuery::Names {
+                        write!(patch, "{:06o} {} {}\t", entry.mode, entry.id, entry.stage)?;
+                    }
                     writeln!(patch, "{}", settings.quote(name))?;
                 }
             }
@@ -310,16 +337,18 @@ pub fn run() -> io::Result<()> {
         args.next().ok_or_else(unsupported)?
     };
     let source = Source::from_marker(&first);
-    let list = first == "--list-files";
+    let index_query = first.to_str().and_then(IndexQuery::parse);
     let status = first.to_str().and_then(crate::git_status::Options::parse);
-    if output != Output::Patch && (list || status.is_some()) {
+    if output != Output::Patch && (index_query.is_some() || status.is_some()) {
         return Err(unsupported());
     }
-    let root = PathBuf::from(if source.marker().is_some() || list || status.is_some() {
-        args.next().ok_or_else(unsupported)?
-    } else {
-        first
-    });
+    let root = PathBuf::from(
+        if source.marker().is_some() || index_query.is_some() || status.is_some() {
+            args.next().ok_or_else(unsupported)?
+        } else {
+            first
+        },
+    );
     let filter = args
         .next()
         .map(|s| s.into_string().map_err(|_| unsupported()))
@@ -329,8 +358,8 @@ pub fn run() -> io::Result<()> {
     }
     let operation = if let Some(options) = status {
         Query::Status(options, filter.as_deref().ok_or_else(unsupported)?)
-    } else if list {
-        Query::ListFiles(filter.as_deref().ok_or_else(unsupported)?)
+    } else if let Some(query) = index_query {
+        Query::Index(query, filter.as_deref().ok_or_else(unsupported)?)
     } else {
         Query::Diff(source, filter.as_deref(), output)
     };

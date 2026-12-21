@@ -414,9 +414,12 @@ impl Invocation {
                     Scope::Worktree(pin.as_ref())
                 }
                 Kind::Git(_, Some(_)) => return Err(invalid()),
-                Kind::Git(git::Operation::ListFiles | git::Operation::Head(_), None) => {
-                    Scope::GitMetadata(cwd)
-                }
+                Kind::Git(
+                    git::Operation::ListFiles(_)
+                    | git::Operation::IndexBlob(..)
+                    | git::Operation::Head(_),
+                    None,
+                ) => Scope::GitMetadata(cwd),
                 Kind::Git(
                     git::Operation::Diff {
                         path: Some(path), ..
@@ -668,7 +671,7 @@ impl Command {
             let operation = match split_name(text) {
                 ("diff", args) => git::Operation::diff(&literal_arguments(args)?)?,
                 ("show", args) => git::Operation::show(&literal_arguments(args)?)?,
-                ("ls-files", "") => git::Operation::ListFiles,
+                ("ls-files", args) => git::Operation::list_files(&literal_arguments(args)?)?,
                 ("rev-parse" | "branch" | "log", _) => git::Operation::Head(
                     crate::git_head::Query::parse(text).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput,
@@ -882,6 +885,15 @@ mod tests {
             r#"git diff --staged --no-renames -- "sub folder/例.txt""#,
             r"git diff --no-renames --cached -- src\lib.rs",
             "git ls-files",
+            "git ls-files -s",
+            "git ls-files -u",
+            "git ls-files --stage",
+            "git ls-files --unmerged",
+            "git show :path",
+            "git show :0:./ok",
+            "git show :1:foo",
+            r#"git show ":2:./foo bar""#,
+            "git show :3:sub/変更.txt",
             "git rev-parse HEAD",
             "git branch --show-current",
             "Git.exe  rev-parse\t HEAD ",
@@ -913,6 +925,21 @@ mod tests {
             "git rev-parse HEAD~1",
             "git show",
             "git show HEAD",
+            "git ls-files -s -u",
+            "git ls-files --stage sub/",
+            "git ls-files --unmerged | sort",
+            "git ls-files --others",
+            "git show :",
+            "git show :0:",
+            "git show :0:./",
+            "git show :02:path",
+            "git show :4:path",
+            "git show :2:.git/HEAD",
+            "git show :3:../outside",
+            "git show :2:./../file",
+            "git show :./file extra",
+            "git show :path >out",
+            "git show :2:./file | findstr x",
             "git show HEAD:",
             "git show HEAD:./",
             "git show HEAD:.",
