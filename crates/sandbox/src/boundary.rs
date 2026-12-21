@@ -610,8 +610,9 @@ mod thread_identity_tests {
     #[test]
     fn only_thread_ro_regions_are_identity_checked() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        let target = temp.path().join("target");
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        let target = base.join("target");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&target).unwrap();
         let identity = ThreadReadDirectory::capture(&root).unwrap();
