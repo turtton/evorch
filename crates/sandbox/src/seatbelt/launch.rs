@@ -117,6 +117,16 @@ impl SeatbeltSandbox {
         spec: CommandSpec,
     ) -> Result<WrappedCommand, SandboxError> {
         let profile = SeatbeltProfile::compile_launch(snapshot)?;
+        crate::owned::launcher::check_outside(
+            snapshot
+                .regions()
+                .iter()
+                .filter(|region| region.access == PathAccess::ReadWrite)
+                .map(|region| region.root.as_path()),
+        )
+        .map_err(|error| SandboxError::Unavailable {
+            detail: error.to_string(),
+        })?;
         let boundary = &self.config.boundary;
         let cwd = match spec.cwd {
             Some(path) if path.is_absolute() => path,
@@ -135,7 +145,12 @@ impl SeatbeltSandbox {
             .into_iter()
             .chain(spec.args)
             .collect();
+        let launcher =
+            crate::owned::launcher::exec_prefix().map_err(|error| SandboxError::Unavailable {
+                detail: error.to_string(),
+            })?;
         profile.check_exec_size(
+            &launcher,
             OsStr::new(SANDBOX_EXEC),
             &command.iter().map(OsString::from).collect::<Vec<_>>(),
             &env.iter()

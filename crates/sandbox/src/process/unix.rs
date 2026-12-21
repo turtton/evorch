@@ -5,7 +5,8 @@ use std::process::Command;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+pub(crate) use rustix::process::Pid;
+use rustix::process::{Signal, WaitId, WaitIdOptions};
 
 /// Start the child in a new session, which is also a new process group.
 ///
@@ -65,6 +66,11 @@ pub(crate) fn apply_launch_policy(command: &mut Command) {
 #[derive(Debug, Clone)]
 pub struct ProcessGroup {
     leader: Arc<Mutex<Option<Pid>>>,
+    /// Whether an owner of the group asked it to stop (`kill`).
+    stop_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// The launcher's target, stopped with the group (ADR 0052, step 5).
+    #[cfg(target_os = "macos")]
+    target: Arc<Mutex<Option<Arc<crate::owned::launcher::Target>>>>,
 }
 
 impl ProcessGroup {
@@ -94,6 +100,9 @@ impl ProcessGroup {
             .and_then(Pid::from_raw);
         Self {
             leader: Arc::new(Mutex::new(leader)),
+            stop_requested: Arc::default(),
+            #[cfg(target_os = "macos")]
+            target: Arc::default(),
         }
     }
 
@@ -104,9 +113,38 @@ impl ProcessGroup {
 
     /// Send SIGKILL to the whole group, unless its leader has been reaped.
     pub fn kill(&self) {
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(leader) = *self.lock() {
             let _ = rustix::process::kill_process_group(leader, Signal::KILL);
         }
+        self.stop_target();
+    }
+
+    /// Stops `target` together with the group from now on.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn watch_target(&self, target: Arc<crate::owned::launcher::Target>) {
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = Some(target);
+    }
+
+    /// After the group was killed: the launcher's target has exited too.
+    fn stop_target(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(target) = self
+            .target
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            target.stop();
+        }
+    }
+
+    /// Whether [`kill`](Self::kill) was called on any clone of this group, as
+    /// a flag a launcher's control channel reads when it is lost.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.stop_requested)
     }
 
     /// Send SIGTERM to the whole group while the leader still reserves its id.
@@ -130,6 +168,7 @@ impl ProcessGroup {
         if let Some(pid) = *leader {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
         let reaped = reap();
         if !matches!(reaped, Ok(None)) {
             *leader = None;
@@ -151,6 +190,7 @@ impl ProcessGroup {
         if let Some(pid) = leader.take() {
             let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         }
+        self.stop_target();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pid>> {

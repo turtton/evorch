@@ -48,6 +48,12 @@ mod raw {
         child: Child,
         group: ProcessGroup,
         entry: Option<ChildEntry>,
+        /// The launcher's control channel, which carries the target's status.
+        #[cfg(target_os = "macos")]
+        control: crate::owned::launcher::Control,
+        /// The result once the launcher was reaped, for a repeated wait.
+        #[cfg(target_os = "macos")]
+        finished: Option<Result<ExitStatus, String>>,
     }
 
     impl StdioSession {
@@ -63,10 +69,9 @@ mod raw {
             admission: &Admission<'_>,
             kind: ChildKind,
             label: Option<&str>,
-            mut command: std::process::Command,
+            (mut command, launch): (std::process::Command, process::Launch),
             #[cfg(windows)] single_process: bool,
         ) -> io::Result<Self> {
-            process::apply_launch_policy(&mut command);
             let child = command.spawn()?;
             #[cfg(unix)]
             let group = ProcessGroup::new(Some(child.id()));
@@ -79,11 +84,41 @@ mod raw {
                     ProcessGroup::assign(handle)?
                 }
             };
-            let entry = admission.register_pty_group(kind, label, &group);
+            #[cfg(target_os = "macos")]
+            let mut child = child;
+            #[cfg(target_os = "macos")]
+            let (control, entry) = match launch.handshake(child.id(), group.stop_flag(), || {
+                Ok(admission.register_pty_group(kind, label, &group))
+            }) {
+                Ok((control, entry)) => {
+                    group.watch_target(control.target());
+                    (control, entry)
+                }
+                Err(failed) => {
+                    let reaped = group.kill_and_reap(|| child.wait().map(Some));
+                    // Without the launcher's own exec report the target may have
+                    // run: the entry stays unconfirmed even after the reap.
+                    if let (Ok(Some(_)), Some(Some(entry)), true) =
+                        (reaped, failed.registered, failed.confirmable)
+                    {
+                        entry.reaped();
+                    }
+                    return Err(failed.error);
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let entry = {
+                let () = launch;
+                admission.register_pty_group(kind, label, &group)
+            };
             Ok(Self {
                 child,
                 group,
                 entry,
+                #[cfg(target_os = "macos")]
+                control,
+                #[cfg(target_os = "macos")]
+                finished: None,
             })
         }
 
@@ -134,10 +169,25 @@ mod raw {
             })
         }
 
+        #[cfg(target_os = "macos")]
+        pub(crate) fn wait_for_status(&mut self) -> io::Result<ExitStatus> {
+            if let Some(finished) = &self.finished {
+                return finished.clone().map_err(io::Error::other);
+            }
+            let outcome = self.control.wait_blocking();
+            self.reap_launcher(outcome)
+        }
+
+        #[cfg(not(target_os = "macos"))]
         pub(crate) fn wait_for_status(&mut self) -> io::Result<ExitStatus> {
             let Some(leader) = self.group.leader() else {
                 return self.child.wait();
             };
+            self.wait_for_leader(leader)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn wait_for_leader(&mut self, leader: process::Pid) -> io::Result<ExitStatus> {
             process::wait_for_exit(leader)?;
             let child = &mut self.child;
             let status = self
@@ -176,14 +226,64 @@ mod raw {
             }
         }
 
+        /// Kills what is left of the group, reaps the launcher and returns the
+        /// target's status (see [`crate::owned::launcher::result`]), kept for
+        /// a repeated wait.
+        #[cfg(target_os = "macos")]
+        fn reap_launcher(
+            &mut self,
+            outcome: crate::owned::launcher::Outcome,
+        ) -> io::Result<ExitStatus> {
+            use crate::owned::launcher::Outcome;
+            if outcome
+                == (Outcome::Lost {
+                    stop_requested: false,
+                })
+            {
+                // Reaped below, but the ledger keeps the stop unconfirmed.
+                drop(self.entry.take());
+            }
+            let child = &mut self.child;
+            let launcher = self
+                .group
+                .kill_and_reap(|| child.wait().map(Some))?
+                .ok_or_else(|| io::Error::other("the launcher was not reapable"))?;
+            self.note_reaped();
+            let result = crate::owned::launcher::result(outcome, launcher);
+            self.finished = Some(
+                result
+                    .as_ref()
+                    .map(|status| *status)
+                    .map_err(ToString::to_string),
+            );
+            result
+        }
+
         /// Polls and reaps an exited child without blocking on a running child.
         ///
         /// The exit is observed first without reaping, so what is left of the
         /// group is killed while the exited child still reserves its id.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            if let Some(finished) = &self.finished {
+                return finished.clone().map(Some).map_err(io::Error::other);
+            }
+            self.control
+                .poll()
+                .map(|outcome| self.reap_launcher(outcome))
+                .transpose()
+        }
+
+        #[cfg(not(target_os = "macos"))]
         pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             let Some(leader) = self.group.leader() else {
                 return self.child.try_wait();
             };
+            self.try_wait_for_leader(leader)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn try_wait_for_leader(&mut self, leader: process::Pid) -> io::Result<Option<ExitStatus>> {
             match process::has_exited(leader) {
                 Ok(false) => Ok(None),
                 Ok(true) => {
