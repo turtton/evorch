@@ -112,6 +112,7 @@ jobs:
           cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn --test shell_handle_dir --test exec_suite | Tee-Object -Variable cases
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
+            'isolated_media_uses_the_same_seekable_file_even_after_replacement',
             'write_creates_then_replaces_entire_file_byte_exactly',
             'edit_noop_reports_that_no_bytes_changed_without_rewriting_the_file',
             'patches_inside_the_boundary_are_applied',

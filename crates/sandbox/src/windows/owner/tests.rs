@@ -15,8 +15,28 @@ async fn an_unconfirmed_launch_before_registration_remains_sticky() {
         panic!("unexpected proof")
     };
     assert!(crate::owned::launch_cleanup_unconfirmed(&error));
+    let cached = wait_error(&error);
+    assert!(crate::owned::launch_cleanup_unconfirmed(&cached));
+    assert_eq!(cached.to_string(), error.to_string());
+    assert!(cached.to_string().contains("TimedOut"));
     assert_eq!(ledger.child_stats().unconfirmed, 1);
     assert!(ledger.reap_all_children().await.is_err());
+}
+
+#[test]
+fn cached_wait_preserves_os_evidence_and_the_retirement_marker() {
+    let original = io::Error::from_raw_os_error(32);
+    let confirmed = wait_error(&original);
+    assert_eq!(confirmed.raw_os_error(), Some(32));
+    assert!(!crate::owned::launch_cleanup_unconfirmed(&confirmed));
+    let uncertain = wait_error(&unconfirmed(original));
+    assert!(crate::owned::launch_cleanup_unconfirmed(&uncertain));
+    let source = uncertain
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<Unconfirmed>()
+        .unwrap();
+    assert_eq!(source.0.raw_os_error(), Some(32));
 }
 
 // The production owner rejects a fifth simultaneous launch. Keep separate

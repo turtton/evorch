@@ -438,7 +438,12 @@ async fn cleanup_failure_retains_a_drainable_receipt(shell: &Shell) {
         .await
         .unwrap();
     assert!(
-        result.is_error && result.content.contains("Windows sandbox cleanup failed"),
+        result.is_error
+            && result
+                .content
+                .contains("Windows sandbox cleanup failed after confirmed retirement")
+            && result.content.contains("open scratch directory")
+            && result.content.contains("os error 32"),
         "{}",
         result.content
     );

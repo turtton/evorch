@@ -55,12 +55,30 @@ impl Streams {
 type Ready = oneshot::Sender<io::Result<Streams>>;
 type Done = oneshot::Sender<io::Result<ExitStatus>>;
 
-#[derive(Debug, thiserror::Error)]
-#[error("Windows sandbox retirement could not be confirmed: {0}")]
-pub(crate) struct Unconfirmed(#[source] io::Error);
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Windows sandbox retirement could not be confirmed ({kind:?}): {0}", kind = .0.kind())]
+pub(crate) struct Unconfirmed(#[source] Arc<io::Error>);
 
 fn unconfirmed(error: io::Error) -> io::Error {
-    io::Error::other(Unconfirmed(error))
+    io::Error::other(Unconfirmed(Arc::new(error)))
+}
+
+// A cached wait must retain the original retirement failure, including
+// the marker used by the launch fence. Do not wrap it again on every read.
+fn wait_error(error: &io::Error) -> io::Error {
+    if let Some(proof) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<Unconfirmed>())
+    {
+        return io::Error::other(proof.clone());
+    }
+    if crate::owned::launch_cleanup_unconfirmed(error) {
+        return unconfirmed(io::Error::new(error.kind(), error.to_string()));
+    }
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
 }
 
 // Both the worker and the suspended child need admission. A closed
@@ -432,9 +450,12 @@ impl Launch {
                 }
             });
         let retired = confirm_retirement(&self.ledger, entry, proof)?;
-        retired
-            .cleanup
-            .map_err(|e| io::Error::other(format!("Windows sandbox cleanup failed: {e}")))?;
+        retired.cleanup.map_err(|e| {
+            io::Error::other(format!(
+                "Windows sandbox cleanup failed after confirmed retirement ({:?}): {e}",
+                e.kind()
+            ))
+        })?;
         if !published? {
             return Ok(ExitStatus::from_raw(1));
         }
@@ -691,10 +712,7 @@ impl Child {
         }
         match self.outcome.as_ref().expect("cached completion") {
             Ok(status) => Ok(*status),
-            Err(error) if crate::owned::launch_cleanup_unconfirmed(error) => {
-                Err(unconfirmed(io::Error::other(error.to_string())))
-            }
-            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            Err(error) => Err(wait_error(error)),
         }
     }
     pub fn kill(&self) -> io::Result<()> {

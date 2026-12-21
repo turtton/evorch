@@ -1,5 +1,6 @@
 use super::*;
 use crate::appcontainer::{ScratchOwner, stage::Roots};
+use crate::job::suspended::at;
 
 impl Area {
     pub(super) fn remove(&mut self) -> io::Result<()> {
@@ -17,7 +18,7 @@ impl Area {
         };
         let parent = self.parents.last().ok_or_else(denied)?;
         let name = Path::new(self.path.file_name().ok_or_else(denied)?);
-        let root = Removal::open(parent, name)?;
+        let root = Removal::open(parent, name).map_err(at("open stage root"))?;
         crate::verify_private(root.file())?;
         if !root.file().metadata()?.is_dir() || identity(root.file())? != id {
             return Err(denied());
@@ -42,7 +43,8 @@ impl Area {
             } else {
                 return Err(denied());
             };
-            let child = Removal::open(root.file(), Path::new(&name))?;
+            let child = Removal::open(root.file(), Path::new(&name))
+                .map_err(|e| io::Error::new(e.kind(), format!("open {label} directory: {e}")))?;
             if !child.file().metadata()?.is_dir()
                 || (id.is_some() && Some(identity(child.file())?) != id)
             {
@@ -53,9 +55,11 @@ impl Area {
         let mut left = 2 * Limits::default().entries;
         for (child, label, owner) in children {
             clear(child.file(), 1, &mut left, label, owner)?;
-            child.remove()?;
+            child
+                .remove()
+                .map_err(|e| io::Error::new(e.kind(), format!("remove {label} directory: {e}")))?;
         }
-        root.remove()
+        root.remove().map_err(at("remove stage root"))
     }
 }
 

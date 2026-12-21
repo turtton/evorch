@@ -305,10 +305,10 @@ impl Suspended {
             ) {
                 WAIT_OBJECT_0 => (),
                 WAIT_TIMEOUT => return Err(io::ErrorKind::TimedOut.into()),
-                _ => return Err(io::Error::last_os_error()),
+                _ => return Err(at("WaitForSingleObject")(io::Error::last_os_error())),
             }
             if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(at("GetExitCodeProcess")(io::Error::last_os_error()));
             }
         }
         Ok(code)
@@ -323,9 +323,10 @@ impl Suspended {
         // kernel count rather than inferring tree exit from the leader.
         unsafe {
             if TerminateJobObject(self.job.as_raw_handle(), 1) == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(at("TerminateJobObject")(io::Error::last_os_error()));
             }
-            self.wait(deadline.saturating_duration_since(Instant::now()))?;
+            self.wait(deadline.saturating_duration_since(Instant::now()))
+                .map_err(at("wait for Job leader"))?;
             loop {
                 let mut data = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
                 if QueryInformationJobObject(
@@ -336,14 +337,17 @@ impl Suspended {
                     null_mut(),
                 ) == 0
                 {
-                    return Err(io::Error::last_os_error());
+                    return Err(at("QueryInformationJobObject")(io::Error::last_os_error()));
                 }
                 if data.ActiveProcesses == 0 {
                     self.retired.set(true);
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Job still has {} active processes", data.ActiveProcesses),
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }

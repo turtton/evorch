@@ -696,7 +696,7 @@ impl VideoStore {
         let status = match status {
             Ok(status) => status,
             Err(error) => {
-                tracing::debug!(%error, "video: the child's exit could not be confirmed");
+                tracing::debug!(%error, "video: waiting for the child or its cleanup failed");
                 return Err(Unconfirmed);
             }
         };

@@ -219,7 +219,10 @@ fn workspace_cleanup_failure_does_not_erase_confirmed_process_retirement() {
     let pipes = session.start().unwrap();
     let leader = pipes.group.leader().unwrap();
     let retired = session.retire().unwrap();
-    assert!(retired.cleanup.is_err());
+    let error = retired.cleanup.unwrap_err().to_string();
+    assert!(error.contains("open workspace directory"), "{error}");
+    assert!(error.contains("os error 32"), "{error}");
+    assert!(!error.contains(&f.parent.display().to_string()), "{error}");
     assert!(pipes.group.leader().is_none());
     assert!(crate::job::has_exited(leader).unwrap());
     drop(blocked);

@@ -58,6 +58,15 @@ async fn read(access: &VideoAccess, path: &Path) -> tools::ToolResult {
 #[tokio::test]
 async fn isolated_media_uses_the_same_seekable_file_even_after_replacement() {
     let Some(ffmpeg) = tools() else { return };
+    // VideoStore deliberately returns a generic failure to the caller.
+    // Capture only its own diagnostics on this test's current-thread runtime.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("tools::video=debug")
+        .with_test_writer()
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    let _diagnostics = tracing::subscriber::set_default(subscriber);
     let root = tempfile::tempdir().unwrap();
     let ledger = SpawnLedger::new();
     let policy =
@@ -111,8 +120,10 @@ async fn isolated_media_uses_the_same_seekable_file_even_after_replacement() {
         };
         assert!(
             !opened.is_error && opened.content.contains("96x64"),
-            "{}",
-            opened.content
+            "{media} probe after {:?}, {:?}, error={}",
+            start.elapsed(),
+            ledger.child_stats(),
+            opened.is_error
         );
         let info = opened.video.unwrap();
         assert_eq!(info.media_type, media);
@@ -123,7 +134,13 @@ async fn isolated_media_uses_the_same_seekable_file_even_after_replacement() {
             fs::write(&path, "not a video").unwrap();
         }
         let frames = access.read_frames(&info.video_id, &request).await;
-        assert!(!frames.is_error, "{}", frames.content);
+        assert!(
+            !frames.is_error,
+            "{media} decode after {:?}, {:?}: {}",
+            start.elapsed(),
+            ledger.child_stats(),
+            frames.content
+        );
         assert_eq!(frames.images.len(), 2);
         for image in frames.images {
             assert_eq!(image.media_type, "image/jpeg");
