@@ -161,7 +161,17 @@ fn formatter_paths_are_readable_in_the_restricted_process() {
         .windows(2)
         .find(|pair| pair[0] == "--config-path")
         .unwrap();
-    let paths = [&config[1], args.last().unwrap()].map(|arg| arg.to_str().unwrap().to_owned());
+    let mut paths = Vec::new();
+    for (name, arg) in [
+        ("host-config", &config[1]),
+        ("host-input", args.last().unwrap()),
+    ] {
+        let path = stage.cwd.join(arg);
+        fixture::formatter_paths::probe(name, &path);
+        path.canonicalize().expect("host can resolve staged name");
+        paths.push(arg.to_str().unwrap().to_owned());
+        paths.push(fixture::formatter_paths::file_id(&path));
+    }
     let report = fixture::direct(stage, "formatter-inputs", &paths);
     for line in report.lines().filter(|line| line.starts_with("formatter-")) {
         eprintln!("{line}");
