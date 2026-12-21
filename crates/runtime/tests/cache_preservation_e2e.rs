@@ -6713,6 +6713,21 @@ fn wire_texts(request: &Value, role: &str) -> Vec<String> {
         .collect()
 }
 
+// wire_texts compares JSON content, which escapes backslashes in Windows paths.
+fn scratch_wire_path(dir: &std::path::Path) -> String {
+    let quoted = serde_json::to_string(&dir.to_string_lossy()).unwrap();
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
+fn scratch_note_prefix(dir: &std::path::Path) -> String {
+    let path = scratch_wire_path(dir);
+    if cfg!(windows) {
+        format!("Temporary files (evorch): The scratch directory for file tools is {path}.")
+    } else {
+        format!("Temporary files (evorch): $TMPDIR is {path}.")
+    }
+}
+
 #[tokio::test]
 async fn scratch_guidance_and_emptied_notice_append_after_restore_and_preserve_wire_prefix() {
     for legacy in [true, false] {
@@ -6771,16 +6786,8 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
             "initial",
         ],
     ] {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let result = support::git(&repo, args);
+        assert!(result.status.success(), "{result:?}");
     }
     let storage_config = storage::StorageConfig {
         db_path: root.join("scratch-history.db"),
@@ -6842,12 +6849,7 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
     // as well, since an absent directory must not produce a loss notice.
     let dir = scratch.thread_dir("thread");
     let scratch_root = sandbox::scratch::ScratchRoot::at(scratch.parent().to_owned());
-    assert_eq!(
-        scratch_root
-            .prepare(dir.file_name().unwrap().to_str().unwrap())
-            .unwrap(),
-        dir
-    );
+    assert_eq!(scratch_root.prepare("thread").unwrap(), dir);
     std::fs::write(dir.join("prior-output"), "historical scratch data").unwrap();
     scratch.reset_thread("thread");
     assert!(!dir.exists(), "the fixture must actually remove scratch");
@@ -6880,8 +6882,23 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
         .map(|request| request.body)
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 3);
-    let note = format!("Temporary files (evorch): $TMPDIR is {}.", dir.display());
+    let note = scratch_note_prefix(&dir);
     let systems = wire_texts(&requests[0], "system");
+    let read = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "read")
+        .unwrap();
+    let access = read["function"]["parameters"]["properties"]["sandbox_access"]["description"]
+        .as_str()
+        .unwrap();
+    if cfg!(windows) {
+        assert!(access.contains("%EVORCH_SCRATCH%"));
+        assert!(!access.contains("$TMPDIR"));
+    } else {
+        assert!(access.contains("$TMPDIR"));
+    }
     for request in &requests {
         assert_eq!(
             wire_texts(request, "system"),
@@ -6890,7 +6907,7 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
         );
     }
     assert_eq!(systems.iter().any(|text| text.contains(&note)), !legacy);
-    let emptied = format!("{} was emptied", dir.display());
+    let emptied = format!("{} was emptied", scratch_wire_path(&dir));
     for request in &requests[1..] {
         let users = wire_texts(request, "user");
         let count = |needle: &str| users.iter().filter(|text| text.contains(needle)).count();
@@ -7112,9 +7129,9 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
     assert_eq!(requests.len(), 4);
     let removed = format!(
         "{} was removed after this thread was archived",
-        dir.display()
+        scratch_wire_path(&dir)
     );
-    let note = format!("Temporary files (evorch): $TMPDIR is {}.", dir.display());
+    let note = scratch_note_prefix(&dir);
     let systems = wire_texts(&requests[0], "system");
     assert!(systems.iter().any(|text| text.contains(&note)));
     for request in &requests {

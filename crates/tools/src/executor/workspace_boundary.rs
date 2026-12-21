@@ -9,7 +9,7 @@ use crate::file_scope::{
     AuthorizedFileTargets, FileScope, open_pass_through_selected, open_selected,
 };
 use crate::tools::browser::{UploadRequest, upload_boundary_denial};
-use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
+use crate::tools::file_access::{JUSTIFICATION, READ_SCOPE, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
 
@@ -451,7 +451,7 @@ impl ToolExecutor {
                 .ok_or_else(|| unresolvable_denial(&path))?;
             if selection.access().is_none() {
                 return Err(format!(
-                    "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths), so its content is neither read nor handed to a language server. If the location is needed, ask the user to register it as an allowed directory of the project.",
+                    "{} is outside the sandbox boundary ({READ_SCOPE}), so its content is neither read nor handed to a language server. If the location is needed, ask the user to register it as an allowed directory of the project.",
                     location.display()
                 ));
             }
@@ -769,8 +769,13 @@ fn read_only_problem(path: &Path) -> String {
 /// A run confined to its own scratch has no reviewed retry to suggest.
 fn confined_denial(path: &Path, read_only: bool) -> String {
     if read_only {
+        let scratch = if cfg!(windows) {
+            "its own scratch directory"
+        } else {
+            "its own scratch ($TMPDIR)"
+        };
         format!(
-            "{}. Nothing was changed: this run writes only in its own scratch ($TMPDIR).",
+            "{}. Nothing was changed: this run writes only in {scratch}.",
             read_only_problem(path)
         )
     } else {
@@ -789,7 +794,7 @@ fn boundary_denial(path: &Path, read_only: bool, escalation: bool) -> String {
         read_only_problem(path)
     } else {
         format!(
-            "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths)",
+            "{} is outside the sandbox boundary ({READ_SCOPE})",
             path.display()
         )
     };

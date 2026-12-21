@@ -147,7 +147,11 @@ fn capture_reads_the_workspace_and_this_threads_scratch_only() {
     ] {
         let error = fixture.capture(&rejected).unwrap_err();
         assert!(
-            error.contains("is outside this run's workspace and its $TMPDIR"),
+            error.contains(if cfg!(windows) {
+                "is outside this run's workspace and its scratch directory"
+            } else {
+                "is outside this run's workspace and its $TMPDIR"
+            }),
             "{}: {error}",
             rejected.display()
         );
@@ -391,7 +395,11 @@ fn any_reference_that_cannot_be_inlined_rejects_the_whole_capture() {
 
     let error = fixture.capture("mock.html").unwrap_err();
 
-    let outside = "is outside this run's workspace and its $TMPDIR";
+    let outside = if cfg!(windows) {
+        "is outside this run's workspace and its scratch directory"
+    } else {
+        "is outside this run's workspace and its $TMPDIR"
+    };
     for line in [
         "mock.html was not captured: 8 image references cannot be inlined".to_owned(),
         "\n- \"font.woff2\" is not a .png, .jpg, .gif or .webp file".into(),

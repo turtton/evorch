@@ -101,7 +101,11 @@ async fn visual_worker_captures_a_mock_from_its_threads_tmpdir() {
         (child.to_string(), embedded.into_bytes()),
         "the page gets the mock with nothing left to load"
     );
-    let outside = "is outside this run's workspace and its $TMPDIR";
+    let outside = if cfg!(windows) {
+        "is outside this run's workspace and its scratch directory"
+    } else {
+        "is outside this run's workspace and its $TMPDIR"
+    };
     assert!(
         results[2].0 && results[2].1.contains(outside),
         "{results:?}"

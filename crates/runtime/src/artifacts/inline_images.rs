@@ -490,7 +490,9 @@ fn rejection(label: &Path, failures: &[(&str, String)]) -> String {
     if failures.len() > MAX_LISTED {
         message.push_str(&format!("\n- and {} more", failures.len() - MAX_LISTED));
     }
-    message.push_str("\nReferenced images must be .png, .jpg, .gif or .webp files of up to 8 MiB inside the workspace or $TMPDIR; relative paths resolve from the HTML file's directory.");
+    message.push_str("\nReferenced images must be .png, .jpg, .gif or .webp files of up to 8 MiB inside the workspace or ");
+    message.push_str(super::FILE_SCRATCH);
+    message.push_str("; relative paths resolve from the HTML file's directory.");
     message
 }
 

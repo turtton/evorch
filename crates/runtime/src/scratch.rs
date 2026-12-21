@@ -44,12 +44,27 @@ pub(crate) mod publication_tests;
 
 const NOTE_PREFIX: &str = "Temporary files (evorch): ";
 
+/// Windows file tools use a host path. The isolated shell only gets the
+/// separate directory created for its job.
+pub(crate) const FILE_SCRATCH: &str = if cfg!(windows) {
+    "the scratch directory"
+} else {
+    "$TMPDIR"
+};
+
+const WINDOWS_SHELL_SCRATCH: &str = "Isolated shell jobs cannot access the file tools' scratch directory. Each job has its own %EVORCH_SCRATCH%. Files there are discarded when the job ends.";
+
 /// The thread scratch note. Its wording is fixed per platform: on macOS the
 /// Seatbelt sandbox cannot remap paths (ADR 0052), so the shell's `~` is
 /// `$TMPDIR/home`, `/tmp` cannot be written, and a new owner moves the
 /// directory to a new path.
 pub(crate) fn scratch_note(dir: &Path) -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        format!(
+            "{NOTE_PREFIX}The scratch directory for file tools is {}. Use this absolute path to share files between runs in this thread. Choose distinct names for parallel runs. Temporary files may be cleared on restart or cleanup. {WINDOWS_SHELL_SCRATCH}",
+            dir.display()
+        )
+    } else if cfg!(target_os = "macos") {
         format!(
             "{NOTE_PREFIX}$TMPDIR is {}. Sandboxed and escalated shell commands and the file tools see this directory at the same absolute path, and every run in this thread shares it. In the sandboxed shell `~` is $TMPDIR/home and `/tmp` cannot be written, while the file tools see the real `~` and `/tmp`, so keep temporary files in $TMPDIR and refer to them by this absolute path. Give them names that parallel runs in this thread will not reuse. When evorch restarts or another process takes over the thread, the directory moves to a new path, the files kept are copied there, and you are told the new path.",
             dir.display()
@@ -65,6 +80,12 @@ pub(crate) fn scratch_note(dir: &Path) -> String {
 /// The note of a Planner that has its own scratch (see [`crate::RunConfig::planner_scratch`]).
 /// It states the whole boundary once; nothing else tells the run about it.
 pub(crate) fn dedicated_scratch_note(dir: &Path) -> String {
+    if cfg!(windows) {
+        return format!(
+            "{NOTE_PREFIX}The private scratch directory for this run's file tools is {}. Use this absolute path. File tools can write only here. The project and allowed directories are read-only. All tools must stay isolated. Requests for network or unsandboxed access, including reads, are refused without review. Files here are temporary. {WINDOWS_SHELL_SCRATCH}",
+            dir.display()
+        );
+    }
     let tmp = if cfg!(target_os = "macos") {
         "`/tmp` in the shell cannot be written"
     } else {
@@ -1134,6 +1155,61 @@ mod tests {
         assert!(live.exists() && run.exists() && dead.exists());
         scratch.sweep(&threads, false);
         assert!(live.exists() && !run.exists() && !dead.exists());
+    }
+
+    // Given the old Unix instructions saved on Windows, restoring keeps the
+    // original messages and appends the correct paths once before the next call.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_scratch_is_distinct_from_each_shell_job() {
+        let dir = PathBuf::from(r"C:\Users\example\AppData\Local\作業 資料\thread");
+        for dedicated in [false, true] {
+            let mut binding = RunScratch::new(dir.clone(), false);
+            binding.dedicated = dedicated;
+            let note = binding.note();
+            assert!(note.contains(dir.to_str().unwrap()));
+            assert!(note.contains("%EVORCH_SCRATCH%"));
+            assert!(note.contains("discarded when the job ends"));
+            assert!(!note.contains("$TMPDIR") && !note.contains("/tmp"));
+            assert_eq!(note.contains("share files between runs"), !dedicated);
+            assert_eq!(note.contains("refused without review"), dedicated);
+
+            let mut context = AgentContext::new(RunId::new(1), agents::Role::Worker);
+            context.push_system(&format!("{NOTE_PREFIX}$TMPDIR is {}.", dir.display()));
+            let original = context.messages.clone();
+            binding.attach(&mut context, true);
+            assert_eq!(context.messages, original);
+            assert_eq!(
+                binding.take_pending().unwrap(),
+                format!("[runtime temporary files] {note}")
+            );
+            assert!(binding.take_pending().is_none());
+            let mut current = AgentContext::new(RunId::new(2), agents::Role::Worker);
+            binding.attach(&mut current, false);
+            assert!(has_current_note(&current, &note));
+            binding.attach(&mut current, true);
+            assert!(binding.take_pending().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_paths_refer_to_the_file_scratch_directory() {
+        for (spec, field) in [
+            (crate::artifacts::render_spec("render_artifact"), "path"),
+            (
+                crate::image_generation::spec("generate_image"),
+                "output_path",
+            ),
+        ] {
+            let field_hint = spec.input_schema["properties"][field]["description"]
+                .as_str()
+                .unwrap();
+            for text in [field_hint, &spec.description] {
+                assert!(text.contains("the scratch directory"), "{text}");
+                assert!(!text.contains("$TMPDIR") && !text.contains("%EVORCH_SCRATCH%"));
+            }
+        }
     }
 
     // Given: new and restored contexts / When: attaching a scratch / Then: new runs get a

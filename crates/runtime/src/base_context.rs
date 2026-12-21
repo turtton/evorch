@@ -60,7 +60,7 @@ pub enum ContextSectionKind {
     /// The run's allowed directories at its start; never rewritten, even on restore.
     AllowedDirectories,
     Workspace,
-    /// Where `$TMPDIR` is; never rewritten on restore, unlike the workspace note.
+    /// Scratch locations for files and shell commands. Restore preserves this section.
     TemporaryFiles,
     /// Validated lessons appended to the first user message, not the system message.
     Memory,

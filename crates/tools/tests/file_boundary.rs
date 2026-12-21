@@ -257,6 +257,8 @@ async fn outside_and_read_only_targets_are_denied_with_both_remedies_and_no_cont
         assert!(reason.contains("allowed directory"), "{reason}");
     }
     assert!(outside.contains("outside the sandbox boundary"));
+    #[cfg(windows)]
+    assert!(outside.contains("scratch directory for file tools") && !outside.contains("$TMPDIR"));
     assert!(read_only.contains("read-only"));
     assert_eq!(
         std::fs::read_to_string(layout.readonly.join("shared.txt")).unwrap(),
@@ -728,6 +730,12 @@ fn file_tool_access_description_counts_allowed_directories_inside_the_boundary()
             "{}: {description}",
             tool.name()
         );
+        #[cfg(windows)]
+        {
+            assert!(description.contains("absolute scratch path"));
+            assert!(description.contains("%EVORCH_SCRATCH%"));
+            assert!(!description.contains("$TMPDIR") && !description.contains("Nix store"));
+        }
     }
 }
 
@@ -1105,6 +1113,21 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
         &owner,
     ));
     agent.snapshot().await.unwrap();
+    #[cfg(windows)]
+    {
+        let browser =
+            tools::tools::browser_tools(Arc::new(OnePage(Arc::clone(&agent))), Default::default());
+        let upload = browser
+            .iter()
+            .find(|tool| tool.name() == "browser_upload_file")
+            .unwrap();
+        assert!(
+            upload
+                .description()
+                .contains("scratch directory for file tools")
+        );
+        assert!(!upload.description().contains("$TMPDIR"));
+    }
     let browsing = |bounded: bool| {
         let executor = ToolExecutor::with_standard_tools_in(
             Arc::new(EventBus::new(64)),
@@ -1150,6 +1173,8 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
     assert!(!scratch.is_error, "{}", scratch.content);
     for reason in [&outside, &linked, &cargo_secret] {
         assert!(reason.contains("cannot be uploaded"), "{reason}");
+        #[cfg(windows)]
+        assert!(!reason.contains("$TMPDIR"), "{reason}");
     }
     assert!(
         linked.contains(&layout.outside.join("secret.txt").display().to_string()),
@@ -1882,6 +1907,8 @@ async fn a_confined_run_writes_only_in_its_scratch() {
     ];
     for (tool, args) in refused {
         let reason = denial(call(tool, args.clone()).await);
+        #[cfg(windows)]
+        assert!(!reason.contains("$TMPDIR"), "{reason}");
         assert!(
             !reason.contains("unsandboxed"),
             "{tool} {args}: no reviewed retry is offered: {reason}"
