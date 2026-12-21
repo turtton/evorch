@@ -157,7 +157,9 @@ pub struct ConvertBodiesFailure {
     pub run_id: Option<String>,
     /// A stable code: `mismatch`, `sqlite`, `io`, `refused`.
     pub reason: &'static str,
-    pub detail: String,
+    // Keep this immutable diagnostic compact. Windows PathBuf carries
+    // extra state and the full recovery error otherwise reaches 128 bytes.
+    pub detail: Box<str>,
     pub converted_runs: u64,
     /// The verified backup, once it exists.
     pub backup: Option<PathBuf>,
@@ -292,7 +294,7 @@ impl Progress {
             stage: self.stage,
             run_id: self.run_id,
             reason,
-            detail: message,
+            detail: message.into_boxed_str(),
             converted_runs: self.converted_runs,
             backup: self.backup,
             restore_required: self.mutated,
