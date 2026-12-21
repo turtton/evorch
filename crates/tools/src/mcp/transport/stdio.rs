@@ -335,12 +335,24 @@ impl Session {
         let Err(failure) = write else {
             return response.await.unwrap_or(Err(McpErrorKind::Transport));
         };
-        // A peer can read our request before the local flush completes. If
-        // cancellation already took the slot, stopping the writer races the
-        // cancellation reply, which only arrives after the child is reaped.
-        // A still-pending request has no such owner to wait for.
-        if self.pending().is_some() {
-            return Err(failure);
+        {
+            let mut slot = self.pending();
+            if let Some(request) = slot.as_ref() {
+                // A peer can read the whole request before our flush
+                // completes. Its exit can also precede a final buffered
+                // reply or framing error. Leave the slot with the reader
+                // until the supervisor has drained stdout.
+                if !request.context.issued || failure != McpErrorKind::Transport {
+                    if request.context.issued {
+                        self.stop.cancel();
+                    }
+                    slot.take();
+                    return Err(failure);
+                }
+                self.stop.cancel();
+            }
+            // An empty slot already has an owner. In particular, allow
+            // cancellation to finish its notification before stopping.
         }
         let reply = response.await.unwrap_or(Err(failure));
         // Even a valid response cannot make this writer safe for another
@@ -421,9 +433,6 @@ impl McpTransport for StdioTransport {
             () = session.owner_cancel.cancelled() => return Err(self.error(McpErrorKind::Cancelled)),
             lock = session.call.lock() => lock,
         };
-        if session.stop.is_cancelled() {
-            return Err(self.error(McpErrorKind::Unavailable));
-        }
         let legacy = request.method == "initialize"
             || (session.legacy.load(Ordering::Acquire) && request.method != "server/discover");
         session.legacy.store(legacy, Ordering::Release);
@@ -446,14 +455,22 @@ impl McpTransport for StdioTransport {
         let (reply, response) = oneshot::channel();
         let call = request.method == "tools/call";
         let probe = request.method == "server/discover";
-        *session.pending() = Some(Pending {
-            context: context.clone(),
-            call,
-            reply,
-            frames: Vec::new(),
-            bytes: 0,
-            count: 0,
-        });
+        {
+            // The supervisor sets stop before its final fail(). Never
+            // leave an exchange waiting in an already retired session.
+            let mut slot = session.pending();
+            if session.stop.is_cancelled() {
+                return Err(self.error(McpErrorKind::Unavailable));
+            }
+            *slot = Some(Pending {
+                context: context.clone(),
+                call,
+                reply,
+                frames: Vec::new(),
+                bytes: 0,
+                count: 0,
+            });
+        }
         let mut guard = ExchangeGuard {
             session: session.clone(),
             context: Some(context.clone()),
@@ -847,6 +864,19 @@ async fn drain_stderr(mut stderr: impl AsyncRead + Unpin) -> io::Result<()> {
     Ok(())
 }
 async fn read_stdout(
+    stdout: impl AsyncRead + Unpin,
+    session: &Session,
+) -> Result<(), McpErrorKind> {
+    let result = receive_frames(stdout, session).await;
+    // Preserve the actual framing failure even when process exit wins
+    // the supervisor's select. The final fail after drain is a fallback.
+    if let Err(kind @ (McpErrorKind::Protocol | McpErrorKind::LimitExceeded)) = result {
+        session.fail(kind);
+    }
+    result
+}
+
+async fn receive_frames(
     stdout: impl AsyncRead + Unpin,
     session: &Session,
 ) -> Result<(), McpErrorKind> {
