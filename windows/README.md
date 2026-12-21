@@ -390,7 +390,9 @@ for diagnosis and use a new output directory.
   Use `git ls-files` to list tracked names relative to the current directory,
   including paths deleted from the working tree. Run each command alone
   without pipes or a terminal. The same pinned worker handles these commands
-  without writing the index.
+  without writing the index. For `ls-files`, `branch --show-current` and
+  `rev-parse HEAD` only the working directory path and the complete `.git`
+  directories along it are staged. Unrelated build trees stay on the host.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
   Untracked directories appear once by default. Add `-uall` for individual

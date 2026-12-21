@@ -34,6 +34,25 @@ impl Fixture {
             check,
         )
     }
+    fn command(
+        &self,
+        cmd: &str,
+        cwd: &str,
+        limits: Limits,
+        check: Check<'_>,
+    ) -> io::Result<Project> {
+        use crate::appcontainer::{Invocation, token::Package};
+        let plan = Invocation::parse(cmd.into())?;
+        Project::for_package(
+            &self.parent,
+            &self.root,
+            self.id,
+            plan.layout(Path::new(cwd))?.unwrap(),
+            limits,
+            check,
+            Package::new()?,
+        )
+    }
     fn clean(&self) {
         assert_eq!(
             fs::read_dir(&self.parent).unwrap().count(),
@@ -259,25 +278,120 @@ fn scratch_cleanup_rejects_a_hard_link_to_an_existing_file() {
 }
 
 #[test]
+fn metadata_queries_check_each_repository_but_skip_unrelated_worktree_files() {
+    let f = Fixture::new();
+    let cwd = "sub folder/対象";
+    let sub = f.root.join(cwd);
+    fs::create_dir_all(sub.join(".git")).unwrap();
+    fs::create_dir(f.root.join(".git")).unwrap();
+    fs::create_dir(f.root.join("target")).unwrap();
+    fs::write(f.root.join(".git/HEAD"), b"outer").unwrap();
+    fs::write(sub.join(".git/HEAD"), b"here").unwrap();
+    File::create(f.root.join("target/output"))
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    fs::write(sub.join("other"), b"not part of this query").unwrap();
+    fs::hard_link(f.root.join("data"), f.root.join(".gitattributes")).unwrap();
+    // Five root names, two in each cwd component and one in each .git.
+    let limit = Limits {
+        entries: 11,
+        depth: 4,
+        bytes: 9,
+    };
+    for cmd in [
+        "git branch --show-current",
+        "git rev-parse HEAD",
+        "git ls-files",
+    ] {
+        let start = std::time::Instant::now();
+        let project = f.command(cmd, cwd, limit, &mut || Ok(())).unwrap();
+        eprintln!(
+            "{cmd}, eleven names and nine bytes in {:?}",
+            start.elapsed()
+        );
+        let view = project.stage.workspace.join("source");
+        assert_eq!(project.stage.cwd, view.join(cwd));
+        assert_eq!(fs::read(view.join(".git/HEAD")).unwrap(), b"outer");
+        assert_eq!(
+            fs::read(project.stage.cwd.join(".git/HEAD")).unwrap(),
+            b"here"
+        );
+        assert_eq!(fs::read_dir(&view).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(view.join("sub folder")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&project.stage.cwd).unwrap().count(), 1);
+        project.close().unwrap();
+        f.clean();
+    }
+    let cmd = "git ls-files";
+    for (command, selected, bounds) in [
+        (
+            cmd,
+            cwd,
+            Limits {
+                entries: 10,
+                ..limit
+            },
+        ),
+        (cmd, cwd, Limits { depth: 3, ..limit }),
+        (cmd, cwd, Limits { bytes: 8, ..limit }),
+        (cmd, "Sub folder/対象", Limits::default()),
+        (cmd, ".git", Limits::default()),
+        (cmd, "sub folder/日本語.txt", Limits::default()),
+        (cmd, "sub folder/missing", Limits::default()),
+        ("git status -s", cwd, Limits::default()),
+        ("git diff --cached", cwd, Limits::default()),
+        ("git diff HEAD", cwd, Limits::default()),
+    ] {
+        assert!(
+            f.command(command, selected, bounds, &mut || Ok(()))
+                .is_err(),
+            "{command} {selected}"
+        );
+        f.clean();
+    }
+
+    // Once the deepest HEAD is pinned, the parent has already been
+    // enumerated. A new marker must invalidate the second pass.
+    let marker = f.root.join("sub folder/.git");
+    let mut changed = false;
+    let result = f.command(cmd, cwd, Limits::default(), &mut || {
+        if !changed
+            && File::options()
+                .write(true)
+                .open(sub.join(".git/HEAD"))
+                .is_err()
+        {
+            assert!(fs::rename(sub.join(".git/HEAD"), sub.join("moved")).is_err());
+            fs::write(&marker, "gitdir: outside")?;
+            changed = true;
+        }
+        Ok(())
+    });
+    assert!(changed && result.is_err());
+    f.clean();
+    assert!(
+        f.command(cmd, cwd, Limits::default(), &mut || Ok(()))
+            .is_err()
+    );
+    f.clean();
+    fs::remove_file(marker).unwrap();
+    fs::hard_link(sub.join(".git/HEAD"), f.root.join("alias")).unwrap();
+    assert!(
+        f.command(cmd, cwd, Limits::default(), &mut || Ok(()))
+            .is_err()
+    );
+    f.clean();
+}
+
+#[test]
 fn scoped_search_pins_the_exact_cwd_and_limits_the_entire_walk() {
-    use crate::appcontainer::{Invocation, token::Package};
     let f = Fixture::new();
     let dir = f.root.join("sub folder").join("対象");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("input"), b"found").unwrap();
     fs::hard_link(f.root.join("data"), f.root.join("sibling")).unwrap();
-    let prepare = |cmd: &str, cwd: &str, limits: Limits, check: Check<'_>| {
-        let plan = Invocation::parse(cmd.into())?;
-        Project::for_package(
-            &f.parent,
-            &f.root,
-            f.id,
-            plan.layout(Path::new(cwd))?.unwrap(),
-            limits,
-            check,
-            Package::new()?,
-        )
-    };
+    let prepare = |cmd, cwd, limits, check: Check<'_>| f.command(cmd, cwd, limits, check);
     let cwd = "sub folder/対象";
     // Three names at root, two under sub folder, one under the selected cwd.
     let limits = Limits {

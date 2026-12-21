@@ -338,6 +338,9 @@ impl Invocation {
             nested: self.cargo_offline || self.requires_pipes() || self.uses_search(),
             scope: match &self.first.0 {
                 Kind::Search(..) if !cwd.as_os_str().is_empty() => Scope::Search(cwd),
+                Kind::Git(git::Operation::ListFiles | git::Operation::Head(_)) => {
+                    Scope::GitMetadata(cwd)
+                }
                 Kind::Git(git::Operation::Diff {
                     path: Some(path), ..
                 }) => {

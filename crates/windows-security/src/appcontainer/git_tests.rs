@@ -562,6 +562,8 @@ fn isolated_head_queries_find_the_nearest_repository_and_match_git() {
         let branch = "git branch --show-current";
         let commit = "git rev-parse HEAD";
         f.git(&["symbolic-ref", "HEAD", "refs/heads/topic/実験"]);
+        fs::write(f.workspace.join("outside"), b"not needed").unwrap();
+        fs::hard_link(f.workspace.join("outside"), f.workspace.join("other")).unwrap();
         assert_eq!(query(branch, true), f.git(&["branch", "--show-current"]));
         query(commit, false);
         f.git(&["commit", "--allow-empty", "-qm", "example"]);
@@ -622,6 +624,10 @@ fn isolated_git_shell_diff_and_list_match_nearest_repository_without_writes() {
     f.git(&["-C", "sub folder", "add", "untracked"]);
     assert_eq!(query("sub folder", "git ls-files"), b"untracked\n");
     assert!(query("sub folder", "git diff").is_empty());
+    fs::hard_link(path("root"), path("sub folder/alias")).unwrap();
+    assert_eq!(query("sub folder", "git ls-files"), b"untracked\n");
+    assert_eq!(query("", "git ls-files"), f.git(&["ls-files"]));
+    assert!(f.session("sub folder", None).is_err());
 }
 
 #[test]

@@ -6,6 +6,8 @@ use std::ffi::OsStr;
 pub(in crate::appcontainer) enum Scope<'a> {
     Full,
     Search(&'a Path),
+    /// Queries that need the repository and cwd but no worktree contents.
+    GitMetadata(&'a Path),
     /// Project-relative paths to the working directory and the filter.
     /// The nearest repository is resolved again inside the staged tree.
     Git {
@@ -56,7 +58,7 @@ impl Scope<'_> {
     ) -> io::Result<Vec<OsString>> {
         let listing = names(dir, *remaining, check)?;
         *remaining -= listing.len();
-        let (cwd, target) = match self {
+        let (cwd, attributes, target) = match self {
             Self::Full => return Ok(listing),
             Self::Search(path) => {
                 let name = first(path)?.ok_or_else(denied)?;
@@ -66,24 +68,21 @@ impl Scope<'_> {
                     Err(denied())
                 };
             }
-            Self::Git { cwd, target } => (cwd, target),
+            Self::Git { cwd, target } => (*cwd, Some(OsStr::new(".gitattributes")), first(target)?),
+            Self::GitMetadata(cwd) => (*cwd, None, None),
         };
         let mut selected = Vec::new();
         if let Some(name) = first(cwd)? {
-            if !exact(&listing, name) {
+            if !exact(&listing, name) || name.eq_ignore_ascii_case(".git") {
                 return Err(denied());
             }
             selected.push(name.to_owned());
         }
-        // Never prune a repository marker or attribute rule along the
-        // working directory and filter paths. Include their full contents.
-        for name in [
-            Some(OsStr::new(".git")),
-            Some(OsStr::new(".gitattributes")),
-            first(target)?,
-        ]
-        .into_iter()
-        .flatten()
+        // Keep all repository markers for nearest-ancestor discovery.
+        // A filtered diff also needs the worktree's attribute rules.
+        for name in [Some(OsStr::new(".git")), attributes, target]
+            .into_iter()
+            .flatten()
         {
             check()?;
             if optional(dir, &listing, name)? {
@@ -103,6 +102,15 @@ impl Scope<'_> {
                 tail if tail.as_os_str().is_empty() => Ok(Scope::Full),
                 tail => Ok(Scope::Search(tail)),
             },
+            Self::GitMetadata(cwd) => {
+                if name == ".git" {
+                    return Ok(Scope::Full);
+                }
+                // At the cwd still check for a nested repository marker.
+                Ok(Scope::GitMetadata(
+                    cwd.strip_prefix(part).map_err(|_| denied())?,
+                ))
+            }
             Self::Git { cwd, target } => {
                 if name == ".git" || name == ".gitattributes" || part == target {
                     return Ok(Scope::Full);

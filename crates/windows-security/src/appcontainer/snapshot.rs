@@ -348,7 +348,7 @@ impl Import<'_> {
             let tail = selected.and_then(|path| path.strip_prefix(&name).ok());
             let mut handle = relative::open_source(source, path)?;
             let meta = handle.metadata()?;
-            if matches!(scope, Scope::Search(_)) && !meta.is_dir() {
+            if matches!(scope, Scope::Search(_) | Scope::GitMetadata(_)) && !meta.is_dir() {
                 return Err(denied());
             }
             let modified = meta.modified()?;
@@ -469,7 +469,8 @@ fn verify(
         }
         let file = relative::open_source(dir, Path::new(name))?;
         let meta = file.metadata()?;
-        if identity(&file)? != identity(&item.handle)?
+        if meta.is_dir() != item.children.is_some()
+            || identity(&file)? != identity(&item.handle)?
             || meta.modified()? != item.modified
             || meta.len() != item.bytes
         {
