@@ -30,6 +30,27 @@ fn comments(content: &str) -> HashSet<String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args == ["--js-protocol-fixture"] {
+        // Exercise the host dispatcher directly. This process never runs JS.
+        let read = || {
+            let mut line = String::new();
+            let size = std::io::stdin().read_line(&mut line).unwrap();
+            (size > 0).then(|| serde_json::from_str::<serde_json::Value>(&line).unwrap())
+        };
+        let start = read().unwrap();
+        assert_eq!(start["type"], "run");
+        assert_eq!(start["code"], "return await tools.mcp__fixture__read({});");
+        println!(r#"{{"type":"tool_call","id":1,"name":"mcp__fixture__read","args":{{}}}}"#);
+        std::io::stdout().flush().unwrap();
+        if let Some(rejected) = read() {
+            assert_eq!(rejected["type"], "tool_result");
+            assert_eq!(rejected["id"], 1);
+            assert!(rejected["error"].is_string());
+            println!(r#"{{"type":"done","value":null}}"#);
+        }
+        return;
+    }
     // Test the reviewed operation using literal argv and an exclusively
     // created record. Never launch a shell or an installed GitHub CLI here.
     #[cfg(windows)]

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use event_bus::EventBus;
-use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
+#[cfg(unix)]
+use sandbox::DirectSandbox;
+use sandbox::{CommandSpec, Sandbox, SandboxError, WrappedCommand};
 use serde_json::{Value, json};
 use tools::tools::shell_escalation::{
     DENIAL_GUIDANCE, EscalationDecision, PinHost, PinnedDecision, PinnedEnv, PinnedLaunch,

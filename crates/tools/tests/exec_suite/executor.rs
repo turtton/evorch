@@ -6,6 +6,7 @@
 #[path = "../support/mcp_registry.rs"]
 mod mcp_registry;
 
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -26,10 +27,7 @@ fn setup_executor() -> (Arc<EventBus>, ToolExecutor, EventReceiver) {
     super::isolate_shell_state();
     let bus = Arc::new(EventBus::new(16));
     let receiver = bus.subscribe();
-    let executor = ToolExecutor::with_standard_tools(
-        Arc::clone(&bus),
-        Arc::new(DirectSandbox::new_unchecked()),
-    );
+    let executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), super::shell_sandbox());
     (bus, executor, receiver)
 }
 
@@ -67,6 +65,13 @@ async fn run_js_cannot_invoke_external_mcp() {
         }
     }
     let host = Arc::new(Host(std::sync::atomic::AtomicUsize::new(0)));
+    #[cfg(windows)]
+    let launcher = WorkerLauncher::injected(
+        Arc::new(DirectSandbox::new_unchecked()),
+        env!("CARGO_BIN_EXE_comment-checker-test-fixture").into(),
+        vec!["--js-protocol-fixture".into()],
+    );
+    #[cfg(unix)]
     let launcher = WorkerLauncher::injected(
         Arc::new(DirectSandbox::new_unchecked()),
         "sh".into(),
@@ -114,6 +119,7 @@ fn tool_event(event: &Event) -> &ToolEvent {
 ///
 /// 継承した `GIT_*` を取り除き、ユーザーの git 設定を読まないよう
 /// `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` を無効化する。
+#[cfg(unix)]
 fn run_git(dir: &Path, args: &[&str]) {
     let mut command = std::process::Command::new("git");
     // Hooks export repository-local Git variables; fixtures must never use that repository.
@@ -137,6 +143,7 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 /// コミットを含まない空の git リポジトリを作成する（フィクスチャ用）。
+#[cfg(unix)]
 fn init_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     run_git(dir.path(), &["init"]);
@@ -557,7 +564,15 @@ async fn executor_shell_nonzero_exit_flags_is_error_in_event() {
 // Given: 標準ツールを登録した実行器と各ツール用のフィクスチャ / When: 5 ツールそれぞれを最小引数で実行 / Then: すべて正常終了する
 #[tokio::test]
 async fn executor_with_standard_tools_registers_six() {
+    #[cfg(unix)]
     let (_bus, executor, _receiver) = setup_executor();
+    #[cfg(windows)]
+    let (repo, executor) = {
+        super::isolate_shell_state();
+        let repo = Arc::new(super::windows::Repository::new());
+        let executor = ToolExecutor::with_standard_tools(Arc::new(EventBus::new(16)), repo.clone());
+        (repo, executor)
+    };
 
     // read / grep 用のファイルと edit 用の書き込み先
     let dir = tempdir().expect("一時ディレクトリの作成に失敗");
@@ -568,10 +583,14 @@ async fn executor_with_standard_tools_registers_six() {
     let edit_target_path = edit_target.display().to_string();
 
     // git_diff 用の実リポジトリ（ステージ済み変更つき）
+    #[cfg(unix)]
     let repo = init_repo();
     let repo_file = repo.path().join("sample.txt");
     std::fs::write(&repo_file, "original\n").expect("テストファイルの書き込みに失敗");
+    #[cfg(unix)]
     run_git(repo.path(), &["add", "sample.txt"]);
+    #[cfg(windows)]
+    repo.stage();
     std::fs::write(&repo_file, "modified\n").expect("テストファイルの書き込みに失敗");
 
     let cases = [
@@ -590,7 +609,11 @@ async fn executor_with_standard_tools_registers_six() {
         ),
         (
             "shell",
-            serde_json::json!({ "command": "sh", "args": ["-c", "true"] }),
+            if cfg!(windows) {
+                serde_json::json!({"command": "exit 0"})
+            } else {
+                serde_json::json!({ "command": "sh", "args": ["-c", "true"] })
+            },
         ),
         (
             "git_diff",
@@ -603,6 +626,18 @@ async fn executor_with_standard_tools_registers_six() {
             .execute(&test_ctx("run-1"), name, "call-1", args)
             .await
             .unwrap_or_else(|error| panic!("{name} の実行に失敗しました: {error}"));
+        if name == "git_diff" {
+            assert!(
+                result.content.lines().any(|line| line == "-original"),
+                "{}",
+                result.content
+            );
+            assert!(
+                result.content.lines().any(|line| line == "+modified"),
+                "{}",
+                result.content
+            );
+        }
         assert!(
             !result.is_error,
             "{name} が異常終了しました: {}",
@@ -1069,7 +1104,8 @@ async fn executor_shell_environment_reaches_pipe_and_pty_commands() {
                 "shell",
                 "call-env",
                 serde_json::json!({
-                    "command": "printf 'offline=%s' \"$CARGO_NET_OFFLINE\"",
+                    "command": if cfg!(windows) { "[Console]::WriteLine(('offline=' + $env:CARGO_NET_OFFLINE))" }
+                        else { "printf 'offline=%s' \"$CARGO_NET_OFFLINE\"" },
                     "interactive": interactive,
                 }),
             )

@@ -39,15 +39,7 @@ pub(super) fn wrap(spec: CommandSpec, root: Option<&Path>) -> Result<WrappedComm
         {
             return Err(invalid());
         }
-        let mut wrapped = DirectSandbox::new_unchecked().wrap(spec)?;
-        let system = windows_security::system_directory().unwrap();
-        let windows = system.parent().unwrap().to_str().unwrap();
-        wrapped.env = vec![
-            ("SystemRoot".into(), windows.into()),
-            ("WINDIR".into(), windows.into()),
-            ("PATH".into(), system.to_str().unwrap().into()),
-        ];
-        return Ok(wrapped);
+        return super::super::windows::PowerShell.wrap(spec);
     };
     let sha = "a".repeat(40);
     let full = format!("gh pr merge 123 --repo owner/repo --squash --match-head-commit {sha}");

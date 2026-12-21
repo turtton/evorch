@@ -98,7 +98,7 @@ jobs:
       - if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn --test shell_handle_dir | Tee-Object -Variable cases
+          cargo test --locked --no-fail-fast -p tools -p mock-openai --test windows_shell --test responses_prompt_cache --test mcp_stdio --test mcp_approval --test mcp_suite --test file_tools_suite --test file_boundary --test host_environment --test owned_spawn --test shell_handle_dir --test exec_suite | Tee-Object -Variable cases
           if ($LASTEXITCODE) { throw 'Tool integration tests failed' }
           foreach ($case in @(
             'write_creates_then_replaces_entire_file_byte_exactly',
@@ -112,22 +112,17 @@ jobs:
             'a_git_diff_child_is_in_the_ledger_until_the_ledger_stops_and_reaps_it',
             'a_closed_fence_starts_no_lsp_server',
             'a_comment_checker_and_its_supervisor_are_owned_by_the_ledger',
+            'approved_merge_reaches_review_and_runs_only_in_the_selected_sandbox',
+            'denied_merge_is_reviewed_without_spawning_gh',
+            'stdin_review_sees_the_directory_the_start_really_used',
+            'executor_with_standard_tools_registers_six',
+            'run_js_cannot_invoke_external_mcp',
+            'pty_uses_default_cwd_when_argument_is_absent',
+            'executor_shell_environment_reaches_pipe_and_pty_commands',
             'grep_skips_windows_junctions',
             'grep_refuses_multiply_linked_files_by_name_and_in_a_walk'
           )) {
             if (!($cases -match "$case .* ok")) { throw "Missing tool integration test $case" }
-          }
-      - name: Check shell approvals with local test programs
-        shell: pwsh
-        run: |
-          cargo test --locked -p tools --test exec_suite -- "shell_escalation::" | Tee-Object -Variable cases
-          if ($LASTEXITCODE) { throw 'Shell escalation tests failed' }
-          foreach ($case in @(
-            'approved_merge_reaches_review_and_runs_only_in_the_selected_sandbox',
-            'denied_merge_is_reviewed_without_spawning_gh',
-            'stdin_review_sees_the_directory_the_start_really_used'
-          )) {
-            if (!($cases -match "$case .* ok")) { throw "Missing approval test $case" }
           }
       - name: Test shell completion, waits and portable output handling
         shell: pwsh

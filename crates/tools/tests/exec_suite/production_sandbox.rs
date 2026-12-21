@@ -90,8 +90,11 @@ async fn assert_shell_listing(command: &'static str) {
             .expect("bwrap execution environment required"),
         command,
     };
-    let executor =
-        ToolExecutor::with_standard_tools(Arc::new(EventBus::new(16)), Arc::new(sandbox));
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(16)),
+        Arc::new(sandbox),
+        Some(workspace.path().to_owned()),
+    );
 
     // When: the reported command is dispatched by name through the standard executor.
     let result = executor

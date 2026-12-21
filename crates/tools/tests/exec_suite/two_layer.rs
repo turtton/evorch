@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use event_bus::{EventBus, EventKind, ToolEvent};
 use sandbox::{
-    ApprovalGate, ApprovalMode, ApprovalPolicy, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox,
-    SandboxConfig, SandboxError, WrappedCommand,
+    ApprovalGate, ApprovalMode, ApprovalPolicy, CommandSpec, Sandbox, SandboxError, WrappedCommand,
 };
+#[cfg(unix)]
+use sandbox::{BwrapSandbox, SandboxConfig};
 use tools::{ToolExecutionContext, ToolExecutor};
 
 #[derive(Clone)]
@@ -21,7 +22,7 @@ impl Sandbox for RecordingSandbox {
             .lock()
             .expect("記録ロックを取得できるはずです")
             .push(spec.clone());
-        DirectSandbox::new_unchecked().wrap(spec)
+        super::shell_sandbox().wrap(spec)
     }
 }
 
@@ -44,6 +45,7 @@ fn set_approval(executor: &mut ToolExecutor, bus: Arc<EventBus>) -> tokio::task:
     })
 }
 
+#[cfg(unix)]
 fn workspace_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("tools-bwrap-")
@@ -80,11 +82,32 @@ async fn approved_execution_still_routes_through_sandbox() {
 
     let recorded = specs.lock().expect("記録ロックを取得できるはずです");
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].program, "sh");
-    assert_eq!(recorded[0].args, ["-c", "echo ok"]);
+    #[cfg(unix)]
+    {
+        assert_eq!(recorded[0].program, "sh");
+        assert_eq!(recorded[0].args, ["-c", "echo ok"]);
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            std::path::Path::new(&recorded[0].program),
+            windows_security::system_powershell().unwrap()
+        );
+        assert_eq!(
+            recorded[0].args,
+            [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "echo ok"
+            ]
+        );
+    }
 }
 
 // Given: 一時ワークスペースを bind した bwrap / When: 外側と内側へ書き込み / Then: 外側は失敗しホストに現れず内側だけ成功する
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "bwrap 実行環境が必要"]
 async fn approved_bwrap_write_is_confined_to_workspace() {
@@ -152,6 +175,7 @@ async fn approved_bwrap_write_is_confined_to_workspace() {
 }
 
 // Given: bwrap と対話 Shell / When: 承認後に PTY で echo を実行 / Then: 隔離内で正常終了して出力を返す
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "bwrap 実行環境が必要"]
 async fn interactive_shell_runs_inside_bwrap() {

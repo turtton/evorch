@@ -1,8 +1,5 @@
 //! shell ツールが子プロセスへ追加の環境変数を渡すことの統合テスト。
 
-use std::sync::Arc;
-
-use sandbox::DirectSandbox;
 use serde_json::json;
 use tools::{Shell, Tool};
 
@@ -11,13 +8,14 @@ use tools::{Shell, Tool};
 async fn with_env_forwards_extra_env_to_child() {
     super::isolate_shell_state();
     let shell = Shell::with_env(
-        Arc::new(DirectSandbox::new_unchecked()),
+        super::shell_sandbox(),
         vec![("SHELL_ENV_PROBE".to_string(), "forwarded".to_string())],
     );
 
     let result = shell
         .execute(json!({
-            "command": "printf %s \"$SHELL_ENV_PROBE\""
+            "command": if cfg!(windows) { "[Console]::Write($env:SHELL_ENV_PROBE)" }
+                else { "printf %s \"$SHELL_ENV_PROBE\"" }
         }))
         .await
         .expect("実行に成功するはずです");
