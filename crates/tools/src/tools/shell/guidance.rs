@@ -25,13 +25,13 @@ pub(in crate::tools) const SEARCH: &str = concat!(
     "Add --name-only or --name-status for diff lists. During conflicts use these lists without HEAD. ",
     "In sparse checkouts select a collapsed directory as a whole for cached or HEAD diffs. For blobless clones use git diff --cached --name-status. Cached name lists accept --ignore-submodules=all for paired pointers. Git reads never fetch missing objects. ",
     "Limit a diff to one literal relative path as in git diff -- src/main.rs. ",
-    "Use git status --short for changes and merge conflicts. Add -uall for individual untracked files. ",
+    "Try git status -sb for branch and local origin tracking. If unsupported, use git status --short for changes and merge conflicts. Add -uall for individual untracked files. ",
     "For additions with deletions add --no-renames to status or diff before revisions and paths. Git takes no other options or terminal. Pipe Git output only to rg, findstr or sort filters, as in git ls-files | rg src - | sort. Never pipe Git to a registered tool. ",
     "Search with bundled rg -n PATTERN, rg --files -g *.rs or fd -e rs. Set cwd to limit the subtree, or stage exact paths with rg -n PATTERN src tests or fd -e rs . src. ",
     "rg honors local ignore files unless given --no-ignore. fd ignores them. Use separate flags and literal relative paths. Filter with a dash as in fd -e rs | rg tests -. ",
-    r#"Pass literal arguments via argv ["./tool.exe","a&b"]. With compatible tools registered locally, try argv ["@lua","script.lua"] alone or in pipelines. "#,
-    r#"Examples include argv ["@lua","script.lua"] | findstr /i total | sort and argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort. "#,
-    r#"Registered tools can follow filters or builtins as in type data.json | argv ["@jq",".name"]. They share a read-only project and writable scratch, cannot launch children and cannot mix with project programs. "#,
+    r#"Pass literal arguments via argv ["./tool.exe","a&b"]. With the desktop package aliases installed, try argv ["@lua","script.lua"] | findstr /i total | sort or "#,
+    r#"argv ["@coreutils","cat","rows.csv"] | argv ["@coreutils","cut","-d,","-f1"]. "#,
+    r#"Registered tools can follow filters or builtins as in type rows.csv | argv ["@coreutils","wc","-l"]. They share a read-only project and writable scratch, cannot launch children and cannot mix with project programs. "#,
     "A leading search limits available files. Up to four stages total.",
 );
 

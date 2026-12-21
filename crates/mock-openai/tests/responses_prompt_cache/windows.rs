@@ -275,20 +275,24 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("git ls-files --unmerged"));
         assert!(description(name).contains("git ls-files | rg src - | sort"));
         assert!(description(name).contains("Never pipe Git to a registered tool"));
-        assert!(description(name).contains("git status --short for changes and merge conflicts"));
+        assert!(description(name).contains("git status -sb for branch and local origin tracking"));
+        assert!(
+            description(name)
+                .contains("If unsupported, use git status --short for changes and merge conflicts")
+        );
         assert!(description(name).contains("git show :2:./main.rs"));
         assert!(description(name).contains("git log -5 --oneline"));
         assert!(description(name).contains(r#"argv ["./tool.exe","a&b"]"#));
-        assert!(description(name).contains("With compatible tools registered locally"));
+        assert!(description(name).contains("With the desktop package aliases installed"));
+        assert!(!description(name).contains("@jq"));
         assert!(!description(name).contains("@python"));
         assert!(
             description(name).contains(r#"argv ["@lua","script.lua"] | findstr /i total | sort"#)
         );
-        assert!(
-            description(name)
-                .contains(r#"argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort"#)
-        );
-        assert!(description(name).contains(r#"type data.json | argv ["@jq",".name"]"#));
+        assert!(description(name).contains(
+            r#"argv ["@coreutils","cat","rows.csv"] | argv ["@coreutils","cut","-d,","-f1"]"#
+        ));
+        assert!(description(name).contains(r#"type rows.csv | argv ["@coreutils","wc","-l"]"#));
         assert!(description(name).contains("git branch --show-current"));
         assert!(description(name).contains("git rev-parse HEAD"));
         assert!(description(name).contains("git diff -- src/main.rs"));
