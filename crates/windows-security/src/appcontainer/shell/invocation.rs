@@ -534,6 +534,12 @@ impl Command {
             let operation = match split_name(text) {
                 ("diff", args) => git::Operation::diff(&literal_arguments(args)?)?,
                 ("ls-files", "") => git::Operation::ListFiles,
+                ("rev-parse" | "branch", _) => git::Operation::Head(
+                    crate::git_head::Query::parse(text).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput,
+                            "use git rev-parse HEAD or git branch --show-current")
+                    })?,
+                ),
                 _ => git::Operation::Status(crate::git_status::Options::parse(text).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput,
                         "run git diff, git ls-files or git status --short as a standalone command")
@@ -735,6 +741,9 @@ mod tests {
             r#"git diff --staged --no-renames -- "sub folder/例.txt""#,
             r"git diff --no-renames --cached -- src\lib.rs",
             "git ls-files",
+            "git rev-parse HEAD",
+            "git branch --show-current",
+            "Git.exe  rev-parse\t HEAD ",
             "git status --short --untracked-files=all",
             "git status -s",
             "git status --porcelain",
@@ -750,6 +759,16 @@ mod tests {
             "git status --porcelain=v1 --untracked-files=all -z",
             "git status --short --untracked-files=all | sort",
             "git status --short --untracked-files=all && echo unsafe",
+            "git rev-parse",
+            "git rev-parse HEAD~1",
+            "git rev-parse --verify HEAD",
+            "git rev-parse --abbrev-ref HEAD",
+            "git rev-parse HEAD | sort",
+            "git rev-parse HEAD && echo error",
+            "git branch -d main",
+            "git branch --show-current main",
+            "git branch --show-current >file",
+            "echo x | git branch --show-current",
             "git diff --cached HEAD",
             "git diff HEAD --staged",
             "git diff HEAD --no-renames",

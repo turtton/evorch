@@ -3,6 +3,7 @@
 //! configuration fingerprint come from the host, not from a ref in this copy.
 mod files;
 mod refs;
+pub(super) use refs::query_head;
 pub(super) mod staged;
 pub(super) mod status;
 mod tree;

@@ -1,6 +1,7 @@
 //! The prepared origin uses the files backend. Loose refs take precedence
 //! over packed values. Never resolve symbolic refs or follow an alternate.
 use super::*;
+use crate::git_head::Query as HeadQuery;
 use crate::measurement::{MAX_REFS, check_ref, oid};
 
 type Refs = BTreeMap<String, String>;
@@ -97,15 +98,80 @@ pub(super) fn collect(origin: &Path, hash: Kind, budget: &mut Budget) -> io::Res
     Ok(refs)
 }
 
-/// Resolve only HEAD. Do not walk remote refs, use the reflog, or ask
-/// Git to fetch a missing object. An empty result is an unborn branch.
+struct Tip {
+    id: ObjectId,
+    tree: ObjectId,
+}
+
+struct Head {
+    branch: Option<String>,
+    tip: Option<Tip>,
+}
+
+// These commands read the same local ref and verified object as status,
+// but never need to parse the index or flatten the tree.
+pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::Result<Vec<u8>> {
+    let git = root.join(".git");
+    let hash = repository::validate(&git, true)?.format;
+    let store = objects(&git, hash)?;
+    let head = resolve(
+        &git,
+        &store,
+        hash,
+        &mut Budget(512 << 20),
+        query == HeadQuery::Commit,
+    )?;
+    let mut output = Vec::new();
+    match query {
+        HeadQuery::Commit => writeln!(output, "{}", head.tip.ok_or_else(unsupported)?.id)?,
+        HeadQuery::Branch => {
+            if let Some(branch) = head.branch {
+                writeln!(output, "{branch}")?;
+            }
+        }
+    }
+    Ok(output)
+}
+
 pub(super) fn head_tree(
     git: &Path,
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
 ) -> io::Result<Option<ObjectId>> {
+    Ok(resolve(git, store, hash, budget, false)?
+        .tip
+        .map(|t| t.tree))
+}
+
+/// Resolve only HEAD. Do not walk remote refs, use the reflog, or ask
+/// Git to fetch a missing object. A missing branch ref is unborn. A
+/// missing commit object is an error, even for a branch-name request.
+fn resolve(
+    git: &Path,
+    store: &gix_odb::Handle,
+    hash: Kind,
+    budget: &mut Budget,
+    require_unambiguous: bool,
+) -> io::Result<Head> {
     let packed = packed(git, hash)?;
+    if require_unambiguous {
+        // Git also tries each of these spellings for a revision token.
+        // Refuse ambiguous input instead of silently ignoring a warning.
+        for name in [
+            "refs/HEAD",
+            "refs/tags/HEAD",
+            "refs/heads/HEAD",
+            "refs/remotes/HEAD",
+            "refs/remotes/HEAD/HEAD",
+        ] {
+            if packed.keys().any(|key| key.eq_ignore_ascii_case(name))
+                || git.join(name).try_exists()?
+            {
+                return Err(unsupported());
+            }
+        }
+    }
     if git.join("refs/replace").try_exists()?
         || packed.keys().any(|name| name.starts_with("refs/replace/"))
     {
@@ -119,9 +185,15 @@ pub(super) fn head_tree(
         String::from_utf8(data).map_err(|_| unsupported())
     };
     let head = line(&git.join("HEAD"))?;
+    let mut branch = None;
     let value = if let Some(name) = head.strip_prefix("ref: ") {
         check_ref(name)?;
-        if !name.starts_with("refs/heads/") || name.split('/').count() > MAX_DEPTH {
+        branch = Some(
+            name.strip_prefix("refs/heads/")
+                .ok_or_else(unsupported)?
+                .to_owned(),
+        );
+        if name.split('/').count() > MAX_DEPTH {
             return Err(unsupported());
         }
         let mut names = index::Names::default();
@@ -158,7 +230,7 @@ pub(super) fn head_tree(
         } else if let Some(id) = packed.get(name) {
             id.clone()
         } else {
-            return Ok(None);
+            return Ok(Head { branch, tip: None });
         }
     } else {
         head
@@ -177,5 +249,11 @@ pub(super) fn head_tree(
         return Err(unsupported());
     }
     let commit = gix_object::CommitRef::from_bytes(object.data, hash).map_err(|_| unsupported())?;
-    Ok(Some(commit.tree()))
+    Ok(Head {
+        branch,
+        tip: Some(Tip {
+            id,
+            tree: commit.tree(),
+        }),
+    })
 }

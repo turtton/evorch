@@ -221,6 +221,14 @@ pub fn run() -> io::Result<()> {
             .lock()
             .write_all(&measure::run(&root, baseline)?);
     }
+    if let Some(query) = first.to_str().and_then(crate::git_head::Query::parse) {
+        let root = PathBuf::from(args.next().ok_or_else(unsupported)?);
+        if !root.is_absolute() || args.next().is_some() {
+            return Err(unsupported());
+        }
+        let output = measure::query_head(&root, query)?;
+        return io::stdout().lock().write_all(&output);
+    }
     let source = Source::from_marker(&first);
     let list = first == "--list-files";
     let status = first.to_str().and_then(crate::git_status::Options::parse);

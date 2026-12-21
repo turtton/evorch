@@ -33,6 +33,8 @@ pub(super) async fn selected_subtree_only(project: &Path, ledger: &SpawnLedger) 
             "git diff -- input",
             "git diff --cached --no-renames -- input",
             "git ls-files",
+            "git rev-parse HEAD",
+            "git branch --show-current",
             "git status --short --untracked-files=all",
         ] {
             let attempt = json!({"command":command, "cwd":cwd});

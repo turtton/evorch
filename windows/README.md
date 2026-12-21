@@ -369,6 +369,11 @@ for diagnosis and use a new output directory.
   Quoted or escaped patterns, macros and other attributes are refused. The worker assumes
   Git for Windows line endings unless the repository sets `core.autocrlf`.
   Each object or working file and the entire patch must fit in 16 MiB.
+* Use `git branch --show-current` to get the local branch name, even
+  before the first commit. It prints nothing for a detached HEAD.
+  Use `git rev-parse HEAD` for the full commit ID. It requires a verified
+  local commit and refuses ambiguous HEAD names. Neither query takes a
+  revision, a file path or other options.
 * Run `git diff` for unstaged changes in the nearest project repository.
   Use `git diff --cached` (or `--staged`) to compare HEAD with the index.
   Until the first commit this shows staged additions. After the first commit,

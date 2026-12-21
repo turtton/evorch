@@ -551,6 +551,40 @@ fn isolated_diff_matches_git_for_auto_text_and_overlapping_root_rules() {
 }
 
 #[test]
+fn isolated_head_queries_find_the_nearest_repository_and_match_git() {
+    if !requested() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::with_format(format);
+        let query =
+            |cmd: &str, ok| f.execute("sub folder", Invocation::parse(cmd.into()).unwrap(), ok);
+        let branch = "git branch --show-current";
+        let commit = "git rev-parse HEAD";
+        f.git(&["symbolic-ref", "HEAD", "refs/heads/topic/実験"]);
+        assert_eq!(query(branch, true), f.git(&["branch", "--show-current"]));
+        query(commit, false);
+        f.git(&["commit", "--allow-empty", "-qm", "example"]);
+        f.git(&["pack-refs", "--all"]);
+        let id = f.git(&["rev-parse", "HEAD"]);
+        assert_eq!(query(commit, true), id);
+        assert_eq!(query(branch, true), f.git(&["branch", "--show-current"]));
+        fs::write(f.workspace.join(".git/HEAD"), &id).unwrap();
+        assert_eq!(query(commit, true), id);
+        assert!(query(branch, true).is_empty());
+        f.git(&[
+            "-C",
+            "sub folder",
+            "init",
+            "--template=",
+            "--initial-branch=inside",
+        ]);
+        assert_eq!(query(branch, true), b"inside\n");
+        query(commit, false);
+    }
+}
+
+#[test]
 fn isolated_git_shell_diff_and_list_match_nearest_repository_without_writes() {
     if !requested() {
         return;

@@ -65,6 +65,92 @@ fn git_bytes(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn head_queries_share_the_checked_commit_without_reading_index_or_tree() {
+    use crate::git_head::Query::{Branch, Commit};
+
+    for format in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run = |args: &[&str]| git_bytes(root, args, &[]);
+        let check = || {
+            assert_eq!(
+                query_head(root, Commit).unwrap(),
+                run(&["rev-parse", "HEAD"])
+            );
+            assert_eq!(
+                query_head(root, Branch).unwrap(),
+                run(&["branch", "--show-current"])
+            );
+        };
+        run(&[
+            "init",
+            "--template=",
+            "--initial-branch=team/日本語",
+            &format!("--object-format={format}"),
+        ]);
+        run(&["config", "core.filemode", "false"]);
+        assert_eq!(
+            query_head(root, Branch).unwrap(),
+            run(&["branch", "--show-current"])
+        );
+        assert!(query_head(root, Commit).is_err());
+        run(&["commit", "--allow-empty", "-qm", "first"]);
+        check();
+        run(&["pack-refs", "--all"]);
+        check();
+        run(&["commit", "--allow-empty", "-qm", "loose over packed"]);
+        check();
+        let head = run(&["rev-parse", "HEAD"]);
+        let dir = root.join(".git");
+        fs::write(dir.join("HEAD"), &head).unwrap();
+        check();
+        fs::write(dir.join("index"), b"unusable index").unwrap();
+        assert_eq!(query_head(root, Commit).unwrap(), head);
+        assert_eq!(query_head(root, Branch).unwrap(), b"");
+        for name in [
+            "refs/HEAD",
+            "refs/tags/HEAD",
+            "refs/heads/HEAD",
+            "refs/remotes/HEAD",
+            "refs/remotes/HEAD/HEAD",
+        ] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &head).unwrap();
+            assert!(query_head(root, Commit).is_err(), "{name}");
+            fs::remove_file(path).unwrap();
+            if name.ends_with("/HEAD/HEAD") {
+                fs::remove_dir(dir.join("refs/remotes/HEAD")).unwrap();
+            }
+            let mut entry = head[..head.len() - 1].to_vec();
+            writeln!(entry, " {name}").unwrap();
+            fs::write(dir.join("packed-refs"), entry).unwrap();
+            assert!(query_head(root, Commit).is_err(), "packed {name}");
+            fs::remove_file(dir.join("packed-refs")).unwrap();
+            assert_eq!(query_head(root, Commit).unwrap(), head);
+        }
+        let broken = || {
+            assert!(query_head(root, Commit).is_err());
+            assert!(query_head(root, Branch).is_err());
+        };
+        fs::create_dir(dir.join("refs/replace")).unwrap();
+        broken();
+        fs::remove_dir(dir.join("refs/replace")).unwrap();
+        let branch = dir.join("refs/heads/team/日本語");
+        fs::write(dir.join("HEAD"), "ref: refs/heads/team/日本語\n").unwrap();
+        fs::write(&branch, "ref: refs/heads/other\n").unwrap();
+        broken();
+        let id = "f".repeat(head.len() - 1);
+        fs::write(&branch, &id).unwrap();
+        broken();
+        let objects = dir.join("objects").join(&id[..2]);
+        fs::create_dir_all(&objects).unwrap();
+        fs::write(objects.join(&id[2..]), b"corrupt commit").unwrap();
+        broken();
+    }
+}
+
+#[test]
 fn reversible_measurement_matches_git_for_both_object_formats() {
     for format in ["sha1", "sha256"] {
         let tmp = tempfile::tempdir().unwrap();

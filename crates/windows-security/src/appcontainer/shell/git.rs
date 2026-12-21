@@ -11,6 +11,7 @@ pub(super) enum Operation {
         path: Option<String>,
     },
     ListFiles,
+    Head(crate::git_head::Query),
     Status(crate::git_status::Options),
     Measure(crate::measurement::Baseline),
 }
@@ -73,6 +74,11 @@ impl Operation {
                 if let Some(marker) = source.marker() {
                     args.insert(0, marker.into());
                 }
+                Ok(args)
+            }
+            Self::Head(query) => {
+                let mut args = repository::prepare(stage, None)?;
+                args.insert(0, query.marker().into());
                 Ok(args)
             }
             Self::ListFiles => {
