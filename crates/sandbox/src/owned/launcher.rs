@@ -139,6 +139,55 @@ pub(crate) fn prepare_in(
     command: &mut OwnedCommand,
     fault: Fault,
 ) -> io::Result<(Command, Pending)> {
+    prepare_raw(installation, fault, |program, leading| {
+        command.raw_through(program, leading)
+    })
+}
+
+/// The command that starts the PTY job `command` through the launcher on the
+/// pseudo-terminal device `terminal`: its standard streams are the terminal,
+/// and the launcher, which leads the new session, takes the terminal as the
+/// session's controlling terminal before it is executed. The target, which
+/// the launcher starts in the same session and group, inherits it.
+///
+/// # Errors
+/// As [`prepare`], or the terminal cannot be duplicated.
+pub(crate) fn prepare_pty(
+    command: &OwnedCommand,
+    terminal: &std::fs::File,
+) -> io::Result<(Command, Pending)> {
+    prepare_pty_with(command, terminal, Fault::None)
+}
+
+pub(crate) fn prepare_pty_with(
+    command: &OwnedCommand,
+    terminal: &std::fs::File,
+    fault: Fault,
+) -> io::Result<(Command, Pending)> {
+    let (mut raw, pending) = prepare_raw(installation()?, fault, |program, leading| {
+        command.pty_through(program, leading, terminal)
+    })?;
+    // SAFETY: one async-signal-safe call in the forked child, after the launch
+    // policy's `setsid` (hooks run in order) and after the standard streams
+    // were set to the terminal.
+    unsafe {
+        raw.pre_exec(|| {
+            if libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((raw, pending))
+}
+
+/// The launcher's command, as `build` makes it from the launcher's path and
+/// its leading arguments, under the launch policy, with the control channel.
+fn prepare_raw(
+    installation: &Installation,
+    fault: Fault,
+    build: impl FnOnce(&Path, &[&OsStr]) -> io::Result<Command>,
+) -> io::Result<(Command, Pending)> {
     let (owner, launcher) = UnixStream::pair()?;
     // Above the standard streams, which the child's stdio setup replaces.
     // Close-on-exec, so no other child keeps it; only this launch's child
@@ -146,7 +195,7 @@ pub(crate) fn prepare_in(
     let launcher = dup_above_standard_streams(&launcher)?;
     let control = launcher.as_raw_fd();
     let control_argument = control.to_string();
-    let mut raw = command.raw_through(
+    let mut raw = build(
         &installation.executable()?,
         &[
             OsStr::new(fault.argument().to_str().expect("ASCII")),

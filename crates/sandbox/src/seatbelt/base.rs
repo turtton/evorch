@@ -59,4 +59,12 @@ pub(super) const BEFORE_REGIONS: &str = concat!(
 pub(super) const AFTER_REGIONS: &str = concat!(
     "(allow file-read* file-write-data (literal \"/dev/null\") (literal \"/dev/zero\"))\n",
     "(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
+    // Terminal (ADR 0052, profile item 8). A PTY job opens its controlling
+    // terminal through `/dev/tty`; a job without one gets `ENXIO` from the
+    // kernel, not from this rule.
+    "(allow file-read* file-write-data file-ioctl (literal \"/dev/tty\"))\n",
+    // The job-control ioctls (`TIOCSPGRP` and friends) on the terminal the job
+    // inherited. This grants no open: another terminal stays unreadable and
+    // unwritable, and an ioctl needs a descriptor that only an open gives.
+    "(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n",
 );

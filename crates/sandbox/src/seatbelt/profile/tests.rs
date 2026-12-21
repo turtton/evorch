@@ -505,14 +505,20 @@ fn a_launch_profile_adds_only_the_reviewed_base_rules_around_the_regions() {
                 .split([' ', '\n', ')'])
                 .take_while(|word| !word.is_empty() && !word.starts_with('('))
                 .collect();
+            let targets = rule.trim_end();
             for operation in &operations {
                 if *operation == "file-write-data" {
-                    let targets: Vec<&str> = rule.matches("(literal \"").collect();
                     assert!(
-                        rule.trim_end()
-                            .ends_with("(literal \"/dev/null\") (literal \"/dev/zero\"))")
-                            && targets.len() == 2,
-                        "a write beyond the null devices: {rule}"
+                        targets.ends_with("(literal \"/dev/null\") (literal \"/dev/zero\"))")
+                            && rule.matches("(literal \"").count() == 2
+                            || targets.ends_with(" (literal \"/dev/tty\"))"),
+                        "a write beyond the null devices and /dev/tty: {rule}"
+                    );
+                } else if *operation == "file-ioctl" {
+                    assert!(
+                        targets.ends_with(" (literal \"/dev/tty\"))")
+                            || targets == "file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))",
+                        "an ioctl beyond the terminals: {rule}"
                     );
                 } else {
                     assert!(

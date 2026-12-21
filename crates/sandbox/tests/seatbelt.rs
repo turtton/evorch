@@ -12,7 +12,7 @@
 
 use std::{
     fs,
-    io::{BufRead as _, BufReader, Read as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -918,5 +918,128 @@ fn a_boundary_that_can_write_the_launcher_is_refused() {
             assert!(detail.contains("launcher"), "{detail}");
         }
         other => panic!("a boundary that can write the launcher was not refused: {other:?}"),
+    }
+}
+
+fn pty_size(rows: u16, cols: u16) -> portable_pty::PtySize {
+    portable_pty::PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+// Given: an interactive shell in a sandboxed PTY job, and a second terminal that the owner opened
+// (the positive control: it can be opened outside the sandbox) / When: the owner types commands,
+// resizes the terminal between two size queries, and lets the shell exit / Then: the shell runs on
+// its terminal with job control, writes to its controlling terminal through `/dev/tty`, sets the
+// terminal modes, sees the resize, cannot open the other terminal, and its exit code reaches the
+// owner.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn an_interactive_sandboxed_session_runs_resizes_and_cannot_open_another_terminal() {
+    let fixture = Fixture::new();
+    let sandbox = detect(fixture.boundary(&fixture.dir("w")));
+    let other = portable_pty::native_pty_system()
+        .openpty(pty_size(24, 80))
+        .unwrap();
+    let other_device = other.master.tty_name().unwrap();
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&other_device)
+        .expect("the other terminal opens outside the sandbox");
+    let command = sandbox
+        .wrap(CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-i".to_owned()],
+            cwd: None,
+            extra_env: vec![("PS1".to_owned(), "prompt-ready\n$ ".to_owned())],
+        })
+        .unwrap()
+        .to_owned_pty_command();
+    let ledger = sandbox::SpawnLedger::new();
+    let (mut child, master) = ledger
+        .admit()
+        .unwrap()
+        .spawn_owned_pty(
+            sandbox::ChildKind::ShellJob,
+            None,
+            &command,
+            pty_size(24, 80),
+        )
+        .unwrap();
+    let (lines, received) = std::sync::mpsc::channel();
+    let mut reader = BufReader::new(master.try_clone_reader().unwrap());
+    let reading = std::thread::spawn(move || {
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let _ = lines.send(line.trim_end_matches(['\r', '\n']).to_owned());
+            line.clear();
+        }
+    });
+    // Each marker is split in the typed command, so the terminal's echo of the
+    // command never equals the output line.
+    let until = |expected: &str| {
+        let mut seen = Vec::new();
+        loop {
+            let line = received
+                .recv()
+                .unwrap_or_else(|_| panic!("the session ended before {expected:?}: {seen:?}"));
+            if line == expected {
+                return seen;
+            }
+            seen.push(line);
+        }
+    };
+    let mut writer = master.take_writer().unwrap();
+    let mut type_line = |line: &str| {
+        writer.write_all(line.as_bytes()).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+    };
+    type_line(r#"test -t 0 && test -t 1 && echo "on-""terminal""#);
+    let startup = until("on-terminal");
+    assert!(
+        !startup.iter().any(|line| line.contains("no job control")),
+        "the shell has job control on its terminal: {startup:?}"
+    );
+    type_line(r#"echo "via-""tty" > /dev/tty"#);
+    until("via-tty");
+    type_line(r#"stty -echo && stty echo && echo "modes-""set""#);
+    until("modes-set");
+    type_line(r#"stty size; echo "size-""done""#);
+    assert!(until("size-done").iter().any(|line| line == "24 80"));
+    // Readline writes back the size it reads while it prepares the terminal
+    // for a prompt, so a resize in that window is lost, in any terminal. The
+    // prompt is printed after that preparation.
+    until("prompt-ready");
+    master.resize(pty_size(40, 100)).unwrap();
+    type_line(r#"stty size; echo "resized-""done""#);
+    let resized = until("resized-done");
+    assert!(resized.iter().any(|line| line == "40 100"), "{resized:?}");
+    type_line(&format!(
+        r#"if (exec 3<>"{}") 2>/dev/null; then echo "other-""opened"; else echo "other-""denied"; fi"#,
+        other_device.display()
+    ));
+    let verdict = until_either(&received, ["other-opened", "other-denied"]);
+    assert_eq!(verdict, "other-denied");
+    type_line("exit 5");
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+    drop(writer);
+    reading.join().unwrap();
+}
+
+/// The first line that is one of `expected`.
+fn until_either<'a>(
+    received: &std::sync::mpsc::Receiver<String>,
+    expected: [&'a str; 2],
+) -> &'a str {
+    loop {
+        let line = received.recv().expect("the session ended");
+        if let Some(found) = expected.into_iter().find(|candidate| *candidate == line) {
+            return found;
+        }
     }
 }

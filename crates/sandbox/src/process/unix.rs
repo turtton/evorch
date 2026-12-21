@@ -83,6 +83,7 @@ impl ProcessGroup {
     ///
     /// # Errors
     /// The error of the pseudo-terminal's spawn.
+    #[cfg(not(target_os = "macos"))]
     pub fn spawn_pty(
         slave: &dyn portable_pty::SlavePty,
         command: portable_pty::CommandBuilder,
