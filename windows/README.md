@@ -222,11 +222,6 @@ To create the same layout from source, add `-PackageDirectory C:\Builds\evorch-n
 to the `build.ps1 -TestWorker` command. Choose a directory that does not
 exist. This leaves locally registered tools in your build directory alone.
 
-The check also downloads the official x64 CPython
-3.14.11 embeddable test package from python.org and verifies its SHA-256.
-The isolated shell runs two processes connected by an ordinary pipe.
-The test installation is removed afterward. Python is not bundled.
-
 The optional `-TestRecovery` check runs the packaged CLI and Core against
 a local mock provider and isolated databases. It checks that an agent can
 read a project file through the isolated shell and that its next request
@@ -689,28 +684,11 @@ for diagnosis and use a new output directory.
 
   Run `argv ["@lua","report.lua","file"]` or
   `type rows.csv | argv ["@lua","report.lua","pipe"]` to count lines.
-* **Python compatibility is unconfirmed.** The Windows runner denied
-  access when the isolated process tried to load the CPython 3.14.11
-  DLL. The following steps reproduce the registration for testing.
-  Extract a verified [Windows embeddable package (64-bit)](https://www.python.org/downloads/windows/).
-  From the evorch archive root in PowerShell 7, register the interpreter
-  and its matching standard library.
+* The official x64 embeddable CPython 3.14.11 package failed in native
+  Windows isolation tests. Windows denied access when loading
+  `python314.dll` even though the file was readable. There is no bundled
+  Python alias. Use `@lua` or `run_js` for isolated scripts.
 
-  ```powershell
-  $py = 'C:\Tools\python-3.14.11-embed-amd64'
-  $dlls = 'python314.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll' |
-      ForEach-Object { Join-Path $py $_ }
-  .\windows\install-shell-tool.ps1 -Installation .\target\debug -Name python -Program "$py\python.exe" -Library $dlls -PythonZip "$py\python314.zip"
-  ```
-
-  Test `argv ["@python","report.py","data.csv"]` from the directory
-  containing the script, or `argv ["@python","-c","print(6 * 7)"]`.
-  The installer generates a new `python314._pth` containing only the ZIP
-  name and a newline. The ZIP and path file are both pinned and read-only.
-  The initial import path excludes the project and user site packages.
-  A script can change its own import path inside the sandbox. Only built-in
-  modules and the archived standard library are provided. Modules that need
-  extra `.pyd` files, pip, child processes or network access are unavailable.
 * To connect registered programs, use one JSON array per stage.
   For example, with both tools installed,
   `argv ["@lua","generate.lua"] | argv ["@jq",".name"] | sort`

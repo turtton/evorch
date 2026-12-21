@@ -1,10 +1,6 @@
 //! A fixed MSVC formatter and its one non-system import from the same
 //! 1.99.0 toolchain. The LLVM driver is not resolved from the working tree.
-use super::{
-    super::stage,
-    helper::{Access, Component},
-    *,
-};
+use super::{super::stage, helper::Component, *};
 use crate::{denied, identity, installation};
 use std::path::Path;
 
@@ -43,7 +39,6 @@ pub(in crate::appcontainer) fn pin(
             return Err(denied());
         }
         Ok(Component {
-            access: Access::Image,
             name,
             file,
             budget,

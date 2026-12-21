@@ -6,8 +6,7 @@ param(
     [Parameter(Mandatory)][string]$Installation,
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][string]$Program,
-    [string[]]$Library = @(),
-    [ValidateNotNullOrEmpty()][string]$PythonZip
+    [string[]]$Library = @()
 )
 $ErrorActionPreference = 'Stop'
 $devices = '^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)'
@@ -35,22 +34,14 @@ $root = Get-LocalToolItem $Installation
 if (!$root.PSIsContainer) { throw 'Expected the directory containing evorch-core.exe' }
 if ($Library.Count -gt 31) { throw 'Choose at most 31 DLLs' }
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$version = 1
-$paths = @($Program) + $Library
-if ($PSBoundParameters.ContainsKey('PythonZip')) {
-    $version = 2
-    $paths += $PythonZip
-}
 $remaining = 256MB
-$inputs = foreach ($path in $paths) {
+$inputs = foreach ($path in (@($Program) + $Library)) {
     $file = Get-LocalToolItem $path
-    $extension = if ($seen.Count -eq 0) { '.exe' }
-        elseif ($version -eq 2 -and $seen.Count -eq $paths.Count - 1) { '.zip' }
-        else { '.dll' }
+    $extension = if ($seen.Count -eq 0) { '.exe' } else { '.dll' }
     if ($file.PSIsContainer -or $file.Extension -ne $extension -or
         $file.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9+_.-]{0,127}\z' -or
         $file.Name -match $devices -or !$seen.Add($file.Name)) {
-        throw 'Expected one EXE, uniquely named DLLs and optionally a Python ZIP'
+        throw 'Expected one EXE followed by uniquely named DLLs'
     }
     if ($IsWindows -and (Get-Item -LiteralPath $file.FullName -Stream * | Where-Object Stream -ne ':$DATA')) {
         throw 'A file has additional data streams. Check its origin before installing it.'
@@ -58,21 +49,6 @@ $inputs = foreach ($path in $paths) {
     if ($file.Length -eq 0 -or $file.Length -gt $remaining) { throw 'Empty file or bundle larger than 256 MiB' }
     $remaining -= $file.Length
     $file
-}
-if ($version -eq 2) {
-    $zip = $inputs[-1]
-    if ($inputs[0].Name -cne 'python.exe' -or $zip.Name -cnotmatch '\Apython3[1-9][0-9]\.zip\z') {
-        throw 'Use python.exe and its python3NN.zip from the same Windows embeddable package'
-    }
-    $runtime = $zip.BaseName + '.dll'
-    $allowed = @($runtime, 'python3.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
-    if (!$Library.Count -or $runtime -cnotin $inputs.Name -or
-        ($inputs[1..$Library.Count] | Where-Object { $_.Name -cnotin $allowed })) {
-        throw 'Select the matching Python runtime DLL and only its optional python3 and VC runtime DLLs'
-    }
-    # Never import site or add the working directory to the initial search path.
-    $config = [Text.Encoding]::ASCII.GetBytes($zip.Name + [char]10)
-    if ($remaining -lt $config.Length) { throw 'Bundle larger than 256 MiB' }
 }
 $folder = Join-Path $root.FullName 'shell-tools'
 [IO.Directory]::CreateDirectory($folder) | Out-Null
@@ -88,13 +64,7 @@ try {
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $copy).Hash
         @{name=$item.Name; sha256=$hash}
     }
-    if ($version -eq 2) {
-        $nameFile = $zip.BaseName + '._pth'
-        $configFile = Join-Path $temp $nameFile
-        [IO.File]::WriteAllBytes($configFile, $config)
-        $files += @{name=$nameFile; sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $configFile).Hash}
-    }
-    $doc = @{version=$version; program=$inputs[0].Name; files=@($files)} | ConvertTo-Json -Depth 4 -Compress
+    $doc = @{version=1; program=$inputs[0].Name; files=@($files)} | ConvertTo-Json -Depth 4 -Compress
     [IO.File]::WriteAllText((Join-Path $temp 'tool.json'), $doc, [Text.UTF8Encoding]::new($false))
     [IO.Directory]::Move($temp, $dest)
     Write-Host "Installed @$Name in $dest"

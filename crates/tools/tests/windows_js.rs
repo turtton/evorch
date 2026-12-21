@@ -6,8 +6,6 @@ mod coreutils;
 mod git;
 #[path = "windows_js/lua.rs"]
 mod lua;
-#[path = "windows_js/python.rs"]
-mod python;
 #[path = "windows_js/search.rs"]
 mod search;
 use sandbox::SpawnLedger;

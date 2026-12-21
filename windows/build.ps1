@@ -84,15 +84,12 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                 & "$PSScriptRoot/install-shell-tool.ps1" -Installation $install.FullName -Name local-rg -Program (Join-Path $install.FullName 'search\rg.exe')
                 # Keep each preparation failure fatal, but still run the other
                 # installed tools and report their independent results.
-                $packagedTools = Get-EvorchPackagedTools
                 $toolIdentities = @{}
-                foreach ($tool in @('python') + $packagedTools) {
+                foreach ($tool in Get-EvorchPackagedTools) {
                     try {
                         & "$PSHOME/pwsh.exe" -NoProfile -NonInteractive -File "$PSScriptRoot/qualify-$tool.ps1" -Installation $install.FullName
                         if ($LASTEXITCODE) { throw "Could not prepare the $tool fixture" }
-                        if ($tool -in $packagedTools) {
-                            $toolIdentities[$tool] = Get-EvorchToolIdentity $install.FullName $tool
-                        }
+                        $toolIdentities[$tool] = Get-EvorchToolIdentity $install.FullName $tool
                     } catch {
                         $failures += $_.Exception.Message
                         Write-Warning $_.Exception.Message
@@ -102,7 +99,6 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                 $suite = & $harness --list
                 if ($LASTEXITCODE -or !($suite -match 'git::packaged_worker_reports_unstaged_changes: test') -or
                     !($suite -match 'search::packaged_search_uses_only_the_verified_images: test') -or
-                    !($suite -match 'python::portable_python_uses_the_pinned_standard_library: test') -or
                     !($suite -match 'coreutils::packaged_coreutils_process_files_and_stdin_in_isolation: test') -or
                     !($suite -match 'lua::standalone_lua_reads_a_project_script_and_piped_data_in_isolation: test') -or
                     !($suite -match 'verified_worker_runs_without_host_capabilities_and_reaps_on_drop: test')) {

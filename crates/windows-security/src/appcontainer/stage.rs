@@ -36,10 +36,6 @@ pub(super) fn read_grant(package: &Package) -> io::Result<String> {
     Ok(format!("(A;OICI;GRGX;;;{})", package.string()?))
 }
 
-pub(super) fn data_grant(package: &Package) -> io::Result<String> {
-    Ok(format!("(A;;GR;;;{})", package.string()?))
-}
-
 impl Stage {
     #[cfg(test)]
     pub fn create(parent: &Path) -> io::Result<Self> {

@@ -3,7 +3,7 @@
 use super::{
     super::{Preparation, stage},
     Image,
-    helper::{Access, Component},
+    helper::Component,
 };
 use crate::{
     denied, executable, identity,
@@ -11,7 +11,6 @@ use crate::{
     relative,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -20,7 +19,7 @@ use std::{
 };
 
 const MAX_MANIFEST: u64 = 16 * 1024;
-const MAX_FILES: usize = 32;
+const MAX_IMAGES: usize = 32;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 // A job owns each staged copy, even for a repeated alias. Keep the
@@ -72,68 +71,21 @@ fn invalid() -> io::Error {
 }
 
 impl Manifest {
-    // Version 2 is deliberately closed. The host never extracts a Python
-    // library or follows paths in a caller-supplied configuration. The
-    // interpreter can only start with this single relative ZIP on sys.path.
-    fn check_python(&self) -> io::Result<()> {
-        let Some(([exe, libraries @ ..], [zip, path])) = self.files.split_last_chunk::<2>() else {
-            return Err(invalid());
-        };
-        let stem = zip.name.strip_suffix(".zip").ok_or_else(invalid)?;
-        let minor = stem.strip_prefix("python3").ok_or_else(invalid)?;
-        if exe.name != "python.exe"
-            || !matches!(minor.as_bytes(), [b'1'..=b'9', b'0'..=b'9'])
-            || path.name != format!("{stem}._pth")
-        {
-            return Err(invalid());
-        }
-        let dll = format!("{stem}.dll");
-        if !libraries.iter().any(|part| part.name == dll)
-            || libraries.iter().any(|part| {
-                part.name != dll
-                    && !matches!(
-                        part.name.as_str(),
-                        "python3.dll" | "vcruntime140.dll" | "vcruntime140_1.dll"
-                    )
-            })
-        {
-            return Err(invalid());
-        }
-        let expected = Sha256::digest(format!("{}\n", zip.name));
-        if !path.sha256.eq_ignore_ascii_case(&format!("{expected:x}")) {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    fn extension(&self, index: usize) -> (&'static str, Access) {
-        match index {
-            0 => ("exe", Access::Image),
-            i if self.version == 2 && i + 2 == self.files.len() => ("zip", Access::Data),
-            i if self.version == 2 && i + 1 == self.files.len() => ("_pth", Access::Data),
-            _ => ("dll", Access::Image),
-        }
-    }
-
     fn parse(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_MANIFEST as usize {
             return Err(invalid());
         }
         let manifest: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if !(1..=MAX_FILES).contains(&manifest.files.len())
+        if manifest.version != 1
+            || !(1..=MAX_IMAGES).contains(&manifest.files.len())
             || manifest.program != manifest.files[0].name
         {
             return Err(invalid());
         }
-        match manifest.version {
-            1 => (),
-            2 => manifest.check_python()?,
-            _ => return Err(invalid()),
-        }
         let mut names = BTreeSet::new();
         for (i, part) in manifest.files.iter().enumerate() {
             let name = &part.name;
-            let (extension, _) = manifest.extension(i);
+            let extension = if i == 0 { "exe" } else { "dll" };
             if name.len() > 128
                 || !name
                     .as_bytes()
@@ -189,13 +141,12 @@ impl Manifest {
                 return Err(invalid());
             }
             let path = base.path().join(name);
-            let (extension, access) = self.extension(index);
             let file = if index == 0 {
                 installation::pin_executable(&path)?.0
             } else {
                 let file = relative::open_source(base.handle(), Path::new(name))?;
                 identity(&file)?;
-                executable::validate_component(&path, extension)?;
+                executable::validate_component(&path, "dll")?;
                 file
             };
             base.require_member(&path)?;
@@ -206,7 +157,6 @@ impl Manifest {
             }
             budget.charge(metadata.len())?;
             components.push(Component {
-                access,
                 name,
                 file,
                 budget: metadata.len(),
@@ -341,60 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn python_resources_require_a_matching_runtime_and_one_initial_import_path() {
-        let part = |name: &str| json!({"name":name, "sha256":"F1".repeat(32)});
-        let parse = |value: &serde_json::Value| Manifest::parse(value.to_string().as_bytes());
-        let mut good = json!({"version":2,"program":"python.exe","files":[
-            part("python.exe"),part("python314.dll"),part("vcruntime140_1.dll"),
-            part("python314.zip"),part("python314._pth")
-        ]});
-        good["files"][4]["sha256"] =
-            json!("C072F04C5FE252DBD92C81972463CC71C7E04182F0651788B4B317073DC88AD7");
-        let manifest = parse(&good).unwrap();
-        assert!(manifest.extension(2).1 == Access::Image);
-        assert!(manifest.extension(3).1 == Access::Data);
-        assert!(manifest.extension(4).1 == Access::Data);
-        for (i, name) in [
-            (0, "pythonw.exe"),
-            (1, "python313.dll"),
-            (1, "python3.dll"),
-            (2, "python314.dll"),
-            (2, "extra.dll"),
-            (2, "_socket.pyd"),
-            (3, "python313.zip"),
-            (3, "library.zip"),
-            (3, "../python314.zip"),
-            (4, "python._pth"),
-            (4, "python313._pth"),
-            (4, "python314.pth"),
-        ] {
-            let mut doc = good.clone();
-            if i == 0 {
-                doc["program"] = json!(name);
-            }
-            doc["files"][i]["name"] = json!(name);
-            assert!(parse(&doc).is_err(), "{name}");
-        }
-        for content in [
-            "python314.zip\r\n",
-            "python314.zip\n.\n",
-            "python314.zip\nimport site\n",
-        ] {
-            let mut doc = good.clone();
-            doc["files"][4]["sha256"] = json!(format!("{:x}", Sha256::digest(content)));
-            assert!(parse(&doc).is_err());
-        }
-        let mut old = good.clone();
-        old["version"] = json!(1);
-        assert!(parse(&old).is_err());
-        for len in 0..5 {
-            let mut doc = good.clone();
-            doc["files"].as_array_mut().unwrap().truncate(len);
-            assert!(parse(&doc).is_err());
-        }
-    }
-
-    #[test]
     fn portable_inventory_has_one_program_and_bounded_unique_libraries() {
         let part = |name: &str| json!({"name":name, "sha256":"AF".repeat(32)});
         let mut valid = json!({"program":"check.exe","version":1,"files":[part("check.exe"),part("Core+1.DLL")]});
@@ -402,6 +298,7 @@ mod tests {
         assert!(parse(&valid).is_ok());
         for (field, bad) in [
             ("version", json!(2)),
+            ("version", json!(255)),
             ("key", json!("x")),
             ("program", json!("unknown.exe")),
             ("files", json!([])),
@@ -450,7 +347,7 @@ mod tests {
             )
             .is_err()
         );
-        for i in 2..MAX_FILES {
+        for i in 2..MAX_IMAGES {
             valid["files"]
                 .as_array_mut()
                 .unwrap()
