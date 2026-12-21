@@ -699,10 +699,12 @@ for diagnosis and use a new output directory.
   review. User review prompts for permission, off refuses and yolo skips
   review. Host commands inherit the Core environment and have the user's
   file and network access. There is no fallback from isolated to host.
-  For example, the MSVC toolchain's `rustfmt` needs to resolve a Windows
-  drive path even for `--check`. Windows can deny that operation in the
-  isolated process even when it can read the source and configuration.
-  To run this tool, request `sandbox_access=unsandboxed` explicitly and
+  In native Windows testing, the Rust 1.99.0 MSVC build of `rustfmt`
+  reports access denied when formatting in isolation. It needs to resolve
+  a Windows drive path to load its configuration,
+  even with standard input or an explicit configuration path. The process
+  can read the files but cannot resolve that path. For formatting or
+  `--check`, request `sandbox_access=unsandboxed` explicitly and
   review the absolute path to the trusted executable, the configuration
   and the inputs before allowing host access.
 * Interactive shell jobs use ConPTY on Windows 10 version 1809 or later.

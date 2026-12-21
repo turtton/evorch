@@ -170,7 +170,7 @@ jobs:
             }
             # Separate test process for the process-wide job directory.
             $formatCase = 'formatter::reviewed_host_checks_formatting_with_the_pinned_toolchain'
-            $stdinCase = 'formatter::isolated_portable_rustfmt_formats_stdin'
+            $stdinCase = 'formatter::isolated_rustfmt_loads_but_cannot_resolve_stdin_configuration'
             cargo test --locked -p tools -p mock-openai --test windows_shell -- --ignored --exact $formatCase $stdinCase --show-output | Tee-Object -Variable formatted
             # Preserve both results but still exercise isolation on failure.
             $formatFailed = $LASTEXITCODE -ne 0 -or !($formatted -match "$formatCase .* ok") -or !($formatted -match "$stdinCase .* ok")

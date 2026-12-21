@@ -1,5 +1,5 @@
-//! Check both the reviewed host path and isolated stdin formatting
-//! with a real pinned toolchain.
+//! Compare reviewed formatting and the limits of the same pinned
+//! toolchain in an isolated Windows process.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path, process::Command, time::Instant};
@@ -136,10 +136,10 @@ async fn reviewed_host_checks_formatting_with_the_pinned_toolchain() {
 
 #[tokio::test]
 #[ignore = "requires the pinned MSVC toolchain in a private EVORCH_TEST_RUSTFMT directory"]
-async fn isolated_portable_rustfmt_formats_stdin() {
+async fn isolated_rustfmt_loads_but_cannot_resolve_stdin_configuration() {
     // Keep the private installation and process-wide job directory separate
     // from the reviewed host test, even when libtest runs both concurrently.
-    const RUN: &str = "formatter::isolated_portable_rustfmt_formats_stdin";
+    const RUN: &str = "formatter::isolated_rustfmt_loads_but_cannot_resolve_stdin_configuration";
     let current = std::env::current_exe().unwrap();
     if current.file_name().unwrap() != "formatter-harness.exe" {
         let install = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
@@ -196,24 +196,37 @@ async fn isolated_portable_rustfmt_formats_stdin() {
     let shell = Shell::new(policy)
         .with_spawn_ledger(ledger.clone())
         .with_default_cwd(project.clone());
-    let start = Instant::now();
-    let result = shell.execute(json!({
-        "command": r#"type checked.rs | argv ["@rustfmt","--edition","2024","--emit","stdout"]"#,
-        "timeout_ms": 30000
-    })).await;
-    shell.drain_shell_jobs("").await.unwrap();
-    eprintln!("Isolated rustfmt stdin took {:?}", start.elapsed());
-    let result = result.unwrap();
-    assert!(!result.is_error, "{}", result.content);
-    assert_eq!(
-        result.content.replace("\r\n", "\n"),
-        "exit_code: 0\npub fn check() {}\n"
-    );
-    assert_eq!(fs::read(&source).unwrap(), input);
-    assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
-    let stats = ledger.child_stats();
-    assert_eq!(
-        (stats.registered, stats.reaped, stats.unconfirmed),
-        (1, 1, 0)
-    );
+    // Rust 1.99.0's format_string loads configuration from "." even
+    // with stdin. The lookup calls fs::canonicalize before reading a
+    // config. An explicit --config-path also requires canonicalization.
+    // Keep a successful launch control separate from that refusal.
+    for (count, command, expected) in [
+        (
+            1,
+            r#"argv ["@rustfmt","--version"]"#,
+            "exit_code: 0\nrustfmt 1.10.0-stable (b940084d7e 2026-09-28)\n",
+        ),
+        (
+            2,
+            r#"type checked.rs | argv ["@rustfmt","--edition","2024","--emit","stdout"]"#,
+            "exit_code: 1\nAccess is denied. (os error 5)\n",
+        ),
+    ] {
+        let start = Instant::now();
+        let result = shell
+            .execute(json!({"command":command,"timeout_ms":30000}))
+            .await;
+        shell.drain_shell_jobs("").await.unwrap();
+        eprintln!("Isolated rustfmt {command} took {:?}", start.elapsed());
+        let result = result.unwrap();
+        assert_eq!(result.content.replace("\r\n", "\n"), expected);
+        assert_eq!(result.is_error, count == 2);
+        assert_eq!(fs::read(&source).unwrap(), input);
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+        let stats = ledger.child_stats();
+        assert_eq!(
+            (stats.registered, stats.reaped, stats.unconfirmed),
+            (count, count, 0)
+        );
+    }
 }
