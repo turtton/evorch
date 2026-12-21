@@ -85,6 +85,26 @@ fn linked_worktrees_match_git_with_distinct_heads_indexes_and_working_files() {
         query(sub, "git diff --staged -- 変更.txt");
         query(sub, "git status --short");
         query("tree 日本語", "git status --porcelain");
+        f.git(&["config", "remote.origin.url", "file:///unused"]);
+        f.git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        f.git(&["config", "branch.topic.remote", "origin"]);
+        f.git(&["config", "branch.topic.merge", "refs/heads/main"]);
+        f.git(&["update-ref", "refs/remotes/origin/main", "refs/heads/topic"]);
+        query(sub, "git status -sb");
+        let ambiguous = primary_metadata.join("origin");
+        fs::create_dir(&ambiguous).unwrap();
+        fs::write(ambiguous.join("main"), &primary).unwrap();
+        assert!(
+            f.prepare(sub, Invocation::shell("git status -sb".into()).unwrap())
+                .is_err()
+        );
+        query(sub, "git status -s");
+        fs::remove_file(ambiguous.join("main")).unwrap();
+        fs::remove_dir(ambiguous).unwrap();
         fs::create_dir(root.join("target")).unwrap();
         fs::hard_link(f.workspace.join("primary"), root.join("target/build")).unwrap();
         query(sub, "git diff");

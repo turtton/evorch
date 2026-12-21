@@ -14,7 +14,9 @@ pub(in crate::appcontainer) enum Scope<'a> {
         marker: &'a File,
         inner: &'a Scope<'a>,
     },
-    CommonGit,
+    CommonGit {
+        branch_status: bool,
+    },
     WorktreeGit,
     /// The root of an unfiltered diff or status query. Only its second, prelaunch
     /// attempt can have a pin. Its children are normally full snapshots.
@@ -113,7 +115,7 @@ impl Scope<'_> {
                 }
                 return Ok(listing);
             }
-            Self::CommonGit | Self::WorktreeGit => {
+            Self::CommonGit { .. } | Self::WorktreeGit => {
                 return self.metadata(dir, &listing, check);
             }
             Self::EmptyTarget | Self::Linked { .. } => unreachable!(),
@@ -193,7 +195,19 @@ impl Scope<'_> {
                 return Err(denied());
             }
         }
-        let (required, extra): (&[&str], &[&str]) = if matches!(self, Self::CommonGit) {
+        // An extra loose origin/name in the common directory can make
+        // Git print remotes/origin/name. It would be invisible in this
+        // projection. Verify absence on copy and on the second pass.
+        if matches!(
+            self,
+            Self::CommonGit {
+                branch_status: true
+            }
+        ) && has("origin")?
+        {
+            return Err(denied());
+        }
+        let (required, extra): (&[&str], &[&str]) = if matches!(self, Self::CommonGit { .. }) {
             if has("commondir")? || has("gitdir")? || !has("worktrees")? {
                 return Err(denied());
             }
@@ -240,8 +254,8 @@ impl Scope<'_> {
         match self {
             Self::Worktree(Some(_)) if name == "target" => Ok(Scope::EmptyTarget),
             Self::Full | Self::Worktree(_) | Self::GitDirectory => Ok(Scope::Full),
-            Self::CommonGit if self.requires_directory(name) => Ok(Scope::Full),
-            Self::CommonGit | Self::WorktreeGit => Err(denied()),
+            Self::CommonGit { .. } if self.requires_directory(name) => Ok(Scope::Full),
+            Self::CommonGit { .. } | Self::WorktreeGit => Err(denied()),
             Self::Linked { inner, .. } => inner.child(name),
             Self::EmptyTarget => Err(denied()),
             Self::Search { cwd, roots, whole } => search::child(cwd, roots, *whole, name),

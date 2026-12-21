@@ -93,7 +93,7 @@ impl Session {
         // Determine the effective checkout before calculating literal path
         // filters and the root-only Cargo output omission proof.
         let linked = if command.git_checkout() {
-            Linked::find(source, expected, cwd, preparation)?
+            Linked::find(source, expected, cwd, command.branch_status(), preparation)?
         } else {
             None
         };

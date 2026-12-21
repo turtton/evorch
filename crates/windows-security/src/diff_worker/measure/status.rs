@@ -80,7 +80,7 @@ pub(in crate::diff_worker) fn run(
     let head = staged::head(
         &git,
         &store,
-        settings.format,
+        settings,
         &mut budget,
         coverage,
         tree::Gitlinks::Reject,
@@ -88,7 +88,6 @@ pub(in crate::diff_worker) fn run(
     let mut output = patch::Patch::default();
     if options.branch {
         match head.branch {
-            Some(ref name) if !settings.branches.unconfigured(name) => return Err(unsupported()),
             Some(name) if head.base.is_none() => writeln!(output, "## No commits yet on {name}")?,
             Some(name) => writeln!(output, "## {name}")?,
             None => writeln!(output, "## HEAD (no branch)")?,

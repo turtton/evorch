@@ -14,6 +14,7 @@ pub(in crate::appcontainer) struct Linked {
     workspace_id: Object,
     pub cwd: PathBuf,
     pub remaining: Limits,
+    branch_status: bool,
     pub(super) marker: File,
     common: File,
     admin: File,
@@ -156,6 +157,7 @@ impl Linked {
         source: &Path,
         expected: Object,
         cwd: &Path,
+        branch_status: bool,
         preparation: &mut (impl crate::appcontainer::Preparation + ?Sized),
     ) -> io::Result<Option<Self>> {
         let mut remaining = Limits::default();
@@ -234,6 +236,7 @@ impl Linked {
                 workspace_id: expected,
                 cwd: cwd.strip_prefix(prefix).map_err(|_| denied())?.to_owned(),
                 remaining,
+                branch_status,
                 marker,
                 common,
                 admin,
@@ -257,7 +260,12 @@ impl Linked {
             .create(destination, Path::new(".git"), true)?;
         let mut copy = |from, scope| import.copy_dir(from, &git, depth + 1, None, &scope, check);
         Ok(Metadata {
-            common: copy(&self.common, Scope::CommonGit)?,
+            common: copy(
+                &self.common,
+                Scope::CommonGit {
+                    branch_status: self.branch_status,
+                },
+            )?,
             own: copy(&self.admin, Scope::WorktreeGit)?,
         })
     }
@@ -271,7 +279,9 @@ impl Linked {
         verify(
             &self.common,
             &copied.common,
-            &Scope::CommonGit,
+            &Scope::CommonGit {
+                branch_status: self.branch_status,
+            },
             remaining,
             check,
         )?;
@@ -348,7 +358,11 @@ mod tests {
         fs::write(&backlink, &back).unwrap();
         fs::write(&common, "../..\n").unwrap();
         let id = |p: &Path| identity(&relative::open_root(p).unwrap()).unwrap();
-        let find = || Linked::find(&base, id(&base), Path::new("work/src"), &mut || Ok(()));
+        let find = || {
+            Linked::find(&base, id(&base), Path::new("work/src"), false, &mut || {
+                Ok(())
+            })
+        };
         let selected = find().unwrap().unwrap();
         assert_eq!(selected.root, root);
         assert_eq!(selected.cwd, Path::new("src"));
@@ -358,10 +372,10 @@ mod tests {
             assert!(fs::write(path, "replaced").is_err());
         }
         drop(selected);
-        assert!(Linked::find(&root, id(&root), Path::new("src"), &mut || Ok(())).is_err());
-        assert!(Linked::find(&base, id(&root), Path::new("work"), &mut || Ok(())).is_err());
+        assert!(Linked::find(&root, id(&root), Path::new("src"), false, &mut || Ok(())).is_err());
+        assert!(Linked::find(&base, id(&root), Path::new("work"), false, &mut || Ok(())).is_err());
         assert!(
-            Linked::find(&base, id(&base), Path::new("work"), &mut || Err(
+            Linked::find(&base, id(&base), Path::new("work"), false, &mut || Err(
                 io::ErrorKind::Interrupted.into()
             ))
             .is_err()

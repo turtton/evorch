@@ -558,9 +558,11 @@ for diagnosis and use a new output directory.
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
   Add `--branch` (`-b`) to include the branch or detached HEAD, as in
   `git status -sb`. Conventional settings for other local branches are fine.
-  If the active branch has its own configuration, request
-  `git branch --show-current` and `git status -s` separately to avoid an
-  incomplete tracking report.
+  For a single `origin` with the default fetch mapping, status can also
+  show a matching local tracking ref or `[gone]` for an absent one.
+  The worker never contacts a remote. If the tips differ, the short
+  name is ambiguous or the configuration is unsupported, request
+  `git branch --show-current` and `git status -s` separately.
   Untracked directories appear once by default. Add `-uall` for individual
   files or `-uno` to hide untracked files. Append `--no-renames`
   for separate additions and deletions when both are staged. The worker

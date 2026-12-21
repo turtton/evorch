@@ -138,6 +138,7 @@ pub(in crate::diff_worker) fn query_head(root: &Path, query: HeadQuery) -> io::R
         hash,
         &mut budget,
         query != HeadQuery::Branch,
+        &packed(&git, hash)?,
         &mut buf,
     )?;
     let mut output = Vec::new();
@@ -193,9 +194,17 @@ pub(super) fn comparison_trees(
     base: Revision,
 ) -> io::Result<(ObjectId, ObjectId)> {
     let mut buf = Vec::new();
-    let tip = resolve(git, store, hash, budget, true, &mut buf)?
-        .tip
-        .ok_or_else(unsupported)?;
+    let tip = resolve(
+        git,
+        store,
+        hash,
+        budget,
+        true,
+        &packed(git, hash)?,
+        &mut buf,
+    )?
+    .tip
+    .ok_or_else(unsupported)?;
     let (_, before) = history::select(git, store, &tip, base, budget)?;
     Ok((before, tip.commit.tree()))
 }
@@ -203,11 +212,44 @@ pub(super) fn comparison_trees(
 pub(super) fn head_tree(
     git: &Path,
     store: &gix_odb::Handle,
-    hash: Kind,
+    settings: &config::Settings,
     budget: &mut Budget,
 ) -> io::Result<(Option<String>, Option<ObjectId>)> {
     let mut buf = Vec::new();
-    let head = resolve(git, store, hash, budget, false, &mut buf)?;
+    let hash = settings.format;
+    let packed = packed(git, hash)?;
+    let mut head = resolve(git, store, hash, budget, false, &packed, &mut buf)?;
+    // Only status -b collects the branch settings. Never fetch, execute
+    // refspecs or use remote URLs. Both refs refer to this same snapshot.
+    if let Some(branch) = &mut head.branch
+        && let Some(target) = settings.branches.upstream(branch)?
+    {
+        let short = format!("origin/{target}");
+        let upstream = format!("refs/remotes/{short}");
+        check_ref(&upstream)?;
+        // Git prints a longer name when the short form is ambiguous.
+        // Do not guess which abbreviation wins or follow a symbolic ref.
+        for name in [
+            short.clone(),
+            format!("refs/{short}"),
+            format!("refs/tags/{short}"),
+            format!("refs/heads/{short}"),
+            format!("{upstream}/HEAD"),
+        ] {
+            if packed.keys().any(|key| key.eq_ignore_ascii_case(&name))
+                || git.join(name).try_exists()?
+            {
+                return Err(unsupported());
+            }
+        }
+        branch.push_str("...");
+        branch.push_str(&short);
+        match lookup(git, &upstream, &packed, hash)? {
+            None => branch.push_str(" [gone]"),
+            Some(id) if head.tip.as_ref().is_some_and(|tip| tip.id == id) => (),
+            Some(_) => return Err(unsupported()),
+        }
+    }
     Ok((head.branch, head.tip.map(|t| t.commit.tree())))
 }
 
@@ -220,9 +262,9 @@ fn resolve<'a>(
     hash: Kind,
     budget: &mut Budget,
     require_unambiguous: bool,
+    packed: &Refs,
     buf: &'a mut Vec<u8>,
 ) -> io::Result<Head<'a>> {
-    let packed = packed(git, hash)?;
     if require_unambiguous {
         // Git also tries each of these spellings for a revision token.
         // Refuse ambiguous input instead of silently ignoring a warning.
@@ -245,72 +287,81 @@ fn resolve<'a>(
     {
         return Err(unsupported());
     }
-    let line = |path: &Path| -> io::Result<String> {
-        let mut data = read(path, 4096)?;
-        if data.last() == Some(&b'\n') {
-            data.pop();
-        }
-        String::from_utf8(data).map_err(|_| unsupported())
-    };
-    let head = line(&git.join("HEAD"))?;
-    let mut branch = None;
-    let value = if let Some(name) = head.strip_prefix("ref: ") {
+    let head = ref_line(&git.join("HEAD"))?;
+    let (branch, id) = if let Some(name) = head.strip_prefix("ref: ") {
         check_ref(name)?;
-        branch = Some(
-            name.strip_prefix("refs/heads/")
-                .ok_or_else(unsupported)?
-                .to_owned(),
-        );
-        if name.split('/').count() > MAX_DEPTH {
-            return Err(unsupported());
-        }
-        let mut names = index::Names::default();
-        for key in packed.keys() {
-            names.insert(key)?;
-        }
-        names.check_spelling(name)?;
-        let mut path = git.to_owned();
-        // Check each spelling before using a case-insensitive filesystem.
-        for part in name.split('/') {
-            let mut found = false;
-            for child in fs::read_dir(&path)? {
-                let actual = child?
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| unsupported())?;
-                if actual == part {
-                    found = true;
-                } else if actual.eq_ignore_ascii_case(part) {
-                    return Err(unsupported());
-                }
-            }
-            path.push(part);
-            if !found {
-                if path.try_exists()? {
-                    return Err(unsupported());
-                }
-                break;
-            }
-        }
-        let loose = git.join(name);
-        if loose.try_exists()? {
-            line(&loose)?
-        } else if let Some(id) = packed.get(name) {
-            id.clone()
-        } else {
-            return Ok(Head { branch, tip: None });
-        }
+        let branch = name.strip_prefix("refs/heads/").ok_or_else(unsupported)?;
+        (Some(branch.to_owned()), lookup(git, name, packed, hash)?)
     } else {
-        head
+        (None, Some(parse_id(&head, hash)?))
     };
-    if !oid(&value, hash.len_in_hex()) {
+    Ok(Head {
+        branch,
+        tip: id
+            .map(|id| verified_commit(store, id, budget, buf))
+            .transpose()?,
+    })
+}
+
+fn ref_line(path: &Path) -> io::Result<String> {
+    let mut data = read(path, 4096)?;
+    if data.last() == Some(&b'\n') {
+        data.pop();
+    }
+    String::from_utf8(data).map_err(|_| unsupported())
+}
+
+fn parse_id(value: &str, hash: Kind) -> io::Result<ObjectId> {
+    if !oid(value, hash.len_in_hex()) {
         return Err(unsupported());
     }
     let id = ObjectId::from_hex(value.as_bytes()).map_err(|_| unsupported())?;
-    Ok(Head {
-        branch,
-        tip: Some(verified_commit(store, id, budget, buf)?),
-    })
+    if id.is_null() {
+        return Err(unsupported());
+    }
+    Ok(id)
+}
+
+fn lookup(git: &Path, name: &str, packed: &Refs, hash: Kind) -> io::Result<Option<ObjectId>> {
+    if name.split('/').count() > MAX_DEPTH {
+        return Err(unsupported());
+    }
+    let mut names = index::Names::default();
+    for key in packed.keys() {
+        names.insert(key)?;
+    }
+    names.check_spelling(name)?;
+    let mut path = git.to_owned();
+    // Check each spelling before using a case-insensitive filesystem.
+    for part in name.split('/') {
+        let mut found = false;
+        for child in fs::read_dir(&path)? {
+            let actual = child?
+                .file_name()
+                .into_string()
+                .map_err(|_| unsupported())?;
+            if actual == part {
+                found = true;
+            } else if actual.eq_ignore_ascii_case(part) {
+                return Err(unsupported());
+            }
+        }
+        path.push(part);
+        if !found {
+            if path.try_exists()? {
+                return Err(unsupported());
+            }
+            break;
+        }
+    }
+    let loose = git.join(name);
+    if loose.try_exists()? {
+        return Ok(Some(parse_id(&ref_line(&loose)?, hash)?));
+    }
+    packed
+        .get(name)
+        .map(|value| parse_id(value, hash))
+        .transpose()
 }
 
 fn verified_commit<'a>(

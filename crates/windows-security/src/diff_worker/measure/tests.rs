@@ -1431,3 +1431,109 @@ fn repeated_sparse_trees_share_one_traversal_and_path_budget() {
     assert!(expand_index(&store, vec![dir("x/".repeat(MAX_DEPTH), id)]).is_err());
     assert!(expand_index(&store, vec![dir("file/".into(), blob)]).is_err());
 }
+
+#[test]
+fn branch_status_reports_only_verified_local_origin_refs() {
+    use crate::git_status::Options;
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let command = |args: &[&str]| git_bytes(&root, args, &[]);
+        command(&[
+            "init",
+            "--template=",
+            "--initial-branch=main",
+            &format!("--object-format={format}"),
+        ]);
+        command(&["config", "core.filemode", "false"]);
+        command(&["config", "core.autocrlf", "false"]);
+        command(&["config", "remote.origin.url", "file:///unused"]);
+        command(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        command(&["config", "branch.main.remote", "origin"]);
+        command(&["config", "branch.main.merge", "refs/heads/開発/test"]);
+        fs::create_dir(root.join("sub")).unwrap();
+        let status = |args: &str| query(&root, Query::Status(Options::parse(args).unwrap(), "sub"));
+        let index = root.join(".git/index");
+        let check = || {
+            let before = fs::read(&index).ok();
+            for text in ["status -sb", "status --porcelain=v1 --branch -uall"] {
+                let mut args = vec!["--no-optional-locks", "-C", "sub"];
+                args.extend(text.split_ascii_whitespace());
+                let expected = command(&args);
+                assert_eq!(status(text).unwrap(), expected, "{format} {text}");
+            }
+            assert_eq!(fs::read(&index).ok(), before);
+            assert!(!root.join(".git/index.lock").exists());
+        };
+        check();
+        command(&["commit", "--allow-empty", "-qm", "start"]);
+        check();
+        // Git distinguishes two refs whose names differ only by a final
+        // ideographic space, including when one of them is absent.
+        command(&["config", "branch.main.merge", "refs/heads/main\u{3000}"]);
+        command(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        check();
+        command(&["update-ref", "refs/remotes/origin/main\u{3000}", "HEAD"]);
+        check();
+        command(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        check();
+        command(&["config", "branch.main.merge", "refs/heads/開発/test"]);
+        let upstream = "refs/remotes/origin/開発/test";
+        command(&["update-ref", upstream, "HEAD"]);
+        check();
+        fs::write(root.join("sub/tracked"), b"tracked\n").unwrap();
+        command(&["add", "."]);
+        command(&["pack-refs", "--all"]);
+        check();
+        let plain = status("status -s").unwrap();
+        let refuse = || {
+            assert!(status("status -sb").is_err());
+            assert_eq!(status("status -s").unwrap(), plain);
+        };
+        let loose = root.join(".git").join(upstream);
+        fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        let id = command(&["rev-parse", "HEAD"]);
+        for bad in [
+            b"ref: refs/heads/main\n".to_vec(),
+            b"invalid\n".to_vec(),
+            vec![b'f'; id.len() - 1],
+            vec![b'0'; id.len() - 1],
+        ] {
+            fs::write(&loose, bad).unwrap();
+            refuse();
+        }
+        fs::remove_file(&loose).unwrap();
+        let shadow = "refs/heads/origin/開発/test";
+        command(&["update-ref", shadow, "HEAD"]);
+        refuse();
+        command(&["pack-refs", "--all"]);
+        refuse();
+        command(&["update-ref", "-d", shadow]);
+        check();
+        for (key, bad, restore) in [
+            (
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/custom/*",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ),
+            ("branch.main.remote", ".", "origin"),
+            (
+                "branch.main.merge",
+                "refs/heads/../main",
+                "refs/heads/開発/test",
+            ),
+        ] {
+            command(&["config", key, bad]);
+            refuse();
+            command(&["config", key, restore]);
+        }
+        command(&["commit", "-qm", "ahead"]);
+        assert!(status("status -sb").is_err());
+        command(&["update-ref", upstream, "HEAD"]);
+        check();
+    }
+}

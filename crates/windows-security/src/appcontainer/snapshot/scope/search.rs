@@ -78,7 +78,7 @@ impl<'a> Scope<'a> {
     pub(in crate::appcontainer::snapshot) fn requires_directory(&self, name: &OsStr) -> bool {
         match self {
             Self::Linked { inner, .. } => inner.requires_directory(name),
-            Self::CommonGit => name == "objects" || name == "refs" || name == "info",
+            Self::CommonGit { .. } => name == "objects" || name == "refs" || name == "info",
             Self::GitMetadata(_) => true,
             Self::Search { cwd, roots, .. } => {
                 !cwd.as_os_str().is_empty()

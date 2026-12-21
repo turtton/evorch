@@ -2,7 +2,7 @@
 //! and pathname quoting. Never pass repository-provided strings to Git.
 use crate::measurement::{MAX_REFS, check_ref};
 use gix_hash::Kind;
-use std::{collections::BTreeSet, io};
+use std::{collections::BTreeMap, io};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -80,8 +80,8 @@ fn filter_header(header: &str) -> bool {
 
 fn filter_entry(line: &str) -> io::Result<()> {
     let (key, value) = line.split_once('=').ok_or_else(unsupported)?;
-    let value = value.trim();
-    match key.trim().to_ascii_lowercase().as_str() {
+    let value = value.trim_ascii();
+    match key.trim_ascii().to_ascii_lowercase().as_str() {
         "required" if !value.is_empty() => boolean(&value.to_ascii_lowercase()).map(|_| ()),
         "clean" | "smudge" | "process"
             if (1..=4096).contains(&value.len())
@@ -104,6 +104,7 @@ struct Remotes {
     ambiguous: bool,
     url: bool,
     fetch: bool,
+    standard_fetch: bool,
     promisor: bool,
     filter: bool,
 }
@@ -113,7 +114,7 @@ impl Remotes {
         // Section names are case-insensitive, remote names are not.
         if !self.origin
             && header
-                .trim()
+                .trim_ascii()
                 .strip_suffix(" \"origin\"")
                 .is_some_and(|name| name.eq_ignore_ascii_case("remote"))
         {
@@ -125,10 +126,13 @@ impl Remotes {
 
     fn entry(&mut self, line: &str) -> io::Result<()> {
         let (key, value) = line.split_once('=').unwrap_or((line, ""));
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
+        let value = value.trim_ascii();
+        match key.trim_ascii().to_ascii_lowercase().as_str() {
             "url" if !self.url && !value.is_empty() => self.url = true,
-            "fetch" if !self.fetch && !value.is_empty() => self.fetch = true,
+            "fetch" if !self.fetch && !value.is_empty() => {
+                self.fetch = true;
+                self.standard_fetch = value == "+refs/heads/*:refs/remotes/origin/*";
+            }
             "promisor" if !self.promisor && value == "true" => self.promisor = true,
             "partialclonefilter" if !self.filter && value == "blob:none" => self.filter = true,
             "promisor" | "partialclonefilter" => return Err(unsupported()),
@@ -153,29 +157,77 @@ impl Remotes {
 // even on a case-insensitive volume.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Branches {
-    names: BTreeSet<String>,
+    entries: BTreeMap<String, Tracking>,
     ambiguous: bool,
+    standard_origin: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Tracking {
+    origin: bool,
+    merge: Option<String>,
+    unsupported: bool,
 }
 
 impl Branches {
-    fn section(&mut self, header: &str) {
+    fn section<'a>(&mut self, header: &'a str) -> Option<&'a str> {
         if self.ambiguous {
-            return;
+            return None;
         }
-        let name = header.trim().split_once(" \"").and_then(|(key, value)| {
-            key.eq_ignore_ascii_case("branch")
-                .then_some(value)?
-                .strip_suffix('"')
-        });
-        self.ambiguous = !name.is_some_and(|name| {
-            self.names.len() < MAX_REFS
-                && check_ref(&format!("refs/heads/{name}")).is_ok()
-                && self.names.insert(name.to_owned())
-        });
+        let name = header
+            .trim_ascii()
+            .split_once(" \"")
+            .and_then(|(key, value)| {
+                key.eq_ignore_ascii_case("branch")
+                    .then_some(value)?
+                    .strip_suffix('"')
+            });
+        if let Some(name) = name
+            && self.entries.len() < MAX_REFS
+            && check_ref(&format!("refs/heads/{name}")).is_ok()
+            && self
+                .entries
+                .insert(name.to_owned(), Tracking::default())
+                .is_none()
+        {
+            return Some(name);
+        }
+        self.ambiguous = true;
+        None
     }
 
-    pub(super) fn unconfigured(&self, name: &str) -> bool {
-        !self.ambiguous && !self.names.contains(name)
+    fn entry(&mut self, name: &str, line: &str) {
+        let Some(target) = self.entries.get_mut(name) else {
+            self.ambiguous = true;
+            return;
+        };
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let value = value.trim_ascii();
+        match key.trim_ascii().to_ascii_lowercase().as_str() {
+            "remote" if !target.origin && value == "origin" => target.origin = true,
+            "merge"
+                if target.merge.is_none()
+                    && !value.contains(['#', ';'])
+                    && value.starts_with("refs/heads/")
+                    && check_ref(value).is_ok() =>
+            {
+                target.merge = value.strip_prefix("refs/heads/").map(str::to_owned)
+            }
+            _ => target.unsupported = true,
+        }
+    }
+
+    pub(super) fn upstream(&self, name: &str) -> io::Result<Option<&str>> {
+        if self.ambiguous {
+            return Err(unsupported());
+        }
+        let Some(target) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        if !self.standard_origin || target.unsupported || !target.origin || target.merge.is_none() {
+            return Err(unsupported());
+        }
+        Ok(target.merge.as_deref())
     }
 }
 
@@ -198,7 +250,8 @@ impl Settings {
         );
         let metadata = purpose.metadata_only();
         let mut settings = Self::default();
-        enum Section {
+        enum Section<'a> {
+            Branch(&'a str),
             Core,
             Extensions,
             Filter,
@@ -212,7 +265,9 @@ impl Settings {
         let mut format = None;
         let text = std::str::from_utf8(input).map_err(|_| unsupported())?;
         for raw in text.trim_start_matches('\u{feff}').lines() {
-            let line = raw.trim();
+            // Git trims ASCII whitespace only. In particular, an ideographic
+            // space at the end of a merge target belongs to that ref.
+            let line = raw.trim_ascii();
             if line.starts_with(['#', ';']) || line.is_empty() {
                 continue;
             }
@@ -221,24 +276,26 @@ impl Settings {
             }
             if let Some(header) = line.strip_prefix('[') {
                 let (header, tail) = header.rsplit_once(']').ok_or_else(unsupported)?;
-                if !tail.trim().is_empty() && !tail.trim().starts_with(['#', ';']) {
+                if !tail.trim_ascii().is_empty() && !tail.trim_ascii().starts_with(['#', ';']) {
                     return Err(unsupported());
                 }
                 let raw_header = header;
                 let header = header.to_ascii_lowercase();
-                let section = header.trim().split([' ', '\t', '.']).next().unwrap();
+                let section = header.trim_ascii().split([' ', '\t', '.']).next().unwrap();
                 current = match section {
-                    "core" if header.trim() == "core" => Section::Core,
+                    "core" if header.trim_ascii() == "core" => Section::Core,
                     "status" | "color" | "diff" if status => return Err(unsupported()),
                     _ if purpose == Purpose::BranchStatus && section.starts_with("branch") => {
-                        settings.branches.section(raw_header);
-                        Section::Other
+                        settings
+                            .branches
+                            .section(raw_header)
+                            .map_or(Section::Other, Section::Branch)
                     }
                     "log" | "i18n" | "pretty" | "notes" | "format" | "gpg" => {
                         settings.custom_history = true;
                         Section::Other
                     }
-                    "extensions" if header.trim() == "extensions" => {
+                    "extensions" if header.trim_ascii() == "extensions" => {
                         has_extensions = true;
                         Section::Extensions
                     }
@@ -256,6 +313,10 @@ impl Settings {
             }
             match current {
                 Section::Other => continue,
+                Section::Branch(name) => {
+                    settings.branches.entry(name, line);
+                    continue;
+                }
                 Section::Remote => {
                     remotes.entry(line)?;
                     continue;
@@ -267,8 +328,8 @@ impl Settings {
                 _ => (),
             }
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
-            let key = key.trim().to_ascii_lowercase();
-            let value = value.split(['#', ';']).next().unwrap().trim();
+            let key = key.trim_ascii().to_ascii_lowercase();
+            let value = value.split(['#', ';']).next().unwrap().trim_ascii();
             let value = value
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
@@ -322,6 +383,10 @@ impl Settings {
         // Require explicit, consistent metadata. Do not guess the object
         // format from an untrusted index, retry another format on failure,
         // or ignore an extension whose semantics the worker doesn't know.
+        if purpose == Purpose::BranchStatus {
+            settings.branches.standard_origin =
+                remotes.origin && remotes.url && remotes.standard_fetch && !remotes.ambiguous;
+        }
         settings.partial = remotes.partial(metadata)?;
         if settings.partial && version != Some(1) {
             return Err(unsupported());
@@ -350,7 +415,7 @@ pub(super) fn sparse_worktree(input: &[u8], require_cone: bool) -> io::Result<bo
     let mut section = "";
     let (mut enabled, mut cone, mut sparse) = (false, None, None);
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim_ascii();
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
@@ -360,8 +425,8 @@ pub(super) fn sparse_worktree(input: &[u8], require_cone: bool) -> io::Result<bo
             section = "index";
         } else {
             let (key, value) = line.split_once('=').ok_or_else(unsupported)?;
-            let value = boolean(&value.trim().to_ascii_lowercase())?;
-            match (section, key.trim().to_ascii_lowercase().as_str()) {
+            let value = boolean(&value.trim_ascii().to_ascii_lowercase())?;
+            match (section, key.trim_ascii().to_ascii_lowercase().as_str()) {
                 ("core", "sparsecheckout") if !enabled && value => enabled = true,
                 ("core", "sparsecheckoutcone") if cone.is_none() => cone = Some(value),
                 ("index", "sparse") if sparse.is_none() => sparse = Some(value),
@@ -612,8 +677,8 @@ mod tests {
         };
         let config = "[BrAnCh \"作業/Test\"]\nremote=origin\nmerge=refs/heads/main\n";
         let settings = branch(config);
-        assert!(settings.unconfigured("作業/test"));
-        assert!(!settings.unconfigured("作業/Test"));
+        assert_eq!(settings.upstream("作業/test").unwrap(), None);
+        assert!(settings.upstream("作業/Test").is_err());
         for bad in [
             "[branch.other]",
             "[branch \"../main\"]",
@@ -622,7 +687,7 @@ mod tests {
             "[branch \"作業/Test\"]",
         ] {
             let input = format!("{config}{bad}\n");
-            assert!(!branch(&input).unconfigured("new"));
+            assert!(branch(&input).upstream("new").is_err());
             assert_eq!(
                 Settings::parse(input.as_bytes(), Purpose::Comparison)
                     .unwrap()
@@ -635,8 +700,8 @@ mod tests {
         for n in 0..MAX_REFS {
             writeln!(&mut text, "[branch \"b{n}\"]").unwrap();
         }
-        assert!(branch(&text).unconfigured("new"));
+        assert_eq!(branch(&text).upstream("new").unwrap(), None);
         text.push_str("[branch \"one-more\"]");
-        assert!(!branch(&text).unconfigured("new"));
+        assert!(branch(&text).upstream("new").is_err());
     }
 }

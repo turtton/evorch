@@ -317,6 +317,10 @@ impl Invocation {
         matches!(&self.first.0, Kind::Git(operation, _) if !matches!(operation, git::Operation::Measure(_)))
     }
 
+    pub(in crate::appcontainer) fn branch_status(&self) -> bool {
+        matches!(&self.first.0, Kind::Git(git::Operation::Status(options), _) if options.branch)
+    }
+
     pub(in crate::appcontainer) fn layout<'a>(
         &'a self,
         cwd: &'a std::path::Path,

@@ -34,12 +34,12 @@ pub(super) struct Head {
 pub(super) fn head(
     git: &Path,
     store: &gix_odb::Handle,
-    hash: Kind,
+    settings: &config::Settings,
     budget: &mut Budget,
     coverage: Coverage,
     links: tree::Gitlinks,
 ) -> io::Result<Head> {
-    let (branch, tree) = refs::head_tree(git, store, hash, budget)?;
+    let (branch, tree) = refs::head_tree(git, store, settings, budget)?;
     let base = tree
         .map(|tree| tree::flatten(store, tree, budget, links))
         .transpose()?;
@@ -220,7 +220,7 @@ pub(in crate::diff_worker) fn run(
             (before, committed.as_slice(), true, no_renames)
         }
         Source::Index { no_renames } | Source::IndexIgnoringSubmodules { no_renames } => {
-            let base = head(&git, &store, settings.format, &mut budget, coverage, links)?
+            let base = head(&git, &store, settings, &mut budget, coverage, links)?
                 .base
                 .unwrap_or_default();
             (base, entries, true, no_renames)
@@ -242,7 +242,7 @@ pub(in crate::diff_worker) fn run(
             (before, entries, cached, no_renames)
         }
         Source::Head { no_renames } => (
-            head(&git, &store, settings.format, &mut budget, coverage, links)?
+            head(&git, &store, settings, &mut budget, coverage, links)?
                 .base
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
             entries,

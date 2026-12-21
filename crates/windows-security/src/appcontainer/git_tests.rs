@@ -923,6 +923,25 @@ fn a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status() {
     compare("sub folder", "git status -sb");
     execute("", "git diff HEAD", false);
     f.git(&["commit", "-qm", "base"]);
+    let current = String::from_utf8(f.git(&["branch", "--show-current"])).unwrap();
+    f.git(&["config", "remote.origin.url", "file:///unused"]);
+    f.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    ]);
+    f.git(&[
+        "config",
+        &format!("branch.{}.remote", current.trim()),
+        "origin",
+    ]);
+    f.git(&[
+        "config",
+        &format!("branch.{}.merge", current.trim()),
+        "refs/heads/main",
+    ]);
+    compare("sub folder", "git status -sb");
+    f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     fs::write(&file, b"staged\r\n").unwrap();
     f.git(&["add", "."]);
     fs::write(&file, b"working\r\n").unwrap();
