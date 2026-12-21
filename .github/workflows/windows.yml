@@ -98,7 +98,7 @@ jobs:
       - run: cargo test --locked -p test-support --lib state_directory_is_removed_when_the_process_exits
       - run: cargo test --locked -p apply-patch --test windows
       - run: cargo test --locked -p sandbox --features keychain --test windows
-      - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::" "network::public_read::"
+      - run: cargo test --locked -p sandbox --features keychain --lib -- exec::environment::tests git_environment_is_removed_before_explicit_overrides scratch::windows::orphans owned::pty_unix::conpty windows::owner::tests "cpu_budget::" "boundary::" "pinned::shadowing_tests::" "network::public_read::"
       - run: cargo test --locked -p storage --test live_read --test discord_reply_input --test admin_audit --test owned_graphs_admin
       # These integrations also build the server and checker fixtures for
       # the remaining jobs. Preserve their diagnostics after another failure.

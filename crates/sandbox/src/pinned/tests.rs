@@ -1,6 +1,7 @@
 use std::io::Read as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+use super::shadowing_tests::region;
 use super::*;
 use crate::boundary::{LivePaths, SandboxBoundary, ThreadReadDirectory};
 
@@ -26,15 +27,6 @@ fn layout() -> Layout {
         _temp: temp,
         workspace,
         outside,
-    }
-}
-
-fn region(path: &Path, access: PathAccess) -> BoundaryRegion {
-    BoundaryRegion {
-        path: path.to_owned(),
-        access,
-        identity: None,
-        fixed_root: false,
     }
 }
 

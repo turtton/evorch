@@ -72,7 +72,7 @@ impl SandboxBoundary {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl BoundarySnapshot {
     pub(crate) fn from_regions(regions: Vec<SnapshotRegion>) -> Self {
         Self {

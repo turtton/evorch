@@ -63,6 +63,7 @@ impl TargetSelection {
         if self.relative.as_os_str().is_empty() {
             self.check_identity(&fd)?;
         }
+        self.check_not_shadowed(&fd, &seen)?;
         let kind = if fd.metadata()?.is_dir() {
             TargetKind::Directory
         } else {

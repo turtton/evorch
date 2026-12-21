@@ -87,6 +87,21 @@ impl SeatbeltProfile {
         })
     }
 
+    /// The profile a launch uses: the regions of [`Self::compile`] with the
+    /// execution, process and device rules every launched process needs.
+    pub fn compile_launch(snapshot: &BoundarySnapshot) -> Result<Self, SandboxError> {
+        let regions = Self::compile(snapshot)?;
+        let body = &regions.source[HEADER.len()..];
+        Ok(Self {
+            source: format!(
+                "{HEADER}{}{body}{}",
+                super::base::BEFORE_REGIONS,
+                super::base::AFTER_REGIONS
+            ),
+            params: regions.params,
+        })
+    }
+
     /// The SBPL source. It names paths only through `(param "NAME")`.
     pub fn source(&self) -> &str {
         &self.source
