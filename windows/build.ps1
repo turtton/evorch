@@ -85,11 +85,21 @@ if ($TestWorker -or $TestRecovery -or $BuildWorkbenchTests) {
                 # Keep each preparation failure fatal, but still run the other
                 # installed tools and report their independent results.
                 $toolIdentities = @{}
-                foreach ($tool in Get-EvorchPackagedTools) {
+                # Download each distribution once. Preserve the identity of
+                # every individual executable and its manifest across testing.
+                $images = Get-EvorchCoreutils
+                foreach ($group in 'lua', 'coreutils') {
                     try {
-                        & "$PSHOME/pwsh.exe" -NoProfile -NonInteractive -File "$PSScriptRoot/qualify-$tool.ps1" -Installation $install.FullName
-                        if ($LASTEXITCODE) { throw "Could not prepare the $tool fixture" }
-                        $toolIdentities[$tool] = Get-EvorchToolIdentity $install.FullName $tool
+                        & "$PSHOME/pwsh.exe" -NoProfile -NonInteractive -File "$PSScriptRoot/qualify-$group.ps1" -Installation $install.FullName
+                        if ($LASTEXITCODE) { throw "Could not prepare the $group fixture" }
+                        $aliases = if ($group -eq 'lua') { 'lua' } else { $images.Keys }
+                        foreach ($tool in $aliases) {
+                            $identity = Get-EvorchToolIdentity $install.FullName $tool
+                            if ($group -eq 'coreutils' -and !$identity.StartsWith($images[$tool].Sha256, [StringComparison]::Ordinal)) {
+                                throw "Unexpected installed $tool image"
+                            }
+                            $toolIdentities[$tool] = $identity
+                        }
                     } catch {
                         $failures += $_.Exception.Message
                         Write-Warning $_.Exception.Message

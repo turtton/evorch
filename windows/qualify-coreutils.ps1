@@ -1,8 +1,9 @@
 #Requires -Version 7.0
-# Use only the upstream multi-call program. Keep its license in
-# THIRD_PARTY_NOTICES.md. Only the isolated worker tests may launch it.
+# Use only pinned single-command programs. Keep the upstream license
+# in THIRD_PARTY_NOTICES.md. Only the isolated worker tests may launch them.
 param([Parameter(Mandatory)][string]$Installation)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/package.ps1"
 $fixture = Join-Path $Installation ("coreutils-fixture-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
@@ -18,23 +19,27 @@ try {
     }
     Write-Host "Coreutils archive took $($timer.ElapsedMilliseconds) ms"
     $timer.Restart()
-    $image = Join-Path $fixture 'coreutils.exe'
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
-        $entry = $zip.GetEntry("$base/coreutils.exe")
-        if (!$entry -or $entry.Length -ne 14327296) { throw 'Unexpected coreutils image' }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $image)
+        foreach ($part in (Get-EvorchCoreutils).GetEnumerator()) {
+            $name = $part.Key
+            $member = "$base/$name.exe"
+            $entries = @($zip.Entries | Where-Object { $_.FullName -ieq $member })
+            if ($entries.Count -ne 1 -or $entries[0].FullName -cne $member -or
+                $entries[0].Length -ne $part.Value.Bytes) { throw "Unexpected archive entry for $name" }
+            $image = Join-Path $fixture "$name.exe"
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $image)
+            if ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -cne $part.Value.Sha256) {
+                throw "Could not verify the $name executable"
+            }
+            & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name $name -Program $image
+            $identity = Get-EvorchToolIdentity $Installation $name
+            if (!$identity.StartsWith($part.Value.Sha256, [StringComparison]::Ordinal)) {
+                throw "Installed $name image changed"
+            }
+        }
     } finally {
         $zip.Dispose()
-    }
-    $imageHash = '2ad4d30e289e2a6a7d55ff363d9d417c253ff8eef5ba71d9de89022172ac96db'
-    if ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -ne $imageHash) {
-        throw 'Could not verify the coreutils executable'
-    }
-    & "$PSScriptRoot/install-shell-tool.ps1" -Installation $Installation -Name coreutils -Program $image
-    $installed = Join-Path $Installation 'shell-tools/coreutils/coreutils.exe'
-    if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $imageHash) {
-        throw 'Installed coreutils image changed'
     }
     Write-Host "Coreutils installation took $($timer.ElapsedMilliseconds) ms"
 } finally {

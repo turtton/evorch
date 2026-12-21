@@ -295,13 +295,33 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("With the desktop package aliases installed"));
         assert!(!description(name).contains("@jq"));
         assert!(!description(name).contains("@python"));
+        assert!(!description(name).contains("@coreutils"));
+        for alias in [
+            "@sort",
+            "@uniq",
+            "@head",
+            "@tail",
+            "@tr",
+            "@nl",
+            "@base64",
+            "@fold",
+            "@tac",
+            "@printf",
+            "@seq",
+            "@paste",
+            "@od",
+            "@sha256sum",
+            "@truncate",
+        ] {
+            assert!(description(name).contains(alias), "{name} missing {alias}");
+        }
         assert!(
             description(name).contains(r#"argv ["@lua","script.lua"] | findstr /i total | sort"#)
         );
-        assert!(description(name).contains(
-            r#"argv ["@coreutils","cat","rows.csv"] | argv ["@coreutils","cut","-d,","-f1"]"#
-        ));
-        assert!(description(name).contains(r#"type rows.csv | argv ["@coreutils","wc","-l"]"#));
+        assert!(
+            description(name).contains(r#"argv ["@cat","rows.csv"] | argv ["@cut","-d,","-f1"]"#)
+        );
+        assert!(description(name).contains(r#"type rows.csv | argv ["@wc","-l"]"#));
         assert!(description(name).contains("git branch --show-current"));
         assert!(description(name).contains("git rev-parse HEAD"));
         assert!(description(name).contains("git diff -- src/main.rs"));

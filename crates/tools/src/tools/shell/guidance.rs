@@ -33,8 +33,9 @@ pub(in crate::tools) const SEARCH: &str = concat!(
     r#"Pass literal arguments via argv ["./tool.exe","a&b"]. Use type rows.csv | argv ["./parse.exe"] | argv ["./report.exe"] for project filters. "#,
     "Project programs after a pipe require a read-only project copy for every stage. Never combine them with a leading search, Git or a registered tool. ",
     r#"With the desktop package aliases installed, try argv ["@lua","script.lua"] | findstr /i total | sort or "#,
-    r#"argv ["@coreutils","cat","rows.csv"] | argv ["@coreutils","cut","-d,","-f1"]. "#,
-    r#"Registered tools can follow filters or builtins as in type rows.csv | argv ["@coreutils","wc","-l"]. They share a read-only project and writable scratch, cannot launch children and cannot mix with project programs. "#,
+    r#"argv ["@cat","rows.csv"] | argv ["@cut","-d,","-f1"]. "#,
+    r#"Registered tools can follow filters or builtins as in type rows.csv | argv ["@wc","-l"]. They share a read-only project and writable scratch, cannot launch children and cannot mix with project programs. "#,
+    "Other packaged aliases are @sort, @uniq, @head, @tail, @tr, @nl, @base64, @fold, @tac, @printf, @seq, @paste, @od, @sha256sum and @truncate. ",
     "A leading search limits available files. Up to four stages total.",
 );
 

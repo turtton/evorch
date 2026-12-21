@@ -18,6 +18,10 @@ use tools::tools::run_js::{
     worker::{LaunchError, WorkerConnection},
 };
 
+// Lua's cancellation test needs an exclusive window to verify that both
+// installation pins are released. Other worker tests still run in parallel.
+static LUA_INSTALLATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // The shell handle allocator belongs to the process. build.ps1 owns and
 // removes this private installation after every test in the harness exits.
 fn configure_shell_handles() {

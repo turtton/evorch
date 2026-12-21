@@ -128,6 +128,7 @@ async fn standalone_lua_reads_a_project_script_and_piped_data_in_isolation() {
 
     // Wait on the shell's open input pipe while the host verifies both
     // installation pins. The readiness marker avoids racing process startup.
+    let _exclusive = super::LUA_INSTALLATION.lock().await;
     let wait = json!([
         "@lua",
         "-e",

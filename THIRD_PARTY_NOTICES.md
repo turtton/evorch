@@ -7,7 +7,7 @@ where it lives, and under which license it is used.
 
 ## Windows coreutils (MIT)
 
-The Windows desktop artifact includes the unmodified multi-call executable
+The Windows desktop artifact includes unmodified standalone executables
 from [uutils coreutils 0.13.0](https://github.com/uutils/coreutils/releases/tag/0.13.0)
 for x64 MSVC. The upstream package includes the following license.
 
