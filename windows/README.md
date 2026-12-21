@@ -291,8 +291,10 @@ allowed. Each capture command runs in a single-process Job. If Git needs to
 run a clean or process filter to read the working tree, the capture fails
 and the conversation can continue without a replayable snapshot.
 
-The installed comparison test runs in debug builds. Release activation
-is pending that test on Windows.
+Debug and release builds use the same replay path. The packaged test
+records a conversation, changes the live checkout, then verifies both
+runs against a local mock provider. It also checks that missing measurement
+or verification tools stop the comparison before any provider request.
 
 ## Frozen benchmark runs
 

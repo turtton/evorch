@@ -232,14 +232,6 @@ pub async fn run_with_cleanup(
     mut on_run: impl FnMut(&RunReport),
     mut on_cleanup: impl FnMut(&Path, &crate::cleanup::Report),
 ) -> Result<Evaluation, EvalError> {
-    // Keep release builds gated until the installed desktop test qualifies
-    // capture, provider preflight, both arms, verification and retirement.
-    #[cfg(all(windows, not(debug_assertions)))]
-    if deps.isolation == Isolation::Production {
-        return Err(EvalError::Usage(
-            "the isolated Windows replay measurement worker is unavailable".into(),
-        ));
-    }
     let user_config_dir = args
         .user_config_dir
         .clone()

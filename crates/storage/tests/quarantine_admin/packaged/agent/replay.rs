@@ -227,24 +227,6 @@ async fn packaged_core_replays_a_captured_thread_and_verifies_both_arms() {
     #[cfg(windows)]
     {
         let count = mock.recorded_requests().len();
-        // Release activation follows the installed debug qualification.
-        if !cfg!(debug_assertions) {
-            let blocked = evaluate(&desktop, &thread, "release", verify).await;
-            desktop.stop(core).await;
-            assert!(!blocked.status.success(), "{blocked:?}");
-            let message = format!(
-                "{} {}",
-                String::from_utf8_lossy(&blocked.stdout),
-                String::from_utf8_lossy(&blocked.stderr)
-            );
-            assert!(
-                message.contains("the isolated Windows replay measurement worker is unavailable"),
-                "{message}"
-            );
-            assert_eq!(mock.recorded_requests().len(), count);
-            assert_eq!(fs::read_to_string(source).unwrap(), live);
-            return;
-        }
         for (name, check) in [
             ("missing-worker", verify),
             ("missing-verifier", r".\not-staged.exe"),
