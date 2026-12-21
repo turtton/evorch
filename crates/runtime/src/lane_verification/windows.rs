@@ -2,25 +2,13 @@
 //! then prove containment again using only pinned directory identities.
 use super::*;
 use std::{fs::File, io, path::Component};
-use windows_security::{
-    file_times, identity,
-    installation::{Directory, local_name, same_name},
-    relative,
-};
+use windows_security::{file_times, identity, installation::same_name, relative};
 
 fn unavailable() -> LaneError {
     operation(LaneOperationError::EvidenceUnavailable)
 }
 
-fn local(path: &Path) -> io::Result<()> {
-    local_name(path)?;
-    for part in path.components() {
-        if let Component::Normal(name) = part {
-            relative::check_long_name(name.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
-        }
-    }
-    Ok(())
-}
+use crate::windows_paths::{local, pin_under};
 
 pub(super) fn resolve(workspace: Option<&Path>, reference: &Path) -> Result<PathBuf, LaneError> {
     if let Some(dir) = workspace {
@@ -52,22 +40,6 @@ pub(super) fn resolve(workspace: Option<&Path>, reference: &Path) -> Result<Path
     Ok(path)
 }
 
-fn parent_under(parent: &Path, dirs: &[PathBuf]) -> Result<(Directory, Directory), LaneError> {
-    for root in dirs {
-        if local(root).is_err() || !parent.ancestors().any(|part| same_name(root, part).is_ok()) {
-            continue;
-        }
-        let Ok(base) = Directory::pin(root) else {
-            continue;
-        };
-        let dir = Directory::pin(parent).map_err(|_| unavailable())?;
-        if base.relative_directory(&dir).is_ok_and(|r| r.is_some()) {
-            return Ok((base, dir));
-        }
-    }
-    Err(unavailable())
-}
-
 #[derive(PartialEq, Eq)]
 struct Stamp {
     id: (u64, u64),
@@ -92,7 +64,8 @@ fn stamp(file: &File) -> io::Result<Stamp> {
 
 pub(super) fn file_digest(path: &Path, dirs: &[PathBuf]) -> Result<String, LaneError> {
     local(path).map_err(|_| unavailable())?;
-    let (_root, parent) = parent_under(path.parent().ok_or_else(unavailable)?, dirs)?;
+    let (_root, parent) =
+        pin_under(path.parent().ok_or_else(unavailable)?, dirs).map_err(|_| unavailable())?;
     let leaf = Path::new(path.file_name().ok_or_else(unavailable)?);
     let open = || -> io::Result<(File, Stamp)> {
         let file = relative::open_source(parent.handle(), leaf)?;

@@ -384,10 +384,13 @@ impl AgentRuntime {
                     }
                 }
                 ArtifactRevision::CommitSha(expected) => {
-                    let workspace = allowed_path(workspace.as_deref().ok_or_else(fail)?, &dirs)?;
+                    let mut paths = crate::pull_requests::checkout::Observation::default();
+                    let workspace = paths
+                        .authorized(workspace.as_deref().ok_or_else(fail)?, &dirs)
+                        .ok_or_else(fail)?;
                     let reader = crate::git_read::GitReader::owned(
                         Instant::now() + Duration::from_secs(10),
-                        ledger.clone(),
+                        ledger,
                     );
                     let (repository, branch) = if let Some(facts) = facts {
                         if facts.head_sha != expected.to_ascii_lowercase() {
@@ -410,12 +413,13 @@ impl AgentRuntime {
                             branch,
                         )
                     };
-                    let resolved = crate::pull_requests::checkout::resolve_blocking(
+                    let resolved = crate::pull_requests::checkout::resolve_observed(
+                        &mut paths,
+                        &reader,
                         &dirs,
                         Some(&repository),
                         &branch,
-                        Duration::from_secs(10),
-                        ledger,
+                        &|_, _| {},
                     );
                     let crate::pull_requests::CheckoutResolution::Found(checkout) = resolved else {
                         return Err(fail());
@@ -450,6 +454,7 @@ impl AgentRuntime {
         .map_err(|_| operation(LaneOperationError::EvidenceUnavailable))?
     }
 }
+#[cfg(not(windows))]
 fn allowed_path(path: &Path, dirs: &[PathBuf]) -> Result<PathBuf, LaneError> {
     let path = path
         .canonicalize()

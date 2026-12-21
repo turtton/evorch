@@ -26,6 +26,15 @@ use std::time::{Duration, Instant};
 use crate::git_read::{GitReadError, GitReader};
 use crate::repository::parse_remote;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::Observation;
+#[cfg(not(windows))]
+mod portable;
+#[cfg(not(windows))]
+pub(crate) use portable::Observation;
+
 /// The most checkouts one resolution looks at; more is "too many to be sure".
 pub const MAX_CHECKOUT_CANDIDATES: usize = 32;
 
@@ -164,17 +173,14 @@ pub(crate) fn resolve_call_with(
     let Some(head_repository) = head_repository else {
         return Missing(CheckoutMiss::HeadRepositoryUnknown);
     };
-    let Ok(canonical) = std::fs::canonicalize(call_dir) else {
+    let mut paths = Observation::default();
+    let Some(canonical) = paths.authorized(call_dir, dirs) else {
         return Missing(CheckoutMiss::NoCheckout);
     };
-    if canonical != call_dir || !canonical.is_dir() {
-        return Missing(CheckoutMiss::NoCheckout);
-    }
-    let in_range = dirs
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .any(|dir| canonical.starts_with(dir));
-    if !in_range {
+    // A Windows pin already checked the original spelling and permits
+    // either the drive or verbatim form of this one directory.
+    #[cfg(not(windows))]
+    if canonical != call_dir {
         return Missing(CheckoutMiss::NoCheckout);
     }
     let toplevel = match git_text(
@@ -187,7 +193,8 @@ pub(crate) fn resolve_call_with(
         Ok(None) => return Missing(CheckoutMiss::NoCheckout),
         Err(miss) => return Missing(miss),
     };
-    let Ok(toplevel) = std::fs::canonicalize(toplevel.trim_end_matches('\n')) else {
+    let Ok(Some(toplevel)) = paths.top(&canonical, Path::new(toplevel.trim_end_matches('\n')))
+    else {
         return Missing(CheckoutMiss::ReadFailed);
     };
     match inspect(reader, &toplevel, &head_repository, head_branch, hook) {
@@ -223,6 +230,26 @@ pub(crate) fn resolve_with(
     head_branch: &str,
     hook: &dyn Fn(Stage, &Path),
 ) -> CheckoutResolution {
+    resolve_observed(
+        &mut Observation::default(),
+        reader,
+        dirs,
+        head_repository,
+        head_branch,
+        hook,
+    )
+}
+
+/// The caller can retain the directory observation through additional
+/// evidence reads (index flags, status and final HEAD).
+pub(crate) fn resolve_observed(
+    paths: &mut Observation,
+    reader: &GitReader,
+    dirs: &[PathBuf],
+    head_repository: Option<&str>,
+    head_branch: &str,
+    hook: &dyn Fn(Stage, &Path),
+) -> CheckoutResolution {
     use CheckoutResolution::Missing;
     let head_repository = head_repository
         .map(|repository| repository.trim().to_ascii_lowercase())
@@ -234,7 +261,7 @@ pub(crate) fn resolve_with(
     let Some(head_repository) = head_repository else {
         return Missing(CheckoutMiss::HeadRepositoryUnknown);
     };
-    let candidates = match candidates(reader, dirs) {
+    let candidates = match candidates(reader, dirs, paths) {
         Ok(candidates) => candidates,
         Err(miss) => return Missing(miss),
     };
@@ -289,12 +316,20 @@ fn git_text(
 
 /// The canonical checkouts in range, sorted. A directory contributes the checkout it
 /// belongs to, and the worktrees of that repository that are located under it.
-fn candidates(reader: &GitReader, dirs: &[PathBuf]) -> Result<BTreeSet<PathBuf>, CheckoutMiss> {
-    let roots: BTreeSet<PathBuf> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .filter(|dir| dir.is_dir())
-        .collect();
+fn candidates(
+    reader: &GitReader,
+    dirs: &[PathBuf],
+    paths: &mut Observation,
+) -> Result<BTreeSet<PathBuf>, CheckoutMiss> {
+    let mut roots = BTreeSet::new();
+    for dir in dirs {
+        if Instant::now() >= reader.deadline() {
+            return Err(CheckoutMiss::TimedOut);
+        }
+        if let Some(root) = paths.root(dir)? {
+            roots.insert(root);
+        }
+    }
     let mut found = BTreeSet::new();
     for root in &roots {
         let Some(toplevel) =
@@ -302,49 +337,61 @@ fn candidates(reader: &GitReader, dirs: &[PathBuf]) -> Result<BTreeSet<PathBuf>,
         else {
             continue;
         };
-        let Ok(toplevel) = std::fs::canonicalize(toplevel.trim_end_matches('\n')) else {
+        let Some(toplevel) = paths.top(root, Path::new(toplevel.trim_end_matches('\n')))? else {
             continue;
         };
         found.insert(toplevel.clone());
+        // With -z Git leaves UTF-8 names and embedded whitespace intact.
+        // In particular a non-ASCII Windows checkout must not disappear
+        // from the ambiguity check because Git quoted it.
         let Some(list) = git_text(
             reader,
             &toplevel,
-            &["worktree", "list", "--porcelain"],
+            &["worktree", "list", "--porcelain", "-z"],
             LIST_LIMIT,
         )?
         else {
-            continue;
+            return Err(CheckoutMiss::ReadFailed);
         };
-        for entry in worktrees(&list) {
-            if let Ok(path) = std::fs::canonicalize(entry)
-                && path.starts_with(root)
-            {
+        for entry in worktrees(&list)? {
+            if Instant::now() >= reader.deadline() {
+                return Err(CheckoutMiss::TimedOut);
+            }
+            if let Some(path) = paths.linked(root, Path::new(entry))? {
                 found.insert(path);
             }
-        }
-        if found.len() > MAX_CHECKOUT_CANDIDATES {
-            break;
+            if found.len() > MAX_CHECKOUT_CANDIDATES {
+                return Err(CheckoutMiss::TooManyCandidates);
+            }
         }
     }
     Ok(found)
 }
 
-/// The paths of the live, non-bare worktrees in `git worktree list --porcelain` output.
-/// Quoted paths (unusual characters) are skipped rather than guessed at.
-fn worktrees(list: &str) -> Vec<&str> {
-    list.split("\n\n")
-        .filter_map(|block| {
-            let mut path = None;
-            for line in block.lines() {
-                if let Some(value) = line.strip_prefix("worktree ") {
-                    path = Some(value);
-                } else if line == "bare" || line.starts_with("prunable") {
-                    return None;
-                }
+/// The paths of live, non-bare worktrees in the NUL-delimited format.
+/// A partial record can hide a second match. Never guess its contents.
+fn worktrees(list: &str) -> Result<Vec<&str>, CheckoutMiss> {
+    let data = list.strip_suffix("\0\0").ok_or(CheckoutMiss::ReadFailed)?;
+    let mut live = Vec::new();
+    for block in data.split("\0\0") {
+        let mut fields = block.split('\0');
+        let path = fields
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .filter(|path| !path.is_empty())
+            .ok_or(CheckoutMiss::ReadFailed)?;
+        let mut omit = false;
+        for field in fields {
+            if field.is_empty() || field.starts_with("worktree ") {
+                return Err(CheckoutMiss::ReadFailed);
             }
-            path.filter(|path| !path.starts_with('"'))
-        })
-        .collect()
+            omit |= field == "bare" || field == "prunable" || field.starts_with("prunable ");
+        }
+        if !omit {
+            live.push(path);
+        }
+    }
+    Ok(live)
 }
 
 /// HEAD as read at one moment: the branch it is on (`None` when detached) and its commit.
