@@ -8,6 +8,7 @@ use routing::{ChainMember, MemberKey, ResolvedRoute};
 use serde::{Deserialize, Serialize};
 
 use super::classify;
+use super::family::is_deepseek_v41_flash;
 
 const MAX_BYTES: usize = 131_072;
 
@@ -53,14 +54,28 @@ pub(crate) struct Table {
     pub(crate) bodies: BTreeMap<String, FrozenBody>,
     pub(crate) families: BTreeMap<String, Selection>,
     pub(crate) members: Vec<(MemberKey, Selection)>,
+    /// The Worker model supplement selected at run start for the confirmed
+    /// DeepSeek IDs. Absent in snapshots written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_default: Option<Selection>,
 }
 
 impl Table {
-    fn for_target(&self, key: &MemberKey, chain: bool) -> &Selection {
-        if chain && let Ok(index) = self.members.binary_search_by(|(member, _)| member.cmp(key)) {
-            return &self.members[index].1;
+    pub(crate) fn for_target(&self, key: &MemberKey, chain: bool) -> &Selection {
+        let selection = if chain
+            && let Ok(index) = self.members.binary_search_by(|(member, _)| member.cmp(key))
+        {
+            &self.members[index].1
+        } else {
+            &self.families[classify(&key.model).config_key()]
+        };
+        if selection.preset.is_none()
+            && is_deepseek_v41_flash(&key.model)
+            && let Some(default) = &self.model_default
+        {
+            return default;
         }
-        &self.families[classify(&key.model).config_key()]
+        selection
     }
 
     pub(crate) fn initial(&self, selected: &InitialPromptSelection) -> Selection {
@@ -126,6 +141,14 @@ impl Table {
                         .is_none_or(|p| p.source != ModelPresetSource::Entry)
                         && s != &self.families[family])
             })
+            || self.model_default.as_ref().is_some_and(|s| {
+                s.family != "generic"
+                    || !valid(s)
+                    || s.preset.as_ref().is_none_or(|p| {
+                        p.source != ModelPresetSource::Default
+                            || p.name != super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET
+                    })
+            })
         {
             return Err("invalid frozen model preset table");
         }
@@ -133,6 +156,7 @@ impl Table {
             .families
             .values()
             .chain(self.members.iter().map(|(_, selection)| selection))
+            .chain(self.model_default.iter())
             .flat_map(|s| {
                 std::iter::once(format!("family-{}", s.family))
                     .chain(s.preset.iter().map(|p| p.name.clone()))
@@ -398,7 +422,35 @@ mod tests {
             bodies,
             families,
             members: vec![],
+            model_default: None,
         }
+    }
+
+    fn supplement() -> Selection {
+        Selection {
+            family: "generic".to_owned(),
+            preset: Some(PresetRef {
+                name: super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET.to_owned(),
+                source: ModelPresetSource::Default,
+            }),
+        }
+    }
+
+    fn table_with_default(gpt: String, supplement_body: String) -> Table {
+        let mut table = table(gpt);
+        table.model_default = Some(supplement());
+        table.bodies.insert(
+            super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET.to_owned(),
+            FrozenBody {
+                text: supplement_body,
+                user_override: false,
+            },
+        );
+        table
+    }
+
+    fn deepseek() -> MemberKey {
+        route("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast").member_key()
     }
 
     fn message(text: String) -> Message {
@@ -510,6 +562,237 @@ mod tests {
             encoded["applied"],
             serde_json::json!({"profile": "profile", "model": "gpt-6.2-sol"}),
             "a rewritten snapshot uses the current form"
+        );
+    }
+
+    #[test]
+    fn model_default_is_used_only_without_a_selected_preset_for_the_confirmed_model() {
+        let table = table_with_default("GPT text".into(), "DeepSeek supplement".into());
+        let default = supplement();
+        assert_eq!(table.for_target(&deepseek(), false), &default);
+        assert_eq!(table.for_target(&deepseek(), true), &default);
+        assert_eq!(
+            table.for_target(&route("deepseek-v4.1-flash").member_key(), false),
+            &default
+        );
+        assert_eq!(
+            table.for_target(&route("claude-opus-4-6").member_key(), false),
+            &table.families["claude"]
+        );
+        assert_eq!(
+            table.for_target(&route("deepseek-v4-flash").member_key(), false),
+            &table.families["generic"]
+        );
+
+        let mut with_member = table.clone();
+        with_member.members = vec![(
+            deepseek(),
+            Selection {
+                family: "generic".into(),
+                preset: None,
+            },
+        )];
+        assert_eq!(with_member.for_target(&deepseek(), true), &default);
+
+        let mut entry = table.clone();
+        entry.members = vec![(
+            deepseek(),
+            Selection {
+                family: "generic".into(),
+                preset: Some(PresetRef {
+                    name: "entry".into(),
+                    source: ModelPresetSource::Entry,
+                }),
+            },
+        )];
+        entry.bodies.insert(
+            "entry".into(),
+            FrozenBody {
+                text: "Entry body".into(),
+                user_override: false,
+            },
+        );
+        assert_eq!(
+            entry
+                .for_target(&deepseek(), true)
+                .preset
+                .as_ref()
+                .unwrap()
+                .name,
+            "entry"
+        );
+
+        let mut family = table.clone();
+        family.families.get_mut("generic").unwrap().preset = Some(PresetRef {
+            name: "family".into(),
+            source: ModelPresetSource::Family,
+        });
+        family.bodies.insert(
+            "family".into(),
+            FrozenBody {
+                text: "Family body".into(),
+                user_override: false,
+            },
+        );
+        assert_eq!(
+            family
+                .for_target(&deepseek(), false)
+                .preset
+                .as_ref()
+                .unwrap()
+                .name,
+            "family"
+        );
+    }
+
+    #[test]
+    fn slot_and_apply_switch_the_model_default_at_the_chain_boundary() {
+        let source = selection(route("claude-opus-4-6"));
+        let (frozen, initial) = FrozenModelSystem::assemble(
+            table_with_default(String::new(), "DeepSeek supplement".into()),
+            &source,
+            "role",
+            "fixed",
+        )
+        .unwrap();
+        assert_eq!(initial, "role\n\nfixed");
+        let mut messages = vec![message(initial.clone())];
+        let encoded = serde_json::to_vec(&frozen).unwrap();
+        assert!(
+            String::from_utf8(encoded)
+                .unwrap()
+                .contains("model_default"),
+            "the frozen default is saved"
+        );
+        let mut restored: FrozenModelSystem =
+            serde_json::from_slice(&serde_json::to_vec(&frozen).unwrap()).unwrap();
+        restored.validate(&messages).unwrap();
+        restored.apply(&mut messages, deepseek()).unwrap();
+        assert_eq!(
+            system_text(&messages).unwrap(),
+            "role\n\nDeepSeek supplement\n\nfixed"
+        );
+        restored.validate(&messages).unwrap();
+        restored
+            .apply(&mut messages, source.target.member_key())
+            .unwrap();
+        assert_eq!(system_text(&messages).unwrap(), &initial);
+        restored.validate(&messages).unwrap();
+    }
+
+    #[test]
+    fn snapshot_without_model_default_reads_as_none_and_round_trips() {
+        let source = selection(route("claude-opus-4-6"));
+        let (frozen, _) =
+            FrozenModelSystem::assemble(table("GPT text".into()), &source, "role", "").unwrap();
+        let encoded = serde_json::to_value(&frozen).unwrap();
+        assert!(encoded["table"].get("model_default").is_none());
+        let mut legacy = encoded.clone();
+        legacy["table"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model_default");
+        let restored: FrozenModelSystem = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, frozen);
+
+        let (with_default, _) = FrozenModelSystem::assemble(
+            table_with_default("GPT text".into(), "DeepSeek supplement".into()),
+            &source,
+            "role",
+            "",
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&with_default).unwrap();
+        let restored: FrozenModelSystem = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored, with_default);
+    }
+
+    #[test]
+    fn validate_rejects_an_invalid_model_default_selection_or_body_set() {
+        let valid = table_with_default("GPT text".into(), "DeepSeek supplement".into());
+        valid.validate().unwrap();
+
+        for broken in [
+            Selection {
+                family: "gpt".into(),
+                ..supplement()
+            },
+            Selection {
+                family: "generic".into(),
+                preset: None,
+            },
+            Selection {
+                family: "generic".into(),
+                preset: Some(PresetRef {
+                    name: super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET.into(),
+                    source: ModelPresetSource::Family,
+                }),
+            },
+            Selection {
+                family: "generic".into(),
+                preset: Some(PresetRef {
+                    name: super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET.into(),
+                    source: ModelPresetSource::Entry,
+                }),
+            },
+            Selection {
+                family: "generic".into(),
+                preset: Some(PresetRef {
+                    name: "other-preset".into(),
+                    source: ModelPresetSource::Default,
+                }),
+            },
+        ] {
+            let mut table = valid.clone();
+            table.model_default = Some(broken.clone());
+            assert_eq!(
+                table.validate(),
+                Err("invalid frozen model preset table"),
+                "{broken:?}"
+            );
+        }
+
+        let mut missing = valid.clone();
+        missing
+            .bodies
+            .remove(super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET);
+        assert_eq!(missing.validate(), Err("invalid frozen model preset table"));
+
+        let mut extra = valid.clone();
+        extra.bodies.insert(
+            "orphan".into(),
+            FrozenBody {
+                text: "Orphan".into(),
+                user_override: false,
+            },
+        );
+        assert_eq!(
+            extra.validate(),
+            Err("invalid frozen model preset body references")
+        );
+
+        let mut oversized = valid.clone();
+        oversized
+            .bodies
+            .get_mut(super::super::family::WORKER_DEEPSEEK_V41_FLASH_PRESET)
+            .unwrap()
+            .text = "x".repeat(MAX_BYTES);
+        let source = selection(route("claude-opus-4-6"));
+        assert_eq!(
+            FrozenModelSystem::assemble(oversized, &source, "role", "").unwrap_err(),
+            "frozen model presets exceed 131,072 bytes"
+        );
+
+        let secret = ["sk", "-", &"a".repeat(48)].concat();
+        assert_eq!(
+            FrozenModelSystem::assemble(
+                table_with_default("GPT text".into(), secret),
+                &source,
+                "role",
+                ""
+            )
+            .unwrap_err(),
+            "frozen model presets contain secret material"
         );
     }
 }

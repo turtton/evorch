@@ -339,3 +339,55 @@ fn role_family_sources_resolve_bundled_body_and_honor_user_override() {
         resolve_prompt_sources(&Config::default(), Some(tmp.path())).expect("上書きを解決できる");
     assert_eq!(overridden.role_family_sections[&key], "USER-ROLE-FAMILY\n");
 }
+
+// Given: 同梱の role-worker-deepseek-v4p1-flash と、それを上書きしたユーザーディレクトリ
+// When: resolve_prompt_sources する
+// Then: ("worker", "deepseek-v4p1-flash") に同梱本文、上書き時は上書き本文が入り、
+//       family-generic は空のまま。設定の family_presets キーは増えない
+#[test]
+fn worker_deepseek_sources_resolve_bundled_body_and_honor_user_override() {
+    let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
+    let key = ("worker".to_owned(), "deepseek-v4p1-flash".to_owned());
+
+    let bundled = resolve_prompt_sources(&Config::default(), Some(tmp.path()))
+        .expect("同梱プリセットのみで解決できる");
+    assert_eq!(
+        bundled.role_family_sections[&key],
+        PresetStore::resolve("role-worker-deepseek-v4p1-flash", None)
+            .expect("同梱プリセットを解決できる")
+    );
+    assert!(bundled.role_family_sections[&key].starts_with("When available, prefer `grep`"));
+    assert!(bundled.family_sections["generic"].is_empty());
+    assert!(
+        !bundled
+            .role_family_sections
+            .contains_key(&("worker".to_owned(), "generic".to_owned()))
+    );
+
+    write_override(
+        &tmp,
+        "role-worker-deepseek-v4p1-flash",
+        b"USER-DEEPSEEK-SUPPLEMENT\n",
+    );
+    let overridden =
+        resolve_prompt_sources(&Config::default(), Some(tmp.path())).expect("上書きを解決できる");
+    assert_eq!(
+        overridden.role_family_sections[&key],
+        "USER-DEEPSEEK-SUPPLEMENT\n"
+    );
+
+    let doc = "[agents.worker]\nfamily_presets = { deepseek-v4p1-flash = \"role-worker-deepseek-v4p1-flash\" }";
+    let user = tempfile::tempdir().unwrap();
+    std::fs::write(user.path().join("config.toml"), doc).unwrap();
+    let error = Config::load_strict(&config::LoadOptions {
+        user_config_dir: Some(user.path().to_owned()),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("family_presets.deepseek-v4p1-flash"),
+        "{error}"
+    );
+}

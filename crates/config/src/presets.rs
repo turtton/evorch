@@ -43,6 +43,10 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../assets/presets/role-worker.md"),
     ),
     (
+        "role-worker-deepseek-v4p1-flash",
+        include_str!("../assets/presets/role-worker-deepseek-v4p1-flash.md"),
+    ),
+    (
         "role-reviewer",
         include_str!("../assets/presets/role-reviewer.md"),
     ),
@@ -211,6 +215,7 @@ mod tests {
             "role-orchestrator",
             "role-explorer",
             "role-worker",
+            "role-worker-deepseek-v4p1-flash",
             "role-reviewer",
             "role-reviewer-gpt",
             "family-claude",
