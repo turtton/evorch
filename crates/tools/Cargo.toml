@@ -77,7 +77,10 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tokio-rustls = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# Unix-domain control streams of the two test fixture binaries.
+# Unix-domain control stream for the comment checker fixture.
 uds_windows = "1.2"
 windows-security = { path = "../windows-security" }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_System_Threading"] }
