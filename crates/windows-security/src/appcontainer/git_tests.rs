@@ -995,8 +995,8 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
             f.git(&["add", "."]);
             f.git(&["commit", "-qm", label]);
         }
-        // Assemble a three-way conflict in the index. The working bytes
-        // differ from every stage, and are never used for these queries.
+        // Only the unstaged diff should compare the working bytes with
+        // stage two. All blob queries must read the requested object.
         f.git(&["read-tree", "-m", "HEAD~2", "HEAD", "HEAD~1"]);
         f.git(&["update-index", "--index-version", version]);
         fs::write(&file, b"working bytes").unwrap();
@@ -1011,6 +1011,10 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
             "ls-files -s",
             "status -s",
             "status --porcelain=v1 -uno",
+            "diff --name-only",
+            "diff --name-status -- 変更.txt",
+            "diff --staged --name-only",
+            "diff --cached --name-status -- .",
             "show :./ok",
             "show :0:./ok",
             "show :1:./変更.txt",
@@ -1032,6 +1036,8 @@ fn isolated_index_queries_read_the_requested_stage_and_never_fall_back() {
             "git show :2:./ok",
             "git show :3:./missing",
             "git diff",
+            "git diff --cached",
+            "git diff --name-only HEAD",
         ] {
             query(command, false);
         }

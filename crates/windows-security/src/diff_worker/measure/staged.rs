@@ -171,6 +171,14 @@ pub(in crate::diff_worker) fn run(
     let mut new = Vec::new();
     let (mut added, mut deleted) = (false, false);
     for (path, pair) in pairs {
+        if pair.conflict != 0 {
+            if !cached {
+                return Err(unsupported());
+            }
+            directories.check_conflict(root, path)?;
+            output.named(settings, presentation, 'U', path)?;
+            continue;
+        }
         if cached && pair.code() == ' ' {
             continue;
         }

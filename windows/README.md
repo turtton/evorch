@@ -453,8 +453,12 @@ for diagnosis and use a new output directory.
   use `git diff HEAD` for the combined changes to tracked files. Files
   removed from the index stay deleted even if an untracked copy remains.
   To see only changed paths, add `--name-only`. For a list prefixed
-  with `A`, `D` or `M`, use `--name-status`. For example, run
-  `git diff --cached --name-status`. The names are repository-relative
+  with `A`, `D`, `M` or `U`, use `--name-status`. For example, run
+  `git diff --cached --name-status`. During a merge, cached lists report
+  each unmerged file once. Unstaged lists repeat its name if the working
+  file differs from stage 2 or has been deleted since that stage.
+  Resolve conflicts before requesting a patch or comparing with `HEAD`.
+  The names are repository-relative
   even in a subdirectory. Limit any diff to a literal path as in
   `git diff -- src/main.rs` or `git diff --cached -- "sub folder"`. Use the
   exact name. Globs, parent traversal and pathspec magic are refused.

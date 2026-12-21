@@ -70,6 +70,21 @@ pub(super) enum Format<'a> {
 }
 
 impl Patch {
+    pub(super) fn named(
+        &mut self,
+        settings: &Settings,
+        output: Output,
+        code: char,
+        path: &str,
+    ) -> io::Result<()> {
+        match output {
+            Output::NameStatus => write!(self, "{code}\t")?,
+            Output::NameOnly => (),
+            Output::Patch => return Err(unsupported()),
+        }
+        writeln!(self, "{}", settings.quote(path))
+    }
+
     pub(super) fn change(
         &mut self,
         format: Format<'_>,
@@ -83,16 +98,13 @@ impl Patch {
         if let Format::Display(_, settings, output) = format
             && output != Output::Patch
         {
-            if output == Output::NameStatus {
-                let code = match (before, after) {
-                    (None, Some(_)) => 'A',
-                    (Some(_), None) => 'D',
-                    (Some(_), Some(_)) => 'M',
-                    (None, None) => unreachable!(),
-                };
-                write!(self, "{code}\t")?;
-            }
-            return writeln!(self, "{}", settings.quote(path));
+            let code = match (before, after) {
+                (None, Some(_)) => 'A',
+                (Some(_), None) => 'D',
+                (Some(_), Some(_)) => 'M',
+                (None, None) => unreachable!(),
+            };
+            return self.named(settings, output, code, path);
         }
         let quote = |prefix| {
             let name = format!("{prefix}/{path}");

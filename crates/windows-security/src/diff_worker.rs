@@ -31,6 +31,23 @@ struct Directories(HashMap<PathBuf, HashSet<OsString>>);
 
 impl Directories {
     fn worktree(&mut self, root: &Path, path: &str) -> io::Result<Option<Vec<u8>>> {
+        self.locate(root, path)?
+            .map(|file| read(&file, MAX_FILE as u64))
+            .transpose()
+    }
+
+    // A cached conflict, or one without stage 2, does not depend on
+    // working bytes. Still reject aliases and directory/file conflicts.
+    fn check_conflict(&mut self, root: &Path, path: &str) -> io::Result<()> {
+        if let Some(file) = self.locate(root, path)?
+            && !fs::metadata(file)?.is_file()
+        {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
+    fn locate(&mut self, root: &Path, path: &str) -> io::Result<Option<PathBuf>> {
         let mut current = root.to_owned();
         for part in path.split('/') {
             let names = match self.0.entry(current.clone()) {
@@ -57,7 +74,7 @@ impl Directories {
                 };
             }
         }
-        read(&current, MAX_FILE as u64).map(Some)
+        Ok(Some(current))
     }
 }
 
@@ -195,7 +212,13 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     let entries = if index.try_exists()? {
         let bytes = read(&index, 64 << 20)?;
         match operation {
-            Query::Index(..) | Query::Status(..) => index::with_conflicts(&bytes, settings.format)?,
+            Query::Index(..)
+            | Query::Status(..)
+            | Query::Diff(
+                Source::Worktree | Source::Index { .. },
+                _,
+                Output::NameOnly | Output::NameStatus,
+            ) => index::with_conflicts(&bytes, settings.format)?,
             _ => index::parse(&bytes, settings.format)?,
         }
     } else {
@@ -256,10 +279,23 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         attributes::Attributes::load(root, &mut directories, &entries, &store, &settings)?;
     let mut buf = Vec::new();
     let mut remaining = 512usize << 20;
-    for entry in entries {
-        if !selected(filter, &entry.path) {
+    for group in entries.chunk_by(|a, b| a.path == b.path) {
+        let first = &group[0];
+        if !selected(filter, &first.path) {
             continue;
         }
+        let entry = if first.stage == 0 {
+            first
+        } else {
+            // Git prints the unmerged path once, then independently
+            // compares our side with the working file if our side exists.
+            patch.named(&settings, output, 'U', &first.path)?;
+            let Some(ours) = group.iter().find(|e| e.stage == 2) else {
+                directories.check_conflict(root, &first.path)?;
+                continue;
+            };
+            ours
+        };
         let original = original(&store, entry.id, &mut buf)?;
         let mut new = directories.worktree(root, &entry.path)?;
         remaining = remaining

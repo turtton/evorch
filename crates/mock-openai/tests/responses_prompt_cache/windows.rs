@@ -256,6 +256,7 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
         assert!(description(name).contains("git diff HEAD"));
         assert!(description(name).contains("--name-only"));
         assert!(description(name).contains("--name-status"));
+        assert!(description(name).contains("During conflicts use these lists without HEAD"));
         assert!(description(name).contains("git show HEAD:./main.rs"));
         assert!(description(name).contains("git ls-files --stage"));
         assert!(description(name).contains("git ls-files --unmerged"));

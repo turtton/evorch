@@ -1023,11 +1023,55 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
                 Query::Status(Options::parse("status -s").unwrap(), "."),
             )
         };
+        // Stage 2 can be absent, deleted, modified, or unchanged after
+        // CRLF conversion. Name-only retains every duplicate record.
+        fs::write(root.join("sub dir/3-例"), b"old\r\n").unwrap();
+        run(&["config", "core.autocrlf", "true"]);
+        let cached = Source::Index { no_renames: false };
+        let head = Source::Head { no_renames: false };
+        for source in [Source::Worktree, cached] {
+            for (flag, output) in [
+                ("--name-only", Output::NameOnly),
+                ("--name-status", Output::NameStatus),
+            ] {
+                let mut args = vec![
+                    "--no-optional-locks",
+                    "-c",
+                    "core.autocrlf=true",
+                    "diff",
+                    flag,
+                ];
+                if source == cached {
+                    args.push("--cached");
+                }
+                let expected = git_bytes(&root, &args, &[]);
+                let actual = query(&root, Query::Diff(source, None, output)).unwrap();
+                assert_eq!(actual, expected, "{format} {args:?}");
+            }
+            assert!(query(&root, Query::Diff(source, None, Output::Patch)).is_err());
+        }
+        for output in [Output::Patch, Output::NameOnly, Output::NameStatus] {
+            assert!(query(&root, Query::Diff(head, Some("added"), output)).is_err());
+        }
+        assert_eq!(fs::read(&index).unwrap(), before);
+        let kind = ObjectId::from_hex(id.as_bytes()).unwrap().kind();
+        let tree = ObjectId::from_hex(run(&["rev-parse", "HEAD^{tree}"]).as_bytes()).unwrap();
+        let store = objects(&root.join(".git"), kind).unwrap();
+        assert!(super::compare(&root, &store, tree, &mut Budget(512 << 20)).is_err());
+        let reject_names = || {
+            for source in [Source::Worktree, cached] {
+                assert!(query(&root, Query::Diff(source, None, Output::NameStatus)).is_err());
+            }
+        };
         // Ambiguous layouts and unresolved rule files fail even when
         // the colliding path is ignored, absent or an empty directory.
         fs::create_dir(root.join("sub dir/2-例")).unwrap();
         assert!(status().is_err());
+        reject_names();
         fs::remove_dir(root.join("sub dir/2-例")).unwrap();
+        fs::create_dir(root.join("sub dir/4-例")).unwrap();
+        reject_names();
+        fs::remove_dir(root.join("sub dir/4-例")).unwrap();
         fs::write(root.join("blocked"), b"ignored\n").unwrap();
         for path in [
             "blocked/child",
@@ -1037,6 +1081,9 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         ] {
             insert(&format!("0 {zero}\t{path}\n100644 {id} 2\t{path}\n"));
             assert!(status().is_err(), "{path}");
+            if path != ".gitignore" && path != "sub dir/.gitignore" {
+                reject_names();
+            }
             fs::write(&index, &before).unwrap();
         }
         assert!(status().is_ok());
