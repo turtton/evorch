@@ -3,17 +3,7 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, Prefix};
 
-/// Compare ordinary and verbatim drive paths without changing the roots
-/// supplied by Core for indexing, stale-result checks and revocation.
-pub(super) fn comparable(path: &Path) -> &Path {
-    if matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
-        && let Some(drive) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
-        && Path::new(drive).is_absolute()
-    {
-        return Path::new(drive);
-    }
-    path
-}
+pub(super) use crate::windows_path::comparable;
 
 fn regular(metadata: &std::fs::Metadata) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -40,7 +30,7 @@ pub(super) fn ordinary_entry(entry: &std::fs::DirEntry) -> bool {
 pub(super) fn listed_file(root: &Path, name: &str) -> bool {
     let mut path = root.to_path_buf();
     for part in name.split('/') {
-        if part.is_empty() || part.contains(['\\', ':']) || part.ends_with([' ', '.']) {
+        if part.is_empty() || !crate::windows_path::ordinary_name(part) {
             return false;
         }
         path.push(part);

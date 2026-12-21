@@ -8,6 +8,11 @@ use egui_kittest::{
 
 use super::super::{clear_link_base, render_markdown, render_markdown_with_base, set_link_base};
 
+fn expected_absolute(path: &Path) -> &Path {
+    let text = path.to_str().unwrap();
+    Path::new(text.strip_prefix(r"\\?\").unwrap_or(text))
+}
+
 fn project() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -56,9 +61,14 @@ fn file_link_menu_opens_and_copies_repo_relative_and_absolute_paths() {
 
     // When / Then: copies drop the anchor and use the requested form.
     let commands = choose(&mut harness, "main", "Copy relative path");
-    assert_eq!(copied(&commands), Some("src/main.rs"));
+    let expected = Path::new("src").join("main.rs");
+    assert_eq!(copied(&commands), expected.to_str());
     let commands = choose(&mut harness, "main", "Copy absolute path");
-    let absolute = root.join("src/main.rs").display().to_string();
+    let absolute = expected_absolute(&root)
+        .join("src")
+        .join("main.rs")
+        .display()
+        .to_string();
     assert_eq!(copied(&commands), Some(absolute.as_str()));
 }
 
@@ -67,8 +77,9 @@ fn file_link_outside_the_project_only_copies_its_absolute_path() {
     // Given: a link to an absolute path outside the project root.
     let (_dir, root) = project();
     let (_other, outside) = project();
-    let target = outside.join("src/main.rs").display().to_string();
-    let mut harness = harness(&format!("[elsewhere]({target})"), &root);
+    let target = outside.join("src").join("main.rs");
+    let uri = url::Url::from_file_path(&target).unwrap();
+    let mut harness = harness(&format!("[elsewhere]({uri})"), &root);
 
     // When: its menu opens.
     harness.get_by_label("elsewhere").click_secondary();
@@ -84,7 +95,7 @@ fn file_link_outside_the_project_only_copies_its_absolute_path() {
     harness.step();
     assert_eq!(
         copied(&harness.output().platform_output.commands),
-        Some(target.as_str())
+        expected_absolute(&target).to_str()
     );
 }
 
@@ -174,7 +185,11 @@ fn a_relative_link_menu_follows_the_base_the_shell_collects_links_with() {
         |command| matches!(command, OutputCommand::OpenUrl(url) if url.url == "src/main.rs#L3")
     ));
     let commands = choose(&mut harness, "main", "Copy absolute path");
-    let absolute = root.join("src/main.rs").display().to_string();
+    let absolute = expected_absolute(&root)
+        .join("src")
+        .join("main.rs")
+        .display()
+        .to_string();
     assert_eq!(copied(&commands), Some(absolute.as_str()));
 }
 
@@ -203,5 +218,6 @@ fn table_cell_links_share_the_link_menu() {
 
     // When / Then: the same copy actions are available there.
     let commands = choose(&mut harness, "cell", "Copy relative path");
-    assert_eq!(copied(&commands), Some("src/main.rs"));
+    let expected = Path::new("src").join("main.rs");
+    assert_eq!(copied(&commands), expected.to_str());
 }

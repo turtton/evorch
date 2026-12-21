@@ -95,7 +95,12 @@ fn a_file_uri_and_an_absolute_path_open_the_same_tab() {
     let uri = url::Url::from_file_path(&file).unwrap();
     let mut screen = screen_on(
         project.path(),
-        &format!("[By URI]({uri}#L8)\n\n[By path]({}:5)", file.display()),
+        // A Markdown backslash before punctuation (including a second
+        // backslash or the dot in a temporary name) is an escape.
+        &format!(
+            "[By URI]({uri}#L8)\n\n[By path]({}:5)",
+            file.display().to_string().replace('\\', r"\\")
+        ),
     );
 
     screen.open_link("By URI", &file);
@@ -274,7 +279,7 @@ fn links_outside_the_project_follow_the_embedded_workbench_rules() {
         &project,
         &format!(
             "[Climb out](../elsewhere/outside.rs:40)\n\n[Folder]({})\n\n[Remote](file://otherhost/etc/hosts)",
-            elsewhere.display()
+            elsewhere.display().to_string().replace('\\', r"\\")
         ),
     );
 
