@@ -53,7 +53,7 @@ impl Source {
                 | Self::IndexIgnoringSubmodules { .. }
                 | Self::Commits { .. }
                 | Self::Against { cached: true, .. }
-        ) && matches!(output, Output::NameOnly | Output::NameStatus)
+        ) && output.names()
     }
 
     pub(crate) fn marker(self) -> Option<String> {
@@ -133,23 +133,40 @@ pub(crate) enum Output {
     Patch,
     NameOnly,
     NameStatus,
+    Numstat { minimal: bool },
+    Shortstat { minimal: bool },
 }
 
 impl Output {
+    pub(crate) fn names(self) -> bool {
+        matches!(self, Self::NameOnly | Self::NameStatus)
+    }
+
     pub(crate) fn marker(self) -> Option<&'static str> {
         match self {
             Self::Patch => None,
             Self::NameOnly => Some("--diff-name-only"),
             Self::NameStatus => Some("--diff-name-status"),
+            Self::Numstat { minimal: false } => Some("--diff-numstat"),
+            Self::Shortstat { minimal: false } => Some("--diff-shortstat"),
+            Self::Numstat { minimal: true } => Some("--diff-numstat --minimal"),
+            Self::Shortstat { minimal: true } => Some("--diff-shortstat --minimal"),
         }
     }
 
     #[cfg(feature = "diff-worker")]
     pub(crate) fn from_marker(marker: &std::ffi::OsStr) -> Self {
-        [Self::NameOnly, Self::NameStatus]
-            .into_iter()
-            .find(|o| o.marker().is_some_and(|m| marker == m))
-            .unwrap_or(Self::Patch)
+        [
+            Self::NameOnly,
+            Self::NameStatus,
+            Self::Numstat { minimal: false },
+            Self::Shortstat { minimal: false },
+            Self::Numstat { minimal: true },
+            Self::Shortstat { minimal: true },
+        ]
+        .into_iter()
+        .find(|o| o.marker().is_some_and(|m| marker == m))
+        .unwrap_or(Self::Patch)
     }
 }
 
@@ -209,6 +226,39 @@ fn only_cached_ancestor_name_comparisons_are_metadata_only() {
                 assert_eq!(source.metadata_names(Output::NameStatus), cached);
                 assert!(!source.metadata_names(Output::Patch));
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diff-worker"))]
+#[test]
+fn statistic_formats_need_both_blobs_and_their_attributes() {
+    for output in [
+        Output::Numstat { minimal: false },
+        Output::Shortstat { minimal: false },
+        Output::Numstat { minimal: true },
+        Output::Shortstat { minimal: true },
+    ] {
+        let marker = output.marker().unwrap();
+        assert_eq!(Output::from_marker(marker.as_ref()), output);
+        assert_eq!(
+            Output::from_marker(format!("{marker} --cached").as_ref()),
+            Output::Patch
+        );
+        assert!(!output.names());
+        for source in [
+            Source::Index { no_renames: false },
+            Source::Commits {
+                base: Revision::parse("HEAD~1").unwrap(),
+                no_renames: true,
+            },
+            Source::Against {
+                base: Revision::HEAD,
+                cached: true,
+                no_renames: true,
+            },
+        ] {
+            assert!(!source.metadata_names(output));
         }
     }
 }

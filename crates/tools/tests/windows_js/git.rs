@@ -276,6 +276,8 @@ async fn separate_project(primary: &Path) {
         ("git diff --cached", ""),
         ("git diff --name-status", "M\t"),
         ("git diff HEAD --name-only", "1.txt"),
+        ("git diff --numstat", "1.txt"),
+        ("git diff HEAD --shortstat", "1 file changed"),
         ("git status --porcelain", " M "),
     ];
     // A whole pipeline, including a failed stage, shares one ledger entry.

@@ -89,7 +89,7 @@ pub(super) fn report(
             budget,
         )?;
     }
-    Ok(output.0)
+    output.finish()
 }
 
 /// Git records local roots even when their parents are still present.

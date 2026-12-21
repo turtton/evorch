@@ -497,7 +497,15 @@ for diagnosis and use a new output directory.
   A deletion and a different conflict with working content can look
   like a rename to Git. Use `git diff --name-status --no-renames`
   or `git diff --name-only --no-renames` to list them separately.
-  Resolve conflicts before requesting a patch or comparing with `HEAD`.
+  Resolve conflicts before requesting a patch, counting lines or comparing with `HEAD`.
+  For line counts by file, run `git diff --numstat`. A pair of dashes
+  indicates a binary change. For totals, try `git diff --shortstat HEAD`
+  or `git diff --cached --shortstat`. Both forms need the same files
+  and attributes as a patch. When a file has multiple changed spans,
+  request a minimal edit script, for example `git diff --minimal --numstat`.
+  Git can use a longer edit script by default on repetitive files.
+  The worker refuses ambiguous counts, custom algorithms and expired
+  computations before returning any results.
   The names are repository-relative
   even in a subdirectory. Limit any diff to a literal path as in
   `git diff -- src/main.rs` or `git diff --cached -- "sub folder"`. Use the

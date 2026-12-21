@@ -790,6 +790,123 @@ fn head_patch_uses_index_membership_and_worktree_content() {
 }
 
 #[test]
+fn line_counts_match_git_for_empty_binary_repeated_and_unterminated_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git = |args: &[&str]| git_bytes(root, args, &[]);
+    let put = |path: &str, data: &[u8]| fs::write(root.join(path), data).unwrap();
+    let check = |source, args: &[&str], filters: &[Option<&str>]| {
+        for (flag, format) in [
+            ("--numstat", Output::Numstat { minimal: true }),
+            ("--shortstat", Output::Shortstat { minimal: true }),
+        ] {
+            for &filter in filters {
+                let mut cmd = vec!["--no-optional-locks", "diff", "--minimal", flag];
+                cmd.extend(args);
+                if let Some(path) = filter {
+                    cmd.extend(["--", path]);
+                }
+                assert_eq!(
+                    query(root, Query::Diff(source, filter, format)).unwrap(),
+                    git(&cmd),
+                    "{cmd:?}"
+                );
+            }
+        }
+    };
+    git(&["init", "--template=", "--initial-branch=main"]);
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["config", "core.filemode", "false"]);
+    put(".gitattributes", b"opaque -diff\n*.txt text eol=lf\n");
+    put("opaque", b"plain");
+    put("mode", b"stable\n");
+    put("binary", b"b\0n");
+    put("empty", b"");
+    put("文 字.txt", b"before\r\nlast");
+    // Git for Windows 2.56.1 reports 429/429 by default and 428/428
+    // with --minimal for this deterministic pair of repetitive files.
+    let sequence = |mut state: u32| -> Vec<u8> {
+        (0..890)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                [b'a' + (state >> 29) as u8, b'\n']
+            })
+            .collect()
+    };
+    put("repeat", &sequence(0));
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let work = Source::Worktree { no_renames: false };
+    let staged = Source::Index { no_renames: true };
+    check(work, &[], &[None]);
+    put("opaque", b"changed");
+    put("binary", b"b\0n\nafter");
+    put("文 字.txt", b"before\r\nlast\r\n");
+    put("repeat", &sequence(87));
+    fs::remove_file(root.join("empty")).unwrap();
+    put("added", b"first\nsecond");
+    git(&["add", "-A"]);
+    git(&["update-index", "--chmod=+x", "mode"]);
+    let filters = [
+        None,
+        Some("mode"),
+        Some("binary"),
+        Some("empty"),
+        Some("added"),
+        Some("文 字.txt"),
+    ];
+    check(staged, &["--cached", "--no-renames"], &filters);
+    for format in [
+        Output::Numstat { minimal: false },
+        Output::Shortstat { minimal: false },
+    ] {
+        let error = query(root, Query::Diff(staged, None, format)).unwrap_err();
+        assert!(error.to_string().contains("--minimal"));
+        assert!(query(root, Query::Diff(staged, Some("repeat"), format)).is_err());
+    }
+    for output in [
+        Output::Numstat { minimal: true },
+        Output::Shortstat { minimal: true },
+    ] {
+        let source = Source::Index { no_renames: false };
+        assert!(query(root, Query::Diff(source, None, output)).is_err());
+    }
+    git(&["commit", "-qm", "staged"]);
+    git(&["repack", "-ad"]);
+    git(&["config", "core.quotepath", "false"]);
+    put("文 字.txt", b"working\r\n");
+    fs::remove_file(root.join("added")).unwrap();
+    let base = crate::git_head::Revision::parse("HEAD~1").unwrap();
+    let short = &[None, Some("文 字.txt")];
+    check(work, &[], short);
+    check(Source::Head { no_renames: false }, &["HEAD"], short);
+    check(
+        Source::Commits {
+            base,
+            no_renames: true,
+        },
+        &["--no-renames", "HEAD~1", "HEAD"],
+        short,
+    );
+    check(
+        Source::Against {
+            base,
+            no_renames: true,
+            cached: true,
+        },
+        &["--cached", "--no-renames", "HEAD~1"],
+        short,
+    );
+    git(&["config", "diff.algorithm", "histogram"]);
+    for format in [
+        Output::Numstat { minimal: true },
+        Output::Shortstat { minimal: true },
+    ] {
+        assert!(query(root, Query::Diff(work, Some("文 字.txt"), format)).is_err());
+    }
+}
+
+#[test]
 fn diff_name_reports_follow_git_byte_order_modes_and_quoting() {
     for format in ["sha1", "sha256"] {
         let temp = tempfile::tempdir().unwrap();
@@ -1324,7 +1441,15 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
                 let actual = query(&root, Query::Diff(source, None, output)).unwrap();
                 assert_eq!(actual, expected, "{format} {args:?}");
             }
-            assert!(query(&root, Query::Diff(source, None, Output::Patch)).is_err());
+            for output in [
+                Output::Patch,
+                Output::Numstat { minimal: true },
+                Output::Shortstat { minimal: false },
+            ] {
+                for filter in [None, Some("sub dir/3-例")] {
+                    assert!(query(&root, Query::Diff(source, filter, output)).is_err());
+                }
+            }
         }
         for output in [Output::Patch, Output::NameOnly, Output::NameStatus] {
             assert!(query(&root, Query::Diff(head, Some("added"), output)).is_err());

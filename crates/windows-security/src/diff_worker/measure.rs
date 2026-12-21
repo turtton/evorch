@@ -112,7 +112,7 @@ fn compare(
         };
         patch.change(patch::Format::Replay(hash), path, before, after, false)?;
     }
-    Ok((result.finish(hash)?, patch.0))
+    Ok((result.finish(hash)?, patch.finish()?))
 }
 
 pub(super) fn run(root: &Path, baseline: Baseline) -> io::Result<Vec<u8>> {

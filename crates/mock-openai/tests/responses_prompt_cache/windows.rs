@@ -268,6 +268,9 @@ async fn isolated_shell_keeps_the_wire_prefix_across_denial_and_success() {
             description(name).contains("collapsed directory as a whole for cached or HEAD diffs")
         );
         assert!(description(name).contains("git diff --cached --name-status"));
+        assert!(description(name).contains("git diff --numstat"));
+        assert!(description(name).contains("git diff --shortstat"));
+        assert!(description(name).contains("Add --minimal"));
         assert!(description(name).contains("--ignore-submodules=all for paired pointers"));
         assert!(description(name).contains("Git reads never fetch missing objects"));
         assert!(description(name).contains("git show HEAD:./main.rs"));

@@ -1,23 +1,28 @@
 //! Format Git display and reversible replay patches. Keep output private until every
 //! selected file and object has been checked.
 mod replay;
+mod stats;
 use super::{Output, config::Settings, repository::unsupported};
 use gix_hash::{Kind, ObjectId, Prefix};
 use similar::TextDiff;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 16 << 20;
 const MAX_LINES: usize = 256_000;
 
 #[derive(Default)]
-pub(super) struct Patch(pub(super) Vec<u8>);
+pub(super) struct Patch {
+    bytes: Vec<u8>,
+    summary: stats::Summary,
+}
 
 impl Write for Patch {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_OUTPUT - self.0.len() {
+        if data.len() > MAX_OUTPUT - self.bytes.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.0.extend_from_slice(data);
+        self.bytes.extend_from_slice(data);
         Ok(data.len())
     }
 
@@ -57,6 +62,15 @@ fn text(data: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(data).map_err(|_| unsupported())
 }
 
+const LINE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn line_diff<'a>(old: &'a [u8], new: &'a [u8]) -> io::Result<TextDiff<'a, 'a, 'a, str>> {
+    Ok(TextDiff::configure()
+        .algorithm(similar::Algorithm::Myers)
+        .timeout(LINE_TIMEOUT)
+        .diff_lines(text(old)?, text(new)?))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Version<'a> {
     pub id: ObjectId,
@@ -70,6 +84,11 @@ pub(super) enum Format<'a> {
 }
 
 impl Patch {
+    pub(super) fn finish(mut self) -> io::Result<Vec<u8>> {
+        self.summary.write_to(&mut self.bytes)?;
+        Ok(self.bytes)
+    }
+
     pub(super) fn named(
         &mut self,
         settings: &Settings,
@@ -80,7 +99,9 @@ impl Patch {
         match output {
             Output::NameStatus => write!(self, "{code}\t")?,
             Output::NameOnly => (),
-            Output::Patch => return Err(unsupported()),
+            Output::Patch | Output::Numstat { .. } | Output::Shortstat { .. } => {
+                return Err(unsupported());
+            }
         }
         writeln!(self, "{}", settings.quote(path))
     }
@@ -97,7 +118,7 @@ impl Patch {
             return Ok(());
         }
         if let Format::Display(_, settings, output) = format
-            && output != Output::Patch
+            && output.names()
         {
             let code = match (before, after) {
                 (None, Some(_)) => 'A',
@@ -106,6 +127,30 @@ impl Patch {
                 (None, None) => unreachable!(),
             };
             return self.named(settings, output, code, path);
+        }
+        if let Format::Display(
+            _,
+            settings,
+            output @ (Output::Numstat { minimal } | Output::Shortstat { minimal }),
+        ) = format
+        {
+            let old = before.map_or(&[][..], |v| v.data);
+            let new = after.map_or(&[][..], |v| v.data);
+            let counts = if binary_diff || binary(old) || binary(new) {
+                None
+            } else {
+                Some(stats::count(
+                    old,
+                    new,
+                    minimal,
+                    Instant::now() + LINE_TIMEOUT,
+                )?)
+            };
+            return match output {
+                Output::Numstat { .. } => stats::row(self, counts, &settings.quote(path)),
+                Output::Shortstat { .. } => self.summary.add(counts),
+                _ => unreachable!(),
+            };
         }
         let quote = |prefix| {
             let name = format!("{prefix}/{path}");
@@ -175,9 +220,7 @@ impl Patch {
     fn text_hunks(&mut self, a: &str, b: &str, old: &[u8], new: &[u8]) -> io::Result<()> {
         let tab = |label: &str| if label.contains(' ') { "\t" } else { "" };
         writeln!(self, "--- {a}{}\n+++ {b}{}", tab(a), tab(b))?;
-        let diff = TextDiff::configure()
-            .timeout(std::time::Duration::from_secs(2))
-            .diff_lines(text(old)?, text(new)?);
+        let diff = line_diff(old, new)?;
         let mut before = 0;
         let mut declaration = None;
         for hunk in diff.unified_diff().context_radius(3).iter_hunks() {

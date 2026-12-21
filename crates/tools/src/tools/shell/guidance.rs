@@ -23,6 +23,7 @@ pub(in crate::tools) const SEARCH: &str = concat!(
     "List paths with git ls-files, git ls-files --stage or git ls-files --unmerged. ",
     "Read committed files with git show HEAD:src/main.rs from the root or git show HEAD:./main.rs relative to cwd. Read the index with git show :./main.rs or a merge stage with git show :2:./main.rs. ",
     "Add --name-only or --name-status for diff lists. During conflicts use these lists without HEAD. ",
+    "For resolved files use git diff --numstat for per-file line counts or git diff --shortstat for totals. Add --minimal for files with multiple changes. ",
     "In sparse checkouts select a collapsed directory as a whole for cached or HEAD diffs. For blobless clones use git diff --cached --name-status. Cached name lists accept --ignore-submodules=all for paired pointers. Git reads never fetch missing objects. ",
     "Limit a diff to one literal relative path as in git diff -- src/main.rs. ",
     "Try git status -sb for branch and local origin tracking. If unsupported, use git status --short for changes and merge conflicts. Add -uall for individual untracked files. ",

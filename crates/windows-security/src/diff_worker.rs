@@ -288,6 +288,12 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
         Query::Diff(source, _, output) if source.metadata_names(output) => config::Purpose::Head,
         // The internal link marker is never a patch or a worktree request.
         Query::Diff(Source::IndexIgnoringSubmodules { .. }, ..) => return Err(unsupported()),
+        // Do not report line counts for a custom diff algorithm or driver.
+        Query::Diff(
+            Source::Worktree { .. },
+            _,
+            Output::Numstat { .. } | Output::Shortstat { .. },
+        ) => config::Purpose::Comparison,
         Query::Diff(Source::Worktree { .. }, ..) => config::Purpose::Worktree,
         _ => config::Purpose::Comparison,
     };
@@ -310,8 +316,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
                 index::inspect(&bytes, settings.format, settings.sparse_index)?
             }
             Query::Diff(source, _, output) if scoped.is_some() => {
-                let conflicts =
-                    matches!(source, Source::Worktree { .. }) && output != Output::Patch;
+                let conflicts = matches!(source, Source::Worktree { .. }) && output.names();
                 index::filtered(&bytes, settings.format, conflicts)?
             }
             Query::Status(..)
@@ -418,7 +423,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
                     writeln!(patch, "{}", settings.quote(name))?;
                 }
             }
-            return Ok(patch.0);
+            return patch.finish();
         }
     };
     let store = objects(&git, settings.format)?;
@@ -480,7 +485,7 @@ fn query_snapshot(root: &Path, operation: Query<'_>, coverage: Coverage) -> io::
     if !no_renames && deleted && present_conflict {
         return Err(measure::staged::ambiguous_rename());
     }
-    Ok(patch.0)
+    patch.finish()
 }
 
 /// Entry point for the separately packaged, resource-limited worker.

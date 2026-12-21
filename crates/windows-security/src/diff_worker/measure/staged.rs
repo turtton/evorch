@@ -277,7 +277,7 @@ pub(in crate::diff_worker) fn run(
                 output.named(settings, presentation, code, path)?;
             }
         }
-        return Ok(output.0);
+        return output.finish();
     }
     let mut directories = Directories::default();
     // Attribute selection depends on the actual checkout even when
@@ -336,5 +336,5 @@ pub(in crate::diff_worker) fn run(
             rules.binary_diff,
         )?;
     }
-    Ok(output.0)
+    output.finish()
 }

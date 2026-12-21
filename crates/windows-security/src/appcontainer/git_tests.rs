@@ -753,6 +753,16 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
         fs::write(path("binary"), b"\0start").unwrap();
         f.git(&["add", "."]);
         check("--cached");
+        for format in ["--numstat", "--shortstat"] {
+            assert_eq!(
+                query(&format!("git diff --cached {format}"), true),
+                f.git(&["diff", "--cached", format])
+            );
+            assert_eq!(
+                query(&format!("git diff {format} --cached -- 例.txt"), true),
+                f.git(&["diff", format, "--cached", "--", "sub folder/例.txt"])
+            );
+        }
         query("git diff HEAD", false);
         assert_eq!(
             query("git diff --cached -- 例.txt", true),
@@ -816,6 +826,8 @@ fn isolated_cached_diff_checks_staged_content_and_rejects_partial_patches() {
             &format!("100644,{unknown},main"),
         ]);
         query("git diff --cached", false);
+        query("git diff --cached --numstat", false);
+        query("git diff --cached --shortstat", false);
         if format == "sha1" {
             fs::write(path("main"), vec![0; (16 << 20) + 1]).unwrap();
             f.git(&["add", "main"]);

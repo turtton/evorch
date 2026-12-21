@@ -180,5 +180,5 @@ pub(in crate::diff_worker) fn run(
             last = Some(name);
         }
     }
-    Ok(output.0)
+    output.finish()
 }

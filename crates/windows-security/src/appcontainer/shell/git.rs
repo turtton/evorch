@@ -59,7 +59,7 @@ impl Operation {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use git diff [--name-only | --name-status] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
+                "use git diff [--name-only | --name-status | --numstat [--minimal] | --shortstat [--minimal]] [--no-renames] [--cached [HEAD or HEAD~N] | HEAD | HEAD~N [HEAD]] [-- literal-relative-path]. Cached name reports also accept --ignore-submodules=all",
             )
         };
         let mut output = Output::Patch;
@@ -67,6 +67,7 @@ impl Operation {
         let mut two_commits = false;
         let mut cached = false;
         let mut no_renames = false;
+        let mut minimal = false;
         let mut ignore_submodules = false;
         let mut path = None;
         let mut words = args.iter();
@@ -74,6 +75,9 @@ impl Operation {
             match arg.to_str().ok_or_else(invalid)? {
                 "--name-only" if output == Output::Patch => output = Output::NameOnly,
                 "--name-status" if output == Output::Patch => output = Output::NameStatus,
+                "--numstat" if output == Output::Patch => output = Output::Numstat { minimal },
+                "--shortstat" if output == Output::Patch => output = Output::Shortstat { minimal },
+                "--minimal" if !minimal => minimal = true,
                 "--cached" | "--staged" if !cached && base.is_none() => cached = true,
                 "--no-renames" if !no_renames && base.is_none() => no_renames = true,
                 "--ignore-submodules=all" if !ignore_submodules => ignore_submodules = true,
@@ -111,9 +115,14 @@ impl Operation {
                 _ => return Err(invalid()),
             }
         }
+        if minimal {
+            match &mut output {
+                Output::Numstat { minimal } | Output::Shortstat { minimal } => *minimal = true,
+                _ => return Err(invalid()),
+            }
+        }
         let source = if ignore_submodules {
-            if !cached || base.is_some() || !matches!(output, Output::NameOnly | Output::NameStatus)
-            {
+            if !cached || base.is_some() || !output.names() {
                 return Err(invalid());
             }
             Source::IndexIgnoringSubmodules { no_renames }
