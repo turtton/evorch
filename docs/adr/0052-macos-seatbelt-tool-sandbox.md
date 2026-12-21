@@ -236,6 +236,25 @@ descriptor and PTY requirements below are met (implementation step 8).
   command and the environment is checked against `ARG_MAX` before launch; a boundary that does not fit
   is an error that names the cause, and nothing is truncated.
 
+#### Who the boundary defends against
+
+The adversary is the sandboxed process and everything it starts. Nothing it does under its profile
+may widen what the declaration grants. That covers renaming, linking or re-spelling a region root
+(case or Unicode normalization on APFS), whether to affect its own accesses, a later command's
+snapshot, or a host file-tool call it races. Identity checks (device and inode) may only take access
+away; they never grant a path more than its declared region does. Changes made outside the sandbox by
+the user or other host processes are followed as path changes, including between a call's snapshot
+and its open: permissions are declared by path, and such actors already hold the access they would
+gain.
+
+Seatbelt allows a process that may write the parent to rename a read-only root when only the case or
+the Unicode normalization of its name changes, because the volume treats both names as the same path.
+The renamed directory stays read-only under every spelling: the running profile still matches it, and
+a later snapshot keeps a pinned thread directory at its new spelling (`ThreadReadDirectory::current`).
+A file-tool call whose regions were resolved before such a rename gives a location that reaches a
+region's directory under another name no access at all, and its walk refuses such a directory; it
+never lends that region's access to the new name.
+
 ### The profile
 
 `(deny default)`, then:
