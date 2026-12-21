@@ -27,6 +27,7 @@ fn git_bytes(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     }
     let mut child = command
         .current_dir(repo)
+        .env("LANGUAGE", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -366,6 +367,7 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
                 Query::Status(
                     crate::git_status::Options {
                         short: false,
+                        branch: false,
                         untracked: crate::git_status::Untracked::All,
                         no_renames,
                     },
@@ -373,8 +375,17 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
                 ),
             )
         };
+        let branch = |options: &str| {
+            let options = crate::git_status::Options::parse(options).unwrap();
+            query(&root, Query::Status(options, "."))
+        };
         let check = |no_renames| {
-            let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all"];
+            let mut args = vec![
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ];
             if no_renames {
                 args.push("--no-renames");
             }
@@ -386,7 +397,15 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
                 String::from_utf8(actual).unwrap(),
                 String::from_utf8(expected).unwrap()
             );
+            args.push("--branch");
+            let actual = if no_renames {
+                branch("status -b -uall --porcelain --no-renames")
+            } else {
+                branch("status --porcelain=v1 --branch -uall")
+            };
+            assert_eq!(actual.unwrap(), git_bytes(&root, &args, &[]));
             assert_eq!(fs::read(index).ok(), before);
+            assert!(!root.join(".git/index.lock").exists());
         };
         run(&[
             "init",
@@ -401,6 +420,11 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         ] {
             run(&["config", key, value]);
         }
+        run(&["symbolic-ref", "HEAD", "refs/heads/team/作業"]);
+        check(false);
+        run(&["commit", "--allow-empty", "-qm", "empty tree"]);
+        check(false);
+        run(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         put("spaces and 子", b"untracked\n");
         check(false);
         fs::create_dir(root.join("dir")).unwrap();
@@ -452,6 +476,8 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         for cwd in [".", "tracked", "b", "new sub", "new sub/a/b"] {
             for args in [
                 "status -s",
+                "status -sb",
+                "status --porcelain -b",
                 "status --porcelain",
                 "status -uall --short",
                 "status --short -uno",
@@ -474,8 +500,19 @@ fn status_matches_git_for_unborn_packed_loose_and_detached_heads() {
         run(&["update-index", "--force-remove", "d"]);
         assert!(status(false).is_err(), "possible staged rename");
         check(true);
+        let config = fs::read_to_string(root.join(".git/config")).unwrap();
+        let plain = status(true).unwrap();
+        for header in ["[branch \"main\"]", "[BrAnCh.main]"] {
+            put(
+                ".git/config",
+                format!("{config}\n{header}\nremote=.\nmerge=refs/heads/team/作業\n").as_bytes(),
+            );
+            assert!(branch("status -sb --no-renames").is_err());
+            assert_eq!(status(true).unwrap(), plain);
+        }
         put(".git/HEAD", format!("{head}\n").as_bytes());
         check(true);
+        put(".git/config", config.as_bytes());
         for bad in [
             "ref: refs/heads/../main",
             "ref: refs/remotes/origin/main",
@@ -1210,6 +1247,7 @@ fn conflicts_have_one_status_per_path_and_remain_tracked() {
         for (cwd, cmd) in [
             (".", "status -s"),
             ("sub dir", "status -s -uall"),
+            ("sub dir", "status -bs -uall"),
             ("sub dir", "status --porcelain=v1 -uno"),
         ] {
             let options = Options::parse(cmd).unwrap();

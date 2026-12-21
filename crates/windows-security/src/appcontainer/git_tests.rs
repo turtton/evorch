@@ -51,6 +51,7 @@ impl Fixture {
             }
         }
         let result = command
+            .env("LANGUAGE", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.temp.path().join("empty"))
@@ -919,6 +920,7 @@ fn a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status() {
 
     compare("sub folder", "git diff --cached");
     compare("sub folder", "git status --porcelain -uall");
+    compare("sub folder", "git status -sb");
     execute("", "git diff HEAD", false);
     f.git(&["commit", "-qm", "base"]);
     fs::write(&file, b"staged\r\n").unwrap();
@@ -929,6 +931,8 @@ fn a_build_directory_must_be_untracked_and_excluded_to_omit_it_from_status() {
         "git diff --staged",
         "git diff HEAD",
         "git status -s",
+        "git status --short --branch",
+        "git status --porcelain -b -uall",
         "git status --porcelain -uall",
         "git status --short -uno",
     ] {

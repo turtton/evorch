@@ -77,15 +77,24 @@ pub(in crate::diff_worker) fn run(
     let mut budget = Budget(512 << 20);
     let git = root.join(".git");
     let store = objects(&git, settings.format)?;
-    let base = staged::head(
+    let head = staged::head(
         &git,
         &store,
         settings.format,
         &mut budget,
         coverage,
         tree::Gitlinks::Reject,
-    )?
-    .unwrap_or_default();
+    )?;
+    let mut output = patch::Patch::default();
+    if options.branch {
+        match head.branch {
+            Some(_) if settings.branch_config => return Err(unsupported()),
+            Some(name) if head.base.is_none() => writeln!(output, "## No commits yet on {name}")?,
+            Some(name) => writeln!(output, "## {name}")?,
+            None => writeln!(output, "## HEAD (no branch)")?,
+        }
+    }
+    let base = head.base.unwrap_or_default();
     let mut attributes =
         attributes::Attributes::load(root, &mut Directories::default(), entries, &store, settings)?;
     let require_ignored_target =
@@ -101,7 +110,6 @@ pub(in crate::diff_worker) fn run(
     )?;
     let mut names = index::Names::default();
     let pairs = staged::compare(&base, entries, &mut names, None, options.no_renames)?;
-    let mut output = patch::Patch::default();
     let mut buf = Vec::new();
     for (&path, pair) in &pairs {
         if pair.conflict != 0 {

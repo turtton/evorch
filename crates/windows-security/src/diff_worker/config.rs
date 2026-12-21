@@ -27,6 +27,7 @@ pub(super) struct Settings {
     pub quote_path: bool,
     pub ignore_case: bool,
     pub custom_history: bool,
+    pub branch_config: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +42,7 @@ impl Default for Settings {
             quote_path: true,
             ignore_case: false,
             custom_history: false,
+            branch_config: false,
         }
     }
 }
@@ -192,6 +194,12 @@ impl Settings {
                 current = match section {
                     "core" if header.trim() == "core" => Section::Core,
                     "status" | "color" | "diff" if status => return Err(unsupported()),
+                    "branch" => {
+                        // A branch may have an upstream. Do not print an
+                        // incomplete branch report or interpret fetch rules.
+                        settings.branch_config = true;
+                        Section::Other
+                    }
                     "log" | "i18n" | "pretty" | "notes" | "format" | "gpg" => {
                         settings.custom_history = true;
                         Section::Other
@@ -371,6 +379,7 @@ mod tests {
                 quote_path: false,
                 ignore_case: true,
                 custom_history: false,
+                branch_config: false,
             }
         );
         assert!(parse(b"[core]\nautocrlf = input").unwrap().autocrlf);

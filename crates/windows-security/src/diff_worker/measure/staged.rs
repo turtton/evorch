@@ -26,6 +26,11 @@ impl Pair<'_> {
     }
 }
 
+pub(super) struct Head {
+    pub(super) branch: Option<String>,
+    pub(super) base: Option<tree::Base>,
+}
+
 pub(super) fn head(
     git: &Path,
     store: &gix_odb::Handle,
@@ -33,14 +38,15 @@ pub(super) fn head(
     budget: &mut Budget,
     coverage: Coverage,
     links: tree::Gitlinks,
-) -> io::Result<Option<tree::Base>> {
-    let base = refs::head_tree(git, store, hash, budget)?
+) -> io::Result<Head> {
+    let (branch, tree) = refs::head_tree(git, store, hash, budget)?;
+    let base = tree
         .map(|tree| tree::flatten(store, tree, budget, links))
         .transpose()?;
     if let Some(base) = &base {
         coverage.check(base.keys().map(String::as_str))?;
     }
-    Ok(base)
+    Ok(Head { branch, base })
 }
 
 pub(super) fn compare<'a>(
@@ -215,6 +221,7 @@ pub(in crate::diff_worker) fn run(
         }
         Source::Index { no_renames } | Source::IndexIgnoringSubmodules { no_renames } => {
             let base = head(&git, &store, settings.format, &mut budget, coverage, links)?
+                .base
                 .unwrap_or_default();
             (base, entries, true, no_renames)
         }
@@ -236,6 +243,7 @@ pub(in crate::diff_worker) fn run(
         }
         Source::Head { no_renames } => (
             head(&git, &store, settings.format, &mut budget, coverage, links)?
+                .base
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HEAD has no commit"))?,
             entries,
             false,

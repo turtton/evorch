@@ -205,10 +205,10 @@ pub(super) fn head_tree(
     store: &gix_odb::Handle,
     hash: Kind,
     budget: &mut Budget,
-) -> io::Result<Option<ObjectId>> {
-    Ok(resolve(git, store, hash, budget, false, &mut Vec::new())?
-        .tip
-        .map(|t| t.commit.tree()))
+) -> io::Result<(Option<String>, Option<ObjectId>)> {
+    let mut buf = Vec::new();
+    let head = resolve(git, store, hash, budget, false, &mut buf)?;
+    Ok((head.branch, head.tip.map(|t| t.commit.tree())))
 }
 
 /// Resolve only HEAD. Do not walk remote refs, use the reflog, or ask

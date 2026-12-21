@@ -556,6 +556,10 @@ for diagnosis and use a new output directory.
   Other comparisons require a checkout without submodules.
 * Run `git status --short` (or `-s`) for names relative to the current
   directory. Use `--porcelain` (or `--porcelain=v1`) for root-relative paths.
+  Add `--branch` (`-b`) to include the branch or detached HEAD, as in
+  `git status -sb`. For an attached branch, this requires a repository
+  without branch configuration. Otherwise request `git branch --show-current`
+  and `git status -s` separately to avoid an incomplete tracking report.
   Untracked directories appear once by default. Add `-uall` for individual
   files or `-uno` to hide untracked files. Append `--no-renames`
   for separate additions and deletions when both are staged. The worker
