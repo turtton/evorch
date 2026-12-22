@@ -602,10 +602,17 @@ fn the_network_variant_adds_only_the_network_rules() {
         format!("{}{}", isolated.source(), super::super::base::NETWORK)
     );
     assert_eq!(network.params(), isolated.params());
-    for rule in ["network-", "mDNSResponder", "trustd"] {
+    for rule in [
+        "(allow network-outbound (remote ip))",
+        "(allow network-inbound (local ip))",
+        "(allow network-bind (local ip))",
+        "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
+        "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))",
+    ] {
         assert!(!isolated.source().contains(rule), "{rule}");
         assert!(network.source().contains(rule), "{rule}");
     }
+    assert_eq!(super::super::base::NETWORK.matches("(allow ").count(), 5);
 }
 
 // Given: a read-only prefix, an excluded directory inside it, and a read-write region declared

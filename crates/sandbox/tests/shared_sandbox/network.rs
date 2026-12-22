@@ -57,18 +57,23 @@ fn reach(sandbox: &dyn Sandbox, workspace: &Path) -> Reached {
     };
     let (inside, inside_path) = unix(workspace.join("s.sock"));
     let (outside_listener, outside_path) = unix(outside.path().join("s.sock"));
-    client(
+    let completed = client(
         sandbox,
         r#"IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0], Proto => "tcp");
         my $u = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[1], Proto => "udp");
         $u->send("x") if $u;
-        IO::Socket::UNIX->new(Peer => $_) for @ARGV[2, 3];"#,
+        IO::Socket::UNIX->new(Peer => $_) for @ARGV[2, 3];
+        print "tried";"#,
         &[
             tcp.local_addr().unwrap().port().to_string(),
             udp.local_addr().unwrap().port().to_string(),
             inside_path,
             outside_path,
         ],
+    );
+    assert!(
+        completed.status.success() && completed.stdout == b"tried",
+        "the client must try every listener: {completed:?}"
     );
     let reached = Reached {
         tcp: pending(tcp.accept()),
@@ -131,7 +136,7 @@ const RESOLVER: &str = "/private/var/run/mDNSResponder";
 // straight to the resolver's socket, and completes a TLS handshake with curl and with the system's
 // URL loading (nscurl), whose certificate evaluation asks the user's trust agent / Then: all of it
 // works in the network variant and fails in the isolated one; the socket is tried directly, as a
-// resolution can succeed through a cache. nscurl exits 0 on failure too, so its error text decides.
+// resolution can succeed through a cache. nscurl exits 0 on failure too, so the fetched body decides.
 // Needs the internet.
 #[cfg(target_os = "macos")]
 #[ignore = "needs the platform sandbox backend and the internet"]
@@ -160,10 +165,10 @@ fn names_resolve_and_tls_completes_only_in_the_network_variant() {
         assert_eq!(tls.status.success(), networked, "{tls:?}");
         let system = sh(
             sandbox.as_ref(),
-            "nscurl --output /dev/null https://github.com 2>&1",
+            "nscurl https://github.com/robots.txt 2>/dev/null",
         );
-        let failed = String::from_utf8_lossy(&system.stdout).contains("Error Domain=");
-        assert_eq!(!failed, networked, "{system:?}");
+        let fetched = String::from_utf8_lossy(&system.stdout).contains("User-agent:");
+        assert_eq!(fetched, networked, "{system:?}");
     }
 }
 
@@ -202,23 +207,29 @@ impl Drop for HostIpc {
 }
 
 // Given: a System V shared memory segment and semaphore set the host created / When:
-// the isolated sandbox and its network variant open each by its key / Then: every open is denied in
-// both, as the network variant changes only the network section. (bubblewrap's shell shares the host's
+// the isolated sandbox and its network variant open each by its key / Then: the same lookup finds
+// both outside the sandbox, and every open is denied in both variants, as the network variant changes only the network section. (bubblewrap's shell shares the host's
 // IPC namespace, a Linux gap outside this design.)
 #[cfg(target_os = "macos")]
 #[ignore = "needs the platform sandbox backend"]
 #[test]
 fn host_ipc_objects_stay_closed_in_both_variants() {
     let host = HostIpc::create();
+    let lookup = r#"my $k = shift; print join(",", (defined(shmget($k, 0, 0)) ? "shm" : ()), (defined(semget($k, 0, 0)) ? "sem" : ()));"#;
+    let control = Command::new("perl")
+        .args(["-e", lookup, &host.key.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout),
+        "shm,sem",
+        "{control:?}"
+    );
     let workspace = workspace();
     let isolated = platform::detect_at(workspace.path());
     let network = isolated.with_network_access().unwrap();
     for sandbox in [&isolated, &network] {
-        let opened = client(
-            sandbox.as_ref(),
-            r#"my $k = shift; print join(",", (defined(shmget($k, 0, 0)) ? "shm" : ()), (defined(semget($k, 0, 0)) ? "sem" : ()));"#,
-            &[host.key.to_string()],
-        );
+        let opened = client(sandbox.as_ref(), lookup, &[host.key.to_string()]);
         assert!(opened.status.success(), "{opened:?}");
         assert_eq!(String::from_utf8_lossy(&opened.stdout), "", "{opened:?}");
     }

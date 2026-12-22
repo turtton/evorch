@@ -357,15 +357,20 @@ fn settings(
         }
     });
     if tool_sandbox == Some(ToolSandbox::Seatbelt)
-        && let Some(prefix) = homebrew_overlap(forms.directory.trim())
+        && let Some(overlap) = homebrew_overlap(forms.directory.trim())
     {
+        let services = if overlap.reaches_var {
+            ", including its var/ (the data of Homebrew services), which the macOS sandbox otherwise hides"
+        } else {
+            ""
+        };
         reason_label(
             ui,
             palette().WARNING_FG,
             format!(
-                "Overlaps the Homebrew prefix {prefix} (when Homebrew is installed there): the access \
-                 given here applies to it, including its var/ (the data of Homebrew services), which \
-                 the macOS sandbox otherwise hides."
+                "Overlaps the Homebrew prefix {} (when Homebrew is installed there): the access given \
+                 here replaces the sandbox's read-only access to that part of it{services}.",
+                overlap.prefix
             ),
         );
     }
@@ -380,18 +385,29 @@ fn settings(
 
 /// The Homebrew prefixes the macOS sandbox reads (ADR 0052, profile item 3): an
 /// allowed directory at, inside or around one replaces that read-only access
-/// and the hidden `var/` with its own.
+/// with its own below the directory, and the hidden `var/` only when the
+/// directory is at, inside or around `var/` too.
 const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
 
-fn homebrew_overlap(path: &str) -> Option<&'static str> {
+#[derive(Debug, PartialEq, Eq)]
+struct HomebrewOverlap {
+    prefix: &'static str,
+    reaches_var: bool,
+}
+
+fn homebrew_overlap(path: &str) -> Option<HomebrewOverlap> {
     let path = std::path::Path::new(path);
     if !path.is_absolute() {
         return None;
     }
-    HOMEBREW_PREFIXES.into_iter().find(|prefix| {
-        let prefix = std::path::Path::new(prefix);
-        path.starts_with(prefix) || prefix.starts_with(path)
-    })
+    let shares = |root: &std::path::Path| path.starts_with(root) || root.starts_with(path);
+    HOMEBREW_PREFIXES
+        .into_iter()
+        .find(|prefix| shares(std::path::Path::new(prefix)))
+        .map(|prefix| HomebrewOverlap {
+            prefix,
+            reaches_var: shares(&std::path::Path::new(prefix).join("var")),
+        })
 }
 
 const ROLE_LABEL: &str = "Role configuration";
@@ -544,16 +560,33 @@ mod tests {
     }
 
     // Given: paths inside, at, around and beside the Homebrew prefixes / When: checked for an overlap
-    // Then: only those that share a subtree with a prefix overlap it, and a relative path never does
+    // Then: only those that share a subtree with a prefix overlap it, only those that share one with
+    //       its var/ reach the services' data, and a relative path never overlaps
     #[test]
     fn a_directory_overlaps_a_homebrew_prefix_only_when_they_share_a_subtree() {
+        let overlap = |prefix, reaches_var| {
+            Some(HomebrewOverlap {
+                prefix,
+                reaches_var,
+            })
+        };
         assert_eq!(
             homebrew_overlap("/opt/homebrew/var/db"),
-            Some("/opt/homebrew")
+            overlap("/opt/homebrew", true)
         );
-        assert_eq!(homebrew_overlap("/opt/homebrew"), Some("/opt/homebrew"));
-        assert_eq!(homebrew_overlap("/opt"), Some("/opt/homebrew"));
-        assert_eq!(homebrew_overlap("/usr/local/bin"), Some("/usr/local"));
+        assert_eq!(
+            homebrew_overlap("/opt/homebrew"),
+            overlap("/opt/homebrew", true)
+        );
+        assert_eq!(homebrew_overlap("/opt"), overlap("/opt/homebrew", true));
+        assert_eq!(
+            homebrew_overlap("/opt/homebrew/bin"),
+            overlap("/opt/homebrew", false)
+        );
+        assert_eq!(
+            homebrew_overlap("/usr/local/bin"),
+            overlap("/usr/local", false)
+        );
         assert_eq!(homebrew_overlap("/opt/homebrewery"), None);
         assert_eq!(homebrew_overlap("/Users/me/src"), None);
         assert_eq!(homebrew_overlap("opt/homebrew"), None);
