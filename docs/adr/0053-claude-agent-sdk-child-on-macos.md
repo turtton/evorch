@@ -314,16 +314,26 @@ an outbound rule for the relay socket alone cannot work. Decision:
   service) is the one addition, reviewed like any Mach name.
 
 **Start-up order and self-check.** On macOS the self-check needs launch-specific values, so the
-bridge reads the `start` or `login` frame first, then checks, then imports the SDK:
+host sends them in a first `boundary` frame, before `hello`; the bridge reads it, then checks, then
+imports the SDK and sends `hello`:
 
-- the frame carries the proxy port, a canary port on which the host listens on loopback for this
-  check, and the stand-in's path;
+- the `boundary` frame carries the proxy port, a canary port and a Unix socket outside the
+  boundary on which the host listens for this check alone, and the stand-in's path; a connection
+  that reaches either probe refuses the launch on the host side too;
 - direct connections to `192.0.2.1:443`, `[2001:db8::1]:443` and the canary port fail with `EPERM`,
-  a Unix socket outside the boundary is refused, and the proxy port answers;
+  the Unix socket outside the boundary is refused with `EPERM`, and the proxy port answers;
 - `security` on the CLI's `PATH` resolves to the stand-in from the bundle;
-- both CLI environment builders (`login` and `start`) set `PATH` to the stand-in's directory;
+- both CLI environment builders (`login` and `start`) set `PATH` to the stand-in's directory, and
+  both spawns check the effective environment before the CLI is executed;
 - anything else refuses the start, as `isolation.mjs` does now. The bridge frame protocol version
-  moves with this change, with no compatibility layer, as for earlier bridge changes.
+  moves with this change (15), with no compatibility layer, as for earlier bridge changes. On
+  macOS `start` and `login` carry no `relay_socket`; on Linux nothing else changes.
+
+The values travel in their own frame rather than in `start` or `login` (as an earlier draft of
+this ADR had it) so that the existing order holds: the host judges `hello` (the protocol, the
+SDK's hash and the pinned versions) before it sends `start` or `login`, and the bridge can start
+the CLI only after that. Putting them in `start` or `login` would make the bridge check, import
+the SDK and start the CLI from one frame, before the host had judged what it imported.
 
 **Environment.** An allowlist: `HOME`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
 `CLAUDE_SECURESTORAGE_CONFIG_DIR` (live and sign-in), `PATH` (the stand-in's directory), the proxy
