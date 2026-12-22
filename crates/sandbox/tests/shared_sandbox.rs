@@ -233,7 +233,7 @@ fn scratch_survives_calls_and_relative_cwd_is_workspace_based() {
     };
     let first = run(sandbox
         .wrap(command(
-            "pwd; printf retained > \"$TMPDIR/evorch-retained\"",
+            "pwd -P; printf retained > \"$TMPDIR/evorch-retained\"",
         ))
         .unwrap());
     assert!(
