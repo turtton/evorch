@@ -5,10 +5,12 @@
 **Proposed** (2026-12-22). Docs only; nothing is implemented. It extends
 [ADR 0048](0048-claude-subscription-agent-sdk.md), which lists platforms other than x86_64 Linux
 as out of scope, and it is step 11 of [ADR 0052](0052-macos-seatbelt-tool-sandbox.md), split out
-into its own design. The owner's open questions are in
-[Open questions for the owner](#open-questions-for-the-owner). Until they are answered and the
-gates in the implementation plan pass, a Claude subscription provider on macOS keeps refusing runs
-before anything starts, as it does today (ADR 0048, "Managed sign-in", item 6).
+into its own design. The owner decided five of its six questions on 2026-12-22 (see
+[Owner decisions](#owner-decisions)); the real-account check before enablement is still open
+([Open question for the owner](#open-question-for-the-owner)). Until the gates in the
+implementation plan pass and that question is answered, a Claude subscription provider on macOS
+keeps refusing runs before anything starts, as it does today (ADR 0048, "Managed sign-in",
+item 6).
 
 ## Threat model
 
@@ -150,7 +152,7 @@ non-default situations are noted where they arise and not defended.
   darwin pin is promoted that way at the end of the plan, and every later pin update follows the
   same rule (it returns to `candidate` if its gates have not passed). A gate that fails therefore
   blocks the promotion; it does not switch anything off in an installed core. This makes the
-  macOS job a required check for those paths (open question 5).
+  macOS job a required check for those paths (owner decision 5).
 
 *Alternatives.* Universal (both darwin architectures): doubles the pinned artifacts for a platform
 without CI. Fetching the CLI at run time or using a `claude` on `PATH`: rejected by ADR 0048 §4.
@@ -381,8 +383,8 @@ not relied on.
     leader has exited (refused, nothing signalled).
 - **What it does not prove: escaped descendants** (ADR 0052 gap 2). A descendant that left the
   group is not in the listing, so confirmation on macOS proves that every process that stayed in
-  the group is gone, not that no descendant remains. Accepting that for this child is the owner's
-  decision (open question 2), for every operation above. Two things narrow it: the exec
+  the group is gone, not that no descendant remains. This is accepted for this child by owner
+  decision 2, which accepts it for every operation above. Two things narrow it: the exec
   allowlist means a descendant can only be one of the three binaries, and a regression test for
   the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
   a process baseline taken before the launch in a test that runs alone, that no process started by
@@ -415,14 +417,43 @@ not relied on.
 - The job's path filter adds `sidecars/claude-agent-sdk/`, `crates/providers/src/provider/claude_agent_sdk/`,
   `crates/providers/tests/claude_agent_sdk*`, the SDK parts of `crates/workbench-host/` (code and
   tests) and `crates/routing/`, `flake.nix` and `flake.lock`.
-- **Time estimate** (from `main` runs on 2026-12-22): the job takes 6.5 to 7 minutes today. Adding
-  Nix on the macOS runner (about 1 to 2 minutes), the bundle (about 1 to 3 minutes; the Linux build
-  takes 18 s, but the darwin CLI tarball is 163 MB and `nodejs-slim_24` comes from the binary
-  cache) and compiling and running the provider suites (about 3 to 5 minutes with the shared Rust
-  cache) gives an estimated **+5 to +10 minutes**, a job of about 12 to 17 minutes, on the pull
-  requests that touch the filtered paths and on `main`. The repository is public, so standard
-  macOS runners are not billed; the cost is wall time and the macOS concurrency limit. The
-  implementation replaces this estimate with measured numbers.
+- **Wall-time condition (owner decision 5).** The macOS job runs in parallel with the Linux jobs,
+  so it adds no wall time as long as it finishes before the longest Linux job, which is the
+  critical path of a CI run. Condition: **the macOS job, including Nix, the bridge build and the
+  SDK tests, stays at or under the current Linux critical path.**
+- **Measured** (`gh`, the seven most recent successful `ci.yml` push runs on `main`,
+  2026-12-21 15:02Z to 2026-12-22 09:18Z):
+
+  | Run | `macos-seatbelt` | Longest Linux job |
+  |---|---|---|
+  | 50829009624 | 1m02s | 30m55s, `tests (runtime 5/5)` |
+  | 50869861786 | 1m12s | 37m09s, `tests (runtime 2/5)` |
+  | 50911773682 | 0m48s | 36m20s, `tests (runtime 3/5)` |
+  | 50963571837 | 6m29s | 39m27s, `tests (runtime 1/5)` |
+  | 50977236085 | 6m34s | 28m19s, `tests (storage-tools 1/2)` |
+  | 51002337937 | 7m41s | 38m39s, `tests (runtime 1/5)` |
+  | 51020417710 | 8m09s | 36m10s, `tests (runtime 3/5)` |
+
+  The Linux critical path was 28m19s to 39m27s (median 36m20s), always a `tests` shard. The
+  macOS job took 6m29s to 8m09s in the four latest runs, which ran its full suites; the three
+  earlier runs of about one minute ran a smaller job and are not used. The budget is therefore
+  about 28 minutes, the shortest critical path measured, leaving about 20 minutes for the
+  additions.
+- **Estimate against the budget.** Nix on the macOS runner (about 1 to 2 minutes), the bundle
+  (about 1 to 3 minutes; the Linux build takes 18 s, but the darwin CLI tarball is 163 MB and
+  `nodejs-slim_24` comes from the binary cache) and compiling and running the provider and
+  real-core suites (about 3 to 5 minutes with the shared Rust cache) give about +5 to +10 minutes,
+  a job of about 12 to 18 minutes: inside the budget. The repository is public, so standard macOS
+  runners are not billed; the remaining cost is the macOS concurrency limit.
+- **If the job would exceed the critical path**, in this order: (1) cache the bundle and its
+  closure between runs (a Nix store cache keyed by `flake.lock` and `pin.json`, so an unchanged
+  pin is not fetched or built again); (2) narrow the path filters per step, so that the SDK steps
+  run only when SDK paths change and the Seatbelt steps only when theirs do; (3) split the job
+  into two parallel macOS jobs (Seatbelt suites and SDK suites), within the macOS concurrency
+  limit. Step 3 of the plan records the measured job time next to the critical path of the same
+  run, and every later step that changes the job records it again.
+- **Required check.** With that condition met, the macOS job is a required check for the SDK paths
+  above, which D1 needs so that only a verified darwin pin is embedded.
 
 ## Implementation plan
 
@@ -434,7 +465,9 @@ decides whether to offer the platform.
    to the owner; nothing else is built.
 2. **Packaging (D1)**: darwin flake outputs with the pin as `candidate`, the `bundle.json` schema,
    and the embedding and install checks, which embed nothing until the pin is `verified`.
-3. **CI (D5)**: Nix and the bundle in the macOS job, so that every later step runs on it.
+3. **CI (D5)**: Nix and the bundle in the macOS job, so that every later step runs on it, with the
+   job's measured time recorded against the Linux critical path of the same run (owner
+   decision 5).
 4. **Host integration**: the darwin retirement evidence, the launcher's group wait and the restart
    record (D4), the cancellable auxiliary launch through the ADR 0052 launcher, the host loopback
    relay listener replacing the relay socket on macOS, the bridge's frame-first start-up and
@@ -445,35 +478,39 @@ decides whether to offer the platform.
    measurement, the exec allowlist, the survivor test, the ported provider and real-core suites for
    every launch mode, and the darwin rejected-batch verification for `rejection.rs`.
 6. **Real-account check, then enablement.** With the pin still `candidate`, a user-approved check
-   on macOS with a locally built core (open question 6), recorded without identifiers. Only after
+   on macOS with a locally built core (the open question), recorded without identifiers. Only after
    it, a PR promotes the pin to `verified` (the macOS job passing every gate on it), removes the
    platform refusal on aarch64-darwin and adds the user documentation of the level and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
    check does not replace it.
 
-## Open questions for the owner
+## Owner decisions
 
-1. **Guarantee wording.** Extend ADR 0052 owner decision 1 to this child: on macOS, the Claude
+Decided by the owner on 2026-12-22, from the recommendations of the first version of this ADR:
+
+1. **Guarantee wording.** ADR 0052 owner decision 1 extends to this child: on macOS, the Claude
    provider's settings and the core status say that the inference child runs under the weaker
-   macOS sandbox. *Recommended: yes.*
-2. **Escaped descendants and retirement evidence.** Accept ADR 0052 gap 2 for the inference child,
-   so that "the tree is gone" on macOS means that every process that stayed in the launch's group
-   is gone (D4), not that no descendant left the group, for every ADR 0048 operation that waits for
-   it, including the observed-429 summary case; or require process tracking first, which keeps the
-   platform unsupported until it exists.
-   *Recommended: accept, with the exec allowlist and the survivor test.*
-3. **The `security` stand-in.** D2 relies on how the pinned CLI reads the stand-in's answers, which
-   is undocumented upstream behaviour re-checked per pin. The alternative is to leave the SDK
-   unsupported on macOS until the CLI offers a supported file-store option. *Recommended: accept
-   the stand-in with the per-pin gate.*
-4. **Loopback exceptions for the child.** D3 lets every launch connect to one loopback port the host
-   bound for the relay, and lets the sign-in launch bind and accept on loopback for the CLI's
-   unused callback listener. Neither reopens host loopback services, but both are narrow exceptions
-   to "no loopback" in the isolated profiles. *Recommended: accept.*
-5. **CI.** Accept about +5 to +10 minutes on the macOS job for the filtered paths, and make the job
-   a required check for them, which D1 needs so that only a verified darwin pin is embedded.
-   *Recommended: accept both.*
-6. **Real-account check on macOS** before managed profiles are offered there: one user-approved
-   sign-in, two turns and one observed refresh. *Recommended: yes.*
+   macOS sandbox.
+2. **Escaped descendants and retirement evidence.** ADR 0052 gap 2 is accepted for the inference
+   child, with the exec allowlist and the survivor test (D4): on macOS "the tree is gone" means that
+   every process that stayed in the launch's group is gone, not that no descendant left the group,
+   for every ADR 0048 operation that waits for it, including the observed-429 summary case.
+   Process tracking is not required first.
+3. **The `security` stand-in** is accepted, with the per-pin storage gate (D2). A pin whose gate
+   fails gets no darwin entry (D1).
+4. **Loopback exceptions.** Both are accepted (D3): every launch may connect to the one loopback
+   port the host bound for the relay, and the sign-in launch may bind and accept on loopback for
+   the CLI's callback listener.
+5. **CI**, accepted on a condition: the added macOS work must not lengthen the overall CI wall time
+   much compared with the current Linux CI. The macOS job, including the bridge build and the SDK
+   tests, stays at or under the current Linux critical path; the measured numbers, the budget and
+   the steps taken if it would exceed it are in D5. Under that condition the macOS job is a
+   required check for the SDK paths.
+
+## Open question for the owner
+
+- **Real-account check on macOS** before managed profiles are offered there: one user-approved
+  sign-in, two turns and one observed refresh, recorded without identifiers (plan step 6).
+  *Recommended: yes.* The owner will answer it before enablement.
 
 ## Consequences
 
