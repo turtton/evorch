@@ -11,8 +11,10 @@
 //!
 //! The tests need `EVORCH_CLAUDE_CODE_DARWIN_CLI` (the `claude` binary of the pinned
 //! `@anthropic-ai/claude-agent-sdk-darwin-arm64`, checked against its SHA-256 below) and fail,
-//! never skip, without it. They run `sandbox-exec`, which cannot nest, so they are ignored by
-//! default and run with `--run-ignored only` outside any other sandbox.
+//! never skip, without it. `EVORCH_CLAUDE_CODE_DARWIN_STANDIN` names the bundle's stand-in (CI
+//! sets it from `bundle.json`); without it the stand-in is built from its source. They run
+//! `sandbox-exec`, which cannot nest, so they are ignored by default and run with
+//! `--run-ignored only` outside any other sandbox.
 
 #![cfg(target_os = "macos")]
 
@@ -22,9 +24,13 @@ mod mock;
 mod profile;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -59,6 +65,24 @@ fn cli() -> PathBuf {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap()
+}
+
+/// The stand-in the CLI finds on its `PATH`: the bundle's own (alone in its directory there), or,
+/// without `EVORCH_CLAUDE_CODE_DARWIN_STANDIN`, one built from the source into `<dir>/security`.
+fn standin(dir: &Path) -> PathBuf {
+    match std::env::var_os("EVORCH_CLAUDE_CODE_DARWIN_STANDIN") {
+        Some(path) => {
+            let path = canonical(Path::new(&path));
+            let names = names(path.parent().unwrap());
+            assert_eq!(
+                names,
+                ["security"],
+                "the bundle's stand-in is not alone in its directory"
+            );
+            path
+        }
+        None => build_standin(dir),
+    }
 }
 
 /// Builds the stand-in from its source into `<dir>/security`.
@@ -197,6 +221,10 @@ const SECURITY_ALLOWED: &str = r#"
 (allow file-read* file-write* (subpath (param "KEYCHAIN_DIR")))
 "#;
 
+/// The control of the diagnostic variant: the same, plus every Mach service. It reads the item, so
+/// what keeps the variant from it is the Mach rule and nothing else.
+const MACH_ALLOWED: &str = "\n(allow mach-lookup)\n";
+
 /// The directories of one launch.
 struct Launch {
     _root: tempfile::TempDir,
@@ -223,8 +251,8 @@ impl Launch {
             profile::private(&dir, 0o700);
             dir
         };
-        let standin_dir = make("bin");
-        let standin = build_standin(&standin_dir);
+        let standin = standin(&make("bin"));
+        let standin_dir = standin.parent().unwrap().to_path_buf();
         let empty_bin = make("empty-bin");
         let store = match store {
             Some(store) => canonical(store),
@@ -333,7 +361,102 @@ fn names(dir: &Path) -> Vec<String> {
 fn refresh_token(credentials: &Value) -> &str {
     credentials["claudeAiOauth"]["refreshToken"]
         .as_str()
-        .unwrap_or("")
+        .unwrap_or_else(|| panic!("refreshToken is not a string: {credentials}"))
+}
+
+/// Every name that appears in a directory while a CLI writes there. A thread lists the directory
+/// as fast as it can, so a lock or temporary entry that lives for a moment is seen unless it lives
+/// shorter than one listing; the names are a sample, never a proof of absence.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Listed>,
+}
+
+/// What a [`Watch`] saw: the names, the listings that succeeded and those that failed.
+struct Listed {
+    seen: BTreeSet<String>,
+    listings: u64,
+    failures: u64,
+}
+
+impl Watch {
+    fn start(dir: &Path) -> Self {
+        let dir = dir.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut listed = Listed {
+                seen: BTreeSet::new(),
+                listings: 0,
+                failures: 0,
+            };
+            while !stopped.load(Ordering::Relaxed) {
+                let names: std::io::Result<Vec<String>> =
+                    std::fs::read_dir(&dir).and_then(|entries| {
+                        entries
+                            .map(|entry| {
+                                entry.map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            })
+                            .collect()
+                    });
+                match names {
+                    Ok(names) => {
+                        listed.seen.extend(names);
+                        listed.listings += 1;
+                    }
+                    Err(_) => listed.failures += 1,
+                }
+            }
+            listed
+        });
+        Self { stop, thread }
+    }
+
+    /// What was seen.
+    fn finish(self) -> Listed {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap()
+    }
+}
+
+/// The names the store may hold at any moment: the closed set the host accepts on Linux
+/// (`EntryKind` of `claude_agent_sdk/auth_store.rs`, six shapes, temporary suffixes of exactly eight
+/// lower-case hex digits). A name that the darwin CLI alone uses needs its own decision (ADR 0053 D2),
+/// so it fails here.
+fn store_entry_allowed(name: &str) -> bool {
+    let eight_hex = |suffix: &str| {
+        suffix.len() == 8
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    matches!(
+        name,
+        ".credentials.json"
+            | ".oauth_refresh.lock"
+            | ".oauth_refresh.lock.owner"
+            | ".storage-write.lock"
+    ) || name
+        .strip_prefix(".credentials.json.tmp.")
+        .is_some_and(eight_hex)
+        || name
+            .strip_prefix(".oauth_refresh.lock.owner.tmp.")
+            .is_some_and(eight_hex)
+}
+
+fn assert_store_entries(case: &str, listed: &Listed) {
+    let Listed {
+        seen,
+        listings,
+        failures,
+    } = listed;
+    println!("({case}) store entries seen during the writes: {seen:?} in {listings} listings");
+    assert!(*listings > 0, "({case}) no listing of the store succeeded");
+    assert_eq!(*failures, 0, "({case}) a listing of the store failed");
+    assert!(
+        seen.iter().all(|name| store_entry_allowed(name)),
+        "({case}) an unexpected store entry appeared: {seen:?}"
+    );
 }
 
 /// Marks the stored access token expired without changing the tokens, so the next turn refreshes.
@@ -373,6 +496,7 @@ async fn a_sign_in_writes_only_the_file_store() {
     mock.oauth_profile(profile.service_profile(json!(false)));
     let launch = Launch::new(&mock, Some(&profile.dir), true).await;
 
+    let watch = Watch::start(&launch.store);
     let mut child = launch
         .command(&launch.cli, &["auth", "login", "--claudeai"], "", &[])
         .stdin(Stdio::piped())
@@ -417,8 +541,10 @@ async fn a_sign_in_writes_only_the_file_store() {
         .expect("the login hung")
         .unwrap();
     drain.await.unwrap();
+    let listed = watch.finish();
     assert!(status.success(), "login failed: {}", errors.await.unwrap());
     assert_eq!(launch.store_names(), [".credentials.json"]);
+    assert_store_entries("a", &listed);
     let stored = launch.credentials().unwrap();
     assert_eq!(refresh_token(&stored), profile.refresh);
     let mode = std::fs::metadata(launch.store.join(".credentials.json")).unwrap();
@@ -451,6 +577,7 @@ async fn a_refresh_lands_in_the_file_and_the_next_session_uses_the_rotated_token
     let (_root, profile) = expired_profile(&mock);
     let launch = Launch::new(&mock, Some(&profile.dir), true).await;
 
+    let watch = Watch::start(&launch.store);
     let first = launch.turn().await;
     assert!(
         first.status.success(),
@@ -486,11 +613,13 @@ async fn a_refresh_lands_in_the_file_and_the_next_session_uses_the_rotated_token
         launch.store_names()
     );
     assert_eq!(launch.store_names(), [".credentials.json"]);
+    let listed = watch.finish();
+    assert_store_entries("b", &listed);
 }
 
 // Given: an expired credential whose refresh token the service refuses (`invalid_grant`)
 // When: a turn runs
-// Then: the turn fails and the CLI clears the refresh token in the file (c)
+// Then: the turn fails and the CLI writes the refresh token in the file as the empty string (c)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs sandbox-exec and the pinned darwin CLI; see the module documentation"]
 async fn an_invalid_grant_clears_the_token_in_the_file() {
@@ -499,15 +628,18 @@ async fn an_invalid_grant_clears_the_token_in_the_file() {
     mock.oauth_refuse_all();
     let launch = Launch::new(&mock, Some(&profile.dir), true).await;
 
+    let watch = Watch::start(&launch.store);
     let turn = launch.turn().await;
+    let listed = watch.finish();
     assert!(!turn.status.success());
     assert!(mock.refresh_posts() >= 1);
     let stored = launch.credentials().unwrap();
     assert_eq!(
-        refresh_token(&stored),
-        "",
+        stored["claudeAiOauth"]["refreshToken"],
+        json!(""),
         "the dead refresh token was not cleared: {stored}"
     );
+    assert_store_entries("c", &listed);
 }
 
 /// A keychain file created by the test, deleted again when dropped.
@@ -525,8 +657,10 @@ impl Drop for Keychain {
 // Given: the test profile, and a keychain file with an item that the host can read
 // When: a sandboxed command executes `/usr/bin/security`, and, in a variant that allows that exec
 //       and the keychain file, reads the item
-// Then: the exec is refused, and the variant cannot read the item because no Mach service of the
-//       Security subsystem is allowed; the host reads it (the positive control) (d)
+// Then: the exec is refused by the sandbox (sandbox-exec reports the failed execvp; `security`
+//       never runs); the variant runs `security`, which answers "item not found" (exit 44); with
+//       Mach allowed on top of the variant the item is read, so the Mach rule is what refuses it;
+//       the host reads it too (d)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs sandbox-exec and the pinned darwin CLI; see the module documentation"]
 async fn the_profile_keeps_the_keychain_closed_on_its_own() {
@@ -579,6 +713,12 @@ async fn the_profile_keeps_the_keychain_closed_on_its_own() {
         .unwrap();
     assert!(!refused.status.success());
     assert!(!text(&refused.stdout).contains(&secret));
+    assert!(
+        text(&refused.stderr)
+            .contains("execvp() of '/usr/bin/security' failed: Operation not permitted"),
+        "not an exec refusal: {}",
+        text(&refused.stderr)
+    );
 
     let variant = launch
         .command(
@@ -590,24 +730,43 @@ async fn the_profile_keeps_the_keychain_closed_on_its_own() {
         .output()
         .await
         .unwrap();
-    assert!(
-        !variant.status.success(),
-        "the item was read: {}",
+    assert!(!text(&variant.stdout).contains(&secret));
+    assert_eq!(
+        variant.status.code(),
+        Some(44),
+        "the variant did not get \"item not found\" from security: {}",
         text(&variant.stderr)
     );
-    assert!(!text(&variant.stdout).contains(&secret));
+
+    let mach = launch
+        .command(
+            security,
+            &find,
+            &format!("{SECURITY_ALLOWED}{MACH_ALLOWED}"),
+            &[("KEYCHAIN_DIR", &dir_path)],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&mach.stdout).trim(),
+        secret,
+        "with Mach allowed the variant should read the item: {}",
+        text(&mach.stderr)
+    );
     println!(
-        "(d) exec refused: {}; variant: {}",
+        "(d) exec refused: {}; variant (exit {:?}): {}; with Mach allowed: item read",
         text(&refused.stderr).trim(),
+        variant.status.code(),
         text(&variant.stderr).trim()
     );
 }
 
 // Given: an expired credential and no `security` on the CLI's PATH (the negative control)
-// When: a turn runs
-// Then: the CLI cannot read its store strictly (the spawn of `security` fails), so it does not
-//       refresh at all, the turn fails on the expired token and the file is unchanged: this is
-//       why the stand-in exists (e)
+// When: a turn runs, then a second session runs on the same store
+// Then: the CLI cannot read its store strictly (the spawn of `security` fails), so neither session
+//       refreshes: each sends the expired access token, the service stand-in answers it with 401,
+//       the turn fails, and the file is unchanged: this is why the stand-in exists (e)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs sandbox-exec and the pinned darwin CLI; see the module documentation"]
 async fn without_the_standin_the_cli_does_not_refresh() {
@@ -616,18 +775,36 @@ async fn without_the_standin_the_cli_does_not_refresh() {
     let before = profile.credentials();
     let launch = Launch::new(&mock, Some(&profile.dir), false).await;
 
-    let turn = launch.turn().await;
-    println!(
-        "(e) turn ok: {}; refresh requests: {}; output: {}",
-        turn.status.success(),
-        mock.refresh_posts(),
-        text(&turn.stdout).trim()
-    );
-    assert!(!turn.status.success());
-    assert_eq!(
-        mock.refresh_posts(),
-        0,
-        "the CLI refreshed without the stand-in: re-check ADR 0053 D2"
-    );
-    assert_eq!(launch.credentials().unwrap(), before);
+    for session in ["first", "second"] {
+        let unauthorized_before = mock.oauth_stats().unauthorized_messages;
+        let bearers_before = mock.bearers().len();
+        let turn = launch.turn().await;
+        let stats = mock.oauth_stats();
+        let bearers = mock.bearers().split_off(bearers_before);
+        println!(
+            "(e) {session} session ok: {}; refresh requests: {}; 401 answers: {}; output: {}",
+            turn.status.success(),
+            mock.refresh_posts(),
+            stats.unauthorized_messages - unauthorized_before,
+            text(&turn.stdout).trim()
+        );
+        assert!(!turn.status.success());
+        assert_eq!(
+            mock.refresh_posts(),
+            0,
+            "the {session} session refreshed without the stand-in: re-check ADR 0053 D2"
+        );
+        assert!(
+            stats.unauthorized_messages > unauthorized_before,
+            "the {session} session got no 401 for the expired token"
+        );
+        assert!(
+            !bearers.is_empty()
+                && bearers
+                    .iter()
+                    .all(|bearer| bearer.as_deref() == Some(profile.access.as_str())),
+            "the {session} session sent something other than the expired access token"
+        );
+        assert_eq!(launch.credentials().unwrap(), before);
+    }
 }

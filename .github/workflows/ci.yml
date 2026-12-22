@@ -21,7 +21,7 @@ jobs:
   # checks configured today.
   ci:
     if: always()
-    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry]
+    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,7 +30,12 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success") | .key' | tr '\n' ' ')
+          # macos-seatbelt (ADR 0053 D5) may be skipped only when its own path filter said
+          # that nothing it covers changed; any other job must succeed.
+          bad=$(echo "$NEEDS" | jq -r 'to_entries[]
+            | select(.value.result != "success")
+            | select((.key == "macos-seatbelt" and .value.result == "skipped" and .value.outputs.run == "false") | not)
+            | .key' | tr '\n' ' ')
           if [ -n "$bad" ]; then
             echo "::error::jobs that did not succeed: $bad"
             exit 1
@@ -1476,10 +1481,17 @@ jobs:
   # because sandbox-exec cannot run inside another sandbox (a developer's agent
   # session); here an unavailable backend fails them instead of skipping. Pull
   # requests run it when they touch the sandbox, the tools, the runtime launch
-  # paths or the build; pushes to main always run it.
+  # paths, the crates the Claude Agent SDK path runs through (providers, routing,
+  # workbench-host, config; ADR 0053 D5), the bridge or the build; pushes to main
+  # always run it. ADR 0053 step 3 adds Nix: the job builds the aarch64-darwin
+  # bridge bundle (a `candidate` pin, embedded in no product) and runs the D2
+  # storage gate against its pinned CLI. Owner decision 5 of ADR 0053: the job
+  # must finish within the Linux critical path of the same run.
   macos-seatbelt:
     runs-on: macos-26
     timeout-minutes: 45
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1495,7 +1507,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1548,6 +1560,40 @@ jobs:
           cargo nextest run --locked -p sandbox -p evorch-js-worker
           --test minimal_sandbox --test run_js_e2e
           --run-ignored only
+          --success-output immediate --no-tests fail
+      # ADR 0053 D1/D5: the aarch64-darwin bridge bundle. Its check phase runs the bridge's
+      # `node --test` suite; the build checks the SDK and CLI hashes against pin.json and builds
+      # the `security` stand-in into it.
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: steps.scope.outputs.run == 'true'
+      - name: Build the aarch64-darwin Claude Agent SDK bridge bundle
+        id: sdk-bridge
+        if: steps.scope.outputs.run == 'true'
+        timeout-minutes: 20
+        run: |
+          nix build -L .#claude-agent-sdk-bridge --out-link "$RUNNER_TEMP/claude-agent-sdk-bridge"
+          bundle=$(readlink "$RUNNER_TEMP/claude-agent-sdk-bridge")
+          jq -e '.schema == 2 and (.security_standin | type == "string") and (has("loader") | not)' "$bundle/bundle.json"
+          {
+            echo "cli=$(jq -r .cli "$bundle/bundle.json")"
+            echo "standin=$(jq -r .security_standin "$bundle/bundle.json")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Bundle manifest checks
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p providers --lib
+          -E 'test(/claude_agent_sdk::bundle::/)'
+          --success-output immediate --no-tests fail
+      # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt
+      # profile, offline, synthetic tokens only.
+      - name: Claude Agent SDK storage gate
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_CODE_DARWIN_CLI: ${{ steps.sdk-bridge.outputs.cli }}
+          EVORCH_CLAUDE_CODE_DARWIN_STANDIN: ${{ steps.sdk-bridge.outputs.standin }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_darwin_storage --run-ignored only
           --success-output immediate --no-tests fail
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
