@@ -106,6 +106,19 @@ impl OwnedChild {
     pub async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
         self.child.kill_and_wait().await
     }
+    /// Kills the group and confirms it empty before its launcher is reaped (macOS, ADR 0053
+    /// D4); see `GroupChild::kill_and_confirm_group`.
+    ///
+    /// # Errors
+    /// The group was not confirmed empty by `within`, or the reap failed; the call can be
+    /// made again.
+    #[cfg(target_os = "macos")]
+    pub async fn kill_and_confirm_group(
+        &mut self,
+        within: std::time::Duration,
+    ) -> io::Result<ExitStatus> {
+        self.child.kill_and_confirm_group(within).await
+    }
     pub fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
         self.child.kill_and_reap_blocking()
     }

@@ -301,8 +301,8 @@ const fn web_search_supported() -> bool {
 
 pub use session::{
     AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
-    LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat, RETIRE_DEADLINE, ReadyInfo,
-    RetireError, Retired, StartupTimings, TreeWatch,
+    DarwinProc, HostProc, LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat,
+    RETIRE_DEADLINE, ReadyInfo, RetireError, Retired, StartupTimings, TreeWatch,
 };
 pub use signals::{SdkSignal, SdkSignalEvent, subscribe_signals};
 

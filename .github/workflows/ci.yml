@@ -1580,12 +1580,13 @@ jobs:
             echo "standin=$(jq -r .security_standin "$bundle/bundle.json")"
           } >> "$GITHUB_OUTPUT"
       # The bundle manifest, the core-alive check without /proc (ADR 0053 step 4a), the host's
-      # probes of the boundary check and the frames (step 4b).
+      # probes of the boundary check and the frames (step 4b), the kernel's process table and the
+      # restart check by the launcher's group (step 4c).
       - name: Claude Agent SDK unit cases on macOS
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/)'
+          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/)'
           --success-output immediate --no-tests fail
       # ADR 0053 D3: the bridge's frame-first self-check on the bundle's own bridge and Node under
       # a test Seatbelt profile, with its negative controls.

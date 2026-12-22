@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
-    DROP_RETIRE_DEADLINE, IN_FLIGHT, LinuxProc, RESTART_STOP, Reservation, RunSession, Slot,
+    DROP_RETIRE_DEADLINE, HostProc, IN_FLIGHT, RESTART_STOP, Reservation, RunSession, Slot,
     retire_source_override, table,
 };
 use crate::provider::claude_agent_sdk::store::Binding;
@@ -263,7 +263,7 @@ impl RunSession {
         let retire = async {
             match retire_source_override(&run_id) {
                 Some(source) => bridge.retire_with(&*source, budget).await,
-                None => bridge.retire_with(&LinuxProc, budget).await,
+                None => bridge.retire_with(&HostProc, budget).await,
             }
         };
         match tokio::time::timeout_at(deadline, retire).await {

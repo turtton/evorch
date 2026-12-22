@@ -269,12 +269,8 @@ fn a_table_that_cannot_be_observed_is_never_read_as_gone() {
 // Then: nothing proves the end, so it is refused
 #[test]
 fn a_record_without_a_pinned_init_or_a_root_proves_nothing() {
-    for tree in [
+    let mut trees = vec![
         TreeRecord::default(),
-        TreeRecord {
-            init: None,
-            ..tree()
-        },
         TreeRecord {
             root: None,
             members: vec![INIT, INNER],
@@ -285,7 +281,15 @@ fn a_record_without_a_pinned_init_or_a_root_proves_nothing() {
             members: Vec::new(),
             ..tree()
         },
-    ] {
+    ];
+    // macOS has no namespace init: its record is judged by the launcher's group instead.
+    if !cfg!(target_os = "macos") {
+        trees.push(TreeRecord {
+            init: None,
+            ..tree()
+        });
+    }
+    for tree in trees {
         assert_eq!(
             confirm_gone(&Table::default(), &tree),
             Err(IntentRefusal::TreeUnrecorded)
@@ -558,17 +562,20 @@ fn a_record_of_a_boundary_the_binding_already_names_is_removed_only_over_a_tree_
         assert!(run.read_intent().unwrap().is_some(), "the record stays");
         result
     };
-    for tree in [
+    let mut trees = vec![
         TreeRecord::default(),
         TreeRecord {
             root: None,
             ..tree()
         },
-        TreeRecord {
+    ];
+    if !cfg!(target_os = "macos") {
+        trees.push(TreeRecord {
             init: None,
             ..tree()
-        },
-    ] {
+        });
+    }
+    for tree in trees {
         assert_eq!(
             refused(tree.clone(), &Table::default()),
             Err(IntentRefusal::TreeUnrecorded),
@@ -1712,4 +1719,34 @@ fn a_stopped_boundary_is_restaged_only_under_the_run_and_settings_its_session_wa
         identity_differences(&another_run, &held, &same()),
         ["the run of the session record"]
     );
+}
+
+// Given: on macOS, a record whose root is a running process group's leader, with no init
+// When: its tree is confirmed gone while the leader runs, and again once it was killed and reaped
+// Then: the running group is refused as still running, and the ended one is confirmed gone
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_record_is_judged_by_its_launchers_group() {
+    use crate::provider::claude_agent_sdk::session::{DarwinProc, TreeWatch};
+    use std::os::unix::process::CommandExt as _;
+    let mut leader = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let root = TreeWatch::identify(&DarwinProc, leader.id()).unwrap();
+    let record = TreeRecord::of(Some((root, None, vec![root])));
+
+    let running = confirm_gone(&DarwinProc, &record);
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    let ended = confirm_gone(&DarwinProc, &record);
+
+    assert_eq!(
+        running,
+        Err(IntentRefusal::TreeStillRunning(
+            record.root.into_iter().collect()
+        ))
+    );
+    assert_eq!(ended, Ok(()));
 }

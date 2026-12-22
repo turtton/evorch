@@ -134,6 +134,88 @@ impl ProcSource for LinuxProc {
     }
 }
 
+/// The macOS kernel's process table (`proc_listallpids` and `proc_pidinfo`, through
+/// [`sandbox::group`]). It has no PID namespaces, so [`ns_pids`](ProcSource::ns_pids) is
+/// unobservable and a tree is followed by parent and process group only; a process has no
+/// session number here (`sid` is 0, which no process of a tree can match).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DarwinProc;
+
+impl ProcSource for DarwinProc {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        sandbox::group::all_pids().map_err(|error| error.to_string())
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        read_darwin(pid, false)
+    }
+
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        read_darwin(pid, true)
+    }
+
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        Err(format!("pid {pid}: macOS has no PID namespaces"))
+    }
+}
+
+/// One process from the macOS kernel. The kernel refuses the full record of another user's
+/// process; a descendant of this process has this process's user, so a refused process of
+/// another user is not a member of any tree of ours. `strict` reads every refusal as
+/// "cannot be observed", as [`read_stat`] does for a recorded process.
+fn read_darwin(pid: u32, strict: bool) -> Result<Option<ProcStat>, String> {
+    use sandbox::group::Source as _;
+    match sandbox::group::Kernel.process(pid) {
+        Ok(process) => Ok(process.map(|process| ProcStat {
+            state: if process.zombie { 'Z' } else { 'R' },
+            ppid: process.ppid,
+            pgid: process.pgid,
+            sid: 0,
+            start: process.start,
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && !strict => {
+            let own = rustix::process::geteuid().as_raw();
+            match sandbox::group::owner(pid) {
+                Ok(None) => Ok(None),
+                Ok(Some(uid)) if uid != own => Ok(None),
+                Ok(Some(_)) => Err(format!("pid {pid}: cannot read it: {error}")),
+                Err(owner) => Err(format!(
+                    "pid {pid}: cannot read it ({error}) or its owner ({owner})"
+                )),
+            }
+        }
+        Err(error) => Err(format!("pid {pid}: cannot read it: {error}")),
+    }
+}
+
+/// The process table of the host this runs on: [`LinuxProc`] on Linux, [`DarwinProc`] on
+/// macOS, and elsewhere [`LinuxProc`], whose every look is unobservable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostProc;
+
+#[cfg(target_os = "macos")]
+type Native = DarwinProc;
+#[cfg(not(target_os = "macos"))]
+type Native = LinuxProc;
+
+impl ProcSource for HostProc {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        Native::default().pids()
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        Native::default().stat(pid)
+    }
+
+    fn stat_recorded(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        Native::default().stat_recorded(pid)
+    }
+
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        Native::default().ns_pids(pid)
+    }
+}
+
 /// One `/proc/<pid>/stat`. `strict` reads a refusal as "cannot be observed" even when the
 /// entry belongs to another user.
 fn read_stat(pid: u32, strict: bool) -> Result<Option<ProcStat>, String> {
@@ -351,6 +433,21 @@ impl TreeWatch {
         self.init = Some(*init);
         self.members.insert(*init);
         Ok(())
+    }
+
+    /// Takes the tree of the bridge `root` as this host can: [`capture`](Self::capture),
+    /// with its PID namespace's init, on Linux; [`follow`](Self::follow) on macOS, which has
+    /// no PID namespaces and confirms the group's end through the launcher instead (ADR 0053
+    /// D4).
+    ///
+    /// # Errors
+    /// As [`capture`](Self::capture) or [`follow`](Self::follow).
+    pub fn take(source: &dyn ProcSource, root: ProcId) -> Result<Self, String> {
+        if cfg!(target_os = "macos") {
+            Self::follow(source, root)
+        } else {
+            Self::capture(source, root)
+        }
     }
 
     /// Follows the processes of the bridge `root`: the root, everything below it by parent
@@ -1205,5 +1302,41 @@ mod tests {
             .await
             .unwrap();
         assert!(retired.members.contains(&sleeper));
+    }
+
+    // Given: a process group of this host on macOS, a shell and a child it started
+    // When: its tree is followed through the kernel's table, then the group is killed
+    // Then: both are members while they run, and the tree is confirmed gone after the kill
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_macos_table_follows_a_group_until_it_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & echo started; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let root = TreeWatch::identify(&DarwinProc, child.id()).unwrap();
+        let mut watch = TreeWatch::follow(&DarwinProc, root).unwrap();
+        assert_eq!(watch.observe(&DarwinProc).unwrap().len(), 2, "{watch:?}");
+        assert!(DarwinProc.ns_pids(child.id()).is_err());
+
+        let killed = std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        child.wait().unwrap();
+        let retired = watch.wait_gone(&HostProc, LONG).await.unwrap();
+
+        assert_eq!(retired.members.len(), 2);
+        assert_eq!(retired.namespace_init, None);
     }
 }
