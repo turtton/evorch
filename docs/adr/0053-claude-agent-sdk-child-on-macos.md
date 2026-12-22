@@ -360,14 +360,20 @@ not relied on.
     is the tree confirmed gone.
   - **Across a core restart.** When the core's end of the control channel closes, the launcher
     kills every other member of its group, waits until the group holds only itself in the same
-    way, and only then exits. The record keeps the launcher's pid and start time; the restart check
-    accepts the tree as gone only when no process with that pid and start time exists. A launcher
-    that was itself killed before it finished leaves the run unconfirmed, as a lost guard does on
-    Linux.
+    way, and only then exits. The restarted core does not rely on that: the record keeps the group
+    id (the launcher's pid) and the launcher's start time, and the restarted core checks the group
+    itself. A process id is not reused while a process group with that id exists, so: if the
+    launcher (pid and start time) still runs, its stop is awaited as above; if no process is in the
+    group, the tree is gone; if the group still has members but no process with the group id as its
+    pid, they are the old group's survivors, so the core kills the group, waits for each member's
+    exit on a kqueue and then confirms; if a different process now has the group id as its pid
+    (another start time), the old group must have ended before the id could be reused, so the tree
+    is gone. Anything the core cannot list or judge leaves the run unconfirmed and the existing
+    refusal applies.
   - Every consumer of tree confirmation takes this evidence on macOS through one platform
     function; where it cannot be obtained, the existing refusal stays. Tests cover cancellation,
     a CLI that ignores `SIGTERM`, owner death and a restart, each with the CLI still alive when the
-    stop begins.
+    stop begins, and a restart after the launcher was killed before its group wait finished.
 - **What it does not prove: escaped descendants** (ADR 0052 gap 2). A descendant that left the
   group is not in the listing, so confirmation on macOS proves that every process that stayed in
   the group is gone, not that no descendant remains. Accepting that for this child is the owner's
@@ -398,7 +404,8 @@ not relied on.
   install the host services through their fixtures and would pass with the production wiring
   missing.
 - The job's path filter adds `sidecars/claude-agent-sdk/`, `crates/providers/src/provider/claude_agent_sdk/`,
-  the SDK parts of `crates/workbench-host/` and `crates/routing/`, `flake.nix` and `flake.lock`.
+  `crates/providers/tests/claude_agent_sdk*`, the SDK parts of `crates/workbench-host/` (code and
+  tests) and `crates/routing/`, `flake.nix` and `flake.lock`.
 - **Time estimate** (from `main` runs on 2026-12-22): the job takes 6.5 to 7 minutes today. Adding
   Nix on the macOS runner (about 1 to 2 minutes), the bundle (about 1 to 3 minutes; the Linux build
   takes 18 s, but the darwin CLI tarball is 163 MB and `nodejs-slim_24` comes from the binary
