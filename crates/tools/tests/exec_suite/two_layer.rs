@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use event_bus::{EventBus, EventKind, ToolEvent};
 use sandbox::{
-    ApprovalGate, ApprovalMode, ApprovalPolicy, BwrapSandbox, CommandSpec, DirectSandbox, Sandbox,
-    SandboxConfig, SandboxError, WrappedCommand,
+    ApprovalGate, ApprovalMode, ApprovalPolicy, CommandSpec, DirectSandbox, Sandbox, SandboxError,
+    WrappedCommand,
 };
+
+use crate::platform;
 use tools::{ToolExecutionContext, ToolExecutor};
 
 #[derive(Clone)]
@@ -43,13 +45,6 @@ fn set_approval(executor: &mut ToolExecutor, bus: Arc<EventBus>) -> tokio::task:
     })
 }
 
-fn workspace_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("tools-bwrap-")
-        .tempdir_in(std::env::current_dir().expect("作業ディレクトリを取得できるはずです"))
-        .expect("作業ツリー内に一時領域を作成できるはずです")
-}
-
 // Given: 承認が必要な Shell と記録サンドボックス / When: 承認後に実行 / Then: 実行仕様が必ずサンドボックス層へ渡る
 #[tokio::test]
 async fn approved_execution_still_routes_through_sandbox() {
@@ -83,16 +78,15 @@ async fn approved_execution_still_routes_through_sandbox() {
     assert_eq!(recorded[0].args, ["-c", "echo ok"]);
 }
 
-// Given: 一時ワークスペースを bind した bwrap / When: 外側と内側へ書き込み / Then: 外側は失敗しホストに現れず内側だけ成功する
+// Given: 一時ワークスペースのプラットフォームサンドボックス / When: 外側と内側へ書き込み / Then: 外側は失敗しホストに現れず内側だけ成功する
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
-async fn approved_bwrap_write_is_confined_to_workspace() {
-    let workspace = workspace_dir();
+#[ignore = "needs the platform sandbox backend"]
+async fn approved_sandboxed_write_is_confined_to_workspace() {
+    let workspace = platform::Workspace::new();
     let outside = tempfile::tempdir().expect("外部領域を作成できるはずです");
-    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
-        .expect("bwrap 実行環境が必要です");
+    let sandbox = platform::detect_at(workspace.path());
     let bus = Arc::new(EventBus::new(32));
-    let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), Arc::new(sandbox));
+    let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), sandbox);
     let responder = set_approval(&mut executor, Arc::clone(&bus));
     let outside_file = outside.path().join("blocked.txt");
 
@@ -150,15 +144,14 @@ async fn approved_bwrap_write_is_confined_to_workspace() {
     );
 }
 
-// Given: bwrap と対話 Shell / When: 承認後に PTY で echo を実行 / Then: 隔離内で正常終了して出力を返す
+// Given: プラットフォームサンドボックスと対話 Shell / When: 承認後に PTY で echo を実行 / Then: 隔離内で正常終了して出力を返す
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
-async fn interactive_shell_runs_inside_bwrap() {
-    let workspace = workspace_dir();
-    let sandbox = BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
-        .expect("bwrap 実行環境が必要です");
+#[ignore = "needs the platform sandbox backend"]
+async fn interactive_shell_runs_inside_the_platform_sandbox() {
+    let workspace = platform::Workspace::new();
+    let sandbox = platform::detect_at(workspace.path());
     let bus = Arc::new(EventBus::new(16));
-    let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), Arc::new(sandbox));
+    let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), sandbox);
     let responder = set_approval(&mut executor, Arc::clone(&bus));
 
     let result = executor

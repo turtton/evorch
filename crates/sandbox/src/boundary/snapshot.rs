@@ -94,6 +94,13 @@ impl BoundarySnapshot {
                     access: (!mount.excluded).then_some(mount.access),
                     identity: mount.identity,
                 }),
+                // An exclusion that does not exist yet keeps its path: it grants
+                // nothing, and still covers the directory if it appears later.
+                None if mount.excluded => snapshot.regions.push(SnapshotRegion {
+                    root: mount.host,
+                    access: None,
+                    identity: None,
+                }),
                 None if mount.optional
                     || mount.cache
                     || mount.identity.is_some()

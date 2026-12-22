@@ -2,12 +2,8 @@ use super::*;
 use sandbox::ThreadReadDirectory;
 use std::path::PathBuf;
 
-fn success(output: Output) {
-    assert!(output.status.success(), "{output:?}");
-}
-
 fn fixture_home(name: &str) -> Option<PathBuf> {
-    const FIXTURE: &str = "EVORCH_BWRAP_HOME_FIXTURE";
+    const FIXTURE: &str = "EVORCH_SANDBOX_HOME_FIXTURE";
     if std::env::var_os(FIXTURE).is_none() {
         // Only the child receives a fixture HOME. Parallel tests never change
         // the process environment, and no test mounts the user's real HOME.
@@ -37,7 +33,7 @@ fn fixture_home(name: &str) -> Option<PathBuf> {
 }
 
 #[test]
-#[ignore = "requires working bwrap namespaces"]
+#[ignore = "needs the platform sandbox backend"]
 fn home_mirrors_share_targets_and_enforce_overrides() {
     let Some(home) = fixture_home("home_mirrors_share_targets_and_enforce_overrides") else {
         return;
@@ -64,16 +60,18 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         if !caches {
             b = b.without_tool_caches();
         }
-        BwrapSandbox::detect(SandboxConfig::from_boundary(b)).unwrap()
+        platform::detect(SandboxConfig::from_boundary(b))
     };
     let first = make(scratch1.path(), PathAccess::ReadWrite, true);
     let second = make(scratch2.path(), PathAccess::ReadWrite, false);
+    if let Some(fixed) = CONTRACT.fixed_home {
+        success(sh(first.as_ref(), &format!(r#"test "$HOME" = {fixed}"#)));
+    }
     success(sh(
-        &first,
+        first.as_ref(),
         r#"set -eu
-        test "$HOME" = /tmp/home
-        test "$CARGO_HOME" = /tmp/home/.cargo
-        test "$RUSTUP_HOME" = /tmp/home/.rustup
+        test "$CARGO_HOME" = "$HOME/.cargo"
+        test "$RUSTUP_HOME" = "$HOME/.rustup"
         test ! -e "$CARGO_HOME/credentials.toml"
         test ! -e "$CARGO_HOME/config.toml"
         echo shared > "$CARGO_HOME/targets/sentinel"
@@ -84,94 +82,109 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         "shared\n"
     );
     success(sh(
-        &second,
+        second.as_ref(),
         r#"test "$(cat "$CARGO_HOME/targets/sentinel")" = shared"#,
     ));
+    for scratch in [&scratch1, &scratch2] {
+        let private = scratch.path().join("home/.cargo/targets");
+        if CONTRACT.home_links {
+            assert_eq!(
+                private.canonicalize().unwrap(),
+                targets.canonicalize().unwrap()
+            );
+        } else {
+            assert!(!private.join("sentinel").exists());
+        }
+    }
     assert!(
-        !scratch1
-            .path()
-            .join("home/.cargo/targets/sentinel")
-            .exists()
-    );
-    assert!(
-        !scratch2
-            .path()
-            .join("home/.cargo/targets/sentinel")
-            .exists()
-    );
-    assert!(
-        !sh(&first, r#"echo forbidden > "$CARGO_HOME/targets/locked/x""#)
-            .status
-            .success()
+        !sh(
+            first.as_ref(),
+            r#"echo forbidden > "$CARGO_HOME/targets/locked/x""#
+        )
+        .status
+        .success()
     );
     let readonly = make(scratch2.path(), PathAccess::ReadOnly, false);
     assert!(
-        !sh(&readonly, r#"echo forbidden > "$CARGO_HOME/targets/x""#)
-            .status
-            .success()
+        !sh(
+            readonly.as_ref(),
+            r#"echo forbidden > "$CARGO_HOME/targets/x""#
+        )
+        .status
+        .success()
     );
     let project = targets.join("project");
     fs::create_dir(&project).unwrap();
-    let workspace_override = BwrapSandbox::detect(SandboxConfig::from_boundary(
+    let workspace_override = platform::detect(SandboxConfig::from_boundary(
         SandboxBoundary::new(project)
             .without_tool_caches()
             .with_allowed(paths.clone(), PathAccess::ReadOnly),
-    ))
-    .unwrap();
+    ));
     success(sh(
-        &workspace_override,
+        workspace_override.as_ref(),
         r#"echo project > "$CARGO_HOME/targets/project/sentinel""#,
     ));
     assert!(
         !sh(
-            &workspace_override,
+            workspace_override.as_ref(),
             r#"echo forbidden > "$CARGO_HOME/targets/outside-project""#
         )
         .status
         .success()
     );
-    let rw_override = BwrapSandbox::detect(SandboxConfig::from_boundary(
+    let rw_override = platform::detect(SandboxConfig::from_boundary(
         boundary()
             .without_tool_caches()
             .with_allowed(paths.clone(), PathAccess::ReadOnly)
             .read_write(&locked),
-    ))
-    .unwrap();
+    ));
     success(sh(
-        &rw_override,
+        rw_override.as_ref(),
         r#"echo writable > "$CARGO_HOME/targets/locked/sentinel""#,
     ));
-    let network = first.with_network_access().unwrap();
-    success(run(network
-        .wrap(CommandSpec {
-            program: "sh".into(),
-            args: vec![
-                "-c".into(),
-                "test -f \"$CARGO_HOME/targets/sentinel\"".into(),
-            ],
-            cwd: None,
-            extra_env: vec![],
-        })
-        .unwrap()));
+    if CONTRACT.network_variant {
+        let network = first.with_network_access().unwrap();
+        success(sh(
+            network.as_ref(),
+            r#"test -f "$CARGO_HOME/targets/sentinel""#,
+        ));
+    }
 
     paths.set(vec![deep.clone()]);
     success(sh(
-        &first,
+        first.as_ref(),
         r#"echo deep > "$CARGO_HOME/registry/src/index/dep/sentinel""#,
     ));
     assert_eq!(fs::read_to_string(deep.join("sentinel")).unwrap(), "deep\n");
     assert!(
         !sh(
-            &first,
+            first.as_ref(),
             r#"echo forbidden > "$CARGO_HOME/registry/src/sibling""#
         )
         .status
         .success()
     );
-    success(sh(&first, r#"test ! -f "$CARGO_HOME/targets/sentinel""#));
-    paths.set(vec![home.join(".cargo")]);
     success(sh(
-        &first,
+        first.as_ref(),
+        r#"test ! -f "$CARGO_HOME/targets/sentinel""#,
+    ));
+    paths.set(vec![home.join(".cargo")]);
+    // Seatbelt links the Cargo home in place of the private one only while the scratch has none:
+    // earlier wraps of `first` made it a directory holding their links, which the host does not
+    // replace, so the wrap fails closed and a fresh scratch takes the link (ADR 0052).
+    let fresh = tempdir().unwrap();
+    let explicit = if CONTRACT.home_links {
+        let refused = first.wrap(shell("true"));
+        assert!(
+            matches!(refused, Err(sandbox::SandboxError::InvalidSpec { .. })),
+            "{refused:?}"
+        );
+        make(fresh.path(), PathAccess::ReadWrite, true)
+    } else {
+        first.clone()
+    };
+    success(sh(
+        explicit.as_ref(),
         r#"set -eu
         test "$(cat "$CARGO_HOME/config.toml")" = "private config"
         echo explicit > "$CARGO_HOME/registry/src/sibling"
@@ -179,19 +192,21 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
     ));
     paths.set(vec![]);
     success(sh(
-        &first,
+        first.as_ref(),
         r#"test ! -e "$CARGO_HOME/credentials.toml" && test ! -e "$CARGO_HOME/config.toml""#,
     ));
 
-    // A deep Rustup mirror must override both RO aliases when PID-isolated.
+    // A deep Rustup mirror must override both RO aliases, also when PID-isolated.
     paths.set(vec![rustup.clone()]);
-    let isolated = BwrapSandbox::detect(
-        SandboxConfig::from_boundary(boundary().with_allowed(paths.clone(), PathAccess::ReadWrite))
-            .isolate_processes(),
-    )
-    .unwrap();
+    let config =
+        SandboxConfig::from_boundary(boundary().with_allowed(paths.clone(), PathAccess::ReadWrite));
+    let isolated = platform::detect(if CONTRACT.process_isolation {
+        config.isolate_processes()
+    } else {
+        config
+    });
     success(sh(
-        &isolated,
+        isolated.as_ref(),
         r#"echo rustup > "$RUSTUP_HOME/toolchains/stable/sentinel""#,
     ));
     assert_eq!(
@@ -201,53 +216,56 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
 
     // A symlinked cache keeps Cargo's different alias, with the same access
     // and thread restriction as the canonical HOME mirror and original path.
-    let linked = home.join("shared/index");
-    let linked_locked = linked.join("deep/locked");
-    fs::create_dir_all(&linked_locked).unwrap();
-    std::os::unix::fs::symlink(&linked, home.join(".cargo/registry/index")).unwrap();
-    let linked_sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(
-        boundary()
-            .with_allowed(paths.clone(), PathAccess::ReadWrite)
-            .with_thread_read_directory(ThreadReadDirectory::capture(&linked_locked).unwrap()),
-    ))
-    .unwrap();
-    for allowed in [linked.clone(), home.join("shared"), linked.join("deep")] {
-        paths.set(vec![allowed.clone()]);
-        success(sh(
-            &linked_sandbox,
-            r#"set -eu
-            echo canonical > "$HOME/shared/index/deep/sentinel"
-            test "$(cat "$CARGO_HOME/registry/index/deep/sentinel")" = canonical
-            echo cache > "$CARGO_HOME/registry/index/deep/sentinel"
-            test "$(cat "$HOME/shared/index/deep/sentinel")" = cache
-        "#,
+    // Seatbelt reaches such a cache only through its canonical path; the alias
+    // fails closed, a gap of a non-default layout recorded in ADR 0052.
+    if !CONTRACT.home_links {
+        let linked = home.join("shared/index");
+        let linked_locked = linked.join("deep/locked");
+        fs::create_dir_all(&linked_locked).unwrap();
+        std::os::unix::fs::symlink(&linked, home.join(".cargo/registry/index")).unwrap();
+        let linked_sandbox = platform::detect(SandboxConfig::from_boundary(
+            boundary()
+                .with_allowed(paths.clone(), PathAccess::ReadWrite)
+                .with_thread_read_directory(ThreadReadDirectory::capture(&linked_locked).unwrap()),
         ));
-        for alias in ["$HOME/shared/index", "$CARGO_HOME/registry/index"] {
-            assert!(
-                !sh(
-                    &linked_sandbox,
-                    &format!("echo forbidden > \"{alias}/deep/locked/x\"")
-                )
-                .status
-                .success()
-            );
-        }
-        if allowed == linked.join("deep") {
-            assert!(
-                !sh(
-                    &linked_sandbox,
-                    r#"echo forbidden > "$CARGO_HOME/registry/index/sibling""#
-                )
-                .status
-                .success()
-            );
+        for allowed in [linked.clone(), home.join("shared"), linked.join("deep")] {
+            paths.set(vec![allowed.clone()]);
+            success(sh(
+                linked_sandbox.as_ref(),
+                r#"set -eu
+                echo canonical > "$HOME/shared/index/deep/sentinel"
+                test "$(cat "$CARGO_HOME/registry/index/deep/sentinel")" = canonical
+                echo cache > "$CARGO_HOME/registry/index/deep/sentinel"
+                test "$(cat "$HOME/shared/index/deep/sentinel")" = cache
+            "#,
+            ));
+            for alias in ["$HOME/shared/index", "$CARGO_HOME/registry/index"] {
+                assert!(
+                    !sh(
+                        linked_sandbox.as_ref(),
+                        &format!("echo forbidden > \"{alias}/deep/locked/x\"")
+                    )
+                    .status
+                    .success()
+                );
+            }
+            if allowed == linked.join("deep") {
+                assert!(
+                    !sh(
+                        linked_sandbox.as_ref(),
+                        r#"echo forbidden > "$CARGO_HOME/registry/index/sibling""#
+                    )
+                    .status
+                    .success()
+                );
+            }
         }
     }
 
     paths.set(vec![home.join(".cache/tool/data")]);
     fs::create_dir_all(home.join(".cache/tool/data")).unwrap();
     success(sh(
-        &second,
+        second.as_ref(),
         r#"echo deep > "$HOME/.cache/tool/data/sentinel""#,
     ));
     assert_eq!(
@@ -279,7 +297,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
 }
 
 #[test]
-#[ignore = "requires bwrap and EVORCH_TEST_CARGO_FORK / EVORCH_TEST_RUSTC store binaries"]
+#[ignore = "needs the platform sandbox backend and EVORCH_TEST_CARGO_FORK / EVORCH_TEST_RUSTC store binaries"]
 fn cargo_fork_reuses_one_pool_from_two_private_homes() {
     let Some(home) = fixture_home("cargo_fork_reuses_one_pool_from_two_private_homes") else {
         return;
@@ -307,7 +325,7 @@ fn cargo_fork_reuses_one_pool_from_two_private_homes() {
             .without_tool_caches()
             .with_allowed(LivePaths::new(vec![targets.clone()]), PathAccess::ReadWrite)
             .with_scratch(scratch);
-        let sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary)).unwrap();
+        let sandbox = platform::detect(SandboxConfig::from_boundary(boundary));
         let output = run(sandbox
             .wrap(CommandSpec {
                 program: cargo.clone(),
@@ -372,7 +390,7 @@ fn pool_artifacts(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-#[ignore = "requires working bwrap namespaces"]
+#[ignore = "needs the platform sandbox backend"]
 fn explicit_mirrors_win_over_custom_cache_aliases() {
     let Some(home) = fixture_home("explicit_mirrors_win_over_custom_cache_aliases") else {
         return;
@@ -418,9 +436,17 @@ fn explicit_mirrors_win_over_custom_cache_aliases() {
                     ),
                 _ => boundary,
             };
-            let sandbox = BwrapSandbox::detect(SandboxConfig::from_boundary(boundary)).unwrap();
+            let sandbox = platform::detect(SandboxConfig::from_boundary(boundary));
+            if !CONTRACT.subtree_overlays {
+                let refused = sandbox.wrap(shell("true"));
+                assert!(
+                    matches!(refused, Err(sandbox::SandboxError::InvalidSpec { .. })),
+                    "{broad} {action}: {refused:?}"
+                );
+                continue;
+            }
             success(sh(
-                &sandbox,
+                sandbox.as_ref(),
                 r#"set -eu
                 test "$(cat "$CARGO_HOME/registry/src/sub/deep/x")" = A
                 test "$(cat "$HOME/custom/registry/src/sub/deep/x")" = B
@@ -431,14 +457,14 @@ fn explicit_mirrors_win_over_custom_cache_aliases() {
             assert_eq!(fs::read_to_string(b.join("x")).unwrap(), "B");
             assert!(
                 !sh(
-                    &sandbox,
+                    sandbox.as_ref(),
                     r#"echo forbidden > "$CARGO_HOME/registry/src/sub/locked/x""#
                 )
                 .status
                 .success()
             );
             let output = sh(
-                &sandbox,
+                sandbox.as_ref(),
                 r#"echo updated-B > "$HOME/custom/registry/src/sub/deep/x""#,
             );
             assert_eq!(
@@ -461,8 +487,11 @@ fn explicit_mirrors_win_over_custom_cache_aliases() {
 //       gained a directory
 // Then: everything in the scratch (at `$TMPDIR` and `/tmp`) works, including running a program
 //       written there; every other path is readable and unchanged on the host
+// Linux-only: the Planner's confinement needs process isolation, which Seatbelt cannot give, so
+// the role is unavailable on macOS (ADR 0052, gap 2).
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires working bwrap namespaces"]
+#[ignore = "needs the platform sandbox backend"]
 fn scratch_only_writes_confines_every_write_to_the_scratch() {
     let Some(home) = fixture_home("scratch_only_writes_confines_every_write_to_the_scratch") else {
         return;
@@ -485,7 +514,7 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
     fs::write(workspace.path().join("tracked.txt"), "tracked\n").unwrap();
     let scratch = tempdir().unwrap();
     let paths = LivePaths::new(vec![in_home.clone(), targets.clone(), outside.clone()]);
-    let sandbox = BwrapSandbox::detect(
+    let sandbox = platform::detect(
         SandboxConfig::from_boundary(
             SandboxBoundary::new(workspace.path().into())
                 .with_allowed(paths.clone(), PathAccess::ReadOnly)
@@ -493,11 +522,10 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
                 .scratch_only_writes(),
         )
         .isolate_processes(),
-    )
-    .expect("bwrap 実行環境が必要です");
+    );
     let project = workspace.path().display();
     success(sh(
-        &sandbox,
+        sandbox.as_ref(),
         &format!(
             r#"set -eu
             test "$(cat '{project}/tracked.txt')" = tracked
@@ -536,7 +564,7 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
     };
     let before = snapshot();
     let refused = |script: String| {
-        let output = sh(&sandbox, &script);
+        let output = sh(sandbox.as_ref(), &script);
         assert!(!output.status.success(), "{script}: {output:?}");
     };
     for target in [
@@ -565,7 +593,7 @@ fn scratch_only_writes_confines_every_write_to_the_scratch() {
     // The next command sees a directory declared after the sandbox was built, read-only.
     paths.set(vec![later.clone()]);
     success(sh(
-        &sandbox,
+        sandbox.as_ref(),
         &format!("test \"$(cat '{}/seed')\" = seed", later.display()),
     ));
     refused(format!("echo forbidden > '{}/new'", later.display()));

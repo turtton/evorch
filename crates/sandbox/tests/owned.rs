@@ -477,42 +477,6 @@ fn spawn_sandboxed_reports_a_missing_program_as_not_found_and_drop_stops_the_gro
     }
 }
 
-fn survives_its_creator_thread(sandbox: &dyn sandbox::Sandbox, spec: sandbox::CommandSpec) {
-    let ledger = SpawnLedger::new();
-    let mut session = std::thread::scope(|scope| {
-        scope
-            .spawn(|| OwnedSession::spawn_sandboxed(Some(&ledger), sandbox, spec).unwrap())
-            .join()
-            .unwrap()
-    });
-    let mut stdout = BufReader::new(session.take_stdout().unwrap());
-    assert_eq!(line(&mut stdout), "READY");
-    assert!(session.try_wait().unwrap().is_none());
-    session.take_stdin().unwrap().write_all(b"GO\n").unwrap();
-    assert_eq!(session.wait().unwrap().code(), Some(0));
-    let stats = ledger.child_stats();
-    assert_eq!(
-        (stats.registered, stats.reaped, stats.unconfirmed),
-        (1, 1, 0)
-    );
-}
-#[test]
-fn a_direct_session_survives_the_retirement_of_the_thread_that_created_it() {
-    survives_its_creator_thread(
-        &sandbox::DirectSandbox::new_unchecked(),
-        sandboxed("echo READY; read gate; exit 0"),
-    );
-}
-#[ignore = "bwrap 実行環境が必要"]
-#[test]
-fn a_bwrap_session_survives_the_retirement_of_the_thread_that_created_it() {
-    let workspace = tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).unwrap();
-    let sandbox =
-        sandbox::BwrapSandbox::detect(sandbox::SandboxConfig::new(workspace.path().to_path_buf()))
-            .expect("bwrap required");
-    survives_its_creator_thread(&sandbox, sandboxed("echo READY; read gate; exit 0"));
-}
-
 #[test]
 fn a_nul_in_any_argument_name_or_path_is_rejected_and_nothing_starts() {
     let ledger = SpawnLedger::new();

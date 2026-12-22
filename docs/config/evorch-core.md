@@ -151,7 +151,12 @@ Gaps against the Linux sandbox:
 3. **No remapping.** `HOME` is `$TMPDIR/home` and `TMPDIR` the scratch, both real paths; a fixed
    `/tmp` path cannot be written; HOME mirrors and caches appear as links in that HOME, and layouts
    that would overlay one another are refused; tools reached only through a Nix profile link outside
-   `/nix/store` are missing (as with bubblewrap).
+   `/nix/store` are missing (as with bubblewrap). Declare `~/.cargo` as an allowed directory before
+   a thread's first command: in a thread whose earlier commands already created its private
+   `~/.cargo` (which holds the cache links), shell commands then fail with an error, instead of
+   running with a different Cargo home, and a new thread works. A cache directory that
+   is itself a link (say `~/.cargo/registry/index` pointing elsewhere) is reachable only through the
+   path it points to.
 4. **Path rules, not bound directories.** A running command follows a host path that is replaced
    while it runs.
 5. **Ancestor names are visible** to `stat` (not listed or read), and so are the top-level names.

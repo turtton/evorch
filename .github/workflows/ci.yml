@@ -1515,6 +1515,17 @@ jobs:
           cargo nextest run --locked -p sandbox --run-ignored only
           -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^scratch::generation::/)'
           --success-output immediate --no-tests fail
+      # The real-process suites shared with bubblewrap (ADR 0052 step 8b), built through the
+      # platform harness. The Cargo fork pool case needs Nix store binaries this runner lacks.
+      - name: Shared sandbox suites against Seatbelt
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox -p tools -p runtime
+          --test shared_sandbox --test session --test exec_suite
+          --test shell_escalation_sandboxed --test browser_upload_sandboxed
+          --run-ignored only
+          -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | (binary(=exec_suite) & test(/^two_layer::/)) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed)'
+          --success-output immediate --no-tests fail
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
