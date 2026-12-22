@@ -100,7 +100,12 @@ non-default situations are noted where they arise and not defended.
     sign-in, the auxiliary sessions and the search session use, and its cancellable spawn
     (`sandbox::owned`, Linux only);
   - the relay area (`RelayArea`), which falls back to `/tmp` through a no-symlink walk when
-    `XDG_RUNTIME_DIR` is missing; on macOS `/tmp` is a symlink.
+    `XDG_RUNTIME_DIR` is missing; on macOS `/tmp` is a symlink;
+  - the production wiring: the core's bootstrap installs the SDK host services (spawn ledger and
+    session directories) only on Linux (`workbench-host/src/bootstrap/mod.rs`), the routing factory
+    builds the managed SDK client only on Linux (`routing/src/factory.rs`), and the managed auth
+    area reports x86_64 Linux as the only supported platform (`areas/auth/claude_sdk.rs`);
+  - the checks whether another core is alive (`client.rs`, `hub.rs`), which read `/proc`.
 - **Sign-in on Linux** (ADR 0048, "Managed sign-in"): the pinned CLI keeps its OAuth credential in
   `<store>/.credentials.json`, where `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`. The host
   commits a proven sign-in with one `renameat` into the profile's `store/`, binds the profile to one
@@ -137,11 +142,15 @@ non-default situations are noted where they arise and not defended.
   refused before a run starts, as on any unsupported platform. There is no CI runner for it, and
   the repository's other darwin-only input (`turtton/cargo`) targets aarch64-darwin only.
 - **Non-Nix distributions stay unsupported**, as ADR 0048 (Managed sign-in, item 1) says for Linux.
-- **Only a verified pin is embedded.** The `aarch64-darwin` entry of `pin.json` is added or changed
-  only in a pull request on which the macOS job (D5) ran the gates and passed. A darwin build
-  without that entry embeds nothing, and the core then refuses managed profiles as today. A gate
-  that fails therefore blocks the pin update; it does not switch anything off in an installed
-  core. This makes the macOS job a required check for those paths (open question 5).
+- **Only a verified pin is embedded.** The `aarch64-darwin` entry of `pin.json` has a status. While
+  it is `candidate`, the bridge is a flake output that development and the macOS job build and
+  test, but `evorch` and `evorch-core` embed nothing on darwin and the core refuses managed
+  profiles as today. The entry becomes `verified`, and the products embed the bundle, only in a
+  pull request on which the macOS job (D5) ran every gate against that pin and passed; the first
+  darwin pin is promoted that way at the end of the plan, and every later pin update follows the
+  same rule (it returns to `candidate` if its gates have not passed). A gate that fails therefore
+  blocks the promotion; it does not switch anything off in an installed core. This makes the
+  macOS job a required check for those paths (open question 5).
 
 *Alternatives.* Universal (both darwin architectures): doubles the pinned artifacts for a platform
 without CI. Fetching the CLI at run time or using a `claude` on `PATH`: rejected by ADR 0048 §4.
@@ -195,10 +204,12 @@ network was used.
   `store/`, the account file binds the profile, and the entry allowlist and the generation gate
   apply. The gate re-observes the store's entries on darwin; a name that appears only on darwin
   needs its own decision, not a wider pattern.
-- **Limitation, noted.** If a credential grew past the CLI's 4,032-byte `security -i` limit, the
+- **Limitation, noted.** The CLI builds its `security -i` command with the credential JSON
+  hex-encoded, so a credential JSON above roughly 2 KB would exceed the 4,032-byte limit and the
   CLI would pass it in the stand-in's argv, visible to processes of the same user while the
-  stand-in runs. Today's credential files are 176 to 265 bytes (`GATE.md`), so this is not
-  defended.
+  stand-in runs. The only sizes recorded are 176 to 265 bytes from synthetic offline credentials
+  (`GATE.md`); the gate records the size of the credential it writes (not its content), and this is
+  not defended unless real credentials approach the limit.
 
 **Storage gate (per pin, before anything else is built; see the plan).** Offline, on macOS, with
 the pinned CLI and the loopback TLS stand-ins of the Linux sign-in tests, under a test profile
@@ -286,7 +297,14 @@ an outbound rule for the relay socket alone cannot work. Decision:
   addresses only). Outbound stays limited to the relay port, so no host service becomes
   reachable; other local processes could connect to that listener, and they are the same user.
   Whether a run's session or the other launches bind anything is measured; if one does, the same
-  rule is added for that launch mode only. Giving the CLI a pseudo-terminal instead (its manual
+  rule is added for that launch mode only. This listener is an explicit exception to the network
+  item of the threat model for the sign-in launch.
+- **Loopback peers are any local user.** A TCP listener on `127.0.0.1` cannot tell which user
+  connects. On a Mac shared with untrusted local users, another user could use the relay listener
+  to reach the official hosts (with no credential added) or connect to the sign-in callback
+  listener (which accepts only a code that carries the sign-in's random `state`, shown only to the
+  signing-in user). Shared Macs with untrusted users are not a default configuration; noted, not
+  defended. Giving the CLI a pseudo-terminal instead (its manual
   flow) changes how the CLI behaves and needs a credential-safe input path; not chosen.
 - Name resolution is the relay's (the CLI sends `CONNECT host:443`), so the child gets no
   `mDNSResponder` rule. TLS and hostname checks stay in the CLI with its bundled roots, as on Linux;
@@ -332,16 +350,28 @@ not relied on.
   is confirmed gone: releasing a resident place, keeping a transcript copy, the sign-in and its
   account check, the re-proof launch, the summary boundaries (including the observed-429 case,
   whose contract requires the old tree to be gone) and the restart checks. On Linux the evidence is
-  the PID-namespace init and `/proc`. On macOS it is the launcher's evidence (ADR 0052): the group
-  was killed, the target's exit was observed on a kqueue, and the launcher was reaped. Across a core
-  restart the record keeps the launcher's and the target's pid with their start times; the
-  launcher kills its group when the core's end of its control channel closes, and the restart
-  check accepts the tree as gone only when neither pid with its recorded start time exists. Every
-  consumer of tree confirmation takes this evidence on macOS through one platform function; where
-  it cannot be obtained, the existing refusal stays.
-- **What it does not prove: escaped descendants** (ADR 0052 gap 2). Confirmation on macOS proves the
-  group and the target are gone, not that no descendant remains. Accepting that for this child is
-  the owner's decision (open question 2), for every operation above. Two things narrow it: the exec
+  the PID-namespace init and `/proc`. On macOS the ADR 0052 launcher today kills the group, waits
+  for its target (the bridge's Node) and reaps the launcher; that does not show that the CLI, a
+  child of Node in the same group, has exited. The evidence for this child is therefore stronger:
+  - **In the core's lifetime.** After the group is killed and the target's exit is observed, and
+    before the launcher is reaped (its unreaped pid keeps the group id from being reused), the
+    owner lists the group's members from the kernel (`proc_listpids` with the process-group
+    filter) and waits for each one's exit on a kqueue, until only the launcher is left. Only then
+    is the tree confirmed gone.
+  - **Across a core restart.** When the core's end of the control channel closes, the launcher
+    kills every other member of its group, waits until the group holds only itself in the same
+    way, and only then exits. The record keeps the launcher's pid and start time; the restart check
+    accepts the tree as gone only when no process with that pid and start time exists. A launcher
+    that was itself killed before it finished leaves the run unconfirmed, as a lost guard does on
+    Linux.
+  - Every consumer of tree confirmation takes this evidence on macOS through one platform
+    function; where it cannot be obtained, the existing refusal stays. Tests cover cancellation,
+    a CLI that ignores `SIGTERM`, owner death and a restart, each with the CLI still alive when the
+    stop begins.
+- **What it does not prove: escaped descendants** (ADR 0052 gap 2). A descendant that left the
+  group is not in the listing, so confirmation on macOS proves that every process that stayed in
+  the group is gone, not that no descendant remains. Accepting that for this child is the owner's
+  decision (open question 2), for every operation above. Two things narrow it: the exec
   allowlist means a descendant can only be one of the three binaries, and a regression test for
   the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
   a process baseline taken before the launch in a test that runs alone, that no process started by
@@ -362,8 +392,13 @@ not relied on.
   auxiliary and search sessions, the fork, sign-in, the account check, rotation and re-proof,
   resume and restart. The job also runs the storage gate (D2), the boundary and self-check tests
   (D3) and the retirement and survivor tests (D4). An empty test selection fails the job.
+- The real-core scenarios in `workbench-host/tests/claude_sdk_setup.rs` and
+  `claude_sdk_sign_in.rs` are ported too, so that the production bootstrap, routing and managed
+  auth are exercised from managed sign-in through the first inference; the provider suites alone
+  install the host services through their fixtures and would pass with the production wiring
+  missing.
 - The job's path filter adds `sidecars/claude-agent-sdk/`, `crates/providers/src/provider/claude_agent_sdk/`,
-  `flake.nix` and `flake.lock`.
+  the SDK parts of `crates/workbench-host/` and `crates/routing/`, `flake.nix` and `flake.lock`.
 - **Time estimate** (from `main` runs on 2026-12-22): the job takes 6.5 to 7 minutes today. Adding
   Nix on the macOS runner (about 1 to 2 minutes), the bundle (about 1 to 3 minutes; the Linux build
   takes 18 s, but the darwin CLI tarball is 163 MB and `nodejs-slim_24` comes from the binary
@@ -381,19 +416,22 @@ decides whether to offer the platform.
 1. **Storage feasibility.** The `security` stand-in and the storage gate of D2 with its negative
    control, under a test profile (not yet the product launch). If (a) to (c) fail, stop and return
    to the owner; nothing else is built.
-2. **Packaging (D1)**: darwin outputs, the `bundle.json` schema, the embedded bundle and the install
-   checks, with managed profiles still refused on macOS.
+2. **Packaging (D1)**: darwin flake outputs with the pin as `candidate`, the `bundle.json` schema,
+   and the embedding and install checks, which embed nothing until the pin is `verified`.
 3. **CI (D5)**: Nix and the bundle in the macOS job, so that every later step runs on it.
-4. **Host integration**: the darwin retirement evidence and its restart record (D4), the cancellable
-   auxiliary launch through the ADR 0052 launcher, the host loopback relay listener replacing the
-   relay socket on macOS, and the bridge's frame-first start-up and self-check (D3).
+4. **Host integration**: the darwin retirement evidence, the launcher's group wait and the restart
+   record (D4), the cancellable auxiliary launch through the ADR 0052 launcher, the host loopback
+   relay listener replacing the relay socket on macOS, the bridge's frame-first start-up and
+   self-check (D3), the core-alive checks without `/proc`, and the production wiring (bootstrap
+   host services, routing factory, managed auth area) on aarch64-darwin, still behind the
+   `candidate` pin.
 5. **Product boundary and suites**: the dedicated profile, the sign-in listener rule, the Mach
-   measurement, the exec allowlist, the survivor test, the ported provider suites for every launch
-   mode, and the darwin rejected-batch verification for `rejection.rs`.
-6. **Real-account check, then enablement.** With the platform still refused for everyone else, a
-   user-approved check on macOS (open question 6), recorded without identifiers. Only after it, a
-   PR removes the platform refusal on aarch64-darwin and adds the user documentation of the level
-   and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
+   measurement, the exec allowlist, the survivor test, the ported provider and real-core suites for
+   every launch mode, and the darwin rejected-batch verification for `rejection.rs`.
+6. **Real-account check, then enablement.** With the pin still `candidate`, a user-approved check
+   on macOS with a locally built core (open question 6), recorded without identifiers. Only after
+   it, a PR promotes the pin to `verified` (the macOS job passing every gate on it), removes the
+   platform refusal on aarch64-darwin and adds the user documentation of the level and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
    check does not replace it.
 
 ## Open questions for the owner
@@ -402,9 +440,10 @@ decides whether to offer the platform.
    provider's settings and the core status say that the inference child runs under the weaker
    macOS sandbox. *Recommended: yes.*
 2. **Escaped descendants and retirement evidence.** Accept ADR 0052 gap 2 for the inference child,
-   so that "the tree is gone" on macOS means the launcher's evidence (group, target, launcher) for
-   every ADR 0048 operation that waits for it, including the observed-429 summary case; or require
-   process tracking first, which keeps the platform unsupported until it exists.
+   so that "the tree is gone" on macOS means that every process that stayed in the launch's group
+   is gone (D4), not that no descendant left the group, for every ADR 0048 operation that waits for
+   it, including the observed-429 summary case; or require process tracking first, which keeps the
+   platform unsupported until it exists.
    *Recommended: accept, with the exec allowlist and the survivor test.*
 3. **The `security` stand-in.** D2 relies on how the pinned CLI reads the stand-in's answers, which
    is undocumented upstream behaviour re-checked per pin. The alternative is to leave the SDK
