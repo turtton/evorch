@@ -138,7 +138,8 @@ pub struct SdkBoundaryRequest<'a> {
     /// (some or all of its results may follow it), and `after` is the conversation without that
     /// batch. The session is stopped kill-first and its calls are never answered.
     pub open_batch: bool,
-    /// The boundary completes one that stopped the run's session and was not committed. Its
+    /// The boundary completes one that stopped the run's session and was not committed, or asks
+    /// a read-only question (`restart_summary_finding`) before any summary is decided. Its
     /// target is resolved on a copy of the run's affinity, so that nothing the run's later
     /// requests decide from is pinned or recorded by the preparation.
     pub recovery: bool,
@@ -735,7 +736,10 @@ pub trait AgentModel: Send + Sync {
 
     /// What a restarted run's saved SDK record is, before any boundary is prepared: `Some` only
     /// for a transcript copy that is truly missing or was written by another SDK, Claude Code or
-    /// Node (the findings a restart's host summary replaces). Nothing is started or written.
+    /// Node (the findings a restart's host summary replaces), or for a tool catalog that differs
+    /// with nothing to prove why (alone for a restore with no activation, beside one of those for
+    /// a restart). Nothing is started or written; with [`SdkBoundaryRequest::recovery`] the
+    /// route is resolved on a copy of the run's affinity and nothing is pinned.
     /// `None` for every other judgement and when the destination is not the resident SDK backend.
     async fn restart_summary_finding(
         &self,

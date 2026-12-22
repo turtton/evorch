@@ -1833,9 +1833,10 @@ pub(super) fn take_over(
     clear_refused_attempt(&run_id);
     if let Some(bus) = replaced.event_bus.as_ref() {
         let carried = match moved {
-            None => unchanged_clause(
-                provenance.old_catalog.as_deref(),
-                provenance.new_catalog.as_deref(),
+            None => carried_clause(
+                provenance,
+                replaced.catalog_digest.as_deref(),
+                &session.identity.catalog_digest,
             ),
             Some(moved) => format!(
                 "the run moved to {} (model {} -> {}, instructions {} -> {}); the tool catalog is unchanged",
@@ -2612,6 +2613,47 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
 mod tests {
     use super::super::resident::{self, ResidentPermit};
     use super::*;
+
+    // Given: a summary boundary's provenance with and without fingerprints, and an old catalog
+    //        digest that is well-formed, malformed, or the new one
+    // When: the notice clause for the carried catalog is made
+    // Then: only a differing well-formed digest with no fingerprints is named by the digests;
+    //       fingerprints and an unchanged or unidentifiable catalog read as before
+    #[test]
+    fn a_notice_names_the_digests_of_a_catalog_nothing_proved_different() {
+        let old = super::super::convert::digest(&["old"]);
+        let new = super::super::convert::digest(&["new"]);
+        let plain = Provenance::default();
+        let proven = Provenance {
+            old_catalog: Some("fp-old".into()),
+            new_catalog: Some("fp-new".into()),
+            ..Provenance::default()
+        };
+        assert_eq!(
+            carried_clause(&plain, Some(&old), &new),
+            format!(
+                "instructions and settings are unchanged; the tool catalog is the current one (catalog digest {old} -> {new})"
+            )
+        );
+        assert_eq!(
+            carried_clause(&proven, Some(&old), &new),
+            "instructions and settings are unchanged; the tool catalog is the current one (fingerprint fp-old -> fp-new)"
+        );
+        let unchanged = "instructions, tool catalog and settings are unchanged";
+        for (provenance, saved) in [
+            (&plain, Some(old.as_str())),
+            (&plain, Some("not-a-digest")),
+            (&plain, Some("")),
+            (&plain, None),
+        ] {
+            let new = if saved == Some(old.as_str()) {
+                &old
+            } else {
+                &new
+            };
+            assert_eq!(carried_clause(provenance, saved, new), unchanged);
+        }
+    }
 
     // Given: a run whose refused attempt was noted, and another run
     // When: the note is read, replaced by a later one, and cleared
@@ -3605,6 +3647,30 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
         cut: stopped.intent.key.cut,
         refusal: stopped.refusal.map(str::to_owned),
     }))
+}
+
+/// What a summary boundary's notice says the new session carries: [`unchanged_clause`], except
+/// that a tool catalog that differs with no fingerprints from the restart (nothing proved it) is
+/// named by the digests of the two sessions' catalogs, when the old one is a well-formed digest.
+fn carried_clause(provenance: &Provenance, old_digest: Option<&str>, new_digest: &str) -> String {
+    let unnamed =
+        |value: &Option<String>| value.as_deref().is_none_or(|text| text.trim().is_empty());
+    match old_digest {
+        Some(old)
+            if unnamed(&provenance.old_catalog)
+                && unnamed(&provenance.new_catalog)
+                && super::convert::is_catalog_digest(old)
+                && old != new_digest =>
+        {
+            format!(
+                "instructions and settings are unchanged; the tool catalog is the current one (catalog digest {old} -> {new_digest})"
+            )
+        }
+        _ => unchanged_clause(
+            provenance.old_catalog.as_deref(),
+            provenance.new_catalog.as_deref(),
+        ),
+    }
 }
 
 /// What a boundary's notice says stays as it was: the instructions and settings always, and the

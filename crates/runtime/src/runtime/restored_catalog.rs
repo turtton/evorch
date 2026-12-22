@@ -106,6 +106,26 @@ fn evidence_body(
     })
 }
 
+/// The build that sent the catalog a saved record names, as the evidence body says: only when
+/// the body is readable and the old tools it keeps are the very catalog the record names, so that
+/// no other evidence is mistaken for this record's. Pure.
+pub(crate) fn sent_build(saved: &sdk::SavedCatalogEvidence) -> Option<String> {
+    let body = serde_json::from_value::<EvidenceBody>(saved.body.clone())
+        .ok()
+        .filter(|body| body.format == BODY_FORMAT)?;
+    let old_tools: Vec<providers::ToolSpec> = body
+        .snapshot
+        .effective
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (sdk::effective_catalog_digest(&old_tools) == saved.catalog_digest
+        && !body.build.trim().is_empty())
+    .then_some(body.build)
+}
+
 /// The change of catalog a run restored without an activation proves, from the evidence its
 /// record holds. Pure: every input is given.
 ///
@@ -244,6 +264,28 @@ impl AgentRuntime {
 }
 
 impl crate::agent_loop::LoopState {
+    /// The fact a restored run with no restart activation and no proof of its catalog change is
+    /// summarized under: this build, and the build that sent the saved session its catalog when
+    /// the record's own evidence names it (with the token of that very record). Reads the record,
+    /// changes nothing, and proves nothing about the catalog.
+    pub(crate) fn unactivated_restore_fact(&self) -> BoundaryFact {
+        let saved = sdk::saved_catalog_evidence(&self.task.run_id.to_string())
+            .ok()
+            .flatten();
+        let sent = saved
+            .as_ref()
+            .and_then(|saved| sent_build(saved).map(|build| (build, saved.token.clone())));
+        let (old_build, evidence) = sent.unzip();
+        BoundaryFact::Unactivated {
+            restart: RestartFact {
+                old_build,
+                new_build: self.runtime().and_then(|runtime| runtime.running_build()),
+                ..RestartFact::default()
+            },
+            evidence,
+        }
+    }
+
     /// Declares what a run restored without an activation proves of its tool catalog: when its
     /// saved SDK session was last sent a catalog by another build, and the catalog this loop is
     /// about to send differs from it only as a restart's comparison explains. Called once, when
@@ -510,6 +552,27 @@ mod tests {
                 derive_for(&saved, Some("build-b"), PROTOCOL, &policy(), &new, &new),
                 Err(Decline::Body)
             );
+        }
+    }
+
+    // Given: evidence of the build that sent a record's catalog, and evidence whose body is of
+    //        another format, is not a body, holds the tools of another catalog, or names no build
+    // When: the build that sent the record's catalog is read
+    // Then: only the evidence that holds the recorded catalog and names a build gives one
+    #[test]
+    fn the_sent_build_is_the_one_whose_evidence_holds_the_recorded_catalog() {
+        let saved = old_session();
+        assert_eq!(sent_build(&saved).as_deref(), Some("build-a"));
+        let mut other_format = old_session();
+        other_format.body["format"] = json!(2);
+        let mut not_a_body = old_session();
+        not_a_body.body = json!({"build": "build-a"});
+        let mut other_catalog = old_session();
+        other_catalog.catalog_digest = "not-the-digest-of-the-saved-tools".into();
+        let mut unnamed = old_session();
+        unnamed.body["build"] = json!(" ");
+        for saved in [other_format, not_a_body, other_catalog, unnamed] {
+            assert_eq!(sent_build(&saved), None);
         }
     }
 

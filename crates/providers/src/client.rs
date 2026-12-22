@@ -78,7 +78,9 @@ pub trait SummaryBoundaryHost: Send + Sync {
 
     /// What the saved record of a restarted run is, before anything is staged: `Some` only for
     /// a transcript copy that is truly missing or was written by another SDK, Claude Code or
-    /// Node and nothing else differing, the two findings a restart's host summary replaces.
+    /// Node and nothing else differing, the two findings a restart's host summary replaces (and
+    /// a tool catalog that differs with nothing to prove why, when the boundary is an
+    /// unactivated restore, or beside the restart's finding for a planned or cold restart).
     /// Every other judgement (resumable, refused, a live session) is `None`: the run's request
     /// delivers it as before. Nothing is started, stopped or written.
     ///

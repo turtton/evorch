@@ -90,6 +90,18 @@ pub enum BoundaryFact {
     Restored(RestoredFact),
     /// The run was restored by a cold start: no handoff proof stands behind it.
     Cold(RestartFact),
+    /// A restored run whose saved SDK session was started with another tool catalog than the one
+    /// the request sends, with no restart activation and no catalog evidence that proves the
+    /// change. It is never declared: the runtime builds it to ask whether a host summary
+    /// replaces the session (`restart_summary_finding`) and to stage that summary, next to the
+    /// compaction's own fact and nothing else. It proves nothing (`restart` carries no
+    /// fingerprints or digests; `old_build` is the build the record's own catalog evidence
+    /// names, for the record the `evidence` token names), and it authorises nothing by itself.
+    Unactivated {
+        restart: RestartFact,
+        /// The token of the saved record `restart.old_build` was read from, if any.
+        evidence: Option<String>,
+    },
     /// The run stopped sealed on a tool wait; these are the calls of that wait.
     Seal { calls: Vec<String> },
     /// The run stopped at a safe point (`stopped_at`) after a tool batch finished on the host:
@@ -131,6 +143,7 @@ pub enum BoundaryFactKind {
     Planned,
     Restored,
     Cold,
+    Unactivated,
     Seal,
     CompletedBatch,
     Compaction,
@@ -144,6 +157,7 @@ impl BoundaryFactKind {
             Self::Planned => "planned",
             Self::Restored => "restored",
             Self::Cold => "cold",
+            Self::Unactivated => "unactivated",
             Self::Seal => "seal",
             Self::CompletedBatch => "completed_batch",
             Self::Compaction => "compaction",
@@ -159,6 +173,7 @@ impl BoundaryFact {
             Self::Planned(_) => BoundaryFactKind::Planned,
             Self::Restored(_) => BoundaryFactKind::Restored,
             Self::Cold(_) => BoundaryFactKind::Cold,
+            Self::Unactivated { .. } => BoundaryFactKind::Unactivated,
             Self::Seal { .. } => BoundaryFactKind::Seal,
             Self::CompletedBatch { .. } => BoundaryFactKind::CompletedBatch,
             Self::Compaction { .. } => BoundaryFactKind::Compaction,
@@ -197,6 +212,9 @@ pub enum Finding {
     /// The completed tool batch of the last step was never returned to the SDK session: the
     /// host holds every result (b2 plan, U3).
     CompletedBatch,
+    /// The saved session was started with another tool catalog than the request's, and nothing
+    /// proves why; nothing else differs.
+    CatalogChanged,
 }
 
 /// A finding tied to the boundary (and so the restart) it was made for.
@@ -225,6 +243,9 @@ impl fmt::Display for BoundaryDiagnosis {
             Finding::CopyMissing => f.write_str("the session copy is missing"),
             Finding::CompletedBatch => {
                 f.write_str("the completed tool batch was not returned to the session")
+            }
+            Finding::CatalogChanged => {
+                f.write_str("the saved session was started with another tool catalog")
             }
             Finding::VersionDifference(fields) => write!(
                 f,
@@ -381,9 +402,15 @@ impl SdkBoundary {
                 // A wait that is still open and a batch that finished are two states of a stop.
                 let open_and_done = [BoundaryFactKind::Seal, BoundaryFactKind::CompletedBatch];
                 // A restored run's evidence stands alone: no other fact may share its boundary.
+                // An unactivated restore stands beside the compaction that follows it, nothing
+                // else.
+                let unactivated = BoundaryFactKind::Unactivated;
+                let compaction = BoundaryFactKind::Compaction;
                 if a == b
                     || a == BoundaryFactKind::Restored
                     || b == BoundaryFactKind::Restored
+                    || (a == unactivated && b != compaction)
+                    || (b == unactivated && a != compaction)
                     || (restarts.contains(&a) && restarts.contains(&b))
                     || (open_and_done.contains(&a) && open_and_done.contains(&b))
                 {
@@ -697,6 +724,78 @@ mod tests {
         );
         assert_eq!(sound.member(), Some("m"));
         assert_eq!(boundary(vec![fact_cold()]).member(), None);
+    }
+
+    // Given: an unactivated restore fact beside each other kind of fact, in both orders
+    // When: the declaration is built and, for the ones that stand, claimed
+    // Then: only the compaction may stand beside it, and it proves no tool change of any kind
+    #[test]
+    fn an_unactivated_restore_stands_only_beside_its_compaction_and_proves_nothing() {
+        let unactivated = || BoundaryFact::Unactivated {
+            restart: RestartFact {
+                old_build: Some("a".into()),
+                new_build: Some("b".into()),
+                ..RestartFact::default()
+            },
+            evidence: Some("token".into()),
+        };
+        let compaction = || BoundaryFact::Compaction {
+            checkpoint: "cp-1".into(),
+        };
+        for other in [
+            fact_cold(),
+            BoundaryFact::Planned(RestartFact::default()),
+            BoundaryFact::Seal {
+                calls: vec!["call-1".into()],
+            },
+            BoundaryFact::CompletedBatch {
+                calls: vec!["call-1".into()],
+                stopped_at: StopPoint::ToolsApplied,
+            },
+            member("m"),
+            BoundaryFact::Restored(RestoredFact::default()),
+            unactivated(),
+        ] {
+            let (a, b) = (unactivated().kind(), other.kind());
+            for facts in [
+                vec![unactivated(), other.clone()],
+                vec![other.clone(), unactivated()],
+            ] {
+                assert!(
+                    matches!(
+                        SdkBoundary::new("b", "r", facts),
+                        Err(BoundaryError::Conflict(..))
+                    ),
+                    "{a:?} beside {b:?}"
+                );
+            }
+        }
+        for facts in [
+            vec![unactivated()],
+            vec![unactivated(), compaction()],
+            vec![compaction(), unactivated()],
+        ] {
+            let b = boundary(facts);
+            assert!(b.kinds().contains(&BoundaryFactKind::Unactivated));
+            let claimed = b
+                .offer("run-1", "m", true)
+                .unwrap()
+                .claim("run-1", Some("m"))
+                .unwrap();
+            assert_eq!(claimed.restart_tool_change(), None);
+            assert_eq!(claimed.restored_tool_change(), None);
+        }
+        assert_eq!(BoundaryFactKind::Unactivated.as_str(), "unactivated");
+        assert_eq!(
+            BoundaryDiagnosis {
+                boundary_id: "b".into(),
+                run_id: "r".into(),
+                facts: vec![BoundaryFactKind::Unactivated, BoundaryFactKind::Compaction],
+                finding: Finding::CatalogChanged,
+            }
+            .to_string(),
+            "boundary b of r (unactivated+compaction): the saved session was started with another tool catalog"
+        );
     }
 
     // Given: a boundary offered to the first SDK attempt of its run

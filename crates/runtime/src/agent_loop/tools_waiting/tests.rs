@@ -1073,3 +1073,237 @@ async fn a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_witho
     assert!(state.context.checkpoints().is_empty());
     assert_eq!(state.context.messages, raw);
 }
+
+/// A model that answers the finding of a restored run's saved SDK record with `finding` and
+/// records what it was asked: each question's `recovery` flag and fact kinds, and how often the
+/// summary destination was asked and a session was prepared (a preparation is always refused).
+struct Finds {
+    finding: Result<Option<providers::sdk_boundary::Finding>, String>,
+    questions: std::sync::Mutex<Vec<(bool, Vec<providers::sdk_boundary::BoundaryFactKind>)>>,
+    destinations: std::sync::atomic::AtomicUsize,
+    prepared: std::sync::atomic::AtomicUsize,
+}
+
+impl Finds {
+    fn new(
+        finding: Result<Option<providers::sdk_boundary::Finding>, String>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            finding,
+            questions: std::sync::Mutex::default(),
+            destinations: std::sync::atomic::AtomicUsize::new(0),
+            prepared: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn questions(&self) -> Vec<(bool, Vec<providers::sdk_boundary::BoundaryFactKind>)> {
+        self.questions.lock().unwrap().clone()
+    }
+
+    fn destinations(&self) -> usize {
+        self.destinations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn prepared(&self) -> usize {
+        self.prepared.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::AgentModel for Finds {
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "sdk/model".into()
+    }
+
+    async fn complete(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+        unreachable!("a restart summary asks no model")
+    }
+
+    async fn sdk_summary_destination(
+        &self,
+        _: &crate::AgentInvocationContext,
+        _: Role,
+        _: &[providers::ToolSpec],
+    ) -> Result<bool, crate::RuntimeError> {
+        self.destinations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }
+
+    async fn restart_summary_finding(
+        &self,
+        request: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
+        self.questions
+            .lock()
+            .unwrap()
+            .push((request.recovery, request.boundary.kinds()));
+        self.finding.clone().map_err(crate::SdkBoundaryRefusal)
+    }
+
+    async fn prepare_sdk_boundary(
+        &self,
+        _: crate::SdkBoundaryRequest<'_>,
+    ) -> Result<Option<crate::PreparedSdkBoundary>, crate::SdkBoundaryRefusal> {
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::SdkBoundaryRefusal("nothing is prepared".into()))
+    }
+}
+
+/// A restored run with no restart, seal, mark or evidence declared, asked by `model`.
+async fn restored_with_nothing_declared(
+    model: &std::sync::Arc<Finds>,
+) -> (tempfile::TempDir, crate::AgentRuntime, LoopState) {
+    use crate::agent_loop::sdk_recovery_gate_tests::{Proves, fixture};
+    let (dir, _storage, runtime, mut state) = fixture(&Proves::new(Ok(None))).await;
+    state.shared.model = model.clone();
+    state.resumed = true;
+    assert!(state.sdk_boundary.is_empty());
+    (dir, runtime, state)
+}
+
+// Given: a restored run that nothing was declared for, and a provider that finds nothing to
+//        replace (the record resumes, or is refused for another reason)
+// When: the restart's summary step runs
+// Then: the run goes on to its own request: the provider was asked once, read-only (`recovery`),
+//       with the unactivated fact alone; the summary destination was not asked, nothing was
+//       prepared and the history is as it was
+#[tokio::test]
+async fn a_restored_run_whose_record_has_no_catalog_finding_goes_on_to_its_own_request() {
+    use providers::sdk_boundary::BoundaryFactKind;
+    let model = Finds::new(Ok(None));
+    let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+    let (raw, phase) = (state.context.messages.clone(), state.phase());
+
+    assert!(state.summarize_unreadable_restore().await);
+
+    assert_eq!(
+        model.questions(),
+        [(true, vec![BoundaryFactKind::Unactivated])]
+    );
+    assert_eq!((model.destinations(), model.prepared()), (0, 0));
+    assert!(state.context.checkpoints().is_empty());
+    assert_eq!(state.context.messages, raw);
+    assert_eq!(state.phase(), phase);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: the same run, and a provider whose question fails (the pinned member is unusable)
+// When: the restart's summary step runs
+// Then: the failure is not the run's: it goes on to its own request with nothing asked beyond the
+//       read-only question and no error
+#[tokio::test]
+async fn a_failed_question_leaves_the_restored_run_to_its_own_request() {
+    let model = Finds::new(Err("the pinned member is unavailable".into()));
+    let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+    let phase = state.phase();
+
+    assert!(state.summarize_unreadable_restore().await);
+
+    assert_eq!(model.questions().len(), 1);
+    assert_eq!((model.destinations(), model.prepared()), (0, 0));
+    assert_eq!(state.phase(), phase);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a restored run whose own boundary stopped the SDK session and was not committed
+// When: the restart's summary step runs
+// Then: nothing is asked and the run goes on to the request, which completes that boundary
+#[tokio::test]
+async fn a_stopped_boundary_is_not_asked_about_a_catalog_summary() {
+    use crate::compaction::sdk_stopped::RECORD;
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+    let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+    RECORD.with(|record| {
+        *record.borrow_mut() = Some(Box::new(|_| {
+            Ok(Some(crate::agent_loop::sdk_recovery_gate_tests::held()))
+        }));
+    });
+    let phase = state.phase();
+
+    let continued = state.summarize_unreadable_restore().await;
+    RECORD.with(|record| *record.borrow_mut() = None);
+
+    assert!(continued);
+    assert!(model.questions().is_empty());
+    assert_eq!((model.destinations(), model.prepared()), (0, 0));
+    assert_eq!(state.phase(), phase);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a run that was not restored, and a restored run whose restored catalog evidence is
+//        declared (or any other fact)
+// When: the restart's summary step runs
+// Then: nothing is asked: an unrestored run has no saved session, and a declared fact is judged
+//       by the request that carries it
+#[tokio::test]
+async fn only_a_restored_run_with_nothing_declared_is_asked() {
+    use providers::sdk_boundary::{BoundaryFact, RestartFact, RestoredFact};
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+    let (_dir, runtime, mut state) = restored_with_nothing_declared(&model).await;
+    state.resumed = false;
+    assert!(state.summarize_unreadable_restore().await);
+    state.resumed = true;
+    state
+        .sdk_boundary
+        .declare(BoundaryFact::Restored(RestoredFact::default()));
+    assert!(state.summarize_unreadable_restore().await);
+    state.sdk_boundary.declare(BoundaryFact::Compaction {
+        checkpoint: "ckpt-1".into(),
+    });
+    assert!(state.summarize_unreadable_restore().await);
+    state.sdk_boundary.declare(BoundaryFact::Seal {
+        calls: vec!["call-1".into()],
+    });
+    state
+        .sdk_boundary
+        .declare(BoundaryFact::Cold(RestartFact::default()));
+    // A cold restart with its seal and a compaction is none of the restore's cases either.
+    assert!(state.summarize_unreadable_restore().await);
+    assert!(model.questions().is_empty());
+    assert_eq!((model.destinations(), model.prepared()), (0, 0));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a restored run that nothing was declared for, and a provider that finds the catalog to
+//        be the one difference, but cannot prepare the session
+// When: the restart's summary step runs
+// Then: the summary is attempted on the ordinary restart path (the destination is asked and the
+//       finding asked again without `recovery`), and its refusal ends the run with the reason
+//       and the kind of summary, its history unchanged
+#[tokio::test]
+async fn a_catalog_finding_takes_the_restart_summary_path() {
+    use providers::sdk_boundary::BoundaryFactKind;
+    let model = Finds::new(Ok(Some(providers::sdk_boundary::Finding::CatalogChanged)));
+    let (_dir, _runtime, mut state) = restored_with_nothing_declared(&model).await;
+    let raw = state.context.messages.clone();
+
+    assert!(!state.summarize_unreadable_restore().await);
+
+    let unactivated = vec![BoundaryFactKind::Unactivated];
+    assert_eq!(
+        model.questions(),
+        [(true, unactivated.clone()), (false, unactivated)]
+    );
+    assert_eq!(model.destinations(), 1);
+    assert_eq!(state.phase(), event_bus::AgentRunPhase::Error);
+    assert_eq!(state.context.messages, raw);
+    assert!(state.context.checkpoints().is_empty());
+    let Some((_, event_bus::LifecycleEvent::AgentRunStateChanged { reason, .. })) =
+        &state.pending_terminal
+    else {
+        panic!("the run ends with its reason");
+    };
+    let reason = reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains("replaces its session started with another tool catalog was refused"),
+        "{reason}"
+    );
+}

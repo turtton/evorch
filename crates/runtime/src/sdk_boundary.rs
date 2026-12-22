@@ -214,6 +214,11 @@ impl PendingBoundary {
     /// restart replace each other. A member fact with no identity names no member and is
     /// not a fact.
     pub(crate) fn declare(&mut self, fact: BoundaryFact) {
+        // An unactivated restore is only asked about and staged with its compaction; it is
+        // never a declaration of the run.
+        if matches!(fact, BoundaryFact::Unactivated { .. }) {
+            return;
+        }
         // A restored run's evidence stands alone: it is declared only while nothing else is, and
         // any other fact declared later or earlier replaces it.
         if matches!(fact, BoundaryFact::Restored(_)) {
@@ -234,7 +239,9 @@ impl PendingBoundary {
         }
         self.restored = None;
         let slot = match &fact {
-            BoundaryFact::Restored(_) => unreachable!("declared above"),
+            BoundaryFact::Restored(_) | BoundaryFact::Unactivated { .. } => {
+                unreachable!("declared above")
+            }
             BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => &mut self.restart,
             BoundaryFact::Seal { .. } => &mut self.seal,
             BoundaryFact::CompletedBatch { .. } => &mut self.batch,
@@ -290,6 +297,12 @@ impl PendingBoundary {
     /// not.
     pub(crate) fn sealed_restart(&self) -> Option<Vec<BoundaryFact>> {
         Some(vec![self.restart.clone()?, self.seal.clone()?])
+    }
+
+    /// Whether no fact is declared at all: the run's next request carries nothing a restore
+    /// established (no restart, seal, batch, compaction, member or restored evidence).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.facts().is_empty()
     }
 
     /// Whether a planned or cold restart activated the run (a fact of its own, never the
@@ -407,6 +420,26 @@ mod tests {
         let handle = pending.handle("run-1").unwrap();
         assert_eq!(handle.member(), Some("b"));
         assert_eq!(handle.run_id(), "run-1");
+    }
+
+    // Given: an unactivated restore fact, which is built to ask and to stage and never declared
+    // When: it is declared, alone and beside other facts
+    // Then: nothing changes, and the declaration is empty only while no real fact stands
+    #[test]
+    fn an_unactivated_restore_is_never_declared() {
+        let unactivated = BoundaryFact::Unactivated {
+            restart: RestartFact::default(),
+            evidence: None,
+        };
+        let mut pending = PendingBoundary::default();
+        assert!(pending.is_empty());
+        pending.declare(unactivated.clone());
+        assert!(pending.is_empty());
+        assert!(pending.handle("run-1").is_none());
+        pending.declare(cold());
+        pending.declare(unactivated);
+        assert!(!pending.is_empty());
+        assert_eq!(pending.kinds(), [BoundaryFactKind::Cold]);
     }
 
     // Given: a handle no attempt used (the model switch moved the route first)
