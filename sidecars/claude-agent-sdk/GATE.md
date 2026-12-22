@@ -458,3 +458,61 @@ The host now holds a batch outside the catalog wherever its reading is verified,
 **What this does not change.** Prevention stays the launch restriction (a fixed catalog and permissions); the gate is a check after the fact. Holding more batches neither widens what the CLI may run nor runs any outside call. The host never writes a result for a call it did not hold: the pair is the CLI's own rejection text. The decision of the gate (which check passed or failed) is lost to redaction in the bridge, so no per-check breakdown is recorded; the host's diagnostic (`ProviderToolOutsideCatalog`) states the closed reason code and the sanitised names only.
 
 **Tests (this PR).** Unit: the hold decision table (`HoldFacts::blocks`, every origin × input × position), name sanitising and the 160-character budget of the provider message (`claude_agent_sdk::client`), the reserved-name batch conversion (`convert`), the runtime's check of tool call IDs the history already used (`sdk_rejection`, `loop_tests`: an SDK answer that repeats a used ID runs nothing and adds nothing; a non-SDK run is unchanged). Bridge integration (`#[ignore]`, observing bundle): `rejection::` a host call and a call outside the catalog in one run reach the host once. Runtime E2E (`claude_agent_sdk_rejection`, `claude_agent_sdk_live_default`, `claude_agent_sdk_restart::completed_batch`). The continuation paths (a new session, after host results, a resumed session, a member switch, a compacted session's B, a restart reseed's B) each use an input-derived mock cache and an independent wire-prefix check (host messages, ordered catalog compared with the host's own tool specs on every `tools/list`, stored pair intact, cache read covering the previous input; the member switch also compares B→F on the host's input alone). The stop paths (the third batch in a row, a repeated call ID, a compacted session's B whose pair is not saved, a restart reseed's B over a changed catalog, redaction on) instead check that nothing was run, released or sent again, and the terminal reason.
+
+# Storage gate on macOS (ADR 0053 D2, step 1; offline, pinned Claude Code 2.1.329, no real account)
+
+**Setup.** The `claude` binary of `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.329 (SHA-256
+`8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550`, checked by the test) runs
+directly under a test Seatbelt profile (`sandbox-exec -p`), not yet the product launch: deny by
+default; exec of the CLI and the stand-in only; no `mach-lookup` at all; reads of the system
+library directories, the CLI, the stand-in and the test CA; read-write on the store, the config
+directory, home and a work directory; outbound only to the test's loopback CONNECT proxy, which
+tunnels `api.anthropic.com` and `platform.claude.com` to the loopback TLS stand-in of the Linux
+sign-in tests (`claude_agent_sdk_bridge/mock.rs`) and refuses other hosts; loopback bind and
+inbound for the sign-in listener. The environment is cleared and set to the bridge's login
+allowlist, with `PATH` naming only the stand-in's directory. Every token is synthetic and made
+when the test runs.
+
+**Stand-in.** `security-standin/security.c`: `find-generic-password` and
+`delete-generic-password` exit 44 with the real tool's "could not be found" message; everything
+else, `-i` included (its input is drained, up to 1 MiB, and discarded), exits 1. No file, socket,
+service or log. The test builds it from source with `/usr/bin/cc`.
+
+**Results (2026-12-22, macOS 26.7.3 arm64, three consecutive runs, 5/5 each).**
+
+| # | Result |
+|---|---|
+| (a) | `auth login --claudeai` with the code pasted on stdin: exit 0; the store holds only `.credentials.json` (no lock or temporary entry left), mode `0600`, 429 bytes, with the granted refresh token. Destinations asked of the proxy: `platform.claude.com:443` once, `api.anthropic.com:443` twice. |
+| (b) | Expired access token, `claude -p`: one refresh, the rotated refresh token is in the file; access token expired again, a second session: a second refresh with the rotated token, no old token sent (refused-token count 0). File 265 bytes; the store holds only `.credentials.json`. |
+| (c) | The token endpoint answers `invalid_grant`: the turn fails and the file's `refreshToken` is `""`. |
+| (d) | Exec of `/usr/bin/security` under the profile: refused (`execvp ... Operation not permitted`). A diagnostic variant that also allows that exec and read-write on the directory of a test keychain (created, filled and unlocked by the host) still gets "item could not be found": with no Mach service the Security subsystem is unreachable. The host reads the item (positive control). |
+| (e) | Without the stand-in (an empty directory on `PATH`): the CLI sends **no** refresh request at all, the turn fails with the stand-in service's 401 for the expired token, and the file is unchanged. This is stronger than D2 point 3 predicted (a refused or skipped write); the stand-in stays. |
+
+(a) to (c) hold, so the step-1 condition of ADR 0053 is met. The credential sizes stay far below
+the roughly 2 KB at which the CLI would pass the credential in the stand-in's argv (D2,
+limitation).
+
+**Found for later steps (not decided here).**
+
+- The CLI's temporary root is `CLAUDE_CODE_TMPDIR`, else `/tmp`, under `claude-<uid>`; `TMPDIR` is
+  not used for it. On Linux the bwrap `/tmp` is private; on macOS with real paths the launch must
+  set `CLAUDE_CODE_TMPDIR` to the launch's own temporary area (the test does), or the CLI fails
+  opening `/tmp/claude-<uid>`.
+- The CLI reads `/Library/Application Support/ClaudeCode/managed-settings.json`. Where the host
+  has that file, the profile refuses the read and the CLI prints a warning on stderr and goes on.
+  Whether the product profile keeps it refused (the Linux child does not see the host's managed
+  settings either) is for step 5.
+- The negative control is a test-only `PATH` here; the launch option of D3 that skips the
+  stand-in check comes with the product launch.
+
+**Test.** `crates/providers/tests/claude_agent_sdk_darwin_storage.rs` (`#[ignore]`, because
+`sandbox-exec` does not nest):
+
+```
+EVORCH_CLAUDE_CODE_DARWIN_CLI=<path to the pinned darwin claude> \
+  cargo nextest run -p providers --test claude_agent_sdk_darwin_storage --run-ignored only
+```
+
+Without the variable, or with another binary, the tests fail rather than skip. CI runs them from
+step 3 on, when the macOS job has the bundle. **Pin bump:** rerun this gate on the new darwin
+binary before the pin gets a darwin entry (D1).
