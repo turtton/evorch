@@ -871,37 +871,6 @@ async fn resumed_with_new_catalog(mut restarted: Restarted) -> Restarted {
     restarted
 }
 
-async fn refused_resume(restarted: Restarted) {
-    let (run, process) = (restarted.run, &restarted.process);
-    let sent_before = restarted.rig.mock.requests().len();
-    assert_eq!(sent_before, 3);
-    let mut reasons = process.bus.subscribe();
-    let mut events = process.bus.subscribe();
-    process
-        .runtime
-        .send_message(run, "after the boundary".into())
-        .unwrap();
-    until_phase(&mut events, run, AgentRunPhase::Error).await;
-    let reason = error_reason(&reasons.drain_pending_snapshot());
-    for needle in [
-        "Recovery:",
-        "cannot be resumed",
-        "tool catalog",
-        "refused before anything is sent",
-    ] {
-        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
-    }
-    restarted.rig.settle().await;
-    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
-    assert_eq!(
-        restarted.rig.executed.count(),
-        1,
-        "the call was not run again"
-    );
-    assert!(restarted.rig.children().is_empty());
-    assert!(restarted.rig.session_dirs().is_empty());
-}
-
 /// The run's next two normal turns after a restart that left its catalog alone: the same SDK
 /// session resumes, and nothing the model had or the host recorded moved.
 async fn plain_resume(mut restarted: Restarted) {
@@ -1009,13 +978,16 @@ async fn a_cold_boot_onto_another_catalog_resumes_the_same_session_with_the_new_
 
 // Given: a cold boot onto another effective `read` schema whose startup consumed no tools-only
 // evidence (the restart adopted its seal and went straight to activation)
-// When: the run receives its next turn
-// Then: the catalog difference is unexplained, so the run ends before anything is sent, with the
-// reason and a way out; no process starts and the call that ran before the restart is not run
-// again. A cold restart's own fact proves nothing without the consumed evidence.
+// When: the run is activated and receives its next input
+// Then: nothing proves the catalog change for a same-session resume, so the host replaces the
+// history once with its own summary on a new session that gets the current catalog: the finding
+// is `catalog_changed`, the record names the two digests (no fingerprints), nothing stored is
+// dispatched again (see `assert_summarized_restart`).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cold_boot_onto_another_catalog_without_consumed_evidence_refuses_the_resume() {
-    refused_resume(cold_boot_with(true, false).await).await;
+async fn a_cold_boot_onto_another_catalog_without_consumed_evidence_continues_on_a_new_session_from_a_host_summary()
+ {
+    let restarted = restart_over_edited_copy(&no_restore, None, true, false).await;
+    assert_summarized_restart(restarted, "catalog_changed", false).await;
 }
 
 // Given: a run that a cold boot moved onto another catalog (the session resumed with the new
@@ -2511,7 +2483,10 @@ async fn until_phase_error(events: &mut event_bus::EventReceiver, run: RunId) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Catalog {
     Same,
+    /// Another schema, and the restart's consumed tools evidence proves the change.
     Changed,
+    /// Another schema that nothing proves: no consumed evidence, so only the digests differ.
+    Unproven,
 }
 
 async fn assert_wait_summarized(waiting: Waiting, how: How, catalog: Catalog) {
@@ -2562,7 +2537,8 @@ async fn assert_wait_summarized_of(
         after_quiesced,
         child_before,
     } = held;
-    let changed = catalog == Catalog::Changed;
+    let changed = catalog != Catalog::Same;
+    let proven = catalog == Catalog::Changed;
     let old_list = mcp_lists(&old_copy);
     let old_calls = observed(&old_copy, "mcp-calls.jsonl");
     let old_responses = observed(&old_copy, "mcp-responses.jsonl");
@@ -2572,7 +2548,7 @@ async fn assert_wait_summarized_of(
                 children: &[child],
                 terminal,
                 changed_read: changed,
-                consume_evidence: changed,
+                consume_evidence: proven,
                 edit_copy: edit_copy.as_deref(),
                 after_quiesced: after_quiesced.as_deref(),
                 ..Cold::default()
@@ -2589,7 +2565,7 @@ async fn assert_wait_summarized_of(
                 Planned {
                     delegated: false,
                     changed_read: changed,
-                    consume_evidence: true,
+                    consume_evidence: catalog != Catalog::Unproven,
                 },
                 || {},
                 PlannedGraph {
@@ -2626,7 +2602,7 @@ async fn assert_wait_summarized_of(
             children: &[child],
             terminal,
             changed_read: changed,
-            consume_evidence: changed,
+            consume_evidence: proven,
             record: Some(record),
             old: Some(&process.runtime),
             ..Cold::default()
@@ -2721,7 +2697,7 @@ async fn assert_wait_summarized_of(
             summary_of: "seal",
             earlier: Vec::new(),
             completed_here: 1,
-            finding: None,
+            finding: (catalog == Catalog::Unproven).then_some("catalog_changed"),
         },
     )
     .await;
@@ -2854,7 +2830,8 @@ async fn assert_wait_summarized_after(
         completed_here,
         finding,
     } = summary;
-    let changed = catalog == Catalog::Changed;
+    let changed = catalog != Catalog::Same;
+    let proven = catalog == Catalog::Changed;
     let requests = restarted.rig.mock.requests();
     let b = requests.last().unwrap().clone();
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
@@ -3017,17 +2994,27 @@ async fn assert_wait_summarized_after(
             "{call} was dispatched again: {started:?}"
         );
     }
-    let compacted: Vec<String> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
-                checkpoint_id,
-                ..
-            }) => Some(checkpoint_id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(compacted, std::slice::from_ref(&checkpoint));
+    // One boundary per run: the parent's is the restart's; a restored child whose own record
+    // differs only in an unproven catalog has one of its own (a proven change resumes its session).
+    let compacted_of = |run: RunId| -> Vec<String> {
+        seen.iter()
+            .filter_map(|event| match &event.kind {
+                event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                    run_id,
+                    checkpoint_id,
+                    ..
+                }) if *run_id == run.to_string() => Some(checkpoint_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(compacted_of(parent), std::slice::from_ref(&checkpoint));
+    let child_compacted = if catalog == Catalog::Unproven && child_request.is_some() {
+        vec![format!("ckpt-{child}-0")]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(compacted_of(child), child_compacted);
     assert_eq!(
         restarted.rig.executed.count(),
         executed_before,
@@ -3220,7 +3207,21 @@ async fn assert_wait_summarized_after(
         changed,
         "{notice}"
     );
-    if changed {
+    if changed && !proven {
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        assert_ne!(
+            transition["old_catalog_digest"],
+            transition["new_catalog_digest"]
+        );
+        assert!(
+            notice.contains(&format!(
+                "catalog digest {} -> {}",
+                digest(&restarted.old_tools),
+                digest(&restarted.new_tools)
+            )),
+            "{notice}"
+        );
+    } else if changed {
         let (old_fingerprint, new_fingerprint) = (
             transition["old_catalog"].as_str().expect("old fingerprint"),
             transition["new_catalog"].as_str().expect("new fingerprint"),
@@ -3361,6 +3362,11 @@ async fn assert_wait_summarized_after(
     ];
     for fingerprint in ["old_catalog", "new_catalog"] {
         markers.extend(transition[fingerprint].as_str().map(str::to_owned));
+    }
+    if changed && !proven {
+        for digest in ["old_catalog_digest", "new_catalog_digest"] {
+            markers.push(transition[digest].as_str().unwrap().to_owned());
+        }
     }
     for request in &requests {
         let wire = serde_json::to_string(&request.body).unwrap();
@@ -4060,6 +4066,25 @@ async fn assert_summarized_restart_with(
         })
         .collect();
     assert_eq!(compacted, std::slice::from_ref(&checkpoint));
+    // The tools of the restart (the new build's when the same restart proves another catalog),
+    // from the host's ToolSpecs: the old session's MCP server listed the old ones, the new
+    // session's the new ones, each in the host's order with its descriptions and schemas; the
+    // wire carries them in the order the old wire had, apart from the one schema that changed.
+    let changed = restarted.old_tools != restarted.new_tools;
+    let proven = changed && !finding.contains("catalog_changed");
+    let digests = [
+        sdk::effective_catalog_digest(&restarted.old_tools),
+        sdk::effective_catalog_digest(&restarted.new_tools),
+    ];
+    let mut internal = vec![
+        boundary_id.as_str(),
+        "host_summary",
+        "cold+compaction",
+        finding,
+    ];
+    if changed && !proven {
+        internal.extend(digests.iter().map(String::as_str));
+    }
     let notice = assert_notice_not_wire(
         &seen,
         &requests,
@@ -4071,19 +4096,8 @@ async fn assert_summarized_restart_with(
             "cold+compaction",
             finding,
         ],
-        &[
-            boundary_id.as_str(),
-            "host_summary",
-            "cold+compaction",
-            finding,
-        ],
+        &internal,
     );
-
-    // The tools of the restart (the new build's when the same restart proves another catalog),
-    // from the host's ToolSpecs: the old session's MCP server listed the old ones, the new
-    // session's the new ones, each in the host's order with its descriptions and schemas; the
-    // wire carries them in the order the old wire had, apart from the one schema that changed.
-    let changed = restarted.old_tools != restarted.new_tools;
     // The notice says the catalog changed exactly when the record proves it did.
     assert_eq!(
         notice.contains("instructions, tool catalog and settings are unchanged"),
@@ -4138,8 +4152,26 @@ async fn assert_summarized_restart_with(
             digest(&restarted.new_tools)
         );
         assert_eq!(binding["catalog_digest"], digest(&restarted.new_tools));
-        assert!(transition["old_catalog"].is_string() && transition["new_catalog"].is_string());
-        assert_ne!(transition["old_catalog"], transition["new_catalog"]);
+        if proven {
+            assert!(transition["old_catalog"].is_string() && transition["new_catalog"].is_string());
+            assert_ne!(transition["old_catalog"], transition["new_catalog"]);
+        } else {
+            // Nothing proved the change: the record names the two digests and no fingerprints,
+            // and the notice says so.
+            assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+            assert_ne!(
+                transition["old_catalog_digest"],
+                transition["new_catalog_digest"]
+            );
+            assert!(
+                notice.contains(&format!(
+                    "catalog digest {} -> {}",
+                    digest(&restarted.old_tools),
+                    digest(&restarted.new_tools)
+                )),
+                "{notice}"
+            );
+        }
     } else {
         assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
         assert_eq!(
@@ -4528,21 +4560,80 @@ async fn a_proven_catalog_change_beside_a_version_difference_or_lost_copy_is_sum
     assert_summarized_restart(restarted, "copy_missing", false).await;
 }
 
-// Given: the same restarts onto another `read` schema without the consumed evidence, and one
-//        over another account
+// Given: the same restarts onto another `read` schema without the consumed evidence (nothing
+//        proves the catalog change), over another SDK and Node, and over a lost copy
 // When: each run receives its next input
-// Then: each is refused and none summarized: the catalog difference is explained by nothing, or
-//       the record is of another account
+// Then: the one finding of the restart and the catalog change are carried by the same single
+//       boundary: a summary on a new session with the current catalog, whose finding names both
+//       and whose record names the two catalog digests, not fingerprints (see
+//       `assert_summarized_restart`)
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unproven_catalog_change_or_another_account_beside_a_version_difference_is_refused() {
-    let other = version_edit(|binding| binding["versions"]["sdk"] = json!("0.0.1-other"));
-    assert_refused_restart_on(&other, &["Recovery:"], &no_restore, true, false).await;
-    assert_refused_restart_on(&lose_the_copy, &["Recovery:"], &no_restore, true, false).await;
+async fn an_unproven_catalog_change_beside_a_version_difference_or_lost_copy_is_summarized_with_the_current_catalog()
+ {
+    let edit = version_edit(|binding| {
+        binding["versions"]["sdk"] = json!("0.0.1-other");
+        binding["versions"]["node"] = json!("0.0.1-other");
+    });
+    let restarted = restart_over_edited_copy(&edit, None, true, false).await;
+    assert_summarized_restart(
+        restarted,
+        "version_difference:sdk,node+catalog_changed",
+        false,
+    )
+    .await;
+    let restarted = restart_over_edited_copy(&lose_the_copy, None, true, false).await;
+    assert_summarized_restart(restarted, "copy_missing+catalog_changed", false).await;
+}
+
+// Given: a restart onto another `read` schema without the consumed evidence, over another
+//        account that is also of another version
+// When: the run receives its next input
+// Then: it is refused and not summarized: the record is of another account
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_beside_a_version_difference_is_refused() {
     let account = version_edit(|binding| {
         binding["versions"]["sdk"] = json!("0.0.1-other");
         binding["account"] = json!("another-account");
     });
     assert_refused_restart_on(&account, &["Recovery:", "account"], &no_restore, true, true).await;
+    assert_refused_restart_on(
+        &account,
+        &["Recovery:", "account"],
+        &no_restore,
+        true,
+        false,
+    )
+    .await;
+}
+
+// Given: a restart onto another `read` schema without the consumed evidence, over a copy whose
+//        entry was altered under the same IDs
+// When: the run receives its next input
+// Then: it is refused and not summarized: an unproven catalog change never covers a copy that is
+//       not held to the confirmed position
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unproven_catalog_change_beside_an_altered_copy_is_refused() {
+    let altered = |copy: &std::path::Path| {
+        let path = transcript_of(copy);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Mock"));
+        std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
+    };
+    assert_refused_restart_on(&altered, &["Recovery:"], &no_restore, true, false).await;
+}
+
+// Given: a record whose saved catalog digest is not a well-formed digest, beside a lost copy
+// When: the run receives its next input
+// Then: it is refused and not summarized: a saved catalog that is not a well-formed digest
+//       identifies no catalog, so nothing proves it differs
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_saved_catalog_digest_beside_a_lost_copy_is_refused() {
+    let malformed = version_edit(|binding| binding["catalog_digest"] = json!(""));
+    let edit = move |copy: &std::path::Path| {
+        malformed(copy);
+        lose_the_copy(copy);
+    };
+    assert_refused_restart_on(&edit, &["Recovery:"], &no_restore, false, true).await;
 }
 
 // Given: a cold boot over a record whose only difference is the frame protocol it was written
@@ -6286,124 +6377,34 @@ async fn a_wait_on_a_run_sealed_by_a_planned_restart_onto_another_catalog_is_one
 // Given: a run sealed on a wait, restarted by a build that ships another schema of a tool and
 //        whose evidence of that change was not consumed by the restart (or was never granted)
 // When: the wait ends, once the child is restored
-// Then: the sealed wait is not summarized with an unproven catalog: the run ends in the error
-//       phase (seen before anything is collected) with the catalog as its reason, nothing reached
-//       the model, no stored call was dispatched again (the bus followed from before the
-//       adoption, lag 0), no child was started, and no boundary was made
-async fn assert_unproven_catalog_refused(waiting: Waiting, how: How) {
-    let HeldWait {
-        rig,
-        parent,
-        child,
-        original,
-        stored_calls,
-        sent_before,
-        executed_before,
-        ..
-    } = held_wait_on(waiting).await;
-    let mut restarted = match how {
-        How::Cold => {
-            let cold = Cold {
-                children: &[child],
-                changed_read: true,
-                consume_evidence: false,
-                ..Cold::default()
-            };
-            cold_boot_of(rig, parent, original, Value::Null, cold, || {}).await
-        }
-        How::Planned => {
-            planned_of(
-                rig,
-                parent,
-                &[child],
-                original,
-                None,
-                Planned {
-                    delegated: false,
-                    changed_read: true,
-                    consume_evidence: false,
-                },
-            )
-            .await
-        }
-    };
-    // The restored turn of the child was already observed: new work for the child ends the wait.
-    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
-    restarted
-        .process
-        .runtime
-        .send_message(child, "after the restart".into())
-        .unwrap();
-    // The refusal is the parent's terminal phase: read it before the run is collected. A run
-    // that was summarized instead fails here, not by a hang.
-    loop {
-        let event = restarted.events.recv().await.expect("the bus stays open");
-        match &event.kind {
-            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                run_id,
-                to: AgentRunPhase::Error,
-                ..
-            }) if *run_id == parent.to_string() => break,
-            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => {
-                panic!("the sealed wait was summarized onto an unproven catalog")
-            }
-            _ => {}
-        }
-    }
-    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0, "no event of the new process was missed");
-    assert!(
-        !seen.iter().any(|event| matches!(
-            &event.kind,
-            event_bus::EventKind::Diagnostic(diagnostic)
-                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
-        )),
-        "no boundary was made"
-    );
-    let reason = seen
-        .iter()
-        .find_map(|event| match &event.kind {
-            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                run_id,
-                to: AgentRunPhase::Error,
-                reason,
-                ..
-            }) if *run_id == parent.to_string() => reason.clone(),
-            _ => None,
-        })
-        .expect("the parent ended in the error phase");
-    for needle in ["sealed tool wait was refused", "tool catalog", "differs"] {
-        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
-    }
-    assert!(!seen.iter().any(|event| matches!(
-        &event.kind,
-        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
-    )));
-    let started = started_calls(&seen);
-    for call in &stored_calls {
-        assert!(!started.contains(call), "{call} was dispatched again");
-    }
-    assert_eq!(
-        new_children_of(&seen, &[parent, child]),
-        Vec::<String>::new(),
-        "no child was started"
-    );
-    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
-    assert_eq!(restarted.rig.executed.count(), executed_before);
-    restarted.rig.settle().await;
-}
-
+// Then: nothing proves the change for a same-session resume, so the sealed wait and the catalog are
+//       carried by one boundary: the history is replaced once by a host checkpoint that carries the
+//       wait's original result, on a new session with the current catalog; the record names the
+//       two digests and no fingerprints, the finding is `catalog_changed`, and the restored child,
+//       whose record differs only in the same catalog, has one boundary of its own (see
+//       `assert_wait_summarized_after`)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sealed_wait_onto_another_catalog_without_its_evidence_is_refused_after_a_cold_stop() {
-    assert_unproven_catalog_refused(Waiting::Events, How::Cold).await;
-    assert_unproven_catalog_refused(Waiting::Runs, How::Cold).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sealed_wait_onto_another_catalog_without_its_evidence_is_refused_after_a_planned_restart()
+async fn an_unproven_catalog_beside_a_wait_sealed_by_a_cold_stop_is_one_boundary_with_the_current_catalog()
  {
-    assert_unproven_catalog_refused(Waiting::Events, How::Planned).await;
-    assert_unproven_catalog_refused(Waiting::Runs, How::Planned).await;
+    assert_wait_summarized(Waiting::Events, How::Cold, Catalog::Unproven).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unproven_catalog_beside_a_wait_on_a_run_sealed_by_a_cold_stop_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Runs, How::Cold, Catalog::Unproven).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unproven_catalog_beside_a_wait_sealed_by_a_planned_restart_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Events, How::Planned, Catalog::Unproven).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unproven_catalog_beside_a_wait_on_a_run_sealed_by_a_planned_restart_is_one_boundary_with_the_current_catalog()
+ {
+    assert_wait_summarized(Waiting::Runs, How::Planned, Catalog::Unproven).await;
 }
 
 /// A restart over a record `forged` changed that the successor refuses at `stage`, for a run

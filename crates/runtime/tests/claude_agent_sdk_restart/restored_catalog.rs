@@ -10,12 +10,13 @@
 //! received, the MCP server's own listings, the saved record and the host's own tools, not on
 //! the runtime's verdicts.
 use super::*;
-use claude_agent_sdk_support::no_boundary::stored_messages;
+use claude_agent_sdk_support::no_boundary::{stored_checkpoints, stored_messages};
 
 const BUILD_A: &str = "restored-build-a";
 const BUILD_B: &str = "restored-build-b";
 const AFTER: &str = "after the restart";
 const NEXT: &str = "the next normal turn";
+const FIRST_QUESTION: &str = "first question";
 
 fn read_call() -> String {
     format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#)
@@ -40,6 +41,8 @@ struct Old {
     binding: Value,
     /// The host's own input of that request, as the old core's runtime holds it.
     host: runtime::quiesce::ProviderInput,
+    /// The catalogs the old session's MCP server listed.
+    lists: Vec<Value>,
 }
 
 async fn old_core(observing: bool, name: &str) -> Old {
@@ -51,13 +54,15 @@ async fn old_core(observing: bool, name: &str) -> Old {
     .with_storage();
     rig.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
     let mut events = rig.bus.subscribe();
-    let run = rig.chat(name, "first question");
+    let run = rig.chat(name, FIRST_QUESTION);
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     turn_of(&rig, &mut events, run, &read_call()).await;
     assert_eq!(rig.executed.count(), 1);
     assert_eq!(rig.mock.requests().len(), 3);
     let original = rig.mock.requests().last().unwrap().clone();
-    let binding = binding_of(&rig.copy_of(run).expect("the run's record"));
+    let copy = rig.copy_of(run).expect("the run's record");
+    let binding = binding_of(&copy);
+    let lists = mcp_lists(&copy);
     let host = host_input_of(&rig.runtime, run);
     let saved = stored_messages(&rig, run);
     let reply = saved.last().unwrap()["content"][0]["text"]
@@ -71,6 +76,7 @@ async fn old_core(observing: bool, name: &str) -> Old {
         reply,
         binding,
         host,
+        lists,
     }
 }
 
@@ -476,6 +482,17 @@ async fn assert_refused_as_before(
     let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "no event was missed");
     assert_eq!(started_calls(&seen), Vec::<String>::new());
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "nothing was summarized"
+    );
+    assert!(
+        stored_checkpoints(&old.rig, run).is_empty(),
+        "no checkpoint was made"
+    );
     assert_eq!(sdk::live_sessions(), 0);
 
     let refused = continue_on(&next.runtime, run, "once more");
@@ -489,26 +506,382 @@ async fn assert_refused_as_before(
 
 const CATALOG_REFUSED: &str = "differs from the one its session was started with";
 
+/// The tools of the old core with only `read`'s schema changed: the catalog of a build that
+/// ships another schema of it.
+fn changed_tools(old: &Old) -> Vec<providers::ToolSpec> {
+    let mut tools = old.host.request.tools.clone();
+    tools
+        .iter_mut()
+        .find(|tool| tool.name == READ)
+        .expect("read is in the host's catalog")
+        .input_schema = changed_read_schema();
+    tools
+}
+
+/// A digest the way the record writes one: 64 lower-case hexadecimal digits.
+fn is_digest(value: &Value) -> bool {
+    value.as_str().is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The restored run's first input is sent: the run goes through the summary and is waiting again.
+/// Returns the process's events, subscribed before the input, and its audit.
+async fn continue_after_the_restart(
+    next: &Process,
+    run: RunId,
+    entry: Entry,
+) -> (event_bus::EventReceiver, event_bus::EventReceiver) {
+    let mut events = next.bus.subscribe();
+    let audit = next.bus.subscribe();
+    match entry {
+        Entry::Continue => {
+            continue_on(&next.runtime, run, AFTER).expect("the successor continues the chat");
+        }
+        Entry::ResumeThenSend => {
+            next.runtime
+                .resume_chat(run, run_config())
+                .expect("the successor restores the chat idle");
+            until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+            next.runtime.send_message(run, AFTER.into()).unwrap();
+        }
+    }
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    (events, audit)
+}
+
+/// What a restored run whose record names another tool catalog that nothing proves (no
+/// activation; the saved catalog is a well-formed digest) must do once its first input is sent:
+/// the history is replaced once by a host checkpoint, a new session takes it over, B (the
+/// session's first request) is the goal, the checkpoint and the new input as one user input, the
+/// canonical host record keeps the stored call and result, and the session is given the current
+/// catalog only. `before` is the record before the input; `builds` are the (old, new) builds the
+/// transition names. Returns B.
+async fn assert_summarized_onto_the_current_catalog(
+    old: &Old,
+    next: &Process,
+    audit: &mut event_bus::EventReceiver,
+    run: RunId,
+    before: &Value,
+    sent_before: usize,
+    builds: (Option<&str>, Option<&str>),
+) -> Recorded {
+    let rig = &old.rig;
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 1,
+        "B is the only request the restart made"
+    );
+    let b = requests[sent_before].clone();
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert_eq!(b.body["messages"][0]["role"], "user");
+    assert!(pairing(&b).is_empty(), "B holds no call of the old session");
+    let copy = rig.copy_of(run).expect("the run's record");
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(binding["session_id"], before["session_id"], "a new session");
+    let checkpoint = format!("ckpt-{run}-0");
+
+    // The record: the one boundary, with the two catalog digests and no fingerprints.
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["replaced"], before["session_id"]);
+    assert_eq!(transition["checkpoint"], checkpoint);
+    assert_eq!(transition["reasons"], json!(["unactivated", "compaction"]));
+    assert_eq!(transition["finding"], "catalog_changed");
+    assert_eq!(transition["old_build"], json!(builds.0));
+    assert_eq!(transition["new_build"], json!(builds.1));
+    assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+    let host_after = host_input(next, run);
+    let new_tools = changed_tools(old);
+    assert_eq!(host_after.request.tools, new_tools, "the current tools");
+    let digest = sdk::effective_catalog_digest;
+    assert!(is_digest(&before["catalog_digest"]) && is_digest(&binding["catalog_digest"]));
+    assert_eq!(before["catalog_digest"], digest(&old.host.request.tools));
+    assert_eq!(binding["catalog_digest"], digest(&new_tools));
+    assert_ne!(before["catalog_digest"], binding["catalog_digest"]);
+    assert_eq!(transition["old_catalog_digest"], before["catalog_digest"]);
+    assert_eq!(transition["new_catalog_digest"], binding["catalog_digest"]);
+    for field in [
+        "profile",
+        "account",
+        "model",
+        "system_digest",
+        "max_output_tokens",
+        "effort",
+        "versions",
+    ] {
+        assert_eq!(binding[field], before[field], "{field}");
+    }
+
+    // B, written out from the host's own stored records (not from B): the goal, the checkpoint
+    // that names the one stored call and result, and the new input.
+    let raw = stored_messages(rig, run);
+    let non_system: Vec<&Value> = raw.iter().filter(|m| m["role"] != "system").collect();
+    let (position, call) = non_system
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            message["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool_result")
+                .map(|block| (index, block["tool_call_id"].as_str().unwrap().to_owned()))
+        })
+        .expect("the history holds the read result");
+    let stored_calls = pairing(&old.original);
+    assert_eq!(stored_calls.len(), 1);
+    assert_eq!(
+        stored_calls[0].0, call,
+        "the one stored call is the old session's"
+    );
+    let count = |kind: &str| {
+        raw.iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .filter(|block| block["type"] == kind)
+            .count()
+    };
+    assert_eq!((count("tool_use"), count("tool_result")), (1, 1));
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n"
+    );
+    assert_eq!(
+        host_first_input_texts(&b),
+        [format!(
+            "{FIRST_QUESTION}\n\n{checkpoint_message}\n\n{AFTER}"
+        )]
+    );
+    let wire_types: Vec<&str> = b.body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert!(
+        wire_types.iter().all(|kind| *kind == "text"),
+        "B holds text blocks only: {wire_types:?}"
+    );
+
+    // The host's own input of B, apart from the wire: the goal and the checkpoint with the new
+    // input as the only conversation, the old instructions, logical affinity and settings, and
+    // the current tools.
+    let user = |texts: &[&str]| providers::Message {
+        role: providers::Role::User,
+        content: texts
+            .iter()
+            .map(|text| providers::ContentBlock::Text {
+                text: (*text).into(),
+            })
+            .collect(),
+    };
+    let conversation: Vec<&providers::Message> = host_after
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        conversation,
+        [
+            &user(&[FIRST_QUESTION]),
+            &user(&[checkpoint_message.as_str(), AFTER])
+        ]
+    );
+    let system = |input: &runtime::quiesce::ProviderInput| -> Vec<providers::Message> {
+        input
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(system(&host_after), system(&old.host));
+    let settings = |input: &runtime::quiesce::ProviderInput| {
+        let mut kept = input.clone();
+        kept.request.messages.clear();
+        kept.request.tools.clear();
+        kept
+    };
+    assert_eq!(settings(&host_after), settings(&old.host));
+    assert_eq!(host_after.affinity_key, run.to_string());
+    assert_eq!(
+        host_after
+            .request
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .collect::<Vec<_>>(),
+        old.host
+            .request
+            .tools
+            .iter()
+            .map(|tool| &tool.name)
+            .collect::<Vec<_>>(),
+        "the same tools in the same order"
+    );
+
+    // The MCP server listed the old catalog to the old session and only the current one to the
+    // new session; the wire carries the old order with only `read`'s schema changed.
+    assert_eq!(old.lists.last(), Some(&mcp_tools(&old.host.request.tools)));
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(
+        !new_lists.is_empty(),
+        "the new session's CLI listed the tools"
+    );
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&new_tools));
+    }
+    let mut expected = catalog(&old.original);
+    let read = expected
+        .iter_mut()
+        .find(|tool| tool["name"] == format!("mcp__evorch__{READ}"))
+        .expect("read is in the catalog");
+    assert_eq!(read["input_schema"], host_tool_schema());
+    read["input_schema"] = changed_read_schema();
+    assert_eq!(catalog(&b), expected, "the new schema, nothing else");
+
+    // The bus: one summary of one checkpoint, the stored call not dispatched again, one notice
+    // for the user that is on no wire.
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert!(!started_calls(&seen).contains(&call), "dispatched again");
+    let compacted: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                run_id,
+                checkpoint_id,
+                ..
+            }) if *run_id == run.to_string() => Some(checkpoint_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, std::slice::from_ref(&checkpoint));
+    assert_eq!(rig.executed.count(), 1, "the call was not run again");
+    let boundary_id = transition["boundary_id"].as_str().unwrap().to_owned();
+    let (old_digest, new_digest) = (
+        before["catalog_digest"].as_str().unwrap().to_owned(),
+        binding["catalog_digest"].as_str().unwrap().to_owned(),
+    );
+    let digests = format!("catalog digest {old_digest} -> {new_digest}");
+    assert_notice_not_wire(
+        &seen,
+        &requests,
+        &[
+            boundary_id.as_str(),
+            before["session_id"].as_str().unwrap(),
+            new_session.as_str(),
+            checkpoint.as_str(),
+            "unactivated+compaction",
+            "catalog_changed",
+            "the tool catalog is the current one",
+            digests.as_str(),
+        ],
+        &[
+            boundary_id.as_str(),
+            "host_summary",
+            "unactivated",
+            "catalog_changed",
+            old_digest.as_str(),
+            new_digest.as_str(),
+        ],
+    );
+    b
+}
+
+/// The turn after the summary keeps B as its prefix, with the same session and boundary record.
+async fn assert_next_turn_after_the_summary(
+    old: &Old,
+    next: &Process,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    b: &Recorded,
+) -> Recorded {
+    let boundary = binding_of(&old.rig.copy_of(run).unwrap());
+    turn(next, events, run, NEXT).await;
+    let requests = old.rig.mock.requests();
+    let following = requests.last().unwrap().clone();
+    assert_eq!(host_continuity_broken(b, &following), None);
+    assert!(
+        reuses_previous_input(b, &following),
+        "the next normal turn reused {} of {} input bytes",
+        following.cached_bytes,
+        b.prompt_bytes
+    );
+    let binding = binding_of(&old.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], boundary["session_id"]);
+    assert_eq!(binding["transition"], boundary["transition"]);
+    assert_eq!(old.rig.executed.count(), 1);
+    following
+}
+
+/// Continues a restored run whose record names another catalog that nothing proves and holds
+/// everything of the summary against the host's records (see
+/// [`assert_summarized_onto_the_current_catalog`]), then the turn after it. Returns the process's
+/// events, B and the request after B.
+async fn assert_continues_on_a_summary(
+    old: &Old,
+    next: &Process,
+    run: RunId,
+    entry: Entry,
+    builds: (Option<&str>, Option<&str>),
+) -> (event_bus::EventReceiver, Recorded, Recorded) {
+    let sent_before = old.rig.mock.requests().len();
+    let before = binding_of(&old.rig.copy_of(run).expect("the run's record"));
+    let (mut events, mut audit) = continue_after_the_restart(next, run, entry).await;
+    let b = assert_summarized_onto_the_current_catalog(
+        old,
+        next,
+        &mut audit,
+        run,
+        &before,
+        sent_before,
+        builds,
+    )
+    .await;
+    let n = assert_next_turn_after_the_summary(old, next, &mut events, run, &b).await;
+    (events, b, n)
+}
+
 // Given: a chat of build A with evidence, and a successor that names the same build A while
 // `read` has another schema
 // When: it continues the chat
-// Then: the change is nothing a build change explains, so the run is refused as before.
+// Then: the change is nothing a build change explains, so nothing proves it for a resume of the
+// same session: the host replaces the history once with its own summary on a new session that
+// gets the current catalog (see `assert_summarized_onto_the_current_catalog`).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_changed_catalog_under_the_same_build_is_refused() {
+async fn a_changed_catalog_under_the_same_build_continues_on_a_new_session_from_a_host_summary() {
     let old = old_core(true, "sdk-restored-n1").await;
     let run = old.run;
     retire(&old).await;
     let next = old.rig.next_process(true);
     next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
-    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, CATALOG_REFUSED).await;
+    assert_continues_on_a_summary(
+        &old,
+        &next,
+        run,
+        Entry::Continue,
+        (Some(BUILD_A), Some(BUILD_A)),
+    )
+    .await;
 }
 
 // Given: a chat of build A with evidence, and a successor of build B whose sandbox escalation
 // policy (non-tool authority the comparison holds equal) differs, besides `read`
 // When: it continues the chat
-// Then: the run is refused as before.
+// Then: the policy is no part of the catalog and is evaluated at dispatch under the current
+// configuration, so the boundary is the same one: a summary on a new session with the current
+// tools, granting nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_changed_policy_beside_a_changed_catalog_is_refused() {
+async fn a_changed_policy_beside_a_changed_catalog_continues_on_a_new_session_from_a_host_summary()
+{
     let old = old_core(true, "sdk-restored-n2").await;
     let run = old.run;
     old.rig
@@ -519,19 +892,27 @@ async fn a_changed_policy_beside_a_changed_catalog_is_refused() {
     next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
     next.runtime
         .set_sandbox_escalation(config::EscalationApproval::Off, true);
-    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, CATALOG_REFUSED).await;
+    assert_continues_on_a_summary(
+        &old,
+        &next,
+        run,
+        Entry::Continue,
+        (Some(BUILD_A), Some(BUILD_B)),
+    )
+    .await;
 }
 
 // Given: a chat of build A with evidence, and a successor that does not know its own build
 // When: it continues the chat
-// Then: nothing is inferred and the run is refused as before.
+// Then: nothing is inferred of the build, and the summary records only the old build the record's
+// own evidence names.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_successor_of_an_unknown_build_is_refused() {
+async fn a_successor_of_an_unknown_build_continues_on_a_new_session_from_a_host_summary() {
     let old = old_core(true, "sdk-restored-n3").await;
     let run = old.run;
     retire(&old).await;
     let next = old.rig.next_process(true);
-    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, CATALOG_REFUSED).await;
+    assert_continues_on_a_summary(&old, &next, run, Entry::Continue, (Some(BUILD_A), None)).await;
 }
 
 /// A chat of build A that a core of build B (the catalog unchanged) carried through one turn, the
@@ -560,8 +941,8 @@ async fn carried_through_build_b(old: &Old, run: RunId, fail_save: bool) -> Valu
 // core of build B (same catalog) whose save of the evidence failed, and stopped again
 // When: a core of build B whose `read` has another schema continues it
 // Then: build A's evidence did not survive the new session and the new build's was never written,
-// so the run is refused as before: an earlier build's evidence is never carried onto a session that
-// did not make it.
+// so nothing proves the change and the summary names no old build: an earlier build's evidence is
+// never carried onto a session that did not make it.
 #[tokio::test(flavor = "multi_thread")]
 async fn evidence_that_could_not_be_saved_is_not_replaced_by_an_earlier_builds() {
     let old = old_core(true, "sdk-restored-n5").await;
@@ -573,22 +954,30 @@ async fn evidence_that_could_not_be_saved_is_not_replaced_by_an_earlier_builds()
     );
     let next = old.rig.next_process(true);
     next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
-    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, CATALOG_REFUSED).await;
+    assert_continues_on_a_summary(&old, &next, run, Entry::Continue, (None, Some(BUILD_B))).await;
 }
 
 // Given: the same chat whose evidence of build B was saved
 // When: a core of build B whose `read` has another schema continues it
 // Then: the evidence names the same build, so a change of catalog is nothing a build change
-// explains, and the run is refused as before.
+// explains: the summary names that build as the old one, for the record that made the evidence.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_changed_catalog_under_the_build_that_recorded_the_evidence_is_refused() {
+async fn a_changed_catalog_under_the_build_that_recorded_the_evidence_continues_on_a_new_session_from_a_host_summary()
+ {
     let old = old_core(true, "sdk-restored-n5b").await;
     let run = old.run;
     let record = carried_through_build_b(&old, run, false).await;
     assert_evidence_of(&record, BUILD_B);
     let next = old.rig.next_process(true);
     next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
-    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, CATALOG_REFUSED).await;
+    assert_continues_on_a_summary(
+        &old,
+        &next,
+        run,
+        Entry::Continue,
+        (Some(BUILD_B), Some(BUILD_B)),
+    )
+    .await;
 }
 
 // Given: a chat of build A with evidence whose successor of build B derived its claim (the chat is
@@ -629,9 +1018,12 @@ async fn a_claim_is_not_honoured_for_a_record_that_changed_after_it_was_derived(
 // Given: a record made before this change (it holds no evidence, and nothing says a turn is in
 // flight) of a chat whose build changed its catalog
 // When: a successor of build B restores it and receives a message
-// Then: the run is refused as before: no evidence is invented for a record that never held any.
+// Then: no evidence is invented for a record that never held any, so nothing proves the change and
+// the summary names no old build (see `assert_summarized_onto_the_current_catalog`). The record then
+// belongs to the new session: after a stop and a restart of the same build that session resumes as a
+// plain resume that tells nobody anything, and reuses all of the request before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_without_evidence_stays_refused() {
+async fn a_record_without_evidence_continues_on_a_new_session_from_a_host_summary() {
     let old = old_core(true, "sdk-restored-n7").await;
     let run = old.run;
     retire(&old).await;
@@ -646,15 +1038,298 @@ async fn a_record_without_evidence_stays_refused() {
     .unwrap();
     let next = old.rig.next_process(true);
     next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
-    assert_refused_as_before(
+    let (_, _, n) = assert_continues_on_a_summary(
         &old,
         &next,
         run,
         Entry::ResumeThenSend,
-        || {},
-        CATALOG_REFUSED,
+        (None, Some(BUILD_B)),
     )
     .await;
+    let summarized = binding_of(&old.rig.copy_of(run).unwrap());
+    let sent_before = old.rig.mock.requests().len();
+    {
+        retire_cleanly!(next.runtime, old.rig);
+    }
+    old.rig.restart_sdk_host();
+
+    let third = old.rig.next_process(true);
+    third
+        .runtime
+        .set_running_build_for_fixture(BUILD_B)
+        .unwrap();
+    let mut events = third.bus.subscribe();
+    let mut audit = third.bus.subscribe();
+    continue_on(&third.runtime, run, "after the second restart").unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let all = old.rig.mock.requests();
+    assert_eq!(all.len(), sent_before + 1, "one request for the turn");
+    let last = all.last().unwrap();
+    assert_eq!(host_continuity_broken(&n, last), None);
+    assert!(
+        reuses_previous_input(&n, last),
+        "the turn after the second restart reused {} of {} input bytes",
+        last.cached_bytes,
+        n.prompt_bytes
+    );
+    let binding = binding_of(&old.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], summarized["session_id"]);
+    assert_eq!(binding["transition"], summarized["transition"]);
+    assert_eq!(binding["catalog_digest"], summarized["catalog_digest"]);
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "a plain resume summarizes nothing"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(&event.kind,
+            event_bus::EventKind::Diagnostic(d) if d.code == "ProviderSessionBoundary")),
+        "a plain resume tells the user nothing"
+    );
+    assert_eq!(old.rig.executed.count(), 1);
+}
+
+// Given: a chat of build A with evidence, a successor of build B whose `read` has another schema,
+// and the successor's summary request (B) held at the upstream when that core is retired cleanly
+// When: a third core of build B continues the chat
+// Then: the summary was committed and its first request had started, so that request is neither
+// sent again nor summarized again: the run ends in an error naming a request not confirmed in the
+// host's history, nothing more is sent, no checkpoint or notice is made, no tool runs, and once the
+// run is collected another continuation is refused at the entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarized_again() {
+    let old = old_core(true, "sdk-restored-e8").await;
+    let run = old.run;
+    retire(&old).await;
+    let second = old.rig.next_process(true);
+    second
+        .runtime
+        .set_running_build_for_fixture(BUILD_B)
+        .unwrap();
+    let in_flight = old.rig.mock.requests().len() + 1;
+    old.rig.mock.hold_response(in_flight);
+    continue_on(&second.runtime, run, AFTER).unwrap();
+    old.rig.mock.wait_requests(in_flight).await;
+    {
+        retire_cleanly!(second.runtime, old.rig);
+    }
+    old.rig.restart_sdk_host();
+    assert_eq!(old.rig.mock.requests().len(), in_flight);
+    assert_eq!(stored_checkpoints(&old.rig, run).len(), 1);
+
+    let third = old.rig.next_process(true);
+    third
+        .runtime
+        .set_running_build_for_fixture(BUILD_B)
+        .unwrap();
+    let mut events = third.bus.subscribe();
+    let mut reasons = third.bus.subscribe();
+    let mut audit = third.bus.subscribe();
+    continue_on(&third.runtime, run, "once more").expect("the record is held, the chat continues");
+    until_phase_error(&mut events, run).await;
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    assert!(reason.contains("not confirmed in host history"), "{reason}");
+    old.rig.settle().await;
+    assert_eq!(
+        old.rig.mock.requests().len(),
+        in_flight,
+        "the summary request is not sent again, and nothing else is"
+    );
+    assert_eq!(old.rig.executed.count(), 1, "no tool ran");
+    assert_eq!(
+        stored_checkpoints(&old.rig, run).len(),
+        1,
+        "not summarized again"
+    );
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(started_calls(&seen), Vec::<String>::new());
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "nothing was summarized again"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(&event.kind,
+            event_bus::EventKind::Diagnostic(d) if d.code == "ProviderSessionBoundary")),
+        "no second notice"
+    );
+    assert_eq!(sdk::live_sessions(), 0);
+    let refused = continue_on(&third.runtime, run, "and again");
+    assert!(
+        matches!(&refused, Err(runtime::RuntimeError::RunRestoreFailed { reason, .. })
+            if format!("{reason:?}").contains("cannot be continued in this build")),
+        "{refused:?}"
+    );
+    assert_eq!(old.rig.mock.requests().len(), in_flight);
+}
+
+// Given: a chat of build A with evidence and a successor of build B whose `read` has another
+// schema, for which the new session cannot take the run over: its record cannot be written (a
+// directory stands where the record's temporary file goes), so the save fails before the rename
+// When: the run is continued
+// Then: the summary was committed and the session could not take it over, so the run ends once in
+// an error that names the checkpoint, and the old record is not resumed behind it: nothing more
+// is sent, the one checkpoint is kept, no record or intent is left to resume, no tool runs, and a
+// later continuation by a third core is refused and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_committed_whose_session_could_not_take_over_ends_the_run_once() {
+    let old = old_core(true, "sdk-restored-e9").await;
+    let run = old.run;
+    retire(&old).await;
+    let copy = old.rig.copy_of(run).expect("the run's record");
+    std::fs::create_dir(copy.join("binding.json.tmp")).unwrap();
+    let sent_before = old.rig.mock.requests().len();
+    let next = old.rig.next_process(true);
+    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    let mut events = next.bus.subscribe();
+    let mut reasons = next.bus.subscribe();
+    let mut audit = next.bus.subscribe();
+    continue_on(&next.runtime, run, AFTER).expect("the record is held, the chat continues");
+    until_phase_error(&mut events, run).await;
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    for needle in [format!("ckpt-{run}-0"), "is committed but".to_owned()] {
+        assert!(reason.contains(&needle), "{needle:?} not in {reason:?}");
+    }
+    sdk::wait_retired().await;
+    old.rig.settle().await;
+    assert_eq!(
+        old.rig.mock.requests().len(),
+        sent_before,
+        "nothing was sent"
+    );
+    assert_eq!(old.rig.executed.count(), 1, "no tool ran");
+    assert_eq!(
+        stored_checkpoints(&old.rig, run).len(),
+        1,
+        "one summary was made"
+    );
+    if let Some(copy) = old.rig.copy_of(run) {
+        assert!(
+            !copy.join("binding.json").exists() && !copy.join("intent.json").exists(),
+            "no record or intent is left behind the ended run"
+        );
+    }
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(started_calls(&seen), Vec::<String>::new());
+    assert_eq!(sdk::live_sessions(), 0);
+
+    let third = old.rig.next_process(true);
+    third
+        .runtime
+        .set_running_build_for_fixture(BUILD_B)
+        .unwrap();
+    let mut audit_after = third.bus.subscribe();
+    let refused = continue_on(&third.runtime, run, "once more");
+    assert!(
+        matches!(
+            &refused,
+            Err(runtime::RuntimeError::RunRestoreFailed { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(old.rig.mock.requests().len(), sent_before);
+    assert!(
+        !audit_after
+            .drain_pending_snapshot()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+            )),
+        "nothing was summarized again"
+    );
+}
+
+// Given: a chat of build A with evidence whose record also names another SDK version, and one
+// whose transcript copy is lost, and a successor of build A whose `read` has another schema (so
+// no activation claim is made)
+// When: it continues the chat
+// Then: the one finding the summary may carry for a run without an activation is the catalog
+// itself, so each run is refused and not summarized.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_catalog_beside_a_lost_copy_or_another_version_is_refused_without_an_activation()
+{
+    for (name, edit) in [
+        (
+            "sdk-restored-v1",
+            Box::new(|copy: &std::path::Path| {
+                let mut record = binding_of(copy);
+                record["versions"]["sdk"] = json!("0.0.1-other");
+                std::fs::write(
+                    copy.join("binding.json"),
+                    serde_json::to_vec(&record).unwrap(),
+                )
+                .unwrap();
+            }) as Box<dyn Fn(&std::path::Path)>,
+        ),
+        (
+            "sdk-restored-v2",
+            Box::new(|copy: &std::path::Path| {
+                std::fs::remove_dir_all(copy.join("config")).unwrap();
+            }),
+        ),
+    ] {
+        let old = old_core(true, name).await;
+        let run = old.run;
+        retire(&old).await;
+        edit(&old.rig.copy_of(run).expect("the run's record"));
+        let next = old.rig.next_process(true);
+        next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
+        assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, "Recovery:").await;
+    }
+}
+
+// Given: a record whose saved catalog digest is not a well-formed digest, and a successor of build
+// B whose `read` has another schema
+// When: it continues the chat
+// Then: such a digest identifies no catalog, so nothing proves it differs and the run is refused
+// and not summarized.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_whose_saved_catalog_digest_is_malformed_is_refused() {
+    let old = old_core(true, "sdk-restored-malformed").await;
+    let run = old.run;
+    retire(&old).await;
+    let copy = old.rig.copy_of(run).expect("the run's record");
+    let mut record = binding_of(&copy);
+    record["catalog_digest"] = json!("");
+    std::fs::write(
+        copy.join("binding.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let next = old.rig.next_process(true);
+    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, "Recovery:").await;
+}
+
+// Given: a record of another account, and a successor of build B whose `read` has another schema
+// When: it continues the chat
+// Then: the record is of another run's account, which no summary carries: the run is refused and
+// not summarized.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_beside_a_changed_catalog_is_refused_without_an_activation() {
+    let old = old_core(true, "sdk-restored-account").await;
+    let run = old.run;
+    retire(&old).await;
+    let copy = old.rig.copy_of(run).expect("the run's record");
+    let mut record = binding_of(&copy);
+    record["account"] = json!("another-account");
+    std::fs::write(
+        copy.join("binding.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let next = old.rig.next_process(true);
+    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, "Recovery:").await;
 }
 
 // Given: a chat of build A whose next turn reached the upstream unanswered when the previous core
