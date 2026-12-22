@@ -493,7 +493,7 @@ are tighter; the results did not change.
 
 | # | Result |
 |---|---|
-| (a)–(c) | A thread lists the store as fast as it can while the CLI writes (5,500 to 27,000 listings a run), so entries that come and go are seen. Seen: `.credentials.json`, `.credentials.json.tmp.<8 hex>`, `.storage-write.lock` and, in refresh runs, `.oauth_refresh.lock`, `.oauth_refresh.lock.owner`, `.oauth_refresh.lock.owner.tmp.<8 hex>`: exactly the six shapes the host accepts on Linux (`auth_store.rs`), none only darwin uses. The test fails on any other name. Listing is a sample: an entry shorter-lived than one listing could be missed. |
+| (a)–(c) | A thread lists the store as fast as it can while the CLI writes (5,500 to 27,000 listings a run locally, 17,000 to 92,000 on the CI runner), so entries that come and go are seen. Seen: `.credentials.json`, `.credentials.json.tmp.<8 hex>`, `.storage-write.lock` and, in refresh runs, `.oauth_refresh.lock`, `.oauth_refresh.lock.owner`, `.oauth_refresh.lock.owner.tmp.<8 hex>`: exactly the six shapes the host accepts on Linux (`auth_store.rs`), none only darwin uses. The test fails on any other name. Listing is a sample: an entry shorter-lived than one listing could be missed. |
 | (c) | `refreshToken` is the JSON string `""` exactly (a missing or non-string value fails). |
 | (d) | Three outcomes told apart: under the profile, `sandbox-exec` reports `execvp() of '/usr/bin/security' failed: Operation not permitted` (`security` never runs); the variant runs `security`, which exits 44 ("item could not be found"); the variant plus `(allow mach-lookup)` reads the item, so the Mach rule alone keeps it closed. |
 | (e) | Two sessions on the same store, each: no refresh request, two 401 answers from the service stand-in for the expired access token (counted by the stand-in), turn failed, file unchanged. |
@@ -525,5 +525,11 @@ EVORCH_CLAUDE_CODE_DARWIN_CLI=<path to the pinned darwin claude> \
 
 Without the variable, or with another binary, the tests fail rather than skip. Since step 3 the
 `macos-seatbelt` CI job builds `.#claude-agent-sdk-bridge` on aarch64-darwin and runs the gate with
-the bundle's CLI. **Pin bump:** rerun this gate on the new darwin
+the bundle's CLI.
+
+**CI time (ADR 0053 owner decision 5), measured on the step-3 PR (run 51076330330, all jobs
+started together).** `macos-seatbelt` ended 10m15s after the run's first job started; the new
+steps took 3m26s of it (Nix 37 s, bundle build 60 s, manifest unit tests with their compile 92 s,
+storage gate 17 s). The last Linux job, `tests (runtime 3/5)`, ended at 36m02s. The macOS job stays
+well inside the Linux critical path. **Pin bump:** rerun this gate on the new darwin
 binary before the pin gets a darwin entry (D1).
