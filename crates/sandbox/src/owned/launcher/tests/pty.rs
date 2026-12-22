@@ -203,7 +203,7 @@ fn a_pty_launch_that_fails_before_running_runs_nothing() {
 
 // Given: an acknowledged PTY launch whose target and a descendant run / When: the owner's end of the
 // control channel closes (the owner died), while the target runs or after its status / Then: the
-// launcher kills its whole group.
+// launcher kills the rest of its group and exits once it is alone in it.
 #[test]
 fn owner_loss_kills_a_pty_group_before_and_after_the_status() {
     let (mut child, pending, master) = start_pty("tail -f /dev/null & echo $!; wait", Fault::None);
@@ -211,8 +211,8 @@ fn owner_loss_kills_a_pty_group_before_and_after_the_status() {
     let descendant: i32 = first_pty_line(&*master).parse().unwrap();
     assert!(control.poll().is_none());
     drop(control);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    wait_until_gone(&[descendant]);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!running(descendant), "the descendant outlived the launcher");
 
     let (mut child, pending, master) =
         start_pty("tail -f /dev/null & echo $!; exit 4", Fault::None);
@@ -228,8 +228,8 @@ fn owner_loss_kills_a_pty_group_before_and_after_the_status() {
     );
     assert!(alive(descendant));
     drop(control);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    wait_until_gone(&[descendant]);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!running(descendant), "the descendant outlived the launcher");
 }
 
 // Given: a registered PTY job whose launcher is killed alone / When: the owner waits / Then: the

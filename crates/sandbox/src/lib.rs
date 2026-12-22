@@ -14,6 +14,7 @@ pub mod error;
 pub mod exec;
 #[cfg(test)]
 mod fake_bwrap;
+pub mod group;
 #[cfg(unix)]
 pub mod inference;
 #[cfg(feature = "keychain")]

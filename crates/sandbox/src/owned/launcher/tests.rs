@@ -236,20 +236,42 @@ fn a_registration_failure_runs_nothing() {
 }
 
 // Given: an acknowledged launch whose target and a descendant are running / When: the owner's end
-// of the control channel closes (the owner died) / Then: the launcher kills its whole group.
+// of the control channel closes (the owner died) / Then: the launcher kills the rest of its group
+// and exits on its own only once nothing else is in it (ADR 0053 D4): when it is reaped, the
+// descendant is already gone.
 #[test]
 fn owner_loss_while_the_target_runs_kills_the_group() {
     let (mut child, control) = acknowledged("tail -f /dev/null & echo $!; wait");
     let descendant: i32 = first_line(&mut child).parse().unwrap();
     assert!(control.poll().is_none());
     drop(control);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    wait_until_gone(&[descendant]);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!running(descendant), "the descendant outlived the launcher");
+}
+
+// Given: an acknowledged launch whose target and descendant ignore SIGTERM, recorded for a restart
+//        check / When: the owner's end closes / Then: until the launcher exits a restart check
+//        finds it running, and once it has exited and is reaped the group is judged gone with no
+//        member left, although nothing but the launcher signalled it.
+#[test]
+fn owner_loss_leaves_a_group_that_a_restart_check_confirms_gone() {
+    use crate::group::{Recorded, judge_now, record_now};
+    let (mut child, control) = acknowledged(
+        "trap '' TERM; sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $!; wait",
+    );
+    let descendant: i32 = first_line(&mut child).parse().unwrap();
+    let record = record_now(child.id()).unwrap();
+    assert_eq!(judge_now(record), Recorded::LeaderRunning);
+    drop(control);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!running(descendant), "the descendant outlived the launcher");
+    assert_eq!(judge_now(record), Recorded::Gone);
 }
 
 // Given: an acknowledged launch whose target exited and left a descendant in the group / When: the
 // owner received the status and then its end closes before it killed the group (owner death
-// between steps 5 and 6) / Then: the launcher, still holding the group, kills it.
+// between steps 5 and 6) / Then: the launcher, still holding the group, kills what is left and
+// exits once it is alone.
 #[test]
 fn owner_loss_after_the_status_kills_what_is_left() {
     let (mut child, control) = acknowledged("tail -f /dev/null & echo $!; exit 3");
@@ -264,8 +286,8 @@ fn owner_loss_after_the_status_kills_what_is_left() {
     );
     assert!(alive(descendant));
     drop(control);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    wait_until_gone(&[descendant]);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!running(descendant), "the descendant outlived the launcher");
 }
 
 // Given: an acknowledged launch / When: the launcher is killed while the target runs / Then: the

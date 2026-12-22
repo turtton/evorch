@@ -4,6 +4,7 @@
 //! configuration reaches it: either the offline loopback mock, or a dedicated profile's
 //! credential store with the official destinations (and no way to name another).
 
+mod alive;
 mod auth;
 mod auth_store;
 mod auxiliary;
