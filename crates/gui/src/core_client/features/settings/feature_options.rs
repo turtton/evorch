@@ -13,6 +13,7 @@ use crate::theme::{
     text::h3,
     widgets::{badge, copy_id_button, icon_button, info_mark, surface_frame, switch},
 };
+use workbench_protocol::handshake::ToolSandbox;
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
     IdleCompactionPatch, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
@@ -260,6 +261,33 @@ impl Draft {
 pub(in crate::core_client) struct EscalationView {
     pub running: Option<SandboxEscalationFeature>,
     pub status: String,
+    pub tool_sandbox: Option<ToolSandbox>,
+}
+
+/// Where the user documentation describes the macOS sandbox and its gaps.
+const MACOS_SANDBOX_DOC: &str = "https://github.com/turtton/evorch/blob/main/docs/config/evorch-core.md#the-macos-sandbox-seatbelt";
+
+/// The macOS sandbox is an explicitly weaker guarantee level, so wherever the
+/// sandbox or its escalation is shown it is named as such (ADR 0052).
+pub(in crate::core_client) fn sandbox_level_note(
+    ui: &mut egui::Ui,
+    tool_sandbox: Option<ToolSandbox>,
+) {
+    if tool_sandbox != Some(ToolSandbox::Seatbelt) {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            palette().WARNING_FG,
+            "macOS sandbox (Seatbelt), weaker than the Linux sandbox.",
+        );
+        if ui.link("What it does not cover").clicked() {
+            crate::panes::web_link::open_web_url(
+                ui.ctx(),
+                egui::OpenUrl::new_tab(MACOS_SANDBOX_DOC),
+            );
+        }
+    });
 }
 
 /// The Features settings shared by the modal and the global shield.
@@ -381,6 +409,7 @@ impl SettingsFeature {
                 ""
             }
             .to_owned(),
+            tool_sandbox: None,
         }
     }
 
@@ -487,7 +516,7 @@ impl SettingsFeature {
             return;
         }
         let busy = self.features.saving.is_some();
-        let action = draw_modal(egui_ctx, &mut self.features, busy);
+        let action = draw_modal(egui_ctx, &mut self.features, busy, ctx.cache().tool_sandbox);
         match action {
             Some(Action::Close) => {
                 if self.features.confirm_close {
@@ -805,7 +834,12 @@ pub(in crate::core_client) fn review_choices(
     changed
 }
 
-fn sandbox_review_card(ui: &mut egui::Ui, options: &mut FeatureOptions, editable: bool) {
+fn sandbox_review_card(
+    ui: &mut egui::Ui,
+    options: &mut FeatureOptions,
+    editable: bool,
+    tool_sandbox: Option<ToolSandbox>,
+) {
     let Some(draft) = &mut options.draft else {
         return;
     };
@@ -821,6 +855,7 @@ fn sandbox_review_card(ui: &mut egui::Ui, options: &mut FeatureOptions, editable
         None,
         editable,
         |ui| {
+            sandbox_level_note(ui, tool_sandbox);
             review_choices(ui, escalation);
         },
     );
@@ -1294,6 +1329,7 @@ fn draw_modal(
     egui_ctx: &egui::Context,
     options: &mut FeatureOptions,
     busy: bool,
+    tool_sandbox: Option<ToolSandbox>,
 ) -> Option<Action> {
     let mut action = None;
     let window = egui_ctx.viewport_rect().size();
@@ -1320,7 +1356,7 @@ fn draw_modal(
             ui.painter().hline(frame.x_range(), header.max.y, line);
             ui.painter().hline(frame.x_range(), footer.min.y, line);
             draw_header(ui, header, busy, &mut action);
-            draw_body(ui, body, options, busy, &mut action);
+            draw_body(ui, body, options, busy, &mut action, tool_sandbox);
             draw_footer(ui, footer, options, busy, &mut action);
         });
     if !busy && modal.should_close() && action.is_none() {
@@ -1359,6 +1395,7 @@ fn draw_body(
     options: &mut FeatureOptions,
     busy: bool,
     action: &mut Option<Action>,
+    tool_sandbox: Option<ToolSandbox>,
 ) {
     let mut body = region(
         ui,
@@ -1389,7 +1426,7 @@ fn draw_body(
                     *action = Some(Action::Restart);
                 }
                 let pending = |section| view.restart_pending.contains(&section);
-                sandbox_review_card(ui, options, !busy);
+                sandbox_review_card(ui, options, !busy, tool_sandbox);
                 pull_request_card(ui, options, pending(FeatureSection::PullRequests), !busy);
                 web_tools_card(ui, options, pending(FeatureSection::AgentWebTools), !busy);
                 browser_card(ui, options, true, !busy);

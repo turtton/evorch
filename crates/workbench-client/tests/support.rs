@@ -32,6 +32,7 @@ pub fn config() -> ClientConfig {
 
 pub fn status() -> CoreStatus {
     CoreStatus {
+        tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
         state: CoreState::Ready,
         retention_reasons: vec![],
         running: ActivityCounts::default(),

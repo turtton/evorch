@@ -28,6 +28,8 @@ pub struct RunGeneration(uuid::Uuid);
 
 #[derive(Default, Clone)]
 pub struct Cache {
+    /// The core's tool sandbox backend, from its status (ADR 0052).
+    pub tool_sandbox: Option<workbench_protocol::handshake::ToolSandbox>,
     pub projects: BTreeMap<String, ProjectSummary>,
     pub threads: BTreeMap<String, ThreadSummary>,
     /// The compact list's ordering key, independent of streamed content or the event cursor.
@@ -215,7 +217,7 @@ impl Cache {
 
     pub fn snapshot(&mut self, item: SnapshotItem) {
         match item {
-            SnapshotItem::CoreStatus(_) => (),
+            SnapshotItem::CoreStatus(status) => self.tool_sandbox = Some(status.tool_sandbox),
             SnapshotItem::ToolActivity(tool) => self.live_tools.start_from_snapshot(tool),
             SnapshotItem::Compaction(compaction) => self.observe_compaction(compaction, true),
             SnapshotItem::ShellJob(job) => self.observe_shell_job(job),
@@ -344,7 +346,9 @@ impl Cache {
         };
         deliver(&envelope.event, context_only);
         match envelope.event {
-            UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { .. }) => (),
+            UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { status }) => {
+                self.tool_sandbox = Some(status.tool_sandbox);
+            }
             UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
                 self.put_thread(thread);
             }

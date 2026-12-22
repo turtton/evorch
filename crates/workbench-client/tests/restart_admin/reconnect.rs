@@ -32,6 +32,7 @@ fn status(phase: RestartPhase, epoch: u64) -> RestartManagementStatus {
 
 fn core(state: CoreState) -> CoreStatus {
     CoreStatus {
+        tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
         state,
         retention_reasons: vec![],
         running: ActivityCounts::default(),

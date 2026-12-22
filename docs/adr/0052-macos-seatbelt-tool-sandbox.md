@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-20). Steps 1 to 7, 8a and 8b-1 are implemented; production on macOS turns on with
-step 8b-2. It follows up
+Accepted (2026-12-20). Steps 1 to 8 are implemented; production on macOS is on since step 8b-2.
+Steps 9 (network variant), 10 (`run_js`) and 11 (Claude Agent SDK child) are open. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
@@ -405,7 +405,38 @@ As built (step 8b-1):
   documented: the private directory holds the earlier wraps' links and may hold what commands wrote,
   and the host does not replace a directory a sandboxed command can write. A new scratch takes the
   link; the shared HOME case checks both. Noted, not changed: a cache directory that is itself a link
-  is reached only through its target with Seatbelt.
+  is reached only through its target with Seatbelt (corrected in step 8b-2: bubblewrap does the same).
+
+As built (step 8b-2):
+
+- **Production on.** `sandbox::platform::detect` and `detect_owned` return `SeatbeltSandbox` on
+  macOS; `sandbox::platform::backend()` names the backend and `description()` says `seatbelt
+  (reduced guarantees)`. Other platforms still fail closed. A closed fence still starts nothing.
+- **Core status.** `CoreStatus` has `tool_sandbox` (`bubblewrap`, `seatbelt` or `unavailable`,
+  protocol version 64), filled from `sandbox::platform::backend()` in the hello status and the
+  status queries. The GUI keeps it in the cache and, for Seatbelt, shows "macOS sandbox (Seatbelt),
+  weaker than the Linux sandbox." with a link to the user documentation in the sandbox review card,
+  its modal and the escalation dialog.
+- **Production-path suites** on the harness: `composition_root.rs` (the wrapped program is
+  bubblewrap or `sandbox-exec`), `production_sandbox.rs`, and the sandboxed cases of
+  `allowed_directories.rs` and `thread_read_dirs.rs` (read-only errors come from the contract table).
+  The macOS job runs them; `withdrawing_a_system_directory_changes_nothing_workers_are_told_or_read`
+  stays ignored on Apple systems (`/etc` is a link). The listing cases of `production_sandbox.rs`
+  had never run in CI and used the process directory instead of the workspace; they now give the
+  executor the workspace, as production does.
+- **Linux CI runs the shared suites.** They were ignored and no job ran them. The support group runs
+  the sandbox crate's shared suites (flake bubblewrap) and the first runtime shard runs the runtime
+  and tools suites (apt bubblewrap), one step each; no job was added.
+- **Folded in from the step 8b-1 review.** A tool cache that is itself a link is skipped by
+  bubblewrap too, so the shared HOME case now expects the same on both backends: the cache is reached
+  through the allowed directory it points to, with its access and thread restriction, and the
+  alias reaches nothing. The scratch case checks that a second sandbox sees neither `$TMPDIR` nor
+  `/tmp` of the first. The cases that re-run themselves in a child (`credentials_are_isolated`, the
+  HOME fixtures, the escalation and runtime cases) fail unless exactly one child test ran.
+- **Found while moving.** A HOME mirror whose place an earlier wrap of the same sandbox filled with a
+  directory fails closed on Seatbelt, as the explicit `~/.cargo` case does: declaring `~/a` after
+  `~/a/b` (whose parent `~/a` the first wrap created in the private HOME) makes later wraps fail
+  until a new scratch. Documented, not changed: it fails closed, and a new thread works.
 
 ### Loopback (owner decision)
 

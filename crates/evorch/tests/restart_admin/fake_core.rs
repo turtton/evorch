@@ -524,6 +524,7 @@ fn hello(shared: &Shared) -> ServerHello {
         instance_epoch: InstanceEpoch(shared.epoch),
         limits: WireLimits::default(),
         status: CoreStatus {
+            tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
             state: CoreState::Ready,
             retention_reasons: vec![],
             running: ActivityCounts::default(),
@@ -862,6 +863,7 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
         },
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::GetCoreStatus)) => {
             Reaction::Reply(lifecycle_reply(LifecycleReply::CoreStatus(CoreStatus {
+                tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
                 state: CoreState::Ready,
                 retention_reasons: vec![],
                 running: state.running,

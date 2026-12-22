@@ -48,6 +48,7 @@ fn all(after: Option<EventCursor>) -> Subscribe {
 fn event(n: u32) -> UiEvent {
     UiEvent::Lifecycle(WireLifecycleEvent::CoreStatusChanged {
         status: workbench_protocol::handshake::CoreStatus {
+            tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
             state: workbench_protocol::handshake::CoreState::Ready,
             retention_reasons: vec![],
             running: workbench_protocol::handshake::ActivityCounts {

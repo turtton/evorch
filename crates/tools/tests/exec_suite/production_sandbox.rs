@@ -1,35 +1,32 @@
 //! production 用 composition root（`with_production_sandbox`）経由で構築した
 //! 実行器の e2e テスト。
 //!
-//! bwrap が実際に隔離を提供することを前提とするため、テストは
-//! `#[ignore = "bwrap 実行環境が必要"]` で実環境でのみ実行される。
+//! プラットフォームのサンドボックス (Linux は bubblewrap、macOS は Seatbelt) が実際に
+//! 隔離を提供することを前提とするため、テストは ignore され、CI が `--run-ignored` で実行する。
 
 use std::sync::Arc;
 
 use event_bus::EventBus;
-use sandbox::{BwrapSandbox, CommandSpec, Sandbox, SandboxConfig, SandboxError, WrappedCommand};
+use sandbox::{CommandSpec, Sandbox, SandboxConfig, SandboxError, WrappedCommand};
 use tools::{ToolExecutionContext, ToolExecutor};
 
-fn workspace_dir() -> tempfile::TempDir {
-    // bwrap は /tmp を tmpfs として扱うため、一時領域はサンドボックスから
-    // 見える作業ツリー内に作る。plain な tempdir() では隔離内から見えない。
-    tempfile::Builder::new()
-        .prefix("tools-production-")
-        .tempdir_in(std::env::current_dir().expect("作業ディレクトリを取得できるはずです"))
-        .expect("作業ツリー内に一時領域を作成できるはずです")
+use crate::platform::{self, CONTRACT, Workspace};
+
+fn workspace_dir() -> Workspace {
+    Workspace::new()
 }
 
-// Given: production 用 composition root で構築した実行器と一時ワークスペース / When: 承認なしで shell の pwd を実行 / Then: bwrap 内で正常終了し cwd が作業パスになる
+// Given: production 用 composition root で構築した実行器と一時ワークスペース / When: 承認なしで shell の pwd を実行 / Then: サンドボックス内で正常終了し cwd が作業パスになる
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
-async fn production_executor_runs_shell_inside_bwrap() {
+#[ignore = "needs the platform sandbox backend"]
+async fn production_executor_runs_shell_inside_the_platform_sandbox() {
     let workspace = workspace_dir();
     let bus = Arc::new(EventBus::new(16));
     let executor = ToolExecutor::with_production_sandbox(
         Arc::clone(&bus),
         SandboxConfig::new(workspace.path().to_path_buf()),
     )
-    .expect("bwrap 実行環境が必要です");
+    .expect("プラットフォームのサンドボックスが必要です");
 
     let result = executor
         .execute(
@@ -60,7 +57,7 @@ async fn production_executor_runs_shell_inside_bwrap() {
 }
 
 struct ShellBoundarySandbox {
-    inner: BwrapSandbox,
+    inner: Arc<dyn Sandbox>,
     command: &'static str,
 }
 
@@ -79,17 +76,19 @@ impl Sandbox for ShellBoundarySandbox {
 }
 
 async fn assert_shell_listing(command: &'static str) {
-    // Given: standard tool registration and a real bwrap workspace with a hidden file.
+    // Given: standard tool registration and a real sandboxed workspace with a hidden file.
     let workspace = workspace_dir();
     std::fs::write(workspace.path().join(".shell-listing-marker"), "marker")
         .expect("create listing fixture");
     let sandbox = ShellBoundarySandbox {
-        inner: BwrapSandbox::detect(SandboxConfig::new(workspace.path().to_path_buf()))
-            .expect("bwrap execution environment required"),
+        inner: platform::detect_at(workspace.path()),
         command,
     };
-    let executor =
-        ToolExecutor::with_standard_tools(Arc::new(EventBus::new(16)), Arc::new(sandbox));
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(16)),
+        Arc::new(sandbox),
+        Some(workspace.path().to_path_buf()),
+    );
 
     // When: the reported command is dispatched by name through the standard executor.
     let result = executor
@@ -107,7 +106,7 @@ async fn assert_shell_listing(command: &'static str) {
         .await
         .expect("shell returns an execution result");
 
-    // Then: ls receives its flags, and shell operators are evaluated inside bwrap.
+    // Then: ls receives its flags, and shell operators are evaluated inside the sandbox.
     assert!(!result.is_error, "{command}: {}", result.content);
     assert!(result.content.starts_with("exit_code: 0\n"));
     assert!(result.content.contains(".shell-listing-marker"));
@@ -121,23 +120,21 @@ async fn assert_shell_listing(command: &'static str) {
 }
 
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
+#[ignore = "needs the platform sandbox backend"]
 async fn shell_runs_pwd_and_listing_when_command_contains_and_operator() {
     assert_shell_listing("pwd && ls -la").await;
 }
 
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
+#[ignore = "needs the platform sandbox backend"]
 async fn shell_runs_listing_when_command_contains_arguments() {
     assert_shell_listing("ls -la").await;
 }
 
 #[tokio::test]
-#[ignore = "bwrap 実行環境が必要"]
+#[ignore = "needs the platform sandbox backend"]
 async fn output_artifact_and_scratch_survive_between_calls() {
-    let workspace =
-        tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
-            .unwrap();
+    let workspace = workspace_dir();
     let executor = ToolExecutor::with_production_sandbox(
         Arc::new(EventBus::new(32)),
         SandboxConfig::new(workspace.path().to_path_buf()),
@@ -150,19 +147,25 @@ async fn output_artifact_and_scratch_survive_between_calls() {
         ..Default::default()
     };
     let result = executor.execute(&ctx, "shell", "produce", serde_json::json!({
-        "command": "printf saved > /tmp/run-artifact; i=0; while [ $i -lt 400 ]; do printf 'line %s\\n' \"$i\"; i=$((i+1)); done", "cwd":"."
+        "command": "printf saved > \"$TMPDIR/run-artifact\"; i=0; while [ $i -lt 400 ]; do printf 'line %s\\n' \"$i\"; i=$((i+1)); done", "cwd":"."
     })).await.unwrap();
     assert!(!result.is_error, "{}", result.content);
     let path = result.detail.as_ref().unwrap()["output_artifact"]["path"]
         .as_str()
         .unwrap();
+    // bubblewrap also mounts the scratch at `/tmp`; Seatbelt has no private `/tmp`.
+    let retained = if CONTRACT.scratch_at_tmp {
+        "/tmp/run-artifact"
+    } else {
+        "\"$TMPDIR/run-artifact\""
+    };
     let read_back = executor
         .execute(
             &ctx,
             "shell",
             "consume",
             serde_json::json!({
-                "command": format!("cat /tmp/run-artifact; head -n 1 '{path}'"), "cwd":"."
+                "command": format!("cat {retained}; head -n 1 '{path}'"), "cwd":"."
             }),
         )
         .await

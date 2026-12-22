@@ -726,6 +726,21 @@ jobs:
           "$bwrap_dir/bwrap" --help | grep -q -- '--ro-bind-fd'
           PATH="$bwrap_dir:$PATH" scripts/guard-cargo.sh run -p sandbox --test bwrap_pinned_sources --locked --no-tests fail
           PATH="$bwrap_dir:$PATH" scripts/guard-cargo.sh run -p sandbox --lib --locked --no-tests fail bwrap::race_tests
+      # The shared real-process suites (ADR 0052) against bubblewrap; the macOS job runs them against
+      # Seatbelt. The sandbox suites run here, beside the bubblewrap above; the runtime and tools
+      # suites run in the first runtime shard, which has bubblewrap and has built those crates.
+      - name: Shared sandbox suites against bubblewrap (sandbox)
+        if: matrix.group == 'support'
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: |
+          bwrap_dir="$(nix build --inputs-from . nixpkgs#bubblewrap --no-link --print-out-paths)/bin"
+          PATH="$bwrap_dir:$PATH" scripts/guard-cargo.sh run -p sandbox --test shared_sandbox --test session --test composition_root --locked --run-ignored only -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | binary(=composition_root)' --success-output immediate --no-tests fail
+      - name: Shared sandbox suites against bubblewrap (runtime and tools)
+        if: matrix.group == 'runtime' && matrix.shard == 1
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: scripts/guard-cargo.sh run -p runtime -p tools --test shell_escalation_sandboxed --test allowed_directories --test thread_read_dirs --test exec_suite --locked --run-ignored only -E 'binary(=shell_escalation_sandboxed) | binary(=allowed_directories) | binary(=thread_read_dirs) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/)))' --success-output immediate --no-tests fail
       - name: Remaining tests
         env:
           CARGO_TARGET_DIR: target/ci-shared
@@ -1521,10 +1536,11 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox -p tools -p runtime
-          --test shared_sandbox --test session --test exec_suite
+          --test shared_sandbox --test session --test composition_root --test exec_suite
           --test shell_escalation_sandboxed --test browser_upload_sandboxed
+          --test allowed_directories --test thread_read_dirs
           --run-ignored only
-          -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | (binary(=exec_suite) & test(/^two_layer::/)) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed)'
+          -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | binary(=composition_root) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/))) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed) | binary(=allowed_directories) | (binary(=thread_read_dirs) & not test(/^withdrawing_a_system_directory/))'
           --success-output immediate --no-tests fail
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):

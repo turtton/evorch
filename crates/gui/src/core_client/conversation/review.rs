@@ -301,6 +301,10 @@ pub(super) fn dialog(
             ui.set_max_width(420.0);
             ui.label(h3("Sandbox review"));
             ui.add_space(SP_1);
+            crate::core_client::features::settings::sandbox_level_note(
+                ui,
+                io.escalation.tool_sandbox,
+            );
             let (state, hint) = match now.source {
                 Source::Global => (
                     "This thread follows the global setting.",

@@ -35,6 +35,7 @@ fn hello(epoch: u64) -> ServerHello {
         instance_epoch: InstanceEpoch(epoch),
         limits: WireLimits::default(),
         status: CoreStatus {
+            tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
             state: CoreState::Ready,
             retention_reasons: vec![],
             running: ActivityCounts::default(),

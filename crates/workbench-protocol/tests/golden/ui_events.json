@@ -235,7 +235,8 @@
             "turns": 1,
             "waiting_lanes": 0
           },
-          "state": "ready"
+          "state": "ready",
+          "tool_sandbox": "unavailable"
         }
       },
       "type": "core_status_changed"

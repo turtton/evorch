@@ -64,6 +64,7 @@ pub fn cursor(epoch: u64, sequence: u64) -> EventCursor {
 
 pub fn status() -> CoreStatus {
     CoreStatus {
+        tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
         state: CoreState::Ready,
         retention_reasons: vec![
             RetentionReason::ActiveTurn,

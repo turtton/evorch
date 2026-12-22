@@ -8,8 +8,8 @@ fn fixture_home(name: &str) -> Option<PathBuf> {
         // Only the child receives a fixture HOME. Parallel tests never change
         // the process environment, and no test mounts the user's real HOME.
         let home = tempdir().unwrap();
-        success(
-            Command::new(std::env::current_exe().unwrap())
+        platform::assert_one_test_passed(
+            &Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--ignored",
                     "--exact",
@@ -214,51 +214,54 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         "rustup\n"
     );
 
-    // A symlinked cache keeps Cargo's different alias, with the same access
-    // and thread restriction as the canonical HOME mirror and original path.
-    // Seatbelt reaches such a cache only through its canonical path; the alias
-    // fails closed, a gap of a non-default layout recorded in ADR 0052.
-    if !CONTRACT.home_links {
-        let linked = home.join("shared/index");
-        let linked_locked = linked.join("deep/locked");
-        fs::create_dir_all(&linked_locked).unwrap();
-        std::os::unix::fs::symlink(&linked, home.join(".cargo/registry/index")).unwrap();
+    // A tool cache that is itself a link is not projected by either backend: the
+    // cache is reached through the allowed directory it points to, with that
+    // directory's access and thread restriction, and the link's alias reaches
+    // nothing (ADR 0052).
+    let linked = home.join("shared/index");
+    let linked_locked = linked.join("deep/locked");
+    fs::create_dir_all(&linked_locked).unwrap();
+    std::os::unix::fs::symlink(&linked, home.join(".cargo/registry/index")).unwrap();
+    for allowed in [linked.clone(), home.join("shared"), linked.join("deep")] {
+        paths.set(vec![allowed.clone()]);
+        // Seatbelt refuses a HOME mirror where an earlier wrap of the same
+        // sandbox created a directory (ADR 0052), so each declaration gets a
+        // fresh scratch.
+        let linked_scratch = tempdir().unwrap();
         let linked_sandbox = platform::detect(SandboxConfig::from_boundary(
             boundary()
                 .with_allowed(paths.clone(), PathAccess::ReadWrite)
-                .with_thread_read_directory(ThreadReadDirectory::capture(&linked_locked).unwrap()),
+                .with_thread_read_directory(ThreadReadDirectory::capture(&linked_locked).unwrap())
+                .with_scratch(linked_scratch.path()),
         ));
-        for allowed in [linked.clone(), home.join("shared"), linked.join("deep")] {
-            paths.set(vec![allowed.clone()]);
-            success(sh(
+        success(sh(
+            linked_sandbox.as_ref(),
+            r#"set -eu
+            echo canonical > "$HOME/shared/index/deep/sentinel"
+            test "$(cat "$HOME/shared/index/deep/sentinel")" = canonical
+            ! cat "$CARGO_HOME/registry/index/deep/sentinel" 2>/dev/null
+            echo cache > "$CARGO_HOME/registry/index/deep/sentinel" 2>/dev/null || true
+            test "$(cat "$HOME/shared/index/deep/sentinel")" = canonical
+        "#,
+        ));
+        assert_eq!(
+            fs::read_to_string(linked.join("deep/sentinel")).unwrap(),
+            "canonical\n"
+        );
+        assert!(
+            !sh(
                 linked_sandbox.as_ref(),
-                r#"set -eu
-                echo canonical > "$HOME/shared/index/deep/sentinel"
-                test "$(cat "$CARGO_HOME/registry/index/deep/sentinel")" = canonical
-                echo cache > "$CARGO_HOME/registry/index/deep/sentinel"
-                test "$(cat "$HOME/shared/index/deep/sentinel")" = cache
-            "#,
-            ));
-            for alias in ["$HOME/shared/index", "$CARGO_HOME/registry/index"] {
-                assert!(
-                    !sh(
-                        linked_sandbox.as_ref(),
-                        &format!("echo forbidden > \"{alias}/deep/locked/x\"")
-                    )
-                    .status
-                    .success()
-                );
-            }
-            if allowed == linked.join("deep") {
-                assert!(
-                    !sh(
-                        linked_sandbox.as_ref(),
-                        r#"echo forbidden > "$CARGO_HOME/registry/index/sibling""#
-                    )
-                    .status
-                    .success()
-                );
-            }
+                r#"echo forbidden > "$HOME/shared/index/deep/locked/x""#
+            )
+            .status
+            .success()
+        );
+        if allowed == linked.join("deep") {
+            sh(
+                linked_sandbox.as_ref(),
+                r#"echo forbidden > "$HOME/shared/index/sibling""#,
+            );
+            assert!(!linked.join("sibling").exists());
         }
     }
 

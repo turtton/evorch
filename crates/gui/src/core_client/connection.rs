@@ -3570,6 +3570,7 @@ pub(super) mod tests {
             instance_epoch: workbench_protocol::wire::InstanceEpoch(epoch),
             limits,
             status: CoreStatus {
+                tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
                 state: CoreState::Ready,
                 retention_reasons: vec![],
                 running: ActivityCounts::default(),

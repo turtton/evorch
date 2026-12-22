@@ -2,8 +2,10 @@
 //! boundary, with the run's role deciding their access (ADR 0032).
 mod support;
 
+#[path = "../../sandbox/shared-test-support/platform.rs"]
+mod platform;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use agents::Role;
@@ -12,7 +14,7 @@ use event_bus::{AgentRunPhase, EventBus};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig};
-use sandbox::{BwrapSandbox, DirectSandbox, PathAccess, SandboxConfig};
+use sandbox::{DirectSandbox, PathAccess};
 use serde_json::json;
 use support::{ScriptedModel, git, init_git_repo, recording_factory, text_response, tool_response};
 use tokio::sync::Notify;
@@ -249,42 +251,9 @@ async fn orchestrator_is_told_that_a_delegated_worker_can_write() {
     );
 }
 
-fn child(name: &str) -> bool {
-    if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
-        return true;
-    }
-    if Command::new("bwrap").arg("--version").output().is_err() {
-        assert!(
-            std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-            "EVORCH_REQUIRE_BWRAP: bwrap is not installed"
-        );
-        eprintln!("SKIP: bwrap is not installed");
-        return false;
-    }
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", name, "--nocapture", "--include-ignored"])
-        .env("EVORCH_BWRAP_CHILD", "1")
-        .output()
-        .expect("child");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
-}
-
 async fn running_worker_scenario() {
     let dirs = Dirs::new();
-    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
-        assert!(
-            std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-            "EVORCH_REQUIRE_BWRAP: {error}"
-        );
-        eprintln!("SKIP: bwrap unavailable: {error}");
-        return;
-    }
+    platform::detect_at(&dirs.repo);
     let seed = dirs.allowed.join("seed.txt");
     let written = dirs.allowed.join("from-worker.txt");
     let show = format!("cat '{}'", seed.display());
@@ -379,12 +348,15 @@ async fn running_worker_scenario() {
     assert!(denied.contains("outside the sandbox boundary"), "{denied}");
 }
 
-// Given: a running Worker in a bwrap sandbox / When: its project's allowed directory is
+// Given: a running Worker in the platform sandbox / When: its project's allowed directory is
 // declared and later withdrawn / Then: the next shell and file tool calls follow each change
 #[test]
-#[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
-fn running_worker_follows_declared_allowed_directories_in_bwrap() {
-    if child("running_worker_follows_declared_allowed_directories_in_bwrap") {
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
+fn running_worker_follows_declared_allowed_directories_in_the_platform_sandbox() {
+    if platform::in_child(
+        "running_worker_follows_declared_allowed_directories_in_the_platform_sandbox",
+        &[],
+    ) {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(running_worker_scenario());

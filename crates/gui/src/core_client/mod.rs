@@ -2187,10 +2187,11 @@ impl CoreClientScreen {
                 selection: &selection,
             };
             let mut pass = s.features.begin_dock_pass(minimized, view);
-            let escalation = pass
+            let mut escalation = pass
                 .settings()
                 .map(|settings| settings.escalation_view())
                 .unwrap_or_default();
+            escalation.tool_sandbox = s.cache.tool_sandbox;
             let root = shell::selected_root(&pass, &selection);
             let thread = selection.thread.as_ref();
             let current = thread
