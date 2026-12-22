@@ -1196,7 +1196,7 @@ async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state()
     let ledger = SpawnLedger::new();
     let sandbox = InferenceSandbox::detect(
         bundle.ro_paths().to_vec(),
-        Some(bundle.loader().to_path_buf()),
+        bundle.loader().map(Path::to_path_buf),
         config_dir,
         relay.socket_path().to_path_buf(),
         Some(&ledger),

@@ -141,7 +141,7 @@ impl Harness {
         }
         let mut sandbox = InferenceSandbox::detect(
             self.bundle.ro_paths().to_vec(),
-            Some(self.bundle.loader().to_path_buf()),
+            self.bundle.loader().map(std::path::Path::to_path_buf),
             self.config.clone(),
             self.relay.socket_path().to_path_buf(),
             Some(&self.ledger),

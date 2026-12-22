@@ -170,21 +170,53 @@
         # the CLI's own SHA-256 and the SDK entry point's are checked against
         # pin.json, so a changed upstream artifact fails the build. Nothing is
         # installed, downloaded or updated at run time and no `node`/`claude` is
-        # looked up on PATH: bundle.json names absolute store paths. The CLI ELF is
-        # deliberately left unpatched (its hash is the pinned one); it runs through
-        # the store's glibc loader bound by the sandbox launcher.
+        # looked up on PATH: bundle.json names absolute store paths. The CLI is
+        # deliberately left unpatched (its hash is the pinned one). On Linux the ELF
+        # runs through the store's glibc loader bound by the sandbox launcher; on
+        # aarch64-darwin (ADR 0053 D1) the Mach-O keeps Anthropic's signature and
+        # links only system libraries, so there is no loader, and the bundle carries
+        # the `security` stand-in of ADR 0053 D2 alone in its own directory.
+        sdkPin = builtins.fromJSON (builtins.readFile ./sidecars/claude-agent-sdk/pin.json);
+        sdkPlatform = sdkPin.platforms.${system} or null;
+        # Only a `verified` pin is embedded in the products (ADR 0053 D1); a `candidate`
+        # bridge is still a flake output that development and CI build and test.
+        sdkEmbedded = sdkPlatform != null && sdkPlatform.status == "verified";
+        securityStandin = pkgs.stdenv.mkDerivation {
+          pname = "evorch-claude-agent-sdk-security-standin";
+          version = "1";
+          src = ./sidecars/claude-agent-sdk/security-standin;
+          buildPhase = ''
+            $CC -O2 -Wall -Wextra -Werror -o security security.c
+          '';
+          installPhase = ''
+            install -Dm0555 security $out/bin/security
+          '';
+          meta.platforms = [ "aarch64-darwin" ];
+        };
         claudeAgentSdkBridge =
           let
             dir = ./sidecars/claude-agent-sdk;
             lock = builtins.fromJSON (builtins.readFile (dir + "/package-lock.json"));
-            pin = builtins.fromJSON (builtins.readFile (dir + "/pin.json"));
-            platform = pin.platforms.${system};
+            pin = sdkPin;
+            platform = sdkPlatform;
             tarball = name: pkgs.fetchurl {
               url = lock.packages."node_modules/${name}".resolved;
               hash = lock.packages."node_modules/${name}".integrity;
             };
             node = pkgs.nodejs-slim_24;
-            closure = pkgs.closureInfo { rootPaths = [ node pkgs.glibc ]; };
+            closure = pkgs.closureInfo { rootPaths = [ node ] ++ pkgs.lib.optionals isLinux [ pkgs.glibc ]; };
+            # The platform part of bundle.json (schema 2): a loader and library path on Linux,
+            # the stand-in on darwin; the core refuses the other platform's shape.
+            platformArgs =
+              if isLinux then ''
+                --arg loader "${pkgs.glibc}/lib/${platform.loader}" \
+                --arg libraryPath "${pkgs.glibc}/lib" \
+              '' else ''
+                --arg standin "$out/standin/security" \
+              '';
+            platformFields =
+              if isLinux then "loader: $loader, library_path: $libraryPath,"
+              else "security_standin: $standin,";
           in
           pkgs.stdenvNoCC.mkDerivation {
             pname = "evorch-claude-agent-sdk-bridge";
@@ -207,7 +239,8 @@
               ];
             };
             nativeBuildInputs = [ pkgs.jq ];
-            # The CLI must stay byte-identical to the pinned artifact: no RPATH shrinking or patching.
+            # The CLI must stay byte-identical to the pinned artifact: no RPATH shrinking, patching
+            # or re-signing.
             dontFixup = true;
             doCheck = true;
             checkPhase = ''
@@ -231,27 +264,29 @@
               echo "${pin.sdk.sdkMjsSha256}  $sdk/sdk.mjs" | sha256sum -c -
               echo "${platform.cliSha256}  $cli" | sha256sum -c -
               test -x "$cli"
+              ${pkgs.lib.optionalString (!isLinux) ''
+                install -Dm0555 ${securityStandin}/bin/security $out/standin/security
+              ''}
               jq -n \
                 --arg entry "$bridge/bridge.mjs" \
                 --arg node "${node}/bin/node" \
                 --arg nodeVersion "${node.version}" \
                 --arg cli "$cli" \
-                --arg loader "${pkgs.glibc}/lib/${platform.loader}" \
-                --arg libraryPath "${pkgs.glibc}/lib" \
+                ${platformArgs} \
                 --arg bundle "$out" \
                 --arg sdkVersion ${pin.sdk.version} \
                 --arg claudeCodeVersion ${pin.sdk.claudeCodeVersion} \
                 --arg cliSha256 ${platform.cliSha256} \
                 --rawfile closure ${closure}/store-paths \
-                '{schema: 1, entry: $entry, node: $node, node_version: $nodeVersion, cli: $cli,
-                  loader: $loader, library_path: $libraryPath,
+                '{schema: 2, entry: $entry, node: $node, node_version: $nodeVersion, cli: $cli,
+                  ${platformFields}
                   sdk_version: $sdkVersion, claude_code_version: $claudeCodeVersion,
                   cli_sha256: $cliSha256,
                   ro_paths: (($closure | split("\n") | map(select(. != ""))) + [$bundle])}' \
                 > $out/bundle.json
               runHook postInstall
             '';
-            meta.platforms = [ "x86_64-linux" ];
+            meta.platforms = [ "x86_64-linux" "aarch64-darwin" ];
           };
         # scripts/product-artifact.sh seals through scripts/guard-artifact.sh in
         # the same scripts/ directory, and runs it directly, so the two sit in
@@ -568,19 +603,19 @@
         # The bridge of ADR 0048 reaches the shipped core by its store path, compiled in
         # (`providers::provider::claude_agent_sdk::bundled_bundle`): that reference is what keeps
         # the bundle in the closure of `.#default` and `.#evorch-core` and moves it with them. It
-        # is on the two final packages only, so the shared deps build stays cached. Other systems
-        # carry none (the pin has x86_64-linux only).
-        bundledSdkEnv = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        # is on the two final packages only, so the shared deps build stays cached. Only a system
+        # whose pin entry is `verified` carries one (ADR 0053 D1); the others print `none`.
+        bundledSdkEnv = pkgs.lib.optionalAttrs sdkEmbedded {
           EVORCH_BUNDLED_CLAUDE_AGENT_SDK = "${claudeAgentSdkBridge}";
         };
         # What the finished core prints (`--print-claude-agent-sdk-bundle`) is the bundle of this
         # flake, and the core's own ELF names it: a reference that the build dropped (a rewrite of
         # the binary, a changed lookup) fails here, before the closure could lose the bundle.
-        bundledSdkCheck = core: pkgs.lib.optionalString (system == "x86_64-linux") ''
+        bundledSdkCheck = core: pkgs.lib.optionalString sdkEmbedded ''
           test "$(env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS ${core} --print-claude-agent-sdk-bundle)" = "${claudeAgentSdkBridge}"
           test -f "${claudeAgentSdkBridge}/bundle.json"
           grep -aqF "${claudeAgentSdkBridge}" "$out/bin/.evorch-core-wrapped"
-        '' + pkgs.lib.optionalString (system != "x86_64-linux") ''
+        '' + pkgs.lib.optionalString (!sdkEmbedded) ''
           test "$(env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS ${core} --print-claude-agent-sdk-bundle)" = none
         '';
         webUiInstallCheckInputs = [ pkgs.jq ] ++ pkgs.lib.optionals isLinux [ pkgs.curl ];
@@ -1111,19 +1146,21 @@
           # Cargo manifests/config、lockfile、toolchain とビルド設定が同じなら
           # 再利用できる。製品ソース本文の変更だけでは deps を再ビルドしない。
           evorch-deps = cargoArtifacts;
-        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # ADR 0048: the pinned Node + Claude Agent SDK + Claude Code bridge.
+        } // pkgs.lib.optionalAttrs (sdkPlatform != null) {
+          # ADR 0048: the pinned Node + Claude Agent SDK + Claude Code bridge, on every system of
+          # pin.json, `candidate` ones included (ADR 0053 D1).
           claude-agent-sdk-bridge = claudeAgentSdkBridge;
-          # The OCI image of the cluster pod (docs/dev/cluster-pod.md), as an OCI image layout.
-          evorch-pod-image = import ./nix/pod-image.nix {
-            inherit pkgs evorch;
-            bridge = claudeAgentSdkBridge;
-          };
           # Test only: the same bridge behind a loader hook that records the MCP server's
           # `tools/list` replies (sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix).
           claude-agent-sdk-bridge-mcp-observed = import ./sidecars/claude-agent-sdk/test/mcp-observed-bundle.nix {
             inherit pkgs;
             original = claudeAgentSdkBridge;
+          };
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # The OCI image of the cluster pod (docs/dev/cluster-pod.md), as an OCI image layout.
+          evorch-pod-image = import ./nix/pod-image.nix {
+            inherit pkgs evorch;
+            bridge = claudeAgentSdkBridge;
           };
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # CI only: the attic client for the push step (see atticClient).
