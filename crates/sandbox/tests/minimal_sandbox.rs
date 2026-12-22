@@ -245,10 +245,7 @@ mod seatbelt {
                 program: sandbox.executable().to_string_lossy().into_owned(),
                 args: vec![
                     "-c".into(),
-                    format!(
-                        "[ -r '{script}' ] && echo READABLE; exec '{script}'",
-                        script = script.display()
-                    ),
+                    "[ -r \"$TMPDIR/script\" ] && echo READABLE; exec \"$TMPDIR/script\"".into(),
                 ],
                 cwd: None,
                 extra_env: Vec::new(),
