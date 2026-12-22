@@ -933,7 +933,7 @@ unavailable until step 8.
     enforced instead. The `minimal_sandbox.rs` scenarios run on macOS. As built, see
     [The `run_js` worker](#the-run_js-worker) and owner decision 6.
 11. **Later:** the Claude Agent SDK child, as a separate design under ADR 0048 once the bridge is
-    packaged for Darwin. It needs more than a relay socket rule: the runtime closure, isolated
+    packaged for Darwin; proposed in [ADR 0053](0053-claude-agent-sdk-child-on-macos.md). It needs more than a relay socket rule: the runtime closure, isolated
     transcript and authentication storage, and the ADR 0048 proof that direct connections fail.
     **Moved out of this ADR (owner decision, 2026-12-22).** The Claude Agent SDK child on macOS is a
     separate ADR that extends ADR 0048, not a step of this one. What was found when step 11 came up,
