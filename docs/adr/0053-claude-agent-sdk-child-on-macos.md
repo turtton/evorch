@@ -450,8 +450,10 @@ not relied on.
   pin is not fetched or built again); (2) narrow the path filters per step, so that the SDK steps
   run only when SDK paths change and the Seatbelt steps only when theirs do; (3) split the job
   into two parallel macOS jobs (Seatbelt suites and SDK suites), within the macOS concurrency
-  limit. Step 3 of the plan records the measured job time next to the critical path of the same
-  run, and every later step that changes the job records it again.
+  limit. The longest job's duration is a proxy for the critical path (queueing and job
+  dependencies also count), so step 3 of the plan records the macOS job's completion time against
+  the completion of the last Linux job of the same run, and every later step that changes the job
+  records it again.
 - **Required check.** With that condition met, the macOS job is a required check for the SDK paths
   above, which D1 needs so that only a verified darwin pin is embedded.
 
@@ -485,7 +487,7 @@ decides whether to offer the platform.
 
 ## Owner decisions
 
-Decided by the owner on 2026-12-22, from the recommendations of the first version of this ADR:
+Decided by the owner on 2026-12-22, from the recommendations in this ADR:
 
 1. **Guarantee wording.** ADR 0052 owner decision 1 extends to this child: on macOS, the Claude
    provider's settings and the core status say that the inference child runs under the weaker
