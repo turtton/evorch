@@ -10,8 +10,14 @@
   "platforms": {
     "x86_64-linux": {
       "package": "@anthropic-ai/claude-agent-sdk-linux-x64",
+      "status": "verified",
       "loader": "ld-linux-x86-64.so.2",
       "cliSha256": "30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d"
+    },
+    "aarch64-darwin": {
+      "package": "@anthropic-ai/claude-agent-sdk-darwin-arm64",
+      "status": "candidate",
+      "cliSha256": "8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550"
     }
   }
 }

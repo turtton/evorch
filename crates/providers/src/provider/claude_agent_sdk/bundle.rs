@@ -1,7 +1,9 @@
 //! The verified Node + Claude Agent SDK + Claude Code unit (ADR 0048, decision 4).
 //!
-//! The Nix derivation `claude-agent-sdk-bridge` writes `bundle.json` with absolute
-//! store paths. Nothing here searches `PATH`, runs `npx`, downloads or updates:
+//! The Nix derivation `claude-agent-sdk-bridge` writes `bundle.json` (schema 2) with absolute
+//! store paths. Its platform part has one of two shapes: Linux names the glibc loader and library
+//! path the CLI ELF runs through; aarch64-darwin (ADR 0053 D1) names none and instead the `security`
+//! stand-in of ADR 0053 D2. A host accepts only its own shape. Nothing here searches `PATH`, runs `npx`, downloads or updates:
 //! a bundle is either exactly what its manifest names, with the Claude Code
 //! executable matching the pinned SHA-256, or it is refused.
 
@@ -84,14 +86,36 @@ pub enum BundleError {
     HashMismatch { expected: String, actual: String },
 }
 
+/// The platform part of a manifest that a host accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// `loader` and `library_path`, no stand-in.
+    Linux,
+    /// `security_standin` inside the bundle, no loader and no library path.
+    Darwin,
+}
+
+impl Shape {
+    const fn of_host() -> Option<Self> {
+        if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::Darwin)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BridgeBundle {
     schema: u32,
     entry: PathBuf,
     node: PathBuf,
     cli: PathBuf,
-    loader: PathBuf,
-    library_path: PathBuf,
+    loader: Option<PathBuf>,
+    library_path: Option<PathBuf>,
+    security_standin: Option<PathBuf>,
     ro_paths: Vec<PathBuf>,
     sdk_version: String,
     claude_code_version: String,
@@ -101,18 +125,27 @@ pub struct BridgeBundle {
 
 impl BridgeBundle {
     /// Reads `<dir>/bundle.json` and checks that every named path exists, is
-    /// absolute, and that the entry point and CLI live inside `dir`.
+    /// absolute, that the entry point and CLI (and on darwin the stand-in) live inside `dir`, and
+    /// that the platform part is this host's shape.
     ///
     /// # Errors
-    /// The manifest is unreadable, of another schema, or names a missing path.
+    /// The manifest is unreadable, of another schema or another platform's shape, or names a
+    /// missing path; or the host has no bundle shape at all.
     pub fn open(dir: &Path) -> Result<Self, BundleError> {
+        let shape = Shape::of_host().ok_or_else(|| {
+            BundleError::Invalid("this platform has no Claude Agent SDK bundle".to_owned())
+        })?;
+        Self::open_as(dir, shape)
+    }
+
+    fn open_as(dir: &Path, shape: Shape) -> Result<Self, BundleError> {
         let path = dir.join("bundle.json");
         let text = std::fs::read_to_string(&path).map_err(|source| BundleError::Manifest {
             path: path.clone(),
             source,
         })?;
         let bundle: Self = serde_json::from_str(&text).map_err(BundleError::Json)?;
-        if bundle.schema != 1 {
+        if bundle.schema != 2 {
             return Err(BundleError::Invalid(format!(
                 "unsupported schema {}",
                 bundle.schema
@@ -131,8 +164,29 @@ impl BridgeBundle {
                 "entry point or CLI is outside the bundle".to_owned(),
             ));
         }
-        for path in [&bundle.node, &bundle.loader, &bundle.library_path]
+        match (
+            shape,
+            &bundle.loader,
+            &bundle.library_path,
+            &bundle.security_standin,
+        ) {
+            (Shape::Linux, Some(_), Some(_), None) => {}
+            (Shape::Darwin, None, None, Some(standin)) => {
+                if !inside(standin) {
+                    return Err(BundleError::Invalid(
+                        "the security stand-in is outside the bundle".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(BundleError::Invalid(format!(
+                    "the bundle is not of this platform's shape ({shape:?})"
+                )));
+            }
+        }
+        for path in [&bundle.node]
             .into_iter()
+            .chain(bundle.platform_paths())
             .chain(&bundle.ro_paths)
         {
             if !path.is_absolute() || !path.exists() {
@@ -172,11 +226,10 @@ impl BridgeBundle {
             bundle.entry.as_path(),
             bundle.node.as_path(),
             bundle.cli.as_path(),
-            bundle.loader.as_path(),
-            bundle.library_path.as_path(),
         ];
         for path in named
             .into_iter()
+            .chain(bundle.platform_paths().map(PathBuf::as_path))
             .chain(bundle.ro_paths.iter().map(PathBuf::as_path))
         {
             if !in_store(path) {
@@ -235,12 +288,25 @@ impl BridgeBundle {
         &self.cli
     }
 
-    pub fn loader(&self) -> &Path {
-        &self.loader
+    fn platform_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        [&self.loader, &self.library_path, &self.security_standin]
+            .into_iter()
+            .flatten()
     }
 
-    pub fn library_path(&self) -> &Path {
-        &self.library_path
+    /// The glibc loader the CLI ELF runs through: Linux bundles only.
+    pub fn loader(&self) -> Option<&Path> {
+        self.loader.as_deref()
+    }
+
+    /// The library path of the loader: Linux bundles only.
+    pub fn library_path(&self) -> Option<&Path> {
+        self.library_path.as_deref()
+    }
+
+    /// The `security` stand-in, alone in its directory (ADR 0053 D2): darwin bundles only.
+    pub fn security_standin(&self) -> Option<&Path> {
+        self.security_standin.as_deref()
     }
 
     pub fn ro_paths(&self) -> &[PathBuf] {
@@ -269,20 +335,130 @@ impl BridgeBundle {
 mod tests {
     use super::*;
 
+    fn host_shape() -> Shape {
+        Shape::of_host().expect("the tests run on Linux or macOS")
+    }
+
     fn bundle_in(dir: &Path, cli_bytes: &[u8], sha: &str) -> PathBuf {
+        bundle_of(dir, cli_bytes, sha, host_shape())
+    }
+
+    fn bundle_of(dir: &Path, cli_bytes: &[u8], sha: &str, shape: Shape) -> PathBuf {
         let tools = dir.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let cli = dir.join("claude");
         let entry = dir.join("bridge.mjs");
         std::fs::write(&cli, cli_bytes).unwrap();
         std::fs::write(&entry, "").unwrap();
-        let manifest = serde_json::json!({
-            "schema": 1, "entry": entry, "node": tools, "cli": cli, "loader": tools,
-            "library_path": tools, "ro_paths": [tools], "sdk_version": "1", "claude_code_version": "2",
-            "cli_sha256": sha, "node_version": "3"
+        let mut manifest = serde_json::json!({
+            "schema": 2, "entry": entry, "node": tools, "cli": cli, "ro_paths": [tools],
+            "sdk_version": "1", "claude_code_version": "2", "cli_sha256": sha, "node_version": "3"
         });
+        match shape {
+            Shape::Linux => {
+                manifest["loader"] = serde_json::json!(tools);
+                manifest["library_path"] = serde_json::json!(tools);
+            }
+            Shape::Darwin => {
+                let standin = dir.join("standin/security");
+                std::fs::create_dir_all(standin.parent().unwrap()).unwrap();
+                std::fs::write(&standin, "").unwrap();
+                manifest["security_standin"] = serde_json::json!(standin);
+            }
+        }
         std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
         dir.to_path_buf()
+    }
+
+    type ManifestEdit = Box<dyn FnOnce(&mut serde_json::Value)>;
+
+    fn edit_manifest(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let path = dir.join("bundle.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut manifest);
+        std::fs::write(path, manifest.to_string()).unwrap();
+    }
+
+    // Given: a Linux-shaped and a darwin-shaped manifest
+    // When: each is opened as its own platform and as the other one
+    // Then: each opens only as its own platform, and a darwin bundle exposes its stand-in and no
+    //       loader while a Linux bundle exposes a loader and no stand-in
+    #[test]
+    fn a_bundle_opens_only_as_its_own_platform() {
+        let linux = tempfile::tempdir().unwrap();
+        let darwin = tempfile::tempdir().unwrap();
+        let linux = bundle_of(linux.path(), b"abc", ABC_SHA, Shape::Linux);
+        let darwin = bundle_of(darwin.path(), b"abc", ABC_SHA, Shape::Darwin);
+
+        let opened = BridgeBundle::open_as(&linux, Shape::Linux).unwrap();
+        assert!(opened.loader().is_some() && opened.library_path().is_some());
+        assert!(opened.security_standin().is_none());
+        let opened = BridgeBundle::open_as(&darwin, Shape::Darwin).unwrap();
+        assert!(opened.loader().is_none() && opened.library_path().is_none());
+        assert_eq!(
+            opened.security_standin(),
+            Some(darwin.join("standin/security").as_path())
+        );
+
+        for (dir, shape) in [(&linux, Shape::Darwin), (&darwin, Shape::Linux)] {
+            assert!(matches!(
+                BridgeBundle::open_as(dir, shape),
+                Err(BundleError::Invalid(_))
+            ));
+        }
+    }
+
+    // Given: darwin manifests that also name a loader, that lack the stand-in, or whose stand-in
+    //        is outside the bundle; and a Linux manifest that also names a stand-in
+    // When: each is opened as its platform
+    // Then: every one is refused
+    #[test]
+    fn a_mixed_or_incomplete_platform_part_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join("security");
+        std::fs::write(&foreign, "").unwrap();
+        let darwin_edits: [ManifestEdit; 3] = [
+            Box::new(|m| m["loader"] = m["node"].clone()),
+            Box::new(|m| {
+                m.as_object_mut().unwrap().remove("security_standin");
+            }),
+            Box::new(move |m| m["security_standin"] = serde_json::json!(foreign)),
+        ];
+        for edit in darwin_edits {
+            let dir = tempfile::tempdir().unwrap();
+            let path = bundle_of(dir.path(), b"abc", ABC_SHA, Shape::Darwin);
+            edit_manifest(&path, edit);
+            assert!(matches!(
+                BridgeBundle::open_as(&path, Shape::Darwin),
+                Err(BundleError::Invalid(_))
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = bundle_of(dir.path(), b"abc", ABC_SHA, Shape::Linux);
+        let standin = path.join("security");
+        std::fs::write(&standin, "").unwrap();
+        edit_manifest(&path, |m| {
+            m["security_standin"] = serde_json::json!(standin)
+        });
+        assert!(matches!(
+            BridgeBundle::open_as(&path, Shape::Linux),
+            Err(BundleError::Invalid(_))
+        ));
+    }
+
+    // Given: a manifest of the earlier schema 1
+    // When: it is opened
+    // Then: it is refused
+    #[test]
+    fn a_schema_1_manifest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bundle_in(dir.path(), b"abc", ABC_SHA);
+        edit_manifest(&path, |m| m["schema"] = serde_json::json!(1));
+        assert!(matches!(
+            BridgeBundle::open(&path),
+            Err(BundleError::Invalid(_))
+        ));
     }
 
     const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

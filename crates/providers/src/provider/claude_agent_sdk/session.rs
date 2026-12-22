@@ -703,7 +703,7 @@ impl BridgeSession {
         let bwrap_program = config.bwrap_program.clone();
         let (runtime_ro, loader, cfg_dir, socket) = (
             bundle.ro_paths().to_vec(),
-            bundle.loader().to_path_buf(),
+            bundle.loader().map(std::path::Path::to_path_buf),
             config_dir.clone(),
             relay.socket_path().to_path_buf(),
         );
@@ -711,18 +711,14 @@ impl BridgeSession {
             Some(program) => InferenceSandbox::detect_with_program(
                 &program,
                 runtime_ro,
-                Some(loader),
+                loader,
                 cfg_dir,
                 socket,
                 Some(&detect_ledger),
             ),
-            None => InferenceSandbox::detect(
-                runtime_ro,
-                Some(loader),
-                cfg_dir,
-                socket,
-                Some(&detect_ledger),
-            ),
+            None => {
+                InferenceSandbox::detect(runtime_ro, loader, cfg_dir, socket, Some(&detect_ledger))
+            }
         })
         .await
         .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
@@ -959,7 +955,10 @@ impl BridgeSession {
                 protocol: PROTOCOL_VERSION,
                 cli: CliLaunch {
                     path: bundle.cli().to_string_lossy().into_owned(),
-                    library_path: bundle.library_path().to_string_lossy().into_owned(),
+                    library_path: bundle
+                        .library_path()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 },
                 auth: config.launch.auth_start(store),
                 cwd: SANDBOX_WORK.to_owned(),
@@ -986,7 +985,10 @@ impl BridgeSession {
             system_snapshot: config.system_snapshot,
             cli: CliLaunch {
                 path: bundle.cli().to_string_lossy().into_owned(),
-                library_path: bundle.library_path().to_string_lossy().into_owned(),
+                library_path: bundle
+                    .library_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             },
             auth: config.launch.auth_start(store),
             cwd: SANDBOX_WORK.to_owned(),

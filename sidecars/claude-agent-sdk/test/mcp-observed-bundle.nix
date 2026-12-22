@@ -11,10 +11,16 @@ pkgs.runCommand "evorch-claude-agent-sdk-mcp-observed" { nativeBuildInputs = [ p
   register(new URL("./hooks.mjs", import.meta.url));
   await import("file://${original}/bridge/bridge.mjs");
   JS
-  # The CLI must live inside the bundle directory; its bytes (and so its pinned hash) are the original's.
+  # The CLI and, on darwin, the `security` stand-in (ADR 0053 D2) must live inside the bundle
+  # directory; their bytes (and so the CLI's pinned hash) are the original's.
   cp "$(jq -r .cli ${original}/bundle.json)" "$out/claude"
+  if jq -e .security_standin ${original}/bundle.json > /dev/null; then
+    mkdir -p "$out/standin"
+    cp "$(jq -r .security_standin ${original}/bundle.json)" "$out/standin/security"
+  fi
   jq --arg dir "$out" \
-    '.entry = ($dir + "/observe.mjs") | .cli = ($dir + "/claude") | .ro_paths += [$dir]' \
+    '.entry = ($dir + "/observe.mjs") | .cli = ($dir + "/claude") | .ro_paths += [$dir]
+     | if .security_standin then .security_standin = ($dir + "/standin/security") else . end' \
     ${original}/bundle.json > "$out/bundle.json"
   cp ${original}/pin.json "$out/pin.json"
 ''
