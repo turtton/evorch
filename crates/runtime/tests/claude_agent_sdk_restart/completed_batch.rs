@@ -385,7 +385,11 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     let [(made, wire_result)]: [(String, String); 1] = pairing(&continued)
         .try_into()
         .expect("the wire holds B's one call and its result");
-    assert_eq!(wire_result, "contents of a.txt");
+    // The wire appends the host's token-budget reminder to the tool result.
+    assert!(
+        wire_result.starts_with("contents of a.txt\n\n<"),
+        "the result the tool returned: {wire_result:?}"
+    );
     assert_eq!(
         original_calls(&continued),
         std::slice::from_ref(&made),
