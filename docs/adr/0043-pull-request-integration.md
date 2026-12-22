@@ -31,7 +31,7 @@ Only for a thread that has a PR linked does the harness fetch and track the PR's
 2. notifying the agent of CI failures so that it fixes them;
 3. passing the same facts to escalation review as "facts fetched by the harness".
 
-**A thread without a PR gets nothing.** With no link, there is no fetching, no notice, and no review input item, and the review instructions do not assume a PR. The `run_verification` item of a merge review ([ADR 0033](0033-file-tool-path-boundary.md), amendment 2026-12-18) is a separate path that this rule does not cover.
+**A thread without a PR gets nothing.** With no link, there is no fetching, no notice, and no review input item, and the review instructions do not assume a PR. The `run_verification` item of a merge review ([ADR 0033](0033-file-tool-path-boundary.md), amendment 2026-12-18) and the `evorch_final_reviews` item beside it (amendment 2026-12-22) are a separate path that this rule does not cover.
 
 ### Fetching goes through the gh CLI
 
@@ -139,6 +139,7 @@ Only for a thread that has a PR linked does the harness fetch and track the PR's
 - A future option is to check procedure preconditions (for example "merged and head matches") in code, through the conversation procedure step. This is out of scope now.
 - The review input manifest (planned) includes a hash of `harness_facts`.
 - (2026-12-18, see the [ADR 0033](0033-file-tool-path-boundary.md) amendment) A `gh pr merge` review may also carry `run_verification`: values the harness parsed in code from the same run's own `gh pr view` and `gh pr checks` results. This does not adopt the rejected "self-report" alternative: agent-written text is still never evidence. The item is weaker than `harness_facts`, because the agent chose the command, its environment and the `gh` it ran. It does not depend on a link or on `[pull_requests] enabled`, and it does not change `harness_facts`.
+- (2026-12-22, see the [ADR 0033](0033-file-tool-path-boundary.md) amendment) The same merge review may also carry `evorch_final_reviews`: the verdict lines the harness extracted from the current completed outputs of the final Reviewers registered under the merging run's parent for that repository, pull request and head. It is separate from `run_verification` and does not replace it: the CI item is what the run's own `gh` calls showed, while this item records only what those registered Reviewers themselves declared for that head. It is not a GitHub review decision, a CI result, permission or a proof of the goal or safety, and a parent's or Worker's account of a verdict is still not this source. It does not depend on a link or on `[pull_requests] enabled`, and it does not change `harness_facts` or `run_verification`.
 
 ### Local worktree HEAD
 
@@ -195,7 +196,7 @@ Behaviour fixed during implementation:
 
 Alternatives considered and rejected:
 - **Minimal fetch-at-review-only, no tracking:** simpler, but cannot drive the GUI or CI notices, and every review waits for an external call.
-- **Have the agent run `gh` and self-report:** claims cannot be verified, and they cannot be given to the reviewer as facts.
+- **Have the agent run `gh` and self-report:** claims cannot be verified, and they cannot be given to the reviewer as facts. The later `evorch_final_reviews` item is not this alternative: its source is the registered Reviewer run's own completed output, which the harness reads from its in-memory registry, and a Worker's or parent's transcription of a verdict stays a claim.
 - **Webhook or GitHub App:** requires a public endpoint and an app install for a locally run evorch, and more token and secret management.
 - **Agent-facing tools (`pr_link`, `pr_status`):** adding tool specs mid-run breaks the cache contract, and linking would become an unverified claim.
 - **Calling the GitHub API directly:** would require evorch to hold a token. Authentication is left to `gh`.
@@ -236,6 +237,7 @@ This revision matches the PR-A implementation (merge commit `5dbddce4`). The ear
 - No integration test covers actual routing fallback or actual CAS rejection.
 - No test detects a notice delivered to the wrong live run.
 - The effect of the review prompt and facts on the judgments of the primary and fallback models has not been evaluated.
+- The `evorch_final_reviews` item of a merge review records only what the registered final Reviewers declared for the head; it cannot exclude a Reviewer copying a line from a request or from the Worker's output, does not prove that the diff was inspected, and does not decide C1 or whether both roles were covered.
 - The 180-second stop of `pull_request_review_cache` recorded earlier could not be traced in CI records.
 
 ## External references
