@@ -126,11 +126,12 @@ mod tests {
         let _unix = tokio::net::UnixStream::connect(&frame.unix_probe)
             .await
             .unwrap();
-        for _ in 0..100 {
+        // The accept tasks run on this test's runtime: yielding lets them count the connections.
+        for _ in 0..10_000 {
             if probes.reached() == 2 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
         assert_eq!(probes.reached(), 2);
 
