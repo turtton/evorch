@@ -1324,10 +1324,6 @@ async fn a_malformed_saved_catalog_digest_is_no_finding_for_the_question_or_the_
     stop_the_core(&rig).await;
     let sent = rig.mock.requests().len();
     let changed = after_checkpoint_with_another_read(MODEL);
-    let after = [
-        message(Role::User, CHECKPOINT_TEXT),
-        message(Role::User, LATEST),
-    ];
     let cold = |with_compaction: bool| {
         let mut facts = vec![BoundaryFact::Cold(
             providers::sdk_boundary::RestartFact::default(),
@@ -1339,42 +1335,26 @@ async fn a_malformed_saved_catalog_digest_is_no_finding_for_the_question_or_the_
         }
         SdkBoundary::new("boundary-1", RUN, facts).unwrap()
     };
-    for malformed in ["", "not-a-digest"] {
-        let mut record = binding(&run_dir);
+    // Control: with the digest as it was written, the same question over the same conversation
+    // does find the change, so the refusals below are the digest's doing and not the history's.
+    let control = rig
+        .client
+        .restart_summary_finding(&changed, &before, &unactivated_boundary(false))
+        .await
+        .unwrap();
+    assert!(control.is_some(), "a well-formed digest is a finding");
+    let well_formed = binding(&run_dir);
+    let malformed_record = |malformed: &str| {
+        let mut record = well_formed.clone();
         record["catalog_digest"] = json!(malformed);
         std::fs::write(
             run_dir.join("binding.json"),
             serde_json::to_vec(&record).unwrap(),
         )
         .unwrap();
-        let saved = std::fs::read(run_dir.join("binding.json")).unwrap();
-
-        let found = rig
-            .client
-            .restart_summary_finding(&changed, &after, &unactivated_boundary(false))
-            .await
-            .unwrap();
-        assert!(found.is_none(), "{malformed:?}: {found:?}");
-        let staged = rig
-            .client
-            .stage_summary_boundary(&changed, &before, &unactivated_boundary(true))
-            .await;
-        assert!(staged.is_err(), "{malformed:?}: the stage is refused");
-
-        // Beside a lost transcript copy of a cold restart, which carries one finding already.
-        std::fs::remove_dir_all(run_dir.join("config")).ok();
-        let found = rig
-            .client
-            .restart_summary_finding(&changed, &after, &cold(false))
-            .await
-            .unwrap();
-        assert!(found.is_none(), "{malformed:?}: {found:?}");
-        let staged = rig
-            .client
-            .stage_summary_boundary(&changed, &before, &cold(true))
-            .await;
-        assert!(staged.is_err(), "{malformed:?}: the cold stage is refused");
-
+        std::fs::read(run_dir.join("binding.json")).unwrap()
+    };
+    let unchanged = |saved: &[u8]| {
         assert_eq!(live_sessions(), 0);
         assert_eq!(rig.mock.requests().len(), sent);
         assert_eq!(
@@ -1383,6 +1363,41 @@ async fn a_malformed_saved_catalog_digest_is_no_finding_for_the_question_or_the_
             "the record is as it was"
         );
         assert!(!run_dir.join("intent.json").exists());
+    };
+    // The catalog is the only difference and the copy is held (as the host's conversation is):
+    // the malformed digest alone is what refuses.
+    for malformed in ["", "not-a-digest"] {
+        let saved = malformed_record(malformed);
+        let found = rig
+            .client
+            .restart_summary_finding(&changed, &before, &unactivated_boundary(false))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{malformed:?}: {found:?}");
+        let staged = rig
+            .client
+            .stage_summary_boundary(&changed, &before, &unactivated_boundary(true))
+            .await;
+        assert!(staged.is_err(), "{malformed:?}: the stage is refused");
+        unchanged(&saved);
+    }
+    // Beside a lost transcript copy of a cold restart, which carries one finding already. The
+    // copy is lost for good, so this follows the cases that need it.
+    std::fs::remove_dir_all(run_dir.join("config")).ok();
+    for malformed in ["", "not-a-digest"] {
+        let saved = malformed_record(malformed);
+        let found = rig
+            .client
+            .restart_summary_finding(&changed, &before, &cold(false))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{malformed:?}: {found:?}");
+        let staged = rig
+            .client
+            .stage_summary_boundary(&changed, &before, &cold(true))
+            .await;
+        assert!(staged.is_err(), "{malformed:?}: the cold stage is refused");
+        unchanged(&saved);
     }
     release_run(RUN);
     rig.settle().await;

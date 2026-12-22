@@ -379,9 +379,18 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     );
     // The call B made is the new session's own (the mock answers B with a read call), and the
     // host's input of the request after B is B's own with that call and its result.
-    let [made]: [String; 1] = original_calls(&continued)
+    // On the wire, independently of the host's input below: exactly one call/result pair, B's own
+    // call and the result the tool returned for it (`pairing` also checks every call has its
+    // result, in order).
+    let [(made, wire_result)]: [(String, String); 1] = pairing(&continued)
         .try_into()
-        .expect("B made one call");
+        .expect("the wire holds B's one call and its result");
+    assert_eq!(wire_result, "contents of a.txt");
+    assert_eq!(
+        original_calls(&continued),
+        std::slice::from_ref(&made),
+        "the wire's only call is the one paired"
+    );
     assert_ne!(made, call, "a call of the new session");
     let host_n = host_input(&restarted.process, run);
     let host_user: Vec<&providers::Message> = host_n

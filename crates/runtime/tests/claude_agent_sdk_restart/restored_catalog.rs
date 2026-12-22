@@ -850,12 +850,55 @@ async fn assert_continues_on_a_summary(
     (events, b, n)
 }
 
+/// An ordinary turn after the summary that makes the read call: the new session's own call and
+/// the result it got are the wire's only call/result pair (a new call ID, not the stored one),
+/// and the turn keeps the request before it as a prefix, as does the request that returns the
+/// result.
+async fn assert_a_tool_turn_after_the_summary(
+    old: &Old,
+    next: &Process,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    previous: &Recorded,
+) {
+    let sent_before = old.rig.mock.requests().len();
+    let boundary = binding_of(&old.rig.copy_of(run).unwrap());
+    turn(next, events, run, &read_call()).await;
+    let requests = old.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 2, "the turn and the result");
+    let (turn_request, result_request) = (&requests[sent_before], &requests[sent_before + 1]);
+    assert!(pairing(turn_request).is_empty(), "no call yet");
+    let [(made, wire_result)]: [(String, String); 1] = pairing(result_request)
+        .try_into()
+        .expect("the wire holds the new call and its result only");
+    assert_eq!(wire_result, "contents of a.txt");
+    let [(stored, _)]: [(String, String); 1] = pairing(&old.original).try_into().unwrap();
+    assert_ne!(
+        made, stored,
+        "a call of the new session, not the stored one"
+    );
+    assert_eq!(old.rig.executed.count(), 2, "the new call ran once");
+    for (earlier, later) in [(previous, turn_request), (turn_request, result_request)] {
+        assert_eq!(host_continuity_broken(earlier, later), None);
+        assert!(
+            reuses_previous_input(earlier, later),
+            "reused {} of {} input bytes",
+            later.cached_bytes,
+            earlier.prompt_bytes
+        );
+    }
+    let binding = binding_of(&old.rig.copy_of(run).unwrap());
+    assert_eq!(binding["session_id"], boundary["session_id"]);
+    assert_eq!(binding["transition"], boundary["transition"]);
+}
+
 // Given: a chat of build A with evidence, and a successor that names the same build A while
 // `read` has another schema
 // When: it continues the chat
 // Then: the change is nothing a build change explains, so nothing proves it for a resume of the
 // same session: the host replaces the history once with its own summary on a new session that
-// gets the current catalog (see `assert_summarized_onto_the_current_catalog`).
+// gets the current catalog (see `assert_summarized_onto_the_current_catalog`). A later turn that
+// calls `read` in the new session pairs the new call with its result on the wire.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_catalog_under_the_same_build_continues_on_a_new_session_from_a_host_summary() {
     let old = old_core(true, "sdk-restored-n1").await;
@@ -863,7 +906,7 @@ async fn a_changed_catalog_under_the_same_build_continues_on_a_new_session_from_
     retire(&old).await;
     let next = old.rig.next_process(true);
     next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
-    assert_continues_on_a_summary(
+    let (mut events, _, n) = assert_continues_on_a_summary(
         &old,
         &next,
         run,
@@ -871,6 +914,7 @@ async fn a_changed_catalog_under_the_same_build_continues_on_a_new_session_from_
         (Some(BUILD_A), Some(BUILD_A)),
     )
     .await;
+    assert_a_tool_turn_after_the_summary(&old, &next, &mut events, run, &n).await;
 }
 
 // Given: a chat of build A with evidence, and a successor of build B whose sandbox escalation

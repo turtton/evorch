@@ -3988,9 +3988,18 @@ async fn assert_summarized_restart_with(
     // result (the mock answers B with a read call).
     let continued = requests[sent_before + 1].clone();
     assert_eq!(requests.len(), sent_before + 2);
-    let [made]: [String; 1] = original_calls(&continued)
+    // On the wire, independently of the host's input below: exactly one call/result pair, B's own
+    // call and the result the tool returned for it (`pairing` also checks every call has its
+    // result, in order).
+    let [(made, wire_result)]: [(String, String); 1] = pairing(&continued)
         .try_into()
-        .expect("B made one call");
+        .expect("the wire holds B's one call and its result");
+    assert_eq!(wire_result, "contents of a.txt");
+    assert_eq!(
+        original_calls(&continued),
+        std::slice::from_ref(&made),
+        "the wire's only call is the one paired"
+    );
     assert!(
         !stored_calls.contains(&made),
         "a call of the new session, not a stored one"

@@ -265,7 +265,7 @@ impl LoopState {
         let (restart, what) = if let Some(restart) = self.sdk_boundary.completed_restart() {
             (restart, "completed tool batch")
         } else if let Some(restart) = self.sdk_boundary.lone_restart() {
-            (vec![restart], "unreadable session copy")
+            (vec![restart], "saved session")
         } else if self.resumed && self.sdk_boundary.is_empty() {
             // (4) A restored run that nothing declared for: its saved session may have been started
             // with another tool catalog. The history is replaced only if the provider says that is
