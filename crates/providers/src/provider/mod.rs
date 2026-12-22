@@ -24,9 +24,9 @@ pub mod claude_agent_sdk;
 /// group and transcript copy. A no-op for a run that never used the SDK, and on
 /// platforms without the backend.
 pub fn release_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     claude_agent_sdk::release_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
 }
 
@@ -36,9 +36,9 @@ pub fn release_agent_sdk_run(run_id: &str) {
 /// that the next request resumes the same SDK session. A no-op for a run that never used the
 /// SDK, and on platforms without the backend.
 pub fn finish_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     claude_agent_sdk::finish_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
 }
 
@@ -46,8 +46,8 @@ pub fn finish_agent_sdk_run(run_id: &str) {
 /// not even the record that keeps a terminal run from sending again a first request whose
 /// outcome is unknown.
 pub fn forget_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     claude_agent_sdk::forget_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
 }

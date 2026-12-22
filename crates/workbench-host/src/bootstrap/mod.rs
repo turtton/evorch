@@ -484,8 +484,8 @@ impl BootstrappedHost {
         let planned = claimed.is_some();
         let successor_epoch = claimed.as_ref().map(|c| c.successor_epoch());
         let spawn_ledger = sandbox::SpawnLedger::new();
-        #[cfg(target_os = "linux")]
-        {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
             // Every session the SDK backend starts is accounted for in this ledger and
             // keeps its transcript copy under this process's own directory.
             let base = options.ownership_root.join("claude-agent-sdk");

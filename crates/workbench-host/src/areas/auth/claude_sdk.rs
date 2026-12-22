@@ -95,7 +95,11 @@ impl ClaudeSdk {
 
     /// Why this core cannot sign in at all, from what is known at build time.
     pub fn static_problem(&self) -> Option<SdkProblem> {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let wired = cfg!(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ));
+        if !(wired && providers::provider::claude_agent_sdk::PLATFORM_ENABLED) {
             return Some(SdkProblem::UnsupportedPlatform);
         }
         managed_bundle()

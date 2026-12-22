@@ -119,6 +119,17 @@ impl OwnedChild {
     ) -> io::Result<ExitStatus> {
         self.child.kill_and_confirm_group(within).await
     }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn kill_and_confirm_group_with(
+        &mut self,
+        within: std::time::Duration,
+        wait_until_only: fn(u32, &[u32], std::time::Instant) -> Result<(), crate::group::WaitError>,
+    ) -> io::Result<ExitStatus> {
+        self.child
+            .kill_and_confirm_group_with(within, wait_until_only)
+            .await
+    }
     pub fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
         self.child.kill_and_reap_blocking()
     }

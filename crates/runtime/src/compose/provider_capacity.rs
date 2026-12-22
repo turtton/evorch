@@ -202,14 +202,16 @@ pub(crate) struct WaitReport<'a> {
 /// sessions, so a run that is restored or continued later asks for its place under the limit in
 /// force then; a lowered limit cancels no session and only refuses new ones.
 pub fn apply_resident_session_limit(config: &config::Config) {
-    #[cfg(target_os = "linux")]
-    match config.resident_session_limit() {
-        Ok(limit) => providers::provider::claude_agent_sdk::set_max_resident_sessions(limit),
-        Err(error) => {
-            tracing::warn!(%error, "the limit on resident SDK sessions is not applied");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
+        match config.resident_session_limit() {
+            Ok(limit) => providers::provider::claude_agent_sdk::set_max_resident_sessions(limit),
+            Err(error) => {
+                tracing::warn!(%error, "the limit on resident SDK sessions is not applied");
+            }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = config;
 }
 

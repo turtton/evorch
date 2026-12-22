@@ -114,9 +114,10 @@ impl FeatureRuntime for runtime::AgentRuntime {
     fn resident_session_limit(&self) -> Option<u32> {
         // The limit is applied only where the Agent SDK backend is built (see
         // `runtime::apply_resident_session_limit`).
-        #[cfg(target_os = "linux")]
-        return Some(providers::provider::claude_agent_sdk::max_resident_sessions());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
+            return Some(providers::provider::claude_agent_sdk::max_resident_sessions());
+        }
         None
     }
 }

@@ -29,19 +29,26 @@ pub(super) struct BoundaryProbes {
 }
 
 impl BoundaryProbes {
-    /// Binds the canary on a fresh loopback port and the Unix probe at `dir/p.sock` (`dir` is a
-    /// private directory of the launch that the boundary does not open). Must run inside a Tokio
-    /// runtime.
+    /// Binds the canary on a fresh loopback port and the Unix probe at `unix_probe`, in a private
+    /// directory that the boundary does not open. Must run inside a Tokio runtime.
     ///
     /// # Errors
     /// Either listener cannot be bound.
-    pub(super) fn bind(dir: &Path) -> io::Result<Self> {
+    pub(super) fn bind(unix_probe: &Path) -> io::Result<Self> {
         let canary = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         canary.set_nonblocking(true)?;
         let canary = TcpListener::from_std(canary)?;
         let canary_port = canary.local_addr()?.port();
-        let unix_probe = dir.join("p.sock");
-        let unix = UnixListener::bind(&unix_probe)?;
+        let unix_probe = unix_probe.to_path_buf();
+        let unix = UnixListener::bind(&unix_probe).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "the boundary probe socket {} cannot be bound: {error}",
+                    unix_probe.display()
+                ),
+            )
+        })?;
         let reached = Arc::new(AtomicU64::new(0));
         let count = |reached: &Arc<AtomicU64>| {
             let reached = Arc::clone(reached);
@@ -108,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn every_connection_to_a_probe_is_counted_and_the_frame_names_them() {
         let dir = tempfile::tempdir().unwrap();
-        let probes = BoundaryProbes::bind(dir.path()).unwrap();
+        let probes = BoundaryProbes::bind(&dir.path().join("p.sock")).unwrap();
         let frame = probes.frame(40001, Path::new("/bundle/standin/security"));
         assert_eq!(frame.protocol, PROTOCOL_VERSION);
         assert_eq!(frame.proxy_port, 40001);
