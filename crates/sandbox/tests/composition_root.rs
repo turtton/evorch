@@ -28,10 +28,8 @@ fn production_sandbox_constructs_with_the_platform_backend() {
         Backend::Seatbelt => "sandbox-exec",
     };
     assert!(
-        wrapped.program.ends_with(launcher)
-            || wrapped.args.iter().any(|arg| arg.ends_with(launcher)),
-        "ラップ結果は {launcher} を起動するはずです: {} {:?}",
-        wrapped.program,
-        wrapped.args
+        wrapped.program.ends_with(launcher),
+        "ラップ結果のプログラムは {launcher} のはずです: {}",
+        wrapped.program
     );
 }

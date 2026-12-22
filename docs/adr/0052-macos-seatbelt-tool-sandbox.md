@@ -2,8 +2,9 @@
 
 ## Status
 
-Accepted (2026-12-20). Steps 1 to 8 are implemented; production on macOS is on since step 8b-2.
-Steps 9 (network variant), 10 (`run_js`) and 11 (Claude Agent SDK child) are open. It follows up
+Accepted (2026-12-20). Steps 1 to 9 are implemented; production on macOS is on since step 8b-2,
+and the network escalation since step 9. Steps 10 (`run_js`) and 11 (Claude Agent SDK child) are
+open. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
@@ -438,6 +439,41 @@ As built (step 8b-2):
   `~/a/b` (whose parent `~/a` the first wrap created in the private HOME) makes later wraps fail
   until a new scratch. Documented, not changed: it fails closed, and a new thread works.
 
+As built (step 9):
+
+- **The network variant.** `SeatbeltSandbox::with_network_access()` keeps the boundary and scratch
+  and compiles the launch profile with the network section (`seatbelt/base.rs`, `NETWORK`) last.
+  Measured on macOS 26: `network-outbound (remote ip)`, `network-inbound (local ip)` and
+  `network-bind (local ip)` for TCP and UDP, loopback included; `network-outbound` to the literal
+  `/private/var/run/mDNSResponder` for name resolution; and `mach-lookup` of
+  `com.apple.trustd.agent`, the user's trust agent (not the system daemon `com.apple.trustd`, which
+  certificate evaluation did not need). `curl` completes a TLS handshake without the agent, but the
+  system's URL loading (`nscurl`, and so the Security framework that Go and Rust native TLS use)
+  fails trust evaluation without it. The isolated profile has none of these rules.
+- **Tests.** `shared_sandbox/network.rs` runs on both backends. Host listeners for TCP and UDP on
+  loopback and for Unix sockets inside and outside the boundary are reached only as the variant
+  allows, judged on the host side (a held connection or datagram after the command exits). A Unix
+  socket inside the boundary is a bound file with bubblewrap and denied by Seatbelt in both
+  variants (contract `boundary_unix_sockets`). A command's own loopback server works in the network
+  variant, and in the isolated sandbox only with bubblewrap (contract `private_loopback`). On macOS
+  only: name resolution, a direct connection to the resolver's socket, and a TLS handshake with `curl`
+  and with `nscurl` work in the network variant and fail in the isolated one (needs the internet;
+  removing the trust agent rule makes it fail), and host System V shared memory and semaphores stay
+  closed in both variants. The contract no longer has `network_variant`; `credentials_are_isolated`
+  and the HOME case use the variant on both backends. Profile unit tests check that the variant only
+  appends the network section.
+- **Linux-only cases left out.** Name resolution and TLS are not asserted on Linux: bubblewrap binds
+  `/etc` but not `/run`, where `resolv.conf` points on systemd hosts, which is Linux behaviour this
+  step does not change. bubblewrap's shell shares the host's IPC namespace.
+- **Folded in from the step 8b-2 review.**
+  - The Web page reads the protocol version of a health answer whose hello it cannot decode, so an
+    older core shows the reload notice instead of an unreadable answer.
+  - The shared HOME case fails explicitly when the cache alias can be read (a negated command does
+    not stop `set -e`).
+  - `composition_root.rs` checks the wrapped program again.
+  - The project settings' add-directory form warns, for a core with the macOS sandbox, when the
+    typed directory is at, inside or around `/opt/homebrew` or `/usr/local`.
+
 ### Loopback (owner decision)
 
 Linux allows loopback in every mode, but in the isolated sandbox it is private (see
@@ -451,8 +487,8 @@ without review.
 
 - **Decision (A):** the isolated sandbox denies all loopback. Host services stay unreachable,
   as on Linux; tests that start a local server and connect to it need the network escalation, which on
-  Linux they do not. Until step 9 the network escalation is refused on macOS, so between steps 8 and 9
-  such tests cannot run in the sandbox at all.
+  Linux they do not. Until step 9 the network escalation was refused on macOS, so between steps 8 and
+  9 such tests could not run in the sandbox at all.
 - Rejected: (B) allowing loopback while denying the evorch Web port and the DevTools port known
   when the command is wrapped (other host loopback services stay reachable, and a port opened later is
   not covered), and (C) allowing all loopback.
@@ -464,8 +500,8 @@ without review.
 
 - Internet sockets: outbound and inbound TCP and UDP, and binding, loopback included, as on Linux.
 - DNS: outbound connection to the one Unix socket `/private/var/run/mDNSResponder`, and no other Unix
-  socket. Certificate evaluation: the `trustd` Mach service. These are the only additions outside the
-  network section.
+  socket. Certificate evaluation: the `trustd` Mach service (as built, `com.apple.trustd.agent`).
+  These are the only additions outside the network section.
 - Every other Unix socket stays denied, whether or not its path is inside the boundary. On Linux the
   mount namespace hides host Unix sockets that are not in the boundary; on macOS this rule does that
   job, so the core's control socket, the Nix daemon and other host services stay unreachable even with
@@ -840,7 +876,7 @@ unavailable until step 8.
        `allowed_directories.rs` and `thread_read_dirs.rs`), which can run on macOS only once that
        path returns Seatbelt.
 
-   `with_network_access()` still fails closed on macOS, so a network escalation is refused.
+   Until step 9, `with_network_access()` failed closed on macOS, so a network escalation was refused.
 9. **Network variant**: the network-variant assertions of the shared suite (for example the second
    half of `credentials_are_isolated`, split from the isolated half), and the Unix-socket, DNS and IPC
    tests, after the filesystem boundary is proven.

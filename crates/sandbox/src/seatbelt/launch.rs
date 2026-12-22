@@ -58,17 +58,14 @@ impl SeatbeltSandbox {
         Self::probed(config)
     }
 
-    /// Seatbelt has no PID namespace, and the network variant is a later step.
+    /// Seatbelt has no PID namespace.
     fn check_config(config: &SandboxConfig) -> Result<(), SandboxError> {
-        let refused = if config.isolate_processes {
-            "process isolation (a PID namespace) does not exist with Seatbelt"
-        } else if config.allow_network {
-            "the Seatbelt network variant is not available yet"
-        } else {
+        if !config.isolate_processes {
             return Ok(());
-        };
+        }
         Err(SandboxError::Unavailable {
-            detail: format!("{refused}; tools stay disabled"),
+            detail: "process isolation (a PID namespace) does not exist with Seatbelt; tools stay disabled"
+                .to_owned(),
         })
     }
 
@@ -135,6 +132,13 @@ impl Sandbox for SeatbeltSandbox {
         let (snapshot, protected) = self.prepare_wrap(&mut |_| {})?;
         self.wrap_snapshot(&snapshot, &protected, spec)
     }
+
+    /// The same boundary and scratch with the network variant's rules.
+    fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, SandboxError> {
+        let mut networked = self.clone();
+        networked.config.allow_network = true;
+        Ok(Arc::new(networked))
+    }
 }
 
 impl SeatbeltSandbox {
@@ -144,7 +148,11 @@ impl SeatbeltSandbox {
         protected: &[PathBuf],
         spec: CommandSpec,
     ) -> Result<WrappedCommand, SandboxError> {
-        let profile = SeatbeltProfile::compile_launch_protecting(snapshot, protected)?;
+        let profile = SeatbeltProfile::compile_launch_protecting(
+            snapshot,
+            protected,
+            self.config.allow_network,
+        )?;
         crate::owned::launcher::check_outside(
             snapshot
                 .regions()

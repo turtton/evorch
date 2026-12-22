@@ -27,8 +27,12 @@ pub struct Contract {
     pub fixed_home: Option<&'static str>,
     /// bubblewrap mounts the scratch at `/tmp` too; Seatbelt has no private `/tmp`.
     pub scratch_at_tmp: bool,
-    /// The network variant exists only with bubblewrap until ADR 0052 step 9.
-    pub network_variant: bool,
+    /// bubblewrap gives the isolated sandbox a loopback of its own; Seatbelt
+    /// cannot, so its isolated sandbox denies all loopback (ADR 0052, owner decision).
+    pub private_loopback: bool,
+    /// A Unix socket inside the boundary is a file in a bound directory with
+    /// bubblewrap; Seatbelt denies every Unix socket but name resolution's.
+    pub boundary_unix_sockets: bool,
     /// A PID namespace (`isolate_processes`) exists only with bubblewrap.
     pub process_isolation: bool,
     /// bubblewrap mounts each HOME mirror; Seatbelt links it from the private HOME
@@ -47,7 +51,8 @@ pub const CONTRACT: Contract = Contract {
     backend: Backend::Bubblewrap,
     fixed_home: Some("/tmp/home"),
     scratch_at_tmp: true,
-    network_variant: true,
+    private_loopback: true,
+    boundary_unix_sockets: true,
     process_isolation: true,
     home_links: false,
     subtree_overlays: true,
@@ -59,7 +64,8 @@ pub const CONTRACT: Contract = Contract {
     backend: Backend::Seatbelt,
     fixed_home: None,
     scratch_at_tmp: false,
-    network_variant: false,
+    private_loopback: false,
+    boundary_unix_sockets: false,
     process_isolation: false,
     home_links: true,
     subtree_overlays: false,

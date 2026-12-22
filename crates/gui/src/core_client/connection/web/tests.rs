@@ -904,6 +904,30 @@ fn a_query_is_read_or_the_link_counts_as_disconnected() {
     }
 }
 
+// Given: a healthy core one protocol version behind, whose status this page's strict decoding cannot
+// read / When: its health answer is read / Then: it is named as incompatible with its version, so the
+// page shows the reload notice and not an unreadable answer.
+#[test]
+fn an_older_core_whose_hello_does_not_decode_is_named_incompatible() {
+    let mut hello = serde_json::to_value(current()).unwrap();
+    let older = ProtocolVersion::CURRENT.0 - 1;
+    hello["protocol_version"] = older.into();
+    hello["status"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_sandbox");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "status": "ok",
+        "adapter": {"name": "workbench-web", "version": "0"},
+        "hello": hello,
+    }))
+    .unwrap();
+    assert_eq!(
+        health_outcome(Ok(HttpReply { status: 200, body })),
+        Err(HealthFailure::Incompatible(older))
+    );
+}
+
 #[test]
 fn a_health_answer_is_a_hello_or_a_failure_that_says_which() {
     let body = serde_json::to_vec(&serde_json::json!({

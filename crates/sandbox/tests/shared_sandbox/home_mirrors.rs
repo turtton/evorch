@@ -142,13 +142,11 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
         rw_override.as_ref(),
         r#"echo writable > "$CARGO_HOME/targets/locked/sentinel""#,
     ));
-    if CONTRACT.network_variant {
-        let network = first.with_network_access().unwrap();
-        success(sh(
-            network.as_ref(),
-            r#"test -f "$CARGO_HOME/targets/sentinel""#,
-        ));
-    }
+    let network = first.with_network_access().unwrap();
+    success(sh(
+        network.as_ref(),
+        r#"test -f "$CARGO_HOME/targets/sentinel""#,
+    ));
 
     paths.set(vec![deep.clone()]);
     success(sh(
@@ -239,7 +237,7 @@ fn home_mirrors_share_targets_and_enforce_overrides() {
             r#"set -eu
             echo canonical > "$HOME/shared/index/deep/sentinel"
             test "$(cat "$HOME/shared/index/deep/sentinel")" = canonical
-            ! cat "$CARGO_HOME/registry/index/deep/sentinel" 2>/dev/null
+            if cat "$CARGO_HOME/registry/index/deep/sentinel" 2>/dev/null; then exit 1; fi
             echo cache > "$CARGO_HOME/registry/index/deep/sentinel" 2>/dev/null || true
             test "$(cat "$HOME/shared/index/deep/sentinel")" = canonical
         "#,

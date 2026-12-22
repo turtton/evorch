@@ -558,7 +558,7 @@ fn a_launch_profile_adds_only_the_reviewed_base_rules_around_the_regions() {
 fn protected_paths_are_denied_writes_after_every_region() {
     let snapshot = snapshot(&[("/w", ReadWrite), ("/w/home/link", ReadWrite)]);
     let protected = [PathBuf::from("/w/home/link"), PathBuf::from("/w/home/dir")];
-    let profile = SeatbeltProfile::compile_launch_protecting(&snapshot, &protected).unwrap();
+    let profile = SeatbeltProfile::compile_launch_protecting(&snapshot, &protected, false).unwrap();
     let launch = SeatbeltProfile::compile_launch(&snapshot).unwrap();
     let params = profile.params();
     let name = |path: &str| {
@@ -584,9 +584,28 @@ fn protected_paths_are_denied_writes_after_every_region() {
         )
     );
     assert!(matches!(
-        SeatbeltProfile::compile_launch_protecting(&snapshot, &[PathBuf::from("home/link")]),
+        SeatbeltProfile::compile_launch_protecting(&snapshot, &[PathBuf::from("home/link")], false),
         Err(SandboxError::InvalidSpec { .. })
     ));
+}
+
+// Given: a boundary / When: its launch profile is compiled for the network variant / Then: it is the
+// isolated profile with the network rules last, so no region rule changes, and only the variant
+// names a socket or the trust agent.
+#[test]
+fn the_network_variant_adds_only_the_network_rules() {
+    let snapshot = snapshot(&[("/w", ReadWrite)]);
+    let isolated = SeatbeltProfile::compile_launch_protecting(&snapshot, &[], false).unwrap();
+    let network = SeatbeltProfile::compile_launch_protecting(&snapshot, &[], true).unwrap();
+    assert_eq!(
+        network.source(),
+        format!("{}{}", isolated.source(), super::super::base::NETWORK)
+    );
+    assert_eq!(network.params(), isolated.params());
+    for rule in ["network-", "mDNSResponder", "trustd"] {
+        assert!(!isolated.source().contains(rule), "{rule}");
+        assert!(network.source().contains(rule), "{rule}");
+    }
 }
 
 // Given: a read-only prefix, an excluded directory inside it, and a read-write region declared

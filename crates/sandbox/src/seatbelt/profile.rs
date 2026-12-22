@@ -92,16 +92,18 @@ impl SeatbeltProfile {
     /// The profile a launch uses: the regions of [`Self::compile`] with the
     /// execution, process and device rules every launched process needs.
     pub fn compile_launch(snapshot: &BoundarySnapshot) -> Result<Self, SandboxError> {
-        Self::compile_launch_protecting(snapshot, &[])
+        Self::compile_launch_protecting(snapshot, &[], false)
     }
 
     /// [`Self::compile_launch`], with writes denied to each of the absolute
     /// `protected` paths themselves (not to what is below them), after every
     /// region, so no region gives them back. The private HOME's links and their
-    /// parents are protected this way.
+    /// parents are protected this way. With `network`, the profile also has the
+    /// network variant's rules.
     pub fn compile_launch_protecting(
         snapshot: &BoundarySnapshot,
         protected: &[PathBuf],
+        network: bool,
     ) -> Result<Self, SandboxError> {
         let regions = Self::compile(snapshot)?;
         let mut params = Params {
@@ -129,9 +131,10 @@ impl SeatbeltProfile {
         }
         Ok(Self {
             source: format!(
-                "{HEADER}{}{body}{}",
+                "{HEADER}{}{body}{}{}",
                 super::base::BEFORE_REGIONS,
-                super::base::AFTER_REGIONS
+                super::base::AFTER_REGIONS,
+                if network { super::base::NETWORK } else { "" }
             ),
             params: params.list,
         })
