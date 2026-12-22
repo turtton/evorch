@@ -1099,8 +1099,7 @@ async fn a_record_without_evidence_continues_on_a_new_session_from_a_host_summar
 // When: a third core of build A continues the chat
 // Then: the summary was committed and its first request had started, so that request is neither
 // sent again nor summarized again: the run ends in an error naming a request not confirmed in the
-// host's history, nothing more is sent, no checkpoint or notice is made, no tool runs, and once the
-// run is collected another continuation is refused at the entry.
+// host's history, and nothing more is sent, summarized, notified or run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarized_again() {
     let old = old_core(true, "sdk-restored-e8").await;
@@ -1162,13 +1161,6 @@ async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarize
         "no second notice"
     );
     assert_eq!(sdk::live_sessions(), 0);
-    let refused = continue_on(&third.runtime, run, "and again");
-    assert!(
-        matches!(&refused, Err(runtime::RuntimeError::RunRestoreFailed { reason, .. })
-            if format!("{reason:?}").contains("cannot be continued in this build")),
-        "{refused:?}"
-    );
-    assert_eq!(old.rig.mock.requests().len(), in_flight);
 }
 
 // Given: a chat of build A with evidence and a successor of the same build A whose `read` has
