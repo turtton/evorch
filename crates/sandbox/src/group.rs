@@ -21,7 +21,7 @@
 //! owner decision 2). Nothing here signals anything; it only observes. Every look has three
 //! outcomes: running, not running, or not observable, and the last is never read as gone.
 
-use std::{fmt, io, time::Instant};
+use std::{collections::BTreeSet, fmt, io, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -117,27 +117,66 @@ pub fn judge(source: &dyn Source, record: GroupRecord) -> Recorded {
         // The launcher itself, exited and not yet reaped: its group is judged by its members.
         Some(_) | None => {}
     }
-    let members = match source.members(record.leader) {
-        Ok(members) => members,
-        Err(error) => return unconfirmed(format!("the group cannot be listed: {error}")),
-    };
-    let mut others = Vec::new();
-    for pid in members.into_iter().filter(|&pid| pid != record.leader) {
-        match source.process(pid) {
-            Ok(None) => {}
-            Ok(Some(process)) if process.zombie || process.pgid != record.leader => {}
-            Ok(Some(_)) => others.push(pid),
-            Err(error) => return unconfirmed(format!("member {pid} cannot be read: {error}")),
+    let mut settled = BTreeSet::new();
+    for _ in 0..JUDGE_ROUNDS {
+        let members = match source.members(record.leader) {
+            Ok(members) => members,
+            Err(error) => return unconfirmed(format!("the group cannot be listed: {error}")),
+        };
+        let mut look = Look::default();
+        for pid in members.into_iter().filter(|&pid| pid != record.leader) {
+            match source.process(pid) {
+                Ok(process) => look.note(pid, process, record.leader, &settled),
+                Err(error) => return unconfirmed(format!("member {pid} cannot be read: {error}")),
+            }
+        }
+        if !look.running.is_empty() {
+            // Survivors of the old group, or a later group whose leader has exited: not told
+            // apart.
+            return unconfirmed(format!(
+                "{} process(es) run in the group but its leader is gone",
+                look.running.len()
+            ));
+        }
+        if look.settled() {
+            return Recorded::Gone;
+        }
+        settled = look.zombies;
+    }
+    unconfirmed("the group's members kept changing while it was inspected".to_owned())
+}
+
+/// How often [`judge`] lists a changing group before it leaves it unconfirmed.
+const JUDGE_ROUNDS: usize = 8;
+
+/// One listing of a group and the look at each member it named.
+///
+/// A member that was listed and then found gone, out of the group or newly a zombie may have
+/// started another member before it went, which that listing cannot show. So a listing confirms
+/// that nothing runs only when every member it names was already a zombie at the previous look
+/// (a zombie starts nothing), which an empty listing satisfies; anything else needs a fresh one.
+#[derive(Default)]
+struct Look {
+    running: Vec<u32>,
+    zombies: BTreeSet<u32>,
+    changed: bool,
+}
+
+impl Look {
+    fn note(&mut self, pid: u32, process: Option<Process>, pgid: u32, settled: &BTreeSet<u32>) {
+        match process {
+            Some(process) if process.zombie => {
+                self.changed |= !settled.contains(&pid);
+                self.zombies.insert(pid);
+            }
+            Some(process) if process.pgid == pgid => self.running.push(pid),
+            // Gone, or left the group, after the listing named it.
+            Some(_) | None => self.changed = true,
         }
     }
-    if others.is_empty() {
-        Recorded::Gone
-    } else {
-        // Survivors of the old group, or a later group whose leader has exited: not told apart.
-        unconfirmed(format!(
-            "{} process(es) run in the group but its leader is gone",
-            others.len()
-        ))
+
+    const fn settled(&self) -> bool {
+        self.running.is_empty() && !self.changed
     }
 }
 
@@ -148,6 +187,8 @@ pub enum WaitError {
     Unobservable(#[from] io::Error),
     #[error("{0} member(s) of the process group still ran at the deadline")]
     StillRunning(usize),
+    #[error("the members of the process group still changed at the deadline")]
+    Unsettled,
 }
 
 /// Waits until every member of the group `pgid` other than the pids in `keep` (the unreaped
@@ -168,25 +209,35 @@ fn wait_with(
     keep: &[u32],
     deadline: Instant,
 ) -> Result<(), WaitError> {
+    let mut settled = BTreeSet::new();
+    // Listings in a row that found nothing running but changed under the look.
+    let mut changing = 0;
     loop {
-        let mut running = Vec::new();
+        let mut look = Look::default();
         for pid in source.members(pgid)? {
-            if keep.contains(&pid) {
-                continue;
-            }
-            match source.process(pid)? {
-                Some(process) if !process.zombie && process.pgid == pgid => running.push(pid),
-                _ => {}
+            if !keep.contains(&pid) {
+                look.note(pid, source.process(pid)?, pgid, &settled);
             }
         }
-        if running.is_empty() {
+        if look.settled() {
             return Ok(());
         }
         let now = Instant::now();
-        if now >= deadline {
-            return Err(WaitError::StillRunning(running.len()));
+        if look.running.is_empty() {
+            // Nothing runs but the listing changed under the look: list again at once, also
+            // at the deadline, unless the group keeps changing past it.
+            changing += 1;
+            if now >= deadline && changing > JUDGE_ROUNDS {
+                return Err(WaitError::Unsettled);
+            }
+        } else {
+            changing = 0;
+            if now >= deadline {
+                return Err(WaitError::StillRunning(look.running.len()));
+            }
+            exit_of_any(&look.running, deadline - now)?;
         }
-        exit_of_any(&running, deadline - now)?;
+        settled = look.zombies;
     }
 }
 
@@ -273,9 +324,10 @@ impl Source for Kernel {
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         // SAFETY: a zeroed `proc_bsdinfo` is a valid output buffer of `size` bytes.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: writes at most `size` bytes into `info`.
+        // SAFETY: writes at most `size` bytes into `info`. A nonzero argument lets XNU answer
+        // for a zombie too (its `proc_pidinfo` looks zombies up only then).
         let read = unsafe {
-            libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+            libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
         };
         if read == size {
             return Ok(Some(Process {
@@ -285,8 +337,8 @@ impl Source for Kernel {
             }));
         }
         let error = io::Error::last_os_error();
-        // A pid that names no process fails with ESRCH. A zombie has no task for some flavours,
-        // but PROC_PIDTBSDINFO answers it; any other failure is not taken to mean "no process".
+        // A pid that names no process fails with ESRCH; any other failure is not taken to mean
+        // "no process".
         if error.raw_os_error() == Some(libc::ESRCH) {
             return Ok(None);
         }
@@ -302,12 +354,20 @@ impl Source for Kernel {
             let mut pids = vec![0 as libc::pid_t; capacity];
             let bytes = libc::c_int::try_from(capacity * std::mem::size_of::<libc::pid_t>())
                 .map_err(|_| io::Error::other("the process group is too large to list"))?;
+            // `proc_listpids` returns 0 both for an empty group and for a failed call, which
+            // only `errno` tells apart, so it is cleared first.
+            // SAFETY: `__error` returns this thread's `errno`.
+            unsafe { *libc::__error() = 0 };
             // SAFETY: writes at most `bytes` bytes into `pids`.
             let got = unsafe {
                 libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), bytes)
             };
-            if got < 0 {
-                return Err(io::Error::last_os_error());
+            if got < 0 || (got == 0 && io::Error::last_os_error().raw_os_error() != Some(0)) {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("process group {pgid} cannot be listed: {error}"),
+                ));
             }
             let count = usize::try_from(got).unwrap_or(0) / std::mem::size_of::<libc::pid_t>();
             // A full buffer may have been cut short: list again with more room.

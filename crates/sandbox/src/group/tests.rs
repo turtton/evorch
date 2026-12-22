@@ -167,6 +167,104 @@ fn a_wait_counts_what_still_runs_at_the_deadline() {
     assert!(wait_with(&table, 500, &[500, 501], deadline).is_ok());
 }
 
+/// A process table that moves on at each listing: listing `n` names the members of `steps[n]`,
+/// and every look after it already sees `steps[n + 1]` (the last table stays in force).
+struct Changing {
+    steps: Vec<Table>,
+    listed: std::cell::Cell<usize>,
+}
+
+impl Changing {
+    fn table(&self, n: usize) -> &Table {
+        &self.steps[n.min(self.steps.len() - 1)]
+    }
+}
+
+impl Source for Changing {
+    fn process(&self, pid: u32) -> io::Result<Option<Process>> {
+        self.table(self.listed.get()).process(pid)
+    }
+
+    fn members(&self, pgid: u32) -> io::Result<Vec<u32>> {
+        let n = self.listed.get();
+        self.listed.set(n + 1);
+        self.table(n).members(pgid)
+    }
+}
+
+/// A group whose every listing names one new member that is gone when it is looked at.
+#[derive(Default)]
+struct Churning {
+    listed: std::cell::Cell<u32>,
+}
+
+impl Source for Churning {
+    fn process(&self, _pid: u32) -> io::Result<Option<Process>> {
+        Ok(None)
+    }
+
+    fn members(&self, _pgid: u32) -> io::Result<Vec<u32>> {
+        self.listed.set(self.listed.get() + 1);
+        Ok(vec![600 + self.listed.get()])
+    }
+}
+
+/// A listing that names `listed`, after which `then` is in force.
+fn changing(listed: Table, then: Vec<Table>) -> Changing {
+    let mut steps = vec![listed];
+    steps.extend(then);
+    Changing {
+        steps,
+        listed: std::cell::Cell::new(0),
+    }
+}
+
+// Given: a leaderless group whose last listed member A starts a member B and exits between the
+//        listing and the look at A
+// When: the record is judged, and the group is waited for
+// Then: neither confirms the group gone from the stale listing: the fresh listing names B, so
+//       the judgement is unconfirmed and the wait still counts B at its deadline
+#[test]
+fn a_member_that_went_during_the_look_needs_a_fresh_listing() {
+    let source = || {
+        changing(
+            Table::default().with(501, 8, 500, false),
+            vec![Table::default().with(502, 9, 500, false)],
+        )
+    };
+    assert!(matches!(judge(&source(), RECORD), Recorded::Unconfirmed(_)));
+    let deadline = Instant::now() + Duration::from_millis(30);
+    assert!(matches!(
+        wait_with(&source(), 500, &[], deadline),
+        Err(WaitError::StillRunning(1))
+    ));
+
+    // A fresh listing that is empty, or holds only zombies already seen, confirms it.
+    let gone = || {
+        changing(
+            Table::default().with(501, 8, 500, false),
+            vec![Table::default()],
+        )
+    };
+    assert_eq!(judge(&gone(), RECORD), Recorded::Gone);
+    assert!(wait_with(&gone(), 500, &[], deadline).is_ok());
+}
+
+// Given: a leaderless group whose members never stop changing (each listed member is gone when
+//        it is looked at, and the next listing names another)
+// When: it is judged, and waited for
+// Then: the judgement is unconfirmed after its rounds, and the wait ends unsettled at its deadline
+#[test]
+fn a_group_that_keeps_changing_is_never_confirmed_gone() {
+    let source = Churning::default;
+    assert!(matches!(judge(&source(), RECORD), Recorded::Unconfirmed(_)));
+    let deadline = Instant::now() + Duration::from_millis(30);
+    assert!(matches!(
+        wait_with(&source(), 500, &[], deadline),
+        Err(WaitError::Unsettled)
+    ));
+}
+
 #[cfg(target_os = "macos")]
 mod kernel {
     use std::{
@@ -253,6 +351,39 @@ mod kernel {
         kill(member as i32, libc::SIGKILL);
         wait_until_only(pgid, &[], Instant::now() + Duration::from_secs(10)).unwrap();
         assert_eq!(judge_now(record), Recorded::Gone);
+    }
+
+    // Given: a group leader that exited and is not reaped yet
+    // When: it is read and its record judged
+    // Then: the kernel answers for the zombie with its group and start time, so the record is
+    //       judged by its (empty) group, which is gone
+    #[test]
+    fn an_unreaped_leader_is_read_as_a_zombie_of_its_group() {
+        let mut leader = Command::new("/bin/sleep")
+            .arg("0.2")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        let record = record_now(pid).unwrap();
+        // SAFETY: waits for this test's child without reaping it (WNOWAIT).
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0);
+        let zombie = Kernel.process(pid).unwrap().unwrap();
+        assert!(zombie.zombie, "{zombie:?}");
+        assert_eq!(zombie.pgid, pid);
+        assert_eq!(zombie.start, record.leader_start);
+        assert_eq!(judge_now(record), Recorded::Gone);
+        leader.wait().unwrap();
+        assert_eq!(Kernel.process(pid).unwrap(), None);
     }
 
     // Given: a record whose start time is not the running leader's (the pid was reused)
