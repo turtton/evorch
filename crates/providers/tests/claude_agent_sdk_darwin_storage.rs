@@ -11,8 +11,10 @@
 //!
 //! The tests need `EVORCH_CLAUDE_CODE_DARWIN_CLI` (the `claude` binary of the pinned
 //! `@anthropic-ai/claude-agent-sdk-darwin-arm64`, checked against its SHA-256 below) and fail,
-//! never skip, without it. They run `sandbox-exec`, which cannot nest, so they are ignored by
-//! default and run with `--run-ignored only` outside any other sandbox.
+//! never skip, without it. `EVORCH_CLAUDE_CODE_DARWIN_STANDIN` names the bundle's stand-in (CI
+//! sets it from `bundle.json`); without it the stand-in is built from its source. They run
+//! `sandbox-exec`, which cannot nest, so they are ignored by default and run with
+//! `--run-ignored only` outside any other sandbox.
 
 #![cfg(target_os = "macos")]
 
@@ -63,6 +65,24 @@ fn cli() -> PathBuf {
 
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap()
+}
+
+/// The stand-in the CLI finds on its `PATH`: the bundle's own (alone in its directory there), or,
+/// without `EVORCH_CLAUDE_CODE_DARWIN_STANDIN`, one built from the source into `<dir>/security`.
+fn standin(dir: &Path) -> PathBuf {
+    match std::env::var_os("EVORCH_CLAUDE_CODE_DARWIN_STANDIN") {
+        Some(path) => {
+            let path = canonical(Path::new(&path));
+            let names = names(path.parent().unwrap());
+            assert_eq!(
+                names,
+                ["security"],
+                "the bundle's stand-in is not alone in its directory"
+            );
+            path
+        }
+        None => build_standin(dir),
+    }
 }
 
 /// Builds the stand-in from its source into `<dir>/security`.
@@ -231,8 +251,8 @@ impl Launch {
             profile::private(&dir, 0o700);
             dir
         };
-        let standin_dir = make("bin");
-        let standin = build_standin(&standin_dir);
+        let standin = standin(&make("bin"));
+        let standin_dir = standin.parent().unwrap().to_path_buf();
         let empty_bin = make("empty-bin");
         let store = match store {
             Some(store) => canonical(store),
@@ -349,7 +369,14 @@ fn refresh_token(credentials: &Value) -> &str {
 /// shorter than one listing; the names are a sample, never a proof of absence.
 struct Watch {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<(BTreeSet<String>, u64)>,
+    thread: std::thread::JoinHandle<Listed>,
+}
+
+/// What a [`Watch`] saw: the names, the listings that succeeded and those that failed.
+struct Listed {
+    seen: BTreeSet<String>,
+    listings: u64,
+    failures: u64,
 }
 
 impl Watch {
@@ -358,23 +385,35 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
-            let mut seen = BTreeSet::new();
-            let mut listings = 0_u64;
+            let mut listed = Listed {
+                seen: BTreeSet::new(),
+                listings: 0,
+                failures: 0,
+            };
             while !stopped.load(Ordering::Relaxed) {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        seen.insert(entry.file_name().to_string_lossy().into_owned());
+                let names: std::io::Result<Vec<String>> =
+                    std::fs::read_dir(&dir).and_then(|entries| {
+                        entries
+                            .map(|entry| {
+                                entry.map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            })
+                            .collect()
+                    });
+                match names {
+                    Ok(names) => {
+                        listed.seen.extend(names);
+                        listed.listings += 1;
                     }
+                    Err(_) => listed.failures += 1,
                 }
-                listings += 1;
             }
-            (seen, listings)
+            listed
         });
         Self { stop, thread }
     }
 
-    /// The names seen and the number of listings taken.
-    fn finish(self) -> (BTreeSet<String>, u64) {
+    /// What was seen.
+    fn finish(self) -> Listed {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.join().unwrap()
     }
@@ -405,9 +444,15 @@ fn store_entry_allowed(name: &str) -> bool {
             .is_some_and(eight_hex)
 }
 
-fn assert_store_entries(case: &str, seen: &BTreeSet<String>, listings: u64) {
+fn assert_store_entries(case: &str, listed: &Listed) {
+    let Listed {
+        seen,
+        listings,
+        failures,
+    } = listed;
     println!("({case}) store entries seen during the writes: {seen:?} in {listings} listings");
-    assert!(listings > 0);
+    assert!(*listings > 0, "({case}) no listing of the store succeeded");
+    assert_eq!(*failures, 0, "({case}) a listing of the store failed");
     assert!(
         seen.iter().all(|name| store_entry_allowed(name)),
         "({case}) an unexpected store entry appeared: {seen:?}"
@@ -496,10 +541,10 @@ async fn a_sign_in_writes_only_the_file_store() {
         .expect("the login hung")
         .unwrap();
     drain.await.unwrap();
-    let (seen, listings) = watch.finish();
+    let listed = watch.finish();
     assert!(status.success(), "login failed: {}", errors.await.unwrap());
     assert_eq!(launch.store_names(), [".credentials.json"]);
-    assert_store_entries("a", &seen, listings);
+    assert_store_entries("a", &listed);
     let stored = launch.credentials().unwrap();
     assert_eq!(refresh_token(&stored), profile.refresh);
     let mode = std::fs::metadata(launch.store.join(".credentials.json")).unwrap();
@@ -568,8 +613,8 @@ async fn a_refresh_lands_in_the_file_and_the_next_session_uses_the_rotated_token
         launch.store_names()
     );
     assert_eq!(launch.store_names(), [".credentials.json"]);
-    let (seen, listings) = watch.finish();
-    assert_store_entries("b", &seen, listings);
+    let listed = watch.finish();
+    assert_store_entries("b", &listed);
 }
 
 // Given: an expired credential whose refresh token the service refuses (`invalid_grant`)
@@ -585,7 +630,7 @@ async fn an_invalid_grant_clears_the_token_in_the_file() {
 
     let watch = Watch::start(&launch.store);
     let turn = launch.turn().await;
-    let (seen, listings) = watch.finish();
+    let listed = watch.finish();
     assert!(!turn.status.success());
     assert!(mock.refresh_posts() >= 1);
     let stored = launch.credentials().unwrap();
@@ -594,7 +639,7 @@ async fn an_invalid_grant_clears_the_token_in_the_file() {
         json!(""),
         "the dead refresh token was not cleared: {stored}"
     );
-    assert_store_entries("c", &seen, listings);
+    assert_store_entries("c", &listed);
 }
 
 /// A keychain file created by the test, deleted again when dropped.
@@ -732,8 +777,10 @@ async fn without_the_standin_the_cli_does_not_refresh() {
 
     for session in ["first", "second"] {
         let unauthorized_before = mock.oauth_stats().unauthorized_messages;
+        let bearers_before = mock.bearers().len();
         let turn = launch.turn().await;
         let stats = mock.oauth_stats();
+        let bearers = mock.bearers().split_off(bearers_before);
         println!(
             "(e) {session} session ok: {}; refresh requests: {}; 401 answers: {}; output: {}",
             turn.status.success(),
@@ -750,6 +797,13 @@ async fn without_the_standin_the_cli_does_not_refresh() {
         assert!(
             stats.unauthorized_messages > unauthorized_before,
             "the {session} session got no 401 for the expired token"
+        );
+        assert!(
+            !bearers.is_empty()
+                && bearers
+                    .iter()
+                    .all(|bearer| bearer.as_deref() == Some(profile.access.as_str())),
+            "the {session} session sent something other than the expired access token"
         );
         assert_eq!(launch.credentials().unwrap(), before);
     }
