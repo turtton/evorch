@@ -1093,9 +1093,10 @@ async fn a_record_without_evidence_continues_on_a_new_session_from_a_host_summar
     assert_eq!(old.rig.executed.count(), 1);
 }
 
-// Given: a chat of build A with evidence, a successor of build B whose `read` has another schema,
-// and the successor's summary request (B) held at the upstream when that core is retired cleanly
-// When: a third core of build B continues the chat
+// Given: a chat of build A with evidence, a successor of the same build A whose `read` has another
+// schema, and the successor's summary request (B) held at the upstream when that core is retired
+// cleanly
+// When: a third core of build A continues the chat
 // Then: the summary was committed and its first request had started, so that request is neither
 // sent again nor summarized again: the run ends in an error naming a request not confirmed in the
 // host's history, nothing more is sent, no checkpoint or notice is made, no tool runs, and once the
@@ -1108,7 +1109,7 @@ async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarize
     let second = old.rig.next_process(true);
     second
         .runtime
-        .set_running_build_for_fixture(BUILD_B)
+        .set_running_build_for_fixture(BUILD_A)
         .unwrap();
     let in_flight = old.rig.mock.requests().len() + 1;
     old.rig.mock.hold_response(in_flight);
@@ -1124,7 +1125,7 @@ async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarize
     let third = old.rig.next_process(true);
     third
         .runtime
-        .set_running_build_for_fixture(BUILD_B)
+        .set_running_build_for_fixture(BUILD_A)
         .unwrap();
     let mut events = third.bus.subscribe();
     let mut reasons = third.bus.subscribe();
@@ -1170,9 +1171,10 @@ async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarize
     assert_eq!(old.rig.mock.requests().len(), in_flight);
 }
 
-// Given: a chat of build A with evidence and a successor of build B whose `read` has another
-// schema, for which the new session cannot take the run over: its record cannot be written (a
-// directory stands where the record's temporary file goes), so the save fails before the rename
+// Given: a chat of build A with evidence and a successor of the same build A whose `read` has
+// another schema, for which the new session cannot take the run over: its record cannot be written
+// (a directory stands where the record's temporary file goes), so the save fails before the
+// rename
 // When: the run is continued
 // Then: the summary was committed and the session could not take it over, so the run ends once in
 // an error that names the checkpoint, and the old record is not resumed behind it: nothing more
@@ -1187,7 +1189,7 @@ async fn a_summary_committed_whose_session_could_not_take_over_ends_the_run_once
     std::fs::create_dir(copy.join("binding.json.tmp")).unwrap();
     let sent_before = old.rig.mock.requests().len();
     let next = old.rig.next_process(true);
-    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
     let mut events = next.bus.subscribe();
     let mut reasons = next.bus.subscribe();
     let mut audit = next.bus.subscribe();
@@ -1224,7 +1226,7 @@ async fn a_summary_committed_whose_session_could_not_take_over_ends_the_run_once
     let third = old.rig.next_process(true);
     third
         .runtime
-        .set_running_build_for_fixture(BUILD_B)
+        .set_running_build_for_fixture(BUILD_A)
         .unwrap();
     let mut audit_after = third.bus.subscribe();
     let refused = continue_on(&third.runtime, run, "once more");
@@ -1287,8 +1289,8 @@ async fn a_changed_catalog_beside_a_lost_copy_or_another_version_is_refused_with
     }
 }
 
-// Given: a record whose saved catalog digest is not a well-formed digest, and a successor of build
-// B whose `read` has another schema
+// Given: a record whose saved catalog digest is not a well-formed digest, and a
+// successor of build A whose `read` has another schema
 // When: it continues the chat
 // Then: such a digest identifies no catalog, so nothing proves it differs and the run is refused
 // and not summarized.
@@ -1306,11 +1308,12 @@ async fn a_record_whose_saved_catalog_digest_is_malformed_is_refused() {
     )
     .unwrap();
     let next = old.rig.next_process(true);
-    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
     assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, "Recovery:").await;
 }
 
-// Given: a record of another account, and a successor of build B whose `read` has another schema
+// Given: a record of another account, and a successor of the same build A whose `read` has
+// another schema
 // When: it continues the chat
 // Then: the record is of another run's account, which no summary carries: the run is refused and
 // not summarized.
@@ -1328,7 +1331,7 @@ async fn another_account_beside_a_changed_catalog_is_refused_without_an_activati
     )
     .unwrap();
     let next = old.rig.next_process(true);
-    next.runtime.set_running_build_for_fixture(BUILD_B).unwrap();
+    next.runtime.set_running_build_for_fixture(BUILD_A).unwrap();
     assert_refused_as_before(&old, &next, run, Entry::Continue, || {}, "Recovery:").await;
 }
 

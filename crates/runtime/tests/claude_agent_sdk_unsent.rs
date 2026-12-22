@@ -1194,8 +1194,9 @@ fn unactivated_boundary(with_compaction: bool) -> SdkBoundary {
     SdkBoundary::new("boundary-1", RUN, facts).unwrap()
 }
 
-/// The first turn of the run, answered: its record, and the conversation before a checkpoint.
-async fn first_turn(rig: &Rig) -> (std::path::PathBuf, [Message; 2]) {
+/// The first turn of the run, answered: its record, and the conversation a restored run holds
+/// before a checkpoint, with the input it has not sent yet last.
+async fn first_turn(rig: &Rig) -> (std::path::PathBuf, Vec<Message>) {
     let first = request(
         MODEL,
         vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
@@ -1203,7 +1204,11 @@ async fn first_turn(rig: &Rig) -> (std::path::PathBuf, [Message; 2]) {
     let answered = rig.client.send(&rig.auth, &first).await.unwrap();
     (
         run_copy_dir(RUN).unwrap(),
-        [message(Role::User, "hello"), answered.message],
+        vec![
+            message(Role::User, "hello"),
+            answered.message,
+            message(Role::User, LATEST),
+        ],
     )
 }
 
