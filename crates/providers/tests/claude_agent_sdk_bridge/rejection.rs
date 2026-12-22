@@ -428,7 +428,7 @@ async fn the_hello_names_the_pinned_sdk_bytes() {
         identity.sdk_sha256,
         pin["sdk"]["sdkMjsSha256"].as_str().unwrap()
     );
-    assert_eq!(PROTOCOL_VERSION, 14);
+    assert_eq!(PROTOCOL_VERSION, 15);
     rig.session.shutdown().await.unwrap();
 }
 

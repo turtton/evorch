@@ -330,8 +330,9 @@ imports the SDK and sends `hello`:
   macOS `start` and `login` carry no `relay_socket`; on Linux nothing else changes.
 
 The values travel in their own frame rather than in `start` or `login` (as an earlier draft of
-this ADR had it) so that the existing order holds: the host judges `hello` (the protocol, the
-SDK's hash and the pinned versions) before it sends `start` or `login`, and the bridge can start
+this ADR had it) so that the existing order holds: the host judges `hello` (it checks the
+protocol and the pinned versions and records the SDK's hash; Nix verifies that hash when it
+builds the bundle) before it sends `start` or `login`, and the bridge can start
 the CLI only after that. Putting them in `start` or `login` would make the bridge check, import
 the SDK and start the CLI from one frame, before the host had judged what it imported.
 

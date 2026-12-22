@@ -27,7 +27,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
 };
 
 const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -35,6 +35,8 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_RECORDED_DENIALS: usize = 64;
+/// The first and the longest pause after an accept that failed for want of a resource.
+const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(10), Duration::from_secs(1));
 
 /// Exact `host:port` destinations a child may reach through the relay.
 #[derive(Debug, Clone, Default)]
@@ -165,9 +167,18 @@ struct Counters {
 
 /// A running relay. Dropping it stops accepting and removes the socket (a loopback
 /// relay closes its listener).
+///
+/// The relay holds its listener itself, not only through its accept task, so the
+/// binding (and the loopback port a child's profile names) stays owned for the
+/// relay's whole life. The task retries the accept errors that concern one
+/// connection or a passing want of resources; any other ends it, and the relay then
+/// reports the failure through [`failure`](Self::failure) and [`failed`](Self::failed)
+/// instead of looking as if it still served.
 pub struct EgressRelay {
     endpoint: Endpoint,
     counters: Arc<Counters>,
+    _binding: Arc<dyn std::any::Any + Send + Sync>,
+    failure: watch::Receiver<Option<String>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -185,13 +196,12 @@ impl EgressRelay {
     pub fn start(socket: PathBuf, policy: EgressPolicy, connector: Connector) -> io::Result<Self> {
         let listener = UnixListener::bind(&socket)?;
         std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        let counters = Arc::new(Counters::default());
-        let task = accept_loop(listener, policy, connector, Arc::clone(&counters));
-        Ok(Self {
-            endpoint: Endpoint::Socket(socket),
-            counters,
-            task,
-        })
+        Ok(Self::serving(
+            listener,
+            Endpoint::Socket(socket),
+            policy,
+            connector,
+        ))
     }
 
     /// Listens on a fresh TCP port of `127.0.0.1`, which the relay holds until it is
@@ -207,13 +217,63 @@ impl EgressRelay {
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
         let address = listener.local_addr()?;
+        Ok(Self::serving(
+            listener,
+            Endpoint::Loopback(address),
+            policy,
+            connector,
+        ))
+    }
+
+    fn serving(
+        listener: impl Accepting,
+        endpoint: Endpoint,
+        policy: EgressPolicy,
+        connector: Connector,
+    ) -> Self {
+        let listener = Arc::new(listener);
         let counters = Arc::new(Counters::default());
-        let task = accept_loop(listener, policy, connector, Arc::clone(&counters));
-        Ok(Self {
-            endpoint: Endpoint::Loopback(address),
+        let (report, failure) = watch::channel(None);
+        let task = accept_loop(
+            Arc::clone(&listener),
+            policy,
+            connector,
+            Arc::clone(&counters),
+            report,
+        );
+        Self {
+            endpoint,
             counters,
+            _binding: listener,
+            failure,
             task,
-        })
+        }
+    }
+
+    /// Why the relay stopped accepting, once it has; `None` while it serves.
+    pub fn failure(&self) -> Option<String> {
+        let failure = self.failure.borrow();
+        match &*failure {
+            Some(why) => Some(why.clone()),
+            None if self.failure.has_changed().is_err() => Some(ACCEPT_TASK_ENDED.to_owned()),
+            None => None,
+        }
+    }
+
+    /// Resolves once the relay has stopped accepting, with why; never while it serves.
+    pub async fn failed(&self) -> String {
+        let mut failure = self.failure.clone();
+        loop {
+            if let Some(why) = failure.borrow_and_update().clone() {
+                return why;
+            }
+            if failure.changed().await.is_err() {
+                return failure
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| ACCEPT_TASK_ENDED.to_owned());
+            }
+        }
     }
 
     /// The socket of a relay started with [`start`](Self::start).
@@ -261,8 +321,10 @@ impl Drop for EgressRelay {
     }
 }
 
+const ACCEPT_TASK_ENDED: &str = "the egress relay's accept task ended";
+
 /// A listener the relay accepts on.
-trait Accepting: Send + 'static {
+trait Accepting: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn next(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
@@ -281,17 +343,77 @@ impl Accepting for TcpListener {
     }
 }
 
-/// Accepts on `listener` until it fails, serving each connection under the connection limit.
-fn accept_loop(
-    listener: impl Accepting,
+/// What an accept error means for the listener.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptError {
+    /// It concerns the one connection being accepted (aborted, reset, interrupted).
+    Connection,
+    /// The process or the system is short of a resource for now; retry after a pause.
+    Exhausted,
+    /// The listener itself is broken; nothing more can be accepted.
+    Terminal,
+}
+
+fn classify(error: &io::Error) -> AcceptError {
+    use io::ErrorKind;
+    match error.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
+            return AcceptError::Exhausted;
+        }
+        Some(libc::EPROTO | libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTUNREACH) => {
+            return AcceptError::Connection;
+        }
+        _ => {}
+    }
+    match error.kind() {
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::TimedOut => AcceptError::Connection,
+        ErrorKind::OutOfMemory => AcceptError::Exhausted,
+        _ => AcceptError::Terminal,
+    }
+}
+
+/// Accepts on `listener` until it breaks, serving each connection under the connection
+/// limit, and reports the break through `report`.
+fn accept_loop<L: Accepting>(
+    listener: Arc<L>,
     policy: EgressPolicy,
     connector: Connector,
     counters: Arc<Counters>,
+    report: watch::Sender<Option<String>>,
 ) -> tokio::task::JoinHandle<()> {
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let policy = Arc::new(policy);
     tokio::spawn(async move {
-        while let Ok(stream) = listener.next().await {
+        let mut backoff = ACCEPT_BACKOFF.0;
+        loop {
+            let stream = match listener.next().await {
+                Ok(stream) => stream,
+                Err(error) => match classify(&error) {
+                    AcceptError::Connection => {
+                        tracing::debug!(%error, "egress relay accept failed for one connection");
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    AcceptError::Exhausted => {
+                        tracing::warn!(%error, ?backoff, "egress relay accept is short of resources");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(ACCEPT_BACKOFF.1);
+                        continue;
+                    }
+                    AcceptError::Terminal => {
+                        tracing::error!(%error, "egress relay stopped accepting");
+                        report.send_replace(Some(format!(
+                            "the egress relay stopped accepting: {error}"
+                        )));
+                        return;
+                    }
+                },
+            };
+            backoff = ACCEPT_BACKOFF.0;
             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
                 continue; // over the limit: close the connection
             };
@@ -705,5 +827,113 @@ mod tests {
         tokio::task::yield_now().await;
         let refused = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
         assert!(refused.is_err(), "the port still accepts after the drop");
+    }
+
+    /// A listener that hands out a scripted sequence of accepts, then none, and records
+    /// when it is dropped.
+    struct Scripted {
+        accepts: Mutex<std::collections::VecDeque<io::Result<tokio::io::DuplexStream>>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Scripted {
+        fn new(
+            accepts: Vec<io::Result<tokio::io::DuplexStream>>,
+        ) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let listener = Self {
+                accepts: Mutex::new(accepts.into()),
+                dropped: Arc::clone(&dropped),
+            };
+            (listener, dropped)
+        }
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Accepting for Scripted {
+        type Stream = tokio::io::DuplexStream;
+        async fn next(&self) -> io::Result<Self::Stream> {
+            let next = self.accepts.lock().unwrap().pop_front();
+            match next {
+                Some(accept) => accept,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn scripted_relay(listener: Scripted) -> EgressRelay {
+        let connector: Connector = Arc::new(|_, _| {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) }) as Connected
+        });
+        EgressRelay::serving(
+            listener,
+            Endpoint::Loopback((Ipv4Addr::LOCALHOST, 9).into()),
+            EgressPolicy::anthropic_inference(),
+            connector,
+        )
+    }
+
+    #[test]
+    fn accept_errors_of_one_connection_or_of_resources_are_recoverable() {
+        let os = io::Error::from_raw_os_error;
+        assert_eq!(classify(&os(libc::ECONNABORTED)), AcceptError::Connection);
+        assert_eq!(classify(&os(libc::EPROTO)), AcceptError::Connection);
+        assert_eq!(classify(&os(libc::EINTR)), AcceptError::Connection);
+        assert_eq!(classify(&os(libc::EMFILE)), AcceptError::Exhausted);
+        assert_eq!(classify(&os(libc::ENFILE)), AcceptError::Exhausted);
+        assert_eq!(classify(&os(libc::ENOBUFS)), AcceptError::Exhausted);
+        assert_eq!(classify(&os(libc::EBADF)), AcceptError::Terminal);
+        assert_eq!(classify(&os(libc::EINVAL)), AcceptError::Terminal);
+    }
+
+    // Given: a listener whose first accepts fail with an aborted connection and with too
+    //        many open files, and whose next accept is a client
+    // When: the client sends a request
+    // Then: the relay still serves it, and reports no failure
+    #[tokio::test]
+    async fn the_relay_keeps_accepting_after_a_recoverable_accept_error() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (listener, _dropped) = Scripted::new(vec![
+            Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Ok(server),
+        ]);
+        let relay = scripted_relay(listener);
+
+        let response = exchange_on(client, b"GET / HTTP/1.1\r\n\r\n").await;
+
+        assert!(response.starts_with(b"HTTP/1.1 405"), "{response:?}");
+        assert_eq!(relay.stats().denied, 1);
+        assert_eq!(relay.failure(), None);
+    }
+
+    // Given: a listener whose accept fails with an error of the listener itself
+    // When: the relay meets it
+    // Then: the relay reports the failure to its owner, and still holds the listener (and
+    //       with it the port) until the relay is dropped
+    #[tokio::test]
+    async fn a_terminal_accept_error_is_reported_and_the_binding_stays_owned() {
+        let (listener, dropped) =
+            Scripted::new(vec![Err(io::Error::from_raw_os_error(libc::EBADF))]);
+        let relay = scripted_relay(listener);
+
+        let why = relay.failed().await;
+
+        assert!(
+            why.starts_with("the egress relay stopped accepting"),
+            "{why}"
+        );
+        assert_eq!(relay.failure(), Some(why));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the listener went with the task"
+        );
+        drop(relay);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

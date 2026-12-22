@@ -94,6 +94,9 @@ pub enum BridgeError {
     Fatal { code: String, message: String },
     #[error("bridge pipe ended; stderr tail: {stderr_tail}")]
     Eof { stderr_tail: String },
+    /// The launch's egress relay stopped accepting, so the child has no way out any more.
+    #[error("{0}")]
+    Relay(String),
     #[error("no pending MCP call {0}")]
     UnknownCall(String),
     #[error("timed out waiting for the bridge")]
@@ -160,7 +163,7 @@ impl BridgeError {
         match self {
             Self::Bundle(_) => F::Bundle,
             Self::Auth(_) => F::CredentialCheck,
-            Self::Sandbox(_) => F::Sandbox,
+            Self::Sandbox(_) | Self::Relay(_) => F::Sandbox,
             Self::Spawn(_) => F::Spawn,
             Self::Protocol(_) => F::Protocol,
             Self::Startup(_) => F::Startup,
@@ -1304,8 +1307,15 @@ impl BridgeSession {
         Ok(())
     }
 
+    /// The next frame, or the relay's failure once it has stopped accepting: a session whose
+    /// relay is gone is not reported as running.
     async fn read_frame(&mut self) -> Result<BridgeFrame, BridgeError> {
-        match self.reader.read().await? {
+        let frame = tokio::select! {
+            biased;
+            why = self.relay.failed() => return Err(BridgeError::Relay(why)),
+            frame = self.reader.read() => frame?,
+        };
+        match frame {
             Some(frame) => Ok(frame),
             None => Err(BridgeError::Eof {
                 stderr_tail: self.stderr_tail_text(),
