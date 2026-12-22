@@ -25,7 +25,7 @@ pub(crate) struct Source {
     pub output_ref: String,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OutputKind {
     Completed,

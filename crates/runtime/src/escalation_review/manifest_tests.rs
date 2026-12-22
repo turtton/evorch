@@ -1092,3 +1092,48 @@ async fn credential_shaped_metadata_is_redacted_and_the_event_still_reaches_stor
         .expect("storage accepts the redacted record");
     storage.close();
 }
+
+// Given: a manifest recorded by an earlier build, before the final-review item existed / When:
+// its JSON is read / Then: the missing item is absent, and a fresh manifest with no item omits
+// the key rather than sending null
+#[tokio::test]
+async fn an_older_manifest_without_the_final_review_item_still_reads() {
+    let mut fixture = Fixture::new(RULES_TEXT);
+    let model = scripted(APPROVE);
+    QuickModelReviewer::new(model)
+        .review_scoped_with_context(
+            "run-1",
+            "pwd",
+            "check",
+            Some(fixture.context(run_with(&[]))),
+            ShellAccess::Host,
+        )
+        .await
+        .unwrap();
+    let recorded = serde_json::to_value(fixture.manifest()).unwrap();
+    assert!(
+        recorded["context"].get("evorch_final_reviews").is_none(),
+        "a payload with no item omits the key"
+    );
+    assert!(recorded["context"].get("run_verification").is_none());
+    // A record written before either field existed has neither key and still reads.
+    let mut old = recorded.clone();
+    old["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("evorch_final_reviews");
+    old["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("run_verification");
+    let read: ReviewManifest = serde_json::from_value(old).unwrap();
+    assert!(
+        read.context
+            .as_ref()
+            .unwrap()
+            .evorch_final_reviews
+            .is_none()
+    );
+    assert!(read.context.as_ref().unwrap().run_verification.is_none());
+    assert!(read.context.as_ref().unwrap().root_run_id == "run-1");
+}

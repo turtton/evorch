@@ -17,6 +17,7 @@ mod run_js_dispatch;
 mod shell_escalation_off_composition;
 mod shell_escalation_runtime;
 mod shell_escalation_settings_race;
+mod shell_final_review_runtime;
 mod shell_jobs_integration;
 mod shell_merge_review_runtime;
 mod shell_merge_verification_runtime;

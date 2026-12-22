@@ -146,6 +146,10 @@ pub struct ReviewedContext {
     /// Same digest rule as `harness_facts`, over `context.run_verification`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_verification: Option<Digest>,
+    /// The `evorch_final_reviews` item as sent, by hash and size. Absent when the payload had
+    /// none. Same digest rule as `harness_facts`, over `context.evorch_final_reviews`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evorch_final_reviews: Option<Digest>,
     /// Exact ledger revision and digest of the bounded evidence as sent, never its body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_brief: Option<LaneBriefRecord>,
@@ -466,6 +470,10 @@ impl ReviewContext {
                 Digest::of(&value.to_string())
             }),
             run_verification: self.run_verification.as_ref().map(|item| {
+                let value = serde_json::to_value(item).unwrap_or_default();
+                Digest::of(&value.to_string())
+            }),
+            evorch_final_reviews: self.evorch_final_reviews.as_ref().map(|item| {
                 let value = serde_json::to_value(item).unwrap_or_default();
                 Digest::of(&value.to_string())
             }),

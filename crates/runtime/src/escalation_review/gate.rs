@@ -44,22 +44,48 @@ pub struct EvidenceStamp {
 /// The link and context snapshot used by an automatic review. A provider failure
 /// after a snapshot was taken cannot reopen a stale call via human fallback.
 /// Newer facts do not change the link; only its lifecycle does.
-#[derive(Default)]
-struct LinkWatch(Mutex<Option<(LinkAnchor, EvidenceStamp)>>);
+struct LinkWatch(Mutex<Option<Watched>>);
+
+struct Watched {
+    anchor: LinkAnchor,
+    stamp: EvidenceStamp,
+    /// The final-review item the review was given, when one was presented.
+    final_reviews: Option<super::FinalReviewsWatch>,
+}
+
+impl Default for LinkWatch {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
 
 impl LinkWatch {
-    fn note(&self, anchor: LinkAnchor, stamp: EvidenceStamp) {
+    fn note(
+        &self,
+        anchor: LinkAnchor,
+        stamp: EvidenceStamp,
+        final_reviews: Option<super::FinalReviewsWatch>,
+    ) {
         *self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor, stamp));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Watched {
+            anchor,
+            stamp,
+            final_reviews,
+        });
     }
 
-    fn noted(&self) -> Option<(LinkAnchor, EvidenceStamp)> {
-        *self
-            .0
+    fn noted(&self) -> Option<Watched> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|watched| Watched {
+                anchor: watched.anchor,
+                stamp: watched.stamp,
+                final_reviews: watched.final_reviews.clone(),
+            })
     }
 }
 
@@ -248,6 +274,28 @@ impl SandboxEscalationGate {
         )
     }
 
+    /// The final-review verdict lines for the same merge, when the run's own verification pins an
+    /// explicit repository and the registered final Reviewers present a consistent set for it.
+    fn final_reviews(
+        &self,
+        ctx: &ToolExecutionContext,
+        run_verification: Option<&super::RunVerification>,
+    ) -> Option<super::FinalReviewsSet> {
+        let target = run_verification?.review_target()?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .and_then(crate::AgentRuntime::from_weak)?;
+        let caller = ctx.run_id.parse::<RunId>().ok()?;
+        let candidates = runtime.final_review_candidates(caller)?;
+        super::final_reviews::select(
+            candidates.parent,
+            &candidates.thread,
+            &target,
+            candidates.sources,
+        )
+    }
+
     fn input_stamp(&self, ctx: &ToolExecutionContext) -> Option<EvidenceStamp> {
         let shared = self.runtime.as_ref()?.upgrade()?;
         let run_id = ctx.run_id.parse::<crate::RunId>().ok()?;
@@ -274,14 +322,15 @@ impl SandboxEscalationGate {
         watch: &LinkWatch,
     ) -> Option<&'static str> {
         let watched = watch.noted();
-        let link_changed = if let Some((anchor, _)) = watched {
-            !anchor
+        let link_changed = if let Some(watched) = &watched {
+            !watched
+                .anchor
                 .still_holds(self.pull_request_service().as_ref(), &ctx.run_id)
                 .await
         } else {
             false
         };
-        let stamp = reviewed_stamp.or(watched.map(|(_, stamp)| stamp));
+        let stamp = reviewed_stamp.or(watched.as_ref().map(|watched| watched.stamp));
         let review_changed = stamp.is_some_and(|expected| {
             self.runtime
                 .as_ref()
@@ -289,8 +338,21 @@ impl SandboxEscalationGate {
                 .and_then(|runtime| runtime.current_review_stamp(ctx.run_id.parse().ok()?))
                 != Some(expected)
         });
+        let final_reviews_changed = watched
+            .as_ref()
+            .and_then(|watched| watched.final_reviews.as_ref())
+            .is_some_and(|expected| {
+                self.runtime
+                    .as_ref()
+                    .and_then(crate::AgentRuntime::from_weak)
+                    .and_then(|runtime| {
+                        runtime.final_review_watch(ctx.run_id.parse().ok()?, expected)
+                    })
+                    .is_none_or(|current| &current != expected)
+            });
         if link_changed
             || review_changed
+            || final_reviews_changed
             || starting_stamp.is_some_and(|stamp| self.input_stamp(ctx) != Some(stamp))
         {
             Some("review context changed during review")
@@ -598,14 +660,21 @@ impl ShellEscalationGate for SandboxEscalationGate {
                         .await;
                 let snapshot = self.review_context_for(ctx, input.facts, Some(justification))?;
                 let run_verification = self.run_verification(ctx, command, &execution);
+                let final_reviews = self.final_reviews(ctx, run_verification.as_ref());
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (
-                        Some(context.with_run_verification(run_verification)),
+                        Some(
+                            context
+                                .with_run_verification(run_verification)
+                                .with_evorch_final_reviews(
+                                    final_reviews.as_ref().map(|set| set.item.clone()),
+                                ),
+                        ),
                         Some(stamp),
                     )
                 });
                 if let Some(stamp) = stamp {
-                    watch.note(input.anchor, stamp);
+                    watch.note(input.anchor, stamp, final_reviews.map(|set| set.watch));
                 }
                 let verdict = reviewer
                     .review_execution_with_context(
@@ -655,7 +724,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                     (Some(context), Some(stamp))
                 });
                 if let Some(stamp) = stamp {
-                    watch.note(input.anchor, stamp);
+                    watch.note(input.anchor, stamp, None);
                 }
                 let verdict = reviewer
                     .review_file_access(&ctx.run_id, request, context)

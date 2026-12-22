@@ -22,7 +22,7 @@ use support::{ScriptedModel, text_response, tool_response, tool_responses};
 use tools::{RunJs, ToolExecutor, tools::run_js::WorkerLauncher};
 
 #[path = "../support/merge_gh.rs"]
-mod merge_gh;
+pub(crate) mod merge_gh;
 use merge_gh::{FakeGh, FakeGhSandbox, merge_command, view_command};
 
 const REQUEST: &str = "Fix the bug, open a pull request, and merge it once CI passes.";

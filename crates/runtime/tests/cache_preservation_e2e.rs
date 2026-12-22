@@ -6524,11 +6524,14 @@ fn normal_run_baseline(wire: Wire) -> (&'static str, &'static str) {
             // oneOf / allOf / anyOf / not (an intentional one-time tools-only change; the
             // System digest is unchanged).
             "ebf15fca266c97ea3c35276f6ef7bf62eaae08b28003853dec19b637071ede3e",
-            "141f59e058af0883abd5bb49e735c24019a6e31f0e5f5b4fb2519521548194b0",
+            // Re-taken after #1948: the Worker preset gained its merge procedure sentence
+            // (an intentional one-time System change; the tools digest is unchanged).
+            "b04bb349683f773507b2acf06bf881ee4bbd0e48419f99b2fcaa47fd1ac65f8a",
         ),
         Wire::Responses | Wire::Codex => (
             "8431de1cd525b0cf581976ff7c3f9c5c2e18fa0c9f6c3754dcc38f253c16b6a7",
-            "c31e9eece076740ea4371ab74c95731b455fd823a720a11d133eb9e44cef5614",
+            // Re-taken after #1948 with the Worker preset sentence.
+            "abe8a6daa7f3231372f59b038c75ea196e3cdb9eea906c990bbc9f7b53bbadf6",
         ),
     }
 }

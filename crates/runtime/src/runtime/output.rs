@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod attachment_tests;
+#[cfg(test)]
+#[path = "output/final_review_tests.rs"]
+mod final_review_tests;
 pub(super) mod idle;
 #[path = "output/idle/adoption.rs"]
 mod input_adoption;
@@ -625,6 +628,131 @@ impl AgentRuntime {
             worker,
             models: candidates.models,
         })
+    }
+
+    /// The registered final Reviewers of this run's parent, with the completed output the
+    /// verdict line is read from. Only this process's `RunRegistry.entries` are consulted, under
+    /// the registry locks and with bounded copies: no saved child, pending admission, restored
+    /// endpoint, await or I/O. `None` when the relation, provenance or a size limit fails.
+    pub(crate) fn final_review_candidates(
+        &self,
+        caller: RunId,
+    ) -> Option<crate::escalation_review::final_reviews::FinalReviewCandidates> {
+        use crate::escalation_review::final_reviews::{
+            CANDIDATE_LIMIT, FinalReviewCandidates, FinalReviewSource, OUTPUT_LIMIT, TOTAL_LIMIT,
+        };
+        // Registration's lock order is admissions -> runs, never the reverse.
+        let _admissions = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runs = lock_runs(&self.shared.runs);
+        let caller_entry = runs.get(&caller)?;
+        if caller_entry.role != agents::Role::Worker {
+            return None;
+        }
+        let parent = caller_entry.parent?;
+        if !runs.contains_key(&parent) {
+            return None;
+        }
+        let thread = caller_entry.review_thread.clone()?;
+        let mut sources = Vec::new();
+        for (id, entry) in runs.iter() {
+            if entry.parent != Some(parent)
+                || entry.review_thread.as_deref() != Some(thread.as_str())
+                || entry.role != agents::Role::Reviewer
+                || entry.config.category.is_some()
+            {
+                continue;
+            }
+            let Some(basis) = &entry.config.review_basis else {
+                continue;
+            };
+            let Some(worker) = runs.get(&basis.worker) else {
+                continue;
+            };
+            if worker.parent != Some(parent)
+                || worker.review_thread.as_deref() != Some(thread.as_str())
+                || !is_implementation_worker(
+                    worker.role,
+                    worker.config.purpose,
+                    worker.config.conversation,
+                    worker.config.category.as_deref(),
+                )
+            {
+                continue;
+            }
+            // From here the registered Reviewer is a candidate: an unknown completion or a
+            // missing provenance leaves the target unknown, so no approval is taken from the rest.
+            if !entry.review_source_current || !worker.review_source_current {
+                return None;
+            }
+            if sources.len() == CANDIDATE_LIMIT {
+                return None;
+            }
+            // Only the bounded length is read under the lock; a blank or unreadable output
+            // fails the verdict-line parse after the lock is released.
+            let (kind, generation, bytes) = with_output(entry, |_, status, output| {
+                let kind = attachment_kind(entry, status)?;
+                let output = output?;
+                let generation = match status {
+                    OutputStatus::Completed => entry.completion_notice.generation,
+                    OutputStatus::TurnCompleted => entry
+                        .idle_turn
+                        .as_ref()
+                        .map(|turn| turn.notice.generation)?,
+                    _ => return None,
+                };
+                Some((kind, generation, output.len()))
+            })?;
+            if bytes > OUTPUT_LIMIT {
+                return None;
+            }
+            let total: usize = sources
+                .iter()
+                .map(|source: &FinalReviewSource| source.output.len())
+                .sum::<usize>()
+                + bytes;
+            if total > TOTAL_LIMIT {
+                return None;
+            }
+            let output = with_output(entry, |_, _, output| output.map(str::to_owned))?;
+            sources.push(FinalReviewSource {
+                reviewer: *id,
+                worker: basis.worker,
+                basis: basis.clone(),
+                kind,
+                generation,
+                output,
+            });
+        }
+        Some(FinalReviewCandidates {
+            parent,
+            thread,
+            sources,
+        })
+    }
+
+    /// The comparison value of the final-review set that would be presented now for the same
+    /// target. `None` when the candidates cannot be read or the selection no longer yields the
+    /// same set.
+    pub(crate) fn final_review_watch(
+        &self,
+        caller: RunId,
+        expected: &crate::escalation_review::FinalReviewsWatch,
+    ) -> Option<crate::escalation_review::FinalReviewsWatch> {
+        let candidates = self.final_review_candidates(caller)?;
+        if candidates.parent != expected.parent || candidates.thread != expected.thread {
+            return None;
+        }
+        crate::escalation_review::final_reviews::select(
+            candidates.parent,
+            &candidates.thread,
+            &expected.target,
+            candidates.sources,
+        )
+        .map(|set| set.watch)
     }
 
     /// No storage/continuation enrichment, restoration, wake, ACK or progress.
