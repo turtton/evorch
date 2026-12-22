@@ -5,259 +5,309 @@
 **Proposed** (2026-12-22). Docs only; nothing is implemented. It extends
 [ADR 0048](0048-claude-subscription-agent-sdk.md), which lists platforms other than x86_64 Linux
 as out of scope, and it is step 11 of [ADR 0052](0052-macos-seatbelt-tool-sandbox.md), split out
-into its own design. The owner's open questions are listed in
+into its own design. The owner's open questions are in
 [Open questions for the owner](#open-questions-for-the-owner). Until they are answered and the
-gate in D2 passes, a Claude subscription provider on macOS keeps refusing runs before anything
-starts (ADR 0048, "Managed sign-in", item 6).
-
-## Context
-
-- **Packaging.** The SDK bridge is packaged for x86_64-linux only: `pin.json` has one platform,
-  `claudeAgentSdkBridge` in `flake.nix` has `meta.platforms = [ "x86_64-linux" ]`, and only that
-  system embeds the bundle in `evorch` and `evorch-core` (`bundledSdkEnv`). Other systems print
-  `none` from `--print-claude-agent-sdk-bundle`. `package-lock.json` already holds the
-  `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.329 tarball with its integrity, which matches
-  the registry (checked 2026-12-22).
-- **The Linux boundary** (`crates/sandbox/src/inference.rs`) is bwrap with user, PID, IPC, UTS and
-  network namespaces: a read-only runtime closure, an empty `/work`, private tmpfs `/tmp` and
-  `/home`, the run's transcript directory, the profile's credential store on live launches
-  (`/session/auth`) and the relay socket. Inside, the bridge listens on its private loopback
-  (`egress-forwarder.mjs`) and hands each connection to the host relay socket; the CLI reaches it
-  through `HTTPS_PROXY=http://127.0.0.1:<port>`. `isolation.mjs` proves at start that the namespace
-  has no route (`ENETUNREACH` for direct IPv4 and IPv6).
-- **Sign-in on Linux** (ADR 0048, "Managed sign-in"): the pinned CLI keeps its OAuth credential in
-  `<store>/.credentials.json`, where `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`. The host
-  commits a proven sign-in with one `renameat` into the profile's `store/`, binds the profile to one
-  account by its `account` file, allowlists the store's entries and gates every hand-over on the
-  credential file's generation (`sidecars/claude-agent-sdk/GATE.md`, "PR 1C").
-- **The macOS CLI uses the login Keychain.** Its credential storage goes through the `security`
-  command, not only the store directory. So the Linux model (one `renameat` into `store/`, account
-  bound by file, generation gate on a file) does not carry over unless the CLI can be made to use
-  its file store.
-- **The Seatbelt backend** (ADR 0052) is implemented through step 10: the launcher and its
-  ownership states, descriptor closing, Mach port reset, the profile compiler, Mach-O library
-  visibility (step 10), the network variant (step 9) and the macOS CI job (`macos-seatbelt`).
-
-### What the pinned macOS CLI does with credentials (checked 2026-12-22)
-
-Method: the `claude` binary of `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.329 (Claude Code
-2.1.329, Mach-O arm64, signed by Anthropic with the hardened runtime, SHA-256
-`8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550`, tarball integrity equal to the
-lock), read statically from its embedded JavaScript, plus two offline runs on the developer's Mac.
-No account, token or network was used.
-
-1. **The file-store fallback exists.** The darwin build composes its secure storage as the
-   Keychain first and the plaintext file second (`keychain-with-plaintext-fallback`, built with
-   write proving). The plaintext file is `<store>/.credentials.json`, mode `0600`, `<store>` chosen
-   as on Linux (`CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`). The Keychain leg runs
-   `security` found **through `PATH`** (`find-generic-password`, `add-generic-password` through
-   `security -i`, `delete-generic-password`, `show-keychain-info`); no credential code calls
-   `/usr/bin/security` by its absolute path. There is no environment variable that turns the
-   Keychain leg off.
-2. **Reads fall back.** A plain read that gets no item from the Keychain reads the file. Offline
-   run: a synthetic `.credentials.json` in a temporary store, `CLAUDE_CONFIG_DIR` and `HOME` in
-   temporary directories, and `claude auth status` reports `loggedIn: true` both with no `security`
-   on `PATH` and with a stand-in `security` that exits 44 ("item not found").
-3. **Writes do not fall back when the Keychain leg cannot be read.** Token refresh, clearing a dead
-   refresh token and saving account ids go through a read-modify-write (`mutate`) that first reads
-   the Keychain strictly. Static reading: a `security` that cannot be started returns exit code 1
-   from the CLI's process helper, which the strict read classifies as "read failed" (only 0, 44
-   and 36 are known codes), and the write is skipped (`read_failed_skip_write`). So denying the
-   execution of `security` alone would let a session start from the file but lose every rotated
-   refresh token, and the profile would die at the next refresh. This is static reading only and is
-   what D2's gate must confirm or refute.
-4. **A Keychain that answers "item not found" sends writes to the file.** With exit 44 the strict
-   read returns no item and the read moves to the file; a failed `add-generic-password` that is not
-   a timeout, a signal or a locked Keychain (exit 36 with a known item) is not transient, so the
-   write goes to the file; a delete with exit 44 counts as done. Static reading only.
-
-The whole design below depends on points 3 and 4, so the first implementation step is the gate
-that observes them on the pinned CLI (D2).
+gates in the implementation plan pass, a Claude subscription provider on macOS keeps refusing runs
+before anything starts, as it does today (ADR 0048, "Managed sign-in", item 6).
 
 ## Threat model
 
 This section comes first so that the means below serve it.
 
-**What the child is.** The bridge (Node) and the pinned Claude Code CLI. They run no tool: the
-built-in tool set is empty, the only MCP server is the host's, and every tool call is executed by
-the host outside the child with the run's own role, approval and tool sandbox (ADR 0048 §2, §4).
-Model output therefore reaches the host's tool path, not code in the child.
+**What the child is.** The bridge (Node) and the pinned Claude Code CLI, in every launch mode of
+ADR 0048: a run's resident session, the disposable auxiliary sessions (title, routing, escalation
+review with the CLI's structured output), the disposable search session (the CLI's built-in
+`WebSearch`, which the service executes), the `/btw` fork, the sign-in (`claude auth login`), the
+account check after it and the re-proof launch after a credential rotation. None of them runs a
+tool on the user's machine: the run session's built-in tool set is empty, its only MCP server is
+the host's, and every tool call is executed by the host outside the child with the run's own role,
+approval and tool sandbox (ADR 0048 §2, §4). Model output therefore reaches the host's tool path,
+not code in the child.
 
-**The adversary** is the child and everything it starts, behaving in any way its code allows: a bug
-or an unexpected feature of the pinned CLI, SDK or Node (hooks, plugins, background helpers,
-updaters, telemetry, macOS integrations), a hostile response from the network that exploits the
-CLI, or a compromised upstream artifact that still matches the pinned hashes' provenance. As in
-ADR 0052, other processes of the same user and the user are not the adversary: they already hold
-the access the child would gain.
+**The adversary** of the OS boundary is the child and everything it starts, behaving in any way its
+code allows: a bug or an unexpected feature of the pinned CLI, SDK or Node (hooks, plugins,
+background helpers, updaters, telemetry, macOS integrations), a hostile network response that
+exploits the CLI, or a compromised upstream artifact. As in ADR 0052, the user and other processes
+of the same user are not the adversary: they already hold the access the child would gain.
 
-**Protected** (each item is a property the boundary must keep):
+**Protected by the OS boundary** (Seatbelt and the host relay; these hold whatever the child does):
 
-1. **The user's login Keychain**, every item in it: the user's own Claude Code login (a different
-   account is common), evorch's keyring entries for other providers (service `evorch`), and
-   whatever else `security` may read without a prompt. On macOS this is the most valuable target
+1. **The user's login Keychain**, every item in it: the user's own Claude Code login (often a
+   different account), evorch's keyring entries for other providers (service `evorch`), and
+   whatever else `security` could read without a prompt. On macOS this is the most valuable target
    and the one a CLI that already shells out to `security` would reach first.
-2. **Host files** outside the closure and the run's own areas: the workspace, the real home
+2. **Host files** outside the closure and the launch's own areas: the workspace, the real home
    (`~/.claude`, SSH and cloud credentials, `~/Library`), other runs' transcripts and other
    profiles' stores.
 3. **The network**: no connection except through the host relay, which allows only the official
-   destinations of ADR 0048 (`api.anthropic.com:443`, plus `platform.claude.com:443` on live
-   launches). This stops exfiltration elsewhere and requests to LAN and host loopback services
-   (the Web adapter, which has no authentication, and the agent Chromium's DevTools port).
+   destinations of ADR 0048 (`api.anthropic.com:443`, plus `platform.claude.com:443` and the
+   sign-in hosts on live and sign-in launches). This stops exfiltration elsewhere and requests to
+   LAN and host loopback services (the Web adapter, which has no authentication, and the agent
+   Chromium's DevTools port).
 4. **Host services and processes**: Unix sockets (the core's control socket, the Nix daemon), Mach
    and XPC services beyond a reviewed list, Apple Events, Launch Services, the pasteboard, and
-   signals or inspection of processes outside the sandbox.
-5. **The profile's account binding**: a run never infers with another account's credential, and a
-   credential the CLI writes lands where the host's store checks see it.
+   signals to or inspection of processes outside the sandbox.
+
+**Kept by the pinned software, as on Linux** (application-level; ADR 0048 already relies on these
+and this ADR does not change them): the account proof (the CLI's own profile request, recorded in
+its config file), the TLS and hostname checks (in the CLI), that the credential is sent only as
+the CLI's bearer, and the credential generation gate, which is not atomic with the CLI's reads
+(`GATE.md`, PR 1C). The OS boundary only ensures that the child can reach no credential but its
+own profile's, so a misbehaving child cannot use the user's Keychain login or another profile's
+store; it does not prove which account a misbehaving child talks to.
 
 **Not protected** (accepted; stated so that it is not mistaken for a guarantee):
 
 - **The profile's own credential.** The child must read and refresh it. A compromised CLI can send
-  it to the official hosts, which is what it is for; it cannot send it anywhere else.
-- **The run's own areas**: its transcript copy, config directory, private HOME, TMPDIR and work
+  it to the official hosts; it cannot send it anywhere else.
+- **The launch's own areas**: its transcript copy, config directory, private HOME, TMPDIR and work
   directory are writable by the child. A tampered transcript copy is caught only as far as the
   existing resume checks reach (binding, confirmed position, versions).
 - **Descendants that leave the process group** (ADR 0052 gap 2) survive the stop and keep the
   child's access, including write access to the profile store, until they exit. See D4.
-- **Timing and resource use**: no CPU budget (ADR 0052 gap 10), no limit on the official hosts'
-  traffic beyond the relay's.
-- **The guarantee level.** It is lower than Linux: path rules instead of bound directories,
-  ancestor names visible to `stat`, no network or PID namespace (ADR 0052 "Gaps against bwrap").
+- **Timing and resource use**: no CPU budget (ADR 0052 gap 10), no limit on traffic to the official
+  hosts beyond the relay's.
+- **The guarantee level** is lower than Linux: path rules instead of bound directories, ancestor
+  names visible to `stat`, no network or PID namespace (ADR 0052, "Gaps against bwrap").
 
 Only issues that can happen in a default or common configuration block this design. Unusual,
 non-default situations are noted where they arise and not defended.
+
+## Context
+
+- **Packaging.** The SDK bridge is packaged for x86_64-linux only: `pin.json` has one platform,
+  `claudeAgentSdkBridge` in `flake.nix` has `meta.platforms = [ "x86_64-linux" ]`, its flake outputs
+  (with the MCP-observation variant) are in an x86_64-linux-only block, and only that system embeds
+  the bundle in `evorch` and `evorch-core` (`bundledSdkEnv`). Other systems print `none` from
+  `--print-claude-agent-sdk-bundle`. `package-lock.json` already holds the
+  `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.329 tarball, whose integrity matches the
+  registry (checked 2026-12-22). `rejection.rs` recognizes only the Linux CLI hash as a verified
+  build.
+- **The Linux boundary** (`crates/sandbox/src/inference.rs`) is bwrap with user, PID, IPC, UTS and
+  network namespaces: a read-only runtime closure, an empty `/work`, private tmpfs `/tmp` and
+  `/home`, the run's transcript directory, the profile's credential store on live launches
+  (`/session/auth`) and the relay socket. Inside, the bridge listens on its private loopback
+  (`egress-forwarder.mjs`) and hands each connection to the host relay socket; the CLI reaches it
+  through `HTTPS_PROXY=http://127.0.0.1:<port>`. Before it receives `start` or `login` and before it
+  imports the SDK, `bridge.mjs` runs `isolation.mjs`, which proves from `/proc` that the namespace
+  has no route (`ENETUNREACH` for direct IPv4 and IPv6).
+- **Linux-only host integration** that this design must replace, not only the sandbox:
+  - process-tree confirmation (`TreeWatch` over `/proc` and the PID-namespace init in
+    `session.rs` and `session/tree.rs`), which retirement, sign-in (`sign_in.rs` refuses when
+    retirement is unconfirmed), credential re-proof, summary boundaries and restart (`intent.rs`
+    records the namespace init) all depend on;
+  - the auxiliary launch (`session.rs` refuses it outside Linux), which the account check after a
+    sign-in, the auxiliary sessions and the search session use, and its cancellable spawn
+    (`sandbox::owned`, Linux only);
+  - the relay area (`RelayArea`), which falls back to `/tmp` through a no-symlink walk when
+    `XDG_RUNTIME_DIR` is missing; on macOS `/tmp` is a symlink.
+- **Sign-in on Linux** (ADR 0048, "Managed sign-in"): the pinned CLI keeps its OAuth credential in
+  `<store>/.credentials.json`, where `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`. The host
+  commits a proven sign-in with one `renameat` into the profile's `store/`, binds the profile to one
+  account by its `account` file, allowlists the store's entries and gates every hand-over on the
+  credential file's generation (`GATE.md`, PR 1C).
+- **The macOS CLI uses the login Keychain.** Its credential storage goes through the `security`
+  command. So the Linux model (one `renameat` into `store/`, account bound by file, generation gate
+  on a file) carries over only if the CLI can be made to use its file store.
+- **The Seatbelt backend** (ADR 0052) is implemented through step 10: the launcher and its
+  ownership states, descriptor closing, Mach port reset, the profile compiler, Mach-O library
+  visibility (step 10), the network variant (step 9) and the macOS CI job (`macos-seatbelt`), which
+  is not part of the aggregate `ci` check today.
 
 ## Decision
 
 ### D1. Packaging: aarch64-darwin, in the Nix products only
 
 - `pin.json` gains `aarch64-darwin`: package `@anthropic-ai/claude-agent-sdk-darwin-arm64`, its CLI
-  SHA-256 (`8c172956…5550` for 0.3.329) and no loader. The lock already holds the tarball and its
-  integrity. The SDK entry point hash (`sdkMjsSha256`) is shared.
-- `claudeAgentSdkBridge` builds on aarch64-darwin with `nodejs-slim_24` from the same nixpkgs,
-  keeps the CLI byte-identical (`dontFixup`; the upstream code signature stays valid, which Apple
-  Silicon requires) and writes `bundle.json` without a loader or library path. `bundle.json` gets
-  a schema version that makes the loader optional and the core's reader refuses a Linux bundle
-  without one and a darwin bundle with one. It also carries the `security` stand-in of D2.
-- `evorch` and `evorch-core` embed the bundle on aarch64-darwin too (`bundledSdkEnv`,
-  `bundledSdkCheck`); `--print-claude-agent-sdk-bundle` prints it and the install checks compare it
-  as on Linux.
+  SHA-256 (`8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550` for 0.3.329) and no
+  loader. The SDK entry point hash (`sdkMjsSha256`) is shared.
+- `claudeAgentSdkBridge` builds on aarch64-darwin with `nodejs-slim_24` from the same nixpkgs and
+  keeps the CLI byte-identical (`dontFixup`; the upstream code signature, with the hardened runtime,
+  stays valid, which Apple Silicon requires; the CLI links only system libraries of the dyld
+  shared cache). `bundle.json` gets a schema version that makes the loader optional; the core
+  refuses a Linux bundle without one and a darwin bundle with one. The bundle also carries the
+  `security` stand-in of D2.
+- The bridge and its MCP-observation variant become flake outputs on aarch64-darwin too, without
+  the Linux-only OCI outputs. `evorch` and `evorch-core` embed the bundle there (`bundledSdkEnv`,
+  `bundledSdkCheck`) and the install checks compare it as on Linux.
+- The darwin CLI hash joins `rejection.rs`'s verified builds only after the rejected-batch
+  verification of ADR 0048 ("Calls outside the catalog") is repeated on darwin. Until then darwin
+  takes the existing unverified-build refusal for such batches.
 - **x86_64-darwin stays unsupported**: it prints `none` and a managed Claude profile there is
-  refused before a run starts, as on any unsupported platform. There is no CI runner for it and
-  the repository's other darwin-only inputs (`turtton/cargo`) already target aarch64-darwin only.
+  refused before a run starts, as on any unsupported platform. There is no CI runner for it, and
+  the repository's other darwin-only input (`turtton/cargo`) targets aarch64-darwin only.
 - **Non-Nix distributions stay unsupported**, as ADR 0048 (Managed sign-in, item 1) says for Linux.
+- **Only a verified pin is embedded.** The `aarch64-darwin` entry of `pin.json` is added or changed
+  only in a pull request on which the macOS job (D5) ran the gates and passed. A darwin build
+  without that entry embeds nothing, and the core then refuses managed profiles as today. A gate
+  that fails therefore blocks the pin update; it does not switch anything off in an installed
+  core. This makes the macOS job a required check for those paths (open question 5).
 
 *Alternatives.* Universal (both darwin architectures): doubles the pinned artifacts for a platform
 without CI. Fetching the CLI at run time or using a `claude` on `PATH`: rejected by ADR 0048 §4.
 
 ### D2. Credentials: Keychain closed, the CLI's file store in the profile's `store/`
 
+**What the pinned macOS CLI does with credentials** (checked 2026-12-22). Method: the `claude`
+binary of the darwin-arm64 0.3.329 package (Claude Code 2.1.329, Mach-O arm64, signed by Anthropic)
+read statically from its embedded JavaScript, plus two offline runs on a Mac. No account, token or
+network was used.
+
+1. **The file-store fallback exists.** The darwin build composes its secure storage as the
+   Keychain first and the plaintext file second (`keychain-with-plaintext-fallback`), with write
+   proving enabled. The file is `<store>/.credentials.json`, mode `0600`, `<store>` chosen as on
+   Linux. The Keychain leg runs `security` found **through `PATH`** (`find-generic-password`,
+   `add-generic-password` through `security -i`, or through argv when the command would exceed
+   4,032 bytes, `delete-generic-password`, `show-keychain-info`); no credential code calls
+   `/usr/bin/security` by path, and no environment variable turns the Keychain leg off.
+2. **Reads fall back** (observed). A plain read that gets no item from the Keychain reads the
+   file: with a synthetic `.credentials.json` in a temporary store, `claude auth status` reports
+   `loggedIn: true` both with no `security` on `PATH` and with a stand-in `security` that exits 44
+   ("item not found").
+3. **Refresh does not work when the Keychain leg cannot run** (static reading). Refresh, clearing
+   a dead refresh token and saving account ids are read-modify-writes that first read the Keychain
+   strictly, and refresh first proves that the store can be written. A `security` that cannot be
+   started returns exit code 1 from the CLI's process helper, which the strict read classifies as
+   "read failed" (only 0, 44 and 36 are known codes). Depending on the path, the CLI then refuses
+   the refresh before sending it (`store_write_refused`) or skips the write after it
+   (`read_failed_skip_write`). Either way a profile stops working when its access token expires.
+4. **A Keychain that answers "item not found" sends writes to the file** (static reading). With
+   exit 44 the strict read and the write proof see no item and move to the file; a failed
+   `add-generic-password` that is not a timeout, a signal or a locked Keychain (exit 36 with a known
+   item) is not transient, so the write goes to the file; a delete with exit 44 counts as done.
+
 **Decision.**
 
-- The child never reaches a Keychain. The profile denies executing `/usr/bin/security` (it is not
-  in the exec allowlist of D4, so this follows from `(deny default)`) and every Mach service of the
-  Security subsystem (`com.apple.SecurityServer`, `com.apple.securityd*`, `com.apple.security.*`),
-  and reading `~/Library/Keychains`. The Mach allowlist is closed as in D3.
-- Because point 3 above shows that a Keychain that cannot be started breaks refresh, the bundle
-  carries a small **`security` stand-in**, an evorch-owned program in the closure and the only
-  directory on the child's `PATH`. It answers every keychain query (`find-generic-password`,
-  `delete-generic-password`) with exit 44 ("item not found") and refuses every other request
+- The child never reaches a Keychain. The profile does not allow executing `/usr/bin/security`
+  (it is outside the exec allowlist of D4, so `(deny default)` refuses it), allows no Mach service
+  of the Security subsystem (`com.apple.SecurityServer`, `com.apple.securityd*`,
+  `com.apple.security.*`) and no read of `~/Library/Keychains`.
+- Because of point 3, the bundle carries a small **`security` stand-in**: an evorch-owned program
+  in the closure, alone in the only directory on the CLI's `PATH`. It answers the keychain queries
+  (`find-generic-password`, `delete-generic-password`) with exit 44 and refuses everything else
   (`add-generic-password`, `-i`, `show-keychain-info`, anything unknown) with exit 1. It reads no
-  file, opens no socket and talks to no service; its source and its tests live with the bridge.
-  It does not make the boundary: the profile does. If a later CLI calls `/usr/bin/security` by path
-  or classifies the stand-in's answers differently, the profile still denies the Keychain and the
-  gate below fails, so the platform refuses the launch instead of losing credentials.
+  file, opens no socket, talks to no service and logs no argument or input. It does not make the
+  boundary; the profile does. If a later CLI calls `/usr/bin/security` by path or reads the
+  stand-in's answers differently, the profile still keeps the Keychain closed and the gate fails,
+  so that pin gets no darwin entry (D1).
 - With the Keychain empty, the sign-in model of ADR 0048 carries over unchanged: the CLI writes
-  `<staging store>/.credentials.json`, the host proves it and commits it with one `renameat`
-  into `store/`, the account file binds the profile, the entry allowlist and the generation gate
-  apply. The allowlist and the generation rules are re-observed on darwin by the gate; a name that
-  appears only on darwin needs its own decision, not a wider pattern.
-- **Gate, per pin (blocking).** An offline test on macOS, with the product launcher and profile,
-  the pinned CLI and the loopback TLS stand-ins of the Linux sign-in tests, shows that: (a) a
-  sign-in writes only `store/.credentials.json` (plus the known lock and temporary entries);
-  (b) a refresh of an expired access token writes the rotated token there, and a second session
-  then refreshes with the rotated refresh token, not the old one; (c) an `invalid_grant` clears the
-  token in that file; (d) no Keychain item is created or read, judged by the stand-in's call log
-  and by a negative control in which the stand-in is removed and the refresh is observed to be lost
-  (this confirms point 3, so the stand-in is shown to be needed); (e) the bridge's start-up
-  self-check finds `security` on `PATH` to be the stand-in. A pin update reruns the gate; if it
-  fails, managed profiles on macOS refuse runs with a typed platform error until it passes.
+  `<staging store>/.credentials.json`, the host proves it and commits it with one `renameat` into
+  `store/`, the account file binds the profile, and the entry allowlist and the generation gate
+  apply. The gate re-observes the store's entries on darwin; a name that appears only on darwin
+  needs its own decision, not a wider pattern.
+- **Limitation, noted.** If a credential grew past the CLI's 4,032-byte `security -i` limit, the
+  CLI would pass it in the stand-in's argv, visible to processes of the same user while the
+  stand-in runs. Today's credential files are 176 to 265 bytes (`GATE.md`), so this is not
+  defended.
+
+**Storage gate (per pin, before anything else is built; see the plan).** Offline, on macOS, with
+the pinned CLI and the loopback TLS stand-ins of the Linux sign-in tests, under a test profile
+that already keeps the Keychain closed:
+
+- (a) a sign-in writes only `store/.credentials.json` (plus the known lock and temporary entries);
+- (b) an expired access token is refreshed: the stand-in token endpoint receives one refresh, the
+  rotated token is in the file, and a second session then refreshes with the rotated refresh token,
+  not the old one;
+- (c) an `invalid_grant` clears the token in that file;
+- (d) the Seatbelt restrictions keep the Keychain closed on their own: a sandboxed command that
+  tries `/usr/bin/security` and the SecurityServer is refused, next to the same call outside the
+  sandbox as a positive control (independent of the stand-in);
+- (e) a negative control without the stand-in (a test-only launch option that skips the stand-in
+  check of D3; it does not exist in product builds, like the `live-test-endpoints` feature)
+  records whether a refresh request is sent, whether the file changes and whether a second session
+  can refresh. Point 3 predicts that refresh fails; if instead it works, the stand-in is not needed
+  and is dropped.
+
+If (a) to (c) cannot be shown, stop and return to the owner: the platform stays unsupported.
 
 **Rejected.**
 
 - **The user's login Keychain.** The child would need to execute `security` and reach
   `com.apple.SecurityServer`, and `security` can then read, without a prompt, every item whose
   access list trusts it, including the user's own Claude Code login, which the user's Claude Code
-  created through the same tool. That breaks protected items 1 and 5. The profile's item would
-  also live outside `store/`, so the host's commit, allowlist and generation gate would not see it,
-  and other tools of the user could change it.
+  created through the same tool. That breaks protected item 1, and the profile's item would live
+  outside `store/`, where the host's commit, allowlist and generation gate cannot see it and other
+  tools of the user can change it.
 - **A per-profile Keychain file.** `security` acts on the user's default keychain and search list,
   which are per-user settings shared by every process of the session; switching them for the child
-  would change them for the user. The child would still need SecurityServer.
+  would switch them for the user. The child would still need SecurityServer.
 - **`CLAUDE_CODE_OAUTH_TOKEN`.** A different sign-in (a long-lived token from `setup-token`) that
   bypasses the stored login, puts the credential in the child's environment (ADR 0048's live launch
   keeps credentials out of the environment, argv and frames), has no refresh the host can gate,
-  and may not allow the profile request that ADR 0048 uses as the account proof. It would also
-  make macOS a different auth model from Linux.
-- **Denying `security` without a stand-in.** Sessions would start, but by point 3 every rotated
-  refresh token would be lost. Kept as the negative control of the gate.
+  and may not allow the profile request that ADR 0048 uses as the account proof. It would make
+  macOS a different auth model from Linux.
+- **Denying `security` without a stand-in.** By point 3 refresh would fail. Kept as negative
+  control (e).
 
-### D3. Boundary: real paths, no remapping, one host-owned loopback port
+### D3. Boundary: real paths, no remapping, host-owned relay port
 
-The child runs through the ADR 0052 launcher (ownership, ledger, descriptor closing, Mach port
-reset, kqueue watch of the target) with its own profile, compiled by the same compiler from a
-dedicated boundary (like `MinimalSandbox` in step 10, not the shell's mount plan).
+Every launch mode runs through the ADR 0052 launcher (ownership, ledger, descriptor closing, Mach
+port reset, kqueue watch of the target) with a dedicated profile compiled by the same compiler
+from a dedicated boundary (like `MinimalSandbox` in step 10, not the shell's mount plan).
 
-**Filesystem** (real paths; the bridge already receives every path in its `start` frame, so no
-remapping is needed):
+**Filesystem** (real paths; the bridge already receives every path in its `start` and `login`
+frames, so no remapping is needed):
 
 | Region | Access | Notes |
 |---|---|---|
 | Runtime closure (`ro_paths` of `bundle.json`) | read, map-executable | Libraries outside it come from the dyld shared cache, as in step 10. |
 | System reads | read | The step 10 set: the dyld cache directory, a data read of `/`, the reviewed `sysctl` names, `/dev/null` and similar; time zone data if the measurement needs it. Not `/usr/bin`, not the user's home. |
-| Work directory | read-write | A fresh empty directory per launch under the run's area. |
-| Private HOME and TMPDIR | read-write | Fresh per launch under the run's area, at a new path for each launch (ADR 0052 scratch generations), removed after the stop is confirmed. `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
-| Transcript directory (`CLAUDE_CONFIG_DIR`) | read-write | The run's own, as on Linux. |
-| Profile store (live launches only) | read-write on `store/` and its contents | Not its parent, so the child cannot rename or replace `store/`. The bridge checks `store/`'s device and inode against what the host checked before it starts the CLI, as on Linux (`StoreChanged`). The legacy `<store>.lock` sibling stays closed; the CLI already continues when it cannot take it. |
+| Work directory | read-write | A fresh empty directory per launch. |
+| Private HOME and TMPDIR | read-write | Fresh per launch, at a new path for each launch (ADR 0052 scratch generations), removed after the stop. `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
+| Transcript directory (`CLAUDE_CONFIG_DIR`) | read-write | The run's own, as on Linux; for sign-in and the account check, their staging directories. |
+| Profile store (live launches) or staging store (sign-in, account check) | read-write on the directory's contents | Not its parent, so the child cannot rename or replace it. The bridge checks the store's device and inode against what the host checked before it starts the CLI, as on Linux (`StoreChanged`). The legacy `<store>.lock` sibling stays closed; the CLI continues without it. |
 | Ancestors of the above | metadata only, as literals | As ADR 0052 profile item 4. |
 
-Every other path, including `~/Library/Keychains`, falls to `(deny default)`. The ADR 0052 launcher
-check (no writable region may hold the launcher or its ancestors) applies.
+Everything else, including `~/Library/Keychains`, falls to `(deny default)`. The ADR 0052 check that
+no writable region holds the launcher or its ancestors applies.
 
-**Environment.** An allowlist: `HOME`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` (live), `PATH` (the stand-in's directory only), the proxy
-variables, and the fixed variables the bridge already sets. Nothing else from the host.
+**Network.** The CLI reaches the relay through an HTTP proxy URL on loopback, and on Linux that
+loopback is private to the namespace; Seatbelt cannot give a private loopback (ADR 0052 gap 1). So
+an outbound rule for the relay socket alone cannot work. Decision:
 
-**Network.** The proposal to give the child only an outbound rule for the relay socket does not
-work as is: the CLI reaches the relay through an HTTP proxy URL on loopback, and on Linux that
-loopback is private to the namespace. Seatbelt cannot give a private loopback (ADR 0052 gap 1).
-Decision:
-
-- The **host** binds a per-launch TCP listener on `127.0.0.1:0` that serves the same relay policy as
-  the launch's relay socket (offline: `api.anthropic.com:443`; live: the two official hosts), and
-  only then compiles the profile with that port. The profile allows exactly
-  `network-outbound` to that loopback port (the exact SBPL filter is fixed by measurement) and no
-  bind, no inbound, no other address and no Unix socket. The bridge does not start its forwarder
-  on macOS and sets the proxy to that port.
+- The **host** binds a per-launch TCP listener on `127.0.0.1:0` that applies the launch's relay
+  policy (offline: `api.anthropic.com:443`; live: the two official hosts; sign-in: the sign-in
+  hosts of ADR 0048) and only then compiles the profile with that port. The profile allows
+  outbound connections to exactly that loopback port (the exact SBPL filter is fixed by
+  measurement), to no other address and to no Unix socket. On macOS this listener replaces the
+  relay socket and its `RelayArea`, so nothing is staged under `/tmp`. The bridge does not start
+  its forwarder on macOS and sets the proxy to that port.
 - Because the host holds the port for the launch's lifetime before the profile names it, nothing
   else can take it. Other loopback services stay unreachable, as in ADR 0052 loopback decision A.
-- Name resolution is the relay's (the CLI only sends `CONNECT host:443`), so the child gets no
+  A connection to the listener from another local process reaches only the relay's destinations,
+  with no credential added; such processes are the same user. Tool commands in the isolated
+  sandbox cannot reach loopback, and a tool command with the network escalation already reaches
+  the internet.
+- **Sign-in needs a loopback listener of its own.** The pinned CLI's `auth login` starts its OAuth
+  callback listener on `127.0.0.1:0` before it prints the authorization URL, and with pipes (not a
+  TTY) a listener that cannot start ends the sign-in. The user pastes the code (ADR 0048,
+  Managed sign-in, item 3), so nothing ever connects to it, but it must be able to bind. The
+  sign-in launch's profile therefore also allows binding and accepting on loopback (local
+  addresses only). Outbound stays limited to the relay port, so no host service becomes
+  reachable; other local processes could connect to that listener, and they are the same user.
+  Whether a run's session or the other launches bind anything is measured; if one does, the same
+  rule is added for that launch mode only. Giving the CLI a pseudo-terminal instead (its manual
+  flow) changes how the CLI behaves and needs a credential-safe input path; not chosen.
+- Name resolution is the relay's (the CLI sends `CONNECT host:443`), so the child gets no
   `mDNSResponder` rule. TLS and hostname checks stay in the CLI with its bundled roots, as on Linux;
   if the measurement shows it needs the trust agent, `com.apple.trustd.agent` (not a Keychain
   service) is the one addition, reviewed like any Mach name.
-- **Direct connections must fail before the SDK is imported.** On macOS the bridge's self-check
-  replaces `/proc` and `ENETUNREACH` with Seatbelt's answers: direct connections to `192.0.2.1:443`
-  and `[2001:db8::1]:443` and to a host loopback listener on another port fail with `EPERM`, a Unix
-  socket outside the boundary is refused, and the proxy port answers. Anything else refuses the
-  start, as `isolation.mjs` does now.
-- A connection to the host listener from another local process reaches only the relay's official
-  destinations, with no credential added by the relay; such processes are the same user and
-  outside the adversary model. Tool commands in the isolated sandbox cannot reach loopback at all;
-  a tool command with the network escalation can already reach the internet.
 
-*Alternatives.* (a) A forwarder in the child on a port the host chose: needs bind and inbound rules
-and has a window in which another process can take the port. (b) All loopback for the child: the
-Web adapter and DevTools become reachable (rejected for the same reason as ADR 0052 decision 5).
-(c) A proxy over a Unix socket: the pinned CLI's proxy setting takes a URL; not relied on.
+**Start-up order and self-check.** On macOS the self-check needs launch-specific values, so the
+bridge reads the `start` or `login` frame first, then checks, then imports the SDK:
+
+- the frame carries the proxy port, a canary port on which the host listens on loopback for this
+  check, and the stand-in's path;
+- direct connections to `192.0.2.1:443`, `[2001:db8::1]:443` and the canary port fail with `EPERM`,
+  a Unix socket outside the boundary is refused, and the proxy port answers;
+- `security` on the CLI's `PATH` resolves to the stand-in from the bundle;
+- both CLI environment builders (`login` and `start`) set `PATH` to the stand-in's directory;
+- anything else refuses the start, as `isolation.mjs` does now. The bridge frame protocol version
+  moves with this change, with no compatibility layer, as for earlier bridge changes.
+
+**Environment.** An allowlist: `HOME`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` (live and sign-in), `PATH` (the stand-in's directory), the proxy
+variables and the fixed variables the bridge already sets. Nothing else from the host.
 
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
@@ -265,32 +315,53 @@ test; the Security subsystem, Launch Services, the pasteboard and Apple Events a
 System V IPC falls to the default deny; `process-info*` and `signal` only for `same-sandbox`;
 `kern.hostname` is left out as in step 10.
 
-### D4. Processes: fork, and exec of the closure binaries only
+*Alternatives.* (a) A forwarder in the child on a port the host chose: needs bind and inbound rules
+for every launch and leaves a window in which another process can take the port. (b) All loopback
+for the child: the Web adapter and DevTools become reachable (rejected for the same reason as
+ADR 0052 decision 5). (c) A proxy over a Unix socket: the pinned CLI's proxy setting takes a URL;
+not relied on.
 
-- `process-fork` is allowed: the bridge starts the CLI, and the CLI starts the `security` stand-in.
+### D4. Processes: fork, exec of the closure binaries, and what "the tree is gone" means
+
+- `process-fork` is allowed: the bridge starts the CLI and the CLI starts the stand-in.
 - `process-exec` is allowed only for three literal paths: the bundle's `node`, the pinned CLI and
-  the stand-in. Everything else the CLI may try on macOS (`defaults`, `open`, `osascript`,
-  `launchctl`, `git`, `ps`, `/usr/bin/security` and so on) fails, and the gate shows that the
-  session still starts, infers, refreshes and stops.
-- **Escaped descendants (ADR 0052 gap 2) are accepted for this child as for the shell**, subject to
-  the owner's answer (open question 2). A "confirmed stop" on macOS proves that the process group
-  and the target are gone, not that no descendant remains. Two things narrow it: the exec allowlist
-  means a descendant can only be one of the three binaries, and a per-pin test stops a session
-  (normally, by cancellation and by owner death) and checks that no process of the user runs one of
-  the bundle's binaries afterwards. That test is an observation for the pin, not a guarantee; a CLI
-  version that leaves its group fails it and needs a new decision.
-- Private HOME, TMPDIR and work directories get a new path per launch so that a survivor of an
-  earlier launch does not see the next one's files. The transcript directory and the profile store
-  stay at their paths (they must persist); a survivor keeps access to them, which the threat model
-  lists as not protected.
+  the stand-in. Everything else the CLI tries on macOS (`defaults`, `open`, `osascript`,
+  `launchctl`, `git`, `ps`, `/usr/bin/security` and so on) fails, and the product gate shows that
+  each launch mode still works.
+- **Retirement evidence on macOS.** ADR 0048 makes several steps wait until a launch's process tree
+  is confirmed gone: releasing a resident place, keeping a transcript copy, the sign-in and its
+  account check, the re-proof launch, the summary boundaries (including the observed-429 case,
+  whose contract requires the old tree to be gone) and the restart checks. On Linux the evidence is
+  the PID-namespace init and `/proc`. On macOS it is the launcher's evidence (ADR 0052): the group
+  was killed, the target's exit was observed on a kqueue, and the launcher was reaped. Across a core
+  restart the record keeps the launcher's and the target's pid with their start times; the
+  launcher kills its group when the core's end of its control channel closes, and the restart
+  check accepts the tree as gone only when neither pid with its recorded start time exists. Every
+  consumer of tree confirmation takes this evidence on macOS through one platform function; where
+  it cannot be obtained, the existing refusal stays.
+- **What it does not prove: escaped descendants** (ADR 0052 gap 2). Confirmation on macOS proves the
+  group and the target are gone, not that no descendant remains. Accepting that for this child is
+  the owner's decision (open question 2), for every operation above. Two things narrow it: the exec
+  allowlist means a descendant can only be one of the three binaries, and a regression test for
+  the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
+  a process baseline taken before the launch in a test that runs alone, that no process started by
+  the launch remains. A CLI version that leaves its group fails that test and needs a new decision.
+- Private HOME, TMPDIR and work directories get a new path per launch so that a survivor does not
+  see the next launch's files. The transcript directory and the profile store stay at their paths
+  (they must persist); a survivor keeps access to them, which the threat model lists as not
+  protected.
 
 ### D5. CI: Nix in the macOS job
 
 - The `macos-seatbelt` job installs Nix (the same pinned `cachix/install-nix-action` as the Linux
-  jobs), builds `.#claude-agent-sdk-bridge` and runs, against that bundle under Seatbelt, the
-  bridge's own `node --test` suite (in the build's check phase), the boundary and self-check tests
-  of D3, the D2 gate and the D4 survivor test. The offline provider suites that already run with
-  the bundle on Linux run there too where they do not depend on bwrap.
+  jobs) and builds `.#claude-agent-sdk-bridge` (its check phase runs the bridge's `node --test`
+  suite).
+- The provider integration suites are compiled for Linux only today (`claude_agent_sdk_sign_in.rs`,
+  `claude_agent_sdk_profile.rs`, `claude_agent_sdk_bridge.rs` and the others). They are ported to
+  run on macOS against the darwin bundle under Seatbelt, covering every launch mode: run sessions,
+  auxiliary and search sessions, the fork, sign-in, the account check, rotation and re-proof,
+  resume and restart. The job also runs the storage gate (D2), the boundary and self-check tests
+  (D3) and the retirement and survivor tests (D4). An empty test selection fails the job.
 - The job's path filter adds `sidecars/claude-agent-sdk/`, `crates/providers/src/provider/claude_agent_sdk/`,
   `flake.nix` and `flake.lock`.
 - **Time estimate** (from `main` runs on 2026-12-22): the job takes 6.5 to 7 minutes today. Adding
@@ -299,52 +370,66 @@ System V IPC falls to the default deny; `process-info*` and `signal` only for `s
   cache) and compiling and running the provider suites (about 3 to 5 minutes with the shared Rust
   cache) gives an estimated **+5 to +10 minutes**, a job of about 12 to 17 minutes, on the pull
   requests that touch the filtered paths and on `main`. The repository is public, so standard
-  macOS runners are not billed; the cost is wall time and the macOS concurrency limit. To be
-  replaced with the measured numbers in the implementation PR.
+  macOS runners are not billed; the cost is wall time and the macOS concurrency limit. The
+  implementation replaces this estimate with measured numbers.
 
 ## Implementation plan
 
-Each step is one PR; Linux behaviour does not change.
+Each step is one PR; Linux behaviour does not change. Step 1 decides whether to continue; step 6
+decides whether to offer the platform.
 
-1. **D2 gate first.** The `security` stand-in, darwin packaging behind a flag that keeps managed
-   profiles refused, and the gate test with its negative control. If the gate shows that the file
-   store cannot carry sign-in and refresh, stop and return to the owner; the rest is not built.
-2. **Packaging (D1)** and the `bundle.json` schema, the embedded bundle and the install checks.
-3. **Profile and self-check (D3, D4)**: the dedicated boundary, the host loopback listener, the
-   macOS self-check, the Mach measurement, the exec allowlist, the survivor test.
-4. **CI (D5)**, together with step 2 so that every later step runs on it.
-5. **Turn it on**: remove the platform refusal on aarch64-darwin, the user documentation of the
-   level and gaps, then a user-approved real-account check on macOS as for Linux (open question 6).
+1. **Storage feasibility.** The `security` stand-in and the storage gate of D2 with its negative
+   control, under a test profile (not yet the product launch). If (a) to (c) fail, stop and return
+   to the owner; nothing else is built.
+2. **Packaging (D1)**: darwin outputs, the `bundle.json` schema, the embedded bundle and the install
+   checks, with managed profiles still refused on macOS.
+3. **CI (D5)**: Nix and the bundle in the macOS job, so that every later step runs on it.
+4. **Host integration**: the darwin retirement evidence and its restart record (D4), the cancellable
+   auxiliary launch through the ADR 0052 launcher, the host loopback relay listener replacing the
+   relay socket on macOS, and the bridge's frame-first start-up and self-check (D3).
+5. **Product boundary and suites**: the dedicated profile, the sign-in listener rule, the Mach
+   measurement, the exec allowlist, the survivor test, the ported provider suites for every launch
+   mode, and the darwin rejected-batch verification for `rejection.rs`.
+6. **Real-account check, then enablement.** With the platform still refused for everyone else, a
+   user-approved check on macOS (open question 6), recorded without identifiers. Only after it, a
+   PR removes the platform refusal on aarch64-darwin and adds the user documentation of the level
+   and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
+   check does not replace it.
 
 ## Open questions for the owner
 
 1. **Guarantee wording.** Extend ADR 0052 owner decision 1 to this child: on macOS, the Claude
    provider's settings and the core status say that the inference child runs under the weaker
    macOS sandbox. *Recommended: yes.*
-2. **Escaped descendants.** Accept ADR 0052 gap 2 for the inference child with the exec allowlist
-   and the per-pin survivor test (D4), or require process tracking first. *Recommended: accept.*
-3. **The `security` stand-in.** D2 relies on how the pinned CLI classifies the stand-in's answers,
-   which is undocumented upstream behaviour re-checked per pin. The alternative is to leave the SDK
+2. **Escaped descendants and retirement evidence.** Accept ADR 0052 gap 2 for the inference child,
+   so that "the tree is gone" on macOS means the launcher's evidence (group, target, launcher) for
+   every ADR 0048 operation that waits for it, including the observed-429 summary case; or require
+   process tracking first, which keeps the platform unsupported until it exists.
+   *Recommended: accept, with the exec allowlist and the survivor test.*
+3. **The `security` stand-in.** D2 relies on how the pinned CLI reads the stand-in's answers, which
+   is undocumented upstream behaviour re-checked per pin. The alternative is to leave the SDK
    unsupported on macOS until the CLI offers a supported file-store option. *Recommended: accept
    the stand-in with the per-pin gate.*
-4. **One host-owned loopback port.** D3 lets the child connect to one loopback port the host bound
-   for the relay. It does not reopen host loopback services, but it is a narrow exception to
-   "no loopback" in the isolated profiles. *Recommended: accept.*
-5. **CI time.** Accept about +5 to +10 minutes on the macOS job for the filtered paths, and decide
-   whether the job is a required check for SDK changes. *Recommended: accept; required for the
-   filtered paths.*
+4. **Loopback exceptions for the child.** D3 lets every launch connect to one loopback port the host
+   bound for the relay, and lets the sign-in launch bind and accept on loopback for the CLI's
+   unused callback listener. Neither reopens host loopback services, but both are narrow exceptions
+   to "no loopback" in the isolated profiles. *Recommended: accept.*
+5. **CI.** Accept about +5 to +10 minutes on the macOS job for the filtered paths, and make the job
+   a required check for them, which D1 needs so that only a verified darwin pin is embedded.
+   *Recommended: accept both.*
 6. **Real-account check on macOS** before managed profiles are offered there: one user-approved
-   sign-in, two turns and one observed refresh, recorded without identifiers as for Linux.
-   *Recommended: yes.*
+   sign-in, two turns and one observed refresh. *Recommended: yes.*
 
 ## Consequences
 
 - Apple Silicon Macs that install evorch through Nix can use a Claude subscription on the SDK
   backend at the macOS guarantee level; Intel Macs and non-Nix installs cannot.
-- The macOS credential path is the same file store and host checks as Linux; the Keychain is never
-  used by evorch's child, and evorch never reads or writes the user's Claude Code login.
-- Each pin update has two more checks on macOS (the D2 gate and the survivor test) and a second CLI
-  hash; a failed gate disables only macOS managed profiles.
-- The macOS CI job becomes longer and needs Nix.
+- The macOS credential path is the same file store and host checks as Linux. evorch's child never
+  uses a Keychain, and evorch never reads or writes the user's Claude Code login.
+- Each pin update needs the macOS gates to pass before its darwin entry changes, and carries a
+  second CLI hash.
+- The macOS CI job becomes longer, needs Nix and becomes a required check for SDK changes.
+- The ADR 0048 host code gains a second platform for process-tree evidence, auxiliary launches and
+  the relay.
 
 **Related:** ADR 0008, 0021, 0045 §5, 0048, 0052.
