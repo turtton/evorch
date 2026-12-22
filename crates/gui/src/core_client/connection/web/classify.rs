@@ -18,7 +18,7 @@ use workbench_protocol::{
     commands::CommandReply,
     envelope::{ReplyEnvelope, ReplyPayload, ReplyResult},
     errors::{ErrorCode, WorkbenchError},
-    handshake::ServerHello,
+    handshake::{ProtocolVersion, ServerHello},
     ids::RequestId,
     queries::QueryReply,
 };
@@ -127,6 +127,9 @@ pub enum HealthFailure {
     Unreadable,
     /// The adapter answered, but with an error.
     Refused(WorkbenchError),
+    /// A healthy core that speaks another protocol version (named) than this
+    /// page, whose hello this page may not be able to read.
+    Incompatible(u32),
 }
 
 impl std::fmt::Display for HealthFailure {
@@ -135,6 +138,11 @@ impl std::fmt::Display for HealthFailure {
             Self::Network(error) => write!(f, "the core could not be reached: {error}"),
             Self::Unreadable => f.write_str("the answer of the web adapter was not understood"),
             Self::Refused(error) => write!(f, "the web adapter refused: {}", error.message),
+            Self::Incompatible(core) => write!(
+                f,
+                "the core speaks protocol version {core}, this page {}",
+                ProtocolVersion::CURRENT.0
+            ),
         }
     }
 }
@@ -143,6 +151,17 @@ impl std::fmt::Display for HealthFailure {
 struct Health {
     status: String,
     hello: ServerHello,
+}
+
+#[derive(Deserialize)]
+struct HealthVersion {
+    status: String,
+    hello: HelloVersion,
+}
+
+#[derive(Deserialize)]
+struct HelloVersion {
+    protocol_version: ProtocolVersion,
 }
 
 /// The core's hello, from the health answer.
@@ -155,6 +174,13 @@ pub(super) fn health_outcome(
         && (200..300).contains(&reply.status)
     {
         return Ok(health.hello);
+    }
+    if let Ok(health) = serde_json::from_slice::<HealthVersion>(&reply.body)
+        && health.status == "ok"
+        && (200..300).contains(&reply.status)
+        && health.hello.protocol_version != ProtocolVersion::CURRENT
+    {
+        return Err(HealthFailure::Incompatible(health.hello.protocol_version.0));
     }
     match serde_json::from_slice::<ErrorBody>(&reply.body) {
         Ok(error) => Err(HealthFailure::Refused(error.payload)),

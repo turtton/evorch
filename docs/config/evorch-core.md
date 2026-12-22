@@ -145,11 +145,17 @@ What a sandboxed command can reach besides the boundary:
   logging are denied. The launcher clears the exception and registered ports, so a command keeps only
   the bootstrap port, and every service goes through this list.
 - **Terminals**: a PTY job uses the terminal it was given; it cannot open another one.
+- **The network**: none, loopback included, unless a command runs with the reviewed network
+  escalation. That variant keeps the same files and adds outbound and inbound TCP and UDP (the
+  host's loopback included, as on Linux), name resolution through `/private/var/run/mDNSResponder`,
+  and the user's certificate trust agent (`com.apple.trustd.agent`) for TLS. Every other Unix socket
+  stays closed in both, inside the project or not, so the core's control socket and the Nix daemon
+  stay unreachable; so do System V shared memory and semaphores.
 
 Gaps against the Linux sandbox:
 
 1. **No private loopback.** The sandbox denies all loopback, so tests that start a local server need
-   the network escalation, which macOS does not offer yet.
+   the network escalation. Unix sockets cannot be used either, also inside the project.
 2. **No process namespace.** Host processes stay hidden and cannot be signalled, and there is no
    `/proc`, but a descendant that leaves its process group survives when the command is stopped.
    Each new owner of a scratch gets it at a new path, so such a descendant cannot follow it. `ps`

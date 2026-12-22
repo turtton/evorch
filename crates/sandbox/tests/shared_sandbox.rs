@@ -9,6 +9,9 @@ mod platform;
 #[path = "shared_sandbox/home_mirrors.rs"]
 mod home_mirrors;
 
+#[path = "shared_sandbox/network.rs"]
+mod network;
+
 use std::{
     fs,
     io::{BufRead as _, BufReader, Write as _},
@@ -109,8 +112,7 @@ fn private_process_namespace_hides_host_root_and_cwd() {
     assert!(stdout.ends_with("isolated"), "{stdout}");
 }
 
-// Given: 親環境の秘密変数と作業領域外の資格情報ファイル / When: 隔離シェルから読む / Then: どちらも取得できない
-// (the network variant too where it exists; elsewhere asking for it fails closed)
+// Given: 親環境の秘密変数と作業領域外の資格情報ファイル / When: 隔離シェルとネットワーク版から読む / Then: どちらも取得できない
 #[ignore = "needs the platform sandbox backend"]
 #[test]
 fn credentials_are_isolated() {
@@ -132,16 +134,8 @@ fn credentials_are_isolated() {
         "cat '{}' 2>/dev/null || true; printf %s \"$FAKE_API_KEY\"",
         credential.display()
     ));
-    let network = sandbox.with_network_access();
-    assert_eq!(
-        network.is_ok(),
-        CONTRACT.network_variant,
-        "{:?}",
-        network.as_ref().err()
-    );
-    let mut sandboxes = vec![sandbox.clone()];
-    sandboxes.extend(network.ok());
-    for sandbox in sandboxes {
+    let network = sandbox.with_network_access().expect("the network variant");
+    for sandbox in [sandbox, network] {
         let wrapped = sandbox
             .wrap(command.clone())
             .expect("コマンドを包めるはずです");

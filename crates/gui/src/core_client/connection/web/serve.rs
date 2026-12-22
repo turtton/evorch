@@ -32,6 +32,7 @@
 
 use super::super::*;
 use super::{
+    HealthFailure,
     link::{HttpLink, WebCore},
     sends,
     store::KvStore,
@@ -170,6 +171,34 @@ pub async fn serve<T: HttpTransport, S: KvStore>(
             Probed::Reconnect => continue,
             Probed::Stop => return,
         };
+        let core_protocol = match &health {
+            Ok(hello) => hello.protocol_version.0,
+            Err(HealthFailure::Incompatible(core)) => *core,
+            Err(_) => ProtocolVersion::CURRENT.0,
+        };
+        if core_protocol != ProtocolVersion::CURRENT.0 {
+            // Nothing but the health check is sent to this core, and what the person did is
+            // refused with the input kept (the pause below refuses it).
+            tracing::warn!(
+                stage = "health",
+                core_protocol,
+                page_protocol = ProtocolVersion::CURRENT.0,
+                "the core speaks another protocol version than this page"
+            );
+            update(&shared, &ctx, |s| {
+                s.disconnect();
+                s.reload_notice = Some(ReloadNotice::Incompatible {
+                    core: core_protocol,
+                    page: ProtocolVersion::CURRENT.0,
+                });
+                s.status = "This page does not match the core. Reload the page.".into();
+                s.status_detail = None;
+                s.launch.failed();
+            });
+            resyncs.reset();
+            pause = backoff.next();
+            continue;
+        }
         let hello = match health {
             Ok(hello) => hello,
             Err(failure) => {
@@ -185,29 +214,6 @@ pub async fn serve<T: HttpTransport, S: KvStore>(
                 continue;
             }
         };
-        if hello.protocol_version != ProtocolVersion::CURRENT {
-            // Nothing but the health check is sent to this core, and what the person did is
-            // refused with the input kept (the pause below refuses it).
-            tracing::warn!(
-                stage = "health",
-                core_protocol = hello.protocol_version.0,
-                page_protocol = ProtocolVersion::CURRENT.0,
-                "the core speaks another protocol version than this page"
-            );
-            update(&shared, &ctx, |s| {
-                s.disconnect();
-                s.reload_notice = Some(ReloadNotice::Incompatible {
-                    core: hello.protocol_version.0,
-                    page: ProtocolVersion::CURRENT.0,
-                });
-                s.status = "This page does not match the core. Reload the page.".into();
-                s.status_detail = None;
-                s.launch.failed();
-            });
-            resyncs.reset();
-            pause = backoff.next();
-            continue;
-        }
         let changed = first_hello
             .as_ref()
             .is_some_and(|first| core_changed(first, &hello));

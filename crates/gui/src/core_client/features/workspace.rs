@@ -2026,7 +2026,8 @@ impl Feature for WorkspaceFeature {
         if ui.is_visible() {
             // A modal is drawn over the whole window, so the hidden pass that only
             // collects requests must not draw one.
-            self.draw_dialog(ui.ctx(), &mut requests);
+            let tool_sandbox = ctx.cache().tool_sandbox;
+            self.draw_dialog(ui.ctx(), &mut requests, tool_sandbox);
         }
         let Requests {
             details,

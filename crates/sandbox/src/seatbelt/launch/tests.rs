@@ -86,21 +86,46 @@ fn a_closed_fence_starts_no_probe() {
     assert_eq!(ledger.child_stats().registered, 0);
 }
 
-// Given: configurations asking for a PID namespace or for the network / When: detecting / Then:
-// both are refused before any probe, since Seatbelt cannot give the first and the second is a
-// later step.
+// Given: a configuration asking for a PID namespace / When: detecting / Then: it is refused before
+// any probe, since Seatbelt cannot give one.
 #[test]
-fn process_isolation_and_network_are_refused_before_probing() {
+fn process_isolation_is_refused_before_probing() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = crate::SpawnLedger::new();
-    for config in [
+    let result = SeatbeltSandbox::detect_owned(
         SandboxConfig::new(dir.path().into()).isolate_processes(),
-        SandboxConfig::new(dir.path().into()).allow_network(true),
-    ] {
-        let result = SeatbeltSandbox::detect_owned(config, &ledger);
-        assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
-    }
+        &ledger,
+    );
+    assert!(matches!(result, Err(SandboxError::Unavailable { .. })));
     assert_eq!(ledger.child_stats().registered, 0);
+}
+
+// Given: a detected sandbox / When: wrapping a command in it and in its network variant / Then:
+// only the variant's profile has the network rules, and both keep the same boundary.
+#[test]
+#[ignore = "runs sandbox-exec, which cannot nest; the macOS CI job runs it"]
+fn only_the_network_variant_has_the_network_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let (sandbox, _) = detected(&root.path().canonicalize().unwrap());
+    let network = sandbox.with_network_access().unwrap();
+    let spec = || CommandSpec {
+        program: "/usr/bin/true".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        extra_env: Vec::new(),
+    };
+    let profile = |wrapped: WrappedCommand| {
+        let at = wrapped.args.iter().position(|arg| arg == "-p").unwrap();
+        wrapped.args[at + 1].clone()
+    };
+    let isolated = profile(sandbox.wrap(spec()).unwrap());
+    let networked = profile(network.wrap(spec()).unwrap());
+    assert!(!isolated.contains("network-"), "{isolated}");
+    assert!(!isolated.contains("trustd"), "{isolated}");
+    assert_eq!(
+        networked,
+        format!("{isolated}{}", super::super::base::NETWORK)
+    );
 }
 
 /// A detected sandbox whose project root is `root/w` and whose scratch is `root/scratch`.

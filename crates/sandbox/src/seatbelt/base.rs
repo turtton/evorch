@@ -86,3 +86,19 @@ pub(super) const AFTER_REGIONS: &str = concat!(
     // unwritable, and an ioctl needs a descriptor that only an open gives.
     "(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))\n",
 );
+
+/// The network variant's additions (ADR 0052, "The network variant"), measured
+/// on macOS 26. Without them every socket operation of the isolated sandbox is
+/// denied, loopback included, so host services stay unreachable (owner decision).
+pub(super) const NETWORK: &str = concat!(
+    // TCP and UDP to and from any address, loopback included, as on Linux.
+    "(allow network-outbound (remote ip))\n",
+    "(allow network-inbound (local ip))\n",
+    "(allow network-bind (local ip))\n",
+    // Name resolution goes through this one Unix socket. Every other Unix
+    // socket stays denied, inside the boundary or not, so the core's control
+    // socket, the Nix daemon and other host services stay unreachable.
+    "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
+    // Certificate evaluation (a TLS handshake) asks the user's trust agent.
+    "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n",
+);

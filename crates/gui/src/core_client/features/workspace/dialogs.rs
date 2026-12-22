@@ -1,6 +1,7 @@
 //! The modals the Projects tab opens: registering a project and a project's settings.
 //! Changes to the core are sent as typed intents. Hiding a project only changes this window.
 use egui::Ui;
+use workbench_protocol::handshake::ToolSandbox;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
 use super::discord;
@@ -20,7 +21,12 @@ const FOLDER_BUTTON_LABEL: &str = "Select folder";
 
 impl WorkspaceFeature {
     /// Draws the open modal, if any. Called only on a visible pass.
-    pub(super) fn draw_dialog(&mut self, ctx: &egui::Context, requests: &mut Requests) {
+    pub(super) fn draw_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        requests: &mut Requests,
+        tool_sandbox: Option<ToolSandbox>,
+    ) {
         for project in self.discord_form.take_scrub() {
             discord_form::forget_token(ctx, &project);
         }
@@ -81,6 +87,7 @@ impl WorkspaceFeature {
                                         role_busy,
                                         editor: &mut self.discord_form,
                                         connected: &connected,
+                                        tool_sandbox,
                                     },
                                     &mut self.forms,
                                     requests,
@@ -198,6 +205,7 @@ struct Panel<'a> {
     editor: &'a mut discord_form::Editor,
     /// The guilds the core is connected to now, read from the latest status on every frame.
     connected: &'a [String],
+    tool_sandbox: Option<ToolSandbox>,
 }
 
 /// Returns whether to hide the project from this window's list.
@@ -282,6 +290,7 @@ fn settings(
         role_busy,
         editor,
         connected,
+        tool_sandbox,
     } = panel;
     ui.label(muted(icons::with_icon(icons::FOLDER_SIMPLE, &access.root)));
     role_configuration(ui, project, role_state, role_busy, requests);
@@ -347,6 +356,19 @@ fn settings(
             forms.directory.clear();
         }
     });
+    if tool_sandbox == Some(ToolSandbox::Seatbelt)
+        && let Some(prefix) = homebrew_overlap(forms.directory.trim())
+    {
+        reason_label(
+            ui,
+            palette().WARNING_FG,
+            format!(
+                "Overlaps the Homebrew prefix {prefix} (when Homebrew is installed there): the access \
+                 given here applies to it, including its var/ (the data of Homebrew services), which \
+                 the macOS sandbox otherwise hides."
+            ),
+        );
+    }
     discord_form::draw(ui, editor, project, connected, requests);
     // The Config file is a screen of its own: leaving through the one close branch drops the
     // typed token, the field's state and the scroll offset, and the modal is not left over it.
@@ -354,6 +376,22 @@ fn settings(
         *close = true;
     }
     false
+}
+
+/// The Homebrew prefixes the macOS sandbox reads (ADR 0052, profile item 3): an
+/// allowed directory at, inside or around one replaces that read-only access
+/// and the hidden `var/` with its own.
+const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+fn homebrew_overlap(path: &str) -> Option<&'static str> {
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    HOMEBREW_PREFIXES.into_iter().find(|prefix| {
+        let prefix = std::path::Path::new(prefix);
+        path.starts_with(prefix) || prefix.starts_with(path)
+    })
 }
 
 const ROLE_LABEL: &str = "Role configuration";
@@ -461,6 +499,7 @@ mod tests {
     }
 
     struct Dialog {
+        tool_sandbox: Option<ToolSandbox>,
         access: ProjectAccessView,
         role: Option<RoleProfileState>,
         role_busy: bool,
@@ -484,6 +523,7 @@ mod tests {
                             role_busy: state.role_busy,
                             editor: &mut state.editor,
                             connected: &[],
+                            tool_sandbox: state.tool_sandbox,
                         },
                         &mut state.forms,
                         &mut state.requests,
@@ -491,6 +531,7 @@ mod tests {
                     );
                 },
                 Dialog {
+                    tool_sandbox: None,
                     access: access(trust),
                     role: None,
                     role_busy: false,
@@ -500,6 +541,45 @@ mod tests {
                     close: false,
                 },
             )
+    }
+
+    // Given: paths inside, at, around and beside the Homebrew prefixes / When: checked for an overlap
+    // Then: only those that share a subtree with a prefix overlap it, and a relative path never does
+    #[test]
+    fn a_directory_overlaps_a_homebrew_prefix_only_when_they_share_a_subtree() {
+        assert_eq!(
+            homebrew_overlap("/opt/homebrew/var/db"),
+            Some("/opt/homebrew")
+        );
+        assert_eq!(homebrew_overlap("/opt/homebrew"), Some("/opt/homebrew"));
+        assert_eq!(homebrew_overlap("/opt"), Some("/opt/homebrew"));
+        assert_eq!(homebrew_overlap("/usr/local/bin"), Some("/usr/local"));
+        assert_eq!(homebrew_overlap("/opt/homebrewery"), None);
+        assert_eq!(homebrew_overlap("/Users/me/src"), None);
+        assert_eq!(homebrew_overlap("opt/homebrew"), None);
+    }
+
+    // Given: a directory typed into the add form that lies inside the Homebrew prefix
+    // When: the settings are drawn for a core with the macOS sandbox, and for one without it
+    // Then: only the macOS sandbox's settings warn that the declaration overrides the prefix
+    #[test]
+    fn a_declaration_overlapping_the_homebrew_prefix_is_warned_about_with_the_macos_sandbox() {
+        for (sandbox, warned) in [
+            (Some(ToolSandbox::Seatbelt), true),
+            (Some(ToolSandbox::Bubblewrap), false),
+        ] {
+            let mut harness = dialog(TrustLevel::Approved);
+            harness.state_mut().tool_sandbox = sandbox;
+            harness.state_mut().forms.directory = "/opt/homebrew/var".into();
+            harness.run_steps(2);
+            assert_eq!(
+                harness
+                    .query_by_label_contains("Overlaps the Homebrew prefix /opt/homebrew")
+                    .is_some(),
+                warned,
+                "{sandbox:?}"
+            );
+        }
     }
 
     // Given: a trusted project with a live and a missing allowed directory
