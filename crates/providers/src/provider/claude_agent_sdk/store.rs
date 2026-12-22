@@ -457,17 +457,18 @@ impl Refusal {
 impl Refusal {
     /// The one finding a restart's host summary may replace a record for: the transcript copy is
     /// truly absent, or another SDK, Claude Code or Node wrote it, and nothing else differs. A
-    /// differing tool catalog is nothing else only when the same restart proves it
-    /// (`catalog_proven`): the new session starts with the current catalog either way.
+    /// differing tool catalog is nothing else only when the saved catalog can be identified
+    /// (`catalog_known`: the same restart proves the change, or the record names a well-formed
+    /// digest): the new session starts with the current catalog either way.
     pub(super) fn restart_finding(
         &self,
-        catalog_proven: bool,
+        catalog_known: bool,
     ) -> Option<crate::sdk_boundary::Finding> {
         use crate::sdk_boundary::Finding;
         let Cause::Candidate(candidate) = &self.cause else {
             return None;
         };
-        if candidate.catalog_changed && !catalog_proven {
+        if candidate.catalog_changed && !catalog_known {
             return None;
         }
         match &candidate.reason {
@@ -482,19 +483,19 @@ impl Refusal {
     /// The finding a restart's summary replaces a record for when the host names a completed
     /// tool batch the session never received (b2 plan, U3): exactly that candidate, whose open
     /// calls are the host's batch in the host's order, and beside a differing tool catalog only
-    /// when the same restart proves it (`catalog_proven`).
+    /// when the saved catalog can be identified (`catalog_known`, see [`Self::restart_finding`]).
     pub(super) fn completed_batch_finding(
         &self,
         pending: &[String],
         calls: &[String],
-        catalog_proven: bool,
+        catalog_known: bool,
     ) -> Option<crate::sdk_boundary::Finding> {
         let Cause::Candidate(candidate) = &self.cause else {
             return None;
         };
         if pending != calls
             || candidate.reason != Reason::CompletedBatch
-            || (candidate.catalog_changed && !catalog_proven)
+            || (candidate.catalog_changed && !catalog_known)
         {
             return None;
         }
@@ -503,11 +504,27 @@ impl Refusal {
 }
 
 impl Refusal {
+    /// The finding a host summary replaces a record for when the tool catalog is the only
+    /// difference: the refusal is exactly [`Cause::CatalogChanged`] (a copy-neutral difference,
+    /// so the copy is already held to the confirmed position) and the saved catalog can be
+    /// identified (`catalog_known`). Only a change nothing proves comes here: a proven one
+    /// resumes the same session. The new session starts with the current catalog.
+    pub(super) fn catalog_finding(
+        &self,
+        catalog_known: bool,
+    ) -> Option<crate::sdk_boundary::Finding> {
+        (catalog_known && self.cause == Cause::CatalogChanged)
+            .then_some(crate::sdk_boundary::Finding::CatalogChanged)
+    }
+}
+
+impl Refusal {
     /// Whether the record is the stopped session of a sealed tool wait whose results the host
     /// holds, which a restart's summary replaces: the seal alone, or the seal beside a differing
-    /// tool catalog that the same restart proves (`catalog_proven`). The new session starts with
-    /// the current catalog either way. Any other difference beside the seal stays a refusal.
-    pub(super) fn is_confirmed_sealed_wait(&self, catalog_proven: bool) -> bool {
+    /// tool catalog whose saved side can be identified (`catalog_known`, see
+    /// [`Self::restart_finding`]). The new session starts with the current catalog either way.
+    /// Any other difference beside the seal stays a refusal.
+    pub(super) fn is_confirmed_sealed_wait(&self, catalog_known: bool) -> bool {
         const CONFIRMED: Cause = Cause::SealedWait {
             results_confirmed: true,
         };
@@ -516,7 +533,7 @@ impl Refusal {
                 results_confirmed: true,
             } => true,
             Cause::Composite(causes) => {
-                catalog_proven
+                catalog_known
                     && matches!(
                         causes.as_slice(),
                         [Cause::CatalogChanged, sealed] | [sealed, Cause::CatalogChanged]
@@ -2521,6 +2538,49 @@ mod tests {
             ]),
         ] {
             assert_eq!(refusal(cause).restart_finding(true), None);
+        }
+    }
+
+    // Given: refusals of each kind, with a saved catalog that can be identified and one that
+    // cannot
+    // When: the finding a host summary replaces a catalog-only difference for is read
+    // Then: only the lone catalog difference of an identifiable saved catalog is one; a catalog
+    // difference beside anything else, a candidate, an open wait or an unknown outcome is not
+    #[test]
+    fn only_a_lone_catalog_difference_of_a_known_catalog_is_what_a_catalog_summary_replaces() {
+        use crate::sdk_boundary::Finding;
+        let refusal = |cause| refuse(cause, "reason", RECOVER_NEW_RUN);
+        assert_eq!(
+            refusal(Cause::CatalogChanged).catalog_finding(true),
+            Some(Finding::CatalogChanged)
+        );
+        assert_eq!(refusal(Cause::CatalogChanged).catalog_finding(false), None);
+        for reason in [Reason::CopyMissing, Reason::CompletedBatch] {
+            for catalog_changed in [false, true] {
+                assert_eq!(
+                    refusal(Cause::Candidate(Candidate {
+                        reason: reason.clone(),
+                        catalog_changed,
+                    }))
+                    .catalog_finding(true),
+                    None
+                );
+            }
+        }
+        for cause in [
+            Cause::Composite(vec![Cause::CatalogChanged, Cause::ContentAltered]),
+            Cause::Composite(vec![Cause::AccountChanged, Cause::CatalogChanged]),
+            Cause::Composite(vec![Cause::CatalogChanged, Cause::SettingsChanged]),
+            Cause::SealedWait {
+                results_confirmed: true,
+            },
+            Cause::OutcomeUnknown,
+            Cause::UntrustedTail,
+            Cause::ContentAltered,
+            Cause::AccountChanged,
+            Cause::HostHistoryChanged,
+        ] {
+            assert_eq!(refusal(cause).catalog_finding(true), None);
         }
     }
 

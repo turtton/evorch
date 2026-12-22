@@ -485,6 +485,8 @@ impl ClaudeAgentSdkClient {
             completed: facts.completed.map(|(calls, _)| calls),
             restart_copy: facts.restart_copy,
             restart: facts.restart,
+            catalog_only: facts.catalog_only,
+            evidence: facts.evidence,
             provenance: facts.provenance,
         };
         stage(&step, launchable, reservation, taken, Some(summary), proc).await
@@ -527,9 +529,15 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             return Err(unavailable("the boundary belongs to another run"));
         }
         let restart = boundary.facts().iter().find_map(|fact| match fact {
-            BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => Some(fact),
+            BoundaryFact::Planned(fact)
+            | BoundaryFact::Cold(fact)
+            | BoundaryFact::Unactivated { restart: fact, .. } => Some(fact),
             _ => None,
         });
+        let unactivated = boundary
+            .facts()
+            .iter()
+            .any(|fact| matches!(fact, BoundaryFact::Unactivated { .. }));
         let completed = boundary.facts().iter().find_map(|fact| match fact {
             BoundaryFact::CompletedBatch { calls, .. } => Some(calls.as_slice()),
             _ => None,
@@ -556,6 +564,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             &convert::catalog_digest(&step.tools),
             restart,
             completed,
+            unactivated,
         )
     }
 
@@ -764,6 +773,11 @@ struct SummaryFacts<'a> {
     /// restart's summary replaces).
     restart_copy: bool,
     restart: Option<&'a crate::sdk_boundary::RestartFact>,
+    /// The restored run had no restart activation and its saved session was started with another
+    /// tool catalog: the record is judged for that difference alone (the restart fact then proves
+    /// nothing), and the token of the record the fact's old build was read from is `evidence`.
+    catalog_only: bool,
+    evidence: Option<&'a str>,
     provenance: hub::Provenance,
 }
 
@@ -771,6 +785,7 @@ impl<'a> SummaryFacts<'a> {
     fn of(boundary: &'a SdkBoundary) -> Result<Self, ProviderError> {
         let (mut checkpoint, mut seal, mut restart, mut member, mut completed) =
             (None, None, None, None, None);
+        let mut unactivated = None;
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
@@ -779,6 +794,13 @@ impl<'a> SummaryFacts<'a> {
                     completed = Some((calls.as_slice(), *stopped_at));
                 }
                 BoundaryFact::Planned(fact) | BoundaryFact::Cold(fact) => restart = Some(fact),
+                BoundaryFact::Unactivated {
+                    restart: fact,
+                    evidence,
+                } => {
+                    restart = Some(fact);
+                    unactivated = Some(evidence.as_deref());
+                }
                 BoundaryFact::Member { to } => member = Some(to.as_str()),
                 BoundaryFact::Seal { .. } => {
                     return Err(unavailable(
@@ -817,13 +839,19 @@ impl<'a> SummaryFacts<'a> {
             completed,
             restart_copy: restart.is_some() && seal.is_none() && completed.is_none(),
             restart,
+            catalog_only: unactivated.is_some(),
+            evidence: unactivated.flatten(),
             provenance: hub::Provenance {
                 reasons: boundary
                     .kinds()
                     .into_iter()
                     .map(|kind| kind.as_str().to_owned())
                     .collect(),
-                old_build: restart.and_then(|fact| fact.old_build.clone()),
+                // A run without an activation names its old build only once the record it was
+                // read from is the record judged (see `sent_build_of`).
+                old_build: restart
+                    .filter(|_| unactivated.is_none())
+                    .and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
                 finding: completed.map(|(_, stop)| format!("completed_batch:{}", stop.as_str())),
                 old_catalog: None,
@@ -2822,6 +2850,10 @@ struct Summary<'a> {
     /// The restart's own fact: what it proved about the tool catalog, which a summary of the
     /// restart may carry.
     restart: Option<&'a crate::sdk_boundary::RestartFact>,
+    /// The record is judged for a differing tool catalog alone (see [`SummaryFacts`]), and the
+    /// token of the record the restart fact's old build was read from.
+    catalog_only: bool,
+    evidence: Option<&'a str>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
 }
@@ -2864,6 +2896,8 @@ async fn stage(
     let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
     let completed = summary.as_ref().and_then(|summary| summary.completed);
     let restart = summary.as_ref().and_then(|summary| summary.restart);
+    let catalog_only = summary.as_ref().is_some_and(|summary| summary.catalog_only);
+    let evidence = summary.as_ref().and_then(|summary| summary.evidence);
     let mut provenance = summary
         .as_ref()
         .map(|summary| summary.provenance.clone())
@@ -3072,13 +3106,14 @@ async fn stage(
                         old_system_digest: binding.system_digest,
                     });
                 } else {
-                    let (id, digest, finding, sealed_catalog) = verify_record(
+                    let (id, digest, finding, sealed_catalog, sent_build) = verify_record(
                         step,
                         before,
                         &system_digest,
                         &catalog_digest,
-                        Replaces::of(seal, completed, restart_copy),
+                        Replaces::of(seal, completed, restart_copy, catalog_only),
                         restart,
+                        evidence,
                     )?;
                     replaced.session_id = id;
                     replaced.catalog_digest = digest;
@@ -3090,12 +3125,20 @@ async fn stage(
                     }
                     if finding.is_some() || sealed_catalog {
                         let saved = replaced.catalog_digest.as_deref().unwrap_or_default();
-                        if saved != catalog_digest
-                            && let Some(proven) = proven_catalogs(restart, saved, &catalog_digest)
-                        {
-                            provenance.old_catalog.clone_from(&proven.old_catalog);
-                            provenance.new_catalog.clone_from(&proven.new_catalog);
+                        if saved != catalog_digest {
+                            if let Some(proven) = proven_catalogs(restart, saved, &catalog_digest) {
+                                provenance.old_catalog.clone_from(&proven.old_catalog);
+                                provenance.new_catalog.clone_from(&proven.new_catalog);
+                            } else {
+                                provenance.finding = beside_unproven_catalog(
+                                    provenance.finding.take(),
+                                    finding.as_ref(),
+                                );
+                            }
                         }
+                    }
+                    if catalog_only {
+                        provenance.old_build = sent_build;
                     }
                 }
             }
@@ -3254,17 +3297,56 @@ enum Replaces<'a> {
     CompletedBatch(&'a [String]),
     /// A restart's record whose transcript copy is missing or was written by another version.
     UnreadableCopy,
+    /// The record of a run restored without an activation, whose session was started with
+    /// another tool catalog than the request's and which differs in nothing else.
+    ChangedCatalog,
 }
 
 impl<'a> Replaces<'a> {
-    fn of(seal: Option<&'a [String]>, completed: Option<&'a [String]>, restart_copy: bool) -> Self {
-        match (seal, completed, restart_copy) {
-            (Some(calls), _, _) => Self::SealedWait(calls),
-            (None, Some(calls), _) => Self::CompletedBatch(calls),
-            (None, None, true) => Self::UnreadableCopy,
-            (None, None, false) => Self::Resumable,
+    fn of(
+        seal: Option<&'a [String]>,
+        completed: Option<&'a [String]>,
+        restart_copy: bool,
+        catalog_only: bool,
+    ) -> Self {
+        match (seal, completed, restart_copy, catalog_only) {
+            (Some(calls), ..) => Self::SealedWait(calls),
+            (None, Some(calls), ..) => Self::CompletedBatch(calls),
+            (None, None, _, true) => Self::ChangedCatalog,
+            (None, None, true, false) => Self::UnreadableCopy,
+            (None, None, false, false) => Self::Resumable,
         }
     }
+}
+
+/// What a boundary's finding says when the tool catalog differs and nothing proves it: the
+/// finding of the restart followed by `+catalog_changed`, or `catalog_changed` alone. A finding
+/// that already is the catalog's is not repeated.
+fn beside_unproven_catalog(
+    recorded: Option<String>,
+    found: Option<&crate::sdk_boundary::Finding>,
+) -> Option<String> {
+    if found == Some(&crate::sdk_boundary::Finding::CatalogChanged) {
+        return recorded;
+    }
+    Some(match recorded {
+        Some(base) => format!("{base}+catalog_changed"),
+        None => "catalog_changed".to_owned(),
+    })
+}
+
+/// The build that sent the saved session its catalog, as the restored run's own catalog
+/// evidence names it: only for the very record that evidence was derived from.
+fn sent_build_of(
+    fact: Option<&crate::sdk_boundary::RestartFact>,
+    evidence: Option<&str>,
+    binding: &store::Binding,
+) -> Option<String> {
+    let build = fact?
+        .old_build
+        .as_deref()
+        .filter(|build| !build.trim().is_empty())?;
+    (evidence? == binding.token()).then(|| build.to_owned())
 }
 
 fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
@@ -3272,6 +3354,7 @@ fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
     match finding {
         Finding::CopyMissing => "copy_missing".to_owned(),
         Finding::CompletedBatch => "completed_batch".to_owned(),
+        Finding::CatalogChanged => "catalog_changed".to_owned(),
         Finding::VersionDifference(fields) => format!(
             "version_difference:{}",
             fields
@@ -3284,12 +3367,14 @@ fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
 }
 
 /// The session id, the catalog digest and the finding a restart summary replaces, as verified,
-/// and whether a differing catalog came with a sealed wait that the same restart proves.
+/// whether a differing catalog came with a sealed wait, and the build that sent the record's
+/// catalog when the run's own evidence names it for this very record (see [`sent_build_of`]).
 type Verified = (
     Option<String>,
     Option<String>,
     Option<crate::sdk_boundary::Finding>,
     bool,
+    Option<String>,
 );
 
 /// With no live session, the run's record has to be one that could be resumed against `before`:
@@ -3302,7 +3387,9 @@ type Verified = (
 /// of that batch in order. With an unreadable copy it is the judgement that says the copy is
 /// truly absent or was written by another SDK, Claude Code or Node, and nothing else differs.
 /// Anything else the judgement found (another catalog, profile, account or setting, an altered
-/// or unreadable copy) is a refusal with it.
+/// or unreadable copy) is a refusal with it. A changed catalog alone is replaced only when the
+/// record names it as a well-formed digest, and only with a record to compare: a run with no
+/// record at all is never summarized for it.
 fn verify_record(
     step: &Step,
     before: &[&crate::Message],
@@ -3310,6 +3397,7 @@ fn verify_record(
     catalog_digest: &str,
     replaces: Replaces<'_>,
     restart: Option<&crate::sdk_boundary::RestartFact>,
+    evidence: Option<&str>,
 ) -> Result<Verified, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -3320,14 +3408,17 @@ fn verify_record(
         let has_history = before
             .iter()
             .any(|message| message.role != Role::User || has_tool_result(message));
-        if has_history {
+        if has_history || matches!(replaces, Replaces::ChangedCatalog) {
             return Err(refused(step, store::missing_record(&step.run_id)));
         }
-        return Ok((None, None, None, false));
+        return Ok((None, None, None, false, None));
     };
     let seal = match replaces {
         Replaces::SealedWait(calls) => Some(calls),
-        Replaces::Resumable | Replaces::UnreadableCopy | Replaces::CompletedBatch(_) => None,
+        Replaces::Resumable
+        | Replaces::UnreadableCopy
+        | Replaces::CompletedBatch(_)
+        | Replaces::ChangedCatalog => None,
     };
     let judged = judge_with_seal(
         step,
@@ -3349,12 +3440,37 @@ fn verify_record(
         (Replaces::UnreadableCopy, Err(refusal)) => {
             let proven =
                 proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
             finding = Some(
                 refusal
-                    .restart_finding(proven)
+                    .restart_finding(known)
+                    .or_else(|| {
+                        if proven {
+                            None
+                        } else {
+                            refusal.catalog_finding(known)
+                        }
+                    })
                     .ok_or_else(|| refused(step, refusal))?,
             );
             &[]
+        }
+        (Replaces::ChangedCatalog, Err(refusal)) => {
+            let proven =
+                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+            finding = Some(
+                refusal
+                    .catalog_finding(known)
+                    .ok_or_else(|| refused(step, refusal))?,
+            );
+            &[]
+        }
+        (Replaces::ChangedCatalog, Ok(_)) => {
+            return Err(unavailable(format!(
+                "{} holds a record that resumes as it stands, so a summary for a changed tool catalog has nothing to replace",
+                step.run_id
+            )));
         }
         (Replaces::UnreadableCopy, Ok(_)) => {
             return Err(unavailable(format!(
@@ -3365,9 +3481,10 @@ fn verify_record(
         (Replaces::CompletedBatch(calls), Err(refusal)) => {
             let proven =
                 proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
+            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
             finding = Some(
                 refusal
-                    .completed_batch_finding(&binding.pending, calls, proven)
+                    .completed_batch_finding(&binding.pending, calls, known)
                     .ok_or_else(|| refused(step, refusal))?,
             );
             sealed_catalog = binding.catalog_digest != catalog_digest;
@@ -3382,7 +3499,8 @@ fn verify_record(
         (Replaces::SealedWait(_), Err(refusal)) => {
             let proven =
                 proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-            if !refusal.is_confirmed_sealed_wait(proven) {
+            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+            if !refusal.is_confirmed_sealed_wait(known) {
                 return Err(refused(step, refusal));
             }
             sealed_catalog = binding.catalog_digest != catalog_digest;
@@ -3402,11 +3520,13 @@ fn verify_record(
         pending,
     )
     .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
+    let sent_build = sent_build_of(restart, evidence, &binding);
     Ok((
         Some(binding.session_id),
         Some(binding.catalog_digest),
         finding,
         sealed_catalog,
+        sent_build,
     ))
 }
 
@@ -3422,6 +3542,7 @@ fn restart_finding(
     catalog_digest: &str,
     restart: Option<&crate::sdk_boundary::RestartFact>,
     completed: Option<&[String]>,
+    unactivated: bool,
 ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -3431,6 +3552,11 @@ fn restart_finding(
     let Ok(Some(binding)) = run_dir.read() else {
         return Ok(None);
     };
+    // A run restored without an activation whose record names the catalog the request sends has
+    // nothing to ask about: neither the bundle nor the transcript copy is read for it.
+    if unactivated && binding.catalog_digest == catalog_digest {
+        return Ok(None);
+    }
     let judged = judge_with_seal(
         step,
         &binding,
@@ -3442,9 +3568,21 @@ fn restart_finding(
         None,
     )?;
     let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-    Ok(judged.err().and_then(|refusal| match completed {
-        Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, proven),
-        None => refusal.restart_finding(proven),
+    let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+    Ok(judged.err().and_then(|refusal| {
+        if unactivated {
+            return refusal.catalog_finding(known);
+        }
+        match completed {
+            Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, known),
+            None => refusal.restart_finding(known).or_else(|| {
+                if proven {
+                    None
+                } else {
+                    refusal.catalog_finding(known)
+                }
+            }),
+        }
     }))
 }
 
@@ -5418,6 +5556,13 @@ mod tests {
             },
             BoundaryFact::Member { to: "m".into() },
             BoundaryFact::Restored(crate::sdk_boundary::RestoredFact::default()),
+            BoundaryFact::Unactivated {
+                restart: RestartFact {
+                    old_build: Some("old".into()),
+                    ..RestartFact::default()
+                },
+                evidence: Some("token".into()),
+            },
         ];
         let mut accepted = 0;
         for mask in 1_u32..(1 << pool.len()) {
@@ -5432,8 +5577,15 @@ mod tests {
                     continue;
                 };
                 let has = |wanted: &dyn Fn(&BoundaryFact) -> bool| facts.iter().any(wanted);
-                let restart =
-                    has(&|f| matches!(f, BoundaryFact::Planned(_) | BoundaryFact::Cold(_)));
+                let unactivated = has(&|f| matches!(f, BoundaryFact::Unactivated { .. }));
+                let restart = has(&|f| {
+                    matches!(
+                        f,
+                        BoundaryFact::Planned(_)
+                            | BoundaryFact::Cold(_)
+                            | BoundaryFact::Unactivated { .. }
+                    )
+                });
                 let sealed =
                     has(&|f| matches!(f, BoundaryFact::Seal { calls } if !calls.is_empty()));
                 let compaction = has(&|f| matches!(f, BoundaryFact::Compaction { .. }));
@@ -5458,6 +5610,12 @@ mod tests {
                     );
                     assert!(!(sealed && batch), "an open wait and a finished batch");
                     assert_eq!(read.restart_copy, restart && !sealed && !batch);
+                    assert_eq!(read.catalog_only, unactivated);
+                    assert_eq!(read.evidence, unactivated.then_some("token"));
+                    assert_eq!(
+                        read.provenance.old_build, None,
+                        "an unactivated restore names its old build only once its record is judged"
+                    );
                     assert_eq!(read.member, member.then_some("m"));
                     if sealed {
                         assert_eq!(read.seal, Some(&["toolu_1".to_owned()][..]));
@@ -5477,9 +5635,138 @@ mod tests {
             }
         }
         // The compaction alone, the compaction with a member switch (7b), each restart with the
-        // checkpoint, and each with its sealed wait or its finished batch too, each read in both
-        // orders.
-        assert_eq!(accepted, 16);
+        // checkpoint, and each with its sealed wait or its finished batch too, and an unactivated
+        // restore with the checkpoint, each read in both orders.
+        assert_eq!(accepted, 18);
+    }
+
+    // Given: a record, and restart facts that name an old build with and without the token of
+    //        that record
+    // When: the build that sent the record's catalog is read
+    // Then: it is named only for the record whose token the evidence holds, and only when it is a
+    //       build
+    #[test]
+    fn an_unactivated_summary_names_its_old_build_only_for_the_record_its_evidence_came_from() {
+        let record = |digest: &str| -> store::Binding {
+            serde_json::from_value(json!({
+                "format": store::BINDING_FORMAT,
+                "run_id": "run-1",
+                "profile": "sdk",
+                "account": "acct",
+                "session_id": "s",
+                "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+                "model": "m",
+                "system_digest": "sys",
+                "catalog_digest": digest,
+                "max_output_tokens": null,
+                "effort": null,
+                "host": {"messages": 2, "fingerprint": "f"},
+                "sdk": null,
+                "pending": [],
+                "turns": 1,
+                "holder": 0,
+            }))
+            .unwrap()
+        };
+        let binding = record("cat");
+        let token = binding.token();
+        let fact = |build: Option<&str>| RestartFact {
+            old_build: build.map(str::to_owned),
+            ..RestartFact::default()
+        };
+        assert_eq!(
+            sent_build_of(Some(&fact(Some("build-a"))), Some(&token), &binding),
+            Some("build-a".to_owned())
+        );
+        assert_eq!(
+            sent_build_of(Some(&fact(Some("build-a"))), Some(&token), &record("other")),
+            None,
+            "the record changed since the evidence was read"
+        );
+        assert_eq!(
+            sent_build_of(Some(&fact(Some("build-a"))), Some("other"), &binding),
+            None
+        );
+        assert_eq!(
+            sent_build_of(Some(&fact(Some("build-a"))), None, &binding),
+            None
+        );
+        assert_eq!(sent_build_of(None, Some(&token), &binding), None);
+        for build in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                sent_build_of(Some(&fact(build)), Some(&token), &binding),
+                None
+            );
+        }
+    }
+
+    // Given: the findings a boundary reports, with and without a tool catalog nothing proves
+    // When: the finding a boundary records and the record a summary replaces are decided
+    // Then: the catalog is named once, beside the restart's own finding or alone, and the
+    //       record read is the catalog's only for a restore with no activation
+    #[test]
+    fn an_unproven_catalog_is_named_once_beside_the_restarts_finding() {
+        use crate::sdk_boundary::{Finding, VersionField};
+        assert_eq!(
+            describe_finding(&Finding::CatalogChanged),
+            "catalog_changed"
+        );
+        assert_eq!(
+            beside_unproven_catalog(
+                Some("catalog_changed".to_owned()),
+                Some(&Finding::CatalogChanged)
+            ),
+            Some("catalog_changed".to_owned()),
+            "the catalog's own finding is not repeated"
+        );
+        assert_eq!(
+            beside_unproven_catalog(None, None).as_deref(),
+            Some("catalog_changed"),
+            "a sealed wait with another catalog"
+        );
+        for (recorded, found, expected) in [
+            (
+                "copy_missing",
+                Finding::CopyMissing,
+                "copy_missing+catalog_changed",
+            ),
+            (
+                "version_difference:sdk",
+                Finding::VersionDifference(vec![VersionField::Sdk]),
+                "version_difference:sdk+catalog_changed",
+            ),
+            (
+                "completed_batch:tools_applied",
+                Finding::CompletedBatch,
+                "completed_batch:tools_applied+catalog_changed",
+            ),
+        ] {
+            assert_eq!(
+                beside_unproven_catalog(Some(recorded.to_owned()), Some(&found)).as_deref(),
+                Some(expected)
+            );
+        }
+        let calls = vec!["toolu_1".to_owned()];
+        assert!(matches!(
+            Replaces::of(None, None, true, true),
+            Replaces::ChangedCatalog
+        ));
+        assert!(matches!(
+            Replaces::of(None, None, true, false),
+            Replaces::UnreadableCopy
+        ));
+        assert!(matches!(
+            Replaces::of(None, None, false, false),
+            Replaces::Resumable
+        ));
+        assert!(matches!(
+            Replaces::of(Some(calls.as_slice()), None, true, false),
+            Replaces::SealedWait(_)
+        ));
+        assert!(matches!(
+            Replaces::of(None, Some(calls.as_slice()), true, false),
+            Replaces::CompletedBatch(_)
+        ));
     }
 
     #[tokio::test]

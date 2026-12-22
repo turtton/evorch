@@ -89,6 +89,15 @@ pub(super) fn digest(parts: &[&str]) -> String {
         .collect()
 }
 
+/// Whether `text` has the form of a digest [`digest`] produces: 64 lowercase hexadecimal digits.
+/// A saved catalog digest of any other form identifies no catalog.
+pub(super) fn is_catalog_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// What identifies a message as part of the shared conversation: its role, the
 /// text a user sent, and the tool-call IDs on either side. An assistant's prose
 /// is left out: the host stores the response it was handed, and the session
@@ -667,6 +676,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // Given: digests of the form `digest` produces and other texts
+    // When: each is asked whether it is a catalog digest
+    // Then: only 64 lowercase hexadecimal digits are
+    #[test]
+    fn only_a_sha256_lowercase_hex_digest_is_a_catalog_digest() {
+        assert!(is_catalog_digest(&digest(&["tools"])));
+        assert!(is_catalog_digest(&catalog_digest(&[])));
+        for text in [
+            "",
+            "other",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &"g".repeat(64),
+        ] {
+            assert!(!is_catalog_digest(text), "{text:?}");
+        }
+    }
 
     fn user(text: &str) -> Message {
         Message {

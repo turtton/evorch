@@ -41,6 +41,8 @@ struct Rig {
     auth: ProviderAuth,
     _dir: test_socket_dir::SplitDir,
     bus: std::sync::Arc<event_bus::EventBus>,
+    ca: std::path::PathBuf,
+    no_bundle: std::path::PathBuf,
 }
 
 impl Rig {
@@ -51,6 +53,7 @@ impl Rig {
         std::fs::write(&ca, &mock.ca_pem).unwrap();
         let ledger = SpawnLedger::new();
         let bus = std::sync::Arc::new(event_bus::EventBus::new(1024));
+        let no_bundle = dir.sockets().join("no-such-bundle");
         install_host_services(ledger.clone(), &dir.sockets().join("sdk")).unwrap();
         let client = std::sync::Arc::new(ClaudeAgentSdkClient::new(
             SdkSettings {
@@ -60,7 +63,7 @@ impl Rig {
                 bundle_dir: observed_bundle_dir(),
                 launch: SdkLaunch::Offline {
                     addr: mock.addr,
-                    ca,
+                    ca: ca.clone(),
                 },
             },
             Some(bus.clone()),
@@ -72,7 +75,28 @@ impl Rig {
             auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
             _dir: dir,
             bus,
+            ca,
+            no_bundle,
         }
+    }
+
+    /// A client of the same account and upstream whose bundle directory does not exist: whatever
+    /// it judges without opening the bundle it judges all the same, and anything that needs the
+    /// bundle is refused.
+    fn client_without_a_bundle(&self) -> ClaudeAgentSdkClient {
+        ClaudeAgentSdkClient::new(
+            SdkSettings {
+                profile: "claude".into(),
+                account_id: OFFLINE_ACCOUNT_ID.into(),
+                models: vec![MODEL.into(), OTHER_MODEL.into()],
+                bundle_dir: self.no_bundle.clone(),
+                launch: SdkLaunch::Offline {
+                    addr: self.mock.addr,
+                    ca: self.ca.clone(),
+                },
+            },
+            Some(self.bus.clone()),
+        )
     }
 
     /// Waits for every ended session to be confirmed stopped, then for the ledger to account for
@@ -1135,6 +1159,272 @@ async fn a_boundary_completed_after_a_restart_records_the_builds_of_that_restart
     assert_eq!(record["transition"]["old_build"], "build-that-stopped");
     assert_eq!(record["transition"]["new_build"], "build-that-restored");
     assert_ne!(record["session_id"], json!(held.adopted));
+    release_run(RUN);
+    rig.settle().await;
+}
+
+// ---- a restored run whose saved session was started with another tool catalog -----------------
+
+/// The request after the checkpoint, from a build whose `read` has another schema.
+fn after_checkpoint_with_another_read(model: &str) -> ChatRequest {
+    let mut changed = after_checkpoint(model);
+    changed.tools[0].input_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "for read"},
+            "offset": {"type": "integer"},
+        },
+        "required": ["path"],
+    });
+    changed
+}
+
+/// The facts the runtime asks about (`alone`) and stages (`alone` and the compaction) for a
+/// restored run with no restart activation.
+fn unactivated_boundary(with_compaction: bool) -> SdkBoundary {
+    let mut facts = vec![BoundaryFact::Unactivated {
+        restart: providers::sdk_boundary::RestartFact::default(),
+        evidence: None,
+    }];
+    if with_compaction {
+        facts.push(BoundaryFact::Compaction {
+            checkpoint: "ckpt-1".into(),
+        });
+    }
+    SdkBoundary::new("boundary-1", RUN, facts).unwrap()
+}
+
+/// The first turn of the run, answered: its record, and the conversation a restored run holds
+/// before a checkpoint, with the input it has not sent yet last.
+async fn first_turn(rig: &Rig) -> (std::path::PathBuf, Vec<Message>) {
+    let first = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    (
+        run_copy_dir(RUN).unwrap(),
+        vec![
+            message(Role::User, "hello"),
+            answered.message,
+            message(Role::User, LATEST),
+        ],
+    )
+}
+
+/// The core stops: every session ends, the run's copy and record stay.
+async fn stop_the_core(rig: &Rig) {
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(live_sessions(), 0, "the core stopped");
+}
+
+// Given: a run restored without an activation whose record holds the old session's catalog, a
+//        summary staged for the build that ships another schema of `read`, and a stop before the
+//        new session takes the run over (the commit was made, the adoption was not)
+// When: the run is asked about again with the conversation after the checkpoint, and is sent a
+//       request
+// Then: the record is the old session's as it was (session, catalog digest and host position), no
+//       record of a boundary was written, nothing reached the model and no session was started;
+//       the question finds nothing to summarize and the request is refused, not resumed, because
+//       the conversation is no longer the one the old session holds
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_lost_between_its_commit_and_its_adoption_leaves_the_old_record_refusing() {
+    let rig = Rig::new().await;
+    let (run_dir, before) = first_turn(&rig).await;
+    let old = binding(&run_dir);
+    stop_the_core(&rig).await;
+    let sent = rig.mock.requests().len();
+    let changed = after_checkpoint_with_another_read(MODEL);
+
+    let staged = rig
+        .client
+        .stage_summary_boundary(&changed, &before, &unactivated_boundary(true))
+        .await
+        .expect("an unproven change of catalog alone is a finding a summary replaces");
+    drop(staged);
+    rig.settle().await;
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(rig.mock.requests().len(), sent, "staging sent nothing");
+    let lost = binding(&run_dir);
+    for field in ["session_id", "catalog_digest", "host"] {
+        assert_eq!(lost[field], old[field], "{field}");
+    }
+    assert!(!run_dir.join("intent.json").exists());
+
+    let after = [
+        message(Role::User, CHECKPOINT_TEXT),
+        message(Role::User, LATEST),
+    ];
+    let found = rig
+        .client
+        .restart_summary_finding(&changed, &after, &unactivated_boundary(false))
+        .await
+        .unwrap();
+    assert!(found.is_none(), "{found:?}");
+    let refused = rig.client.send(&rig.auth, &changed).await;
+    assert!(refused.is_err(), "the old session is not resumed");
+    assert_eq!(rig.mock.requests().len(), sent);
+    assert_eq!(live_sessions(), 0);
+    for field in ["session_id", "catalog_digest", "host"] {
+        assert_eq!(binding(&run_dir)[field], old[field], "{field}");
+    }
+    assert!(!run_dir.join("intent.json").exists());
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run whose boundary was adopted and whose core then stopped before B, so that its
+//        record names the catalog the next request sends
+// When: a client whose bundle directory does not exist is asked about the restored run with the
+//       same catalog, and then with another one
+// Then: with the same catalog the answer is none, whatever the bundle or the transcript copy
+//       hold (neither is read); with another catalog the bundle is needed and the question is
+//       refused, so the first answer was given before them
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_run_whose_catalog_still_matches_is_judged_before_the_bundle_is_read() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    stop_the_core(&rig).await;
+    let before = [message(Role::User, "hello")];
+    let blind = rig.client_without_a_bundle();
+
+    let same = after_checkpoint(MODEL);
+    let found = blind
+        .restart_summary_finding(&same, &before, &unactivated_boundary(false))
+        .await;
+    assert!(matches!(found, Ok(None)), "{found:?}");
+    let changed = after_checkpoint_with_another_read(MODEL);
+    let control = blind
+        .restart_summary_finding(&changed, &before, &unactivated_boundary(false))
+        .await;
+    assert!(
+        control.is_err(),
+        "another catalog needs the bundle, which is refused: {control:?}"
+    );
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert_eq!(binding(&held.run_dir)["session_id"], json!(held.adopted));
+    release_run(RUN);
+    rig.settle().await;
+}
+
+// Given: a run whose record names a saved catalog digest that is not a well-formed digest (empty,
+//        or any other text), and a request from a build whose `read` has another schema
+// When: the run is asked about as a run restored without an activation, and the summary is staged
+//       for it, and again with the transcript copy lost and the restart a cold one
+// Then: a saved catalog that is not a well-formed digest identifies no catalog, so nothing proves
+//       it differs: no finding, every stage is refused, and the record, the sessions and the
+//       model are as they were
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_saved_catalog_digest_is_no_finding_for_the_question_or_the_stage() {
+    let rig = Rig::new().await;
+    let (run_dir, before) = first_turn(&rig).await;
+    stop_the_core(&rig).await;
+    let sent = rig.mock.requests().len();
+    let changed = after_checkpoint_with_another_read(MODEL);
+    let cold = |with_compaction: bool| {
+        let mut facts = vec![BoundaryFact::Cold(
+            providers::sdk_boundary::RestartFact::default(),
+        )];
+        if with_compaction {
+            facts.push(BoundaryFact::Compaction {
+                checkpoint: "ckpt-1".into(),
+            });
+        }
+        SdkBoundary::new("boundary-1", RUN, facts).unwrap()
+    };
+    // Control: with the digest as it was written, the same question over the same conversation
+    // does find the change, so the refusals below are the digest's doing and not the history's.
+    let control = rig
+        .client
+        .restart_summary_finding(&changed, &before, &unactivated_boundary(false))
+        .await
+        .unwrap();
+    assert!(control.is_some(), "a well-formed digest is a finding");
+    let well_formed = binding(&run_dir);
+    let malformed_record = |malformed: &str| {
+        let mut record = well_formed.clone();
+        record["catalog_digest"] = json!(malformed);
+        std::fs::write(
+            run_dir.join("binding.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::read(run_dir.join("binding.json")).unwrap()
+    };
+    let unchanged = |saved: &[u8]| {
+        assert_eq!(live_sessions(), 0);
+        assert_eq!(rig.mock.requests().len(), sent);
+        assert_eq!(
+            std::fs::read(run_dir.join("binding.json")).unwrap(),
+            saved,
+            "the record is as it was"
+        );
+        assert!(!run_dir.join("intent.json").exists());
+    };
+    // The catalog is the only difference and the copy is held (as the host's conversation is):
+    // the malformed digest alone is what refuses.
+    for malformed in ["", "not-a-digest"] {
+        let saved = malformed_record(malformed);
+        let found = rig
+            .client
+            .restart_summary_finding(&changed, &before, &unactivated_boundary(false))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{malformed:?}: {found:?}");
+        let staged = rig
+            .client
+            .stage_summary_boundary(&changed, &before, &unactivated_boundary(true))
+            .await;
+        assert!(staged.is_err(), "{malformed:?}: the stage is refused");
+        unchanged(&saved);
+    }
+    // Beside a lost transcript copy of a cold restart, which carries one finding already. The
+    // copy is lost for good, so this follows the cases that need it.
+    std::fs::remove_dir_all(run_dir.join("config")).ok();
+    for malformed in ["", "not-a-digest"] {
+        let saved = malformed_record(malformed);
+        let found = rig
+            .client
+            .restart_summary_finding(&changed, &before, &cold(false))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{malformed:?}: {found:?}");
+        let staged = rig
+            .client
+            .stage_summary_boundary(&changed, &before, &cold(true))
+            .await;
+        assert!(staged.is_err(), "{malformed:?}: the cold stage is refused");
+        unchanged(&saved);
+    }
+    release_run(RUN);
+    rig.settle().await;
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+}
+
+// Given: a run with no record at all, and a summary for a restored run staged directly over a
+//        conversation that holds only a user input
+// When: the stage is asked for with the unactivated change of catalog and the compaction
+// Then: a catalog change is verified against the record it names, so with none the stage is
+//       refused before a session is started: no candidate, no process and no request
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unactivated_catalog_summary_over_no_record_is_refused_and_starts_no_candidate() {
+    let rig = Rig::new().await;
+    let changed = after_checkpoint_with_another_read(MODEL);
+    let staged = rig
+        .client
+        .stage_summary_boundary(
+            &changed,
+            &[message(Role::User, "hello")],
+            &unactivated_boundary(true),
+        )
+        .await;
+    assert!(staged.is_err(), "no record, no stage");
+    assert_eq!(live_sessions(), 0, "no candidate was started");
+    assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
+    assert_eq!(rig.mock.requests().len(), 0);
     release_run(RUN);
     rig.settle().await;
 }

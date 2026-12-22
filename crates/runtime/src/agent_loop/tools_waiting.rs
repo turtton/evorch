@@ -255,13 +255,43 @@ impl LoopState {
     /// sent here and no call is dispatched. Any other judgement is left to the request, exactly as
     /// without this step.
     ///
+    /// A restored run that no restart activated and nothing else declared for (no restored
+    /// catalog evidence, no compaction mark) takes the same summary when its saved session was
+    /// started with another tool catalog and that is the only thing that differs (4).
+    ///
     /// A summary that cannot be made leaves the history as it was and ends the run with the
     /// reason; the run is not continued on a record that cannot be resumed.
     async fn summarize_unreadable_restore(&mut self) -> bool {
         let (restart, what) = if let Some(restart) = self.sdk_boundary.completed_restart() {
             (restart, "completed tool batch")
         } else if let Some(restart) = self.sdk_boundary.lone_restart() {
-            (vec![restart], "unreadable session copy")
+            (vec![restart], "saved session")
+        } else if self.resumed && self.sdk_boundary.is_empty() {
+            // (4) A restored run that nothing declared for: its saved session may have been started
+            // with another tool catalog. The history is replaced only if the provider says that is
+            // the one thing that differs; a boundary that stopped the session, a question that
+            // fails and any other judgement are left to the request, as without this step.
+            if crate::compaction::sdk_stopped::stopping_reason(self).is_some() {
+                return true;
+            }
+            let probe = providers::sdk_boundary::BoundaryFact::Unactivated {
+                restart: providers::sdk_boundary::RestartFact {
+                    new_build: self.runtime().and_then(|runtime| runtime.running_build()),
+                    ..Default::default()
+                },
+                evidence: None,
+            };
+            match crate::compaction::probe_unactivated_finding(self, &probe).await {
+                Ok(Some(_)) => (
+                    vec![self.unactivated_restore_fact()],
+                    "session started with another tool catalog",
+                ),
+                Ok(None) => return true,
+                Err(error) => {
+                    tracing::debug!(run = %self.task.run_id, %error, "no catalog summary for the restored run");
+                    return true;
+                }
+            }
         } else {
             return true;
         };

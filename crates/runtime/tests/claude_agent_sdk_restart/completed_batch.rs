@@ -177,7 +177,7 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
         asked,
         ..
     } = held;
-    let changed = catalog == Catalog::Changed;
+    let changed = catalog != Catalog::Same;
     let count = held.calls.len();
     let stopped = stopped_at_tools_applied(run);
     let forge = changes.forge;
@@ -192,7 +192,7 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
         How::Cold => {
             let cold = Cold {
                 changed_read: changed,
-                consume_evidence: changed,
+                consume_evidence: catalog == Catalog::Changed,
                 forged,
                 edit_copy: changes.edit_copy,
                 compaction: changes.compaction,
@@ -223,7 +223,7 @@ async fn restart(held: Held, how: How, catalog: Catalog, changes: Changes<'_>) -
                 Planned {
                     delegated: false,
                     changed_read: changed,
-                    consume_evidence: true,
+                    consume_evidence: catalog != Catalog::Unproven,
                 },
                 || approve(&registry, count, asked),
             )
@@ -262,7 +262,8 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     );
     let old_lists = held.old_lists.clone();
     let sent_before = held.sent_before;
-    let changed = catalog == Catalog::Changed;
+    let changed = catalog != Catalog::Same;
+    let proven = catalog == Catalog::Changed;
     // The run is kept inside the call B makes (the second the host runs), so that what the host
     // held for B can be read before the request that follows B replaces it.
     let hold = held.rig.executed.hold_at(2);
@@ -336,7 +337,12 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
         transition["reasons"],
         json!([how.reason(), "completed_batch", "compaction"])
     );
-    let finding = "completed_batch:tools_applied".to_owned();
+    let finding = if proven || !changed {
+        "completed_batch:tools_applied"
+    } else {
+        "completed_batch:tools_applied+catalog_changed"
+    }
+    .to_owned();
     assert_eq!(transition["finding"], finding);
     let (old_build, new_build) = match how {
         How::Cold => (
@@ -373,9 +379,22 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     );
     // The call B made is the new session's own (the mock answers B with a read call), and the
     // host's input of the request after B is B's own with that call and its result.
-    let [made]: [String; 1] = original_calls(&continued)
+    // On the wire, independently of the host's input below: exactly one call/result pair, B's own
+    // call and the result the tool returned for it (`pairing` also checks every call has its
+    // result, in order).
+    let [(made, wire_result)]: [(String, String); 1] = pairing(&continued)
         .try_into()
-        .expect("B made one call");
+        .expect("the wire holds B's one call and its result");
+    // The wire appends the host's token-budget reminder to the tool result.
+    assert!(
+        wire_result.starts_with("contents of a.txt\n\n<"),
+        "the result the tool returned: {wire_result:?}"
+    );
+    assert_eq!(
+        original_calls(&continued),
+        std::slice::from_ref(&made),
+        "the wire's only call is the one paired"
+    );
     assert_ne!(made, call, "a call of the new session");
     let host_n = host_input(&restarted.process, run);
     let host_user: Vec<&providers::Message> = host_n
@@ -540,9 +559,10 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
         .iter()
         .filter_map(|event| match &event.kind {
             event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted {
+                run_id,
                 checkpoint_id,
                 ..
-            }) => Some(checkpoint_id.clone()),
+            }) if *run_id == run.to_string() => Some(checkpoint_id.clone()),
             _ => None,
         })
         .collect();
@@ -645,7 +665,27 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
         "host_summary".to_owned(),
         "completed_batch".to_owned(),
     ];
-    if changed {
+    if changed && !proven {
+        // Nothing proved the change: the record names the two digests and no fingerprints, and the
+        // notice says so; the digests stay out of every request.
+        assert!(transition["old_catalog"].is_null() && transition["new_catalog"].is_null());
+        assert_ne!(
+            transition["old_catalog_digest"],
+            transition["new_catalog_digest"]
+        );
+        assert!(restarted.catalog_evidence.is_none());
+        assert!(
+            notice.contains(&format!(
+                "catalog digest {} -> {}",
+                digest(&restarted.old_tools),
+                digest(&restarted.new_tools)
+            )),
+            "{notice}"
+        );
+        for digest in ["old_catalog_digest", "new_catalog_digest"] {
+            markers.push(transition[digest].as_str().unwrap().to_owned());
+        }
+    } else if changed {
         let (old_fingerprint, new_fingerprint) = (
             transition["old_catalog"].as_str().expect("old fingerprint"),
             transition["new_catalog"].as_str().expect("new fingerprint"),
@@ -852,6 +892,16 @@ summarized!(
     How::Planned,
     Catalog::Changed
 );
+summarized!(
+    a_batch_finished_at_tools_applied_beside_an_unproven_catalog_change_is_one_boundary_after_a_cold_boot,
+    How::Cold,
+    Catalog::Unproven
+);
+summarized!(
+    a_batch_finished_at_tools_applied_beside_an_unproven_catalog_change_is_one_boundary_after_a_planned_restart,
+    How::Planned,
+    Catalog::Unproven
+);
 
 // Given: the same stop, and a core whose compaction is disabled in its settings
 // When: the run is activated
@@ -1048,15 +1098,16 @@ async fn a_record_that_explains_nothing_is_refused_and_not_summarized() {
     .await;
 }
 
-// Given: the same stop, whose record holds another tool catalog than the build serves, with no
-//        restart evidence that proves why
+// Given: the same stop, whose record holds a saved catalog digest that is not well formed, with
+//        no restart evidence that proves why
 // When: the run is activated and goes on to its next request
-// Then: the unproven change keeps it a refusal: the finished batch is not summarized beside it
+// Then: such a digest identifies no catalog, so the finished batch is refused beside it, not
+//       summarized (a well-formed digest that differs is carried by the boundary, see above)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_batch_beside_an_unproven_catalog_change_is_refused() {
+async fn a_finished_batch_beside_a_malformed_saved_catalog_digest_is_refused() {
     assert_refused(
         refused_for("/catalog_digest", |binding| {
-            binding["catalog_digest"] = Value::String("f".repeat(64));
+            binding["catalog_digest"] = Value::String("not-a-digest".to_owned());
         }),
         &[
             "finished on the host, but their results never reached its SDK session",

@@ -340,3 +340,184 @@ async fn a_recovered_first_request_never_reaches_another_backend() {
     assert!(requests.iter().all(|seen| seen.lock().unwrap().is_empty()));
     assert_eq!(records(&model, "run-1"), "[]");
 }
+
+/// A stub client that is also an SDK staging host whose finding is the trait's own (`None`): what
+/// the host says of a record that resumes as it stands.
+struct Hosted(super::StubClient);
+
+#[async_trait::async_trait]
+impl providers::ProviderClient for Hosted {
+    fn capabilities(&self) -> providers::ProviderCapabilities {
+        self.0.capabilities()
+    }
+
+    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
+        self.0.supports_tool_choice_none(request).await
+    }
+
+    async fn send(
+        &self,
+        auth: &providers::ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<providers::ChatResponse, providers::ProviderError> {
+        self.0.send(auth, request).await
+    }
+
+    async fn stream(
+        &self,
+        auth: &providers::ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<providers::DeltaStream, providers::ProviderError> {
+        self.0.stream(auth, request).await
+    }
+
+    fn summary_boundary_host(&self) -> Option<&dyn providers::SummaryBoundaryHost> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl providers::SummaryBoundaryHost for Hosted {
+    async fn stage_summary_boundary(
+        &self,
+        _: &ChatRequest,
+        _: &[Message],
+        _: &providers::sdk_boundary::SdkBoundary,
+    ) -> Result<providers::provider::claude_agent_sdk::StagedCandidate, providers::ProviderError>
+    {
+        unreachable!("a finding is asked for, nothing is staged")
+    }
+
+    async fn stage_summary_boundary_over_open_batch(
+        &self,
+        _: &ChatRequest,
+        _: &[Message],
+        _: &providers::sdk_boundary::SdkBoundary,
+    ) -> Result<providers::provider::claude_agent_sdk::StagedCandidate, providers::ProviderError>
+    {
+        unreachable!("a finding is asked for, nothing is staged")
+    }
+
+    async fn member_summary_grounded(
+        &self,
+        _: &ChatRequest,
+        _: &[Message],
+        _: &providers::sdk_boundary::SdkBoundary,
+    ) -> Result<bool, providers::ProviderError> {
+        Ok(false)
+    }
+}
+
+/// The question the restart's summary step asks before it decides anything: the finding for an
+/// unactivated restore of `run`, with the route resolved on a copy of the run's affinity.
+async fn probe(
+    model: &RoutedModel,
+    run: &str,
+) -> Result<Option<providers::sdk_boundary::Finding>, crate::SdkBoundaryRefusal> {
+    use providers::sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary};
+    let boundary = SdkBoundary::new(
+        "probe",
+        run,
+        vec![BoundaryFact::Unactivated {
+            restart: RestartFact::default(),
+            evidence: None,
+        }],
+    )
+    .unwrap();
+    let before = work();
+    model
+        .restart_summary_finding(crate::SdkBoundaryRequest {
+            invocation: &invocation(run),
+            role: Role::Worker,
+            boundary: &boundary,
+            before: &before,
+            after: &before,
+            tools: &[],
+            open_batch: false,
+            recovery: true,
+        })
+        .await
+}
+
+fn affinity(model: &RoutedModel) -> routing::SessionAffinity {
+    model.affinity.lock().unwrap().clone()
+}
+
+// Given: three runs pinned to member A of a two-member chain, and A then in cooldown
+// When: one is asked the restart's read-only question (`recovery`), then it and a twin that was
+//       never asked are admitted as ordinary runs, and a third is asked for its summary
+//       destination
+// Then: the question fails (the pinned member cannot be used) and moves nothing: the affinity
+//       is as it was, and the admitted run lands where its twin does, on B; the destination
+//       look, which is not read-only, moves its run's pin
+#[tokio::test]
+async fn the_restart_question_does_not_move_a_run_off_a_member_that_cannot_be_used() {
+    let (mut model, _) = super::fallback::fixture_with_efforts(vec![None, None], &[None, None]);
+    verified(&mut model);
+    for run in ["run-asked", "run-twin", "run-looked"] {
+        model.admit(&invocation(run), Role::Worker).await.unwrap();
+    }
+    let pinned = records(&model, "run-asked");
+    assert!(pinned.contains("profile-0"), "{pinned}");
+    for run in ["run-asked", "run-twin", "run-looked"] {
+        cool_down(&model, run, 0);
+    }
+    let before = affinity(&model);
+
+    let error = probe(&model, "run-asked")
+        .await
+        .expect_err("the pinned member is not usable");
+    assert!(error.0.contains("is not available now"), "{}", error.0);
+    assert_eq!(affinity(&model), before, "nothing was pinned or recorded");
+
+    for run in ["run-asked", "run-twin"] {
+        model.admit(&invocation(run), Role::Worker).await.unwrap();
+    }
+    let moved = records(&model, "run-asked");
+    assert!(moved.contains("profile-1"), "{moved}");
+    assert_eq!(moved, records(&model, "run-twin"), "as a run never asked");
+
+    model
+        .sdk_summary_destination(&invocation("run-looked"), Role::Worker, &[])
+        .await
+        .unwrap();
+    assert_ne!(
+        records(&model, "run-looked"),
+        pinned,
+        "the destination look is the one that moves the pin"
+    );
+}
+
+// Given: a run on a profile that is not served by the SDK, and a profile that is, whose host
+//        finds nothing (the record resumes as it stands), the run admitted and a run never
+//        admitted
+// When: the restart's read-only question is asked for each
+// Then: it answers `None` and the affinity (pins, backends, first responses) is exactly as it was
+#[tokio::test]
+async fn the_restart_question_finds_nothing_and_records_nothing_for_a_record_that_resumes() {
+    let (mut model, _) = super::fallback::fixture_with_efforts(vec![None, None], &[None, None]);
+    verified(&mut model);
+    model
+        .admit(&invocation("run-1"), Role::Worker)
+        .await
+        .unwrap();
+    let before = affinity(&model);
+    assert_eq!(probe(&model, "run-1").await, Ok(None), "not the SDK");
+    assert_eq!(affinity(&model), before);
+
+    on_sdk(&mut model, "profile-0");
+    let stub = super::StubClient {
+        result: Ok(super::response()),
+        requests: Arc::default(),
+    };
+    model.providers.get_mut("profile-0").unwrap().client = Arc::new(Hosted(stub));
+    model
+        .admit(&invocation("run-2"), Role::Worker)
+        .await
+        .unwrap();
+    let before = affinity(&model);
+    for run in ["run-2", "run-never-admitted"] {
+        assert_eq!(probe(&model, run).await, Ok(None), "{run}");
+        assert_eq!(affinity(&model), before, "{run}");
+    }
+}
