@@ -2311,7 +2311,7 @@ async fn open_session(
         }
         return start_session(step, catalog, catalog_digest, system_digest, Launch::Fresh).await;
     };
-    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let alive = |pid: u32| super::alive::process_exists(pid);
     if let Some(awaiting) = binding
         .judge_awaiting(&step.run_id, std::process::id(), &alive, conversation)
         .map_err(|refusal| refused(step, refusal))?
@@ -3145,7 +3145,7 @@ fn verify_stopped_record(
     let Some(binding) = binding else {
         return Err(mismatch("the run's session record is gone".to_owned()));
     };
-    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let alive = |pid: u32| super::alive::process_exists(pid);
     if let Err(refusal) = binding.check_ownership(&step.run_id, std::process::id(), &alive) {
         return Err(unavailable(format!(
             "{} cannot complete the boundary of its stopped session: {}; nothing was started",
@@ -3542,7 +3542,7 @@ fn judge_with(
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
         .map_err(|error| unavailable(format!("the bundle is refused: {error}")))?;
     let versions = store::Versions::of(&bundle);
-    let alive = |pid: u32| std::path::Path::new("/proc").join(pid.to_string()).exists();
+    let alive = |pid: u32| super::alive::process_exists(pid);
     let now = store::Current {
         run_id: &step.run_id,
         profile: &step.settings.profile,

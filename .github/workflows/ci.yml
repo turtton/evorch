@@ -1533,7 +1533,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox
-          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/^scratch::/) | test(/thread_identity_tests/) | test(/^boundary::/) | test(/^platform::/)'
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/^group::/) | test(/^scratch::/) | test(/thread_identity_tests/) | test(/^boundary::/) | test(/^platform::/)'
           --success-output immediate --no-tests fail
       # Its own step, so a missing or empty ignored suite fails on its own.
       - name: Seatbelt cases with real profiles (the ignored suite)
@@ -1578,11 +1578,12 @@ jobs:
             echo "cli=$(jq -r .cli "$bundle/bundle.json")"
             echo "standin=$(jq -r .security_standin "$bundle/bundle.json")"
           } >> "$GITHUB_OUTPUT"
-      - name: Bundle manifest checks
+      # The bundle manifest and the core-alive check without /proc (ADR 0053 step 4a).
+      - name: Claude Agent SDK unit cases on macOS
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/)'
+          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/)'
           --success-output immediate --no-tests fail
       # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt
       # profile, offline, synthetic tokens only.

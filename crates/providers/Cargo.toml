@@ -26,7 +26,7 @@ hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
 reqwest = { workspace = true }
 ring = "0.17"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 sandbox = { path = "../sandbox" }
 secret-guard = { path = "../secret-guard" }
 serde = { workspace = true }

@@ -2589,7 +2589,9 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
         if !name.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())) {
             continue;
         }
-        let alive = name.is_some_and(|name| name != own && Path::new("/proc").join(name).exists());
+        let alive = name.is_some_and(|name| {
+            name != own && name.parse().is_ok_and(super::alive::process_exists)
+        });
         if alive {
             continue;
         }
@@ -2657,10 +2659,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the Claude Agent SDK provider runs on Linux only"
-    )]
     fn a_dead_cores_session_copies_are_removed_and_a_live_one_is_left() {
         let base = tempfile::tempdir().unwrap();
         // pid 0 is never a process; the parent of this test process is alive.

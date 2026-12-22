@@ -29,9 +29,12 @@
 //!    owner returns as the launch error. It keeps no standard stream, so a
 //!    reader sees end-of-file once the target's side is gone;
 //! 4. while the target runs, end-of-file on the control channel (the owner is
-//!    gone) kills the whole group;
+//!    gone) stops the group: the launcher kills every other member, reaps its
+//!    own child and exits only once the kernel lists no member but itself
+//!    (ADR 0053 D4), so a restarted core that finds it running waits for it and
+//!    one that finds it gone knows the group is empty (`crate::group`);
 //! 5. once the target exited it reaps it, sends its status and keeps running,
-//!    so the group id stays reserved, until end-of-file kills the group;
+//!    so the group id stays reserved, until end-of-file stops the group as in 4;
 //! 6. the owner kills what is left of the group and reaps the launcher. The
 //!    status received in step 5 is the result; the launcher's own is not used.
 //!

@@ -70,9 +70,50 @@ static ssize_t read_byte(int fd, unsigned char *byte) {
     }
 }
 
+/*
+ * The members of this process's group, from the kernel, this process among
+ * them; a zombie is listed until it is reaped. The count, or -1 when the
+ * listing failed or did not fit.
+ */
+static int group_members(pid_t *members, int capacity) {
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)getpgrp(), members,
+                              capacity * (int)sizeof members[0]);
+    if (bytes < 0 || bytes >= capacity * (int)sizeof members[0]) {
+        return -1;
+    }
+    return bytes / (int)sizeof members[0];
+}
+
+/*
+ * Owner loss or a failure of the control channel (ADR 0053 D4): kills every
+ * other member of the group, reaps its own child, and exits only once the
+ * kernel lists no member but itself. Until then its pid, the group id, is not
+ * reused, so a restarted core that finds it running waits for it, and one that
+ * finds it gone knows the group is empty. A listing that fails is retried; the
+ * launcher never exits while it cannot tell.
+ */
 static void __attribute__((noreturn)) stop_group(void) {
-    kill(0, SIGKILL);
-    _exit(LAUNCHER_FAILED);
+    enum { CAPACITY = 4096 };
+    static pid_t members[CAPACITY];
+    pid_t self = getpid();
+    for (;;) {
+        int count = group_members(members, CAPACITY);
+        int others = 0;
+        for (int i = 0; i < count; i++) {
+            if (members[i] != self) {
+                kill(members[i], SIGKILL);
+                others++;
+            }
+        }
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+        }
+        if (count > 0 && others == 0) {
+            _exit(LAUNCHER_FAILED);
+        }
+        /* A member that was just killed becomes a zombie and is then reaped by
+         * its parent (this process for the target, launchd for the others). */
+        usleep(2000);
+    }
 }
 
 /*
