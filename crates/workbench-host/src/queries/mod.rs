@@ -18,6 +18,7 @@ use workbench_protocol::{
 };
 
 pub(crate) use history::{Bodies, CommitScanner};
+pub use models::tool_sandbox;
 pub(crate) use models::*;
 pub(crate) use skips::ReadSkips;
 

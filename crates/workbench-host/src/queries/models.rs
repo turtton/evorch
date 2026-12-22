@@ -33,6 +33,7 @@ pub(crate) struct Models {
 impl Models {
     pub fn status(&self) -> CoreStatus {
         CoreStatus {
+            tool_sandbox: tool_sandbox(),
             state: CoreState::Ready,
             retention_reasons: vec![],
             running: ActivityCounts {
@@ -640,9 +641,33 @@ fn refused_by_intake(receipt: &storage::host_input::HostInputReceiptHeader) -> b
         && receipt.reason.as_deref() == Some(storage::INTAKE_UNVERIFIED)
 }
 
+/// The tool sandbox backend this core uses, as the core status names it (ADR 0052).
+pub fn tool_sandbox() -> workbench_protocol::handshake::ToolSandbox {
+    use workbench_protocol::handshake::ToolSandbox;
+    match sandbox::platform::backend() {
+        Some(sandbox::platform::Backend::Bubblewrap) => ToolSandbox::Bubblewrap,
+        Some(sandbox::platform::Backend::Seatbelt) => ToolSandbox::Seatbelt,
+        None => ToolSandbox::Unavailable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: the platform this core runs on / When: the core status names its tool sandbox / Then: it is the backend the platform function selects
+    #[test]
+    fn core_status_names_the_platform_tool_sandbox() {
+        use workbench_protocol::handshake::ToolSandbox;
+        let expected = if cfg!(target_os = "linux") {
+            ToolSandbox::Bubblewrap
+        } else if cfg!(target_os = "macos") {
+            ToolSandbox::Seatbelt
+        } else {
+            ToolSandbox::Unavailable
+        };
+        assert_eq!(tool_sandbox(), expected);
+    }
     use crate::areas::workspace::SidebarArchiveReader;
     use runtime::{AgentModel, Role};
     use std::sync::Arc;

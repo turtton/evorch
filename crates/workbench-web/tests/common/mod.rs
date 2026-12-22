@@ -127,6 +127,7 @@ impl FakeBackend {
 
 pub fn core_status() -> CoreStatus {
     CoreStatus {
+        tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
         state: CoreState::Ready,
         retention_reasons: Vec::new(),
         running: ActivityCounts::default(),

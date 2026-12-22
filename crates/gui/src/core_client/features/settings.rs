@@ -66,7 +66,7 @@ mod stop_rules;
 use self::providers::{LoginAfterSave, ProviderAction};
 use feature_options::FeatureOptions;
 pub(in crate::core_client) use feature_options::{
-    EscalationView, review_choices, review_mode_name,
+    EscalationView, review_choices, review_mode_name, sandbox_level_note,
 };
 use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;

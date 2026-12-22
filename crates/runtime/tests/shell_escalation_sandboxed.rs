@@ -6,26 +6,8 @@ mod platform;
 use event_bus::EventBus;
 use runtime::AgentRuntime;
 use serde_json::json;
-use std::{process::Command, sync::Arc};
+use std::sync::Arc;
 use tools::{ToolExecutionContext, ToolExecutor};
-
-fn child(name: &str) -> bool {
-    if std::env::var_os("EVORCH_SANDBOX_CHILD").is_some() {
-        return true;
-    }
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", name, "--nocapture", "--include-ignored"])
-        .env("EVORCH_SANDBOX_CHILD", "1")
-        .output()
-        .expect("child");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
-}
 
 async fn scenario(approved: bool) {
     let workspace =
@@ -96,7 +78,10 @@ async fn scenario(approved: bool) {
 #[test]
 #[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
 fn approved_escalation_reads_host_tmp_marker_outside_the_sandbox() {
-    if child("approved_escalation_reads_host_tmp_marker_outside_the_sandbox") {
+    if platform::in_child(
+        "approved_escalation_reads_host_tmp_marker_outside_the_sandbox",
+        &[],
+    ) {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(scenario(true));
@@ -107,7 +92,7 @@ fn approved_escalation_reads_host_tmp_marker_outside_the_sandbox() {
 #[test]
 #[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
 fn denied_escalation_never_reaches_host() {
-    if child("denied_escalation_never_reaches_host") {
+    if platform::in_child("denied_escalation_never_reaches_host", &[]) {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(scenario(false));

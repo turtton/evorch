@@ -11,7 +11,7 @@ const assetHeaders = {
 };
 const contentTypes = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', wasm: 'application/wasm', webmanifest: 'application/manifest+json', svg: 'image/svg+xml' };
 export const rowCounts = { control50: 50, replay250: 250, replay1000: 1000 };
-const coreStatus = {state:"ready", retention_reasons:[], running:{turns:0,tool_calls:0,waiting_lanes:0,shell_jobs:0,clients:0}};
+const coreStatus = {state:"ready", retention_reasons:[], running:{turns:0,tool_calls:0,waiting_lanes:0,shell_jobs:0,clients:0}, tool_sandbox:"unavailable"};
 const topic = 'Read the migration proof; the write lock and fallback are kept unchanged. ';
 const lane = {lane_id:'lane-1',thread_id:'thr-1',lead_thread_id:'lead', policy:'attached',management_revision:'3',brief_revision:'2', objective_preview:topic.repeat(9), root_run:'run-root',generation:'1',start:'started',last_activity_at:'1700000000000',latest_report_status:'ready',revision:'1'};
 const question = {id:'q-1',requester:{run:'run-root',thread:'thr-1',root_run:'run-root'},target:{type:'user'},management_revision:'3',routing_revision:'1',blocking:true,group:{id:'qgroup-1',title:'Fallback review',index:0,size:1},heading:'Review the fallback',body:topic.repeat(12),options:['Keep the old route','Use the new route'],revision:'2',sequence:'1',raised_by:{actor:'agent',agent_run_id:'run-root',surface:'none'}};

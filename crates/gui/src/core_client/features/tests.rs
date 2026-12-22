@@ -122,6 +122,7 @@ const NEEDS_QUERIES: Availability = Availability::Implemented {
 
 pub(crate) fn status() -> CoreStatus {
     CoreStatus {
+        tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
         state: CoreState::Ready,
         retention_reasons: vec![],
         running: ActivityCounts::default(),

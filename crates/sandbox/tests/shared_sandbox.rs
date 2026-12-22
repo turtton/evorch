@@ -114,28 +114,10 @@ fn private_process_namespace_hides_host_root_and_cwd() {
 #[ignore = "needs the platform sandbox backend"]
 #[test]
 fn credentials_are_isolated() {
-    if std::env::var_os("EVORCH_SANDBOX_CHILD").is_none() {
-        let output =
-            Command::new(std::env::current_exe().expect("テスト実行ファイルを取得できるはずです"))
-                .args([
-                    "--exact",
-                    "credentials_are_isolated",
-                    "--nocapture",
-                    "--include-ignored",
-                ])
-                .env("EVORCH_SANDBOX_CHILD", "1")
-                .env("FAKE_API_KEY", "parent-secret")
-                .output()
-                .expect("子テストを起動できるはずです");
-        assert!(
-            output.status.success(),
-            "子テストが成功するはずです: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "子テストが実行されるはずです"
-        );
+    if !platform::in_child(
+        "credentials_are_isolated",
+        &[("FAKE_API_KEY", "parent-secret")],
+    ) {
         return;
     }
 
@@ -281,13 +263,18 @@ fn scratch_survives_calls_and_relative_cwd_is_workspace_based() {
     };
     assert_eq!(second.stdout, expected);
     let other = platform::detect_at(workspace.path());
-    assert!(
-        !run(other
-            .wrap(command("test -e \"$TMPDIR/evorch-retained\""))
-            .unwrap())
-        .status
-        .success()
-    );
+    let mut absent = vec!["\"$TMPDIR/evorch-retained\""];
+    if CONTRACT.scratch_at_tmp {
+        absent.push("/tmp/evorch-retained");
+    }
+    for path in absent {
+        assert!(
+            !run(other.wrap(command(&format!("test -e {path}"))).unwrap())
+                .status
+                .success(),
+            "{path}"
+        );
+    }
 }
 
 // Given: two sandboxes configured with one scratch directory / When: one writes through

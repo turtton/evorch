@@ -92,16 +92,22 @@ only a reviewed escalation runs such a command on the host.
 
 - **Linux** uses bubblewrap ([ADR 0021](../adr/0021-bwrap-linux-sandbox.md)). When bubblewrap is
   missing or does not work, a configured core does not run tools.
-- **macOS has no tool sandbox yet**, so a configured core does not run tools there. The macOS
-  sandbox uses Seatbelt (`sandbox-exec`) and is **an explicitly weaker guarantee level than the Linux
-  sandbox** ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md)). It is built but stays disabled
-  until the shared test suites guard it (ADR 0052, step 8b). The core's startup log line
-  `tool sandbox backend` names it: `unavailable; the seatbelt (reduced guarantees) backend is not
-  enabled yet` on macOS, `bubblewrap` on Linux.
+- **macOS** uses Seatbelt (`sandbox-exec`), **an explicitly weaker guarantee level than the Linux
+  sandbox** ([ADR 0052](../adr/0052-macos-seatbelt-tool-sandbox.md)). When Seatbelt cannot be
+  applied, a configured core does not run tools.
+
+The core's startup log line `tool sandbox backend` names the backend: `bubblewrap` on Linux,
+`seatbelt (reduced guarantees)` on macOS, `unavailable` elsewhere. The core status sent to the GUI
+carries it too (`tool_sandbox`), and on macOS the GUI's sandbox review shows "macOS sandbox
+(Seatbelt), weaker than the Linux sandbox" with a link to the section below.
+
+On both platforms a tool cache that is itself a link (say `~/.cargo/registry/index` pointing
+elsewhere) is not made available: commands reach it only through the directory it points to, when
+that directory is an allowed directory, with that directory's access.
 
 ### The macOS sandbox (Seatbelt)
 
-What follows describes the macOS sandbox once it is enabled. It keeps the Linux rules that matter
+The macOS sandbox keeps the Linux rules that matter
 most: there is no fallback to running unsandboxed, the environment is an allowlist, and the
 boundary (project root, scratch, allowed directories, thread read-only directories, tool caches) is
 the one the file tools use. Where Seatbelt cannot be applied (for example inside another sandbox such
@@ -151,12 +157,11 @@ Gaps against the Linux sandbox:
 3. **No remapping.** `HOME` is `$TMPDIR/home` and `TMPDIR` the scratch, both real paths; a fixed
    `/tmp` path cannot be written; HOME mirrors and caches appear as links in that HOME, and layouts
    that would overlay one another are refused; tools reached only through a Nix profile link outside
-   `/nix/store` are missing (as with bubblewrap). Declare `~/.cargo` as an allowed directory before
-   a thread's first command: in a thread whose earlier commands already created its private
-   `~/.cargo` (which holds the cache links), shell commands then fail with an error, instead of
-   running with a different Cargo home, and a new thread works. A cache directory that
-   is itself a link (say `~/.cargo/registry/index` pointing elsewhere) is reachable only through the
-   path it points to.
+   `/nix/store` are missing (as with bubblewrap). Declare a HOME directory (such as `~/.cargo`) as
+   an allowed directory before a thread's first command that uses it. Once earlier commands created
+   a directory at its place in the private HOME (the private `~/.cargo` with the cache links, or
+   `~/a` when `~/a/b` was declared first and `~/a` later), shell commands fail with an error instead
+   of running with the wrong directory, and a new thread works.
 4. **Path rules, not bound directories.** A running command follows a host path that is replaced
    while it runs.
 5. **Ancestor names are visible** to `stat` (not listed or read), and so are the top-level names.

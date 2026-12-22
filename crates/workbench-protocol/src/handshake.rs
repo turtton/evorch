@@ -151,7 +151,9 @@ impl ProtocolVersion {
     /// which an earlier peer cannot decode (it denies unknown variants).
     /// Version 63 adds `RequestTiming::generation_tokens_per_second_x10` and `RequestTiming::generation_ttft_ms`,
     /// which an earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(63);
+    /// Version 64 adds `CoreStatus::tool_sandbox` (the tool sandbox backend and its guarantee level,
+    /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(64);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
@@ -378,6 +380,21 @@ pub struct CoreStatus {
     pub state: CoreState,
     pub retention_reasons: Vec<RetentionReason>,
     pub running: ActivityCounts,
+    pub tool_sandbox: ToolSandbox,
+}
+
+/// The tool sandbox backend of the core's platform (ADR 0052). Each backend is
+/// one guarantee level, so clients must not present them as equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSandbox {
+    /// bubblewrap on Linux: the full guarantee level.
+    Bubblewrap,
+    /// Seatbelt on macOS: an explicitly weaker level than the Linux sandbox.
+    Seatbelt,
+    /// No backend on this platform; tools that need the sandbox stay disabled.
+    #[default]
+    Unavailable,
 }
 
 /// Sizes both peers honour for the life of a connection.
@@ -671,7 +688,8 @@ mod renderer_retention_tests {
             "running": {
                 "turns": 0, "tool_calls": 0, "waiting_lanes": 0,
                 "shell_jobs": 0, "clients": 0
-            }
+            },
+            "tool_sandbox": "unavailable"
         });
         let status: CoreStatus = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(

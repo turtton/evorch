@@ -317,7 +317,7 @@ fn process_readiness_rejects_wrong_identity_version_capability_epoch_and_state()
         json!({"protocol_version":999}),
         json!({"capabilities":[]}),
         json!({"instance_epoch":"0"}),
-        json!({"status":{"state":"starting","retention_reasons":[],"running":{"turns":0,"tool_calls":0,"waiting_lanes":0,"shell_jobs":0,"clients":0}}}),
+        json!({"status":{"state":"starting","retention_reasons":[],"running":{"turns":0,"tool_calls":0,"waiting_lanes":0,"shell_jobs":0,"clients":0},"tool_sandbox":"unavailable"}}),
     ] {
         let r = Rig::new();
         fs::write(r.config.join("hello.json"), overrides.to_string()).unwrap();
@@ -579,6 +579,7 @@ fn child_exit_two_reconnects_to_existing_owner_without_respawning() {
             instance_epoch: InstanceEpoch(7),
             limits: WireLimits::default(),
             status: CoreStatus {
+                tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
                 state: CoreState::Ready,
                 retention_reasons: vec![],
                 running: ActivityCounts::default(),

@@ -67,30 +67,16 @@ pub const CONTRACT: Contract = Contract {
 };
 
 pub fn try_detect(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, SandboxError> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(Arc::new(sandbox::seatbelt::SeatbeltSandbox::detect(
-            config,
-        )?))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        sandbox::platform::detect(config)
-    }
+    sandbox::platform::detect(config)
 }
 
-/// This platform's backend for `config`; an unavailable backend fails the test.
 pub fn detect(config: SandboxConfig) -> Arc<dyn Sandbox> {
     try_detect(config).unwrap_or_else(|error| panic!("{}", unavailable(&error)))
 }
 
 pub fn detect_owned(config: SandboxConfig, ledger: &SpawnLedger) -> Arc<dyn Sandbox> {
-    #[cfg(target_os = "macos")]
-    let result = sandbox::seatbelt::SeatbeltSandbox::detect_owned(config, ledger)
-        .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>);
-    #[cfg(not(target_os = "macos"))]
-    let result = sandbox::platform::detect_owned(config, ledger);
-    result.unwrap_or_else(|error| panic!("{}", unavailable(&error)))
+    sandbox::platform::detect_owned(config, ledger)
+        .unwrap_or_else(|error| panic!("{}", unavailable(&error)))
 }
 
 pub fn detect_at(root: &Path) -> Arc<dyn Sandbox> {
@@ -125,4 +111,38 @@ impl Workspace {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Set in a child test process that [`in_child`] started.
+pub const CHILD_ENV: &str = "EVORCH_SANDBOX_CHILD";
+
+/// Whether this process is the child test; otherwise runs the test `name` again
+/// in a child with `env` and asserts that it passed.
+pub fn in_child(name: &str, env: &[(&str, &str)]) -> bool {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
+        .env(CHILD_ENV, "1")
+        .envs(env.iter().copied())
+        .output()
+        .expect("the child test starts");
+    assert_one_test_passed(&output);
+    false
+}
+
+/// A child test run passed and ran exactly one test, so a filter that names no
+/// test cannot pass silently.
+pub fn assert_one_test_passed(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("running 1 test\n") && stdout.contains("test result: ok. 1 passed;"),
+        "the child must run exactly one test: {stdout}"
+    );
 }

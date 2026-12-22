@@ -3,8 +3,10 @@
 //! read-only (ADR 0051).
 mod support;
 
+#[path = "../../sandbox/shared-test-support/platform.rs"]
+mod platform;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use agents::Role;
@@ -13,7 +15,7 @@ use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::scratch::ThreadScratch;
 use runtime::{AgentRuntime, RunConfig, RunId, SandboxFactory, WorkspaceMounts};
-use sandbox::{BwrapSandbox, DirectSandbox, SandboxConfig};
+use sandbox::DirectSandbox;
 use serde_json::json;
 use support::{ScriptedModel, init_git_repo, recording_factory, text_response, tool_response};
 use tools::ToolExecutor;
@@ -777,43 +779,19 @@ async fn directories_around_or_inside_protected_paths_are_not_mounted() {
     }
 }
 
-fn child(name: &str) -> bool {
-    if std::env::var_os("EVORCH_BWRAP_CHILD").is_some() {
-        return true;
-    }
-    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(std::env::current_dir().unwrap())) {
-        assert!(
-            std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-            "EVORCH_REQUIRE_BWRAP: {error}"
-        );
-        eprintln!("SKIP: bwrap is unavailable: {error}");
-        return false;
-    }
-    let output = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", name, "--nocapture", "--include-ignored"])
-        .env("EVORCH_BWRAP_CHILD", "1")
-        .output()
-        .expect("child");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
-}
-
 #[test]
-#[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
-fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_bwrap() {
-    if child("attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_bwrap")
-    {
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
+fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_the_sandbox() {
+    if platform::in_child(
+        "attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in_the_sandbox",
+        &[],
+    ) {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             use rustix::fs::OFlags;
             use sandbox::attachments::AttachmentRoot;
             use std::io::Write;
             let dirs = Dirs::new();
-            BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())).unwrap();
+            platform::detect_at(&dirs.repo);
             // Where `ThreadScratch::at` keeps attachments; the assertion below checks the runtime agrees.
             let root =
                 AttachmentRoot::at(dirs.scratch.parent().with_file_name("scratch.attachments"));
@@ -1007,7 +985,7 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
                 "{shell}"
             );
             assert!(tool_output(&seen, "file-read").contains(SEED));
-            assert!(tool_output(&seen, "shell-write").contains("Read-only file system"));
+            assert!(tool_output(&seen, "shell-write").contains(platform::CONTRACT.read_only_error));
             assert!(tool_output(&seen, "file-write").contains("read-only"));
             for id in ["staging-shell", "staging-read"] {
                 assert!(!tool_output(&seen, id).contains("pending-secret"), "{id}");
@@ -1030,16 +1008,9 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
     }
 }
 
-async fn bwrap_scenario() {
+async fn sandboxed_scenario() {
     let dirs = Dirs::new();
-    if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(dirs.repo.clone())) {
-        assert!(
-            std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-            "EVORCH_REQUIRE_BWRAP: {error}"
-        );
-        eprintln!("SKIP: bwrap unavailable: {error}");
-        return;
-    }
+    platform::detect_at(&dirs.repo);
     let written = dirs.drafts.join("from-shell.txt");
     let quoted = |path: &Path| format!("'{}'", path.display());
     let model = Arc::new(ScriptedModel::new([
@@ -1082,24 +1053,30 @@ async fn bwrap_scenario() {
     );
     let write = tool_output(&observed, "shell-write");
     assert!(!write.starts_with("exit_code: 0"), "{write}");
-    assert!(write.contains("Read-only file system"), "{write}");
+    assert!(
+        write.contains(platform::CONTRACT.read_only_error),
+        "{write}"
+    );
     assert!(!written.exists());
     assert!(tool_output(&observed, "file-read").contains(SEED));
     let other = tool_output(&observed, "other-cat");
     assert!(!other.contains(SEED), "{other}");
 }
 
-// Given: a Worker of a thread with a declared directory in a real bwrap sandbox, and a
+// Given: a Worker of a thread with a declared directory in the real platform sandbox, and a
 //        Worker of another thread
 // When: their shells read and write the directory
 // Then: the declaring thread reads it but cannot write, and the other thread cannot see it
 #[test]
-#[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
-fn thread_directories_are_read_only_mounts_in_bwrap() {
-    if child("thread_directories_are_read_only_mounts_in_bwrap") {
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
+fn thread_directories_are_read_only_in_the_platform_sandbox() {
+    if platform::in_child(
+        "thread_directories_are_read_only_in_the_platform_sandbox",
+        &[],
+    ) {
         tokio::runtime::Runtime::new()
             .expect("runtime")
-            .block_on(bwrap_scenario());
+            .block_on(sandboxed_scenario());
     }
 }
 
@@ -1183,18 +1160,14 @@ async fn a_running_threads_file_reads_reject_symlink_and_inode_replacements() {
 }
 
 #[test]
-#[ignore = "requires usable bwrap; re-exec with EVORCH_BWRAP_CHILD"]
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
 fn a_running_threads_shell_rejects_symlink_and_inode_replacements() {
-    if child("a_running_threads_shell_rejects_symlink_and_inode_replacements") {
+    if platform::in_child(
+        "a_running_threads_shell_rejects_symlink_and_inode_replacements",
+        &[],
+    ) {
         let repo = tempfile::tempdir().unwrap();
-        if let Err(error) = BwrapSandbox::detect(SandboxConfig::new(repo.path().to_owned())) {
-            assert!(
-                std::env::var_os("EVORCH_REQUIRE_BWRAP").is_none(),
-                "EVORCH_REQUIRE_BWRAP: {error}"
-            );
-            eprintln!("SKIP: bwrap unavailable: {error}");
-            return;
-        }
+        platform::detect_at(&repo.path().canonicalize().unwrap());
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             for replacement in ["root", "other", "inode"] {
                 replaced_directory_scenario(true, replacement).await;

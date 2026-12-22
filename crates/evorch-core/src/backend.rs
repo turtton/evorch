@@ -120,6 +120,7 @@ impl HostBackend {
                 instance_epoch: InstanceEpoch((uuid::Uuid::new_v4().as_u128() as u64).max(1)),
                 limits: WireLimits::default(),
                 status: CoreStatus {
+                    tool_sandbox: workbench_host::queries::tool_sandbox(),
                     state: CoreState::Ready,
                     retention_reasons: Vec::new(),
                     running: ActivityCounts::default(),

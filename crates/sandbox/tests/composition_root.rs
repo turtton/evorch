@@ -1,13 +1,18 @@
-//! 本番用コンポジションルートによる実 bwrap での構築を検証します。
+//! 本番用コンポジションルートによる、プラットフォームのサンドボックスでの構築を検証します。
 
+#[path = "../shared-test-support/platform.rs"]
+mod platform;
+
+use platform::{Backend, CONTRACT};
 use sandbox::{CommandSpec, SandboxConfig, production_sandbox};
 
-// Given: 実行環境で bwrap が利用できる / When: 本番用コンポジションルートで構築する / Then: コマンドを bwrap で包める
-#[ignore = "bwrap 実行環境が必要"]
+// Given: このプラットフォームのサンドボックスが利用できる / When: 本番用コンポジションルートで構築する /
+// Then: コマンドをこのプラットフォームの backend (Linux は bwrap、macOS は sandbox-exec) で包める
+#[ignore = "needs the platform sandbox backend"]
 #[test]
-fn production_sandbox_constructs_with_real_bwrap() {
-    let workspace = std::env::current_dir().expect("作業領域を取得できるはずです");
-    let sandbox = production_sandbox(SandboxConfig::new(workspace))
+fn production_sandbox_constructs_with_the_platform_backend() {
+    let workspace = platform::Workspace::new();
+    let sandbox = production_sandbox(SandboxConfig::new(workspace.path().to_path_buf()))
         .expect("本番用サンドボックスを構築できるはずです");
     let wrapped = sandbox
         .wrap(CommandSpec {
@@ -18,9 +23,15 @@ fn production_sandbox_constructs_with_real_bwrap() {
         })
         .expect("コマンドを包めるはずです");
 
+    let launcher = match CONTRACT.backend {
+        Backend::Bubblewrap => "bwrap",
+        Backend::Seatbelt => "sandbox-exec",
+    };
     assert!(
-        wrapped.program.ends_with("bwrap"),
-        "ラップ結果のプログラムは bwrap のはずです: {}",
-        wrapped.program
+        wrapped.program.ends_with(launcher)
+            || wrapped.args.iter().any(|arg| arg.ends_with(launcher)),
+        "ラップ結果は {launcher} を起動するはずです: {} {:?}",
+        wrapped.program,
+        wrapped.args
     );
 }

@@ -551,9 +551,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // refuses a version 61 core at the handshake.
 // Version 63 added `RequestTiming::generation_tokens_per_second_x10` and `RequestTiming::generation_ttft_ms`, which a
 // version 62 peer cannot decode, so a version 63 client refuses a version 62 core at the handshake.
+// Version 64 added `CoreStatus::tool_sandbox`, which a version 63 peer cannot decode, so a version 64 client
+// refuses a version 63 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(63));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(64));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -618,6 +620,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(60),
         ProtocolVersion(61),
         ProtocolVersion(62),
+        ProtocolVersion(63),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -4,7 +4,7 @@ use workbench_client::{
     fake::{FakeServer, FakeTransport},
 };
 use workbench_protocol::namespaces::{
-    ApprovalsEvent, ProjectionQuery, ProjectionReply, WorkspaceEvent,
+    ApprovalsEvent, LifecycleEvent, ProjectionQuery, ProjectionReply, WorkspaceEvent,
 };
 use workbench_protocol::{
     envelope::*, events::*, handshake::*, ids::*, queries::*, views::*, wire::*,
@@ -56,6 +56,7 @@ async fn connected() -> (WorkbenchClient, FakeServer) {
         instance_epoch: InstanceEpoch(7),
         limits: WireLimits::default(),
         status: CoreStatus {
+            tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
             state: CoreState::Ready,
             running: Default::default(),
             retention_reasons: vec![],
@@ -328,4 +329,29 @@ fn changed_approval_invalidates_the_input_previously_confirmed_by_the_human() {
     }));
     assert!(!cache.approval_inputs.contains_key("a"));
     assert_eq!(cache.approvals["a"].revision, Revision(2));
+}
+
+// Given: an empty cache / When: the snapshot and then a status change name the core's tool sandbox / Then: the cache keeps the latest backend for the sandbox label
+#[test]
+fn the_cache_keeps_the_tool_sandbox_the_core_status_names() {
+    let status = |tool_sandbox| CoreStatus {
+        tool_sandbox,
+        state: CoreState::Ready,
+        running: Default::default(),
+        retention_reasons: vec![],
+    };
+    let mut cache = Cache::default();
+    assert_eq!(cache.tool_sandbox, None);
+    cache.snapshot(SnapshotItem::CoreStatus(status(ToolSandbox::Bubblewrap)));
+    assert_eq!(cache.tool_sandbox, Some(ToolSandbox::Bubblewrap));
+    cache.at(cursor(7, 40));
+    assert!(cache.event(EventEnvelope {
+        subscription_id: SubscriptionId::new("s").unwrap(),
+        cursor: cursor(7, 41),
+        caused_by_request_id: None,
+        event: UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged {
+            status: status(ToolSandbox::Seatbelt),
+        }),
+    }));
+    assert_eq!(cache.tool_sandbox, Some(ToolSandbox::Seatbelt));
 }

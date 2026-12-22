@@ -904,6 +904,7 @@ mod tests {
             instance_epoch: InstanceEpoch(1),
             limits: WireLimits::default(),
             status: CoreStatus {
+                tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
                 state: CoreState::Ready,
                 retention_reasons: vec![],
                 running: ActivityCounts::default(),
