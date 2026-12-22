@@ -364,16 +364,19 @@ not relied on.
     id (the launcher's pid) and the launcher's start time, and the restarted core checks the group
     itself. A process id is not reused while a process group with that id exists, so: if the
     launcher (pid and start time) still runs, its stop is awaited as above; if no process is in the
-    group, the tree is gone; if the group still has members but no process with the group id as its
-    pid, they are the old group's survivors, so the core kills the group, waits for each member's
-    exit on a kqueue and then confirms; if a different process now has the group id as its pid
-    (another start time), the old group must have ended before the id could be reused, so the tree
-    is gone. Anything the core cannot list or judge leaves the run unconfirmed and the existing
-    refusal applies.
+    group, the tree is gone; if a different process now has the group id as its pid (another start
+    time), the old group must have ended before the id could be reused, so the tree is gone. If the
+    group still has members but no leader, the core cannot tell the old group's survivors from a
+    later, unrelated group whose leader has exited, so it signals nothing and leaves the run
+    unconfirmed; the existing refusal applies and the lead or user is told. Because the launcher
+    itself waits for its group before it exits, this happens only when the launcher was killed
+    early. Anything else the core cannot list or judge is handled the same way.
   - Every consumer of tree confirmation takes this evidence on macOS through one platform
     function; where it cannot be obtained, the existing refusal stays. Tests cover cancellation,
     a CLI that ignores `SIGTERM`, owner death and a restart, each with the CLI still alive when the
-    stop begins, and a restart after the launcher was killed before its group wait finished.
+    stop begins, a restart after the launcher was killed before its group wait finished (refused,
+    nothing signalled), and a restart that finds the group id reused by an unrelated group whose
+    leader has exited (refused, nothing signalled).
 - **What it does not prove: escaped descendants** (ADR 0052 gap 2). A descendant that left the
   group is not in the listing, so confirmation on macOS proves that every process that stayed in
   the group is gone, not that no descendant remains. Accepting that for this child is the owner's
@@ -382,6 +385,10 @@ not relied on.
   the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
   a process baseline taken before the launch in a test that runs alone, that no process started by
   the launch remains. A CLI version that leaves its group fails that test and needs a new decision.
+- A survivor also keeps its profile's permission to connect to the launch's relay port after the
+  host closed that listener; if an unrelated local service later takes the same port, the survivor
+  could reach it. This needs both an escape and a port reuse; noted under the same owner decision,
+  not defended.
 - Private HOME, TMPDIR and work directories get a new path per launch so that a survivor does not
   see the next launch's files. The transcript directory and the profile store stay at their paths
   (they must persist); a survivor keeps access to them, which the threat model lists as not
