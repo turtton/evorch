@@ -32,6 +32,8 @@ pub struct Process {
     /// one that got the same pid.
     pub start: u64,
     pub pgid: u32,
+    /// The parent's pid (a process whose parent exited has the system's init as its parent).
+    pub ppid: u32,
     /// Exited and waiting to be reaped: listed, but no longer running.
     pub zombie: bool,
 }
@@ -333,6 +335,7 @@ impl Source for Kernel {
             return Ok(Some(Process {
                 start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                 pgid: info.pbi_pgid,
+                ppid: info.pbi_ppid,
                 zombie: info.pbi_status == ZOMBIE,
             }));
         }
@@ -395,6 +398,97 @@ impl Source for Kernel {
     fn members(&self, _pgid: u32) -> io::Result<Vec<u32>> {
         Err(io::Error::other(
             "process groups are read this way on macOS only",
+        ))
+    }
+}
+
+/// Every pid of the system, from the kernel (`proc_listallpids`). macOS only; elsewhere an error.
+///
+/// # Errors
+/// The kernel cannot list them.
+pub fn all_pids() -> io::Result<Vec<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut capacity = 4096_usize;
+        loop {
+            let mut pids = vec![0 as libc::pid_t; capacity];
+            let bytes = libc::c_int::try_from(capacity * std::mem::size_of::<libc::pid_t>())
+                .map_err(|_| io::Error::other("the process table is too large to list"))?;
+            // SAFETY: writes at most `bytes` bytes into `pids`.
+            let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+            if got <= 0 {
+                return Err(io::Error::new(
+                    io::Error::last_os_error().kind(),
+                    format!(
+                        "the process table cannot be listed: {}",
+                        io::Error::last_os_error()
+                    ),
+                ));
+            }
+            // `proc_listallpids` returns a count of pids, not bytes.
+            let count = usize::try_from(got).unwrap_or(0);
+            if count < capacity {
+                pids.truncate(count);
+                return Ok(pids
+                    .into_iter()
+                    .filter_map(|pid| u32::try_from(pid).ok())
+                    .filter(|&pid| pid != 0)
+                    .collect());
+            }
+            capacity *= 4;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(io::Error::other(
+            "the process table is read this way on macOS only",
+        ))
+    }
+}
+
+/// The user id that owns `pid`, `Ok(None)` when no process has it. macOS only (the short
+/// record of `proc_pidinfo`, which the kernel gives for another user's process too, while
+/// it refuses the full one); elsewhere an error.
+///
+/// # Errors
+/// The process may exist but cannot be read.
+pub fn owner(pid: u32) -> io::Result<Option<u32>> {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(raw) = libc::c_int::try_from(pid) else {
+            return Ok(None);
+        };
+        let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+        // SAFETY: a zeroed `proc_bsdshortinfo` is a valid output buffer of `size` bytes.
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: writes at most `size` bytes into `info`; the nonzero argument answers for a
+        // zombie too, as in `Kernel::process`.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                raw,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                1,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if read == size {
+            return Ok(Some(info.pbsi_uid));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        Err(io::Error::new(
+            error.kind(),
+            format!("the owner of process {pid} cannot be read: {error}"),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        Err(io::Error::other(
+            "process owners are read this way on macOS only",
         ))
     }
 }

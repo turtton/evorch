@@ -32,7 +32,9 @@ use tokio::{
 mod probes;
 mod tree;
 
-pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
+pub use tree::{
+    DarwinProc, HostProc, LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch,
+};
 
 use super::{
     auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
@@ -815,7 +817,7 @@ impl BridgeSession {
 
         let taken = (child.take_stdin(), child.take_stdout(), child.take_stderr());
         let (Some(stdin), Some(stdout), Some(mut stderr)) = taken else {
-            if child.kill_and_wait().await.is_err() {
+            if stop_child(&mut child).await.is_err() {
                 permit.keep_counted();
             }
             return Err(BridgeError::Startup("bridge pipes are missing".to_owned()));
@@ -845,7 +847,7 @@ impl BridgeSession {
         let root = child
             .id()
             .ok_or_else(|| "the bridge has no pid".to_owned())
-            .and_then(|pid| TreeWatch::identify(&LinuxProc, pid));
+            .and_then(|pid| TreeWatch::identify(&HostProc, pid));
         let mut session = Self {
             child,
             stdin: Some(stdin),
@@ -906,7 +908,7 @@ impl BridgeSession {
             Err(error) => {
                 // A refusal is reported even when the guard could not confirm the stop; the
                 // failed stop is not hidden.
-                if let Err(stop) = session.child.kill_and_wait().await {
+                if let Err(stop) = stop_child(&mut session.child).await {
                     session.unconfirmed = true;
                     tracing::warn!(%stop, "the guard could not confirm the stop of a refused bridge launch");
                 }
@@ -1342,7 +1344,7 @@ impl BridgeSession {
     /// bridge still runs, and otherwise reports the tree as unknown.
     fn pin_tree(&mut self) {
         if let Ok(root) = &self.root {
-            self.watch = TreeWatch::capture(&LinuxProc, *root).ok();
+            self.watch = TreeWatch::take(&HostProc, *root).ok();
         }
     }
 
@@ -1495,7 +1497,7 @@ impl BridgeSession {
         if self.stopped {
             return Ok(());
         }
-        if let Err(error) = self.child.kill_and_wait().await {
+        if let Err(error) = stop_child(&mut self.child).await {
             self.unconfirmed = true;
             return Err(error);
         }
@@ -1540,7 +1542,7 @@ impl BridgeSession {
     /// # Errors
     /// See [`RetireError`].
     pub async fn retire(&mut self) -> Result<Retired, RetireError> {
-        self.retire_with(&LinuxProc, RETIRE_DEADLINE).await
+        self.retire_with(&HostProc, RETIRE_DEADLINE).await
     }
 
     /// Takes the tree (or extends what was taken) without signalling anything: the first half
@@ -1558,7 +1560,7 @@ impl BridgeSession {
     fn look_at_tree(&mut self, source: &dyn ProcSource) -> Result<(), String> {
         match (&mut self.watch, &self.root) {
             (Some(watch), _) => watch.observe(source).map(drop),
-            (None, Ok(root)) => TreeWatch::capture(source, *root).map(|watch| {
+            (None, Ok(root)) => TreeWatch::take(source, *root).map(|watch| {
                 self.watch = Some(watch);
             }),
             (None, Err(error)) => Err(error.clone()),
@@ -1566,16 +1568,17 @@ impl BridgeSession {
     }
 
     /// The tree as a boundary record needs it before anything is signalled: the bridge's own
-    /// process, the init of its PID namespace and every member seen. Unlike the retirement's
-    /// look, a failed one is not remembered: nothing was stopped, so the next preparation looks
-    /// again.
+    /// process (on macOS its launcher, the leader of its process group), the init of its PID
+    /// namespace (Linux; macOS has none) and every member seen. Unlike the retirement's look, a
+    /// failed one is not remembered: nothing was stopped, so the next preparation looks again.
     ///
     /// # Errors
-    /// The tree could not be observed, or no init was pinned: the record would prove nothing.
+    /// The tree could not be observed, or on Linux no init was pinned: the record would prove
+    /// nothing.
     pub fn observe_tree(
         &mut self,
         source: &dyn ProcSource,
-    ) -> Result<(ProcId, ProcId, Vec<ProcId>), String> {
+    ) -> Result<(ProcId, Option<ProcId>, Vec<ProcId>), String> {
         if let Some(error) = &self.tree_unknown {
             return Err(error.clone());
         }
@@ -1583,7 +1586,9 @@ impl BridgeSession {
         let (root, init, members) = self
             .tree_taken()
             .ok_or_else(|| "no tree was taken".to_owned())?;
-        let init = init.ok_or_else(|| "the bridge's namespace init was not pinned".to_owned())?;
+        if init.is_none() && !cfg!(target_os = "macos") {
+            return Err("the bridge's namespace init was not pinned".to_owned());
+        }
         Ok((root, init, members))
     }
 
@@ -1615,7 +1620,7 @@ impl BridgeSession {
         // Killed whether or not the tree could be observed: not knowing is no reason to
         // leave the session running.
         if !self.stopped {
-            if let Err(error) = self.child.kill_and_wait().await {
+            if let Err(error) = stop_child(&mut self.child).await {
                 self.unconfirmed = true;
                 return Err(RetireError::Kill(error));
             }
@@ -1649,6 +1654,20 @@ impl BridgeSession {
             .await;
         }
         self.kill().await
+    }
+}
+
+/// Kills the bridge's process group and reaps it. On macOS the group is first confirmed to
+/// hold nothing but its exited launcher (ADR 0053 D4), within [`RETIRE_DEADLINE`]; on Linux
+/// the guard's own reap stands, and the PID namespace's end is what the retirement confirms.
+async fn stop_child(child: &mut OwnedChild) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        child.kill_and_confirm_group(RETIRE_DEADLINE).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        child.kill_and_wait().await
     }
 }
 

@@ -29,7 +29,7 @@ use super::{
     convert, fork, hub,
     protocol::{BridgeFrame, CatalogTool, ModelUsageSeen, SearchHit, ToolContent},
     resident::{self, ResidentPermit},
-    session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, LinuxProc, RetireError},
+    session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, HostProc, RetireError},
     signals,
 };
 use crate::{ChatResponse, ContentBlock, FinishReason, Message, ProviderError, Role, Usage};
@@ -347,7 +347,7 @@ async fn serve(
         }
         None => {
             session
-                .retire_with(&LinuxProc, hub::DROP_RETIRE_DEADLINE)
+                .retire_with(&HostProc, hub::DROP_RETIRE_DEADLINE)
                 .await
         }
     };

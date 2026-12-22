@@ -407,7 +407,28 @@ fn look(source: &dyn ProcSource, proc: Proc) -> Seen {
 /// The bridge's own process or the init was not recorded, a process runs, or the table cannot be
 /// observed.
 fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), IntentRefusal> {
-    if tree.root.is_none() || tree.init.is_none() {
+    let Some(root) = tree.root else {
+        return Err(IntentRefusal::TreeUnrecorded);
+    };
+    // Linux: the end of the namespace's init ends every process of the tree. macOS has no PID
+    // namespaces; the root is the launcher, which leads the launch's process group and exits
+    // only once nothing else is in it (ADR 0053 D4), so its group is judged instead.
+    #[cfg(target_os = "macos")]
+    match sandbox::group::judge_now(sandbox::group::GroupRecord {
+        leader: root.pid,
+        leader_start: root.start,
+    }) {
+        sandbox::group::Recorded::Gone => {}
+        sandbox::group::Recorded::LeaderRunning => {
+            return Err(IntentRefusal::TreeStillRunning(vec![root]));
+        }
+        sandbox::group::Recorded::Unconfirmed(why) => {
+            return Err(IntentRefusal::TreeUnobservable(why));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if tree.init.is_none() {
+        let _ = root;
         return Err(IntentRefusal::TreeUnrecorded);
     }
     let listing = source.pids().map_err(IntentRefusal::TreeUnobservable)?;

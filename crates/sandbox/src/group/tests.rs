@@ -17,6 +17,7 @@ impl Table {
             Process {
                 start,
                 pgid,
+                ppid: 1,
                 zombie,
             },
         );
@@ -381,9 +382,21 @@ mod kernel {
         assert!(zombie.zombie, "{zombie:?}");
         assert_eq!(zombie.pgid, pid);
         assert_eq!(zombie.start, record.leader_start);
+        assert_eq!(zombie.ppid, std::process::id());
         assert_eq!(judge_now(record), Recorded::Gone);
         leader.wait().unwrap();
         assert_eq!(Kernel.process(pid).unwrap(), None);
+    }
+
+    // Given: this process
+    // When: the whole process table is listed
+    // Then: it lists this process and its parent
+    #[test]
+    fn the_whole_table_lists_this_process() {
+        let pids = all_pids().unwrap();
+        assert!(pids.contains(&std::process::id()));
+        let me = Kernel.process(std::process::id()).unwrap().unwrap();
+        assert!(pids.contains(&me.ppid), "{}", me.ppid);
     }
 
     // Given: a record whose start time is not the running leader's (the pid was reused)

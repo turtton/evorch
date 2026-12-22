@@ -32,7 +32,7 @@ use super::{
     rejection,
     resident::{self, ResidentPermit},
     session::{
-        BridgeConfig, BridgeError, BridgeSession, LinuxProc, LoopbackUpstream, ProcSource, Retired,
+        BridgeConfig, BridgeError, BridgeSession, HostProc, LoopbackUpstream, ProcSource, Retired,
     },
     signals,
     store::{self, RunDir},
@@ -398,7 +398,7 @@ impl ClaudeAgentSdkClient {
         }
         let launchable = preflight(&step)?;
         let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
-        stage(&step, launchable, reservation, taken, None, &LinuxProc).await
+        stage(&step, launchable, reservation, taken, None, &HostProc).await
     }
 
     /// [`SummaryBoundaryHost::stage_summary_boundary`] with the process table the old session's
@@ -501,7 +501,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, false, &LinuxProc, None)
+        self.stage_summary(request, before, boundary, false, &HostProc, None)
             .await
     }
 
@@ -514,7 +514,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
         before: &[crate::Message],
         boundary: &SdkBoundary,
     ) -> Result<StagedCandidate, ProviderError> {
-        self.stage_summary(request, before, boundary, true, &LinuxProc, None)
+        self.stage_summary(request, before, boundary, true, &HostProc, None)
             .await
     }
 
@@ -1097,7 +1097,7 @@ impl ResidentLaunchHost for ClaudeAgentSdkClient {
             before,
             boundary,
             false,
-            &LinuxProc,
+            &HostProc,
             Some((guard, place)),
         )
         .await
@@ -2004,7 +2004,7 @@ async fn reclaim_for_target(
         return Err(untouched(error, session));
     }
     let kept = session
-        .reclaim_unsent(key, &LinuxProc)
+        .reclaim_unsent(key, &HostProc)
         .await
         .map_err(|error| {
             unavailable(format!(
@@ -2138,7 +2138,7 @@ async fn after_refusal(
         }
         return failure;
     };
-    match session.reclaim_unsent(key, &LinuxProc).await {
+    match session.reclaim_unsent(key, &HostProc).await {
         Ok(kept) => {
             if let Some(permit) = kept {
                 hub::hand_over(&step.run_id, permit);
@@ -2315,7 +2315,7 @@ async fn open_session(
     let settled = intent::settle(
         &run_dir,
         record.as_ref(),
-        &LinuxProc,
+        &HostProc,
         &intent::Purpose::Request {
             after: conversation,
         },
@@ -2346,7 +2346,7 @@ async fn open_session(
     {
         // The session that was started for the boundary's first request was not sent it; this
         // request is that request, on a new session from the same checkpoint.
-        intent::restart_awaiting(&awaiting, &LinuxProc, conversation)
+        intent::restart_awaiting(&awaiting, &HostProc, conversation)
             .map_err(|refusal| intent_error(step, &refusal))?;
         let boundary_id = binding
             .transition

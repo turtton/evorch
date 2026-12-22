@@ -305,6 +305,17 @@ mod legacy {
                     if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
                         entry.reap_in_background(child);
                     }
+                    if !failed.confirmable {
+                        // The target may have run: the caller must not take this for a launch
+                        // that executed nothing.
+                        return Err(io::Error::other(crate::owned::LaunchCleanupUnconfirmed(
+                            format!(
+                                "the launch failed after its commit, and whether its target ran \
+                                 is unconfirmed: {}",
+                                failed.error
+                            ),
+                        )));
+                    }
                     return Err(failed.error);
                 }
             };
@@ -453,6 +464,42 @@ mod legacy {
 
         pub(crate) async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
             self.kill();
+            self.wait().await
+        }
+
+        /// Kills the group, then confirms that nothing but its exited launcher is left in it
+        /// before the launcher is reaped (ADR 0053 D4): the unreaped launcher keeps the group
+        /// id reserved, so the listing names this launch's group and no other. Members still
+        /// running, or a group that cannot be listed, by `within` leave the launcher unreaped
+        /// and the group killed, so the call can be made again.
+        ///
+        /// # Errors
+        /// The group was not confirmed empty, or the launcher's reap failed.
+        #[cfg(target_os = "macos")]
+        pub(crate) async fn kill_and_confirm_group(
+            &mut self,
+            within: std::time::Duration,
+        ) -> io::Result<ExitStatus> {
+            let Some(leader) = self.group.leader() else {
+                return self.kill_and_wait().await;
+            };
+            if self.finished.is_some() {
+                return self.wait().await;
+            }
+            self.kill();
+            self.leader_exited().await?;
+            let pgid = leader.as_raw_nonzero().get().unsigned_abs();
+            let until = std::time::Instant::now() + within;
+            tokio::task::spawn_blocking(move || {
+                crate::group::wait_until_only(pgid, &[pgid], until)
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "the killed process group {pgid} was not confirmed empty: {error}"
+                ))
+            })?;
             self.wait().await
         }
     }

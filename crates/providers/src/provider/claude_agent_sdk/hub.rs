@@ -31,7 +31,7 @@ pub use restart_stop::{RestartStop, RestartStopping, begin_restart_stop};
 
 use super::{
     intent::{self, IntentKey},
-    session::{BridgeSession, LinuxProc, ProcSource, RetireError, Retired},
+    session::{BridgeSession, HostProc, ProcSource, RetireError, Retired},
     store::{CopyExtent, End, HostPosition, RunDir, SdkPosition, Transition, Versions},
 };
 
@@ -1105,11 +1105,7 @@ impl RunSession {
         let (root, init, members) = bridge
             .observe_tree(source)
             .map_err(super::intent::IntentRefusal::TreeUnobservable)?;
-        Ok(super::intent::TreeRecord::of(Some((
-            root,
-            Some(init),
-            members,
-        ))))
+        Ok(super::intent::TreeRecord::of(Some((root, init, members))))
     }
 
     /// What of the session's tree has been seen so far.
@@ -1267,7 +1263,7 @@ impl Drop for RunSession {
                     // [`release_runs_confirmed`]).
                     let outcome = match retire_source_override(&retired_run) {
                         Some(source) => bridge.retire_with(&*source, DROP_RETIRE_DEADLINE).await,
-                        None => bridge.retire_with(&LinuxProc, DROP_RETIRE_DEADLINE).await,
+                        None => bridge.retire_with(&HostProc, DROP_RETIRE_DEADLINE).await,
                     };
                     if let Err(error) = &outcome {
                         tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
@@ -1784,7 +1780,7 @@ pub(super) fn take_over(
     // The checkpoint is committed, so a failure from here on leaves the record of the boundary as
     // it is (see `IntentGuard::keep_committed`): the run goes on by completing it.
     let awaiting = match key {
-        Some(key) => match session.take_tree(&LinuxProc) {
+        Some(key) => match session.take_tree(&HostProc) {
             Ok(tree) => Some(intent::Awaiting {
                 key,
                 tree,
@@ -2491,12 +2487,12 @@ pub async fn close_unsent_boundary(run_id: &str) -> Result<Option<ClosedBoundary
         };
         reclaimed = Some(session.identity.session_id.clone());
         session
-            .reclaim_unsent(key, &LinuxProc)
+            .reclaim_unsent(key, &HostProc)
             .await
             .map_err(|error| failed(Box::new(error)))?;
     }
     let closed =
-        intent::close_unsent(&host.run_dir(run_id), &LinuxProc).map_err(|error| match error {
+        intent::close_unsent(&host.run_dir(run_id), &HostProc).map_err(|error| match error {
             intent::IntentRefusal::FirstRequestUnknown { checkpoint, .. } => {
                 CloseError::FirstRequestUnknown {
                     run_id: run_id.to_owned(),

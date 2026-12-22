@@ -247,9 +247,23 @@ impl OwnedChild {
     pub async fn spawn_blocking_until(
         ledger: SpawnLedger,
         kind: ChildKind,
+        command: OwnedCommand,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
+        Self::spawn_blocking_until_hooked(ledger, kind, command, cancel, deadline, || {}).await
+    }
+
+    /// [`spawn_blocking_until`](Self::spawn_blocking_until) that runs `after_commit` on the
+    /// launch's worker once the commit succeeded and the cancel latch is released, before the
+    /// launcher's exec report is read (a test places a cancel there).
+    async fn spawn_blocking_until_hooked(
+        ledger: SpawnLedger,
+        kind: ChildKind,
         mut command: OwnedCommand,
         mut cancel: tokio::sync::watch::Receiver<bool>,
         deadline: tokio::time::Instant,
+        after_commit: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         use std::sync::{
             Arc,
@@ -273,9 +287,24 @@ impl OwnedChild {
                 }
                 let result = commit();
                 drop(cancelled);
+                if result.is_ok() {
+                    after_commit();
+                }
                 result
             };
-            gate(&mut || Ok(()))?;
+            let refused = {
+                let cancelled = check.borrow();
+                if *cancelled {
+                    Some(io::ErrorKind::Interrupted)
+                } else if tokio::time::Instant::now() >= deadline {
+                    Some(io::ErrorKind::TimedOut)
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = refused {
+                return Err(reason.into());
+            }
             let admit = SpawnLedger::admit_optional(Some(&ledger)).map_err(io::Error::from)?;
             Self::spawn_in_gated(&admit, kind, &mut command, &gate)
         });
@@ -309,7 +338,7 @@ impl OwnedChild {
 /// A launch error after which a started group could not be confirmed gone (macOS).
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
-pub struct LaunchCleanupUnconfirmed(String);
+pub struct LaunchCleanupUnconfirmed(pub(crate) String);
 
 #[cfg(target_os = "macos")]
 impl std::fmt::Display for LaunchCleanupUnconfirmed {
@@ -482,6 +511,128 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // Given: a launched target that has started two children of its own in its group
+        // When: the group is killed and confirmed empty before the launcher is reaped
+        // Then: the call succeeds, no child is left running, and a second call returns the
+        //       same end without signalling anything
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_killed_group_is_confirmed_empty_before_its_launcher_is_reaped() {
+            let temp = tempfile::tempdir().unwrap();
+            let pids = temp.path().join("pids");
+            let mut command = OwnedCommand::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"sleep 30 & a=$!; sleep 30 & echo "$a $!" > "$1.tmp"; mv "$1.tmp" "$1"; wait"#,
+                    "sh",
+                ])
+                .arg(&pids)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let later = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut child = launch(command, false, later).await.unwrap();
+            let begun = std::time::Instant::now();
+            while !pids.exists() && begun.elapsed() < Duration::from_secs(10) {
+                tokio::task::yield_now().await;
+            }
+            let children: Vec<i32> = std::fs::read_to_string(&pids)
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+
+            let status = child
+                .kill_and_confirm_group(Duration::from_secs(10))
+                .await
+                .unwrap();
+
+            for pid in children {
+                // SAFETY: a null signal only checks that the process exists.
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} still runs");
+            }
+            let again = child
+                .kill_and_confirm_group(Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(again, status);
+        }
+
+        // Given: a commit gate that fails after it has acknowledged the launch
+        // When: the launch returns
+        // Then: its error says the cleanup is unconfirmed, never a launch that ran nothing
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_launch_that_fails_after_its_commit_is_unconfirmed() {
+            let temp = tempfile::tempdir().unwrap();
+            let ledger = SpawnLedger::new();
+            let admit = SpawnLedger::admit_optional(Some(&ledger)).unwrap();
+            let gate = |commit: &mut dyn FnMut() -> io::Result<()>| {
+                commit()?;
+                Err(io::Error::other("after the commit"))
+            };
+
+            let Err(error) = OwnedChild::spawn_in_gated(
+                &admit,
+                ChildKind::Other,
+                &mut marking(&temp.path().join("ran")),
+                &gate,
+            ) else {
+                panic!("the gate failed, yet the launch succeeded");
+            };
+
+            assert!(crate::owned::launch_cleanup_unconfirmed(&error), "{error}");
+        }
+
+        // Given: a launch whose target has started after the launcher's acknowledgement
+        // When: the request is cancelled before the launch has returned
+        // Then: the cancel is returned, and the started target is stopped and reaped first
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_cancel_after_the_commit_stops_and_reaps_the_started_target() {
+            let temp = tempfile::tempdir().unwrap();
+            let pid_file = temp.path().join("pid");
+            let mut command = OwnedCommand::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"echo $$ > "$1.tmp"; mv "$1.tmp" "$1"; exec sleep 30"#,
+                    "sh",
+                ])
+                .arg(&pid_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            let started = pid_file.clone();
+            let after_commit = move || {
+                let begun = std::time::Instant::now();
+                while !started.exists() && begun.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancel.send(true).unwrap();
+            };
+            let later = tokio::time::Instant::now() + Duration::from_secs(30);
+
+            let error = OwnedChild::spawn_blocking_until_hooked(
+                SpawnLedger::new(),
+                ChildKind::Other,
+                command,
+                receiver,
+                later,
+                after_commit,
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .expect("the target started after the commit")
+                .trim()
+                .parse()
+                .unwrap();
+            // SAFETY: a null signal only checks that the process exists.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} still runs");
         }
     }
 
