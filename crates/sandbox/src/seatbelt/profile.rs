@@ -140,6 +140,49 @@ impl SeatbeltProfile {
         })
     }
 
+    /// The profile of the run_js worker (ADR 0052, step 10): it may execute and
+    /// read only `executable`, read the `libraries` it links, and read and
+    /// write its private `temporary` directory; everything else is the fixed
+    /// part of the worker's profile. Every path must be absolute.
+    pub fn compile_minimal(
+        executable: &Path,
+        libraries: &[PathBuf],
+        temporary: &Path,
+    ) -> Result<Self, SandboxError> {
+        let mut params = Params::default();
+        let mut source = String::from(HEADER);
+        for path in std::iter::once(executable)
+            .chain(libraries.iter().map(PathBuf::as_path))
+            .chain(std::iter::once(temporary))
+        {
+            if !path.is_absolute() {
+                return Err(SandboxError::InvalidSpec {
+                    detail: format!("a run_js sandbox path is not absolute: {}", path.display()),
+                });
+            }
+        }
+        let worker = params.name(executable);
+        source.push_str(&format!(
+            "(allow process-exec (literal (param \"{worker}\")))\n\
+             (allow file-read* (literal (param \"{worker}\")))\n"
+        ));
+        for library in libraries {
+            let name = params.name(library);
+            source.push_str(&format!(
+                "(allow file-read* (literal (param \"{name}\")))\n"
+            ));
+        }
+        let temporary = params.name(temporary);
+        source.push_str(&format!(
+            "(allow file-read* file-write* (subpath (param \"{temporary}\")))\n"
+        ));
+        source.push_str(super::base::MINIMAL);
+        Ok(Self {
+            source,
+            params: params.list,
+        })
+    }
+
     /// The SBPL source. It names paths only through `(param "NAME")`.
     pub fn source(&self) -> &str {
         &self.source

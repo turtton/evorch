@@ -132,7 +132,7 @@ pub struct RunJs {
 }
 
 impl RunJs {
-    /// Starts workers in bubblewrap when a call runs; nothing is detected here.
+    /// Starts workers in the minimal sandbox when a call runs; nothing is detected here.
     pub fn new() -> Self {
         Self::with_launcher(WorkerLauncher::production())
     }

@@ -16,7 +16,7 @@ without a ledger):
   `ChildKind::SandboxSession`, never a direct-exec fallback) and
   `OwnedSession::spawn_owned(ledger, kind, label, command)` are the typed helpers.
 - LSP (`tools/src/lsp/client.rs`), js-worker owner (`run_js/worker.rs`), the
-  `MinimalSandbox` library listing (`minimal.rs`), the bwrap probe (`bwrap.rs`)
+  `MinimalSandbox` library listing (`minimal/bwrap.rs`), the bwrap probe (`bwrap.rs`)
   and the comment-checker (`post_edit.rs`, started with
   `OwnedChild::spawn_blocking`, B2b-ii).
 - Closed stdio choices: the listing and the probe pass `/dev/null` as stdin; every

@@ -1,8 +1,9 @@
-//! Starting the JS worker process (ADR 0039): inside the minimal bubblewrap
-//! sandbox of [`sandbox::MinimalSandbox`] (its own executable and libraries, a
-//! private tmpfs, no network, no workspace, no credentials, and only
-//! `LD_LIBRARY_PATH` from the environment). Failing to build that sandbox fails the call;
-//! there is no fallback to running the worker unsandboxed.
+//! Starting the JS worker process (ADR 0039): inside the minimal sandbox of
+//! [`sandbox::MinimalSandbox`] (bubblewrap, or Seatbelt on macOS per ADR 0052:
+//! its own executable and libraries, a private temporary directory, no
+//! network, no workspace, no credentials, and only `LD_LIBRARY_PATH` from the
+//! environment). Failing to build that sandbox fails the call; there is no
+//! fallback to running the worker unsandboxed.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +40,7 @@ pub struct WorkerLauncher {
 
 #[derive(Clone)]
 enum Mode {
-    /// bubblewrap, with the worker binary found at launch time.
+    /// The platform's minimal sandbox, with the worker binary found at launch time.
     Production,
     /// A caller-supplied sandbox and command, for tests and fakes.
     Injected {
@@ -438,7 +439,7 @@ fn spawn(
             let program = locate_worker()?;
             let sandbox =
                 MinimalSandbox::detect_owned(&program, &[LIBRARY_PATH_ENV], cancel, ledger)
-                    .map_err(|error| format!("bubblewrap is unavailable: {error}"))?;
+                    .map_err(|error| format!("the worker sandbox is unavailable: {error}"))?;
             let spec = CommandSpec {
                 program: sandbox.executable().to_string_lossy().into_owned(),
                 args: Vec::new(),

@@ -602,10 +602,17 @@ fn the_network_variant_adds_only_the_network_rules() {
         format!("{}{}", isolated.source(), super::super::base::NETWORK)
     );
     assert_eq!(network.params(), isolated.params());
-    for rule in ["network-", "mDNSResponder", "trustd"] {
+    for rule in [
+        "(allow network-outbound (remote ip))",
+        "(allow network-inbound (local ip))",
+        "(allow network-bind (local ip))",
+        "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
+        "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))",
+    ] {
         assert!(!isolated.source().contains(rule), "{rule}");
         assert!(network.source().contains(rule), "{rule}");
     }
+    assert_eq!(super::super::base::NETWORK.matches("(allow ").count(), 5);
 }
 
 // Given: a read-only prefix, an excluded directory inside it, and a read-write region declared
@@ -641,4 +648,60 @@ fn an_excluded_region_grants_nothing_and_a_later_region_still_wins() {
         };
         assert_eq!(tool, expected, "{path}");
     }
+}
+
+// Given: the run_js worker, two libraries and its temporary directory / When: compiled / Then:
+// the worker alone may run, the libraries are read-only, only the temporary directory is
+// writable, and the fixed part follows.
+#[test]
+fn the_minimal_profile_names_only_the_worker_its_libraries_and_its_directory() {
+    let profile = SeatbeltProfile::compile_minimal(
+        Path::new("/w/evorch-js-worker"),
+        &["/nix/a.dylib".into(), "/nix/b.dylib".into()],
+        Path::new("/t/run"),
+    )
+    .unwrap();
+    assert_eq!(
+        profile.source(),
+        format!(
+            "(version 1)\n(deny default)\n\
+             (allow process-exec (literal (param \"P0\")))\n\
+             (allow file-read* (literal (param \"P0\")))\n\
+             (allow file-read* (literal (param \"P1\")))\n\
+             (allow file-read* (literal (param \"P2\")))\n\
+             (allow file-read* file-write* (subpath (param \"P3\")))\n{}",
+            super::super::base::MINIMAL
+        )
+    );
+    assert_eq!(
+        profile.params(),
+        [
+            ("P0".to_owned(), "/w/evorch-js-worker".into()),
+            ("P1".to_owned(), "/nix/a.dylib".into()),
+            ("P2".to_owned(), "/nix/b.dylib".into()),
+            ("P3".to_owned(), "/t/run".into()),
+        ]
+    );
+    assert!(SeatbeltProfile::compile_minimal(Path::new("worker"), &[], Path::new("/t")).is_err());
+}
+
+// Given: the fixed part of the worker's profile / When: read / Then: it grants no fork, no Mach
+// service, no network, no IPC and not the host name: the replacements for bubblewrap's PID, UTS,
+// IPC and network namespaces and its dropped capabilities (ADR 0052, step 10).
+#[test]
+fn the_minimal_profile_opens_no_fork_mach_network_ipc_or_host_name() {
+    let fixed = super::super::base::MINIMAL;
+    for absent in [
+        "process-fork",
+        "mach-",
+        "network",
+        "ipc-",
+        "kern.hostname",
+        "file-write* (subpath",
+    ] {
+        assert!(!fixed.contains(absent), "{absent}");
+    }
+    assert!(fixed.contains("(allow signal (target same-sandbox))"));
+    assert!(fixed.contains("(allow process-info* (target same-sandbox))"));
+    assert!(super::super::base::BEFORE_REGIONS.contains("kern.hostname"));
 }

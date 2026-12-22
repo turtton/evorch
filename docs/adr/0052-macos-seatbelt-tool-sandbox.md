@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-20). Steps 1 to 9 are implemented; production on macOS is on since step 8b-2,
-and the network escalation since step 9. Steps 10 (`run_js`) and 11 (Claude Agent SDK child) are
+Accepted (2026-12-20). Steps 1 to 10 are implemented; production on macOS is on since step 8b-2,
+the network escalation since step 9 and `run_js` since step 10. Step 11 (Claude Agent SDK child) is
 open. It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
@@ -47,7 +47,7 @@ core, the CLI and the GUI start on macOS and gated the bwrap tests to Linux. It 
 |---|---|---|
 | `ExecutionComponents::production_owned`, `PlannedBwrap` (bootstrap), `OwnedBwrapFactory`, `BwrapFactory`, `network::build_sandbox` | The shell, git diff and the other tool children of agent runs | Seatbelt (this ADR) |
 | `composition::production_sandbox` (`ToolExecutor::with_production_sandbox`) | Executor built from a configuration, tests | Seatbelt, through the same platform function |
-| `MinimalSandbox` (`run_js`, [ADR 0039](0039-js-code-mode-tool.md)) | One prebuilt worker with nothing from the host | Its own Seatbelt design, later step; unavailable until then |
+| `MinimalSandbox` (`run_js`, [ADR 0039](0039-js-code-mode-tool.md)) | One prebuilt worker with nothing from the host | Its own Seatbelt profile since step 10; see [The `run_js` worker](#the-run_js-worker) |
 | `InferenceSandbox` ([ADR 0048](0048-claude-subscription-agent-sdk.md)) | The Claude Agent SDK child behind the egress relay | Stays unavailable; separate design |
 | `eval/src/runner.rs` measurement, `runtime/src/runtime/benchmark.rs`, `evorch-offline` benchmark verifier | Evaluation and benchmarks, all with `isolate_processes` | Stay Linux-only: they rely on the PID namespace, which Seatbelt cannot give (gap 2) |
 
@@ -511,6 +511,46 @@ without review.
   network variant and fail in the isolated one. A direct connection to `/private/var/run/mDNSResponder`
   is also tested in both variants, because a resolution can succeed through a cache or another path.
 
+### The `run_js` worker
+
+Step 10 gives `MinimalSandbox` its own profile (`SeatbeltProfile::compile_minimal`), not the shell's
+boundary: the worker needs nothing from the host, so nothing of the boundary is granted.
+
+- **Executable identity.** The worker path is resolved once; `process-exec` and `file-read*` allow
+  only that file. No other program can be executed, so `exec` of anything else fails.
+- **Library visibility.** The libraries come from the worker's Mach-O load commands
+  (`LC_LOAD_DYLIB`, `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`,
+  `LC_LOAD_UPWARD_DYLIB`, the slice of the running architecture in a universal file), followed
+  transitively through the ones that exist on disk (a Nix `libiconv` needs `libcharset`). Each is one
+  `literal` read. Libraries only in the dyld shared cache are read from the cache, whose directory
+  (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld`) is readable. A load command naming
+  `@rpath`, `@loader_path` or `@executable_path` is refused, so such a worker fails closed. dyld also
+  needs `file-map-executable` and a data read of `/` itself (names of the top-level directories, not
+  their contents).
+- **Environment.** Empty except the forwarded variables (`LD_LIBRARY_PATH`, which dyld ignores) and
+  `TMPDIR`.
+- **Fresh temporary storage.** Each sandbox makes its own directory under the host's temporary
+  directory, the only writable path and the working directory, removed when the last clone of the
+  sandbox is dropped (after the worker exits). The launcher refuses it if it would contain the
+  launcher.
+- **No workspace and no network.** Neither is in the profile, so both fall to `(deny default)`.
+- **Cancellation** goes through the launcher like every other owned launch.
+- **What replaces bubblewrap's namespaces** (owner decision 6): no PID namespace, so `process-fork`
+  is denied, execution is the worker file alone, and `process-info*` and `signal` target only the
+  same sandbox; no UTS namespace, so `kern.hostname` is left out of the readable sysctls; no
+  capabilities to drop, so no Mach service is allowed at all (the worker needs none); System V IPC
+  falls to the default deny. The sysctl list is otherwise the shell's: the JavaScript engine fails to
+  allocate its guard page with a shorter one.
+- **Tests.** `tests/minimal_sandbox.rs` runs on both backends: no host secret, workspace or
+  environment, and the resolved symlinked program. The macOS cases each pair a denial with a control:
+  the temporary directory starts empty, is writable and is removed; a subshell (fork) and an `exec` of
+  `/bin/echo` fail; signal 0 reaches the shell itself and not the test process; `HOSTNAME` is not the
+  host name `/bin/hostname` prints; `id -un` names the user outside and falls back to the numeric id
+  inside (the opendirectoryd Mach lookup fails); Perl finds a host System V segment and semaphore set
+  outside and neither inside; a host loopback listener gets no connection. The worker runs through
+  the production launcher in `evorch-js-worker`'s `production_worker_runs_without_workspace_or_environment`.
+  The macOS CI job runs both.
+
 ### HOME, TMPDIR and caches without remapping
 
 - HOME is `<scratch>/home` and TMPDIR is the scratch, at their real paths. `EVORCH_OUTPUT_DIR`
@@ -768,8 +808,11 @@ Each of these must appear in the user documentation for macOS.
 9. **Deprecated, undocumented interface.** Each supported macOS release needs the probe and the
    contract suite to pass first.
 10. **No CPU budget** (`cpu_budget` uses systemd and cgroups).
-11. **Fewer backends.** `run_js`, the Claude Agent SDK child, evaluation and benchmarks are unavailable
-    on macOS until their own steps.
+11. **Fewer backends.** The Claude Agent SDK child, evaluation and benchmarks are unavailable on
+    macOS until their own steps. `run_js` is available since step 10.
+12. **`run_js` without namespaces.** The worker runs without PID, UTS and IPC namespaces and keeps its
+    capabilities; the profile denies fork, other executables, signals and inspection outside the
+    sandbox, the host name, Mach services and IPC instead (owner decision 6).
 
 ## Nix and devenv
 
@@ -884,7 +927,8 @@ unavailable until step 8.
     cancellation, no workspace, fresh temporary storage, no network, and a policy for child processes.
     `MinimalSandbox` also has PID, IPC and UTS namespaces and drops capabilities; for each of these that
     Seatbelt cannot give, the owner decides whether it is acceptable, and a negative test covers what is
-    enforced instead. The `minimal_sandbox.rs` scenarios run on macOS.
+    enforced instead. The `minimal_sandbox.rs` scenarios run on macOS. As built, see
+    [The `run_js` worker](#the-run_js-worker) and owner decision 6.
 11. **Later:** the Claude Agent SDK child, as a separate design under ADR 0048 once the bridge is
     packaged for Darwin. It needs more than a relay socket rule: the runtime closure, isolated
     transcript and authentication storage, and the ADR 0048 proof that direct connections fail.
@@ -921,6 +965,11 @@ Decided by the owner:
 
 5. **Loopback.** The isolated sandbox denies all loopback (A); local test servers need the network
    escalation, which reaches the host loopback as on Linux. See [Loopback](#loopback-owner-decision).
+6. **`run_js` (step 10).** The missing PID and UTS namespaces and the capabilities that cannot be
+   dropped are accepted, with replacement restrictions: fork denied and execution only of the worker
+   file, signals and inspection only within the same sandbox, the host name unreadable, and no Mach
+   service. IPC is enforced by the default deny. Each has a negative test. See
+   [The `run_js` worker](#the-run_js-worker).
 
 ## Consequences
 
