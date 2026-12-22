@@ -231,6 +231,96 @@ impl OwnedChild {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl OwnedChild {
+    /// The macOS form of the cancellable launch (ADR 0053, step 4). The launcher's
+    /// acknowledgement is the commit: a cancel or the deadline seen before it leaves a launcher
+    /// that executes nothing, and the latch is held across the acknowledgement, as on Linux.
+    /// The execution report that follows comes within the launcher's `posix_spawnp`, so it is
+    /// not interrupted; a cancel that arrives after the commit stops the started group and
+    /// waits for its reap before the cancel is returned.
+    ///
+    /// # Errors
+    /// `Interrupted` (cancelled) or `TimedOut` (the deadline), when nothing is left running;
+    /// [`LaunchCleanupUnconfirmed`] when a group started after the commit could not be
+    /// confirmed stopped; otherwise the launch error.
+    pub async fn spawn_blocking_until(
+        ledger: SpawnLedger,
+        kind: ChildKind,
+        mut command: OwnedCommand,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let check = cancel.clone();
+        // Exactly one side claims the queued launch, as on Linux.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let worker_claimed = Arc::clone(&claimed);
+        let mut launch = tokio::task::spawn_blocking(move || {
+            if worker_claimed.swap(true, Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let gate = |commit: &mut dyn FnMut() -> io::Result<()>| {
+                let cancelled = check.borrow();
+                if *cancelled {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let result = commit();
+                drop(cancelled);
+                result
+            };
+            gate(&mut || Ok(()))?;
+            let admit = SpawnLedger::admit_optional(Some(&ledger)).map_err(io::Error::from)?;
+            Self::spawn_in_gated(&admit, kind, &mut command, &gate)
+        });
+        let reason = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stop| *stop) => io::ErrorKind::Interrupted,
+            _ = tokio::time::sleep_until(deadline) => io::ErrorKind::TimedOut,
+            child = &mut launch => return launch_result(child),
+        };
+        if !claimed.swap(true, Ordering::Relaxed) {
+            launch.abort();
+            return Err(reason.into());
+        }
+        // The worker owns the launch: its result is awaited, never dropped. A target that was
+        // committed before the cancel is stopped here, so a cancel leaves no child.
+        let mut child = launch_result(launch.await)?;
+        match child.kill_and_wait().await {
+            Ok(_) => Err(reason.into()),
+            Err(error) => Err(io::Error::other(LaunchCleanupUnconfirmed(format!(
+                "the launch was {} after its target started, and the stop is unconfirmed: {error}",
+                if reason == io::ErrorKind::Interrupted {
+                    "cancelled"
+                } else {
+                    "past its deadline"
+                }
+            )))),
+        }
+    }
+}
+
+/// A launch error after which a started group could not be confirmed gone (macOS).
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct LaunchCleanupUnconfirmed(String);
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for LaunchCleanupUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::error::Error for LaunchCleanupUnconfirmed {}
+
 /// Runs `work` on a Tokio blocking thread (which carries the runtime context,
 /// so async resources can be registered there) and awaits it.
 async fn offload<T: Send + 'static>(
@@ -252,7 +342,11 @@ pub fn launch_cleanup_unconfirmed(error: &io::Error) -> bool {
                 source.is::<process_guard::LaunchCleanupUnconfirmed>()
                     || source.is::<crate::cpu_budget::linux::ManagerCleanupUnconfirmed>()
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            {
+                source.is::<LaunchCleanupUnconfirmed>()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 false
             }
@@ -279,6 +373,117 @@ pub fn bind_installed(role: &str) -> std::io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::offload;
+
+    #[cfg(target_os = "macos")]
+    mod until {
+        use std::{io, path::Path, process::Stdio, time::Duration};
+
+        use crate::{
+            SpawnLedger,
+            ledger::ChildKind,
+            owned::{OwnedChild, OwnedCommand},
+        };
+
+        fn marking(marker: &Path) -> OwnedCommand {
+            let mut command = OwnedCommand::new("/usr/bin/touch");
+            command
+                .arg(marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        }
+
+        async fn launch(
+            command: OwnedCommand,
+            cancelled: bool,
+            deadline: tokio::time::Instant,
+        ) -> io::Result<OwnedChild> {
+            let (_cancel, receiver) = tokio::sync::watch::channel(cancelled);
+            OwnedChild::spawn_blocking_until(
+                SpawnLedger::new(),
+                ChildKind::Other,
+                command,
+                receiver,
+                deadline,
+            )
+            .await
+        }
+
+        // Given: a cancelled request, and one past its deadline
+        // When: each is launched through the launcher
+        // Then: the launch is refused with the reason and the target never runs
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_cancel_or_a_deadline_before_the_commit_runs_nothing() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("ran");
+            let later = tokio::time::Instant::now() + Duration::from_secs(30);
+            let error = launch(marking(&marker), true, later).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            let past = tokio::time::Instant::now();
+            let error = launch(marking(&marker), false, past).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!marker.exists());
+        }
+
+        // Given: a request that is neither cancelled nor late
+        // When: it is launched
+        // Then: the target runs through the launcher and its status is the child's
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_launch_within_its_deadline_runs_its_target() {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("ran");
+            let later = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut child = launch(marking(&marker), false, later).await.unwrap();
+            assert!(child.wait().await.unwrap().success());
+            assert!(marker.exists());
+        }
+
+        // Given: a running request
+        // When: it is cancelled while the launch is still in progress or just done
+        // Then: whatever was started is stopped, so a cancel that won leaves no running target
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_cancel_during_the_launch_leaves_no_running_target() {
+            let temp = tempfile::tempdir().unwrap();
+            for attempt in 0..20 {
+                let (cancel, receiver) = tokio::sync::watch::channel(false);
+                let pid_file = temp.path().join(attempt.to_string());
+                let mut command = OwnedCommand::new("/bin/sh");
+                command
+                    .args(["-c", r#"echo $$ > "$1"; exec sleep 30"#, "sh"])
+                    .arg(&pid_file)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let later = tokio::time::Instant::now() + Duration::from_secs(30);
+                let launching = tokio::spawn(OwnedChild::spawn_blocking_until(
+                    SpawnLedger::new(),
+                    ChildKind::Other,
+                    command,
+                    receiver,
+                    later,
+                ));
+                tokio::task::yield_now().await;
+                cancel.send(true).unwrap();
+                match launching.await.unwrap() {
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                        // A target that started before the cancel was stopped and reaped.
+                        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                            let pid: i32 = pid.trim().parse().unwrap();
+                            // SAFETY: a null signal only checks that the process exists.
+                            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} still runs");
+                        }
+                    }
+                    // The launch finished before the cancel was seen: the caller owns it.
+                    Ok(mut child) => {
+                        child.kill_and_wait().await.unwrap();
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn offloaded_work_runs_off_the_async_thread_with_runtime_context() {

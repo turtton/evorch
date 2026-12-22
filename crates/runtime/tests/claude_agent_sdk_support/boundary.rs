@@ -143,7 +143,7 @@ impl Harness {
             self.bundle.ro_paths().to_vec(),
             self.bundle.loader().map(std::path::Path::to_path_buf),
             self.config.clone(),
-            self.relay.socket_path().to_path_buf(),
+            self.relay.socket_path().unwrap().to_path_buf(),
             Some(&self.ledger),
         )
         .unwrap()

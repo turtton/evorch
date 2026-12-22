@@ -29,6 +29,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
 };
 
+mod probes;
 mod tree;
 
 pub use tree::{LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch};
@@ -511,6 +512,9 @@ pub struct BridgeSession {
     permit: Option<ResidentPermit>,
     /// The guard could not confirm the stop of the tree: its count is kept at the drop.
     unconfirmed: bool,
+    /// macOS: the `boundary` frame sent before `hello`, and the probes it names, which must not
+    /// be reached (ADR 0053 D3). `None` on Linux.
+    boundary: Option<(super::protocol::BoundaryFrame, probes::BoundaryProbes)>,
 }
 
 impl BridgeSession {
@@ -581,14 +585,19 @@ impl BridgeSession {
         // One relay for the whole logical launch, also across the one restart below: the
         // socket is not unlinked and made again between attempts, and what the relay allowed
         // (the refresh host of the first attempt) stays in its statistics.
-        let relay = Arc::new(
-            EgressRelay::start(
-                relay_socket,
-                config.launch.egress_policy(),
-                config.launch.connector(),
-            )
-            .map_err(BridgeError::Spawn)?,
+        // On macOS the relay is the host's loopback listener, held for the launch (ADR 0053 D3).
+        #[cfg(target_os = "macos")]
+        let relay = {
+            let _ = relay_socket;
+            EgressRelay::start_loopback(config.launch.egress_policy(), config.launch.connector())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let relay = EgressRelay::start(
+            relay_socket,
+            config.launch.egress_policy(),
+            config.launch.connector(),
         );
+        let relay = Arc::new(relay.map_err(BridgeError::Spawn)?);
 
         if config.login {
             // The sign-in of a staging store: the store holds no credential yet, so there is
@@ -701,11 +710,20 @@ impl BridgeSession {
         let detect_ledger = config.ledger.clone();
         let spawn_ledger = config.ledger.clone();
         let bwrap_program = config.bwrap_program.clone();
-        let (runtime_ro, loader, cfg_dir, socket) = (
+        let boundary = launch_boundary(config, &relay)?;
+        let socket = relay
+            .socket_path()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| {
+                BridgeError::Spawn(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "the Claude Agent SDK child has no macOS sandbox profile yet (ADR 0053 step 5)",
+                ))
+            })?;
+        let (runtime_ro, loader, cfg_dir) = (
             bundle.ro_paths().to_vec(),
             bundle.loader().map(std::path::Path::to_path_buf),
             config_dir.clone(),
-            relay.socket_path().to_path_buf(),
         );
         let mut sandbox = tokio::task::spawn_blocking(move || match bwrap_program {
             Some(program) => InferenceSandbox::detect_with_program(
@@ -753,14 +771,14 @@ impl BridgeSession {
         let spawned = match &config.auxiliary {
             // The owner of an auxiliary request can still withdraw it here: a cancel or a
             // deadline before the guard commits the spawn leaves no child at all.
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Some(_) => {
                 return Err(BridgeError::Spawn(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
-                    "an auxiliary Claude Agent SDK launch needs Linux",
+                    "an auxiliary Claude Agent SDK launch needs Linux or macOS",
                 )));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some(auxiliary) => {
                 OwnedChild::spawn_blocking_until(
                     spawn_ledger,
@@ -867,6 +885,7 @@ impl BridgeSession {
             retired: None,
             permit: Some(permit),
             unconfirmed: false,
+            boundary,
         };
         let identity = store.as_ref().map(|store| store.identity());
         match session
@@ -900,6 +919,10 @@ impl BridgeSession {
         store: Option<&StoreIdentity>,
     ) -> Result<(), BridgeError> {
         let deadline = config.startup_timeout;
+        if let Some((frame, _)) = &self.boundary {
+            let frame = HostFrame::Boundary(Box::new(frame.clone()));
+            self.send(&frame).await?;
+        }
         let hello = tokio::time::timeout(deadline, self.read_frame())
             .await
             .map_err(|_| BridgeError::Timeout)??;
@@ -923,6 +946,13 @@ impl BridgeSession {
                 other => BridgeError::Startup(format!("expected hello, got {other:?}")),
             });
         };
+        if let Some((_, probes)) = &self.boundary
+            && probes.reached() > 0
+        {
+            return Err(BridgeError::Startup(
+                "a probe of the macOS boundary was reached: the boundary did not hold".to_owned(),
+            ));
+        }
         let bundle = &config.bundle;
         check_protocol(protocol)?;
         if sdk != bundle.sdk_version() || claude_code != bundle.claude_code_version() {
@@ -965,7 +995,10 @@ impl BridgeSession {
                 config_dir: SANDBOX_CONFIG_DIR.to_owned(),
                 home: SANDBOX_HOME.to_owned(),
                 tmp_dir: SANDBOX_TMP.to_owned(),
-                relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
+                relay_socket: self
+                    .relay
+                    .socket_path()
+                    .map(|_| SANDBOX_RELAY_SOCKET.to_owned()),
             })))
             .await?;
             return Ok(());
@@ -995,7 +1028,10 @@ impl BridgeSession {
             config_dir: SANDBOX_CONFIG_DIR.to_owned(),
             home: SANDBOX_HOME.to_owned(),
             tmp_dir: SANDBOX_TMP.to_owned(),
-            relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
+            relay_socket: self
+                .relay
+                .socket_path()
+                .map(|_| SANDBOX_RELAY_SOCKET.to_owned()),
             auxiliary: config.auxiliary.as_ref().map(|auxiliary| AuxiliaryStart {
                 output_schema: auxiliary.output_schema.clone(),
                 search: auxiliary.search,
@@ -1632,6 +1668,33 @@ impl Drop for BridgeSession {
 /// What is noted for the run about the retirement of a launch that ended before it was a session.
 /// The check of a changed credential notes a fixed kind only: the retirement's error can hold
 /// the lines of `/proc`, and the note reaches the caller that ends the run.
+/// The `boundary` frame of a macOS launch and the probes it names (ADR 0053 D3), bound in a
+/// private directory of the run area that the boundary does not open. `None` elsewhere.
+fn launch_boundary(
+    config: &BridgeConfig,
+    relay: &EgressRelay,
+) -> Result<Option<(super::protocol::BoundaryFrame, probes::BoundaryProbes)>, BridgeError> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let missing = |what: &str| {
+        BridgeError::Spawn(std::io::Error::other(format!(
+            "a macOS launch needs {what}"
+        )))
+    };
+    let proxy_port = relay
+        .loopback_port()
+        .ok_or_else(|| missing("a loopback relay"))?;
+    let standin = config
+        .bundle
+        .security_standin()
+        .ok_or_else(|| missing("a bundle with the security stand-in"))?;
+    let dir = config.work_dir.join("p");
+    create_private_dir(&dir).map_err(BridgeError::Spawn)?;
+    let probes = probes::BoundaryProbes::bind(&dir).map_err(BridgeError::Spawn)?;
+    Ok(Some((probes.frame(proxy_port, standin), probes)))
+}
+
 fn retirement_record(error: &RetireError, reverify: bool) -> String {
     if reverify {
         NotRetired::of(error).to_string()

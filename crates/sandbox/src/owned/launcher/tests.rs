@@ -235,6 +235,43 @@ fn a_registration_failure_runs_nothing() {
     assert!(!marker.exists());
 }
 
+// Given: a launcher that reported ready and was registered / When: the commit gate refuses
+// before it runs the acknowledgement (a cancel or a deadline) / Then: the refusal is the launch
+// error, the registration is handed back as confirmable, and the target never runs.
+#[test]
+fn a_refused_commit_gate_runs_nothing_and_is_confirmable() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let (mut child, pending) = start(marking(&marker), Fault::None);
+    let failed = pending
+        .handshake_gated(child.id(), no_stop(), || Ok("registered"), &|_commit| {
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .unwrap_err();
+    assert_eq!(failed.error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(failed.registered, Some("registered"));
+    assert!(failed.confirmable);
+    assert_eq!(child.wait().unwrap().code(), Some(LAUNCHER_FAILED));
+    assert!(!marker.exists());
+}
+
+// Given: a launcher that reported ready / When: the commit gate runs the acknowledgement and then
+// fails / Then: the target may have been executed, so the failure is not confirmable.
+#[test]
+fn a_gate_that_fails_after_its_commit_is_unconfirmed() {
+    let (mut child, pending) = start(shell("exit 0"), Fault::None);
+    let failed = pending
+        .handshake_gated(child.id(), no_stop(), || Ok(()), &|commit| {
+            commit()?;
+            Err(io::Error::other("after the commit"))
+        })
+        .unwrap_err();
+    assert!(!failed.confirmable);
+    // SAFETY: stops the group this test started.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait().unwrap();
+}
+
 // Given: an acknowledged launch whose target and a descendant are running / When: the owner's end
 // of the control channel closes (the owner died) / Then: the launcher kills the rest of its group
 // and exits on its own only once nothing else is in it (ADR 0053 D4): when it is reaped, the

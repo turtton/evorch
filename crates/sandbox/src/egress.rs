@@ -1,7 +1,10 @@
 //! Restricted egress relay for a sandboxed inference child (ADR 0048, decision 4).
 //!
-//! The child's network namespace has no route at all; its only way out is a Unix
-//! socket bound into it, served here. The relay accepts HTTP `CONNECT host:port`
+//! On Linux the child's network namespace has no route at all; its only way out is a
+//! Unix socket bound into it, served here. On macOS Seatbelt cannot give the child a
+//! private loopback, so the host serves the relay on a TCP listener on `127.0.0.1:0`
+//! that it binds before the child's profile names its port, and holds for the
+//! launch's lifetime (ADR 0053 D3). The relay accepts HTTP `CONNECT host:port`
 //! and nothing else, tunnels bytes unchanged (so the child's own TLS and hostname
 //! verification stay in force) and only for destinations on an exact allow list.
 //! This is the enforcement; [`crate::NetworkPolicy`] is not.
@@ -21,8 +24,9 @@ use std::{
 };
 
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixListener, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener},
     sync::Semaphore,
 };
 
@@ -159,11 +163,18 @@ struct Counters {
     allowed_destinations: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
-/// A running relay. Dropping it stops accepting and removes the socket.
+/// A running relay. Dropping it stops accepting and removes the socket (a loopback
+/// relay closes its listener).
 pub struct EgressRelay {
-    socket: PathBuf,
+    endpoint: Endpoint,
     counters: Arc<Counters>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// Where a relay accepts its connections.
+enum Endpoint {
+    Socket(PathBuf),
+    Loopback(SocketAddr),
 }
 
 impl EgressRelay {
@@ -175,36 +186,50 @@ impl EgressRelay {
         let listener = UnixListener::bind(&socket)?;
         std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         let counters = Arc::new(Counters::default());
-        let shared = Arc::clone(&counters);
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let policy = Arc::new(policy);
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
-                    continue; // over the limit: close the connection
-                };
-                let (policy, connector, counters) = (
-                    Arc::clone(&policy),
-                    Arc::clone(&connector),
-                    Arc::clone(&shared),
-                );
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(error) = serve(stream, &policy, &connector, &counters).await {
-                        tracing::debug!(%error, "egress relay connection ended");
-                    }
-                });
-            }
-        });
+        let task = accept_loop(listener, policy, connector, Arc::clone(&counters));
         Ok(Self {
-            socket,
+            endpoint: Endpoint::Socket(socket),
             counters,
             task,
         })
     }
 
-    pub fn socket_path(&self) -> &Path {
-        &self.socket
+    /// Listens on a fresh TCP port of `127.0.0.1`, which the relay holds until it is
+    /// dropped (ADR 0053 D3). Must run inside a Tokio runtime.
+    ///
+    /// Any local process of any user can connect to it; it reaches only the policy's
+    /// destinations, with nothing added, as the socket relay does.
+    ///
+    /// # Errors
+    /// The port cannot be bound.
+    pub fn start_loopback(policy: EgressPolicy, connector: Connector) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        let address = listener.local_addr()?;
+        let counters = Arc::new(Counters::default());
+        let task = accept_loop(listener, policy, connector, Arc::clone(&counters));
+        Ok(Self {
+            endpoint: Endpoint::Loopback(address),
+            counters,
+            task,
+        })
+    }
+
+    /// The socket of a relay started with [`start`](Self::start).
+    pub fn socket_path(&self) -> Option<&Path> {
+        match &self.endpoint {
+            Endpoint::Socket(socket) => Some(socket),
+            Endpoint::Loopback(_) => None,
+        }
+    }
+
+    /// The port of a relay started with [`start_loopback`](Self::start_loopback).
+    pub fn loopback_port(&self) -> Option<u16> {
+        match &self.endpoint {
+            Endpoint::Socket(_) => None,
+            Endpoint::Loopback(address) => Some(address.port()),
+        }
     }
 
     pub fn stats(&self) -> EgressStats {
@@ -230,12 +255,63 @@ impl EgressRelay {
 impl Drop for EgressRelay {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_file(&self.socket);
+        if let Endpoint::Socket(socket) = &self.endpoint {
+            let _ = std::fs::remove_file(socket);
+        }
     }
 }
 
-async fn serve(
-    mut client: UnixStream,
+/// A listener the relay accepts on.
+trait Accepting: Send + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    fn next(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+impl Accepting for UnixListener {
+    type Stream = tokio::net::UnixStream;
+    async fn next(&self) -> io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+impl Accepting for TcpListener {
+    type Stream = TcpStream;
+    async fn next(&self) -> io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+/// Accepts on `listener` until it fails, serving each connection under the connection limit.
+fn accept_loop(
+    listener: impl Accepting,
+    policy: EgressPolicy,
+    connector: Connector,
+    counters: Arc<Counters>,
+) -> tokio::task::JoinHandle<()> {
+    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let policy = Arc::new(policy);
+    tokio::spawn(async move {
+        while let Ok(stream) = listener.next().await {
+            let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                continue; // over the limit: close the connection
+            };
+            let (policy, connector, counters) = (
+                Arc::clone(&policy),
+                Arc::clone(&connector),
+                Arc::clone(&counters),
+            );
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = serve(stream, &policy, &connector, &counters).await {
+                    tracing::debug!(%error, "egress relay connection ended");
+                }
+            });
+        }
+    })
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
     policy: &EgressPolicy,
     connector: &Connector,
     counters: &Counters,
@@ -283,7 +359,7 @@ async fn serve(
     Ok(())
 }
 
-async fn respond(client: &mut UnixStream, status: &str) -> io::Result<()> {
+async fn respond<S: AsyncWrite + Unpin>(client: &mut S, status: &str) -> io::Result<()> {
     client
         .write_all(
             format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -294,7 +370,7 @@ async fn respond(client: &mut UnixStream, status: &str) -> io::Result<()> {
 }
 
 /// Reads up to the blank line; returns the head and any bytes read past it.
-async fn read_head(client: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
+async fn read_head<S: AsyncRead + Unpin>(client: &mut S) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut buffer = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     loop {
@@ -425,7 +501,31 @@ mod tests {
     }
 
     async fn exchange(relay: &EgressRelay, request: &[u8]) -> Vec<u8> {
-        let mut client = UnixStream::connect(relay.socket_path()).await.unwrap();
+        match relay.socket_path() {
+            Some(socket) => {
+                exchange_on(
+                    tokio::net::UnixStream::connect(socket).await.unwrap(),
+                    request,
+                )
+                .await
+            }
+            None => {
+                let port = relay.loopback_port().unwrap();
+                exchange_on(
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                        .await
+                        .unwrap(),
+                    request,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
+        mut client: S,
+        request: &[u8],
+    ) -> Vec<u8> {
         // The relay may close before it has read all of a refused request; the
         // rest then cannot be sent, which is not the outcome under test.
         if let Err(error) = client.write_all(request).await {
@@ -458,8 +558,8 @@ mod tests {
         response
     }
 
-    #[tokio::test]
-    async fn an_allowed_destination_is_tunnelled_and_others_are_refused() {
+    /// An upstream that answers `ping` with `pong`.
+    async fn pong_upstream() -> SocketAddr {
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = upstream.local_addr().unwrap();
         tokio::spawn(async move {
@@ -472,6 +572,12 @@ mod tests {
                 });
             }
         });
+        target
+    }
+
+    #[tokio::test]
+    async fn an_allowed_destination_is_tunnelled_and_others_are_refused() {
+        let target = pong_upstream().await;
         let (_dir, relay) = relay_with(EgressPolicy::anthropic_inference(), target).await;
 
         let tunnelled = exchange(
@@ -559,10 +665,45 @@ mod tests {
         let mut huge = b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nX: ".to_vec();
         huge.extend(std::iter::repeat_n(b'a', MAX_HEAD_BYTES * 2));
         assert!(exchange(&relay, &huge).await.is_empty());
-        let socket = relay.socket_path().to_path_buf();
+        let socket = relay.socket_path().unwrap().to_path_buf();
         assert!(socket.exists());
+        assert_eq!(relay.loopback_port(), None);
         drop(relay);
         assert!(!socket.exists());
         drop(dir);
+    }
+
+    // Given: a relay served on loopback (macOS, ADR 0053 D3)
+    // When: a client connects to its port and asks for an allowed and a refused destination
+    // Then: the port is a loopback one, the same policy applies as on the socket relay, and the
+    //       port is closed once the relay is dropped
+    #[tokio::test]
+    async fn a_loopback_relay_applies_the_policy_and_closes_its_port_when_dropped() {
+        let target = pong_upstream().await;
+        let connector: Connector = Arc::new(move |_, _| {
+            Box::pin(async move { TcpStream::connect(target).await }) as Connected
+        });
+        let relay =
+            EgressRelay::start_loopback(EgressPolicy::anthropic_inference(), connector).unwrap();
+        assert_eq!(relay.socket_path(), None);
+        let port = relay.loopback_port().unwrap();
+        assert_ne!(port, 0);
+
+        let tunnelled = exchange(
+            &relay,
+            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\nping",
+        )
+        .await;
+        assert!(tunnelled.starts_with(b"HTTP/1.1 200 Connection Established\r\n\r\n"));
+        assert!(tunnelled.ends_with(b"pong"));
+        let denied = exchange(&relay, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n").await;
+        assert!(denied.starts_with(b"HTTP/1.1 403 Forbidden"));
+        assert_eq!(relay.stats().allowed, 1);
+        assert_eq!(relay.stats().denied, 1);
+
+        drop(relay);
+        tokio::task::yield_now().await;
+        let refused = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+        assert!(refused.is_err(), "the port still accepts after the drop");
     }
 }
