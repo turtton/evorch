@@ -72,9 +72,13 @@ impl MinimalSandbox {
             .map_err(unavailable)?
             .into_iter()
             .collect();
+        let cancelled = || unavailable("preparation was cancelled".to_owned());
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
         probe(ledger)?;
         if cancel.load(Ordering::SeqCst) {
-            return Err(unavailable("preparation was cancelled".to_owned()));
+            return Err(cancelled());
         }
         let arg_max = system_arg_max().ok_or_else(|| {
             unavailable("the system argument limit (ARG_MAX) cannot be read".to_owned())
