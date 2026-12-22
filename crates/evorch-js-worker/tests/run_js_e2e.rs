@@ -1,8 +1,8 @@
 //! `run_js` against the real `evorch-js-worker` process (ADR 0039).
 //!
 //! The worker runs through `DirectSandbox` here so the tests do not depend on
-//! bubblewrap; `bwrap_*` runs it in the production sandbox and is ignored by
-//! default.
+//! the platform sandbox; `production_*` runs it in the production sandbox
+//! (bubblewrap, or Seatbelt on macOS) and is ignored by default.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -361,10 +361,10 @@ async fn a_worker_that_cannot_start_fails_the_call_instead_of_running_unsandboxe
     );
 }
 
-/// Needs bubblewrap with user namespaces; `cargo test -- --ignored` to run.
+/// Needs bubblewrap with user namespaces, or Seatbelt on macOS; `cargo test -- --ignored` to run.
 #[tokio::test]
-#[ignore = "requires bubblewrap"]
-async fn bwrap_worker_runs_without_workspace_or_environment() {
+#[ignore = "requires the production sandbox"]
+async fn production_worker_runs_without_workspace_or_environment() {
     // SAFETY: this test binary runs this test alone with --ignored and no other
     // thread reads the variable concurrently.
     unsafe { std::env::set_var("EVORCH_JS_WORKER", worker_binary()) };

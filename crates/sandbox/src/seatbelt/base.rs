@@ -11,6 +11,35 @@
 //! The macOS user documentation (`docs/config/evorch-core.md`) lists it with the
 //! other gaps.
 
+/// The system identification every sandboxed process may read: CPU, memory
+/// and OS, without the host name (ADR 0052, step 10: the run_js worker cannot
+/// read it). A macro, as `concat!` takes only literals.
+macro_rules! sysctl_names {
+    () => {
+        concat!(
+            "  (sysctl-name \"hw.activecpu\") (sysctl-name \"hw.byteorder\")\n",
+            "  (sysctl-name \"hw.cachelinesize\") (sysctl-name \"hw.cachelinesize_compat\")\n",
+            "  (sysctl-name \"hw.cpufamily\") (sysctl-name \"hw.cpusubtype\") (sysctl-name \"hw.cputype\")\n",
+            "  (sysctl-name \"hw.l1dcachesize\") (sysctl-name \"hw.l1icachesize\")\n",
+            "  (sysctl-name \"hw.l2cachesize\") (sysctl-name \"hw.l3cachesize\")\n",
+            "  (sysctl-name \"hw.logicalcpu\") (sysctl-name \"hw.logicalcpu_max\")\n",
+            "  (sysctl-name \"hw.machine\") (sysctl-name \"hw.memsize\") (sysctl-name \"hw.model\")\n",
+            "  (sysctl-name \"hw.ncpu\") (sysctl-name \"hw.nperflevels\")\n",
+            "  (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\")\n",
+            "  (sysctl-name \"hw.physicalcpu\") (sysctl-name \"hw.physicalcpu_max\")\n",
+            "  (sysctl-name \"hw.tbfrequency_compat\") (sysctl-name \"hw.vectorunit\")\n",
+            "  (sysctl-name-prefix \"hw.optional.\") (sysctl-name-prefix \"hw.perflevel\")\n",
+            "  (sysctl-name \"kern.argmax\")\n",
+            "  (sysctl-name \"kern.maxfilesperproc\") (sysctl-name \"kern.osproductversion\")\n",
+            "  (sysctl-name \"kern.osrelease\") (sysctl-name \"kern.ostype\")\n",
+            "  (sysctl-name \"kern.osvariant_status\") (sysctl-name \"kern.osversion\")\n",
+            "  (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack64\")\n",
+            "  (sysctl-name \"kern.version\")\n",
+            "  (sysctl-name \"sysctl.proc_cputype\") (sysctl-name \"sysctl.proc_translated\")\n",
+        )
+    };
+}
+
 /// Placed before the regions, so that a region's rules win where they overlap.
 pub(super) const BEFORE_REGIONS: &str = concat!(
     // Starting the target and its children.
@@ -37,27 +66,11 @@ pub(super) const BEFORE_REGIONS: &str = concat!(
     // settings; no user data).
     "(allow file-read* (literal \"/Library/Preferences/com.apple.dt.Xcode.plist\"))\n",
     // CPU, memory and OS identification that libc (`sysconf`, `uname`) and
-    // language runtimes read. Not `kern.proc.*`, the process table.
+    // language runtimes read, and the host name. Not `kern.proc.*`, the
+    // process table.
     "(allow sysctl-read\n",
-    "  (sysctl-name \"hw.activecpu\") (sysctl-name \"hw.byteorder\")\n",
-    "  (sysctl-name \"hw.cachelinesize\") (sysctl-name \"hw.cachelinesize_compat\")\n",
-    "  (sysctl-name \"hw.cpufamily\") (sysctl-name \"hw.cpusubtype\") (sysctl-name \"hw.cputype\")\n",
-    "  (sysctl-name \"hw.l1dcachesize\") (sysctl-name \"hw.l1icachesize\")\n",
-    "  (sysctl-name \"hw.l2cachesize\") (sysctl-name \"hw.l3cachesize\")\n",
-    "  (sysctl-name \"hw.logicalcpu\") (sysctl-name \"hw.logicalcpu_max\")\n",
-    "  (sysctl-name \"hw.machine\") (sysctl-name \"hw.memsize\") (sysctl-name \"hw.model\")\n",
-    "  (sysctl-name \"hw.ncpu\") (sysctl-name \"hw.nperflevels\")\n",
-    "  (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\")\n",
-    "  (sysctl-name \"hw.physicalcpu\") (sysctl-name \"hw.physicalcpu_max\")\n",
-    "  (sysctl-name \"hw.tbfrequency_compat\") (sysctl-name \"hw.vectorunit\")\n",
-    "  (sysctl-name-prefix \"hw.optional.\") (sysctl-name-prefix \"hw.perflevel\")\n",
-    "  (sysctl-name \"kern.argmax\") (sysctl-name \"kern.hostname\")\n",
-    "  (sysctl-name \"kern.maxfilesperproc\") (sysctl-name \"kern.osproductversion\")\n",
-    "  (sysctl-name \"kern.osrelease\") (sysctl-name \"kern.ostype\")\n",
-    "  (sysctl-name \"kern.osvariant_status\") (sysctl-name \"kern.osversion\")\n",
-    "  (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack64\")\n",
-    "  (sysctl-name \"kern.version\")\n",
-    "  (sysctl-name \"sysctl.proc_cputype\") (sysctl-name \"sysctl.proc_translated\"))\n",
+    sysctl_names!(),
+    "  (sysctl-name \"kern.hostname\"))\n",
     // Mach services (ADR 0052, profile item 6): only these exact names, each
     // measured with ordinary command-line tools. User and group names
     // (`getpwuid`, `getgrgid`, `ls -l`, `id`, `whoami`, Python's `pwd`) come
@@ -101,4 +114,23 @@ pub(super) const NETWORK: &str = concat!(
     "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
     // Certificate evaluation (a TLS handshake) asks the user's trust agent.
     "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n",
+);
+
+/// The whole profile of the run_js worker (ADR 0052, step 10, owner decision)
+/// besides its own paths: no fork, exec only of the worker (granted with its
+/// path), no Mach service, no network, no host name, signals and process
+/// information only within its sandbox, and the null and random devices.
+pub(super) const MINIMAL: &str = concat!(
+    // dyld maps the worker and its libraries, and opens `/` while starting.
+    "(allow file-map-executable)\n",
+    "(allow file-read-data (literal \"/\"))\n",
+    // The dyld shared cache, which holds the system libraries.
+    "(allow file-read* (subpath \"/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld\"))\n",
+    "(allow sysctl-read\n",
+    sysctl_names!(),
+    ")\n",
+    "(allow process-info* (target same-sandbox))\n",
+    "(allow signal (target same-sandbox))\n",
+    "(allow file-read* file-write-data (literal \"/dev/null\"))\n",
+    "(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
 );

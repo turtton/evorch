@@ -263,7 +263,7 @@ fn probe_snapshot() -> BoundarySnapshot {
     )
 }
 
-fn probe(ledger: Option<&crate::SpawnLedger>) -> Result<(), SandboxError> {
+pub(super) fn probe(ledger: Option<&crate::SpawnLedger>) -> Result<(), SandboxError> {
     let unavailable = |detail: String| SandboxError::Unavailable {
         detail: format!("{detail}; tools stay disabled"),
     };

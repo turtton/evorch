@@ -178,8 +178,13 @@ Gaps against the Linux sandbox:
 9. **Deprecated, undocumented interface.** Each macOS release is supported only after the macOS CI
    suite passes on it.
 10. **No CPU limit** (`cpu_limit` uses systemd and cgroups).
-11. **Fewer features.** `run_js`, the Claude Agent SDK child, the Planner's own scratch, evaluation
-    and benchmarks are unavailable on macOS.
+11. **Fewer features.** The Claude Agent SDK child, the Planner's own scratch, evaluation and
+    benchmarks are unavailable on macOS.
+12. **`run_js` has its own, narrower sandbox.** The JavaScript worker sees only its own file, its
+    libraries and a fresh temporary directory removed when it ends; it gets no project, no network,
+    no environment beyond `TMPDIR`, no Mach services and no System V IPC. Without the Linux process,
+    host-name and IPC namespaces it instead cannot start child processes or other programs, can
+    signal and inspect only itself, and cannot read the host name.
 
 ## CPU limit for the sandbox shell
 

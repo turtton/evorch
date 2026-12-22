@@ -9,8 +9,14 @@ mod base;
 mod home;
 #[cfg(target_os = "macos")]
 mod launch;
+#[cfg(target_os = "macos")]
+mod macho;
+#[cfg(target_os = "macos")]
+mod minimal;
 mod profile;
 
 #[cfg(target_os = "macos")]
 pub use launch::{SANDBOX_EXEC, SeatbeltSandbox};
+#[cfg(target_os = "macos")]
+pub use minimal::MinimalSandbox;
 pub use profile::{SeatbeltProfile, system_arg_max};

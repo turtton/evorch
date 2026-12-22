@@ -1495,7 +1495,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1541,6 +1541,13 @@ jobs:
           --test allowed_directories --test thread_read_dirs
           --run-ignored only
           -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | binary(=composition_root) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/))) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed) | binary(=allowed_directories) | (binary(=thread_read_dirs) & not test(/^withdrawing_a_system_directory/))'
+          --success-output immediate --no-tests fail
+      - name: run_js worker sandbox against Seatbelt
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox -p evorch-js-worker
+          --test minimal_sandbox --test run_js_e2e
+          --run-ignored only
           --success-output immediate --no-tests fail
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
