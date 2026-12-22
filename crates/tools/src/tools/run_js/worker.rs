@@ -1,9 +1,10 @@
 //! Starting the JS worker process (ADR 0039): inside the minimal sandbox of
 //! [`sandbox::MinimalSandbox`] (bubblewrap, or Seatbelt on macOS per ADR 0052:
 //! its own executable and libraries, a private temporary directory, no
-//! network, no workspace, no credentials, and only `LD_LIBRARY_PATH` from the
-//! environment). Failing to build that sandbox fails the call; there is no
-//! fallback to running the worker unsandboxed.
+//! network, no workspace, no credentials, and from the environment only
+//! `LD_LIBRARY_PATH` on Linux and nothing on macOS). Failing to build that
+//! sandbox fails the call; there is no fallback to running the worker
+//! unsandboxed.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,12 @@ const STDERR_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// The dynamic loader's search path is the only variable the worker inherits: a
 /// development build of evorch finds its C++ runtime through it.
 const LIBRARY_PATH_ENV: &str = "LD_LIBRARY_PATH";
+/// dyld ignores `LD_LIBRARY_PATH`, so the macOS worker gets nothing but `TMPDIR`.
+const FORWARDED_ENV: &[&str] = if cfg!(target_os = "macos") {
+    &[]
+} else {
+    &[LIBRARY_PATH_ENV]
+};
 
 /// How the worker process is started. Cheap to build; nothing is detected or
 /// created until [`WorkerLauncher::launch`].
@@ -437,9 +444,8 @@ fn spawn(
         },
         Mode::Production => {
             let program = locate_worker()?;
-            let sandbox =
-                MinimalSandbox::detect_owned(&program, &[LIBRARY_PATH_ENV], cancel, ledger)
-                    .map_err(|error| format!("the worker sandbox is unavailable: {error}"))?;
+            let sandbox = MinimalSandbox::detect_owned(&program, FORWARDED_ENV, cancel, ledger)
+                .map_err(|error| format!("the worker sandbox is unavailable: {error}"))?;
             let spec = CommandSpec {
                 program: sandbox.executable().to_string_lossy().into_owned(),
                 args: Vec::new(),

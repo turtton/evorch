@@ -210,8 +210,10 @@ mod seatbelt {
         assert!(!temporary.exists(), "{}", temporary.display());
     }
 
-    // Given: a sandboxed shell / When: it starts a subshell, then replaces itself
-    // with another program / Then: both are refused, as the worker needs neither.
+    // Given: a sandboxed shell and an executable script in its readable temporary
+    // directory / When: it starts a subshell, then replaces itself with the script /
+    // Then: both are refused, as the worker needs neither, while the script runs
+    // outside the sandbox.
     #[test]
     #[ignore = "requires the platform sandbox"]
     fn the_program_can_neither_fork_nor_execute_another_file() {
@@ -230,8 +232,27 @@ mod seatbelt {
             "{forked:?}"
         );
 
-        let (executed, _sandbox) = run_program(&shell(), &["-c", "exec /bin/echo EXECUTED"], &[]);
+        let sandbox = MinimalSandbox::detect(&shell(), &[]).unwrap();
+        let temporary = sandbox.mount_points().pop().unwrap();
+        let script = temporary.join("script");
+        std::fs::write(&script, "#!/bin/bash\necho EXECUTED\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let control = Command::new(&script).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&control.stdout), "EXECUTED\n");
+        let executed = run(&sandbox
+            .wrap(CommandSpec {
+                program: sandbox.executable().to_string_lossy().into_owned(),
+                args: vec![
+                    "-c".into(),
+                    "[ -r \"$TMPDIR/script\" ] && echo READABLE; exec \"$TMPDIR/script\"".into(),
+                ],
+                cwd: None,
+                extra_env: Vec::new(),
+            })
+            .unwrap());
         assert!(!executed.status.success(), "{executed:?}");
+        assert_eq!(String::from_utf8_lossy(&executed.stdout), "READABLE\n");
         assert!(
             !String::from_utf8_lossy(&executed.stdout).contains("EXECUTED"),
             "{executed:?}"
@@ -253,8 +274,27 @@ mod seatbelt {
         assert_eq!(output, "SELF\ndone\n");
     }
 
-    // Given: the host's name / When: a sandboxed shell reads `HOSTNAME` /
-    // Then: it does not get the name, as `kern.hostname` is unreadable.
+    // Given: this test process / When: `ps` asks for it outside and inside the
+    // sandbox / Then: only the outside run sees it, as inspection is limited to the
+    // same sandbox.
+    #[test]
+    #[ignore = "requires the platform sandbox"]
+    fn the_program_inspects_only_its_own_sandbox() {
+        let ps = Path::new("/bin/ps");
+        let host = std::process::id().to_string();
+        let args = ["-o", "pid=", "-p", host.as_str()];
+        let control = Command::new(ps).args(args).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&control.stdout).trim(), host);
+
+        let (output, _sandbox) = run_program(ps, &args, &[]);
+
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{output:?}");
+    }
+
+    // Given: the host's name / When: the same shell reads `HOSTNAME` outside and
+    // inside the sandbox / Then: only the outside run gets the name, as
+    // `kern.hostname` is unreadable.
     #[test]
     #[ignore = "requires the platform sandbox"]
     fn the_host_name_is_unreadable() {
@@ -262,8 +302,18 @@ mod seatbelt {
         let host = String::from_utf8(host.stdout).unwrap();
         let host = host.trim();
         assert!(!host.is_empty());
+        let script = "echo \"host:$HOSTNAME\"";
+        let control = Command::new(shell())
+            .args(["-c", script])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&control.stdout).contains(host),
+            "{control:?}"
+        );
 
-        let (output, _sandbox) = run_in_sandbox("echo \"host:$HOSTNAME\"", &[]);
+        let (output, _sandbox) = run_in_sandbox(script, &[]);
 
         assert!(!output.contains(host), "{output}");
     }
@@ -347,19 +397,28 @@ mod seatbelt {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{output:?}");
     }
 
-    // Given: a listener on the host's loopback / When: a sandboxed shell connects
-    // to it / Then: the connection is refused and the listener has no client.
+    // Given: a listener on the host's loopback / When: the same shell connects to
+    // it outside and inside the sandbox / Then: only the outside connection reaches
+    // the listener.
     #[test]
     #[ignore = "requires the platform sandbox"]
     fn the_network_is_closed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-
-        let (output, _sandbox) = run_in_sandbox(
-            &format!("exec 3<>/dev/tcp/127.0.0.1/{port} 2>/dev/null && echo CONNECTED; echo done"),
-            &[],
+        let script =
+            format!("exec 3<>/dev/tcp/127.0.0.1/{port} 2>/dev/null && echo CONNECTED; echo done");
+        let control = Command::new(shell())
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&control.stdout),
+            "CONNECTED\ndone\n"
         );
+        assert!(listener.accept().is_ok());
+
+        let (output, _sandbox) = run_in_sandbox(&script, &[]);
 
         assert_eq!(output, "done\n");
         assert_eq!(

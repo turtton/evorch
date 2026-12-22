@@ -3,8 +3,8 @@
 ## Status
 
 Accepted (2026-12-20). Steps 1 to 10 are implemented; production on macOS is on since step 8b-2,
-the network escalation since step 9 and `run_js` since step 10. Step 11 (Claude Agent SDK child) is
-open. It follows up
+the network escalation since step 9 and `run_js` since step 10. No step is open: step 11 (Claude
+Agent SDK child) moved to a separate ADR that extends ADR 0048 (owner decision). It follows up
 [ADR 0021](0021-bwrap-linux-sandbox.md), which left macOS and Windows implementations for later, and
 [ADR 0009](0009-platform-linux-first-gui-only.md), which planned macOS (Seatbelt) for after Linux.
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
@@ -48,7 +48,7 @@ core, the CLI and the GUI start on macOS and gated the bwrap tests to Linux. It 
 | `ExecutionComponents::production_owned`, `PlannedBwrap` (bootstrap), `OwnedBwrapFactory`, `BwrapFactory`, `network::build_sandbox` | The shell, git diff and the other tool children of agent runs | Seatbelt (this ADR) |
 | `composition::production_sandbox` (`ToolExecutor::with_production_sandbox`) | Executor built from a configuration, tests | Seatbelt, through the same platform function |
 | `MinimalSandbox` (`run_js`, [ADR 0039](0039-js-code-mode-tool.md)) | One prebuilt worker with nothing from the host | Its own Seatbelt profile since step 10; see [The `run_js` worker](#the-run_js-worker) |
-| `InferenceSandbox` ([ADR 0048](0048-claude-subscription-agent-sdk.md)) | The Claude Agent SDK child behind the egress relay | Stays unavailable; separate design |
+| `InferenceSandbox` ([ADR 0048](0048-claude-subscription-agent-sdk.md)) | The Claude Agent SDK child behind the egress relay | Stays unavailable; a separate ADR extending ADR 0048 (step 11) |
 | `eval/src/runner.rs` measurement, `runtime/src/runtime/benchmark.rs`, `evorch-offline` benchmark verifier | Evaluation and benchmarks, all with `isolate_processes` | Stay Linux-only: they rely on the PID namespace, which Seatbelt cannot give (gap 2) |
 
 ### What bwrap guarantees for the ordinary shell, and the tests
@@ -527,8 +527,8 @@ boundary: the worker needs nothing from the host, so nothing of the boundary is 
   `@rpath`, `@loader_path` or `@executable_path` is refused, so such a worker fails closed. dyld also
   needs `file-map-executable` and a data read of `/` itself (names of the top-level directories, not
   their contents).
-- **Environment.** Empty except the forwarded variables (`LD_LIBRARY_PATH`, which dyld ignores) and
-  `TMPDIR`.
+- **Environment.** Only `TMPDIR`. `run_js` forwards `LD_LIBRARY_PATH` on Linux only; dyld ignores
+  it, so the macOS worker does not get it.
 - **Fresh temporary storage.** Each sandbox makes its own directory under the host's temporary
   directory, the only writable path and the working directory, removed when the last clone of the
   sandbox is dropped (after the worker exits). The launcher refuses it if it would contain the
@@ -543,11 +543,13 @@ boundary: the worker needs nothing from the host, so nothing of the boundary is 
   allocate its guard page with a shorter one.
 - **Tests.** `tests/minimal_sandbox.rs` runs on both backends: no host secret, workspace or
   environment, and the resolved symlinked program. The macOS cases each pair a denial with a control:
-  the temporary directory starts empty, is writable and is removed; a subshell (fork) and an `exec` of
-  `/bin/echo` fail; signal 0 reaches the shell itself and not the test process; `HOSTNAME` is not the
-  host name `/bin/hostname` prints; `id -un` names the user outside and falls back to the numeric id
+  the temporary directory starts empty, is writable and is removed; a subshell (fork) fails, and so
+  does an `exec` of a script the shell can read in its temporary directory, which runs outside; signal
+  0 reaches the shell itself and not the test process; `ps` sees the test process outside and not
+  inside; the same shell reads the host name in `HOSTNAME` outside and not inside; `id -un` names the user outside and falls back to the numeric id
   inside (the opendirectoryd Mach lookup fails); Perl finds a host System V segment and semaphore set
-  outside and neither inside; a host loopback listener gets no connection. The worker runs through
+  outside and neither inside; the same shell connects to a host loopback listener outside and not
+  inside. The worker runs through
   the production launcher in `evorch-js-worker`'s `production_worker_runs_without_workspace_or_environment`.
   The macOS CI job runs both.
 
@@ -808,8 +810,9 @@ Each of these must appear in the user documentation for macOS.
 9. **Deprecated, undocumented interface.** Each supported macOS release needs the probe and the
    contract suite to pass first.
 10. **No CPU budget** (`cpu_budget` uses systemd and cgroups).
-11. **Fewer backends.** The Claude Agent SDK child, evaluation and benchmarks are unavailable on
-    macOS until their own steps. `run_js` is available since step 10.
+11. **Fewer backends.** Evaluation and benchmarks are unavailable on macOS (gap 2). The Claude Agent
+    SDK child is unavailable until the separate ADR that extends ADR 0048. `run_js` is available
+    since step 10.
 12. **`run_js` without namespaces.** The worker runs without PID, UTS and IPC namespaces and keeps its
     capabilities; the profile denies fork, other executables, signals and inspection outside the
     sandbox, the host name, Mach services and IPC instead (owner decision 6).
@@ -932,13 +935,20 @@ unavailable until step 8.
 11. **Later:** the Claude Agent SDK child, as a separate design under ADR 0048 once the bridge is
     packaged for Darwin. It needs more than a relay socket rule: the runtime closure, isolated
     transcript and authentication storage, and the ADR 0048 proof that direct connections fail.
+    **Moved out of this ADR (owner decision, 2026-12-22).** The Claude Agent SDK child on macOS is a
+    separate ADR that extends ADR 0048, not a step of this one. What was found when step 11 came up,
+    for that ADR: the bridge is packaged for x86_64-linux only, and ADR 0048 leaves other platforms
+    out of scope; the macOS Claude Code CLI keeps its OAuth credential in the login Keychain
+    (through `/usr/bin/security`), not in the profile's `store/` directory, so the ADR 0048 sign-in
+    model (one `renameat` into `store/`, the account bound by file) does not carry over as it is.
+    The inference sandbox stays unavailable on macOS until that ADR is implemented.
 
 ## Related Linux-only gaps
 
 Only where they affect this design:
 
 - **Claude Agent SDK bridge** (packaged for x86_64-linux only): keeps the inference sandbox unavailable
-  on macOS (step 11). Runs with other providers can use tools after step 8.
+  on macOS (step 11, now a separate ADR extending ADR 0048). Runs with other providers can use tools after step 8.
 - **Management, planned restart, clean stop, updates, the owned-repo probe and `/proc` liveness** need
   the Linux process guard and `/proc`. The Seatbelt backend does not use `/proc`; its liveness comes from
   the launcher's core pipe. Until a planned restart exists on macOS, a restart stops running tool
