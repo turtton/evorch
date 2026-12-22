@@ -359,8 +359,9 @@ not relied on.
     filter) and waits for each one's exit on a kqueue, until only the launcher is left. Only then
     is the tree confirmed gone.
   - **Across a core restart.** When the core's end of the control channel closes, the launcher
-    kills every other member of its group, waits until the group holds only itself in the same
-    way, and only then exits. The restarted core does not rely on that: the record keeps the group
+    kills every other member of its group, reaps its own child (the kernel lists a zombie as a
+    member until it is reaped), waits until the group holds only itself in the same way, and only
+    then exits. The restarted core does not rely on that: the record keeps the group
     id (the launcher's pid) and the launcher's start time, and the restarted core checks the group
     itself. A process id is not reused while a process group with that id exists, so: if the
     launcher (pid and start time) still runs, its stop is awaited as above; if no process is in the
@@ -368,9 +369,10 @@ not relied on.
     time), the old group must have ended before the id could be reused, so the tree is gone. If the
     group still has members but no leader, the core cannot tell the old group's survivors from a
     later, unrelated group whose leader has exited, so it signals nothing and leaves the run
-    unconfirmed; the existing refusal applies and the lead or user is told. Because the launcher
-    itself waits for its group before it exits, this happens only when the launcher was killed
-    early. Anything else the core cannot list or judge is handled the same way.
+    unconfirmed; the existing refusal applies and the lead or user is told. For survivors of the
+    old group this happens only when the launcher was killed early, because the launcher itself
+    waits for its group before it exits. Anything else the core cannot list or judge is handled the
+    same way.
   - Every consumer of tree confirmation takes this evidence on macOS through one platform
     function; where it cannot be obtained, the existing refusal stays. Tests cover cancellation,
     a CLI that ignores `SIGTERM`, owner death and a restart, each with the CLI still alive when the
