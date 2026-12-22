@@ -237,6 +237,11 @@ pub fn wait_for_exit(leader: Pid) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) use legacy::GroupChild;
 
+/// A launch's commit gate: it refuses, or runs the commit it is given (see
+/// `GroupChild::spawn_gated`).
+#[cfg(not(target_os = "linux"))]
+pub(crate) type CommitGate<'a> = dyn Fn(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()> + 'a;
+
 /// The non-Linux adapter's Tokio child. Kept private; Linux owners are guard-backed.
 #[cfg(not(target_os = "linux"))]
 mod legacy {
@@ -261,32 +266,48 @@ mod legacy {
         /// group with `register` before anything is executed (on macOS, before
         /// the launcher starts the target).
         pub(crate) fn spawn(
-            (command, launch): (std::process::Command, super::Launch),
+            command: (std::process::Command, super::Launch),
             register: impl FnOnce(&ProcessGroup) -> Option<ChildEntry>,
         ) -> io::Result<Self> {
+            Self::spawn_gated(command, register, &|commit| commit())
+        }
+
+        /// [`spawn`](Self::spawn) whose commit to execute the target goes through `gate`
+        /// (on macOS the launcher's acknowledgement; elsewhere nothing waits for one, so the
+        /// gate only runs before the target is started and cannot stop a started process).
+        /// A refusal of the gate is the launch error and nothing was executed.
+        pub(crate) fn spawn_gated(
+            (command, launch): (std::process::Command, super::Launch),
+            register: impl FnOnce(&ProcessGroup) -> Option<ChildEntry>,
+            gate: &crate::process::CommitGate<'_>,
+        ) -> io::Result<Self> {
+            #[cfg(not(target_os = "macos"))]
+            gate(&mut || Ok(()))?;
             let child = tokio::process::Command::from(command).spawn()?;
             let group = ProcessGroup::new(child.id());
             #[cfg(target_os = "macos")]
-            let (control, entry) =
-                match launch.handshake(child.id().unwrap_or_default(), group.stop_flag(), || {
-                    Ok(register(&group))
-                }) {
-                    Ok((control, entry)) => {
-                        group.watch_target(control.target());
-                        (control, entry)
+            let (control, entry) = match launch.handshake_gated(
+                child.id().unwrap_or_default(),
+                group.stop_flag(),
+                || Ok(register(&group)),
+                gate,
+            ) {
+                Ok((control, entry)) => {
+                    group.watch_target(control.target());
+                    (control, entry)
+                }
+                Err(failed) => {
+                    group.kill_and_release();
+                    // A registered launch leaves the ledger only once its
+                    // launcher is reaped; otherwise Tokio reaps the dropped child.
+                    // Without the launcher's own exec report the target
+                    // may have run: the dropped entry stays unconfirmed.
+                    if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
+                        entry.reap_in_background(child);
                     }
-                    Err(failed) => {
-                        group.kill_and_release();
-                        // A registered launch leaves the ledger only once its
-                        // launcher is reaped; otherwise Tokio reaps the dropped child.
-                        // Without the launcher's own exec report the target
-                        // may have run: the dropped entry stays unconfirmed.
-                        if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
-                            entry.reap_in_background(child);
-                        }
-                        return Err(failed.error);
-                    }
-                };
+                    return Err(failed.error);
+                }
+            };
             #[cfg(not(target_os = "macos"))]
             let entry = {
                 let () = launch;

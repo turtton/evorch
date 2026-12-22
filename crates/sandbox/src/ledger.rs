@@ -261,6 +261,21 @@ impl Admission<'_> {
         GroupChild::spawn(command, |group| self.register_pty_group(kind, label, group))
     }
 
+    /// [`spawn_group`](Self::spawn_group) whose commit to execute goes through `gate`.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn spawn_group_gated(
+        &self,
+        kind: ChildKind,
+        command: (std::process::Command, crate::process::Launch),
+        gate: &crate::process::CommitGate<'_>,
+    ) -> io::Result<GroupChild> {
+        GroupChild::spawn_gated(
+            command,
+            |group| self.register_pty_group(kind, None, group),
+            gate,
+        )
+    }
+
     /// Register a group started by the private non-Linux owner backend inside
     /// this admission. Linux has no raw registration entry.
     ///

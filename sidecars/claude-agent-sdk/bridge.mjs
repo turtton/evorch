@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { boundaryEnv, checkBoundary, launchEnvHolds, parseBoundary } from "./boundary.mjs";
 import { startEgressForwarder } from "./egress-forwarder.mjs";
 import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
 import { checkIsolation } from "./isolation.mjs";
@@ -97,41 +98,31 @@ async function die(code, message, detail) {
 
 const never = () => new Promise(() => {});
 
-async function main() {
-  const isolation = await checkIsolation();
-  if (!isolation.ok) {
-    await die("isolation_failed", "network namespace is not loopback-only", isolation);
-    return;
-  }
-  const sdkDir = join(here, "node_modules", "@anthropic-ai", "claude-agent-sdk");
-  const sdkPackage = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
-  // The hash is of the very bytes that are imported: the host judges the pin by it.
-  const sdkMjs = join(sdkDir, "sdk.mjs");
-  const sdkSha256 = createHash("sha256").update(readFileSync(sdkMjs)).digest("hex");
-  const { query } = await import(pathToFileURL(sdkMjs).href);
-  sdkInfo = { sdk: sdkPackage.version, claude_code: sdkPackage.claudeCodeVersion, sdk_sha256: sdkSha256 };
-  send({
-    type: "hello",
-    protocol: PROTOCOL_VERSION,
-    bridge: BRIDGE_VERSION,
-    node: process.version,
-    ...sdkInfo,
-    isolation: { interfaces: isolation.interfaces, direct: isolation.direct },
-  });
+// On macOS the first host frame is `boundary` (ADR 0053 D3); elsewhere there is none.
+const DARWIN = process.platform === "darwin";
+let boundary = null;
 
+async function main() {
   const decoder = new FrameDecoder();
   let session;
+  let query = null;
+  let boundaryArrived;
+  const boundaryFrame = new Promise((resolve) => {
+    boundaryArrived = resolve;
+  });
   const handleHostFrame = async (frame) => {
-    if (frame.type === "start") {
-      if (started) throw new ProtocolError("second start frame");
-      started = true;
-      session = await startSession(query, frame);
+    if (frame.type === "boundary") {
+      if (!DARWIN || boundary) throw new ProtocolError("unexpected boundary frame");
+      boundary = parseBoundary(frame, PROTOCOL_VERSION);
+      boundaryArrived();
       return;
     }
-    if (frame.type === "login") {
+    if (DARWIN && !boundary) throw new ProtocolError(`${frame.type} before boundary`);
+    if (frame.type === "start" || frame.type === "login") {
       if (started) throw new ProtocolError("second start frame");
+      if (query === null) throw new ProtocolError(`${frame.type} before hello`);
       started = true;
-      session = await startLogin(frame);
+      session = frame.type === "start" ? await startSession(query, frame) : await startLogin(frame);
       return;
     }
     if (!session) throw new ProtocolError(`${frame.type} before start`);
@@ -154,6 +145,45 @@ async function main() {
       void die("host_closed", where ? `host closed ${where}` : "host closed the pipe");
     }
   });
+
+  if (DARWIN) await boundaryFrame;
+  const isolation = DARWIN ? await checkBoundary(boundary) : await checkIsolation();
+  if (!isolation.ok) {
+    await die(
+      "isolation_failed",
+      DARWIN ? "the macOS boundary does not hold" : "network namespace is not loopback-only",
+      isolation,
+    );
+    return;
+  }
+  const sdkDir = join(here, "node_modules", "@anthropic-ai", "claude-agent-sdk");
+  const sdkPackage = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
+  // The hash is of the very bytes that are imported: the host judges the pin by it.
+  const sdkMjs = join(sdkDir, "sdk.mjs");
+  const sdkSha256 = createHash("sha256").update(readFileSync(sdkMjs)).digest("hex");
+  ({ query } = await import(pathToFileURL(sdkMjs).href));
+  sdkInfo = { sdk: sdkPackage.version, claude_code: sdkPackage.claudeCodeVersion, sdk_sha256: sdkSha256 };
+  send({
+    type: "hello",
+    protocol: PROTOCOL_VERSION,
+    bridge: BRIDGE_VERSION,
+    node: process.version,
+    ...sdkInfo,
+    isolation: { interfaces: isolation.interfaces, direct: isolation.direct },
+  });
+}
+
+// The CLI's way to the relay: on macOS the host's loopback port itself; elsewhere a forwarder on
+// the namespace's private loopback that hands each connection to the relay socket.
+async function openEgress(relaySocket) {
+  if (boundary) return { port: boundary.proxyPort, close: () => {} };
+  return startEgressForwarder(relaySocket);
+}
+
+// The fields a `start` or `login` frame must carry as non-empty strings: the relay socket only
+// where there is no boundary.
+function requiredPaths(...keys) {
+  return boundary ? keys : [...keys, "relay_socket"];
 }
 
 function failFromError(error) {
@@ -181,7 +211,7 @@ const LOGIN_OUTPUT_BYTES = 16384;
 // SDK query or MCP server exists: the host judges the account afterwards, over its own launch.
 async function startLogin(login) {
   if (login.protocol !== PROTOCOL_VERSION) throw new ProtocolError(`unsupported protocol ${login.protocol}`);
-  for (const key of ["cwd", "config_dir", "home", "tmp_dir", "relay_socket"]) {
+  for (const key of requiredPaths("cwd", "config_dir", "home", "tmp_dir")) {
     if (typeof login[key] !== "string" || login[key] === "") throw new ProtocolError(`login.${key} is missing`);
   }
   const cliConfig = login.cli;
@@ -200,7 +230,7 @@ async function startLogin(login) {
     await die("auth_store_changed", "the mounted credential store is not the checked one");
     return never();
   }
-  const forwarder = await startEgressForwarder(login.relay_socket);
+  const forwarder = await openEgress(login.relay_socket);
   const proxy = `http://127.0.0.1:${forwarder.port}`;
   // Allowlisted environment only, as a live session has it (no model, no MCP, no max output).
   const env = {
@@ -209,6 +239,7 @@ async function startLogin(login) {
     CLAUDE_CONFIG_DIR: login.config_dir,
     CLAUDE_SECURESTORAGE_CONFIG_DIR: auth.dir,
     LANG: "C.UTF-8",
+    ...boundaryEnv(boundary),
     HTTPS_PROXY: proxy,
     https_proxy: proxy,
     NO_PROXY: "",
@@ -235,6 +266,10 @@ async function startLogin(login) {
     urlSent = true;
     send({ type: "login_url", url: checked.url });
   };
+  if (!launchEnvHolds(boundary, env)) {
+    await die("isolation_failed", "the sign-in CLI would not run with the stand-in on its PATH");
+    return never();
+  }
   cli = spawn(cliConfig.path, ["auth", "login", "--claudeai"], { cwd: login.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   cli.stdout.on("data", onOutput);
   cli.stderr.on("data", onOutput);
@@ -275,7 +310,7 @@ async function startLogin(login) {
 
 async function startSession(query, start) {
   if (start.protocol !== PROTOCOL_VERSION) throw new ProtocolError(`unsupported protocol ${start.protocol}`);
-  for (const key of ["model", "system_prompt", "cwd", "config_dir", "home", "tmp_dir", "relay_socket"]) {
+  for (const key of requiredPaths("model", "system_prompt", "cwd", "config_dir", "home", "tmp_dir")) {
     if (typeof start[key] !== "string" || start[key] === "") throw new ProtocolError(`start.${key} is missing`);
   }
   if (typeof start.session_id !== "string" || !/^[0-9a-f-]{36}$/.test(start.session_id)) throw new ProtocolError("start.session_id must be a UUID");
@@ -529,7 +564,7 @@ async function startSession(query, start) {
     }
   }
 
-  const forwarder = await startEgressForwarder(start.relay_socket);
+  const forwarder = await openEgress(start.relay_socket);
   const proxy = `http://127.0.0.1:${forwarder.port}`;
   // Allowlisted environment only; nothing is inherited wholesale.
   const env = {
@@ -537,6 +572,7 @@ async function startSession(query, start) {
     TMPDIR: start.tmp_dir,
     CLAUDE_CONFIG_DIR: start.config_dir,
     LANG: "C.UTF-8",
+    ...boundaryEnv(boundary),
     HTTPS_PROXY: proxy,
     https_proxy: proxy,
     NO_PROXY: "",
@@ -626,6 +662,10 @@ async function startSession(query, start) {
       hooks,
       spawnClaudeCodeProcess: ({ command, args, cwd, env: spawnEnv }) => {
         if (command !== cliConfig.path) throw new Error("SDK asked for an unexpected executable");
+        if (!launchEnvHolds(boundary, spawnEnv)) {
+          void die("isolation_failed", "the CLI would not run with the stand-in on its PATH");
+          throw new Error("the CLI launch was refused");
+        }
         if (gated) {
           // The effective launch must not change how a rejected batch is treated.
           const refused = checkLaunch(spawnEnv, args);

@@ -484,6 +484,24 @@ impl Pending {
         stop: Arc<AtomicBool>,
         register: impl FnOnce() -> io::Result<R>,
     ) -> Result<(Control, R), Failed<R>> {
+        self.handshake_gated(leader, stop, register, &|commit| commit())
+    }
+
+    /// [`handshake`](Self::handshake) whose acknowledgement goes through `gate`, which either
+    /// refuses (nothing is acknowledged, so the launcher exits without executing anything and
+    /// the refusal is the launch error) or runs the acknowledgement it is given. A gate that
+    /// samples a cancel latch and holds it across that call leaves no moment in which a cancel
+    /// is missed and the target is still started.
+    ///
+    /// # Errors
+    /// As [`handshake`](Self::handshake), and the gate's refusal.
+    pub(crate) fn handshake_gated<R>(
+        self,
+        leader: u32,
+        stop: Arc<AtomicBool>,
+        register: impl FnOnce() -> io::Result<R>,
+        gate: &crate::process::CommitGate<'_>,
+    ) -> Result<(Control, R), Failed<R>> {
         let Self {
             mut owner,
             launcher,
@@ -507,7 +525,21 @@ impl Pending {
             )));
         }
         let registered = register().map_err(failed)?;
-        match acknowledge(&mut owner) {
+        let mut tried = false;
+        let gated = gate(&mut || {
+            tried = true;
+            owner.write_all(&[ACK])
+        });
+        if let Err(error) = gated {
+            return Err(Failed {
+                error,
+                registered: Some(registered),
+                // A gate that refused before the acknowledgement was tried leaves a launcher
+                // that executes nothing; once it was tried, as before, the stop is unconfirmed.
+                confirmable: !tried,
+            });
+        }
+        match executed(&mut owner) {
             Ok(target) => Ok((Control::new(owner, stop, target), registered)),
             Err(Unacknowledged { error, confirmable }) => Err(Failed {
                 error,
@@ -525,13 +557,12 @@ struct Unacknowledged {
     confirmable: bool,
 }
 
-/// Step 2's acknowledgement and step 3's report, which carries the target's pid.
-fn acknowledge(owner: &mut UnixStream) -> Result<Arc<Target>, Unacknowledged> {
+/// Step 3's report, which carries the target's pid.
+fn executed(owner: &mut UnixStream) -> Result<Arc<Target>, Unacknowledged> {
     let unconfirmed = |error| Unacknowledged {
         error,
         confirmable: false,
     };
-    owner.write_all(&[ACK]).map_err(unconfirmed)?;
     let mut executed = [0; MESSAGE];
     owner.read_exact(&mut executed).map_err(|error| {
         unconfirmed(io::Error::new(

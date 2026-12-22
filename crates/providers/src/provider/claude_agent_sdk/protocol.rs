@@ -20,9 +20,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// and `structured_output` in `turn_result`. 13 = the sign-in mode: `login` in place of `start`,
 /// `login_code` from the host, `login_url` and `login_done` from the bridge. 14 = `sdk_sha256` in
 /// `hello`, `foreign_rejected` from the bridge and `release_batch` from the host (a tool batch
-/// outside the host catalog that the CLI itself rejected, held until the host releases it). A bundle
+/// outside the host catalog that the CLI itself rejected, held until the host releases it). 15 = on
+/// macOS the first host frame is `boundary` (the relay's loopback port, the canary port, the Unix
+/// probe and the `security` stand-in) and `start` and `login` carry no `relay_socket` (ADR 0053 D3);
+/// the bridge checks the boundary before it imports the SDK and sends `hello`. A bundle
 /// built for another version is refused before anything is sent (no compatibility layer; ADR 0048, pre-v1).
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
@@ -171,7 +174,26 @@ pub struct LoginFrame {
     pub config_dir: String,
     pub home: String,
     pub tmp_dir: String,
-    pub relay_socket: String,
+    /// The relay socket inside the namespace (Linux); absent on macOS, whose relay is the
+    /// loopback port of the `boundary` frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_socket: Option<String>,
+}
+
+/// The first host frame on macOS (ADR 0053 D3): what the bridge's self-check needs of this launch,
+/// sent before `hello`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BoundaryFrame {
+    pub protocol: u32,
+    /// The host's relay listener on `127.0.0.1`, the one loopback port the profile allows.
+    pub proxy_port: u16,
+    /// A port on which the host listens on `127.0.0.1` for this check alone: a connection to it
+    /// must be refused by the profile.
+    pub canary_port: u16,
+    /// A Unix socket outside the boundary on which the host listens: refused by the profile too.
+    pub unix_probe: String,
+    /// The bundle's `security` stand-in; its directory is the CLI's whole `PATH`.
+    pub standin: String,
 }
 
 /// The pasted authorization code on its way to the CLI. It is a credential for one exchange: it is
@@ -231,7 +253,9 @@ pub struct StartFrame {
     pub config_dir: String,
     pub home: String,
     pub tmp_dir: String,
-    pub relay_socket: String,
+    /// As in [`LoginFrame::relay_socket`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_socket: Option<String>,
     /// Set for a disposable auxiliary session (title, routing, escalation review): it answers
     /// one request, serves no host tool and is never resumed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,6 +294,8 @@ pub enum InputKind {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostFrame {
+    /// macOS only, and only as the first frame.
+    Boundary(Box<BoundaryFrame>),
     Start(Box<StartFrame>),
     /// A user input is a bounded stream of ordered text and image blocks (`input_begin`,
     /// chunks, `input_end`), because one input can be larger than one frame. See
@@ -1082,7 +1108,7 @@ mod tests {
             config_dir: "/session/config".into(),
             home: "/home/sdk".into(),
             tmp_dir: "/tmp".into(),
-            relay_socket: "/run/evorch/egress.sock".into(),
+            relay_socket: Some("/run/evorch/egress.sock".into()),
         }));
         let json: Value = serde_json::to_value(&login).unwrap();
         assert_eq!(json["type"], "login");

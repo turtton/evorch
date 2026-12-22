@@ -1198,7 +1198,7 @@ async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state()
         bundle.ro_paths().to_vec(),
         bundle.loader().map(Path::to_path_buf),
         config_dir,
-        relay.socket_path().to_path_buf(),
+        relay.socket_path().unwrap().to_path_buf(),
         Some(&ledger),
     )
     .unwrap();

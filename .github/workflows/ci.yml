@@ -1533,7 +1533,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p sandbox
-          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/^group::/) | test(/^scratch::/) | test(/thread_identity_tests/) | test(/^boundary::/) | test(/^platform::/)'
+          -E 'binary(=seatbelt) | test(/^seatbelt::/) | test(/^pinned::/) | test(/^owned::launcher::/) | test(/^owned::tests::until::/) | test(/^group::/) | test(/^egress::/) | test(/^scratch::/) | test(/thread_identity_tests/) | test(/^boundary::/) | test(/^platform::/)'
           --success-output immediate --no-tests fail
       # Its own step, so a missing or empty ignored suite fails on its own.
       - name: Seatbelt cases with real profiles (the ignored suite)
@@ -1575,15 +1575,27 @@ jobs:
           bundle=$(readlink "$RUNNER_TEMP/claude-agent-sdk-bridge")
           jq -e '.schema == 2 and (.security_standin | type == "string") and (has("loader") | not)' "$bundle/bundle.json"
           {
+            echo "bundle=$bundle"
             echo "cli=$(jq -r .cli "$bundle/bundle.json")"
             echo "standin=$(jq -r .security_standin "$bundle/bundle.json")"
           } >> "$GITHUB_OUTPUT"
-      # The bundle manifest and the core-alive check without /proc (ADR 0053 step 4a).
+      # The bundle manifest, the core-alive check without /proc (ADR 0053 step 4a), the host's
+      # probes of the boundary check and the frames (step 4b).
       - name: Claude Agent SDK unit cases on macOS
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/)'
+          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/)'
+          --success-output immediate --no-tests fail
+      # ADR 0053 D3: the bridge's frame-first self-check on the bundle's own bridge and Node under
+      # a test Seatbelt profile, with its negative controls.
+      - name: Claude Agent SDK boundary self-check
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_CODE_DARWIN_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_darwin_boundary --run-ignored only
           --success-output immediate --no-tests fail
       # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt
       # profile, offline, synthetic tokens only.

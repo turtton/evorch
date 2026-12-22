@@ -63,6 +63,21 @@ impl OwnedChild {
                 child,
             })
     }
+    /// [`spawn_in`](Self::spawn_in) whose commit to execute goes through `gate`; see
+    /// `GroupChild::spawn_gated`.
+    pub(crate) fn spawn_in_gated(
+        admission: &Admission<'_>,
+        kind: ChildKind,
+        command: &mut OwnedCommand,
+        gate: &crate::process::CommitGate<'_>,
+    ) -> io::Result<Self> {
+        admission
+            .spawn_group_gated(kind, launch_command(command)?, gate)
+            .map(|child| Self {
+                group: OwnedGroup(child.group().clone()),
+                child,
+            })
+    }
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
