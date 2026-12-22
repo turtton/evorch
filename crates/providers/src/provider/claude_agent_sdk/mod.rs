@@ -306,6 +306,8 @@ const fn web_search_supported() -> bool {
     true
 }
 
+#[cfg(test)]
+pub(crate) use hub::is_deleted as run_is_deleted;
 pub use session::{
     AuthLaunch, BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
     DarwinProc, HostProc, LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat,

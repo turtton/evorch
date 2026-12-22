@@ -1586,7 +1586,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/)'
+          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/)'
           --success-output immediate --no-tests fail
       # ADR 0053 D3: the bridge's frame-first self-check on the bundle's own bridge and Node under
       # a test Seatbelt profile, with its negative controls.

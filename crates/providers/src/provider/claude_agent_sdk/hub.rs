@@ -570,7 +570,7 @@ fn deleted() -> MutexGuard<'static, Option<std::collections::HashSet<String>>> {
     DELETED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn is_deleted(run_id: &str) -> bool {
+pub(crate) fn is_deleted(run_id: &str) -> bool {
     deleted().as_ref().is_some_and(|runs| runs.contains(run_id))
 }
 
