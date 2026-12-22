@@ -488,6 +488,16 @@ service or log. The test builds it from source with `/usr/bin/cc`.
 | (d) | Exec of `/usr/bin/security` under the profile: refused (`execvp ... Operation not permitted`). A diagnostic variant that also allows that exec and read-write on the directory of a test keychain (created, filled and unlocked by the host) still gets "item could not be found": with no Mach service the Security subsystem is unreachable. The host reads the item (positive control). |
 | (e) | Without the stand-in (an empty directory on `PATH`): the CLI sends **no** refresh request at all, the turn fails with the stand-in service's 401 for the expired token, and the file is unchanged. This is stronger than D2 point 3 predicted (a refused or skipped write); the stand-in stays. |
 
+**Refined (step 3, from the review of the step-1 PR; three consecutive runs, 5/5 each).** The checks
+are tighter; the results did not change.
+
+| # | Result |
+|---|---|
+| (a)–(c) | A thread lists the store as fast as it can while the CLI writes (5,500 to 27,000 listings a run), so entries that come and go are seen. Seen: `.credentials.json`, `.credentials.json.tmp.<8 hex>`, `.storage-write.lock` and, in refresh runs, `.oauth_refresh.lock`, `.oauth_refresh.lock.owner`, `.oauth_refresh.lock.owner.tmp.<8 hex>`: exactly the six shapes the host accepts on Linux (`auth_store.rs`), none only darwin uses. The test fails on any other name. Listing is a sample: an entry shorter-lived than one listing could be missed. |
+| (c) | `refreshToken` is the JSON string `""` exactly (a missing or non-string value fails). |
+| (d) | Three outcomes told apart: under the profile, `sandbox-exec` reports `execvp() of '/usr/bin/security' failed: Operation not permitted` (`security` never runs); the variant runs `security`, which exits 44 ("item could not be found"); the variant plus `(allow mach-lookup)` reads the item, so the Mach rule alone keeps it closed. |
+| (e) | Two sessions on the same store, each: no refresh request, two 401 answers from the service stand-in for the expired access token (counted by the stand-in), turn failed, file unchanged. |
+
 (a) to (c) hold, so the step-1 condition of ADR 0053 is met. The credential sizes stay far below
 the roughly 2 KB at which the CLI would pass the credential in the stand-in's argv (D2,
 limitation).
@@ -513,6 +523,7 @@ EVORCH_CLAUDE_CODE_DARWIN_CLI=<path to the pinned darwin claude> \
   cargo nextest run -p providers --test claude_agent_sdk_darwin_storage --run-ignored only
 ```
 
-Without the variable, or with another binary, the tests fail rather than skip. CI runs them from
-step 3 on, when the macOS job has the bundle. **Pin bump:** rerun this gate on the new darwin
+Without the variable, or with another binary, the tests fail rather than skip. Since step 3 the
+`macos-seatbelt` CI job builds `.#claude-agent-sdk-bridge` on aarch64-darwin and runs the gate with
+the bundle's CLI. **Pin bump:** rerun this gate on the new darwin
 binary before the pin gets a darwin entry (D1).

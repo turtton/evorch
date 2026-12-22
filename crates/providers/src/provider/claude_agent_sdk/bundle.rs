@@ -86,6 +86,20 @@ pub enum BundleError {
     HashMismatch { expected: String, actual: String },
 }
 
+/// The `bundle.json` schema this core reads.
+const BUNDLE_SCHEMA: u32 = 2;
+
+/// Why a manifest of another schema is refused, and what to do: a configured bundle path that names
+/// an older output (schema 1 before ADR 0053) must be repointed to a rebuilt one.
+fn schema_refusal(schema: u32) -> String {
+    format!(
+        "bundle.json has schema {schema} but this core reads schema {BUNDLE_SCHEMA}: the bundle was \
+         built from an older or newer evorch. Rebuild it with `nix build .#claude-agent-sdk-bridge` \
+         and set the bundle path of the provider profile (`sdk_live.bundle`, `backend.live.bundle` \
+         or `backend.offline_mock.bundle`) to the new output path"
+    )
+}
+
 /// The platform part of a manifest that a host accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -145,11 +159,8 @@ impl BridgeBundle {
             source,
         })?;
         let bundle: Self = serde_json::from_str(&text).map_err(BundleError::Json)?;
-        if bundle.schema != 2 {
-            return Err(BundleError::Invalid(format!(
-                "unsupported schema {}",
-                bundle.schema
-            )));
+        if bundle.schema != BUNDLE_SCHEMA {
+            return Err(BundleError::Invalid(schema_refusal(bundle.schema)));
         }
         let root = dir.canonicalize().map_err(|source| BundleError::Path {
             path: dir.to_path_buf(),
@@ -447,18 +458,24 @@ mod tests {
         ));
     }
 
-    // Given: a manifest of the earlier schema 1
+    // Given: a manifest of the earlier schema 1, as a configured path to an older output names
     // When: it is opened
-    // Then: it is refused
+    // Then: it is refused with both schemas and how to rebuild and repoint the bundle path
     #[test]
-    fn a_schema_1_manifest_is_refused() {
+    fn a_schema_1_manifest_is_refused_with_how_to_rebuild_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = bundle_in(dir.path(), b"abc", ABC_SHA);
         edit_manifest(&path, |m| m["schema"] = serde_json::json!(1));
-        assert!(matches!(
-            BridgeBundle::open(&path),
-            Err(BundleError::Invalid(_))
-        ));
+        let Err(BundleError::Invalid(error)) = BridgeBundle::open(&path) else {
+            panic!("a schema 1 manifest was not refused as invalid");
+        };
+        assert!(
+            error.contains("schema 1")
+                && error.contains("schema 2")
+                && error.contains("nix build .#claude-agent-sdk-bridge")
+                && error.contains("sdk_live.bundle"),
+            "{error}"
+        );
     }
 
     const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
