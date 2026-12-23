@@ -80,7 +80,6 @@ fn bundle() -> Bundle {
 
 struct Launch {
     _dir: TempDir,
-    root: PathBuf,
     work: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
@@ -103,7 +102,6 @@ impl Launch {
         fs::write(outside.join("f"), b"outside").unwrap();
         Self {
             _dir: dir,
-            root,
             work,
             home,
             tmp,

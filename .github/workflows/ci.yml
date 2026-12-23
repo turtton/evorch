@@ -1637,6 +1637,14 @@ jobs:
           --test claude_agent_sdk_restart_stop --test claude_agent_sdk_diagnostics
           --test claude_agent_sdk_stage2 --run-ignored all
           --success-output immediate --no-tests fail
+      - name: Claude Agent SDK survivor test on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_survivor --run-ignored all --test-threads 1
+          --success-output immediate --no-tests fail
       - name: Build the aarch64-darwin observing bridge bundle
         id: sdk-observed
         if: steps.scope.outputs.run == 'true'
