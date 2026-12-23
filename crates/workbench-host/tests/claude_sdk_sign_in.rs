@@ -384,10 +384,13 @@ fn subscription(name: &str) -> ProviderInput {
     }
 }
 
+/// The state of the page URL; the page of the pinned 2.1.355 is one opaque token and carries
+/// none (user decision question-f1be97248255cada769c9d39432d5a70-0), so a stand-in state is
+/// pasted (the host then checks only the shape of the input).
 fn state_of(url: &str) -> String {
     url.split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
+        .unwrap_or("stand-in-state-of-an-opaque-page")
         .to_owned()
 }
 
@@ -421,7 +424,8 @@ async fn an_add_form_signs_in_and_the_save_makes_the_sign_in_the_providers() {
         )
         .await;
     assert!(
-        url.starts_with("https://claude.com/cai/oauth/authorize?"),
+        url.starts_with("https://claude.com/cai/oauth/authorize?")
+            || url.starts_with("https://claude.ai/oauth/authorize?"),
         "{url}"
     );
     let input = rig.input_of(&url);

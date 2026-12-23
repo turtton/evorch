@@ -512,7 +512,11 @@ async fn a_sign_in_writes_only_the_file_store() {
     });
     let url = tokio::time::timeout(RUN_LIMIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
-            if let Some(start) = line.find("https://claude.com/cai/oauth/authorize?") {
+            // The first shape (2.1.329) or the opaque one of the pinned 2.1.355.
+            if let Some(start) = line
+                .find("https://claude.com/cai/oauth/authorize?")
+                .or_else(|| line.find("https://claude.ai/oauth/authorize?"))
+            {
                 return Some(line[start..].split_whitespace().next().unwrap().to_owned());
             }
         }
@@ -529,7 +533,7 @@ async fn a_sign_in_writes_only_the_file_store() {
     let state = url
         .split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
+        .unwrap_or("stand-in-state-of-an-opaque-page")
         .to_owned();
     stdin
         .write_all(format!("{code}#{state}\n").as_bytes())

@@ -269,7 +269,7 @@ impl World {
         let state = url
             .split(['?', '&'])
             .find_map(|pair| pair.strip_prefix("state="))
-            .unwrap()
+            .unwrap_or("stand-in-state-of-an-opaque-page")
             .to_owned();
         let reply = send(AuthCommand::SubmitLoginInput(SubmitLoginInput {
             login_id: op("login-1"),
@@ -506,7 +506,7 @@ impl World {
         let state = url
             .split(['?', '&'])
             .find_map(|pair| pair.strip_prefix("state="))
-            .unwrap()
+            .unwrap_or("stand-in-state-of-an-opaque-page")
             .to_owned();
         self.command(Command::Auth(AuthCommand::SubmitLoginInput(
             SubmitLoginInput {

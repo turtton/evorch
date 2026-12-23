@@ -14,6 +14,13 @@ const AUTHORIZE_PATH = "/cai/oauth/authorize";
 const REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
 // The keys the pinned CLI (2.1.329) puts on its URL, in this closed set and nowhere else.
 const QUERY_KEYS = new Set(["code", "client_id", "response_type", "redirect_uri", "scope", "code_challenge", "code_challenge_method", "state"]);
+// The second, separate shape of the page: what the pinned CLI (2.1.355) prints is
+// `https://claude.ai/oauth/authorize?<one opaque token>`, with no key, no redirect and no state
+// in the URL (user decision question-f1be97248255cada769c9d39432d5a70-0). Nothing of the first
+// rule is relaxed for it; the two shapes do not overlap.
+const OPAQUE_HOST = "claude.ai";
+const OPAQUE_PATH = "/oauth/authorize";
+const OPAQUE_TOKEN = /^[A-Za-z0-9_-]{16,128}$/;
 const MAX_URL_BYTES = 4096;
 const MAX_CODE_BYTES = 2048;
 
@@ -28,7 +35,9 @@ export function checkAuthorizeUrl(text) {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" || url.hostname !== AUTHORIZE_HOST || url.port !== "" || url.username !== "" || url.password !== "") return null;
+  if (url.protocol !== "https:") return null;
+  if (url.hostname === OPAQUE_HOST) return checkOpaqueUrl(url);
+  if (url.hostname !== AUTHORIZE_HOST || url.port !== "" || url.username !== "" || url.password !== "") return null;
   if (url.pathname !== AUTHORIZE_PATH || url.hash !== "") return null;
   const seen = new Set();
   for (const key of url.searchParams.keys()) {
@@ -41,6 +50,15 @@ export function checkAuthorizeUrl(text) {
   const state = get("state") ?? "";
   if (!/^[A-Za-z0-9_-]{16,128}$/.test(state) || !/^[A-Za-z0-9_-]{16,128}$/.test(get("code_challenge") ?? "")) return null;
   return { url: url.href, state };
+}
+
+// The page of the second shape. Its `state` is `null`: the URL carries none, so the host has no
+// state to pre-check the pasted code against (the CLI still verifies `<code>#<state>` itself).
+function checkOpaqueUrl(url) {
+  if (url.port !== "" || url.username !== "" || url.password !== "" || url.hash !== "" || url.href.includes("#") || url.pathname !== OPAQUE_PATH) return null;
+  // `search` is `?` and the token; a token that holds `=`, `&` or anything else is no token.
+  if (!url.search.startsWith("?") || !OPAQUE_TOKEN.test(url.search.slice(1))) return null;
+  return { url: url.href, state: null };
 }
 
 // The first `https://` token of what the CLI printed, if any (the URL line has no spaces).
