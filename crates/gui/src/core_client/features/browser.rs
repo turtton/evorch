@@ -1,5 +1,8 @@
-//! Desktop feature of the `browser` area: the preview of an artifact in the renderer this
-//! window owns, its input and what it reports.
+//! Desktop feature of the `browser` area, the View pane: the artifacts a person opened (a page
+//! in the renderer this window owns, with its input and what it reports; an image, fitted to
+//! the pane or zoomed, see [`view_image`]) and, as another mode of the same area, what the
+//! agents' browsers show ([`observation`]). Only the mode chosen ([`mode`]) is drawn, and it
+//! fills the pane.
 //!
 //! The page runs in a helper the window starts itself (`local_preview`), not in the core.
 //! The core is asked for one thing only: the stored HTML of the artifact, read whole and
@@ -38,11 +41,13 @@ mod frame;
 mod inline;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(in crate::core_client) mod input;
+mod mode;
 pub mod observation;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(in crate::core_client) mod preview;
 mod snapshot;
 mod view;
+mod view_image;
 
 pub(in crate::core_client) use view::{page_has_focus, page_size_for};
 
@@ -65,9 +70,11 @@ use crate::core_client::{
     local_preview::{
         self, Action as LocalAction, ActionResult, LocalPreview, Open, PaneRoom, Scope, Status,
     },
+    transcript::artifacts::OpenArtifact,
 };
 use clock::Clock;
 use frame::{DecodeJob, Decoders, bgra_to_image};
+use mode::ViewMode;
 use preview::{
     Action, Capture, Inspection, MAX_RESULT_BYTES, MAX_SOURCE_BYTES, Notices, Phase, Preview,
     PreviewId, Source, bounded, bounded_lines,
@@ -149,6 +156,12 @@ pub struct BrowserFeature {
     decoders: Decoders,
     queue: VecDeque<ArtifactRef>,
     previews: Vec<Preview>,
+    /// The images open as tabs beside the pages (their ids come from the same counter).
+    images: view_image::Images,
+    /// What the pane shows. Kept in memory for the conversation, never saved.
+    mode: ViewMode,
+    /// The mode no longer waits for the first look at what is open (see `settle`).
+    settled: bool,
     selected: Option<PreviewId>,
     /// The one live page of the window, drawn by a card of the conversation. Its preview is in
     /// `previews` too (one reads, opens, shows and fails the same way) but is no tab of the pane.
@@ -222,6 +235,9 @@ impl BrowserFeature {
             decoders: Decoders::default(),
             queue: VecDeque::new(),
             previews: Vec::new(),
+            images: view_image::Images::default(),
+            mode: ViewMode::Preview,
+            settled: false,
             selected: None,
             inline: None,
             next_epoch: 0,
@@ -383,24 +399,55 @@ impl BrowserFeature {
     }
 
     fn select_default(&mut self) {
-        if self
-            .selected
-            .is_none_or(|id| self.index(id).is_none() || self.is_inline(id))
-        {
+        let kept = |id: PreviewId| {
+            self.images.contains(id) || (self.index(id).is_some() && !self.is_inline(id))
+        };
+        if !self.selected.is_some_and(kept) {
             self.selected = self
                 .previews
                 .iter()
-                .find(|p| !self.is_inline(p.id))
-                .map(|p| p.id);
+                .filter(|p| !self.is_inline(p.id))
+                .map(|p| p.id)
+                .chain(self.images.tabs.iter().map(|tab| tab.id))
+                .min();
         }
     }
 
-    /// The artifacts that came through `open_preview` become previews.
+    /// An image to open as a tab of the pane (the card's or the Artifacts pane's "Open in
+    /// View"); the next render makes it one.
+    pub(in crate::core_client) fn open_image(&mut self, open: OpenArtifact) {
+        self.images.request(open);
+    }
+
+    /// The first look at what is open decides what the pane shows (a conversation where an
+    /// agent works in a browser starts at Agent browser, any other at Preview). It is made
+    /// once the list of agent pages is known, unless an artifact was opened first.
+    fn settle(&mut self) {
+        if self.settled {
+            return;
+        }
+        if !self.images.tabs.is_empty() || self.previews.iter().any(|p| !self.is_inline(p.id)) {
+            self.mode = ViewMode::Preview;
+            self.settled = true;
+        } else if let Some(agent_pages) = self.observation.agent_pages() {
+            self.mode = if agent_pages {
+                ViewMode::AgentBrowser
+            } else {
+                ViewMode::Preview
+            };
+            self.settled = true;
+        }
+    }
+
+    /// The artifacts that came through `open_preview` and `open_image` become tabs.
     fn accept_queue(&mut self, ctx: &mut FeatureContext<'_>) {
         // An Open, whichever way it came, ends the live page of the conversation before the
         // places are counted: the card shows its still picture again and the pane takes over.
-        if !self.queue.is_empty() {
+        // The pane then shows what was opened.
+        if !self.queue.is_empty() || self.images.has_requests() {
             self.close_inline(ctx);
+            self.mode = ViewMode::Preview;
+            self.settled = true;
         }
         while let Some(artifact) = self.queue.pop_front() {
             if let Some(existing) = self.previews.iter().find(|p| p.artifact == artifact) {
@@ -422,10 +469,17 @@ impl BrowserFeature {
                 .push(Preview::new(self.next_preview, artifact));
             self.selected = Some(self.next_preview);
         }
+        self.images
+            .accept(&mut self.next_preview, &mut self.selected, &mut self.notice);
         self.sync_foreground();
     }
 
     fn remove_preview(&mut self, id: PreviewId, ctx: &mut FeatureContext<'_>) {
+        if self.images.contains(id) {
+            self.images.close(id);
+            self.select_default();
+            return;
+        }
         if let Some(reading) = self.reading.filter(|r| r.target == ReadTarget::Preview(id)) {
             ctx.cancel_html(reading.scope);
             self.reading = None;
@@ -464,6 +518,10 @@ impl BrowserFeature {
         match request {
             UiRequest::Close(id) => self.remove_preview(id, ctx),
             UiRequest::Reopen(id) => {
+                if self.images.reopen(id) {
+                    self.selected = Some(id);
+                    return;
+                }
                 let Some(idx) = self.index(id) else { return };
                 let p = &mut self.previews[idx];
                 if matches!(p.phase, Phase::Lost(_) | Phase::Unavailable(_)) {
@@ -759,7 +817,7 @@ impl Feature for BrowserFeature {
     }
 
     fn title(&self) -> &'static str {
-        "Browser"
+        "View"
     }
 
     fn availability(&self) -> Availability {
@@ -770,6 +828,7 @@ impl Feature for BrowserFeature {
 
     fn reset(&mut self) {
         self.observation.reset();
+        self.images.reset();
         self.online = true;
         // An open that was asked for and not yet taken belongs to the session it was asked in
         // (a card's Open, an artifact's preview): a new snapshot does not carry it over. A
@@ -799,6 +858,8 @@ impl Feature for BrowserFeature {
     fn data(&mut self, tag: u64, notice: DataNotice) {
         if observation::owns_tag(tag) {
             self.observation.data(tag, notice);
+        } else {
+            self.images.notice(tag, &notice);
         }
     }
 
@@ -864,6 +925,7 @@ impl Feature for BrowserFeature {
 
     fn disconnected(&mut self) {
         self.observation.disconnected();
+        self.images.disconnected();
         self.queue.clear();
         self.external.overtaken();
         self.online = false;
@@ -887,6 +949,9 @@ impl Feature for BrowserFeature {
         target: workbench_protocol::namespaces::browser::observation::ObservationTarget,
     ) {
         self.observation.observe_run(target);
+        // A run asked for from a View is shown, not left behind the other mode.
+        self.mode = ViewMode::AgentBrowser;
+        self.settled = true;
     }
 
     fn selection_changed(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -907,14 +972,35 @@ impl Feature for BrowserFeature {
         self.reset_snapshots();
         ctx.cache().card_snapshots.clear();
         self.previews.clear();
+        self.images.clear();
         self.inline = None;
         self.selected = None;
+        // The next conversation decides again what the pane shows first.
+        self.mode = ViewMode::Preview;
+        self.settled = false;
         self.sync_scope();
         self.observation.selection_changed(ctx);
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
-        self.observation.maintain(ctx, visibility);
+        // The agents' observation is watched only while it is what the pane shows. Behind
+        // Preview it stays hidden (its stream is released, unless the Subagents tab still
+        // watches the run), and a shown Preview asks only for the list of runs, which is what
+        // the dot of Agent browser says.
+        let observed = match self.mode {
+            ViewMode::AgentBrowser => visibility,
+            ViewMode::Preview => {
+                if visibility.is_visible() {
+                    self.observation.band_discover();
+                }
+                Visibility {
+                    expanded: false,
+                    ..visibility
+                }
+            }
+        };
+        self.observation.maintain(ctx, observed);
+        self.images.flush(ctx);
         if visibility.is_visible() {
             // `render` follows and does the work with the texture context.
             return;
@@ -935,13 +1021,29 @@ impl Feature for BrowserFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        self.observation.render(ui, ctx);
         let egui_ctx = ui.ctx().clone();
         self.accept_queue(ctx);
+        self.settle();
+        let agent_open = self.observation.agent_pages() == Some(true);
+        if let Some(mode) = mode::mode_row(ui, self.mode, agent_open) {
+            self.mode = mode;
+            self.settled = true;
+        }
         self.poll();
         self.ingest(&egui_ctx);
-        self.draw(ui);
+        match self.mode {
+            ViewMode::AgentBrowser => {
+                self.observation.render(ui, ctx);
+                // No page is on screen: each is told it is hidden, which stops its frames.
+                for p in &mut self.previews {
+                    p.visible = false;
+                }
+            }
+            ViewMode::Preview => self.draw(ui),
+        }
+        self.images.pump(ctx, &egui_ctx, self.online);
         self.drive(ctx);
+        self.images.flush(ctx);
         if let Some(at) = self.wake {
             egui_ctx.request_repaint_after(at.saturating_duration_since(self.clock.now()));
         }
@@ -972,5 +1074,24 @@ impl BrowserFeature {
             Local::Running(local) => Some(local),
             _ => None,
         }
+    }
+
+    /// Waits for the decode of an image tab on its own thread (never on a clock) and shows it.
+    pub(in crate::core_client) fn finish_image_decode(&mut self, ctx: &egui::Context) {
+        if self.images.decoding() {
+            self.images.finish_decode(ctx);
+        }
+    }
+
+    /// The height the first page was last asked to be.
+    pub(in crate::core_client) fn wanted_page_height(&self) -> Option<u32> {
+        self.previews
+            .first()
+            .and_then(|p| p.want_viewport)
+            .map(|v| v.height)
+    }
+
+    pub(in crate::core_client) fn shows_agent_browser(&self) -> bool {
+        self.mode == ViewMode::AgentBrowser
     }
 }

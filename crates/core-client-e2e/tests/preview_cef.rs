@@ -85,14 +85,21 @@ async fn core_renderer(peer: &data_peer::Peer) -> RendererStatus {
     }
 }
 
+/// Opens the artifact in View by the card's own button, and waits until its picture is on screen
+/// (the card's live page, if it runs, ends first).
+async fn open_from_the_card(window: &mut Window) {
+    click_exact(window, "Open page.html in View");
+    picture_on_screen(window).await;
+}
+
 /// Opens the artifact from the conversation by clicks and waits until its picture is on screen.
 async fn open_from_the_conversation(window: &mut Window) {
     open_in_the_pane(window).await;
     picture_on_screen(window).await;
 }
 
-/// Opens the artifact in the Browser pane from the conversation by clicks (the Artifacts view's
-/// "Open preview": a card no longer has an entrance to the pane), and does not wait for what the
+/// Opens the artifact in the View pane from the conversation by clicks (the Artifacts view's
+/// "Open in View"; the card's own button is `open_from_the_card`), and does not wait for what the
 /// pane shows.
 async fn open_in_the_pane(window: &mut Window) {
     // From the conversation: its "Artifacts" header button brings the artifacts tab
@@ -130,9 +137,9 @@ async fn open_in_the_pane(window: &mut Window) {
         titles(window) > before,
         "the click on the artifact row was not taken"
     );
-    window.until(|w| shows_exact(w, "Open preview")).await;
+    window.until(|w| shows_exact(w, "Open in View")).await;
     window.until(|w| shows(w, "<!doctype html>")).await;
-    click_exact(window, "Open preview");
+    click_exact(window, "Open in View");
 }
 
 /// Waits until the preview's picture is on screen; a preview that failed is reported, not waited for.
@@ -174,7 +181,7 @@ async fn a_conversation_reaches_the_artifact_its_preview_and_its_inspection_afte
     let watcher = data_peer::Peer::connect(&env.socket, "watcher").await;
 
     open_from_the_conversation(&mut window).await;
-    window.until(|w| !shows(w, "No preview is open")).await;
+    window.until(|w| !shows(w, "Nothing is open")).await;
 
     // Its inspection result, notices and capture, from the page that runs in the window's
     // own helper.
@@ -445,7 +452,7 @@ async fn drive(window: &mut Window) {
 async fn close_the_preview(window: &mut Window, title: &str) {
     click(window, &format!("Close {title}"));
     window
-        .until(|w| w.pictures_shown() == 0 && shows(w, "No preview is open"))
+        .until(|w| w.pictures_shown() == 0 && shows(w, "Nothing is open"))
         .await;
 }
 
@@ -502,16 +509,16 @@ async fn a_window_process() {
     );
     match mode.as_str() {
         // Both entries, one after the other: the card's page run in place (the pane stays behind),
-        // then the Artifacts view's pane with everything a user does.
+        // then the card's Open in View, whose pane has everything a user does.
         "entries" => {
             run_the_card_in_place(&mut window).await;
             say("card done");
             window.harness.set_size(egui::vec2(1100.0, 1500.0));
             window.harness.run_steps(4);
-            open_from_the_conversation(&mut window).await;
+            open_from_the_card(&mut window).await;
             drive(&mut window).await;
             close_the_preview(&mut window, "artifact-").await;
-            say("artifacts done");
+            say("view done");
         }
         // A preview that runs until its stdin closes, and does what the test tells it on stdin:
         // `resize W` resizes the window and says (`resized`) when the page has reported another
@@ -561,7 +568,7 @@ async fn a_window_process() {
                 ));
             }
         }
-        // The card gets its picture with no Open; a later Open preview of the Artifacts view runs the page
+        // The card gets its picture with no Open; a later Open in View of the Artifacts view runs the page
         // in the pane.
         // A card that is given up never gets a picture: that is said, not waited out.
         "card" => {
@@ -1009,8 +1016,8 @@ fn the_tap_recognizes_every_request_for_the_cores_renderer_and_the_old_preview()
 //        the isolation probes of the offline renderer (the network, a file, the clipboard, a
 //        popup, WebRTC, a navigation)
 // When: a window process started as the product starts it (its helper bound with
-//       `bind_installed("gui")`) runs it in place from the conversation's card and, after Stop, opens
-//       it in the pane from the Artifacts view, and with the pane does what a user does (the
+//       `bind_installed("gui")`) runs it in place from the conversation's card and then opens
+//       it in the View pane from the card's Open in View, and with the pane does what a user does (the
 //       page runs, click, paste, type, copy, resize, Notices, Capture, Inspect, close)
 // Then: it all works, every probe was refused (the page, the Notices and the loopback listener
 //       agree), and every connection of the window to the core, read to its end, sent no
@@ -1038,7 +1045,7 @@ async fn both_open_entries_run_the_page_in_the_windows_own_helper_without_the_co
 
     let mut window = GuiProcess::start(&env, &tap, &copy, "entries", &dir.path().join("cfg"), &[]);
     window.until_line("card done").await;
-    window.until_line("artifacts done").await;
+    window.until_line("view done").await;
     window.until_line("done").await;
     window.finish().await;
     tap.settled().await;
@@ -1255,7 +1262,7 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
 }
 
 // Given: a conversation whose card presents a page, in a window with the product's renderer
-// When: the card is in view, and later the Artifacts view's Open preview is pressed
+// When: the card is in view, and later the Artifacts view's Open in View is pressed
 // Then: the card gets its picture before any Open, from the window's own helper, with one
 //       read of the page through the core; drawing again asks for nothing more; after the
 //       capture no preview exists (no pane, no stream) and the core's renderer never started;

@@ -1186,6 +1186,20 @@ impl Drop for CoreClientApp {
     }
 }
 
+/// A page or an image opened in the View pane, from a card or from the Artifacts pane. The
+/// words of why not when the core offers no View.
+fn open_in_view(shared: &mut Shared, open: transcript::artifacts::OpenArtifact) {
+    if shared.features.is_shown(
+        features::FeatureId::Browser,
+        shared.connected,
+        &shared.capabilities,
+    ) {
+        shared.features.open_in_view(open);
+    } else {
+        shared.status = "This core does not offer previews, so it cannot be opened in View".into();
+    }
+}
+
 /// Hands a page to the default app (the build of a browser tab has none: nothing happens).
 fn open_in_default_app(
     shared: &mut Shared,
@@ -1371,6 +1385,9 @@ fn apply_frame(
             shared.status =
                 "This core does not offer previews, so the preview cannot be opened".into();
         }
+    }
+    for open in frame.images {
+        open_in_view(shared, open);
     }
     for action in frame.actions {
         enqueue(tx, shared, Action::Feature(action));
@@ -2428,6 +2445,7 @@ impl CoreClientScreen {
                     | shell::Effect::PullRequest(_)
                     | shell::Effect::PullRequestChip(_)
                     | shell::Effect::OpenArtifact(_)
+                    | shell::Effect::OpenInView(_)
                     | shell::Effect::OpenInDefaultApp(_)
                     | shell::Effect::CoreLifecycle
                     | shell::Effect::Settings(_)
@@ -3005,6 +3023,7 @@ fn apply_effect(
                 }
             }
             shell::Effect::OpenArtifact(open) => shared.features.open_card_artifact(open),
+            shell::Effect::OpenInView(open) => open_in_view(shared, open),
             // Taken before this, where the window's context is at hand.
             shell::Effect::OpenInDefaultApp(_) => {}
             shell::Effect::PullRequestChip(action) => {
@@ -3220,6 +3239,7 @@ mod navigation_tests {
             data: Vec::new(),
             html: Vec::new(),
             previews: Vec::new(),
+            images: Vec::new(),
             observations: Vec::new(),
             lanes: Vec::new(),
             pull_requests: Vec::new(),

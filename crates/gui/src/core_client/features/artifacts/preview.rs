@@ -211,11 +211,20 @@ impl ArtifactsFeature {
 
 /// `picture` as it is, or reduced to fit [`MAX_WIDTH`]×[`MAX_HEIGHT`] with its proportions kept.
 pub(super) fn reduce(picture: ColorImage) -> ColorImage {
+    reduce_within(picture, MAX_WIDTH, MAX_HEIGHT)
+}
+
+/// `picture` as it is, or reduced to fit `max_width`×`max_height`, proportions kept.
+pub(in crate::core_client::features) fn reduce_within(
+    picture: ColorImage,
+    max_width: usize,
+    max_height: usize,
+) -> ColorImage {
     let [width, height] = picture.resolution();
-    if width <= MAX_WIDTH && height <= MAX_HEIGHT {
+    if width <= max_width && height <= max_height {
         return picture;
     }
-    let scale = (MAX_WIDTH as f64 / width as f64).min(MAX_HEIGHT as f64 / height as f64);
+    let scale = (max_width as f64 / width as f64).min(max_height as f64 / height as f64);
     let to_width = ((width as f64 * scale).round() as u32).max(1);
     let to_height = ((height as f64 * scale).round() as u32).max(1);
     // The pixels are premultiplied, and so is what is averaged here: reducing them as straight

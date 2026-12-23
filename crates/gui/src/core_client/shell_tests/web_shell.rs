@@ -180,7 +180,7 @@ fn the_web_dock_starts_without_the_panes_the_web_does_not_offer() {
     );
     let harness = &screen.harness;
     harness.get_by_label("Inbox tab");
-    for gone in ["Terminal tab", "Diff tab", "Browser tab", "Problems tab"] {
+    for gone in ["Terminal tab", "Diff tab", "View tab", "Problems tab"] {
         assert!(harness.query_by_label(gone).is_none(), "{gone}");
     }
     // The desktop keeps its own dock.
@@ -351,7 +351,7 @@ fn the_menus_list_only_what_the_web_offers() {
             "Problems",
             "Evaluations",
             "MCP servers",
-            "Browser",
+            "View",
             "Maintenance",
         ],
     );
@@ -362,7 +362,7 @@ fn the_menus_list_only_what_the_web_offers() {
         "Problems",
         "Evaluations",
         "MCP servers",
-        "Browser",
+        "View",
     ] {
         assert!(
             !panels.contains(&gone.to_owned()),

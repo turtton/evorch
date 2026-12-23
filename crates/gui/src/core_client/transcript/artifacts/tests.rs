@@ -2066,3 +2066,276 @@ fn the_view_keeps_its_rows_in_place_when_a_picture_arrives_or_goes() {
         "{title} moved from {was} to {gone}"
     );
 }
+
+// ---- the split button of a card whose conversation is shown in the View pane ------------
+
+/// A conversation `thread` (the card's) drawn with the View pane offered (`inline` set), or
+/// as a Run tab draws it when `view` is false.
+fn view_harness(
+    rows: Vec<CommittedMessage>,
+    threads: &[(&str, &str)],
+    view: bool,
+) -> Harness<'static, State> {
+    let state = State {
+        cache: cache(rows, threads),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(900.0, 700.0))
+        .build_ui_state(
+            move |ui, state: &mut State| {
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: view.then_some(InlineHost {
+                            live: None,
+                            can_run: true,
+                        }),
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        )
+}
+
+/// The effects a press made, apart from the cards' own requests for pictures.
+fn asked(state: &mut State) -> Vec<Effect> {
+    std::mem::take(&mut state.effects)
+        .into_iter()
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::SnapshotCandidate(_) | Effect::ImageCandidate(_)
+            )
+        })
+        .collect()
+}
+
+fn image_and_page() -> Vec<CommittedMessage> {
+    vec![card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([
+            artifact(1, "Shot", "image/png", None),
+            artifact(2, "Report", "text/html", None),
+        ]),
+    )]
+}
+
+// Given: a card of the conversation shown in the window, an image and a page on it
+// Then: each row has the split button, named after its artifact, with its caret
+#[test]
+fn an_image_and_a_page_of_the_shown_conversation_have_the_split_button() {
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+    harness.run_steps(3);
+    for title in ["Shot", "Report"] {
+        harness.get_by_label(&format!("Open {title} in View"));
+        harness.get_by_label(&format!("More ways to open {title}"));
+    }
+    assert!(harness.query_by_label("Open Shot").is_none());
+}
+
+// Given: the split button of an image
+// When: its main part is pressed; then the caret is opened
+// Then: the main part opens the image in View and nothing else; the menu holds View and
+//       Artifacts (no default app), and Artifacts makes the Artifacts request alone
+#[test]
+fn the_split_button_of_an_image_opens_in_view_or_in_artifacts() {
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+    harness.run_steps(3);
+    asked(harness.state_mut());
+    harness.get_by_label("Open Shot in View").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(effects.as_slice(), [Effect::OpenInView(open)] if open.reference == reference(1)),
+        "{} effects",
+        effects.len()
+    );
+
+    harness.get_by_label("More ways to open Shot").click();
+    harness.run_steps(3);
+    harness.get_by_label("Open in View");
+    assert!(harness.query_by_label("Open Shot in default app").is_none());
+    harness.get_by_label("Open in Artifacts").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(effects.as_slice(), [Effect::OpenArtifact(open)] if open.reference == reference(1)),
+        "{} effects",
+        effects.len()
+    );
+}
+
+// Given: the split button of a page
+// When: the caret is opened
+// Then: the menu holds View and the default app, and the default app makes its request alone
+#[test]
+fn the_menu_of_a_page_has_view_and_the_default_app() {
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+    harness.run_steps(3);
+    asked(harness.state_mut());
+    harness.get_by_label("More ways to open Report").click();
+    harness.run_steps(3);
+    harness.get_by_label("Open in View");
+    assert!(harness.query_by_label("Open in Artifacts").is_none());
+    harness.get_by_label("Open Report in default app").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(effects.as_slice(), [Effect::OpenInDefaultApp(open)] if open.reference == reference(2)),
+        "{} effects",
+        effects.len()
+    );
+
+    harness.get_by_label("Open Report in View").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(effects.as_slice(), [Effect::OpenInView(open)] if open.is_page()),
+        "{} effects",
+        effects.len()
+    );
+}
+
+// Given: the row of an image and of a page
+// When: the row is right-clicked
+// Then: its menu has Open in View
+#[test]
+fn the_menu_of_a_row_has_open_in_view() {
+    for title in ["Shot", "Report"] {
+        let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+        harness.run_steps(3);
+        asked(harness.state_mut());
+        harness.get_by_label(title).click_secondary();
+        harness.run_steps(3);
+        harness.get_by_label("Open in View").click();
+        harness.run_steps(2);
+        let effects = asked(harness.state_mut());
+        assert!(
+            matches!(effects.as_slice(), [Effect::OpenInView(open)] if open.title == title),
+            "{title}: {} effects",
+            effects.len()
+        );
+    }
+}
+
+// Given: a card the conversation only inherits, a card of a conversation whose project is not
+//        known, and a card drawn where no View is offered (a Run tab)
+// Then: none has the split button; an image keeps its Open (off without the project)
+#[test]
+fn no_split_button_where_the_view_is_not_the_conversations() {
+    let inherited = vec![card(
+        "r",
+        1,
+        "parent",
+        serde_json::json!([
+            artifact(1, "Shot", "image/png", None),
+            artifact(2, "Report", "text/html", None),
+        ]),
+    )];
+    let mut harness = view_harness(inherited, &[("thr", "p-1"), ("parent", "p-1")], true);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Open Shot in View").is_none());
+    assert!(harness.query_by_label("Open Report in View").is_none());
+    harness.get_by_label("Open Shot");
+
+    let mut harness = view_harness(image_and_page(), &[("other", "p-2")], true);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Open Shot in View").is_none());
+    harness.get_by_label("Open Shot");
+
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], false);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Open Shot in View").is_none());
+    assert!(harness.query_by_label("Open Report in View").is_none());
+    harness.get_by_label("Open Shot");
+}
+
+// Given: a picture shown on a card that has the split button
+// When: the picture is pressed
+// Then: the image opens in View, as the main part does
+#[test]
+fn pressing_the_picture_opens_the_image_in_view() {
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+    let board = harness.state().cache.card_snapshots.handle();
+    assert!(board.ready(
+        &reference(1),
+        egui::ColorImage::filled([64, 48], egui::Color32::RED),
+        &[]
+    ));
+    harness.run_steps(3);
+    asked(harness.state_mut());
+    harness.get_by_label("Preview of Shot").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(effects.as_slice(), [Effect::OpenInView(open)] if open.reference == reference(1)),
+        "{} effects",
+        effects.len()
+    );
+}
+
+// Given: a narrow conversation (320 wide)
+// Then: the split button stays in one piece: the caret is on the main part's line
+#[test]
+fn the_split_button_is_not_cut_in_two_in_a_narrow_view() {
+    let state = State {
+        cache: cache(image_and_page(), &[("thr", "p-1")]),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(320.0, 700.0))
+        .build_ui_state(
+            |ui, state: &mut State| {
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: Some(InlineHost {
+                            live: None,
+                            can_run: true,
+                        }),
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        );
+    harness.run_steps(3);
+    for title in ["Shot", "Report"] {
+        let main = harness
+            .get_by_label(&format!("Open {title} in View"))
+            .rect();
+        let caret = harness
+            .get_by_label(&format!("More ways to open {title}"))
+            .rect();
+        assert!((main.center().y - caret.center().y).abs() < 1.0, "{title}");
+        assert!(caret.left() >= main.right() - 1.0, "{title}");
+    }
+}

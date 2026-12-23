@@ -663,6 +663,12 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 mod external_tests;
 
 #[cfg(target_os = "linux")]
+mod image_tests;
+
+#[cfg(target_os = "linux")]
+mod mode_tests;
+
+#[cfg(target_os = "linux")]
 mod inline_tests;
 
 #[cfg(target_os = "linux")]
@@ -1896,4 +1902,6 @@ mod flow {
         assert_eq!(comp.snapshot_reads(), 17);
         assert_eq!(comp.board().pictures(), 16);
     }
+
+    mod results_tests;
 }

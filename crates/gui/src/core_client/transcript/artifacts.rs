@@ -1,12 +1,16 @@
 //! The card a conversation shows where its owner presented artifacts: the presentation's
-//! title and caption, and for each artifact its title, caption and type. An image has an Open
-//! button and a preview of itself (pressing the preview opens it the same way); a page has no
-//! button, and is opened from the menu of its row (right click) and from its enlarged view, in
-//! the system's default app.
+//! title and caption, and for each artifact its title, caption and type. A page or an image of
+//! the conversation shown in the window has a split button: "Open in View", and a ▾ with the
+//! other way (the system's default app for a page, the Artifacts pane for an image); an image
+//! has a preview of itself too (pressing it opens it in View). Where there is no View (another
+//! conversation's card, the browser build) an image keeps its Open button and a page has none:
+//! it is opened from the menu of its row (right click) and from its enlarged view, in the
+//! system's default app.
 //! Nothing is read to draw it, and nothing but a reference leaves it: a card in view only says
-//! that its image is wanted (the artifacts feature reads and verifies it), Open asks the shell,
-//! which hands an image to the artifacts feature, and "Open in default app" asks the shell to
-//! hand the verified page to the system (the browser feature reads and verifies it).
+//! that its image is wanted (the artifacts feature reads and verifies it), Open in View and Open
+//! ask the shell, which hands the artifact to the View pane or to the artifacts feature, and
+//! "Open in default app" asks the shell to hand the verified page to the system (the browser
+//! feature reads and verifies it).
 use std::hash::{Hash, Hasher};
 
 use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
@@ -23,10 +27,11 @@ use super::Effect;
 use super::cards::Env;
 use crate::core_client::cache::Cache;
 use crate::core_client::card_snapshots::CardView;
-use crate::core_client::features::browser::page_size_for;
+use crate::core_client::features::{FeatureId, browser::page_size_for};
 use crate::core_client::inline_live::{
     CardKey, Declared, InlineHost, InlineSignal, InlineView, PageSurface, Stage, focus_page,
 };
+use crate::core_client::shell::feature_icon;
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
@@ -193,13 +198,59 @@ pub(super) fn card(
                                 && is_html
                                 && message.thread == *shown_in
                         });
-                        let entry = ui
-                            .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
-                                row(ui, item, project.is_some(), is_live, expand.is_some())
+                        // A page or an image of this conversation opens in the View pane,
+                        // which only the conversation shown in the pane's window has: no
+                        // other card, no browser tab.
+                        let view = request.as_ref().filter(|_| {
+                            cfg!(not(target_arch = "wasm32"))
+                                && (is_html || MediaType::from_mime(&item.media_type).is_some())
+                                && message.thread == *shown_in
+                                && inline.is_some()
+                                && !crate::core_client::web_shell::is_web(ui.ctx())
+                        });
+                        let alternate = view.map(|_| {
+                            if is_html {
+                                Alternate::DefaultApp
+                            } else {
+                                Alternate::Artifacts
+                            }
+                        });
+                        let entry =
+                            ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                                row(
+                                    ui,
+                                    item,
+                                    project.is_some(),
+                                    is_live,
+                                    expand.is_some(),
+                                    alternate,
+                                )
                             });
                         let pressed = entry.inner;
-                        if expand.is_some() || default_app.is_some() {
+                        if expand.is_some() || default_app.is_some() || view.is_some() {
                             entry.response.context_menu(|ui| {
+                                if let Some(request) = view {
+                                    let button = ui.button(icons::with_icon(
+                                        feature_icon(FeatureId::Browser),
+                                        VIEW_LABEL,
+                                    ));
+                                    accessible(&button, VIEW_LABEL);
+                                    if button.clicked() {
+                                        env.effects.push(Effect::OpenInView(request.clone()));
+                                        ui.close();
+                                    }
+                                    if alternate == Some(Alternate::Artifacts) {
+                                        let button = ui.button(icons::with_icon(
+                                            icons::PACKAGE,
+                                            ARTIFACTS_LABEL,
+                                        ));
+                                        accessible(&button, ARTIFACTS_LABEL);
+                                        if button.clicked() {
+                                            env.effects.push(Effect::OpenArtifact(request.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                }
                                 if let Some(request) = expand {
                                     let button =
                                         ui.button(icons::with_icon(icons::CORNERS_OUT, "Expand"));
@@ -238,6 +289,19 @@ pub(super) fn card(
                                 viewport: enlarged::page_size(ui.ctx()),
                             }));
                         }
+                        if let Some(request) = view {
+                            if pressed.view {
+                                env.effects.push(Effect::OpenInView(request.clone()));
+                            }
+                            if pressed.alternate {
+                                env.effects.push(match alternate {
+                                    Some(Alternate::DefaultApp) => {
+                                        Effect::OpenInDefaultApp(request.clone())
+                                    }
+                                    _ => Effect::OpenArtifact(request.clone()),
+                                });
+                            }
+                        }
                         if pressed.open {
                             match request.clone() {
                                 Some(request) => env.effects.push(Effect::OpenArtifact(request)),
@@ -263,7 +327,11 @@ pub(super) fn card(
                             .filter(|_| MediaType::from_mime(&item.media_type).is_some())
                             && image_preview(ui, env, request, &item.title)
                         {
-                            env.effects.push(Effect::OpenArtifact(request.clone()));
+                            env.effects.push(if view.is_some() {
+                                Effect::OpenInView(request.clone())
+                            } else {
+                                Effect::OpenArtifact(request.clone())
+                            });
                         }
                     });
                 }
@@ -674,24 +742,42 @@ fn unavailable_action(request: &OpenArtifact) -> Effect {
     Effect::OpenInDefaultApp(request.clone())
 }
 
+const VIEW_LABEL: &str = "Open in View";
+const ARTIFACTS_LABEL: &str = "Open in Artifacts";
+
+/// What the menu of a row's split button offers besides View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alternate {
+    /// A page: the system's program for HTML.
+    DefaultApp,
+    /// An image: the Artifacts pane.
+    Artifacts,
+}
+
 /// What was pressed in the row of one artifact.
 #[derive(Default)]
 struct RowPressed {
     open: bool,
+    /// "Open in View", the split button's main part.
+    view: bool,
+    /// The other entry of the split button's menu.
+    alternate: bool,
     /// "Stop live page", on the card that is the live page.
     stop: bool,
     expand: bool,
 }
 
-/// One artifact's row: its Open, its Expand where the card can be enlarged, and (on the card
-/// that is the live page) its Stop. Stop and Expand are in the header, outside the page's own
-/// input area, so pressing them never reaches the page.
+/// One artifact's row: its Open in View with the menu beside it where the artifact can be
+/// opened there, else (an image) its Open; its Expand where the card can be enlarged, and (on
+/// the card that is the live page) its Stop. Stop and Expand are in the header, outside the
+/// page's own input area, so pressing them never reaches the page.
 fn row(
     ui: &mut Ui,
     item: &PresentedArtifactView,
     can_open: bool,
     live: bool,
     can_expand: bool,
+    view: Option<Alternate>,
 ) -> RowPressed {
     let mut pressed = RowPressed::default();
     compact_controls(ui, (ITEM_PADDING_X, FONT_SMALL), |ui| {
@@ -717,9 +803,12 @@ fn row(
                 pressed.expand =
                     labeled(ui.add(ghost(RichText::new(icons::CORNERS_OUT))), &name).clicked();
             }
-            // A page has no button here: it is opened from the menu of the row and from the
-            // enlarged view, in the system's default app.
-            if item.media_type != HTML {
+            // Where there is no View (another conversation's card, the browser build) a page
+            // has no button here: it is opened from the menu of the row and from the enlarged
+            // view, in the system's default app.
+            if let Some(alternate) = view {
+                (pressed.view, pressed.alternate) = open_split(ui, &item.title, alternate);
+            } else if item.media_type != HTML {
                 let button = ui.add_enabled(
                     can_open,
                     ghost(RichText::new(icons::with_icon(
@@ -741,6 +830,59 @@ fn row(
         ui.add(Label::new(muted(caption).size(FONT_SMALL)).wrap());
     }
     pressed
+}
+
+/// The split button: "Open in View" and, joined to it by a thin line, a ▾ that opens the menu
+/// of the other way (the system's program for a page, the Artifacts pane for an image).
+/// Returns what was pressed: View, the other entry.
+fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
+    let (mut view, mut other) = (false, false);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let main = ui.add(ghost(RichText::new(icons::with_icon(
+            feature_icon(FeatureId::Browser),
+            VIEW_LABEL,
+        ))));
+        accessible(&main, &format!("Open {title} in View"));
+        view = main.clicked();
+        let (line, _) = ui.allocate_exact_size(
+            vec2(1.0, ui.spacing().interact_size.y.min(CONTROL_COMPACT)),
+            Sense::hover(),
+        );
+        ui.painter().rect_filled(line, 0.0, palette().BORDER);
+        let caret = labeled(
+            ui.add(ghost(RichText::new(icons::CARET_DOWN))),
+            &format!("More ways to open {title}"),
+        );
+        egui::Popup::menu(&caret).show(|ui| {
+            let button = ui.button(icons::with_icon(
+                feature_icon(FeatureId::Browser),
+                VIEW_LABEL,
+            ));
+            accessible(&button, VIEW_LABEL);
+            if button.clicked() {
+                view = true;
+                ui.close();
+            }
+            let (icon, label, name) = match alternate {
+                Alternate::DefaultApp => (
+                    icons::ARROW_SQUARE_OUT,
+                    enlarged::OPEN_LABEL,
+                    format!("Open {title} in default app"),
+                ),
+                Alternate::Artifacts => {
+                    (icons::PACKAGE, ARTIFACTS_LABEL, ARTIFACTS_LABEL.to_owned())
+                }
+            };
+            let button = ui.button(icons::with_icon(icon, label));
+            accessible(&button, &name);
+            if button.clicked() {
+                other = true;
+                ui.close();
+            }
+        });
+    });
+    (view, other)
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ fn is_open(screen: &Screen, tab: CoreTab) -> bool {
 }
 
 // Given: the default layout
-// When: the right-hand bottom leaf is read, and the Browser tab is focused
+// When: the right-hand bottom leaf is read, and the View tab is focused
 // Then: Artifacts, Pull requests and Browser are there in that order with Artifacts in front,
 //       the conversation's leaf holds the Conversation alone, and Browser comes to the front
 //       of the right-hand leaf, not the conversation's
@@ -57,7 +57,7 @@ fn background_tabs_are_forty_wide_eight_apart_and_have_no_close_button() {
     let rect = |name: &str| screen.harness.get_by_label(name).rect();
     for (leaf, names) in [
         ("top", ["Shell jobs tab", "Working note tab"]),
-        ("bottom", ["Pull requests tab", "Browser tab"]),
+        ("bottom", ["Pull requests tab", "View tab"]),
     ] {
         let [first, second] = names.map(rect);
         for (name, rect) in names.iter().zip([first, second]) {
@@ -94,7 +94,7 @@ fn background_tabs_are_forty_wide_eight_apart_and_have_no_close_button() {
 fn the_menu_of_a_compact_tab_closes_it_without_changing_the_front() {
     let mut screen = default_screen();
     for (name, tab, leaf_front) in [
-        ("Browser tab", BROWSER, ARTIFACTS),
+        ("View tab", BROWSER, ARTIFACTS),
         ("Working note tab", CoreTab::WorkingNote, EXECUTION),
     ] {
         screen.harness.get_by_label(name).click_secondary();
@@ -125,7 +125,7 @@ fn shift_click_closes_a_tab_without_bringing_it_forward_or_dragging_it() {
     let mut screen = default_screen();
     let focused = screen.harness.state().dock.focused_leaf();
     for (name, tab, front) in [
-        ("Browser tab", BROWSER, ARTIFACTS),
+        ("View tab", BROWSER, ARTIFACTS),
         ("Working note tab", CoreTab::WorkingNote, EXECUTION),
         // Not compact: its × is the dock's own and Shift+click closes it as well.
         ("Diff tab", CoreTab::Diff, CoreTab::Notifications),
@@ -154,14 +154,14 @@ fn shift_click_closes_a_tab_without_bringing_it_forward_or_dragging_it() {
 #[test]
 fn a_plain_click_still_brings_a_tab_forward_and_shift_click_closes_the_front_one() {
     let mut screen = default_screen();
-    screen.harness.get_by_label("Browser tab").click();
+    screen.harness.get_by_label("View tab").click();
     screen.harness.run_steps(3);
     assert_eq!(screen.front_of_leaf(BROWSER), BROWSER);
     assert!(is_open(&screen, PULL_REQUESTS));
 
     screen
         .harness
-        .get_by_label("Browser tab")
+        .get_by_label("View tab")
         .click_modifiers(egui::Modifiers::SHIFT);
     screen.harness.run_steps(3);
     assert!(!is_open(&screen, BROWSER));

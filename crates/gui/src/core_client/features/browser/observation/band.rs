@@ -74,12 +74,19 @@ impl ObservationFeature {
     /// The Subagents tab is on screen with panes: the list of runs is kept and read again on
     /// its period, and a frame already bound is taken in. Nothing is subscribed by this.
     pub fn band_begin(&mut self, ctx: &mut FeatureContext<'_>, egui_ctx: &egui::Context) {
-        self.band.discover = true;
+        self.band_discover();
         self.lead = ctx.selection().thread.clone();
         self.ingest(ctx, egui_ctx);
         if let Some(wait) = self.relist_in(self.clock.now()) {
             egui_ctx.request_repaint_after(wait);
         }
+    }
+
+    /// The list of runs is kept and read again on its period at the next `maintain`, with no
+    /// pane drawn and nothing subscribed (the View pane's Preview asks for it so that it can
+    /// say an agent has a page open).
+    pub fn band_discover(&mut self) {
+        self.band.discover = true;
     }
 
     /// The panes drawn this frame that show the page of their run.

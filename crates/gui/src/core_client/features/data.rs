@@ -57,11 +57,13 @@ impl DataSource {
             self.max_bytes() + CHUNK_BYTES as u64
         }
     }
-    fn owner(&self) -> FeatureId {
-        if matches!(self, Self::Artifact(_)) {
-            FeatureId::Artifacts
-        } else {
-            FeatureId::Browser
+    /// Whether `feature` may start this source: the stored artifact bytes go to the Artifacts
+    /// pane and to the View (Browser) pane, which shows images itself; everything else of the
+    /// browser area is the Browser's alone.
+    fn owned_by(&self, feature: FeatureId) -> bool {
+        match self {
+            Self::Artifact(_) => matches!(feature, FeatureId::Artifacts | FeatureId::Browser),
+            _ => feature == FeatureId::Browser,
         }
     }
 }
@@ -161,7 +163,7 @@ impl DataInbox {
         action: &DataAction,
         source: DataSource,
     ) -> Result<DataKey, FeatureError> {
-        if !self.current(action) || source.owner() != action.feature {
+        if !self.current(action) || !source.owned_by(action.feature) {
             return Err(FeatureError::new("stale request or wrong data owner"));
         }
         let count = self
