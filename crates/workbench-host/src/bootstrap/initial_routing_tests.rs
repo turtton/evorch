@@ -439,39 +439,61 @@ async fn startup_flow_fixture() {
     ignore = "agent runs build a bubblewrap sandbox, which needs Linux"
 )]
 fn setup_conversation_routes_without_writing_until_approved() {
-    let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "bootstrap::initial_routing_tests::setup_flow_fixture",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(KEY, "fixture-token")
-        .env("HOME", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path())
-        .env("XDG_CACHE_HOME", dir.path())
-        .env("XDG_RUNTIME_DIR", dir.path())
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/nonexistent/evorch-test-bus",
-        )
-        .env("NO_PROXY", "127.0.0.1")
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
+    // The first provider reaches the core by an external edit and reload, then by a save.
+    for fixture in ["setup_flow_fixture", "setup_flow_first_provider_fixture"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("bootstrap::initial_routing_tests::{fixture}"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(KEY, "fixture-token")
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_CACHE_HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/evorch-test-bus",
+            )
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{fixture}\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+
+/// How the first provider reaches the running core in the setup flow.
+#[derive(Clone, Copy)]
+enum FirstApply {
+    /// Another editor writes the file; the core reads it and reloads the models.
+    Reload,
+    /// The provider is saved through the settings command, which applies it itself (#1750).
+    Save,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "invoked with an isolated fixture credential by the parent test"]
 async fn setup_flow_fixture() {
+    setup_flow(FirstApply::Reload).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated fixture credential by the parent test"]
+async fn setup_flow_first_provider_fixture() {
+    setup_flow(FirstApply::Save).await;
+}
+
+async fn setup_flow(first: FirstApply) {
     use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, ProviderEvent, WaitingCause};
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     use workbench_protocol::{
@@ -568,7 +590,7 @@ async fn setup_flow_fixture() {
     )
     .await;
     assert!(snapshot(&core).apply_failure.is_none());
-    let provider_only = format!(
+    let mut provider_only = format!(
         r#"version = 3
 [providers.local]
 type = "openai-compatible"
@@ -579,23 +601,72 @@ default_model = "{MODEL}"
 "#,
         mock.base_url()
     );
-    // External edit emulates writing a provider; the reload applies it to this core without a
-    // restart (#1750).
-    std::fs::write(&path, &provider_only).unwrap();
-    operation(
-        &core,
-        SettingsCommand::RefreshSettings(RefreshSettings {
-            operation_id: op("read-provider"),
-        }),
-    )
-    .await;
-    operation(
-        &core,
-        SettingsCommand::ReloadModels(ReloadModels {
-            operation_id: op("apply-provider"),
-        }),
-    )
-    .await;
+    match first {
+        FirstApply::Reload => {
+            // External edit emulates writing a provider; the reload applies it to this core
+            // without a restart (#1750).
+            std::fs::write(&path, &provider_only).unwrap();
+            operation(
+                &core,
+                SettingsCommand::RefreshSettings(RefreshSettings {
+                    operation_id: op("read-provider"),
+                }),
+            )
+            .await;
+            operation(
+                &core,
+                SettingsCommand::ReloadModels(ReloadModels {
+                    operation_id: op("apply-provider"),
+                }),
+            )
+            .await;
+        }
+        FirstApply::Save => {
+            // The first provider is saved through the settings command: the save applies it
+            // itself, with no external edit and no ReloadModels.
+            let model = |id: &str| ModelInput {
+                id: id.into(),
+                enabled: true,
+                kind: None,
+                context_override: None,
+            };
+            let saved = operation(
+                &core,
+                SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                    sign_in: None,
+                    api_key: None,
+                    operation_id: op("save-first-provider"),
+                    expected_revision: snapshot(&core).revision,
+                    original_name: None,
+                    provider: ProviderInput::OpenaiCompatible {
+                        name: "local".into(),
+                        kind: OpenaiCompatibleKind::OpenaiCompatible,
+                        base_url: mock.base_url(),
+                        credential: CredentialRef::Env { var: KEY.into() },
+                        models: vec![model(MODEL), model(ALTERNATE)],
+                        excluded_models: vec![],
+                        default_model: MODEL.into(),
+                        show_quota: None,
+                        max_concurrent_requests: None,
+                        stop_at_quota_used_percent: None,
+                        stop_below_balance_usd: None,
+                        management_credential: None,
+                    },
+                    management_key: None,
+                })),
+            )
+            .await;
+            let after = snapshot(&core);
+            assert_eq!(saved.revision.as_ref(), Some(&after.revision));
+            assert_eq!(after.applied_revision.as_ref(), Some(&after.revision));
+            assert!(!after.pending_apply() && after.apply_failure.is_none());
+            provider_only = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                provider_only.contains("[providers.local]"),
+                "{provider_only}"
+            );
+        }
+    }
     assert!(mock.recorded_requests().is_empty());
     assert!(core.config.routing.routes.is_empty());
     let mut events = core.runtime.event_bus().subscribe();
