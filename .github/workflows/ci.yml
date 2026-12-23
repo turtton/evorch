@@ -1623,6 +1623,20 @@ jobs:
           --test claude_agent_sdk_bridge --run-ignored only
           -E 'not test(/^rejection::/)'
           --success-output immediate --no-tests fail
+      # ADR 0053 step 5b: the other provider suites on macOS, offline against the stand-in hosts:
+      # the live profile launch, the sign-in and its check, staging, the resident limit, the stop
+      # at a restart, the diagnostics and the measurement harness.
+      - name: Claude Agent SDK provider suites on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_profile --test claude_agent_sdk_sign_in
+          --test claude_agent_sdk_staging --test claude_agent_sdk_resident_limit
+          --test claude_agent_sdk_restart_stop --test claude_agent_sdk_diagnostics
+          --test claude_agent_sdk_stage2 --run-ignored all
+          --success-output immediate --no-tests fail
       - name: Build the aarch64-darwin observing bridge bundle
         id: sdk-observed
         if: steps.scope.outputs.run == 'true'
