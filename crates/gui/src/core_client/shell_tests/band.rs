@@ -10,7 +10,7 @@ use egui_kittest::kittest::Queryable;
 
 const TAB: &str = "Subagents tab content";
 
-fn summary(id: &str, phase: &str) -> RunSummary {
+pub(super) fn summary(id: &str, phase: &str) -> RunSummary {
     view(json!({
         "id": id, "thread": "thr-1", "parent_run": "run-1", "role": "worker",
         "phase": phase, "revision": "4",
