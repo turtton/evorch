@@ -206,6 +206,46 @@ fn a_read_image_in_view_is_loaded_and_drawn() {
     save_screenshot(&mut rig, "read-image-preview");
 }
 
+// Given: a small read image whose preview is bounded by the card width
+// When: the preview is clicked
+// Then: the modal shows the same image larger, bounded by the window and keeping its aspect ratio
+#[test]
+fn enlarged_read_image_is_larger_than_a_small_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_picture(&path);
+    let mut rig = Rig::with_size(
+        call("read", "succeeded", Some(&detail(&path, "image/png"))),
+        0.0,
+        egui::vec2(1280.0, 800.0),
+    );
+    rig.harness.step();
+    assert_eq!(rig.loaded(), 1);
+    rig.harness.run();
+    let preview = rig.harness.get_by_label("Read image preview").rect();
+    save_screenshot(&mut rig, "read-image-preview-small");
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    let enlarged = rig.harness.get_by_label("Enlarged read image").rect();
+    assert!(
+        enlarged.width() > preview.width(),
+        "enlarged width {} should exceed preview width {}",
+        enlarged.width(),
+        preview.width()
+    );
+    assert!(
+        enlarged.height() > preview.height(),
+        "enlarged height {} should exceed preview height {}",
+        enlarged.height(),
+        preview.height()
+    );
+    save_screenshot(&mut rig, "read-image-enlarged-small");
+}
+
+// Given: a read image preview and an open enlarged modal
+// When: each supported close path is used
+// Then: the modal appears through a discarded egui pass and closes on button, backdrop, or Escape
 #[test]
 fn clicking_a_read_image_opens_a_modal_that_each_close_path_dismisses() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,8 +261,14 @@ fn clicking_a_read_image_opens_a_modal_that_each_close_path_dismisses() {
     rig.harness.run();
 
     rig.harness.get_by_label("Read image preview").click();
-    rig.discard_once.set(true);
     rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+    rig.discard_once.set(true);
+    rig.harness.step();
+    assert!(
+        rig.harness.output().platform_output.num_completed_passes > 1,
+        "the discarded frame should complete more than one egui pass"
+    );
     assert!(rig.harness.query_by_label("Close enlarged image").is_some());
     save_screenshot(&mut rig, "read-image-enlarged");
 
@@ -254,6 +300,9 @@ fn clicking_a_read_image_opens_a_modal_that_each_close_path_dismisses() {
     assert!(rig.harness.query_by_label("Close enlarged image").is_none());
 }
 
+// Given: a read image modal is open
+// When: its card is omitted from the virtualized transcript rows
+// Then: the modal remains available until explicitly closed
 #[test]
 fn enlarged_modal_stays_open_when_the_read_card_is_not_drawn() {
     let dir = tempfile::tempdir().unwrap();
@@ -277,6 +326,9 @@ fn enlarged_modal_stays_open_when_the_read_card_is_not_drawn() {
     assert!(rig.harness.query_by_label("Close enlarged image").is_some());
 }
 
+// Given: a read image modal belongs to one transcript
+// When: another transcript is rendered
+// Then: the original image is not shown in that transcript
 #[test]
 fn enlarged_modal_is_not_shown_in_a_different_transcript() {
     let dir = tempfile::tempdir().unwrap();

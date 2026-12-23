@@ -27,7 +27,7 @@ const PLACEHOLDER_HEIGHT: f32 = 24.0;
 struct EnlargedImage {
     transcript: Id,
     uri: String,
-    last_pass: Option<u64>,
+    last_pass: Option<(u64, usize)>,
 }
 
 fn enlarged_image_id() -> Id {
@@ -48,7 +48,9 @@ pub(super) fn show_enlarged(ctx: &egui::Context, transcript: Id) {
     if image.transcript != transcript {
         return;
     }
-    let pass = ctx.cumulative_pass_nr();
+    // A discarded pass has a new pass index in the same frame; the frame number also lets the
+    // next ordinary frame draw again, while duplicate transcript calls in one pass draw once.
+    let pass = (ctx.cumulative_frame_nr(), ctx.current_pass_index());
     if image.last_pass == Some(pass) {
         return;
     }
@@ -74,7 +76,7 @@ pub(super) fn show_enlarged(ctx: &egui::Context, transcript: Id) {
             ui.add_space(SP_2);
             let size = (available - vec2(0.0, ROW_DENSE + SP_2)).max(Vec2::ZERO);
             let image_widget = egui::Image::new(image.uri.as_str())
-                .fit_to_original_size(1.0)
+                .maintain_aspect_ratio(true)
                 .max_size(size)
                 .alt_text("Enlarged read image");
             match image_widget.load_for_size(ctx, size) {
