@@ -43,8 +43,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-/// The SHA-256 of the pinned CLI (Claude Code 2.1.329, `claude-agent-sdk-darwin-arm64` 0.3.329).
-const PINNED_CLI_SHA256: &str = "8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550";
+/// The SHA-256 of the pinned CLI (Claude Code 2.1.355, `claude-agent-sdk-darwin-arm64` 0.3.355).
+const PINNED_CLI_SHA256: &str = "6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853";
 /// Each CLI run must end within this; a hang fails the test instead of the job.
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
