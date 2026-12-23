@@ -730,7 +730,7 @@ async fn stop_after_the_sdk_saved_b_but_before_host_adoption_never_replays_b() {
     assert_eq!(rig.mock.requests().len(), 2, "Continue must not replay B");
     let error = continued.expect_err("the host has no outcome for B");
     assert!(error.to_string().contains("not sent again"), "{error}");
-    assert_eq!(names_in(&held.run_dir), ["binding.json"]);
+    assert_eq!(names_in(&held.run_dir), ["binding.json", "launch.json"]);
     assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
     assert!(matches!(
         close_unsent_boundary(RUN).await,
@@ -768,6 +768,11 @@ async fn a_restart_after_the_host_saved_b_but_before_ack_resumes_the_same_copy()
 
 /// Waits until every process of a recorded tree (`{pid, start}` pairs, as the record keeps them)
 /// is gone or a zombie: the condition, not a fixed delay, with a bound that fails the test.
+///
+/// The one place a test polls (test-policy's documented exception): the recorded members are not
+/// children of this process (they are re-parented once their parent dies) and nothing announces
+/// their exit, so a condition on `/proc` is the only thing to wait on. Success is the condition
+/// alone; the bound only fails the test and is never part of what passes it.
 async fn wait_tree_gone(tree: &Value) {
     fn procs(tree: &Value) -> Vec<(u64, u64)> {
         let mut found = Vec::new();
@@ -828,16 +833,10 @@ async fn a_run_that_ends_while_b_is_open_keeps_only_the_started_mark_until_its_t
     in_flight.abort();
     let _ = in_flight.await;
     wait_retired().await;
-    let names = |dir: &std::path::Path| -> Vec<String> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
-    };
     assert_eq!(
-        names(&held.run_dir),
-        ["binding.json"],
-        "only the record stays"
+        names_in(&held.run_dir),
+        ["binding.json", "launch.json"],
+        "only the record and the launch record stay"
     );
     assert_eq!(binding(&held.run_dir)["awaiting"]["sent"], true);
     assert_eq!(live_sessions(), 0);
@@ -980,8 +979,8 @@ async fn a_run_that_ended_before_b_keeps_its_record_and_is_sent_b_once_when_cont
     wait_retired().await;
     assert_eq!(
         names_in(&held.run_dir),
-        ["binding.json"],
-        "the record that says B awaits (not started) is the one that stays"
+        ["binding.json", "launch.json"],
+        "the record that says B awaits (not started) is the one that stays, with the launch record"
     );
     assert_eq!(
         std::fs::read(held.run_dir.join("binding.json")).unwrap(),
@@ -1032,7 +1031,10 @@ async fn a_committed_boundary_that_was_not_adopted_survives_the_end_of_the_run_a
     );
     release_run(RUN);
     wait_retired().await;
-    assert_eq!(names_in(&run_dir), ["binding.json", "intent.json"]);
+    assert_eq!(
+        names_in(&run_dir),
+        ["binding.json", "intent.json", "launch.json"]
+    );
     assert_eq!(
         std::fs::read(run_dir.join("binding.json")).unwrap(),
         binding_before
@@ -1075,6 +1077,47 @@ async fn a_committed_boundary_that_was_not_adopted_survives_the_end_of_the_run_a
     rig.settle().await;
 }
 
+// Given: a run whose boundary's candidate was started and whose adoption failed (a directory
+//        stands where the record's temporary file goes)
+// When: the blocker is removed and the run ends as a terminal run
+// Then: the launch record stays beside the two records of the boundary (a regular file, nothing
+//       else is kept), it is the candidate's (the run's last launch) and not the old session's,
+//       and once the candidate's tree is gone it is evidence
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_adoption_keeps_the_launch_record_with_the_boundary_records() {
+    let rig = Rig::new().await;
+    let (run_dir, old_session, blocker) = committed_unadopted(&rig).await;
+    let launch_of = |run_dir: &std::path::Path| -> Value {
+        serde_json::from_slice(&std::fs::read(run_dir.join("launch.json")).unwrap()).unwrap()
+    };
+    let before = launch_of(&run_dir);
+    assert_eq!(
+        before["state"], "recorded",
+        "the candidate's launch finished"
+    );
+    std::fs::remove_dir(&blocker).unwrap();
+    release_run(RUN);
+    wait_retired().await;
+    assert_eq!(
+        names_in(&run_dir),
+        ["binding.json", "intent.json", "launch.json"]
+    );
+    let kept = launch_of(&run_dir);
+    assert_eq!(
+        kept, before,
+        "ending the run left the launch record as it was"
+    );
+    assert_eq!(binding(&run_dir)["session_id"], old_session);
+    // The record's processes are not children of this process and nothing announces their exit.
+    wait_tree_gone(&kept["tree"]).await;
+    providers::provider::claude_agent_sdk::confirm_stopped(RUN)
+        .expect("the candidate's tree is gone");
+    forget_run(RUN);
+    wait_retired().await;
+    assert!(!run_dir.exists());
+    rig.settle().await;
+}
+
 // Given: a boundary record whose session record is gone (a run directory with `intent.json`
 //        alone), and a request for the run
 // When: the request is made
@@ -1094,7 +1137,7 @@ async fn a_boundary_record_without_its_session_record_refuses_the_run_and_starts
     assert_eq!(rig.mock.requests().len(), 1, "nothing reached the model");
     wait_retired().await;
     assert_eq!(live_sessions(), 0);
-    assert_eq!(names_in(&run_dir), ["intent.json"]);
+    assert_eq!(names_in(&run_dir), ["intent.json", "launch.json"]);
     assert_eq!(
         std::fs::read(run_dir.join("intent.json")).unwrap(),
         intent_before

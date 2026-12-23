@@ -8,17 +8,17 @@ use super::*;
 use crate::{ContentBlock, Message, Role, provider::claude_agent_sdk::session::ProcStat};
 
 #[derive(Default)]
-struct Table {
-    procs: BTreeMap<u32, ProcStat>,
+pub(in super::super) struct Table {
+    pub(in super::super) procs: BTreeMap<u32, ProcStat>,
     /// Every listing of the table fails.
-    unlistable: Option<String>,
+    pub(in super::super) unlistable: Option<String>,
     /// A look at one of these fails (permission, I/O).
-    unreadable: Vec<u32>,
+    pub(in super::super) unreadable: Vec<u32>,
     /// This very process is missing from the listing, as when `/proc` is not the host's.
-    own_missing: bool,
+    pub(in super::super) own_missing: bool,
     /// Another user's process by a general look (not ours to consider), but refused to a look
     /// at a recorded PID, as `hidepid` does.
-    foreign: Vec<u32>,
+    pub(in super::super) foreign: Vec<u32>,
 }
 
 fn proc(state: char, start: u64) -> ProcStat {
@@ -32,12 +32,12 @@ fn proc(state: char, start: u64) -> ProcStat {
 }
 
 impl Table {
-    fn running(mut self, pid: u32, start: u64) -> Self {
+    pub(in super::super) fn running(mut self, pid: u32, start: u64) -> Self {
         self.procs.insert(pid, proc('S', start));
         self
     }
 
-    fn zombie(mut self, pid: u32, start: u64) -> Self {
+    pub(in super::super) fn zombie(mut self, pid: u32, start: u64) -> Self {
         self.procs.insert(pid, proc('Z', start));
         self
     }
@@ -109,22 +109,22 @@ impl sandbox::group::Source for Table {
     }
 }
 
-const ROOT: Proc = Proc {
+pub(in super::super) const ROOT: Proc = Proc {
     pid: 400,
     start: 40,
 };
-const INIT: Proc = Proc {
+pub(in super::super) const INIT: Proc = Proc {
     pid: 401,
     start: 41,
 };
-const INNER: Proc = Proc {
+pub(in super::super) const INNER: Proc = Proc {
     pid: 402,
     start: 42,
 };
 
 const INTENT_FORMAT_NEXT: u32 = INTENT_FORMAT + 1;
 
-fn tree() -> TreeRecord {
+pub(in super::super) fn tree() -> TreeRecord {
     TreeRecord {
         root: Some(ROOT),
         init: Some(INIT),

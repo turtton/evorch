@@ -1399,7 +1399,9 @@ impl RunDir {
     /// is removed then). A boundary session whose first answer the host confirmed awaits nothing
     /// and is as finished as any run. Everything else (the transcript copy and the scratch
     /// directories) goes with the processes; with none of those holding, the whole directory
-    /// goes.
+    /// goes. The launch record (`launch.json`, a regular file; see [`super::stop`]) stays with the
+    /// two records in that case, because the evidence of the run's last tree is what a later
+    /// recovery needs, and it holds nothing secret.
     ///
     /// # Errors
     /// What could not be read or removed.
@@ -1428,7 +1430,12 @@ impl RunDir {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name == BINDING_FILE || name == super::intent::INTENT_FILE {
+            // The launch record is kept as a regular file only: a directory or a link of that name
+            // is not one (a link is removed, not followed).
+            if name == BINDING_FILE
+                || name == super::intent::INTENT_FILE
+                || (name == super::stop::LAUNCH_FILE && entry.file_type()?.is_file())
+            {
                 continue;
             }
             let path = entry.path();
@@ -3626,6 +3633,100 @@ mod tests {
             assert!(
                 RunDir(dir.0.clone()).reclaim(End::Terminal).is_ok(),
                 "{name}: gone is done"
+            );
+        }
+    }
+
+    // Given: a run's session record and the launch record beside it
+    // When: a launch is marked, finished and judged, and a check marks over it
+    // Then: the session record is byte for byte what it was and its token is unchanged: nothing
+    //       that compares the record (a restored session's change detection) sees the launch record
+    #[test]
+    fn a_launch_record_beside_the_session_record_changes_neither() {
+        use crate::provider::claude_agent_sdk::stop;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = RunDir(temp.path().join("run"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let binding = settled();
+        dir.write_durable(&binding).unwrap();
+        let bytes = std::fs::read(dir.0.join(BINDING_FILE)).unwrap();
+        let token = dir.read().unwrap().unwrap().token();
+        assert_eq!(token, binding.token());
+        let ticket = stop::mark(&dir, "run-1").unwrap();
+        let _ = stop::judge(&dir, "run-1", &crate::provider::claude_agent_sdk::HostProc);
+        stop::finish(ticket, None);
+        let _ = stop::judge(&dir, "run-1", &crate::provider::claude_agent_sdk::HostProc);
+        assert_eq!(std::fs::read(dir.0.join(BINDING_FILE)).unwrap(), bytes);
+        assert_eq!(dir.read().unwrap().unwrap().token(), token);
+    }
+
+    // Given: a run whose boundary is unfinished (a boundary record exists) and a `launch.json` of
+    //        each kind: a regular file, a directory with content, a link to a file outside the
+    //        run, and a tmp file of a launch record
+    // When: the run ends as a terminal run
+    // Then: only a regular `launch.json` stays, byte for byte, beside the boundary record; a
+    //       directory of that name goes with its content, a link goes and its target is not
+    //       touched, a tmp file goes; a run with no boundary leaves nothing whatever the file is
+    #[test]
+    fn a_terminal_run_keeps_its_launch_record_as_a_regular_file_only() {
+        use std::os::unix::fs::symlink;
+        const LAUNCH: &[u8] = b"{\"kept\": \"as it is\"}";
+        let launch = super::super::stop::LAUNCH_FILE;
+        let make = |kind: &str, boundary: bool| {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = RunDir(temp.path().join("run"));
+            std::fs::create_dir_all(dir.0.join("config/projects")).unwrap();
+            std::fs::write(dir.0.join("config/projects/t.jsonl"), b"{}").unwrap();
+            std::fs::write(dir.0.join(format!("{launch}.0123.0.tmp")), b"x").unwrap();
+            if boundary {
+                std::fs::write(dir.0.join("intent.json"), b"{}").unwrap();
+            }
+            let outside = temp.path().join("outside.json");
+            std::fs::write(&outside, LAUNCH).unwrap();
+            match kind {
+                "file" => std::fs::write(dir.0.join(launch), LAUNCH).unwrap(),
+                "directory" => {
+                    std::fs::create_dir_all(dir.0.join(launch)).unwrap();
+                    std::fs::write(dir.0.join(launch).join("inner"), b"x").unwrap();
+                }
+                "link" => symlink(&outside, dir.0.join(launch)).unwrap(),
+                other => panic!("{other}"),
+            }
+            (temp, dir, outside)
+        };
+        let names = |dir: &RunDir| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        for kind in ["file", "directory", "link"] {
+            let (_temp, dir, outside) = make(kind, true);
+            dir.reclaim(End::Terminal).unwrap();
+            let mut wanted = vec!["intent.json".to_owned()];
+            if kind == "file" {
+                wanted.push(launch.to_owned());
+            }
+            wanted.sort();
+            assert_eq!(names(&dir), wanted, "{kind}: what stays");
+            if kind == "file" {
+                assert_eq!(std::fs::read(dir.0.join(launch)).unwrap(), LAUNCH);
+            }
+            assert_eq!(
+                std::fs::read(&outside).unwrap(),
+                LAUNCH,
+                "{kind}: a link's target"
+            );
+            dir.reclaim(End::Terminal).unwrap();
+            assert_eq!(names(&dir), wanted, "{kind}: ending again changes nothing");
+
+            let (_temp, dir, _) = make(kind, false);
+            dir.reclaim(End::Terminal).unwrap();
+            assert!(
+                !dir.0.exists(),
+                "{kind}: without a boundary nothing is left"
             );
         }
     }

@@ -173,6 +173,10 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // providers/claude_agent_sdk: a session was continued across a restart boundary; a record of
         // what the host did on purpose, not a fault.
         PROVIDER_SESSION_BOUNDARY => Ignored,
+        // providers/claude_agent_sdk: the old session of a run is not confirmed stopped (no
+        // record, processes that still run or cannot be observed); it depends on the host's
+        // process state, like an unavailable provider.
+        PROVIDER_STOP_UNCONFIRMED => TransientOrExternal,
         // providers/cursor: the configured effort does not fit the model's fixed
         // variant, or the account catalog was unavailable; config/provider dependent.
         PROVIDER_MODEL_ROUTE => TransientOrExternal,

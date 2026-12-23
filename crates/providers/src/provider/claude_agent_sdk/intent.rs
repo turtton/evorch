@@ -423,7 +423,10 @@ fn confirm_group_gone(group: &dyn sandbox::group::Source, root: Proc) -> Result<
 /// # Errors
 /// The bridge's own process or the init was not recorded, a process runs, or the table cannot be
 /// observed.
-fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), IntentRefusal> {
+pub(super) fn confirm_gone(
+    source: &dyn ProcSource,
+    tree: &TreeRecord,
+) -> Result<(), IntentRefusal> {
     let Some(root) = tree.root else {
         return Err(IntentRefusal::TreeUnrecorded);
     };
@@ -965,4 +968,4 @@ impl Drop for IntentGuard {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

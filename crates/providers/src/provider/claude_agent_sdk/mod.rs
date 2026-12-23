@@ -28,6 +28,7 @@ mod resident;
 mod session;
 mod sign_in;
 mod signals;
+mod stop;
 mod store;
 mod web_search;
 
@@ -138,6 +139,39 @@ pub fn hold_spawns_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
 #[cfg(feature = "live-test-endpoints")]
 async fn wait_at_spawn_for_tests() {
     let hold = SPAWN_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let mut go = hold.go.subscribe();
+        hold.reached.notify_one();
+        let _ = go.wait_for(|go| *go).await;
+    }
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static CREDENTIAL_CHECK_HOLD: std::sync::Mutex<Option<std::sync::Arc<SpawnHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds every check of a changed credential just after its launch record is marked and before
+/// its tree is started, until released. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_credential_checks_for_tests(hold: bool) -> Option<std::sync::Arc<SpawnHold>> {
+    let installed = hold.then(|| {
+        std::sync::Arc::new(SpawnHold {
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::watch::channel(false).0,
+        })
+    });
+    *CREDENTIAL_CHECK_HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = installed.clone();
+    installed
+}
+
+#[cfg(feature = "live-test-endpoints")]
+async fn wait_at_credential_check_for_tests() {
+    let hold = CREDENTIAL_CHECK_HOLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
@@ -317,6 +351,12 @@ pub use session::{
 };
 pub use session::{BoundaryProbes, ProbeFinding};
 pub use signals::{SdkSignal, SdkSignalEvent, subscribe_signals};
+#[cfg(feature = "live-test-endpoints")]
+pub use stop::{
+    RecordFault, RecordHold, fail_next_record_read_for_tests, fail_tree_capture_for_tests,
+    hold_launch_records_for_tests, script_launch_record_faults_for_tests,
+};
+pub use stop::{StopCause, StopEvidence, StopRefusal, confirm_stopped};
 
 /// The loopback stand-in of the official hosts that every live launch of this process goes to
 /// while a test has set one. Exists only under the `live-test-endpoints` feature, which no

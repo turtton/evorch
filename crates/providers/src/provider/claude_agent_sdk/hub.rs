@@ -677,7 +677,8 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
 /// Where `run_id`'s SDK transcript copy and binding live, once the core has installed its
 /// services. Nothing is created there until the run's first session starts. A deletion leaves it
 /// empty; a terminal end leaves it empty too, unless a summary boundary of the run is not
-/// finished, and then only `binding.json` and `intent.json` stay (see [`release_run`]).
+/// finished, and then only `binding.json`, `intent.json` and the launch record `launch.json` (a
+/// regular file) stay (see [`release_run`]).
 pub fn run_copy_dir(run_id: &str) -> Option<PathBuf> {
     host_services().map(|host| host.run_dir(run_id).0)
 }
