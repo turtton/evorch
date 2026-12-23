@@ -555,9 +555,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // refuses a version 63 core at the handshake.
 // Version 65 added `EvaluationGroupSummary::member_counts` and `trial_counts`, which a version 64 peer cannot decode, so a
 // version 65 client refuses a version 64 core at the handshake.
+// Version 68 added `LaneReportView::artifact_refs` and `QuestionGroupContextView::unreadable_reports`, which a version 65
+// peer cannot decode, so a version 68 client refuses a version 65 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(65));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(68));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

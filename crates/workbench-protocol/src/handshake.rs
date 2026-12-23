@@ -155,7 +155,10 @@ impl ProtocolVersion {
     /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
     /// Version 65 adds `EvaluationGroupSummary::member_counts` and `EvaluationGroupSummary::trial_counts`, which an
     /// earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(65);
+    /// Version 68 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
+    /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
+    /// fields).
+    pub const CURRENT: Self = Self(68);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

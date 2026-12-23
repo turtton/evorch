@@ -60,6 +60,29 @@
           "pending_count": 2
         },
         "latest_report": {
+          "artifact_refs": [
+            {
+              "id": "artifact-0123456789abcdef0123456789abcdef",
+              "kind": "artifact"
+            },
+            {
+              "kind": "pull_request",
+              "number": "1930",
+              "repo": "turtton/evorch"
+            },
+            {
+              "kind": "path",
+              "path": "out/report.html"
+            },
+            {
+              "kind": "url",
+              "url": "https://example.test/pull/1"
+            },
+            {
+              "kind": "text",
+              "text": "artifact:one"
+            }
+          ],
           "brief_revision": "1",
           "created_at": "1700000000001",
           "management_revision": "3",
