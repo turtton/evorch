@@ -2777,15 +2777,13 @@ mod input_text {
 mod switching_layout {
     use super::*;
 
-    /// The messages in view, as the index in their text, the first one first.
+    /// Use the actual text clip; fixed screen margins break when the status strip wraps.
     fn in_view(screen: &Screen) -> Vec<(u32, f32)> {
-        let height = screen.harness.ctx.content_rect().height();
         let mut seen: Vec<(u32, f32)> = (0..60u32)
             .filter_map(|index| {
-                let label = format!("You: Question {index}");
-                let node = screen.harness.query_by_label(&label)?;
-                let rect = node.rect();
-                (rect.min.y > 140.0 && rect.max.y < height - 160.0).then_some((index, rect.min.y))
+                let text = format!("Question {index}");
+                let (rect, clip) = painted_text_bounds(screen, &text)?;
+                clip.contains_rect(rect).then_some((index, rect.min.y))
             })
             .collect();
         seen.sort_by(|a, b| a.1.total_cmp(&b.1));
