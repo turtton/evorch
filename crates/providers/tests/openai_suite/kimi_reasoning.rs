@@ -186,3 +186,89 @@ async fn b3_kimi_tool_continuation_replays_plain_thinking_but_not_responses_stat
     assert!(!wire.to_string().contains("secret-cipher"));
     assert!(wire.get("include").is_none());
 }
+
+fn non_streaming_tool_turn_body() -> serde_json::Value {
+    serde_json::json!({
+        "choices": [{"message": {
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "think",
+            "tool_calls": [
+                {"id": "call1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                {"id": "call2", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            ]
+        }, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+    })
+}
+
+async fn non_streaming_tool_loop_requests(model: &str) -> Vec<serde_json::Value> {
+    use providers::{Message, Role};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(non_streaming_tool_turn_body()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client =
+        OpenAiCompatibleClient::new(server.uri(), "kimi", Duration::from_secs(5), None).unwrap();
+    let auth = ProviderAuth::new("test");
+    let mut input = request();
+    input.model = model.into();
+    input.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "question".into(),
+        }],
+    });
+    let response = client.send(&auth, &input).await.unwrap();
+    assert_eq!(
+        response.message.content[0],
+        ContentBlock::Reasoning {
+            text: "think".into()
+        }
+    );
+    input.messages.push(response.message);
+    for id in ["call1", "call2"] {
+        input.messages.push(Message {
+            role: Role::User,
+            content: vec![
+                serde_json::from_value(serde_json::json!({"type":"tool_result","tool_call_id":id,"is_error":false,"content":[{"type":"text","text":"result"}]})).unwrap(),
+            ],
+        });
+    }
+    client.send(&auth, &input).await.unwrap();
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn kimi_non_streaming_tool_loop_replays_reasoning_and_reuses_prefix() {
+    // Given/When: a Kimi non-streaming tool loop with two tool calls in one assistant message.
+    let requests = non_streaming_tool_loop_requests("cli-proxy-api/kimi-k3").await;
+    // Then: the new response's reasoning is replayed with intact tool-call pairing.
+    let second = &requests[1]["messages"];
+    assert_eq!(second[1]["reasoning_content"], "think");
+    assert_eq!(second[1]["tool_calls"][0]["id"], "call1");
+    assert_eq!(second[1]["tool_calls"][1]["id"], "call2");
+    assert_eq!(second[2]["tool_call_id"], "call1");
+    assert_eq!(second[3]["tool_call_id"], "call2");
+    // And: the already-sent prefix is unchanged; the follow-up only appends.
+    assert_eq!(requests[0]["messages"][0], second[0]);
+    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn non_kimi_non_streaming_tool_loop_never_sends_reasoning_content() {
+    // Given/When: the same loop against a non-Kimi model.
+    let requests = non_streaming_tool_loop_requests("gpt-5").await;
+    // Then: the wire request carries no reasoning, as before.
+    assert!(!requests[1].to_string().contains("reasoning"));
+    assert_eq!(requests[1]["messages"][1]["tool_calls"][1]["id"], "call2");
+}
