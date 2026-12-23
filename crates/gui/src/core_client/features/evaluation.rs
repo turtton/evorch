@@ -145,6 +145,10 @@ impl EvaluationFeature {
 /// How often what is on screen is read again while it runs.
 const LIVE_POLL: Duration = Duration::from_millis(2500);
 
+/// The id salt of the column an opened trial is drawn in, beside the page or over the whole
+/// width.
+const TRIAL_COLUMN: &str = "evaluation-trial-column";
+
 impl Default for EvaluationFeature {
     fn default() -> Self {
         Self {
@@ -601,10 +605,11 @@ impl EvaluationFeature {
     /// does something.
     fn keys(&mut self, ui: &egui::Ui, narrow: bool) {
         let ctx = ui.ctx();
-        let body = ui.max_rect().intersect(ui.clip_rect());
+        // The tab's own scroll area moves the content's rect up with the scrolling, so only the
+        // clip, which stays where the tab is on screen, tells where the tab is.
         let over = ctx
             .input(|input| input.pointer.hover_pos())
-            .is_some_and(|pos| body.contains(pos));
+            .is_some_and(|pos| ui.clip_rect().contains(pos));
         if !over || ctx.text_edit_focused() || self.text_focus_seen {
             return;
         }
@@ -863,7 +868,15 @@ impl EvaluationFeature {
             }
             ListColumn::Rail => self.rail_column(&mut list_ui),
         };
-        let mut content_ui = ui.new_child(column("evaluation-content-column", page_rect));
+        // The opened trial's scroll states hang from its column's id, so the panel and the
+        // whole-width view share that id: a reader above the end of a conversation stays there
+        // when the trial changes places. The two are never drawn together.
+        let content_id = if content == Content::FullView {
+            TRIAL_COLUMN
+        } else {
+            "evaluation-content-column"
+        };
+        let mut content_ui = ui.new_child(column(content_id, page_rect));
         let from_content = if content == Content::FullView {
             self.trial_page(&mut content_ui, Chrome::Full)
         } else {
@@ -874,7 +887,7 @@ impl EvaluationFeature {
         let stroke = egui::Stroke::new(1.0, palette().BORDER);
         ui.painter().vline(rule_x, full.min.y..=bottom, stroke);
         if let Some(rect) = panel_rect {
-            let mut panel_ui = ui.new_child(column("evaluation-trial-panel", rect));
+            let mut panel_ui = ui.new_child(column(TRIAL_COLUMN, rect));
             from_panel = self.trial_page(&mut panel_ui, Chrome::Panel);
             used = used.union(panel_ui.min_rect());
             ui.painter()

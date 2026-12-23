@@ -940,6 +940,52 @@ fn a_reader_above_the_end_of_a_full_window_keeps_the_lines_they_read() {
     screen.get_by_label("Show earlier lines");
 }
 
+// Given: a followed conversation opened in the panel, and a reader who scrolled above its end
+// When: the trial goes to the whole width, and back to the panel
+// Then: the same scroll state is used throughout: the reader stays above the end, so the
+//       following stays off, in both places
+#[test]
+fn a_reader_above_the_end_stays_there_between_the_panel_and_the_whole_width() {
+    let mut screen = member_screen_on(
+        polling(),
+        EvaluationMemberPhase::RunningTrials,
+        vec![card("baseline", 1, "running", None)],
+        WIDEST,
+    );
+    let (tag, first, _) = open_running_trial(&mut screen);
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&first.operation_id, lines(1, 40), "c1", true),
+    );
+    // One more page of what was written meanwhile ends the reading at the end.
+    let acts = asked(&mut screen);
+    let (tag, get) = pick_transcript(&acts).expect("the next page");
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&get.operation_id, lines(41, 80), "c2", false),
+    );
+    screen.run_steps(4);
+    assert!(
+        at_bottom(&mut screen),
+        "a followed conversation sticks to its end"
+    );
+
+    scroll_by(&mut screen, "line 80", 100_000.0);
+    assert!(!at_bottom(&mut screen), "the reader went up");
+
+    for (name, full) in [("Full view", true), ("Back to panel", false)] {
+        screen.get_by_label(name).click();
+        screen.run_steps(4);
+        assert_eq!(evaluation(&screen).trials.full, full);
+        assert!(
+            !at_bottom(&mut screen),
+            "{name}: the reader is still above the end"
+        );
+    }
+}
+
 fn verified(label: &str, index: u32, status: &str, passed: Option<bool>) -> EvaluationTrialCard {
     let mut card = serde_json::to_value(finished(label, index, status, 182_000)).unwrap();
     card["outcome"]["verification_passed"] = json!(passed);
@@ -1685,6 +1731,32 @@ fn a_card_pressed_leaves_the_keys_to_the_panel() {
     assert_eq!(open_trial_of(&screen), None);
 }
 
+// Given: a trial open, the pointer on the tab, and a text field that had the focus when the last
+//        drawing ended (Escape takes the focus away before the page sees the key)
+// When: Escape is pressed
+// Then: the trial stays open; the next Escape, with no field remembered, closes it
+#[test]
+fn escape_that_ends_a_text_fields_focus_does_not_close_the_trial() {
+    let mut screen = member_screen_on(
+        polling(),
+        EvaluationMemberPhase::Finished,
+        two_cards(),
+        WIDEST,
+    );
+    screen.get_by_label("baseline #1: Completed").click();
+    asked(&mut screen);
+    screen
+        .state_mut()
+        .feature
+        .as_evaluation_mut()
+        .unwrap()
+        .text_focus_seen = true;
+    press(&mut screen, egui::Key::Escape);
+    assert!(open_trial_of(&screen).is_some());
+    press(&mut screen, egui::Key::Escape);
+    assert_eq!(open_trial_of(&screen), None);
+}
+
 // Given: a trial open and the pointer gone from the window
 // When: Escape and the down arrow are pressed
 // Then: the trial stays as it is and nothing is asked
@@ -1704,6 +1776,45 @@ fn the_keys_do_nothing_while_the_pointer_is_not_on_the_tab() {
     press(&mut screen, egui::Key::Escape);
     assert_eq!(open_trial_of(&screen), Some(("baseline".into(), 1)));
     assert!(asked(&mut screen).is_empty());
+}
+
+// Given: a trial open in a tab shorter than its page, scrolled down by the tab's own scroll area
+// When: the pointer is on the lower part of the tab, and Escape is pressed
+// Then: the trial closes, as it does before the page is scrolled
+#[test]
+fn the_keys_work_on_a_tab_scrolled_down() {
+    let mut screen = summary_screen(|value| {
+        let files: Vec<Value> = (0..40)
+            .map(|n| {
+                json!({"path": format!("crates/gui/src/file_{n}.rs"), "path_exact": true,
+                    "added": 1, "removed": 0, "binary": false})
+            })
+            .collect();
+        value["changed_files"] = json!(files);
+    });
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(700.0, 300.0));
+    screen.run_steps(2);
+    let top = screen.get_by_label("‹ Groups").rect().min.y;
+    screen.event(egui::Event::PointerMoved(egui::pos2(350.0, 150.0)));
+    screen.run_steps(2);
+    screen.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, -2_000.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    screen.run_steps(6);
+    assert!(
+        screen.get_by_label("‹ Groups").rect().min.y < top - 100.0,
+        "the tab scrolled down"
+    );
+    screen.event(egui::Event::PointerMoved(egui::pos2(350.0, 290.0)));
+    screen.run_steps(2);
+    assert!(open_trial_of(&screen).is_some());
+    press(&mut screen, egui::Key::Escape);
+    assert_eq!(open_trial_of(&screen), None);
 }
 
 /// Opens baseline #1 and, with the reads left unanswered, goes down to #2 and up to #1 again:
@@ -1876,6 +1987,28 @@ fn the_rail_has_a_dot_for_each_group_and_a_button_that_lays_the_rows_over_the_pa
     assert!(
         open_trial_of(&screen).is_some(),
         "Escape closed the rows only"
+    );
+
+    screen.get_by_label("Show groups").click();
+    screen.run_steps(2);
+    let blank = egui::pos2(900.0, 560.0);
+    screen.event(egui::Event::PointerMoved(blank));
+    for pressed in [true, false] {
+        screen.event(egui::Event::PointerButton {
+            pos: blank,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(2);
+    }
+    assert!(
+        screen.query_by_label("g-ok: Finished").is_none(),
+        "a press outside the rows closed them"
+    );
+    assert!(
+        open_trial_of(&screen).is_some(),
+        "the press outside closed the rows only"
     );
 
     screen.get_by_label("Show groups").click();
