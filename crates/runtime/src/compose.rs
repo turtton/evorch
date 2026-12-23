@@ -1525,10 +1525,15 @@ impl RoutedModel {
                     reason: crate::sdk_rejection::CONTINUATION_REFUSED.to_owned(),
                 });
             }
-            // An escalation review the SDK serves: whatever goes wrong with it refuses the review
-            // (no other member of a chain, no prompt-only request).
+            // An escalation review, user simulation or judging the SDK serves: whatever goes wrong
+            // with it refuses the request (no other member of a chain, no prompt-only request).
             let sdk_review = backend == Some(config::SubscriptionBackend::AgentSdk)
-                && invocation.purpose == event_bus::RequestPurpose::EscalationReview
+                && matches!(
+                    invocation.purpose,
+                    event_bus::RequestPurpose::EscalationReview
+                        | event_bus::RequestPurpose::UserSimulation
+                        | event_bus::RequestPurpose::Judging
+                )
                 && output_schema.is_some();
             if sdk_review && !client.supports_structured_output() {
                 // Known before anything is sent: only the profile the configuration names may
