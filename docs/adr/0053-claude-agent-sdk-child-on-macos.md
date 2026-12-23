@@ -62,8 +62,8 @@ store; it does not prove which account a misbehaving child talks to.
 
 - **The profile's own credential.** The child must read and refresh it. A compromised CLI can send
   it to the official hosts; it cannot send it anywhere else.
-- **The launch's own areas**: its transcript copy, config directory, private HOME, TMPDIR and work
-  directory are writable by the child. A tampered transcript copy is caught only as far as the
+- **The launch's own areas**: its transcript copy, config directory, private HOME and TMPDIR are
+  writable by the child (the shared working directory is readable, not writable; D3). A tampered transcript copy is caught only as far as the
   existing resume checks reach (binding, confirmed position, versions).
 - **Descendants that leave the process group** (ADR 0052 gap 2) survive the stop and keep the
   child's access, including write access to the profile store, until they exit. See D4.
@@ -365,12 +365,17 @@ and both spawns check them.
 **Requests the darwin CLI may add (measured in step 5).** With the same bridge environment as on
 Linux (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` included), the pinned darwin CLI may ask the API
 host for `GET /api/claude_code/policy_limits` and `GET /api/claude_code/settings`, at most once
-each per start, before the first turn; the Linux CLI of the same pin makes neither. Whether it does
+each per launch attempt, before that attempt's first turn; the Linux CLI of the same pin makes neither. Whether it does
 depends on the host: seen on a developer Mac and in the CI bridge suite, not in the CI stage-2
 suite. Both go through the relay to `api.anthropic.com`, which the egress policy already allows,
 carry the session's credential like the profile lookup, and come before any Messages request, so
 they cause no resend. Recorded as a macOS CLI difference, not blocked: on macOS the stage-2 request
-inventory allows each at most once per start and still refuses any other request.
+inventory reads the service's requests in arrival order, splits them into launch attempts at each
+attempt's credential lookup (the first request every start of the CLI makes), and takes out a
+request only if its method, host and path (the query split off) are exactly one of these two, it
+is the first of its path in its attempt, and the attempt has sent no Messages request yet; every
+other request stays in the inventory it compares. Fixtures that resemble them (another path, the
+platform host, another method), a late one and two in one attempt are refused.
 
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
@@ -446,9 +451,18 @@ not relied on.
   the group is gone, not that no descendant remains. This is accepted for this child by owner
   decision 2, which accepts it for every operation above. Two things narrow it: the exec
   allowlist means a descendant can only be one of the three binaries, and a regression test for
-  the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
-  a process baseline taken before the launch in a test that runs alone, that no process started by
-  the launch remains. A CLI version that leaves its group fails that test and needs a new decision.
+  the pin (`claude_agent_sdk_survivor`, run alone in the macOS job) checks, against a process
+  baseline taken before the launch, that no process started by the launch remains after its stop.
+  It covers the resident session (shut down after a turn, retired while its CLI waits for a held
+  answer, its start cancelled while only Node runs and again while the CLI's held profile lookup
+  waits, and its owner killed with `SIGKILL` after a turn), a structured auxiliary request, the
+  `WebSearch` session, the `/btw` fork (each answered, then cancelled while its held Messages
+  request waits), the sign-in's login (released at its page), the account check after it
+  (answered, then cancelled at its held profile lookup) and the re-proof after a rotated credential
+  (answered, then cancelled at its held profile lookup). Every stop comes after positive evidence
+  that the CLI runs: the held request has arrived and the CLI's process is listed while the
+  operation is still alive. A CLI version that leaves its group fails that test and needs a new
+  decision.
 - A survivor also keeps its profile's permission to connect to the launch's relay port after the
   host closed that listener; if an unrelated local service later takes the same port, the survivor
   could reach it. This needs both an escape and a port reuse; noted under the same owner decision,

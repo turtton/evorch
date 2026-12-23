@@ -15,7 +15,7 @@ mod mock;
 mod profile;
 
 use live_rig::LiveRig;
-use mock::MessagesFailure;
+use mock::{Logged, MessagesFailure};
 use providers::{
     ContentBlock, Role,
     provider::claude_agent_sdk::{SdkSignal, subscribe_signals},
@@ -36,38 +36,65 @@ async fn arrivals_after(failure: MessagesFailure) -> (LiveRig, usize, bool) {
     (rig, arrived, outcome.is_err())
 }
 
-/// The requests the darwin CLI of the pin may make once per start, before the first turn, and the
-/// linux CLI never does under the same bridge environment (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
-/// is set for both): the organisation's policy limits and settings. Whether it makes them depends
-/// on the host (seen on one Mac and in one CI suite, not in another). A macOS CLI difference
-/// recorded in ADR 0053 D3: each is allowed at most once per start, and nothing else.
-const DARWIN_START_REQUESTS: [&str; 2] = [
-    "GET /api/claude_code/policy_limits",
-    "GET /api/claude_code/settings",
+/// The requests the darwin CLI of the pin may make once per launch attempt, before its first
+/// turn, and the linux CLI never does under the same bridge environment
+/// (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set for both): the organisation's policy limits
+/// and settings, on the API host. Whether it makes them depends on the host (seen on one Mac and in
+/// one CI suite, not in another). A macOS CLI difference recorded in ADR 0053 D3.
+const OPTIONAL_START_PATHS: [&str; 2] = [
+    "/api/claude_code/policy_limits",
+    "/api/claude_code/settings",
 ];
+const API_HOST: &str = "api.anthropic.com";
 
-fn is_darwin_start_request(method_and_path: &str) -> bool {
-    cfg!(target_os = "macos")
-        && DARWIN_START_REQUESTS
-            .iter()
-            .any(|request| method_and_path.starts_with(request))
+fn is(entry: &Logged, method: &str, path: &str) -> bool {
+    entry.host == API_HOST && entry.method == method && entry.path == path
 }
 
-/// An inventory without the darwin start requests, after checking that each came at most once
-/// per start of the `starts` the run made.
-fn without_start_requests(found: Vec<String>, starts: usize) -> Vec<String> {
-    let (start, rest): (Vec<_>, Vec<_>) = found.into_iter().partition(|line| {
-        let mut parts = line.split(' ');
-        let (method, _host, path) = (parts.next(), parts.next(), parts.next());
-        method
-            .zip(path)
-            .is_some_and(|(method, path)| is_darwin_start_request(&format!("{method} {path}")))
-    });
-    for line in &start {
-        let count: usize = line.rsplit_once(" x").unwrap().1.parse().unwrap();
-        assert!(count <= starts, "at most one per start: {line}");
+/// The request log without the optional start requests, after checking each of them: exact
+/// method, host and path; at most once per launch attempt; and before the attempt's first
+/// Messages request. A launch attempt begins with its credential's profile lookup, the first
+/// request each start of the CLI makes. Where they are not allowed (`allow` false: Linux) nothing
+/// is taken out, so any of them stays in what the caller compares.
+fn without_optional_start_requests(log: &[Logged], allow: bool) -> Result<Vec<Logged>, String> {
+    let mut rest = Vec::new();
+    let mut seen_in_attempt: Vec<&str> = Vec::new();
+    let mut turn_started = false;
+    for (index, entry) in log.iter().enumerate() {
+        if is(entry, "GET", "/api/oauth/profile") {
+            seen_in_attempt.clear();
+            turn_started = false;
+        }
+        if is(entry, "POST", "/v1/messages") {
+            turn_started = true;
+        }
+        let optional = allow
+            && OPTIONAL_START_PATHS
+                .iter()
+                .any(|path| is(entry, "GET", path));
+        if !optional {
+            rest.push(entry.clone());
+            continue;
+        }
+        if turn_started {
+            return Err(format!(
+                "request {index} came after the attempt's first turn: {log:?}"
+            ));
+        }
+        if seen_in_attempt.contains(&entry.path.as_str()) {
+            return Err(format!(
+                "request {index} is the second of its attempt: {log:?}"
+            ));
+        }
+        seen_in_attempt.push(&entry.path);
     }
-    rest
+    Ok(rest)
+}
+
+/// [`without_optional_start_requests`] of a rig's log, as the platform allows them.
+fn checked_log(rig: &LiveRig) -> Vec<Logged> {
+    without_optional_start_requests(&rig.mock.request_log(), cfg!(target_os = "macos"))
+        .unwrap_or_else(|why| panic!("{why}"))
 }
 
 macro_rules! one_arrival {
@@ -80,24 +107,13 @@ macro_rules! one_arrival {
                 arrived, 1,
                 "one host permission is one upstream attempt: no internal resend"
             );
-            let seen = rig.mock.seen_requests();
+            let rest = checked_log(&rig);
             assert!(
-                seen.iter().all(|(_, line)| {
-                    line.starts_with("GET /api/oauth/profile") || is_darwin_start_request(line)
-                }),
-                "no other request follows a failure: {seen:?}"
+                rest.iter()
+                    .all(|entry| is(entry, "GET", "/api/oauth/profile")
+                        || is(entry, "POST", "/v1/messages")),
+                "no other request follows a failure: {rest:?}"
             );
-            for request in DARWIN_START_REQUESTS {
-                assert!(
-                    seen.iter()
-                        .filter(
-                            |(_, line)| is_darwin_start_request(line) && line.starts_with(request)
-                        )
-                        .count()
-                        <= 1,
-                    "at most once for the one start: {seen:?}"
-                );
-            }
         }
     };
 }
@@ -283,23 +299,110 @@ async fn a_service_that_reports_no_overage_leaves_the_fields_but_the_cli_default
 }
 
 /// Every request that reached the service, as \`METHOD host path\` with how many times, sorted.
+/// What reached the service, the optional start requests checked and taken out, counted by
+/// method, host and path.
 fn inventory(rig: &LiveRig) -> Vec<String> {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for (host, line) in rig.mock.seen_requests() {
-        let mut parts = line.split(' ');
-        let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
-        let path = path.split('?').next().unwrap();
-        *counts.entry(format!("{method} {host} {path}")).or_default() += 1;
-    }
-    for host in rig.mock.message_hosts() {
+    for entry in checked_log(rig) {
         *counts
-            .entry(format!("POST {host} /v1/messages"))
+            .entry(format!("{} {} {}", entry.method, entry.host, entry.path))
             .or_default() += 1;
     }
     counts
         .into_iter()
         .map(|(k, n)| format!("{k} x{n}"))
         .collect()
+}
+
+fn logged(host: &str, method: &str, path: &str) -> Logged {
+    Logged {
+        host: host.into(),
+        method: method.into(),
+        path: path.into(),
+    }
+}
+
+fn profile_lookup() -> Logged {
+    logged(API_HOST, "GET", "/api/oauth/profile")
+}
+
+fn messages() -> Logged {
+    logged(API_HOST, "POST", "/v1/messages")
+}
+
+fn settings() -> Logged {
+    logged(API_HOST, "GET", "/api/claude_code/settings")
+}
+
+fn policy_limits() -> Logged {
+    logged(API_HOST, "GET", "/api/claude_code/policy_limits")
+}
+
+// Given: the log of two launch attempts, each with its profile lookup, its optional requests in
+//        either order before the first turn, and the turns of the second
+// When: the optional start requests are checked where they are allowed, and where they are not
+// Then: allowed, exactly they are taken out and the rest keeps its order; not allowed, nothing is
+//       taken out
+#[test]
+fn the_optional_start_requests_are_taken_out_once_per_attempt_before_its_turn() {
+    let log = vec![
+        profile_lookup(),
+        settings(),
+        policy_limits(),
+        profile_lookup(),
+        policy_limits(),
+        messages(),
+        messages(),
+    ];
+    assert_eq!(
+        without_optional_start_requests(&log, true).unwrap(),
+        vec![profile_lookup(), profile_lookup(), messages(), messages()]
+    );
+    assert_eq!(without_optional_start_requests(&log, false).unwrap(), log);
+}
+
+// Given: requests that only look like the optional ones: another path below or beside them, the
+//        same path on the platform host, and another method
+// When: they are checked where the optional requests are allowed
+// Then: none of them is taken out, so an inventory that compares the rest sees each
+#[test]
+fn a_request_that_only_resembles_an_optional_one_is_kept() {
+    let resembling = vec![
+        logged(API_HOST, "GET", "/api/claude_code/settings_extra"),
+        logged(API_HOST, "GET", "/api/claude_code/policy_limits/other"),
+        logged("platform.claude.com", "GET", "/api/claude_code/settings"),
+        logged(API_HOST, "POST", "/api/claude_code/settings"),
+    ];
+    let mut log = vec![profile_lookup()];
+    log.extend(resembling.iter().cloned());
+    let mut kept = vec![profile_lookup()];
+    kept.extend(resembling);
+    assert_eq!(without_optional_start_requests(&log, true).unwrap(), kept);
+}
+
+// Given: an optional request after the attempt's first Messages request (late, or after a failure)
+// When: it is checked
+// Then: it is refused
+#[test]
+fn an_optional_request_after_the_first_turn_is_refused() {
+    let log = vec![profile_lookup(), messages(), settings()];
+    assert!(without_optional_start_requests(&log, true).is_err());
+}
+
+// Given: two attempts, the first with the settings asked twice and the second with none (the same
+//        total as once each)
+// When: it is checked
+// Then: the second request of the first attempt is refused
+#[test]
+fn an_optional_request_twice_in_one_attempt_is_refused_whatever_the_total() {
+    let log = vec![
+        profile_lookup(),
+        settings(),
+        settings(),
+        profile_lookup(),
+        messages(),
+    ];
+    assert!(without_optional_start_requests(&log, true).is_err());
 }
 
 async fn two_turns(rig: &LiveRig, run: &str) {
@@ -318,14 +421,14 @@ async fn two_turns(rig: &LiveRig, run: &str) {
 //       one Messages request per turn, and the one token refresh the expired start needs; the
 //       organisation settings, policy limits and every other non-essential request are never
 //       made, so none of their answers (a body, \`{}\`, 404) can cause a resend; on macOS the
-//       darwin CLI may ask for the policy limits and the settings, at most once per start, and
-//       nothing else
+//       darwin CLI may ask for the policy limits and the settings, at most once per launch
+//       attempt and before its first turn, and nothing else
 #[tokio::test(flavor = "multi_thread")]
 async fn the_requests_of_a_start_and_of_each_turn_are_all_accounted_for() {
     let rig = LiveRig::new().await;
     two_turns(&rig, "run-inv").await;
     assert_eq!(
-        without_start_requests(inventory(&rig), 1),
+        inventory(&rig),
         vec![
             "GET api.anthropic.com /api/oauth/profile x1",
             "POST api.anthropic.com /v1/messages x2",
@@ -348,7 +451,7 @@ async fn an_expired_credential_adds_exactly_one_token_refresh() {
     // The start looks the credential up (refused with the expired token), refreshes it once, and
     // looks it up again, the second time for the account check of the next attempt.
     assert_eq!(
-        without_start_requests(found, 2),
+        found,
         vec![
             "GET api.anthropic.com /api/oauth/profile x3",
             "POST api.anthropic.com /v1/messages x2",
