@@ -26,6 +26,9 @@ const MAX_JSON_FIELDS_BYTES: usize = 512;
 const MAX_CWD_BYTES: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CHECK_LINES: usize = 500;
+/// How many checks are listed by name and state, and how long a listed name may be (#2019).
+const MAX_CHECK_ITEMS: usize = 64;
+const MAX_CHECK_NAME_CHARS: usize = 64;
 const MAX_OUTSTANDING: usize = 256;
 /// How long a viewed head may be trusted by the merge that follows it.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(300);
@@ -129,12 +132,26 @@ struct ViewObs {
     decision: Option<Decision>,
 }
 
-#[derive(Clone, Copy, Debug)]
+const BUCKETS: [&str; 5] = ["pass", "fail", "pending", "skipping", "cancel"];
+
+/// One check as the reviewer sees it. The name is pull-request text, so it is cut and limited to
+/// a plain character set (see [`check_name`]); the state is one of the five known buckets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct CheckEntry {
+    name: String,
+    state: &'static str,
+}
+
+#[derive(Clone, Debug)]
 struct ChecksObs {
     target: Target,
     at: Instant,
     /// pass, fail, pending, skipping, cancel
     counts: [u32; 5],
+    /// At most [`MAX_CHECK_ITEMS`] checks, in the order `gh` listed them.
+    items: Vec<CheckEntry>,
+    /// A check was left out of `items` or a name was cut or altered.
+    truncated: bool,
 }
 
 const _: () = assert!(size_of::<ViewObs>() < 200 && size_of::<ChecksObs>() < 200);
@@ -370,22 +387,59 @@ fn parse_view(body: &str, target: Target, at: Instant) -> Option<ViewObs> {
     })
 }
 
+/// A check name as sent: at most [`MAX_CHECK_NAME_CHARS`] characters, each of a plain ASCII set;
+/// any other character reads as `?`. The flag is set when the name was cut or altered, so a
+/// listed name is never mistaken for the complete original.
+fn check_name(name: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut changed = false;
+    for (index, c) in name.chars().enumerate() {
+        if index == MAX_CHECK_NAME_CHARS {
+            return (out, true);
+        }
+        if c.is_ascii_alphanumeric() || " _./:()[]+@,=#-".contains(c) {
+            out.push(c);
+        } else {
+            out.push('?');
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
 fn parse_checks(body: &str, target: Target, at: Instant) -> Option<ChecksObs> {
     let mut counts = [0u32; 5];
+    let mut items = Vec::new();
+    let mut truncated = false;
     let mut lines = 0usize;
     for line in body.strip_suffix('\n').unwrap_or(body).split('\n') {
         lines += 1;
         let mut columns = line.split('\t');
-        let bucket = columns.nth(1)?;
+        let name = columns.next()?;
+        let bucket = columns.next()?;
         if lines > MAX_CHECK_LINES || columns.count() != 3 {
             return None;
         }
-        let slot = ["pass", "fail", "pending", "skipping", "cancel"]
-            .iter()
-            .position(|known| *known == bucket)?;
+        let slot = BUCKETS.iter().position(|known| *known == bucket)?;
         counts[slot] += 1;
+        if items.len() < MAX_CHECK_ITEMS {
+            let (name, changed) = check_name(name);
+            truncated |= changed;
+            items.push(CheckEntry {
+                name,
+                state: BUCKETS[slot],
+            });
+        } else {
+            truncated = true;
+        }
     }
-    (lines > 0 && !body.is_empty()).then_some(ChecksObs { target, at, counts })
+    (lines > 0 && !body.is_empty()).then_some(ChecksObs {
+        target,
+        at,
+        counts,
+        items,
+        truncated,
+    })
 }
 
 fn observe(candidate: Candidate, result: &ToolResult, now: Instant) -> Option<Observation> {
@@ -542,7 +596,7 @@ impl RunVerifications {
             if log.overflow || log.outstanding.front() != Some(&tag) {
                 return None;
             }
-            (log.view?, log.checks?)
+            (log.view?, log.checks.clone()?)
         };
         if view.target != target || checks.target != target || Some(view.head) != merge.head {
             return None;
@@ -571,6 +625,8 @@ impl RunVerifications {
                 pending: checks.counts[2],
                 skipping: checks.counts[3],
                 cancel: checks.counts[4],
+                items: checks.items,
+                items_truncated: checks.truncated,
             },
         })
     }
@@ -624,6 +680,9 @@ struct ChecksItem {
     pending: u32,
     skipping: u32,
     cancel: u32,
+    /// Each check's name and state (bounded). Complete only when `items_truncated` is false.
+    items: Vec<CheckEntry>,
+    items_truncated: bool,
 }
 
 #[cfg(test)]

@@ -104,11 +104,13 @@ enum Purpose {
 /// A test model whose automatic review answers from the exact JSON payload it was sent: it
 /// approves a merge only when the payload itself carries the purpose, the matching final-review
 /// approvals for the pinned head, and an open, non-draft pull request with no failing or pending
-/// check. Agent turns are scripted.
+/// check. When a required check is named, it also needs that check listed as passing in the
+/// payload (#2019). Agent turns are scripted.
 struct PayloadModel {
     scripted: Arc<ScriptedModel>,
     purpose: Purpose,
     reviews: Mutex<Vec<Value>>,
+    required_check: Mutex<Option<&'static str>>,
 }
 
 impl PayloadModel {
@@ -121,6 +123,7 @@ impl PayloadModel {
             scripted,
             purpose,
             reviews: Mutex::new(Vec::new()),
+            required_check: Mutex::new(None),
         }
     }
 
@@ -228,6 +231,18 @@ impl PayloadModel {
             verification["checks"]["fail"] == 0 && verification["checks"]["pending"] == 0;
         if !view_ok || !checks_ok {
             return deny("the pull request or its checks are not ready");
+        }
+        if let Some(required) = *self.required_check.lock().unwrap() {
+            let listed_passing = verification["checks"]["items"]
+                .as_array()
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["name"] == required && item["state"] == "pass")
+                });
+            if !listed_passing {
+                return deny("the required check is not shown as passing");
+            }
         }
         json!({"approve": true, "reason": "payload shows the reviewed head", "risk_level": "low", "scope_match": "full"})
             .to_string()
@@ -387,6 +402,20 @@ impl World {
     /// registered with its `review_basis`, and a separate merge Worker that views, checks and
     /// merges the head. Every run ends on its terminal event.
     async fn run(&self, declared: Declared, merge: &str) -> Outcome {
+        self.run_script(
+            declared,
+            vec![
+                host_call("view", &view_command(12)),
+                host_call("checks", &checks_command(12)),
+                host_call("merge", merge),
+                finish(),
+            ],
+        )
+        .await
+    }
+
+    /// [`World::run`] with the merge Worker's own turns.
+    async fn run_script(&self, declared: Declared, merge_turns: Vec<ChatResponse>) -> Outcome {
         let scripted = &self.scripted;
         scripted
             .add_keyed(
@@ -417,15 +446,7 @@ impl World {
             )
             .await;
         scripted
-            .add_keyed(
-                "MERGE",
-                [
-                    Ok(host_call("view", &view_command(12))),
-                    Ok(host_call("checks", &checks_command(12))),
-                    Ok(host_call("merge", merge)),
-                    Ok(finish()),
-                ],
-            )
+            .add_keyed("MERGE", merge_turns.into_iter().map(Ok))
             .await;
 
         let mut events = self.bus.subscribe();
@@ -695,6 +716,155 @@ async fn a_different_head_admin_or_unready_checks_runs_nothing() {
         format!("gh pr merge 12 --repo other/repo --squash --match-head-commit {SHA_A}");
     let outcome = world.run(Declared::Approve, &other_repo).await;
     assert!(outcome.item().is_none());
+    assert!(
+        outcome.merge_review()["context"]
+            .get("run_verification")
+            .is_none()
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+}
+
+/// `gh pr checks` output for `rows` (name, bucket), as the real command prints it.
+fn checks_output(rows: impl IntoIterator<Item = (String, &'static str)>) -> String {
+    rows.into_iter()
+        .map(|(name, bucket)| format!("{name}\t{bucket}\t1m\thttps://ci/{name}\t\n"))
+        .collect()
+}
+
+fn jobs(prefix: &str, count: usize, bucket: &'static str) -> Vec<(String, &'static str)> {
+    (1..=count)
+        .map(|n| (format!("{prefix}-{n}"), bucket))
+        .collect()
+}
+
+const REQUIRED_CHECK: &str = "macos-seatbelt";
+
+/// A world whose reviewer needs [`REQUIRED_CHECK`] to be shown as passing, with a passing view of
+/// the pull request and the given checks.
+fn world_requiring_check(rows: Vec<(String, &'static str)>) -> World {
+    let world = World::new();
+    *world.model.required_check.lock().unwrap() = Some(REQUIRED_CHECK);
+    world.gh.passing_view(12, SHA_A);
+    world.gh.checks(12, &checks_output(rows), 0);
+    world
+}
+
+// Given: 25 passing checks, one of them named macos-seatbelt, and 4 skipped, and a current-head
+// approval / When: the merge is reviewed / Then: the request counts them as before and also lists
+// each check by name and state, so the reviewer can confirm macos-seatbelt passed, and the merge
+// runs once (the refused #2008 review saw only the counts)
+#[tokio::test]
+async fn a_named_required_check_is_shown_as_passing_and_the_merge_runs_once() {
+    let mut rows = jobs("job", 24, "pass");
+    rows.push((REQUIRED_CHECK.to_owned(), "pass"));
+    rows.extend(jobs("optional", 4, "skipping"));
+    let world = world_requiring_check(rows);
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+
+    let checks = &outcome.merge_review()["context"]["run_verification"]["checks"];
+    assert_eq!(
+        (checks["pass"].clone(), checks["skipping"].clone()),
+        (json!(25), json!(4))
+    );
+    assert_eq!(checks["items_truncated"], false);
+    let items = checks["items"].as_array().expect("per-check items");
+    assert_eq!(items.len(), 29);
+    assert!(items.contains(&json!({"name": REQUIRED_CHECK, "state": "pass"})));
+    assert!(items.contains(&json!({"name": "optional-1", "state": "skipping"})));
+    assert_eq!(
+        outcome.results["merge"],
+        (false, "exit_code: 0\nmerge done".to_owned())
+    );
+    assert_eq!(outcome.merges.len(), 1);
+}
+
+// Given: the same counts but the named check skipped, or listed beyond the cap, or the approval,
+// head or checks evidence missing / When: the merge is reviewed / Then: the request shows exactly
+// that, the reviewer refuses, and no merge runs
+#[tokio::test]
+async fn a_named_check_that_is_not_shown_as_passing_or_missing_evidence_runs_nothing() {
+    // The named check is among the skipped ones: the counts are 24 pass / 5 skipping.
+    let mut rows = jobs("job", 24, "pass");
+    rows.push((REQUIRED_CHECK.to_owned(), "skipping"));
+    rows.extend(jobs("optional", 4, "skipping"));
+    let world = world_requiring_check(rows);
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    let checks = &outcome.merge_review()["context"]["run_verification"]["checks"];
+    assert_eq!(
+        (checks["pass"].clone(), checks["skipping"].clone()),
+        (json!(24), json!(5))
+    );
+    assert!(
+        checks["items"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": REQUIRED_CHECK, "state": "skipping"}))
+    );
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
+
+    // The named check is past the list cap: the list says it is incomplete and does not show it.
+    let mut rows = jobs("job", 70, "pass");
+    rows.push((REQUIRED_CHECK.to_owned(), "pass"));
+    let world = world_requiring_check(rows);
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_A))
+        .await;
+    let checks = &outcome.merge_review()["context"]["run_verification"]["checks"];
+    assert_eq!(checks["pass"], 71);
+    assert_eq!(checks["items_truncated"], true);
+    assert!(
+        !checks["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == REQUIRED_CHECK)
+    );
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    let passing = || {
+        let mut rows = jobs("job", 24, "pass");
+        rows.push((REQUIRED_CHECK.to_owned(), "pass"));
+        rows
+    };
+
+    // No final-review approval at all: the named check passes but there is no approval item.
+    let world = world_requiring_check(passing());
+    let outcome = world.run(Declared::None, &merge_command(12, SHA_A)).await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // The merge pins a head other than the approved and viewed one.
+    let world = world_requiring_check(passing());
+    let outcome = world
+        .run(Declared::Approve, &merge_command(12, SHA_B))
+        .await;
+    assert!(outcome.item().is_none());
+    assert!(outcome.results["merge"].0);
+    assert!(outcome.merges.is_empty());
+
+    // A later `gh pr view` after the checks clears them: there is no CI evidence at all, even
+    // though the named check passed.
+    let world = world_requiring_check(passing());
+    let outcome = world
+        .run_script(
+            Declared::Approve,
+            vec![
+                host_call("view", &view_command(12)),
+                host_call("checks", &checks_command(12)),
+                host_call("view-again", &view_command(12)),
+                host_call("merge", &merge_command(12, SHA_A)),
+                finish(),
+            ],
+        )
+        .await;
     assert!(
         outcome.merge_review()["context"]
             .get("run_verification")

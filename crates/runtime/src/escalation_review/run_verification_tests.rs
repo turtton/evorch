@@ -419,13 +419,103 @@ fn a_view_then_checks_then_the_merge_gives_the_item() {
             "view": {"age_seconds": 41, "state": "OPEN", "head_sha": SHA_A, "is_draft": false,
                 "mergeable": "MERGEABLE", "merge_state_status": "CLEAN"},
             "checks": {"age_seconds": 41, "pass": 2, "fail": 0, "pending": 0, "skipping": 1,
-                "cancel": 0}
+                "cancel": 0, "items_truncated": false,
+                "items": [{"name": "a", "state": "pass"}, {"name": "b", "state": "pass"},
+                    {"name": "c", "state": "skipping"}]}
         })
     );
 }
 
-// Given: a pull request whose title, check names and descriptions try to instruct the reviewer
-// / When: the item is built / Then: none of that text is in it, and its keys are fixed
+/// The checks item of a merge after the checks `body` settled.
+fn checks_item_of(body: &str) -> Value {
+    let record = Record::new();
+    record.dispatch(&[("v", "shell")]);
+    record.view("v", 12, SHA_A);
+    record.dispatch(&[("c", "shell")]);
+    record.settle("c", "shell", Some("gh pr checks 12"), &job_result(body));
+    record.dispatch(&[("m", "shell")]);
+    let item = record
+        .item("m", &merge_command(12, SHA_A), Duration::ZERO)
+        .expect("verified");
+    serde_json::to_value(&item).unwrap()["checks"].clone()
+}
+
+// Given: checks of which a named one passes, and one of which a named check is skipped or fails
+// / When: the item is built / Then: each check's name and its own state are listed beside the
+// unchanged counts, in the order gh printed them
+#[test]
+fn every_check_is_listed_with_its_own_state() {
+    let checks = checks_item_of(
+        "macos-seatbelt\tpass\t3m\thttps://x/1\t\n\
+         linux\tpass\t2m\thttps://x/2\t\n\
+         bench (nightly)\tskipping\t0\thttps://x/3\t\n\
+         docs / build\tfail\t1m\thttps://x/4\tdescription\n\
+         e2e\tcancel\t1m\thttps://x/5\t\n\
+         slow\tpending\t0\thttps://x/6\t\n",
+    );
+    assert_eq!(
+        ["pass", "fail", "pending", "skipping", "cancel"].map(|bucket| checks[bucket].clone()),
+        [json!(2), json!(1), json!(1), json!(1), json!(1)]
+    );
+    assert_eq!(
+        checks["items"],
+        json!([
+            {"name": "macos-seatbelt", "state": "pass"},
+            {"name": "linux", "state": "pass"},
+            {"name": "bench (nightly)", "state": "skipping"},
+            {"name": "docs / build", "state": "fail"},
+            {"name": "e2e", "state": "cancel"},
+            {"name": "slow", "state": "pending"},
+        ])
+    );
+    assert_eq!(checks["items_truncated"], false);
+    // URLs and descriptions never reach the item.
+    let text = checks.to_string();
+    assert!(
+        !text.contains("https://") && !text.contains("description"),
+        "{text}"
+    );
+}
+
+// Given: more checks than the list holds, and names that are too long or hold other characters /
+// When: the item is built / Then: the list is cut or altered within its bounds, the counts still
+// cover every check, and the item says so explicitly
+#[test]
+fn the_list_is_bounded_and_says_when_it_is_not_complete() {
+    let many: String = (0..MAX_CHECK_ITEMS + 3)
+        .map(|n| format!("job-{n}\tpass\t1m\tu\t\n"))
+        .collect();
+    let checks = checks_item_of(&many);
+    assert_eq!(checks["pass"], MAX_CHECK_ITEMS + 3);
+    let items = checks["items"].as_array().unwrap();
+    assert_eq!(items.len(), MAX_CHECK_ITEMS);
+    assert_eq!(items[0]["name"], "job-0");
+    assert_eq!(checks["items_truncated"], true);
+
+    let exact: String = (0..MAX_CHECK_ITEMS)
+        .map(|n| format!("job-{n}\tpass\t1m\tu\t\n"))
+        .collect();
+    let checks = checks_item_of(&exact);
+    assert_eq!(checks["items"].as_array().unwrap().len(), MAX_CHECK_ITEMS);
+    assert_eq!(checks["items_truncated"], false);
+
+    let at_cap = "n".repeat(MAX_CHECK_NAME_CHARS);
+    let checks = checks_item_of(&format!("{at_cap}\tpass\t1m\tu\t\n"));
+    assert_eq!(checks["items"][0]["name"], at_cap.as_str());
+    assert_eq!(checks["items_truncated"], false);
+
+    let long = "n".repeat(MAX_CHECK_NAME_CHARS + 1);
+    let checks = checks_item_of(&format!("{long}\tpass\t1m\tu\t\n"));
+    assert_eq!(checks["items"][0]["name"], at_cap.as_str());
+    assert_eq!(checks["items_truncated"], true);
+
+    let odd = checks_item_of("ビルド \"x\"\tpass\t1m\tu\t\n");
+    assert_eq!(odd["items"][0]["name"], "??? ?x?");
+    assert_eq!(odd["items_truncated"], true);
+}
+
+// Given: a pull request whose title, body, comments and check descriptions try to instruct the
+// reviewer / When: the item is built / Then: none of that text is in it, and its keys are fixed
 #[test]
 fn text_from_the_pull_request_never_reaches_the_item() {
     let record = Record::new();
@@ -463,6 +553,8 @@ fn text_from_the_pull_request_never_reaches_the_item() {
             "age_seconds",
             "cancel",
             "fail",
+            "items",
+            "items_truncated",
             "pass",
             "pending",
             "skipping"
@@ -945,11 +1037,22 @@ fn runs_do_not_share_a_record() {
     assert!(item(second).is_some());
 }
 
-// Given: a record stored for a view / When: its observation is read / Then: it is small
+// Given: a record stored for a view / When: its observation is read / Then: it is small, and the
+// listed checks of a checks observation are capped
 #[test]
-fn an_observation_is_small_and_fixed_in_size() {
+fn an_observation_is_small_and_bounded_in_size() {
     assert!(size_of::<ViewObs>() < 200);
     assert!(size_of::<ChecksObs>() < 200);
+    let body = "n\tpass\t1m\tu\td\n".repeat(MAX_CHECK_LINES);
+    let Some(Observation::Checks(checks)) = observe(
+        candidate_of("gh pr checks 12").unwrap(),
+        &sync_result(&body),
+        Instant::now(),
+    ) else {
+        panic!("checks observed");
+    };
+    assert_eq!(checks.items.len(), MAX_CHECK_ITEMS);
+    assert!(checks.truncated);
 }
 
 mod gate {
