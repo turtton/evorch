@@ -27,7 +27,7 @@ use super::{
     stop::{QuotaWarningPolicy, StopReason},
 };
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-6";
 
 /// What one scripted call does. Anything not scripted is an arrival that the test did not expect.
 #[derive(Clone)]
@@ -141,7 +141,7 @@ impl Driver for Scripted {
         }];
         messages.extend_from_slice(conversation);
         serde_json::from_value(serde_json::json!({
-            "model": MODEL, "max_tokens": 128, "messages": messages,
+            "model": MODEL, "max_tokens": fixture::MAX_OUTPUT_TOKENS, "messages": messages,
             "observation": {"run_id": run_id}
         }))
         .unwrap()
@@ -651,7 +651,7 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
     let mut tool = ok(5000, 0);
     tool.asks_for_tool = true;
     let mut long = ok(5000, 0);
-    long.output = 129;
+    long.output = fixture::MAX_OUTPUT_TOKENS + 1;
     let mut auxiliary = ok(5000, 0);
     auxiliary.extra_model_tokens = 700;
     let mut retry = ok(5000, 0);

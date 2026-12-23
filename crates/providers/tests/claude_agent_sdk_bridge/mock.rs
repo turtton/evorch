@@ -1238,20 +1238,39 @@ fn describe(body: &Value) -> Recorded {
     }
 }
 
-/// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
-/// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
-/// and the messages, with `cache_control` markers removed.
-fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("cache_control");
-                map.values_mut().for_each(strip);
-            }
-            Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
+/// Removes the SDK's cache breakpoint from the top level of each block of `blocks`: where the
+/// CLI puts `cache_control` moves from request to request, and it is not part of the input. It
+/// is removed nowhere else: a key of that name inside a tool's schema or a block's own value is
+/// input like any other.
+fn without_breakpoints(blocks: &mut Value) {
+    for block in blocks.as_array_mut().into_iter().flatten() {
+        if let Value::Object(map) = block {
+            map.remove("cache_control");
         }
     }
+}
+
+/// The one representation difference of the CLI's own serialization of `system` and `user`
+/// entries of `messages` (the host's instructions never travel in `messages`, so a `system`
+/// entry is the CLI's own; a user message's text is the host's, and only its form is the CLI's):
+/// the same text as a plain string once later messages follow it and as one text block, which
+/// carries the cache breakpoint, while it is the newest. Only that equivalence is made: a string
+/// and exactly one `{type: text, text}` block with byte-identical text count as the same bytes.
+/// The text, the role, the position, `output_config` and every other attribute stay
+/// significant; several blocks, another block type, a block with another attribute and every
+/// other role are left as they are and compare exactly.
+fn canonical_text_form(message: &mut Value) {
+    if (message["role"] == "system" || message["role"] == "user")
+        && let Value::String(text) = message["content"].clone()
+    {
+        message["content"] = json!([{"type": "text", "text": text}]);
+    }
+}
+
+/// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
+/// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
+/// and the messages, with the SDK's cache breakpoints removed (see [`without_breakpoints`]).
+pub fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
     let mut system = body["system"].clone();
     if let Value::Array(blocks) = &mut system {
         blocks.retain(|b| {
@@ -1260,9 +1279,9 @@ fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
                 .is_some_and(|t| t.starts_with("x-anthropic-billing-header"))
         });
     }
+    without_breakpoints(&mut system);
     let mut out = Vec::new();
-    for mut part in [system, body["tools"].clone()] {
-        strip(&mut part);
+    for part in [system, body["tools"].clone()] {
         out.extend(serde_json::to_vec(&part).unwrap());
         out.push(b'\n');
     }
@@ -1271,7 +1290,8 @@ fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
         if string_content_as_blocks && let Value::String(text) = message["content"].clone() {
             message["content"] = json!([{"type": "text", "text": text}]);
         }
-        strip(&mut message);
+        without_breakpoints(&mut message["content"]);
+        canonical_text_form(&mut message);
         out.extend(serde_json::to_vec(&message).unwrap());
         out.push(b'\n');
     }

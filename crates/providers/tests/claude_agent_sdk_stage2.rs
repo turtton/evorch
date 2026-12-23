@@ -18,7 +18,9 @@ use live_rig::LiveRig;
 use mock::MessagesFailure;
 use providers::{
     ContentBlock, Role,
-    provider::claude_agent_sdk::{SdkSignal, subscribe_signals},
+    provider::claude_agent_sdk::{
+        SdkSignal, measure::fixture::MAX_OUTPUT_TOKENS, subscribe_signals,
+    },
 };
 
 fn first_turn(text: &str) -> Vec<providers::Message> {
@@ -360,35 +362,64 @@ async fn rehearse_with(
     (report, sheets)
 }
 
-fn without_cache_control(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "cache_control")
-                .map(|(key, inner)| (key.clone(), without_cache_control(inner)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(without_cache_control).collect()),
-        other => other.clone(),
+/// The blocks of `blocks` without the SDK's cache breakpoint, which sits at the top level of a
+/// block and moves from request to request. A `cache_control` anywhere else (a tool's schema, a
+/// block's own value) is input like any other and stays.
+fn blocks_without_breakpoint(blocks: &Value) -> Value {
+    let mut blocks = blocks.clone();
+    for block in blocks.as_array_mut().into_iter().flatten() {
+        if let Some(map) = block.as_object_mut() {
+            map.remove("cache_control");
+        }
     }
+    blocks
+}
+
+/// A message as it counts for the wire prefix. Besides the breakpoint (above), one thing the CLI
+/// itself does is made equal: the form of a `role: "system"` entry of `messages` (the host's
+/// instructions never travel there, the client extracts them, so it is the CLI's own) and of a
+/// `role: "user"` entry (its text is the host's, only its form is the CLI's): the text as a
+/// plain string once later messages follow it and as one text block, the one that carries the
+/// breakpoint, while it is the newest. Exactly those two forms of one text are the same message.
+/// The text, the role, the position, `output_config` and every other attribute stay significant;
+/// several blocks, another block type and a block with another attribute are not made equal to a
+/// string; no other role is touched.
+fn wire_message(message: &Value) -> Value {
+    let mut message = message.clone();
+    message["content"] = blocks_without_breakpoint(&message["content"]);
+    if (message["role"] == "system" || message["role"] == "user")
+        && let Some(text) = message["content"].as_str().map(str::to_owned)
+    {
+        message["content"] = serde_json::json!([{"type": "text", "text": text}]);
+    }
+    message
 }
 
 /// Why `next` is not a continuation of `previous` as far as the host owns the wire: the
 /// instructions after the SDK's own billing header, the ordered tools, and the messages that
-/// `previous` already carried, byte for byte (ignoring where the SDK put `cache_control`).
+/// `previous` already carried, byte for byte (ignoring where the SDK put `cache_control` and the
+/// two forms of the CLI's own system entry, see [`wire_message`]).
 fn host_prefix_broken(previous: &Value, next: &Value) -> Option<String> {
-    let (previous, next) = (without_cache_control(previous), without_cache_control(next));
-    let rest = |body: &Value| body["system"].as_array().map(|s| s[1..].to_vec());
-    if rest(&previous) != rest(&next) {
+    let rest = |body: &Value| {
+        body["system"]
+            .as_array()
+            .map(|s| blocks_without_breakpoint(&Value::Array(s[1..].to_vec())))
+    };
+    if rest(previous) != rest(next) {
         return Some("the instructions after the billing header changed".into());
     }
     if previous["tools"] != next["tools"] {
         return Some("the tool catalog or its order changed".into());
     }
-    let (old, new) = (
-        previous["messages"].as_array().cloned().unwrap_or_default(),
-        next["messages"].as_array().cloned().unwrap_or_default(),
-    );
+    let messages = |body: &Value| -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(wire_message)
+            .collect()
+    };
+    let (old, new) = (messages(previous), messages(next));
     if new.len() < old.len() || new[..old.len()] != old[..] {
         return Some("a message the previous request carried was rewritten".into());
     }
@@ -420,6 +451,20 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
     );
     let wire = rig.mock.requests();
     assert_eq!(wire.len(), 6, "one arrival per permission");
+    // The live check names one model, one effort and one output limit: every one of the six
+    // arrivals (A1 B1 A2 B2 and the parallel pair) carries exactly those, so a follow-up that
+    // changed a setting could not pass as a rehearsal.
+    for (n, request) in wire.iter().enumerate() {
+        let body = &request.body;
+        assert_eq!(body["model"], "claude-sonnet-5-6", "arrival {n}");
+        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS, "arrival {n}");
+        assert_eq!(body["output_config"]["effort"], "low", "arrival {n}");
+        assert!(
+            body["thinking"].get("budget_tokens").is_none(),
+            "arrival {n}: {}",
+            body["thinking"]
+        );
+    }
     let [a1, b1, a2, b2] = [&wire[0], &wire[1], &wire[2], &wire[3]];
     assert_eq!(host_prefix_broken(&a1.body, &a2.body), None);
     assert_eq!(host_prefix_broken(&b1.body, &b2.body), None);
@@ -431,6 +476,28 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
     // What B1 shared with A1 is far below that line: the preamble only.
     assert!(b1.cached_bytes + 32 * mock::BYTES_PER_TOKEN < b1.prompt_bytes);
     assert!(b1.cached_bytes > 0);
+    // Each follow-up puts its cache breakpoint at or after the end of the request it continues,
+    // so the whole previous input is before the breakpoint (the CLI moves it, it never leaves
+    // the previous tail uncovered).
+    let tail = |body: &Value| body["messages"].as_array().unwrap().len() - 1;
+    let breakpoint = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rposition(|message| {
+                message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
+            })
+            .expect("a cache breakpoint on a message")
+    };
+    for (previous, next) in [(a1, a2), (b1, b2)] {
+        assert!(
+            breakpoint(&next.body) >= tail(&previous.body),
+            "the follow-up's breakpoint is before the previous request's tail"
+        );
+    }
     // The parallel follow-ups continue their own sessions too.
     let third: Vec<&mock::Recorded> = wire[4..].iter().collect();
     assert!(
@@ -443,6 +510,15 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
             .iter()
             .any(|r| host_prefix_broken(&b2.body, &r.body).is_none())
     );
+    for previous in [a2, b2] {
+        assert!(
+            third
+                .iter()
+                .any(|r| host_prefix_broken(&previous.body, &r.body).is_none()
+                    && breakpoint(&r.body) >= tail(&previous.body)),
+            "a parallel follow-up keeps the previous tail before its breakpoint"
+        );
+    }
 }
 
 // Given: copies of a real follow-up with one thing each changed
@@ -475,6 +551,319 @@ async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
             .is_some()
     );
     assert!(mutate(&|b| b["messages"] = Value::Array(Vec::new())).is_some());
+}
+
+/// The wire of the requests of a 5.x model, as the pinned CLI sends them. Its own `# Environment`
+/// entry is a `role: "system"` message with an `output_config`, and a user turn is a message of
+/// one text block; the newest message carries the cache breakpoint on its block and is a block,
+/// a message that later ones follow is a plain string. Returns three requests of one session:
+/// the first ends at the system entry, the second continues it with a tool call, its result and
+/// a user turn, the third adds an answer and a second user turn after the first one.
+fn cli_requests() -> [Value; 3] {
+    let text = "# Environment\nYou are powered by the model named Sonnet 5.6.";
+    let head = |messages: Vec<Value>| {
+        serde_json::json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cch=1"},
+                {"type": "text", "text": "SDK preamble", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "The host's instructions."},
+            ],
+            "tools": [{
+                "name": "mcp__evorch__read",
+                "description": "Read a file",
+                "input_schema": {"type": "object", "properties": {"cache_control": {"description": "a schema key"}}},
+            }],
+            "messages": messages,
+        })
+    };
+    let first_user = serde_json::json!({"role": "user", "content": [
+        {"type": "text", "text": "context"}, {"type": "text", "text": "hello"}]});
+    let system = |content: Value| serde_json::json!({"role": "system", "output_config": {"effort": "low"}, "content": content});
+    let breakpoint = serde_json::json!({"type": "ephemeral"});
+    let call = serde_json::json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "mcp__evorch__read", "input": {"path": "a"}}]});
+    let result = serde_json::json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "contents of a"}]});
+    let answer =
+        serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]});
+    let user_turn = |content: Value| serde_json::json!({"role": "user", "content": content});
+    let newest = |text: &str| serde_json::json!([{"type": "text", "text": text, "cache_control": breakpoint}]);
+    [
+        head(vec![
+            first_user.clone(),
+            system(
+                serde_json::json!([{"type": "text", "text": text, "cache_control": breakpoint}]),
+            ),
+        ]),
+        head(vec![
+            first_user.clone(),
+            system(text.into()),
+            call.clone(),
+            result.clone(),
+            user_turn(newest("and once more")),
+        ]),
+        head(vec![
+            first_user,
+            system(text.into()),
+            call,
+            result,
+            user_turn("and once more".into()),
+            answer,
+            user_turn(newest("and a third time")),
+        ]),
+    ]
+}
+
+// Given: the three requests the pinned CLI sends for a 5.x model, which differ in the form of
+//        its own system entry and of a user turn once it is history, and in where the cache
+//        breakpoint sits, and copies of them with one thing each changed
+// When: the independent wire check and the stand-in's derived cache look at them
+// Then: the representation differences alone pass in both and the whole previous input counts
+//       as a cache prefix; every other change fails the wire check, and the cache prefix ends
+//       at the changed part (also for a change of one character, which the 32-token tolerance
+//       of the cache numbers would hide)
+#[test]
+fn the_cli_may_change_the_form_of_a_text_message_and_nothing_else_may_change() {
+    let [first, second, third] = cli_requests();
+    let derived = |body: &Value| mock::prompt_bytes(body, false);
+    let shared = |a: &Value, b: &Value| {
+        derived(a)
+            .iter()
+            .zip(&derived(b))
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    for (previous, next, form) in [
+        (
+            &first,
+            &second,
+            "the system entry as a block, then as a string",
+        ),
+        (&second, &third, "a user turn as a block, then as a string"),
+    ] {
+        assert_eq!(host_prefix_broken(previous, next), None, "{form}");
+        assert_eq!(
+            shared(previous, next),
+            derived(previous).len(),
+            "{form}: the form alone costs no cache"
+        );
+    }
+    // Where message `k` starts in the derived input of `body`, and where it ends.
+    let span = |body: &Value, k: usize| {
+        let upto = |n: usize| {
+            let mut head = body.clone();
+            head["messages"] = Value::Array(body["messages"].as_array().unwrap()[..n].to_vec());
+            derived(&head).len()
+        };
+        (upto(k), upto(k + 1))
+    };
+
+    // Which part a change is in: the instructions or tools, or message `k` of the previous input.
+    enum In {
+        Instructions,
+        Message(usize),
+    }
+    type Change = Box<dyn Fn(&mut Value)>;
+    let text = "# Environment\nYou are powered by the model named Sonnet 5.6.";
+    // (what changed, which pair, the change, where it is)
+    let cases: Vec<(&str, usize, Change, In)> = vec![
+        (
+            "one character of the system entry's text",
+            0,
+            Box::new(|b| {
+                b["messages"][1]["content"] =
+                    "# Environment\nYou are powered by the model named Sonnet 5.7.".into()
+            }),
+            In::Message(1),
+        ),
+        (
+            "the role of the system entry",
+            0,
+            Box::new(|b| b["messages"][1]["role"] = "user".into()),
+            In::Message(1),
+        ),
+        (
+            "the output_config of the system entry",
+            0,
+            Box::new(|b| b["messages"][1]["output_config"]["effort"] = "high".into()),
+            In::Message(1),
+        ),
+        (
+            "a block added to the system entry",
+            0,
+            Box::new(move |b| {
+                b["messages"][1]["content"] = serde_json::json!([{"type": "text", "text": text}, {"type": "text", "text": "more"}]);
+            }),
+            In::Message(1),
+        ),
+        (
+            "an attribute on the system entry's block",
+            0,
+            Box::new(move |b| {
+                b["messages"][1]["content"] =
+                    serde_json::json!([{"type": "text", "text": text, "citations": null}]);
+            }),
+            In::Message(1),
+        ),
+        (
+            "a message dropped",
+            0,
+            Box::new(|b| {
+                b["messages"].as_array_mut().unwrap().remove(0);
+            }),
+            In::Message(0),
+        ),
+        (
+            "two messages reordered",
+            0,
+            Box::new(|b| b["messages"].as_array_mut().unwrap().swap(0, 1)),
+            In::Message(0),
+        ),
+        (
+            "the host's first message",
+            0,
+            Box::new(|b| b["messages"][0]["content"][1]["text"] = "hullo".into()),
+            In::Message(0),
+        ),
+        (
+            "the host's instructions",
+            0,
+            Box::new(|b| b["system"][2]["text"] = "The host's instructions!".into()),
+            In::Instructions,
+        ),
+        (
+            "the tool schema's value named cache_control",
+            0,
+            Box::new(|b| {
+                b["tools"][0]["input_schema"]["properties"]["cache_control"]["description"] =
+                    "another".into()
+            }),
+            In::Instructions,
+        ),
+        (
+            "one character of a user turn, string for block",
+            1,
+            Box::new(|b| b["messages"][4]["content"] = "and once mor3".into()),
+            In::Message(4),
+        ),
+        (
+            "two text blocks of a user turn for its string",
+            1,
+            Box::new(|b| {
+                b["messages"][4]["content"] = serde_json::json!([
+                    {"type": "text", "text": "and once"}, {"type": "text", "text": " more"}]);
+            }),
+            In::Message(4),
+        ),
+        (
+            "an attribute on the block of a user turn",
+            1,
+            Box::new(|b| {
+                b["messages"][4]["content"] = serde_json::json!([{"type": "text", "text": "and once more", "citations": null}]);
+            }),
+            In::Message(4),
+        ),
+        (
+            "the tool result's text",
+            1,
+            Box::new(|b| b["messages"][3]["content"][0]["content"] = "contents of b".into()),
+            In::Message(3),
+        ),
+        (
+            "the tool result's call id",
+            1,
+            Box::new(|b| b["messages"][3]["content"][0]["tool_use_id"] = "toolu_2".into()),
+            In::Message(3),
+        ),
+        (
+            "the order of the call and its result",
+            1,
+            Box::new(|b| b["messages"].as_array_mut().unwrap().swap(2, 3)),
+            In::Message(2),
+        ),
+        (
+            "a message added in the middle",
+            1,
+            Box::new(|b| {
+                b["messages"].as_array_mut().unwrap().insert(
+                    2,
+                    serde_json::json!({"role": "user", "content": "inserted"}),
+                );
+            }),
+            In::Message(2),
+        ),
+        (
+            "the role of a user turn",
+            1,
+            Box::new(|b| b["messages"][4]["role"] = "assistant".into()),
+            In::Message(4),
+        ),
+    ];
+    let requests = [(&first, &second), (&second, &third)];
+    for (what, pair, change, place) in &cases {
+        let (previous, next) = requests[*pair];
+        let mut changed = next.clone();
+        change(&mut changed);
+        assert!(
+            host_prefix_broken(previous, &changed).is_some(),
+            "the wire check passed a change of {what}"
+        );
+        let kept = shared(previous, &changed);
+        assert!(
+            kept < derived(previous).len(),
+            "the cache prefix covers a change of {what}"
+        );
+        match place {
+            In::Instructions => {
+                assert!(kept < span(previous, 0).0, "{what}: kept {kept}");
+            }
+            In::Message(k) => {
+                let (start, end) = span(previous, *k);
+                assert!(
+                    kept >= start && kept < end,
+                    "{what}: kept {kept}, message {k} spans {start}..{end}"
+                );
+            }
+        }
+    }
+    // The text in a string and the same text in one block are the same message, the CLI's own
+    // choice of form; the same text in two blocks is not.
+    let one = |content: Value| serde_json::json!({"role": "user", "content": content});
+    let with = |message: Value| {
+        let mut body = first.clone();
+        body["messages"] = Value::Array(vec![message]);
+        body
+    };
+    let blocks = |parts: &[&str]| -> Value {
+        Value::Array(
+            parts
+                .iter()
+                .map(|p| serde_json::json!({"type": "text", "text": p}))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        host_prefix_broken(&with(one("ab".into())), &with(one(blocks(&["ab"])))),
+        None
+    );
+    assert!(host_prefix_broken(&with(one("ab".into())), &with(one(blocks(&["a", "b"])))).is_some());
+    assert_ne!(
+        derived(&with(one("ab".into()))),
+        derived(&with(one(blocks(&["a", "b"]))))
+    );
+    // A message of another role keeps its form: an assistant string is not an assistant block.
+    let assistant = |content: Value| serde_json::json!({"role": "assistant", "content": content});
+    assert!(
+        host_prefix_broken(
+            &with(assistant("ab".into())),
+            &with(assistant(blocks(&["ab"])))
+        )
+        .is_some()
+    );
+    assert_ne!(
+        derived(&with(assistant("ab".into()))),
+        derived(&with(assistant(blocks(&["ab"]))))
+    );
 }
 
 // Given: the answer to the second call is a 429 and then the stand-in is watched for a while

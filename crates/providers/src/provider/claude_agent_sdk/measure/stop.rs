@@ -451,7 +451,7 @@ mod tests {
     use super::*;
     use crate::provider::claude_agent_sdk::ModelUsageSeen;
 
-    const MODEL: &str = "claude-sonnet-4-6";
+    const MODEL: &str = "claude-sonnet-5-6";
 
     fn window(
         status: &str,

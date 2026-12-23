@@ -51,7 +51,7 @@ use providers::{
 };
 use sandbox::SpawnLedger;
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-6";
 const SYSTEM: &str = "You are a measurement fixture. Answer as briefly as you can.";
 
 #[tokio::main]
