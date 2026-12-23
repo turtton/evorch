@@ -1155,6 +1155,7 @@ mod tests {
                 request_id: None,
                 from_attributes: None,
                 to_attributes: None,
+                detail: None,
             }
             .into(),
             model_boundary_kind(),

@@ -935,6 +935,7 @@ mod tests {
                 request_id: None,
                 from_attributes: None,
                 to_attributes: None,
+                detail: None,
             }),
             Event::new(ProviderEvent::ProviderFallback {
                 from_provider: "primary".to_owned(),

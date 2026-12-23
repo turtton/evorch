@@ -52,10 +52,10 @@ impl ProviderClient for Sdk {
 }
 
 pub(super) struct Fixture {
-    model: RoutedModel,
+    pub(super) model: RoutedModel,
     ready: Arc<AtomicBool>,
     sdk: Requests,
-    plain: Vec<Requests>,
+    pub(super) plain: Vec<Requests>,
 }
 
 impl Fixture {

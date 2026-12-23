@@ -65,6 +65,19 @@ pub struct AnthropicClient {
     profile: Option<String>,
 }
 
+const DEFAULT_TEMPERATURE_ONLY: &str =
+    "Claude thinking and this model require the default temperature";
+
+/// Thinking needs the default temperature, and so does a model whose thinking is always on even
+/// when no effort is selected. The one judgement shared by the send and
+/// [`ProviderClient::generation_refusal`]; it logs nothing.
+fn requires_default_temperature(model: &str, max_tokens: u64, effort: Option<&str>) -> bool {
+    ClaudeWireProfile
+        .reasoning(model, max_tokens, effort)
+        .is_ok_and(|controls| controls.is_enabled())
+        || ClaudeWireProfile.always_thinks(model)
+}
+
 #[derive(Serialize)]
 struct MessagesRequest {
     #[serde(flatten)]
@@ -114,17 +127,13 @@ impl AnthropicClient {
             wire.max_tokens,
             request.reasoning_effort.as_deref(),
         );
-        // Thinking needs the default temperature, and so does a model whose thinking is always
-        // on even when no effort is selected.
-        if reasoning
-            .as_ref()
-            .is_some_and(ClaudeReasoningControls::is_enabled)
-            || ClaudeWireProfile.always_thinks(&request.model)
-        {
+        if requires_default_temperature(
+            &request.model,
+            wire.max_tokens,
+            request.reasoning_effort.as_deref(),
+        ) {
             if wire.temperature.is_some_and(|value| value != 1.0) {
-                return Err(ProviderError::Request(
-                    "Claude thinking and this model require the default temperature".into(),
-                ));
+                return Err(ProviderError::Request(DEFAULT_TEMPERATURE_ONLY.into()));
             }
             wire.temperature = None;
         }
@@ -296,6 +305,19 @@ impl ProviderClient for AnthropicClient {
             tool_use: true,
             reasoning: true,
         }
+    }
+
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or(crate::wire::anthropic::DEFAULT_MAX_TOKENS);
+        (request.temperature.is_some_and(|value| value != 1.0)
+            && requires_default_temperature(
+                &request.model,
+                max_tokens,
+                request.reasoning_effort.as_deref(),
+            ))
+        .then(|| DEFAULT_TEMPERATURE_ONLY.to_owned())
     }
 
     async fn send(

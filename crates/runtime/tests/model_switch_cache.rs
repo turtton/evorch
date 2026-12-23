@@ -29,6 +29,7 @@ use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
 const PRIMARY_MODEL: &str = "mock-model";
 const SMALL_MODEL: &str = "small-model";
 const KEY_ENV: &str = "EVORCH_SWITCH_CACHE_KEY";
+const REFUSING_MODEL: &str = "claude-opus-5-5";
 
 struct Read;
 
@@ -82,6 +83,19 @@ async fn switch_preserves_current_note_and_new_prefix(
     final_review: bool,
     presets: Presets,
 ) {
+    switch_scenario(compacts, force_at, final_review, presets, false).await;
+}
+
+/// The scenario of [`switch_preserves_current_note_and_new_prefix`]; with `refusing_member`, an
+/// Anthropic member that refuses the worker's temperature stands between the primary and the
+/// fallback and must be passed over without a request.
+async fn switch_scenario(
+    compacts: bool,
+    force_at: Option<force::ForceAt>,
+    final_review: bool,
+    presets: Presets,
+    refusing_member: bool,
+) {
     let (primary_model, small_model) = if presets == Presets::Mixed {
         ("gpt-6.2-sol", "claude-opus-4-6")
     } else {
@@ -128,6 +142,29 @@ async fn switch_preserves_current_note_and_new_prefix(
     );
     let small =
         StreamingMockOpenAi::spawn_with_prompt_cache_models(small_script, vec![small_model.into()]);
+    // Only its model list is served: it must never be sent a request.
+    let refusing =
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(vec![], vec![REFUSING_MODEL.into()]);
+    let (refusing_sections, refusing_route) = if refusing_member {
+        (
+            format!(
+                r#"
+[providers.refusing]
+type = "anthropic"
+base_url = "{}"
+api_key_env = "{KEY_ENV}"
+models = [{{ id = "{REFUSING_MODEL}", enabled = true }}]
+default_model = "{REFUSING_MODEL}"
+[[routing.routes.refusing]]
+profile = "refusing"
+"#,
+                refusing.base_url()
+            ),
+            r#"{ route = "refusing" }, "#,
+        )
+    } else {
+        (String::new(), "")
+    };
     // Release the gate before the mock server can join its worker during unwinding.
     let mut held_summary = held_summary.take();
     let directory = tempfile::tempdir().unwrap();
@@ -157,8 +194,9 @@ max_output_tokens = 16384
 profile = "primary"
 [[routing.routes.small]]
 profile = "small"
+{refusing_sections}
 [agents.worker]
-models = [{{ route = "primary" }}, {{ route = "small" }}]
+models = [{{ route = "primary" }}, {refusing_route}{{ route = "small" }}]
 [compaction]
 context_window_tokens = 1000000
 threshold = 0.5
@@ -181,6 +219,10 @@ summary_idle_timeout_secs = 60
         ..Default::default()
     })
     .unwrap();
+    if refusing_member {
+        // The Anthropic member thinks on every request, so it takes only the default temperature.
+        config.agents.worker.base.generation.temperature = Some(0.2);
+    }
     let user_config_dir = directory.path().join("empty-user-config");
     let preset_dir = user_config_dir.join("presets");
     if presets == Presets::Entry {
@@ -330,6 +372,63 @@ summary_idle_timeout_secs = 60
             .await;
     }
     through(AgentRunPhase::Done).await;
+    if refusing_member {
+        // The member that refuses the settings is never sent anything and is passed over with
+        // its reason shown; the failure of the primary (after its send) shows none.
+        assert!(
+            refusing
+                .recorded_requests()
+                .iter()
+                .all(|request| request.method != "POST"),
+            "the refusing member received no request"
+        );
+        let fallbacks: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
+                )
+            })
+            .collect();
+        let details: Vec<_> = fallbacks
+            .iter()
+            .map(|event| match &event.kind {
+                EventKind::Provider(ProviderEvent::FallbackTriggered {
+                    from_provider,
+                    to_provider,
+                    failure,
+                    detail,
+                    ..
+                }) => (
+                    from_provider.as_str(),
+                    to_provider.as_str(),
+                    *failure,
+                    detail.clone(),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        let [first, second] = details.as_slice() else {
+            panic!("two fallbacks expected: {details:?}");
+        };
+        assert_eq!((first.0, first.1, &first.3), ("primary", "refusing", &None));
+        assert_eq!(
+            (second.0, second.1, second.2),
+            ("refusing", "small", event_bus::ProviderFailureKind::Other)
+        );
+        assert!(
+            second
+                .3
+                .as_deref()
+                .is_some_and(|text| text.contains("default temperature")),
+            "{second:?}"
+        );
+        let row = storage::history::rows::committed(&fallbacks[1].kind, false, None)
+            .expect("the fallback is a transcript row");
+        let text: String = row.parts.into_iter().map(|(text, _)| text).collect();
+        assert!(text.contains("default temperature"), "{text}");
+    }
     // Then: one model-switch compaction precedes the first request to the new member.
     let checkpoints = events
         .iter()
@@ -648,4 +747,16 @@ async fn frozen_entry_preset_changes_only_at_the_model_switch_boundary() {
 #[tokio::test]
 async fn mixed_reviewer_chain_uses_bundled_default_only_on_gpt() {
     switch_preserves_current_note_and_new_prefix(false, None, true, Presets::Mixed).await;
+}
+
+// Given: a chain [primary, refusing, small] in which the middle member (an always-thinking
+//        Anthropic model) refuses the worker's temperature
+// When: the primary fails after answering two turns
+// Then: the refusing member gets no request, the run moves to small with one explained boundary
+//       (compaction included), the refusal is shown on the fallback, and the new prefix is reused
+#[tokio::test]
+async fn a_member_that_refuses_its_settings_is_passed_over_and_the_new_prefix_is_preserved() {
+    for compacts in [false, true] {
+        switch_scenario(compacts, None, false, Presets::None, true).await;
+    }
 }

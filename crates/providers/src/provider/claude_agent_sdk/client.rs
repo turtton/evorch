@@ -987,6 +987,16 @@ impl ProviderClient for ClaudeAgentSdkClient {
         crate::RetryPolicy::no_retry()
     }
 
+    /// What [`Generation::of`] refuses for this request's settings: the same text the send
+    /// fails with, before anything is started or sent.
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        match Generation::of(request) {
+            Ok(_) => None,
+            Err(ProviderError::Request(reason)) => Some(reason),
+            Err(_) => None,
+        }
+    }
+
     /// A managed profile is set up once it is signed in; what the directory says is read now
     /// (a stat and a 64-byte record), never kept, so the answer follows a sign-in at once.
     fn setup_readiness(&self) -> Result<(), crate::SetupProblem> {
@@ -5424,6 +5434,49 @@ mod tests {
                 error.contains("reasoning effort") && error.contains(effort),
                 "{error}"
             );
+        }
+    }
+
+    // Given: settings the SDK cannot carry / When: the client is asked before any send
+    // Then: it answers with exactly the text the send refuses with, and `None` when the send
+    //       would carry them
+    #[test]
+    fn sdk_generation_refusal_is_the_send_refusal() {
+        let client = client();
+        let ask = |model: &str, extra: serde_json::Value| {
+            let mut request = request("agent", json!([{"type": "text", "text": "hi"}]));
+            request.model = model.to_owned();
+            let mut value = serde_json::to_value(&request).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request: ChatRequest = serde_json::from_value(value).unwrap();
+            let send = Generation::of(&request);
+            (client.generation_refusal(&request), send)
+        };
+        for (model, extra) in [
+            ("claude-sonnet-4-6", json!({"temperature": 0.2})),
+            ("claude-sonnet-4-6", json!({"max_tokens": 0})),
+            ("claude-sonnet-4-6", json!({"max_tokens": 128_001})),
+            ("claude-sonnet-4-6", json!({"reasoning_effort": "xhigh"})),
+            ("claude-haiku-4-5", json!({"reasoning_effort": "low"})),
+        ] {
+            let (asked, send) = ask(model, extra.clone());
+            let ProviderError::Request(sent) = send.unwrap_err() else {
+                panic!("{model} {extra}: the send refuses with a request error");
+            };
+            assert_eq!(asked.as_deref(), Some(sent.as_str()), "{model} {extra}");
+        }
+        for (model, extra) in [
+            ("claude-sonnet-4-6", json!({})),
+            (
+                "claude-sonnet-4-6",
+                json!({"reasoning_effort": "max", "max_tokens": 4096}),
+            ),
+        ] {
+            let (asked, send) = ask(model, extra.clone());
+            assert!(send.is_ok() && asked.is_none(), "{model} {extra}");
         }
     }
 

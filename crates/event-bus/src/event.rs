@@ -2156,6 +2156,10 @@ pub enum ProviderEvent {
         failure: ProviderFailureKind,
         /// 失敗した元 attempt の request ID (把握している場合のみ)。
         request_id: Option<String>,
+        /// 送信前に設定を拒否した member を飛ばしたときの、利用者に見せる理由
+        /// (`unsupported: ...`、秘匿情報除去済み)。それ以外と旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 
@@ -3543,6 +3547,7 @@ mod tests {
                     request_id: Some("req-1700000000000-5".into()),
                     from_attributes: None,
                     to_attributes: None,
+                    detail: None,
                 },
             ),
             (
@@ -3854,8 +3859,60 @@ mod tests {
                 request_id: Some("req-1700000000000-5".into()),
                 from_attributes: None,
                 to_attributes: None,
+                detail: None,
             })
         );
+    }
+
+    // Given: `detail` を持たない旧形式の FallbackTriggered ペイロード (from_model の有無で 2 種類)。
+    // When: 現在の型で復元する。
+    // Then: どちらも読め、detail は None になる。
+    #[test]
+    fn fallback_triggered_payloads_without_detail_read_as_none() {
+        for extra in ["", r#""from_model": "model-a","#] {
+            let legacy = format!(
+                r#"{{"from_provider": "primary", {extra}
+                    "to_provider": "secondary", "to_model": "model-b",
+                    "logical_model": "summary", "session_id": "session-1",
+                    "failure": {{"kind": "Timeout"}}, "request_id": null}}"#
+            );
+            let wrapped = format!(r#"{{"kind": "FallbackTriggered", "payload": {legacy}}}"#);
+            let restored: ProviderEvent =
+                serde_json::from_str(&wrapped).expect("a payload without detail is read");
+            let ProviderEvent::FallbackTriggered { detail, .. } = restored else {
+                panic!("not a FallbackTriggered event");
+            };
+            assert_eq!(detail, None, "{extra}");
+        }
+    }
+
+    // Given: detail ありの FallbackTriggered と detail なしの FallbackTriggered。
+    // When: それぞれ JSON へシリアライズして復元する。
+    // Then: 往復で一致し、None のときは JSON に `detail` キーが出ない。
+    #[test]
+    fn fallback_triggered_roundtrips_with_detail() {
+        let event = |detail: Option<&str>| {
+            Event::new(ProviderEvent::FallbackTriggered {
+                from_provider: "primary".into(),
+                from_model: Some("model-a".into()),
+                to_provider: "secondary".into(),
+                to_model: "model-b".into(),
+                logical_model: "summary".into(),
+                session_id: "session-1".into(),
+                failure: ProviderFailureKind::Other,
+                request_id: None,
+                from_attributes: None,
+                to_attributes: None,
+                detail: detail.map(str::to_owned),
+            })
+        };
+        for (detail, keyed) in [(Some("unsupported: no temperature"), true), (None, false)] {
+            let event = event(detail);
+            let json = serde_json::to_string(&event).expect("JSONへ変換できる");
+            assert_eq!(json.contains("\"detail\""), keyed, "{json}");
+            let restored: Event = serde_json::from_str(&json).expect("JSONから復元できる");
+            assert_eq!(event, restored);
+        }
     }
 
     // Given: from_model を持つ FallbackTriggered イベントと持たない FallbackTriggered イベント。
@@ -3877,6 +3934,7 @@ mod tests {
                     request_id: Some("req-1700000000000-5".into()),
                     from_attributes: None,
                     to_attributes: None,
+                    detail: None,
                 }),
             ),
             (
@@ -3892,6 +3950,7 @@ mod tests {
                     request_id: None,
                     from_attributes: None,
                     to_attributes: None,
+                    detail: None,
                 }),
             ),
         ];

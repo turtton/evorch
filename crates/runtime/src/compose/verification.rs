@@ -426,6 +426,7 @@ impl RoutedModel {
                 failure: routing::FailureKind::Other,
                 transient: false,
                 retry_after: None,
+                detail: None,
             };
             let Some(next) = self
                 .advance_fallback(&router, &choice.chain, &mut cycle, step, invocation, None)

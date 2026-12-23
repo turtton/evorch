@@ -107,6 +107,7 @@ impl RoutedModel {
                         failure,
                         transient,
                         retry_after,
+                        detail: None,
                     };
                     let Some(next) = self
                         .advance_fallback(&router, &chain, &mut cycle, step, invocation, None)

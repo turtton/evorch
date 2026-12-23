@@ -12,6 +12,7 @@ mod codex_catalog_capabilities;
 mod codex_compaction;
 mod codex_contract;
 mod codex_empty_deltas;
+mod codex_generation_refusal;
 mod codex_models_contract;
 mod codex_quota;
 mod codex_usage_missing;

@@ -1123,14 +1123,39 @@ async fn a_first_member_the_catalog_rules_out_is_diagnosed_and_passed_over_from_
             EventKind::Provider(ProviderEvent::FallbackTriggered {
                 from_attributes,
                 to_attributes,
+                detail,
                 ..
-            }) => Some((from_attributes.clone(), to_attributes.clone())),
+            }) => Some((
+                from_attributes.clone(),
+                to_attributes.clone(),
+                detail.clone(),
+            )),
             _ => None,
         })
         .collect();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
     assert!(fallbacks[0].0.is_some(), "the move leaves the Blue member");
     assert_eq!(fallbacks[0].1, None, "the move lands on standard/off");
+    // The refusal is shown with the move: in the event and in the transcript row it becomes.
+    let reason = fallbacks[0]
+        .2
+        .as_deref()
+        .expect("the fallback carries its reason");
+    assert!(
+        reason.starts_with("unsupported: ") && reason.contains("does not list `daybreak_blue`"),
+        "{reason}"
+    );
+    let row = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            kind @ EventKind::Provider(ProviderEvent::FallbackTriggered { .. }) => {
+                storage::history::rows::committed(kind, false, None)
+            }
+            _ => None,
+        })
+        .expect("the fallback is a transcript row");
+    let row: String = row.parts.into_iter().map(|(text, _)| text).collect();
+    assert!(row.contains("does not list `daybreak_blue`"), "{row}");
 
     let pinned = pins(&harness, run);
     assert_eq!(pinned.len(), 1);

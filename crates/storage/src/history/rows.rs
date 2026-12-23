@@ -548,11 +548,10 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             to_attributes,
             failure: kind,
             session_id,
+            detail,
             ..
-        }) => one(
-            session_id,
-            Role::Notice,
-            format!(
+        }) => {
+            let mut text = format!(
                 "Switched from {} to {} after {}",
                 named_with(
                     from_provider,
@@ -561,8 +560,13 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
                 ),
                 named_with(to_provider, Some(to_model), to_attributes.as_deref()),
                 failure(kind)
-            ),
-        ),
+            );
+            if let Some(detail) = detail {
+                text.push_str(": ");
+                text.push_str(detail);
+            }
+            one(session_id, Role::Notice, text)
+        }
         EventKind::Provider(ProviderEvent::CooldownStarted {
             profile,
             model,

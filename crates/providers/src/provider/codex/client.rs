@@ -257,15 +257,8 @@ impl CodexClient {
         streaming: bool,
     ) -> Result<DeltaStream, ProviderError> {
         crate::message::video::check_unsupported(request)?;
-        let model_name = request.model.rsplit('/').next().unwrap_or_default();
-        if ["kimi", "moonshot"].iter().any(|prefix| {
-            model_name
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        }) {
-            return Err(ProviderError::Request(
-                "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries".into(),
-            ));
+        if let Some(reason) = kimi_refusal(&request.model) {
+            return Err(ProviderError::Request(reason.into()));
         }
         let token = self.authorize(request, streaming).await?;
         let scope = self.responses_scope(request, &token);
@@ -621,9 +614,29 @@ impl CodexClient {
     }
 }
 
+/// Why a Kimi or Moonshot model cannot be served by Codex reasoning summaries, shared by the
+/// send and [`ProviderClient::generation_refusal`].
+fn kimi_refusal(model: &str) -> Option<&'static str> {
+    let model_name = model.rsplit('/').next().unwrap_or_default();
+    ["kimi", "moonshot"]
+        .iter()
+        .any(|prefix| {
+            model_name
+                .get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+        .then_some(
+            "Kimi full thinking requires an openai-compatible or kimi-subscription provider using openai-completions, not Codex reasoning summaries",
+        )
+}
+
 /// `ProviderAuth` は使用せず、セッションの token bundle から認証します。
 #[async_trait]
 impl ProviderClient for CodexClient {
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        kimi_refusal(&request.model).map(str::to_owned)
+    }
+
     /// A Responses Lite model moves its tools into the input and the server's handling of
     /// `tool_choice: none` there is unverified, so such a model cannot serve a request that
     /// forbids tool calls.
