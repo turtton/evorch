@@ -410,6 +410,12 @@ pub struct Projection {
     model_refreshes: tokio::sync::watch::Sender<usize>,
     #[cfg(test)]
     model_event_batches: tokio::sync::watch::Sender<usize>,
+    /// Bus results the model task has read ahead during refreshes, cumulatively.
+    #[cfg(test)]
+    read_ahead: tokio::sync::watch::Sender<usize>,
+    /// Replaces `MAX_AHEAD_EVENTS` so a test can fill the read-ahead queue.
+    #[cfg(test)]
+    read_ahead_limit: std::sync::atomic::AtomicUsize,
     epoch: Arc<tokio::sync::watch::Sender<u64>>,
     status: Mutex<CoreStatus>,
     pager: Pager,
@@ -439,6 +445,128 @@ enum BackgroundPhase {
 // Bound work per wakeup, not time: a continuously busy producer must still let runs advance.
 const MAX_REFRESH_WAKEUPS: usize = 64;
 const MIN_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// How many bus results the model task keeps while a model refresh runs, so that the
+/// bus ring does not overflow under it. Errors count too, so the count is exact.
+/// In production, 3 hours saw 88 epoch changes from lag and 122,465 dropped events:
+/// about 5.5k events per stall on average (the 4,096-slot ring plus about 1.4k lost),
+/// so this and the ring together take about 3.7 times the average stall.
+const MAX_AHEAD_EVENTS: usize = 16_384;
+/// The same byte budget as the storage bridge write queue. The size of an event is only
+/// known once it is received, so the last event read may carry the total past it:
+/// the bound is this budget plus one event, and the estimate is not a process-wide cap.
+const MAX_AHEAD_BYTES: usize = 64 << 20;
+/// Capacity kept once the read-ahead queue is empty again.
+const AHEAD_KEEP_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct AheadLimits {
+    events: usize,
+    bytes: usize,
+}
+
+/// The model task's input from the bus: results read ahead during a refresh come
+/// first, in bus order, then the receiver. Read ahead results are only held. They are
+/// processed later at the point where they would have been without the read-ahead.
+struct BusInput {
+    receiver: event_bus::EventReceiver,
+    ahead: VecDeque<(Result<event_bus::Event, RecvError>, usize)>,
+    ahead_bytes: usize,
+}
+
+impl BusInput {
+    fn new(receiver: event_bus::EventReceiver) -> Self {
+        Self {
+            receiver,
+            ahead: VecDeque::new(),
+            ahead_bytes: 0,
+        }
+    }
+
+    /// Cancellation-safe: a held result is returned from the first poll.
+    async fn recv(&mut self) -> Result<event_bus::Event, RecvError> {
+        if let Some((result, size)) = self.ahead.pop_front() {
+            self.ahead_bytes = self.ahead_bytes.saturating_sub(size);
+            if self.ahead.is_empty() {
+                self.ahead_bytes = 0;
+                if self.ahead.capacity() > AHEAD_KEEP_CAPACITY {
+                    self.ahead.shrink_to(AHEAD_KEEP_CAPACITY);
+                }
+            }
+            return result;
+        }
+        self.receiver.recv().await
+    }
+
+    /// Checked before every receive, so the count never goes past the limit.
+    fn has_room(&self, limits: AheadLimits) -> bool {
+        self.ahead.len() < limits.events && self.ahead_bytes < limits.bytes
+    }
+
+    /// Keeps `result` behind what is already held. Returns whether to read on: never
+    /// after a lag or a close, which stay in their place in the order.
+    fn hold(&mut self, result: Result<event_bus::Event, RecvError>, limits: AheadLimits) -> bool {
+        let size = ahead_size(&result);
+        let readable = result.is_ok();
+        self.ahead_bytes = self.ahead_bytes.saturating_add(size);
+        self.ahead.push_back((result, size));
+        readable && self.has_room(limits)
+    }
+}
+
+/// Estimated memory of one held result. The high-volume kinds are summed from their
+/// strings; any other kind counts twice its serialized length, to cover the structure
+/// a JSON value adds.
+fn ahead_size(result: &Result<event_bus::Event, RecvError>) -> usize {
+    use event_bus::{MessageEvent, ToolEvent};
+    let slot = std::mem::size_of::<(Result<event_bus::Event, RecvError>, usize)>();
+    let Ok(event) = result else { return slot };
+    let opt = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let held = match &event.kind {
+        EventKind::Message(
+            MessageEvent::MessageDelta { delta, run_id }
+            | MessageEvent::ReasoningDelta { delta, run_id },
+        ) => delta.len() + opt(run_id),
+        EventKind::Message(MessageEvent::ToolCallDelta {
+            run_id,
+            call_id,
+            tool_name,
+            arguments_delta,
+            ..
+        }) => opt(run_id) + opt(call_id) + opt(tool_name) + arguments_delta.len(),
+        EventKind::Tool(ToolEvent::ShellJobOutput {
+            job_uid,
+            job_id,
+            call_id,
+            run_id,
+            chunk,
+            status,
+            ..
+        }) => opt(job_uid) + job_id.len() + opt(call_id) + opt(run_id) + chunk.len() + status.len(),
+        kind => json_len(kind).saturating_mul(2),
+    };
+    slot.saturating_add(held)
+}
+
+/// Serialized length without allocating the serialized text, counted the way the
+/// storage bridge write queue counts it.
+fn json_len(value: &(impl serde::Serialize + ?Sized)) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return usize::MAX;
+    }
+    counter.0
+}
 
 #[derive(Default, Debug, PartialEq)]
 struct RefreshWakeups {
@@ -451,7 +579,7 @@ struct RefreshWakeups {
 impl RefreshWakeups {
     async fn drain(
         projection: &Projection,
-        events: &mut event_bus::EventReceiver,
+        events: &mut BusInput,
         mut event: Result<event_bus::Event, RecvError>,
     ) -> Self {
         let mut wakeups = Self::default();
@@ -587,7 +715,7 @@ impl Projection {
             "a fixed projection epoch must be nonzero and advanceable"
         );
         let bus = runtime.event_bus();
-        let mut events = bus.subscribe();
+        let mut events = BusInput::new(bus.subscribe());
         let registry = ApprovalRegistry::for_bus(&bus);
         let mut approvals = registry.subscribe();
         let bodies_wake = Arc::new(tokio::sync::Notify::new());
@@ -623,6 +751,10 @@ impl Projection {
             model_refreshes: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             model_event_batches: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            read_ahead: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            read_ahead_limit: std::sync::atomic::AtomicUsize::new(MAX_AHEAD_EVENTS),
             state: Mutex::new(State {
                 #[cfg(test)]
                 snapshot_hook: None,
@@ -678,7 +810,8 @@ impl Projection {
                 // Sleeping the receiver itself can overflow the bus and change
                 // the epoch under an in-flight core restart. Only activity and
                 // approval identities need buffering; bound both before reading
-                // more, retaining the bus's existing lag/resync behavior.
+                // more, retaining the bus's existing lag/resync behavior. A refresh
+                // reads ahead only (see below) and leaves the processing to this loop.
                 let change = tokio::select! {
                     biased;
                     _ = model_phase.wait_for(|phase| *phase == BackgroundPhase::Stopping) => break,
@@ -739,7 +872,10 @@ impl Projection {
                         pending.dirty = false;
                         let activities = std::mem::take(&mut pending.activities);
                         let approvals = std::mem::take(&mut observed);
-                        Self::in_background(this, move |p| {
+                        let limits = this.ahead_limits();
+                        #[cfg(test)]
+                        let read_ahead = this.read_ahead.clone();
+                        let job = Self::in_background(this, move |p| {
                             if let Err(error) = p.refresh_models_observed(&approvals) {
                                 p.invalidate_for(&InvalidateReason::RefreshFailed { code: error.code });
                                 return;
@@ -748,7 +884,24 @@ impl Projection {
                                 p.observe_shell(event.clone(), tokio::time::Instant::now());
                                 p.observe_activity(event);
                             }
-                        }).await;
+                        });
+                        tokio::pin!(job);
+                        // While the refresh runs, only receive: the ring would otherwise
+                        // overflow under it. Nothing read here is observed, published or
+                        // counted as a lag; the loop processes it in bus order after
+                        // the refresh, and the job is always awaited to its end.
+                        let mut reading = !pending.closed && events.has_room(limits);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = &mut job => break,
+                                result = events.receiver.recv(), if reading => {
+                                    reading = events.hold(result, limits);
+                                    #[cfg(test)]
+                                    read_ahead.send_modify(|count| *count += 1);
+                                }
+                            }
+                        }
                         // Completion-based throttle, not debounce: even the
                         // last dirty schedules a trailing pass if input stops.
                         ready_at = tokio::time::Instant::now() + MIN_REFRESH_INTERVAL;
@@ -789,6 +942,17 @@ impl Projection {
         });
         this.tasks.try_lock().unwrap().extend([models, bodies]);
         this
+    }
+
+    fn ahead_limits(&self) -> AheadLimits {
+        #[cfg(test)]
+        let events = self.read_ahead_limit.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let events = MAX_AHEAD_EVENTS;
+        AheadLimits {
+            events,
+            bytes: MAX_AHEAD_BYTES,
+        }
     }
 
     async fn wait_background_start(
