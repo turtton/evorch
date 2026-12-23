@@ -310,6 +310,50 @@ pub struct LaneListPage {
     /// The ledger revision the listing describes. All pages of one listing report the
     /// revision of its first page.
     pub snapshot_revision: u64,
+    /// Lanes whose row could not be decoded and are therefore not in `items`: the rows in
+    /// this page's range; on a first page, also the rows that have no place in the order.
+    /// Not serialized when every row read.
+    #[serde(skip_serializing_if = "UnreadableLanes::is_empty")]
+    pub unreadable_lanes: UnreadableLanes,
+}
+
+/// Most lanes a warning names; the rest are only counted.
+pub const LANE_UNREADABLE_NAMED_MAX: usize = 4;
+
+/// Lanes a listing left out because their row does not decode (another build's row, or
+/// damage). Bounded: at most [`LANE_UNREADABLE_NAMED_MAX`] ids, the rest only counted. An id
+/// is named only by `note`, which keeps row content, error text and anything that looks like
+/// a secret out of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UnreadableLanes {
+    pub lane_ids: Vec<String>,
+    pub omitted: u32,
+}
+
+impl UnreadableLanes {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lane_ids.is_empty() && self.omitted == 0
+    }
+
+    /// Records one lane that could not be read. `lane_id` is `None` when even the id column
+    /// did not decode. The lane is named only if names are left, the id is a plain line
+    /// within [`LANE_ID_MAX_BYTES`] and the secret check passes; otherwise it is counted.
+    pub(crate) fn note(&mut self, lane_id: Option<&str>) {
+        let name = lane_id.filter(|id| {
+            self.lane_ids.len() < LANE_UNREADABLE_NAMED_MAX
+                && !id.trim().is_empty()
+                && id.len() <= LANE_ID_MAX_BYTES
+                && !id.chars().any(char::is_control)
+                && crate::entity::SecretGuard::from_env()
+                    .check_text("lane_list", "unreadable_lane_id", id)
+                    .is_ok()
+        });
+        match name {
+            Some(id) => self.lane_ids.push(id.to_owned()),
+            None => self.omitted = self.omitted.saturating_add(1),
+        }
+    }
 }
 
 impl crate::Database {
@@ -380,6 +424,30 @@ impl crate::Database {
         lead_thread_id: &str,
     ) -> Result<Vec<LaneRecord>, crate::StorageError> {
         crate::repo::lanes::detached_lanes_for(&self.conn, lead_thread_id)
+    }
+
+    /// [`Self::managed_lanes`] that leaves out a lane whose row does not decode and names
+    /// it in the returned warning instead. Any other failure is still an error.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn managed_lanes_lenient(
+        &self,
+        lead_thread_id: &str,
+    ) -> Result<(Vec<LaneRecord>, UnreadableLanes), crate::StorageError> {
+        crate::repo::lanes::managed_lanes_lenient(&self.conn, lead_thread_id)
+    }
+
+    /// [`Self::detached_lanes_for`] that leaves out a lane whose row does not decode and
+    /// names it in the returned warning instead. Any other failure is still an error.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn detached_lanes_for_lenient(
+        &self,
+        lead_thread_id: &str,
+    ) -> Result<(Vec<LaneRecord>, UnreadableLanes), crate::StorageError> {
+        crate::repo::lanes::detached_lanes_for_lenient(&self.conn, lead_thread_id)
     }
 
     /// The leads that can find `lane_id` again once it is detached (see
@@ -469,5 +537,36 @@ impl crate::Database {
         excluded_runs: &std::collections::BTreeSet<String>,
     ) -> Result<Vec<LaneRecord>, crate::StorageError> {
         crate::repo::lanes::unstarted_excluding(&self.conn, limit, excluded_runs)
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    #[test]
+    fn a_lane_is_named_only_when_its_id_is_plain_and_names_are_left() {
+        let secret = format!("sk-{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut warning = UnreadableLanes::default();
+        for id in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("two\nlines"),
+            Some(secret.as_str()),
+            Some(&"x".repeat(LANE_ID_MAX_BYTES + 1)),
+        ] {
+            warning.note(id);
+        }
+        assert!(warning.lane_ids.is_empty());
+        assert_eq!(warning.omitted, 6);
+
+        let mut warning = UnreadableLanes::default();
+        for n in 0..LANE_UNREADABLE_NAMED_MAX + 2 {
+            warning.note(Some(&format!("lane-{n}")));
+        }
+        assert_eq!(warning.lane_ids.len(), LANE_UNREADABLE_NAMED_MAX);
+        assert_eq!(warning.omitted, 2);
+        assert!(!serde_json::to_string(&warning).unwrap().contains(&secret));
     }
 }

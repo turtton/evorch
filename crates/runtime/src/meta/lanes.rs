@@ -241,6 +241,17 @@ impl<'a> LaneObservationKey<'a> {
 fn lane_key(lead: &str, item: &storage::lanes::LaneListItem) -> Value {
     json!(["lane", LaneObservationKey::new(lead, item)])
 }
+/// One observation per lane a page names as unreadable: the lead learns of a lane it had not
+/// been told about. The count of unnamed lanes is not information, so it is no key.
+fn unreadable_keys<'a>(
+    lead: &'a str,
+    unreadable: &'a storage::lanes::UnreadableLanes,
+) -> impl Iterator<Item = Value> + 'a {
+    unreadable
+        .lane_ids
+        .iter()
+        .map(move |id| json!(["lane_unreadable", lead, id]))
+}
 fn notice_key(lead: &str, notice: &event_bus::lane::LaneNotification) -> Option<Value> {
     use event_bus::lane::LaneNotificationKind as Kind;
     let identity = match &notice.kind {
@@ -359,10 +370,20 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
             let mut dispatch = observed_result(
                 &mut state.budget.lane_observations,
                 &page,
-                page.items.iter().map(|item| lane_key(&thread, item)),
+                page.items
+                    .iter()
+                    .map(|item| lane_key(&thread, item))
+                    .chain(unreadable_keys(&thread, &page.unreadable_lanes)),
             );
             if dispatch.result.is_error {
                 return dispatch;
+            }
+            if !page.unreadable_lanes.is_empty() {
+                tracing::warn!(
+                    lane_ids = ?page.unreadable_lanes.lane_ids,
+                    omitted = page.unreadable_lanes.omitted,
+                    "lane_list left out lanes that could not be read"
+                );
             }
             // Serialization is not provider observation. Compaction/Stop/restore
             // before the successful request must not collect these reports.
@@ -900,6 +921,33 @@ mod observation_tests {
         assert_eq!(
             observed_result(&mut observed, &page, []).result.progress,
             Some(tools::Progress::Stalled)
+        );
+    }
+    #[test]
+    fn only_the_lanes_a_page_names_as_unreadable_are_observations_never_their_count() {
+        let warning = |ids: &[&str], omitted: u32| storage::lanes::UnreadableLanes {
+            lane_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            omitted,
+        };
+        let page = json!({"snapshot_revision": 1});
+        let mut observed = std::collections::HashSet::new();
+        let mut progress = |warning: &storage::lanes::UnreadableLanes| {
+            observed_result(&mut observed, &page, unreadable_keys("lead", warning))
+                .result
+                .progress
+        };
+        let (advanced, stalled) = (
+            Some(tools::Progress::Advanced),
+            Some(tools::Progress::Stalled),
+        );
+        assert_eq!(progress(&warning(&["x"], 1)), advanced);
+        // The same rows fetched with another limit: only the unnamed count differs.
+        assert_eq!(progress(&warning(&["x"], 0)), stalled);
+        assert_eq!(progress(&warning(&[], 3)), stalled);
+        assert_eq!(progress(&warning(&["x", "y"], 0)), advanced);
+        assert_ne!(
+            json!(["lane_unreadable", "lead", "lane"]),
+            lane_key("lead", &item())
         );
     }
     #[test]

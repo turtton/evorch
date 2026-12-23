@@ -857,3 +857,41 @@ fn retired_teams_namespace_is_not_reserved_or_decodable() {
     assert!(serde_json::from_value::<workbench_protocol::queries::Query>(wire.clone()).is_err());
     assert!(serde_json::from_value::<workbench_protocol::events::UiEvent>(wire).is_err());
 }
+
+#[test]
+fn a_lane_page_without_a_warning_has_the_bytes_of_a_page_and_a_warning_is_bounded() {
+    use workbench_protocol::namespaces::lanes::{LanePage, LaneSummary, MAX_UNREADABLE_LANES};
+    use workbench_protocol::views::Page;
+    use workbench_protocol::wire::Revision;
+
+    let page = Page::<LaneSummary> {
+        items: Vec::new(),
+        next_cursor: None,
+        snapshot_revision: Revision(3),
+    };
+    let converted = LanePage::from(page.clone());
+    assert_eq!(
+        serde_json::to_value(&converted).unwrap(),
+        serde_json::to_value(&page).unwrap()
+    );
+    assert!(converted.validate().is_ok());
+
+    let with_warning = |ids: usize, extra: Value| {
+        let mut warning = json!({
+            "lane_ids": (0..ids).map(|n| format!("lane-{n}")).collect::<Vec<_>>(),
+            "omitted": 0
+        });
+        warning
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"items": [], "snapshot_revision": "3", "unreadable_lanes": warning})
+    };
+    let ok: LanePage =
+        serde_json::from_value(with_warning(MAX_UNREADABLE_LANES, json!({}))).unwrap();
+    assert!(ok.validate().is_ok());
+    let too_many: LanePage =
+        serde_json::from_value(with_warning(MAX_UNREADABLE_LANES + 1, json!({}))).unwrap();
+    assert!(too_many.validate().is_err());
+    assert!(serde_json::from_value::<LanePage>(with_warning(1, json!({"rows": 1}))).is_err());
+}

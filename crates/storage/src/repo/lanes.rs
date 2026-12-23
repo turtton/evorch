@@ -11,7 +11,7 @@ use crate::lanes::{
     LANE_OBJECTIVE_PREVIEW_MAX_BYTES, LANE_REPORTS_PAGE_MAX, LANE_START_SEED_MAX_BYTES, LaneBrief,
     LaneCreation, LaneListItem, LaneListPage, LaneListRequest, LanePolicy, LaneRecord, LaneReport,
     LaneReportAppended, LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneUpdate,
-    LatestReportUnreadable, NewLane,
+    LatestReportUnreadable, NewLane, UnreadableLanes,
 };
 use event_bus::{
     LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LaneValidationError, LaneValidationKind,
@@ -268,13 +268,47 @@ pub(crate) fn managed_lanes(
     conn: &Connection,
     lead: &str,
 ) -> Result<Vec<LaneRecord>, StorageError> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id = ?1 AND {LIVE} ORDER BY lane_id"
-    ))?;
+    let mut statement = conn.prepare(&managed_sql())?;
     statement
         .query_map([lead], from_row)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+fn managed_sql() -> String {
+    format!("SELECT {COLUMNS} FROM lanes WHERE lead_thread_id = ?1 AND {LIVE} ORDER BY lane_id")
+}
+
+/// [`managed_lanes`] that names a row that does not decode instead of failing on it.
+pub(crate) fn managed_lanes_lenient(
+    conn: &Connection,
+    lead: &str,
+) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+    records_lenient(&mut conn.prepare(&managed_sql())?, [lead])
+}
+
+/// Reads every row of `statement`; a row whose decoding fails with a data decode error is
+/// left out and noted, any other error is returned.
+fn records_lenient(
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+    let mut rows = statement.query(params)?;
+    let mut lanes = Vec::new();
+    let mut unreadable = UnreadableLanes::default();
+    while let Some(row) = rows.next()? {
+        match from_row(row) {
+            Ok(lane) => lanes.push(lane),
+            Err(error) => {
+                let error = StorageError::from(error);
+                if !error.is_data_decode_error() {
+                    return Err(error);
+                }
+                unreadable.note(list_key(row, LANE_ID_COL, ACTIVITY_COL).1.as_deref());
+            }
+        }
+    }
+    Ok((lanes, unreadable))
 }
 
 /// Membership, current close and latest report of every lane `lead` manages. The caller
@@ -335,14 +369,26 @@ pub(crate) fn detached_lanes_for(
     conn: &Connection,
     lead: &str,
 ) -> Result<Vec<LaneRecord>, StorageError> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id IS NULL AND {LIVE} AND \
-         (origin_thread_id = ?1 OR ?1 = ({LAST_ASSIGNED_LEAD})) ORDER BY lane_id"
-    ))?;
+    let mut statement = conn.prepare(&detached_sql())?;
     statement
         .query_map([lead], from_row)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+fn detached_sql() -> String {
+    format!(
+        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id IS NULL AND {LIVE} AND \
+         (origin_thread_id = ?1 OR ?1 = ({LAST_ASSIGNED_LEAD})) ORDER BY lane_id"
+    )
+}
+
+/// [`detached_lanes_for`] that names a row that does not decode instead of failing on it.
+pub(crate) fn detached_lanes_for_lenient(
+    conn: &Connection,
+    lead: &str,
+) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+    records_lenient(&mut conn.prepare(&detached_sql())?, [lead])
 }
 
 /// Identity lookup deliberately ignores current lead/policy: detached intents
@@ -1137,6 +1183,29 @@ type ListRow = (i64, ListEntry);
 enum ListEntry {
     Local(LaneRecord, u64, bool),
     Remote(Box<crate::federation_link::FedLane>),
+    /// A lane whose row does not decode but whose sort key does: it keeps its place in the
+    /// order (so positions stay equal to the snapshot's) and is reported, not listed.
+    Unreadable(String),
+}
+
+/// Column of the lane id and of the sort key in [`COLUMNS`].
+const LANE_ID_COL: usize = 0;
+const ACTIVITY_COL: usize = 17;
+
+/// A listing row: the lane, then its `request_revision` and close mark (the two columns a
+/// listing adds to [`COLUMNS`]).
+fn decode_list_row(row: &Row<'_>) -> rusqlite::Result<(LaneRecord, u64, bool)> {
+    let extra = COLUMNS.split(", ").count();
+    Ok((from_row(row)?, row.get(extra)?, row.get(extra + 1)?))
+}
+
+/// The sort key of a row that failed to decode, as far as it still reads: its activity and
+/// its id. A row with both is *placeable*; one that lacks either is not.
+fn list_key(row: &Row<'_>, id_col: usize, at_col: usize) -> (Option<i64>, Option<String>) {
+    (
+        row.get::<_, i64>(at_col).ok(),
+        row.get::<_, String>(id_col).ok(),
+    )
 }
 
 fn item(
@@ -1266,7 +1335,12 @@ fn worst_cursor() -> String {
 /// # Errors
 /// A single entry that cannot fit a page by itself is an error, never returned
 /// anyway: write-side limits keep an entry far below the budget, so this means a
-/// stored lane that breaks them.
+/// stored lane that breaks them. A page that has no item yet but carries a warning is not
+/// that error: it holds the warning alone and the entry opens the next page.
+///
+/// A [`ListEntry::Unreadable`] does not count toward `limit`. It is added to `unreadable` (the
+/// page's warning, which may already hold names) as long as the page still fits; the page is
+/// cut at one that does not fit.
 ///
 /// Without `include_closed`, an entry that this page returns (not the one read ahead for
 /// `limit + 1`, nor one that moves to the next page for size) and whose close stands now
@@ -1278,39 +1352,54 @@ fn fill_page(
     limit: usize,
     snapshot_revision: u64,
     include_closed: bool,
+    unreadable: &mut UnreadableLanes,
 ) -> Result<(Vec<LaneListItem>, Option<i64>), StorageError> {
-    let worst = worst_cursor();
-    let mut items: Vec<LaneListItem> = Vec::new();
+    // Sized as the page the caller may return: with the cursor and warning it may carry.
+    let mut page = LaneListPage {
+        items: Vec::new(),
+        next_cursor: Some(worst_cursor()),
+        has_more: true,
+        snapshot_revision,
+        unreadable_lanes: std::mem::take(unreadable),
+    };
+    let size = |page: &LaneListPage| {
+        serde_json::to_vec(page)
+            .map(|bytes| bytes.len())
+            .map_err(|_| StorageError::OutOfRange("lane list page serialization"))
+    };
     let mut next = None;
     for (position, listed) in rows {
-        if items.len() >= limit {
-            next = Some(position);
-            break;
-        }
         let (entry, closed) = match listed {
+            ListEntry::Unreadable(lane_id) => {
+                let before = page.unreadable_lanes.clone();
+                page.unreadable_lanes.note(Some(&lane_id));
+                // A warning alone is at most a few KiB, so an empty page always has room.
+                if size(&page)? > LANE_LIST_PAGE_MAX_BYTES && !page.items.is_empty() {
+                    page.unreadable_lanes = before;
+                    next = Some(position);
+                    break;
+                }
+                continue;
+            }
+            _ if page.items.len() >= limit => {
+                next = Some(position);
+                break;
+            }
             ListEntry::Local(lane, request_revision, closed) => {
                 (item(conn, lane, request_revision, closed)?, closed)
             }
             ListEntry::Remote(lane) => (remote_item(conn, &lane)?, lane.state.is_terminal()),
         };
-        let mut candidate = items.clone();
-        candidate.push(entry);
-        let page = LaneListPage {
-            items: candidate,
-            next_cursor: Some(worst.clone()),
-            has_more: true,
-            snapshot_revision,
-        };
-        let size = serde_json::to_vec(&page)
-            .map_err(|_| StorageError::OutOfRange("lane list page serialization"))?
-            .len();
-        if size > LANE_LIST_PAGE_MAX_BYTES {
-            if items.is_empty() {
+        page.items.push(entry);
+        let bytes = size(&page)?;
+        if bytes > LANE_LIST_PAGE_MAX_BYTES {
+            page.items.pop();
+            if page.items.is_empty() && page.unreadable_lanes.is_empty() {
                 return Err(invalid(
                     "lane_list_item",
                     LaneValidationKind::TooLarge {
                         max: LANE_LIST_PAGE_MAX_BYTES,
-                        actual: size,
+                        actual: bytes,
                     },
                 ));
             }
@@ -1320,9 +1409,9 @@ fn fill_page(
         if closed && !include_closed {
             return Err(StorageError::LaneCursor(LaneCursorError::Stale));
         }
-        items = page.items;
     }
-    Ok((items, next))
+    *unreadable = page.unreadable_lanes;
+    Ok((page.items, next))
 }
 
 pub(crate) fn list(
@@ -1359,6 +1448,9 @@ pub(crate) fn list(
                  WHERE snapshot_id = ?1 AND position >= ?2 ORDER BY position LIMIT ?3",
             )?;
             let mut rows: Vec<ListRow> = Vec::new();
+            // Entries that decode; a lane that does not is read as a placeholder and does not
+            // count toward the page and its read-ahead.
+            let mut decodable = 0usize;
             let mut from = position;
             // A lane that is gone or no longer this lead's is skipped, as before; the scan
             // goes on until a full page (and the one read ahead) is found or the list ends.
@@ -1378,9 +1470,11 @@ pub(crate) fn list(
                             .filter(|l| l.lead_thread_id == request.lead_thread_id)
                         {
                             rows.push((at, ListEntry::Remote(Box::new(lane))));
+                            decodable += 1;
                         }
                         continue;
                     }
+                    // Only a failing step is an error here; a failing decode comes back as a value.
                     let local = tx
                         .query_row(
                             &format!(
@@ -1388,44 +1482,176 @@ pub(crate) fn list(
                                  WHERE lane_id = ?1 AND lead_thread_id = ?2 AND {LIVE}"
                             ),
                             params![lane_id, request.lead_thread_id],
-                            |row| {
-                                Ok(ListEntry::Local(
-                                    from_row(row)?,
-                                    row.get(COLUMNS.split(", ").count())?,
-                                    row.get(COLUMNS.split(", ").count() + 1)?,
-                                ))
-                            },
+                            |row| Ok(decode_list_row(row)),
                         )
                         .optional()?;
-                    if let Some(entry) = local {
-                        rows.push((at, entry));
+                    match local {
+                        None => {}
+                        Some(Ok((lane, revision, closed))) => {
+                            rows.push((at, ListEntry::Local(lane, revision, closed)));
+                            decodable += 1;
+                        }
+                        Some(Err(error)) => {
+                            let error = StorageError::from(error);
+                            if !error.is_data_decode_error() {
+                                return Err(error);
+                            }
+                            rows.push((at, ListEntry::Unreadable(lane_id)));
+                        }
                     }
                 }
-                if rows.len() >= usize::try_from(fetch).unwrap_or(usize::MAX) {
+                if decodable >= usize::try_from(fetch).unwrap_or(usize::MAX) {
                     break;
                 }
             }
             drop(statement);
+            let as_of = u64::try_from(as_of)
+                .map_err(|_| StorageError::OutOfRange("lane ledger revision"))?;
+            let mut unreadable = UnreadableLanes::default();
             let (items, next) = fill_page(
                 &tx,
                 rows,
                 limit,
-                u64::try_from(as_of)
-                    .map_err(|_| StorageError::OutOfRange("lane ledger revision"))?,
+                as_of,
                 request.include_closed,
+                &mut unreadable,
             )?;
             LaneListPage {
                 items,
                 next_cursor: next.map(|next| encode_cursor(snapshot_id, next, &filter)),
                 has_more: next.is_some(),
-                snapshot_revision: u64::try_from(as_of)
-                    .map_err(|_| StorageError::OutOfRange("lane ledger revision"))?,
+                snapshot_revision: as_of,
+                unreadable_lanes: unreadable,
             }
         }
         None => first_page(&tx, request, limit, fetch, &filter, policy)?,
     };
     tx.commit()?;
     Ok(page)
+}
+
+/// What the first page reads of a lead's own lanes.
+struct LocalRead {
+    /// The entries read, each with its sort key: a decoded lane, or a placeholder for a row
+    /// that does not decode but has a sort key.
+    rows: Vec<(i64, String, ListEntry)>,
+    /// Rows with no usable sort key: the id when it still reads.
+    unplaceable: Vec<Option<String>>,
+    /// The statement ended before its `LIMIT`, so the read saw every row that matches.
+    exhausted: bool,
+}
+
+/// Reads rows in listing order until `fetch` of them decode (or the rows end). A row that
+/// does not decode uses up a slot of `LIMIT`, so the statement runs again with a doubled
+/// `LIMIT` until enough rows decoded or it ended short. Any failure that is not a data
+/// decode error is returned.
+fn read_local(
+    tx: &Transaction<'_>,
+    request: &LaneListRequest,
+    policy: Option<&str>,
+    fetch: i64,
+) -> Result<LocalRead, StorageError> {
+    let wanted = usize::try_from(fetch).unwrap_or(usize::MAX);
+    let mut statement = tx.prepare(&format!(
+        "SELECT {COLUMNS}, request_revision, current_close_id IS NOT NULL FROM lanes \
+         WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND {OPEN_OR_ALL} \
+         ORDER BY last_activity_at_ns DESC, lane_id LIMIT ?3"
+    ))?;
+    let mut bound = fetch;
+    loop {
+        let mut rows = statement.query(params![
+            request.lead_thread_id,
+            policy,
+            bound,
+            request.include_closed
+        ])?;
+        let mut read = LocalRead {
+            rows: Vec::new(),
+            unplaceable: Vec::new(),
+            exhausted: false,
+        };
+        let (mut seen, mut decoded, mut ended) = (0_i64, 0_usize, false);
+        while decoded < wanted {
+            let Some(row) = rows.next()? else {
+                ended = true;
+                break;
+            };
+            seen += 1;
+            match decode_list_row(row) {
+                Ok((lane, revision, closed)) => {
+                    decoded += 1;
+                    read.rows.push((
+                        lane.last_activity_at_ns,
+                        lane.lane_id.clone(),
+                        ListEntry::Local(lane, revision, closed),
+                    ));
+                }
+                Err(error) => {
+                    let error = StorageError::from(error);
+                    if !error.is_data_decode_error() {
+                        return Err(error);
+                    }
+                    match list_key(row, LANE_ID_COL, ACTIVITY_COL) {
+                        (Some(at), Some(id)) => {
+                            read.rows.push((at, id.clone(), ListEntry::Unreadable(id)));
+                        }
+                        (_, id) => read.unplaceable.push(id),
+                    }
+                }
+            }
+        }
+        drop(rows);
+        if ended && seen == bound {
+            // The `LIMIT` may have cut the statement: read further.
+            bound = bound.saturating_mul(2);
+            continue;
+        }
+        read.exhausted = ended;
+        return Ok(read);
+    }
+}
+
+/// The sort key of every lane of the listing, as the snapshot orders them, and the rows
+/// that have no sort key (their id when it reads).
+type ScannedKeys = (Vec<(i64, String)>, Vec<Option<String>>);
+
+fn scan_keys(
+    tx: &Transaction<'_>,
+    request: &LaneListRequest,
+    policy: Option<&str>,
+) -> Result<ScannedKeys, StorageError> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT lane_id, last_activity_at_ns FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND (?3 OR current_close_id IS NULL)"
+    ))?;
+    let mut rows = statement.query(params![
+        request.lead_thread_id,
+        policy,
+        request.include_closed
+    ])?;
+    let (mut keys, mut unplaceable) = (Vec::new(), Vec::new());
+    while let Some(row) = rows.next()? {
+        match list_key(row, 0, 1) {
+            (Some(at), Some(id)) => keys.push((at, id)),
+            (_, id) => unplaceable.push(id),
+        }
+    }
+    Ok((keys, unplaceable))
+}
+
+/// A warning that already names the rows that have no place in the order, in a fixed order
+/// (a row whose id does not read last), so every first page of a listing names the same ones.
+fn seeded(mut unplaceable: Vec<Option<String>>) -> UnreadableLanes {
+    unplaceable.sort_by(|a, b| match (a, b) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let mut warning = UnreadableLanes::default();
+    for id in &unplaceable {
+        warning.note(id.as_deref());
+    }
+    warning
 }
 
 fn first_page(
@@ -1437,29 +1663,7 @@ fn first_page(
     policy: Option<&str>,
 ) -> Result<LaneListPage, StorageError> {
     let as_of = ledger_revision(tx)?;
-    let mut statement = tx.prepare(&format!(
-        "SELECT {COLUMNS}, request_revision, current_close_id IS NOT NULL FROM lanes \
-         WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND {OPEN_OR_ALL} \
-         ORDER BY last_activity_at_ns DESC, lane_id LIMIT ?3"
-    ))?;
-    let lanes = statement
-        .query_map(
-            params![
-                request.lead_thread_id,
-                policy,
-                fetch,
-                request.include_closed
-            ],
-            |row| {
-                Ok((
-                    from_row(row)?,
-                    row.get::<_, u64>(COLUMNS.split(", ").count())?,
-                    row.get::<_, bool>(COLUMNS.split(", ").count() + 1)?,
-                ))
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
+    let read = read_local(tx, request, policy, fetch)?;
     // One listing of both kinds: the order is the same for a lane on a cluster core.
     let remotes = crate::repo::federation_link::lanes_for_listing(
         tx,
@@ -1467,15 +1671,9 @@ fn first_page(
         policy,
         request.include_closed,
     )?;
-    let mut merged: Vec<(i64, String, ListEntry)> = lanes
+    let mut merged: Vec<(i64, String, ListEntry)> = read
+        .rows
         .into_iter()
-        .map(|(lane, revision, closed)| {
-            (
-                lane.last_activity_at_ns,
-                lane.lane_id.clone(),
-                ListEntry::Local(lane, revision, closed),
-            )
-        })
         .chain(remotes.into_iter().map(|lane| {
             (
                 lane.activity_ns,
@@ -1485,19 +1683,45 @@ fn first_page(
         }))
         .collect();
     merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    merged.truncate(usize::try_from(fetch).unwrap_or(usize::MAX));
+    // Cut after the entry read ahead: the `fetch`-th one that can be listed.
+    let wanted = usize::try_from(fetch).unwrap_or(usize::MAX);
+    let mut listable = 0_usize;
+    let cut = merged
+        .iter()
+        .position(|(_, _, entry)| {
+            listable += usize::from(!matches!(entry, ListEntry::Unreadable(_)));
+            listable == wanted
+        })
+        .map_or(merged.len(), |at| at + 1);
+    merged.truncate(cut);
     let positioned = merged
         .into_iter()
         .enumerate()
         .map(|(index, (_, _, entry))| (i64::try_from(index).unwrap_or(i64::MAX), entry))
         .collect();
-    let (items, next) = fill_page(tx, positioned, limit, as_of, request.include_closed)?;
+    // Rows with no sort key come from one source: this read when it saw every row, else the
+    // full scan (which the snapshot needs anyway), run before the page so its size counts them.
+    let (mut unreadable, scanned) = if read.exhausted {
+        (seeded(read.unplaceable), None)
+    } else {
+        let (keys, unplaceable) = scan_keys(tx, request, policy)?;
+        (seeded(unplaceable), Some(keys))
+    };
+    let (items, next) = fill_page(
+        tx,
+        positioned,
+        limit,
+        as_of,
+        request.include_closed,
+        &mut unreadable,
+    )?;
     let Some(next) = next else {
         return Ok(LaneListPage {
             items,
             next_cursor: None,
             has_more: false,
             snapshot_revision: as_of,
+            unreadable_lanes: unreadable,
         });
     };
     // More than one page: freeze the order so the later pages continue this listing.
@@ -1511,18 +1735,10 @@ fn first_page(
         ],
     )?;
     let snapshot_id = tx.last_insert_rowid();
-    let all_local = {
-        let mut statement = tx.prepare(&format!(
-            "SELECT lane_id, last_activity_at_ns FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND (?3 OR current_close_id IS NULL)"
-        ))?;
-        statement
-            .query_map(
-                params![request.lead_thread_id, policy, request.include_closed],
-                |row| Ok((row.get::<_, i64>(1)?, row.get::<_, String>(0)?)),
-            )?
-            .collect::<Result<Vec<_>, _>>()?
+    let mut order = match scanned {
+        Some(keys) => keys,
+        None => scan_keys(tx, request, policy)?.0,
     };
-    let mut order = all_local;
     order.extend(
         crate::repo::federation_link::lanes_for_listing(
             tx,
@@ -1552,6 +1768,7 @@ fn first_page(
         next_cursor: Some(encode_cursor(snapshot_id, next, filter)),
         has_more: true,
         snapshot_revision: as_of,
+        unreadable_lanes: unreadable,
     })
 }
 
@@ -1702,7 +1919,15 @@ mod tests {
             0,
             ListEntry::Local(record(1, LANE_LIST_PAGE_MAX_BYTES + 1), 0, false),
         )];
-        let error = fill_page(&conn.conn, rows, 20, 1, false).unwrap_err();
+        let error = fill_page(
+            &conn.conn,
+            rows,
+            20,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             StorageError::LaneInvalid(ref e) if e.field == "lane_list_item"
@@ -1717,7 +1942,15 @@ mod tests {
         let rows = (0..3)
             .map(|n| (i64::from(n), ListEntry::Local(record(n, 6_000), 0, false)))
             .collect();
-        let (items, next) = fill_page(&conn.conn, rows, 20, 1, false).unwrap();
+        let (items, next) = fill_page(
+            &conn.conn,
+            rows,
+            20,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(next, Some(2));
         let page = LaneListPage {
@@ -1725,6 +1958,7 @@ mod tests {
             next_cursor: Some(worst_cursor()),
             has_more: true,
             snapshot_revision: 1,
+            unreadable_lanes: UnreadableLanes::default(),
         };
         assert!(serde_json::to_vec(&page).unwrap().len() <= LANE_LIST_PAGE_MAX_BYTES);
     }
@@ -1748,19 +1982,128 @@ mod tests {
         let stale =
             |error: StorageError| matches!(error, StorageError::LaneCursor(LaneCursorError::Stale));
         // Returned: the page is stale in the default listing, whole in the full one.
-        let error = fill_page(&conn.conn, rows(1, 10, 3), 2, 1, false).unwrap_err();
+        let error = fill_page(
+            &conn.conn,
+            rows(1, 10, 3),
+            2,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap_err();
         assert!(stale(error));
-        let (items, next) = fill_page(&conn.conn, rows(1, 10, 3), 2, 1, true).unwrap();
+        let (items, next) = fill_page(
+            &conn.conn,
+            rows(1, 10, 3),
+            2,
+            1,
+            true,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap();
         assert_eq!((items.len(), next), (2, Some(2)));
         assert_eq!(
             items.iter().map(|item| item.closed).collect::<Vec<_>>(),
             [false, true]
         );
         // (a) the `limit + 1` read-ahead entry: this page succeeds and points at it.
-        let (items, next) = fill_page(&conn.conn, rows(2, 10, 3), 2, 1, false).unwrap();
+        let (items, next) = fill_page(
+            &conn.conn,
+            rows(2, 10, 3),
+            2,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap();
         assert_eq!((items.len(), next), (2, Some(2)));
         // (b) a closed entry that the byte budget moves to the next page: same.
-        let (items, next) = fill_page(&conn.conn, rows(2, 6_000, 3), 20, 1, false).unwrap();
+        let (items, next) = fill_page(
+            &conn.conn,
+            rows(2, 6_000, 3),
+            20,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap();
         assert_eq!((items.len(), next), (2, Some(2)));
+    }
+
+    /// The `notes` of one entry that leaves `spare` bytes in a page without a warning.
+    fn notes_leaving(spare: usize) -> usize {
+        let conn = crate::Database::open_in_memory().unwrap();
+        let rows = vec![(0, ListEntry::Local(record(1, 0), 0, false))];
+        let (items, _) = fill_page(
+            &conn.conn,
+            rows,
+            20,
+            1,
+            false,
+            &mut UnreadableLanes::default(),
+        )
+        .unwrap();
+        let page = LaneListPage {
+            items,
+            next_cursor: Some(worst_cursor()),
+            has_more: true,
+            snapshot_revision: 1,
+            unreadable_lanes: UnreadableLanes::default(),
+        };
+        LANE_LIST_PAGE_MAX_BYTES - serde_json::to_vec(&page).unwrap().len() - spare
+    }
+
+    #[test]
+    fn unreadable_entries_do_not_count_toward_the_limit_and_are_named_up_to_the_read_ahead() {
+        let conn = crate::Database::open_in_memory().unwrap();
+        let rows = vec![
+            (0, ListEntry::Local(record(1, 1), 0, false)),
+            (1, ListEntry::Unreadable("lane-a".into())),
+            (2, ListEntry::Unreadable("lane-b".into())),
+            (3, ListEntry::Local(record(2, 1), 0, false)),
+            (4, ListEntry::Unreadable("lane-c".into())),
+            (5, ListEntry::Local(record(3, 1), 0, false)),
+            (6, ListEntry::Unreadable("lane-d".into())),
+        ];
+        let mut unreadable = UnreadableLanes::default();
+        let (items, next) = fill_page(&conn.conn, rows, 2, 1, false, &mut unreadable).unwrap();
+        assert_eq!(items.len(), 2);
+        // The entry read ahead is the third lane that can be listed; what follows it is later.
+        assert_eq!(next, Some(5));
+        assert_eq!(unreadable.lane_ids, ["lane-a", "lane-b", "lane-c"]);
+    }
+
+    #[test]
+    fn an_unreadable_entry_that_does_not_fit_cuts_the_page_at_it() {
+        let conn = crate::Database::open_in_memory().unwrap();
+        let rows = vec![
+            (0, ListEntry::Local(record(1, notes_leaving(10)), 0, false)),
+            (1, ListEntry::Unreadable("lane-a".into())),
+            (2, ListEntry::Local(record(2, 1), 0, false)),
+        ];
+        let mut unreadable = UnreadableLanes::default();
+        let (items, next) = fill_page(&conn.conn, rows, 20, 1, false, &mut unreadable).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(next, Some(1));
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_fits_alone_but_not_with_the_names_opens_the_next_page() {
+        let conn = crate::Database::open_in_memory().unwrap();
+        let rows = || vec![(0, ListEntry::Local(record(1, notes_leaving(10)), 0, false))];
+        let mut unreadable = UnreadableLanes::default();
+        for n in 0..4 {
+            unreadable.note(Some(&format!("{}{n}", "a".repeat(200))));
+        }
+        // With the names the entry is over the budget: the page holds the names alone.
+        let (items, next) = fill_page(&conn.conn, rows(), 20, 1, false, &mut unreadable).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(next, Some(0));
+        assert_eq!(unreadable.lane_ids.len(), 4);
+        // The next page has no names and returns it; it never was `TooLarge`.
+        let mut none = UnreadableLanes::default();
+        let (items, next) = fill_page(&conn.conn, rows(), 20, 1, false, &mut none).unwrap();
+        assert_eq!((items.len(), next), (1, None));
     }
 }

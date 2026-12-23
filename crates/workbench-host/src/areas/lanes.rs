@@ -28,10 +28,11 @@ use workbench_protocol::lane_management::{
 use workbench_protocol::namespaces::lanes::{
     LaneArtifactRevisionKind, LaneArtifactRevisionView, LaneAttentionBrief, LaneAttentionTag,
     LaneClosePreview, LaneClosePreviewReady, LaneCurrentClose, LaneDeliveriesResumed,
-    LaneDeliveryView, LaneDetail, LaneReadyView, LaneReportStatus, LaneReportView, LaneStartState,
-    LaneSummary, ListLanes, MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA,
-    MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_DETAIL_ATTENTION,
-    MAX_LANE_EVENT_THREADS, ResumeLaneDeliveries,
+    LaneDeliveryView, LaneDetail, LanePage, LaneReadyView, LaneReportStatus, LaneReportView,
+    LaneStartState, LaneSummary, ListLanes, MAX_CLOSE_PREVIEW_ARTIFACT_REFS,
+    MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES,
+    MAX_LANE_DETAIL_ATTENTION, MAX_LANE_EVENT_THREADS, MAX_UNREADABLE_LANES, ResumeLaneDeliveries,
+    UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -120,21 +121,23 @@ impl LanesArea {
         runtime: &AgentRuntime,
         query: &Query,
         list: &ListLanes,
-    ) -> Result<workbench_protocol::views::Page<LaneSummary>, WorkbenchError> {
+    ) -> Result<LanePage, WorkbenchError> {
         let policy = list.policy.map(|policy| match policy {
             ManagedLanePolicy::Attached => LanePolicy::Attached,
             ManagedLanePolicy::Summary => LanePolicy::Summary,
         });
         let lead = list.lead_thread.as_str().to_owned();
-        let items = runtime
+        let (items, stored_unreadable) = runtime
             .with_storage_reader(|db| {
-                let mut records = if list.detached {
+                // A row that cannot be decoded is named in the warning, not listed, and no
+                // longer fails the whole list; the policy filter applies to decoded rows only.
+                let (mut records, unreadable) = if list.detached {
                     // The `policy` filter does not apply: every detached lane is Detached.
-                    db.detached_lanes_for(&lead)?
+                    db.detached_lanes_for_lenient(&lead)?
                 } else {
-                    let mut managed = db.managed_lanes(&lead)?;
+                    let (mut managed, unreadable) = db.managed_lanes_lenient(&lead)?;
                     managed.retain(|record| policy.is_none_or(|policy| record.policy == policy));
-                    managed
+                    (managed, unreadable)
                 };
                 // Newest activity first, ties by lane id: a stable order for paging.
                 records.sort_by(|left, right| {
@@ -151,21 +154,57 @@ impl LanesArea {
                         out.push(summary);
                     }
                 }
-                Ok(out)
+                Ok((out, unreadable))
             })
             .map_err(storage_error)?
             .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
+        let unreadable = unreadable_lanes(&stored_unreadable);
         let mut key = query.clone();
         if let Query::Lanes(LanesQuery::ListLanes(list)) = &mut key {
             list.page.cursor = None;
         }
-        self.pager.page(
+        // Without a warning the revision is that of the items alone, as it always was; with
+        // one, a change of the warning is a change of the listing (a cursor then goes stale).
+        let revision = match &unreadable {
+            None => revision(&items),
+            Some(unreadable) => revision(&(&items, unreadable)),
+        };
+        let page = self.pager.page(
             &serde_json::to_string(&key).expect("serializable query"),
             &items,
             &list.page,
-            revision(&items),
-        )
+            revision,
+        )?;
+        let mut page = LanePage::from(page);
+        if let Some(unreadable) = &unreadable {
+            tracing::warn!(
+                detached = list.detached,
+                lane_ids = ?unreadable.lane_ids.iter().map(LaneId::as_str).collect::<Vec<_>>(),
+                omitted = unreadable.omitted,
+                "lanes could not be read and are left out of the list"
+            );
+        }
+        page.unreadable_lanes = unreadable;
+        Ok(page)
     }
+}
+
+/// The warning of a list as the protocol carries it: the lanes storage named, each also a
+/// valid wire id (one that is not is only counted), at most [`MAX_UNREADABLE_LANES`]. `None`
+/// when every lane could be read.
+fn unreadable_lanes(stored: &storage::lanes::UnreadableLanes) -> Option<UnreadableLanes> {
+    if stored.is_empty() {
+        return None;
+    }
+    let mut omitted = stored.omitted;
+    let mut lane_ids = Vec::new();
+    for id in &stored.lane_ids {
+        match LaneId::new(id.as_str()) {
+            Ok(id) if lane_ids.len() < MAX_UNREADABLE_LANES => lane_ids.push(id),
+            _ => omitted = omitted.saturating_add(1),
+        }
+    }
+    Some(UnreadableLanes { lane_ids, omitted })
 }
 
 /// The runtime's source name for a delivery-visible state change (Stop, held notices, resume).

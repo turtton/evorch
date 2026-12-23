@@ -835,19 +835,22 @@ impl Answers {
         let reply = match query {
             LanesQuery::ListLanes(list) => {
                 if list.detached {
-                    LanesReply::Lanes(page(Vec::new()))
+                    LanesReply::Lanes(page(Vec::new()).into())
                 } else {
                     let lead = fixture.thread_key(&list.lead_thread).unwrap_or_default();
                     let lanes = fixture
                         .thread(lead)
                         .map(|t| t.lanes.clone())
                         .unwrap_or_default();
-                    LanesReply::Lanes(page(
-                        lanes
-                            .iter()
-                            .map(|lane| self.lane_summary(lead, lane))
-                            .collect::<Result<_, _>>()?,
-                    ))
+                    LanesReply::Lanes(
+                        page(
+                            lanes
+                                .iter()
+                                .map(|lane| self.lane_summary(lead, lane))
+                                .collect::<Result<_, _>>()?,
+                        )
+                        .into(),
+                    )
                 }
             }
             LanesQuery::GetLane { lane_id } => {

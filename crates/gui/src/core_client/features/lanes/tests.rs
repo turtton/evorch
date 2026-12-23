@@ -2014,3 +2014,78 @@ fn a_detached_lane_whose_report_cannot_be_read_is_badged_and_the_others_are_not(
 }
 
 mod drag;
+
+/// A page of lanes that also names the lanes the core could not read (#2002).
+fn lanes_with_warning(items: Vec<Value>, lane_ids: &[&str], omitted: u32) -> FeatureReply {
+    query_reply(
+        json!({"type": "lanes", "payload": {"type": "lanes", "payload": {
+        "items": items, "snapshot_revision": "1",
+        "unreadable_lanes": {"lane_ids": lane_ids, "omitted": omitted}}}}),
+    )
+}
+
+#[test]
+fn a_list_that_left_lanes_out_names_them_beside_the_lanes_it_shows_and_a_clean_reply_removes_it() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes_with_warning(vec![summary("l1", "attached", 3)], &["lane-9"], 2),
+    );
+    answer(&mut screen, tag_of(&first, is_detached_list), lanes(vec![]));
+    screen.get_by_label("objective l1");
+    screen.get_by_label("Some lanes could not be read and are not listed: lane-9 (and 2 more).");
+
+    screen.state_mut().feature.event(&lane_changed(
+        json!({"lane_id": "l1", "thread_id": "thread-l1", "lead_thread_id": "lead",
+            "policy": "attached", "management_revision": "9", "brief_revision": "2",
+            "objective_preview": "objective l1", "generation": "1",
+            "start": "started", "last_activity_at": "1", "revision": "1"}),
+    ));
+    let again = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&again, is_list),
+        lanes(vec![summary("l1", "attached", 3)]),
+    );
+    answer(&mut screen, tag_of(&again, is_detached_list), lanes(vec![]));
+    assert!(
+        screen
+            .query_by_label_contains("could not be read and are not listed")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_list_of_only_unreadable_lanes_shows_the_warning_and_not_that_the_thread_has_no_lanes() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_list),
+        lanes_with_warning(vec![], &["lane-1", "lane-2"], 0),
+    );
+    answer(&mut screen, tag_of(&first, is_detached_list), lanes(vec![]));
+    screen.get_by_label("Some lanes could not be read and are not listed: lane-1, lane-2.");
+    assert!(
+        screen
+            .query_by_label("This thread manages no lanes.")
+            .is_none()
+    );
+}
+
+#[test]
+fn the_detached_list_has_its_own_warning_line() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(&mut screen, tag_of(&first, is_list), lanes(vec![]));
+    answer(
+        &mut screen,
+        tag_of(&first, is_detached_list),
+        lanes_with_warning(vec![summary("l1", "detached", 4)], &["lane-7"], 0),
+    );
+    screen.get_by_label("Detached: objective l1");
+    screen.get_by_label("Some detached lanes could not be read and are not listed: lane-7.");
+    screen.get_by_label("This thread manages no lanes.");
+}
