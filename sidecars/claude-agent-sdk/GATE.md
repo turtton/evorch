@@ -536,3 +536,147 @@ steps took 3m26s of it (Nix 37 s, bundle build 60 s, manifest unit tests with th
 storage gate 17 s). The last Linux job, `tests (runtime 3/5)`, ended at 36m02s. The macOS job stays
 well inside the Linux critical path. **Pin bump:** rerun this gate on the new darwin
 binary before the pin gets a darwin entry (D1).
+
+# Pin 0.3.355 / 2.1.355 (offline, no real account)
+
+Raises the pin from 0.3.329 / 2.1.329. Decisions cited below are the user's or the lead's
+(question IDs in parentheses); sections above keep describing 2.1.329 as observed then.
+
+**Artifacts.** `@anthropic-ai/claude-agent-sdk` 0.3.355
+`sha512-17eq37sz6AMnrKjmIcFA840LZX6lUFTYk2NGNtoKPH9zwTeKXs7GkROWNV7lpC8ipIfGERQ/ZhNA8YwKsyfyxQ==`,
+`-linux-x64` `sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==`,
+`-darwin-arm64` `sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==`
+(each matched against the tarball before use). `sdk.mjs` sha256
+`b6e86f9a6a7b1c028616a7de9b4020d8b49d01c21c91a2e8e75fb7049a78741a`; CLI sha256 x86_64-linux
+`74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2`, aarch64-darwin
+`6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853` (a Mach-O arm64 binary, never run
+here). Node is unchanged (24.19.0; `flake.nix`, `flake.lock` and CI are untouched). `VERIFIED` names
+x86_64-linux only; darwin stays `candidate` (the macOS job of the PR builds its bundle, runs the
+unit tests and the storage gate).
+
+## What could not be done as planned, and what replaced it
+
+- **No static re-read of G1.** The 2.1.355 CLI is bytecode with no readable source, so the
+  re-reading of "1C"/G1 (hook paths, side requests, timeouts, env handling) is impossible. The user
+  approved a behavioural substitute (question-0150caf5227416e79d2d82774face70b-0): the effort and
+  output rows come from probes of the real CLI plus the CLI's embedded documentation; the model
+  list is every model ID found as a string in the executable; and the rejection, hook, egress,
+  auto-compaction and MCP-order claims are carried by the suites that run the real CLI (below).
+  `VERIFIED` was set only after all of them passed. **Unverified residual: a new hook-skipping or
+  egress path cannot be excluded by reading.** What was observed instead: the 9 bridge rejection
+  suites (held and released batches, a failing batch hook ends the turn with no further request,
+  a mixed batch stops the session) pass on the `-mcp-observed` bundle; the sign-in exchange reaches
+  only `platform.claude.com` (`POST /v1/oauth/token`) and `api.anthropic.com` (profile, roles);
+  the product's context-pressure probe still compacts only when auto-compaction is enabled.
+- **Rejection texts** are the same as in 2.1.329 (`test/rejection-fixtures.json` needed no new text).
+- **Bookkeeping kinds.** The 2.1.355 transcript copy has two more kinds, `api-request-route` and
+  `call-started`; neither has a `message`, both are added to `BOOKKEEPING` with real lines as test
+  data (a real 429 copy). For the 5.x models the CLI also records its own `role: "system"` entry
+  (environment, model identity, date) as a request blob; only the blob arm accepts that role now
+  (lead-approved deviation from K3/S-4: question-c928dfc9519d500e3d72bdda877ca215-0). Every other
+  part of the copy check is unchanged.
+- **Plan label.** 2.1.352 added the generic label `Claude subscription` for an account whose plan
+  is unknown. It is not on the allowlist and stays an unresolved plan (refused), with and without
+  surrounding whitespace.
+
+## Sign-in: the second login page shape (question-f1be97248255cada769c9d39432d5a70-0)
+
+`claude auth login --claudeai` of 2.1.329 prints
+`https://claude.com/cai/oauth/authorize?code=true&client_id=...&state=...`; 2.1.355 prints
+`https://claude.ai/oauth/authorize?<one opaque token>` (no key, redirect or state). The bridge
+keeps its first rule unchanged and has a second exact rule: https, host `claude.ai`, no port,
+userinfo or fragment, path `/oauth/authorize`, query exactly one token `[A-Za-z0-9_-]{16,128}`.
+On that shape the host skips only the optional state pre-check; its code-shape check stays.
+Negative controls: other host or path, an extra key, `=`, userinfo, port, fragment, token length,
+and either shape on the other's host.
+
+**Residual.** There is no host-side state binding for the new shape, and 2.1.355 was observed
+(against the loopback stand-in, which does not enforce PKCE) not to reject a pasted state it
+cannot know. What remains is PKCE (`code_verifier`, enforced by the real token endpoint, not
+verified here) and the host's account check after the sign-in. The exchange contacts no host
+beyond the two above.
+
+## Effort and output limits per model (probe of the real CLI)
+
+`the_pinned_cli_carries_the_offered_efforts_and_lowers_each_limit_as_assumed` (ignored; bwrap and
+the pinned bundle) sends one turn for every model ID the CLI names (29 IDs, found in the
+executable) plus the host's own rows, at each of the 5 SDK levels with a limit far above every
+model's. **Carried** = the request's `output_config.effort` is the asked level and the request's
+model is the asked one. Everything offered is carried; a level that is carried but not offered is
+listed in `NOT_OFFERED` with the basis it lacks.
+
+| model | levels carried | thinking | `max_tokens` |
+|---|---|---|---|
+| `claude-opus-5`, `-5-5`, `-5-6`; `claude-sonnet-5`, `-5-5`, `-5-6`; `claude-haiku-5-5`; `claude-fable-5`, `-5-1`, `-5-2`; `claude-mythos-5`, `-5-1`, `-5-2`; `claude-opus-4-7`, `-4-8` | low medium high xhigh max | adaptive | 128000 |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | low medium high max (xhigh is sent as high) | adaptive | 128000 |
+| `claude-mythos-preview` | low medium high xhigh max | adaptive | 128000 |
+| `claude-opus-4-5` | low medium high (xhigh and max are sent as high) | budget | 64000 |
+| `claude-opus-4`, `claude-sonnet-4`, `-4-0`, `-4-5`, `claude-haiku-4-5` | none | budget | 32000 / 64000 |
+| `claude-3-5-haiku`, `claude-3-5-sonnet`, `claude-3-7-sonnet` | none | none | 8192 / 8192 / 64000 |
+| `claude-opus-4-0`, `claude-opus-4-1` | none as asked: **served as another model** (`claude-opus-5-6`) | adaptive | 128000 |
+
+- **Offered by the host (A(m))**: the levels carried as asked for which the model's own basis (the
+  shared reasoning profile, or `SDK_ONLY_EFFORT_ROWS`) lists the level. The two 5.6 models were
+  unknown to the shared profile; their row lives only in the SDK table, so the API-key wire is
+  untouched (`profile.rs` and `anthropic.rs` have no diff; a test fails if a row appears in both
+  places). Both offer low, medium, high, xhigh and max; the CLI's default is medium. The settings
+  screen reads the same table for subscription profiles.
+- **Carried, not offered** (`NOT_OFFERED`): `claude-mythos-preview` `xhigh`
+  (`model_lacks_level`: the model's own levels, the shared profile's row, do not include it).
+  Models for which the CLI carries no level as asked (the budgeted-thinking models, the 3.x
+  models, and `claude-opus-4-0`/`-4-1`, which it serves as another model) have an empty set and
+  are not offered, as before. `claude-haiku-4-5` has levels in the shared profile but the CLI
+  carries none, so the SDK does not offer it, as before (not a conflict: its set is empty).
+- **Old / new (2.1.329 and 2.1.355, same probe, both bundles)**: the wire is identical except
+  (1) `claude-opus-4-0` and `claude-opus-4-1` are served as `claude-opus-5-5` by 2.1.329 and as
+  `claude-opus-5-6` by 2.1.355 (not offered in either), and (2) the default effort of the two 5.6
+  models went from high to medium. No model lost a level or an upper limit, so no setting that
+  was accepted before is refused now (stop S-11 did not occur). The other defaults: the 5.5
+  models medium, `claude-opus-5` and `claude-sonnet-5` high.
+- The upper limit the host assumes equals the observed `max_tokens` for every probed model.
+  `claude-3-opus` (CLI 4096, host 128000) is a pre-existing difference, unchanged.
+
+## Cache, models of the suites, the live shape
+
+- **Suites on 5.5.** The SDK suites that run the real CLI use `claude-sonnet-5-5` and
+  `claude-opus-5-5` instead of the 4.6 models (the 4.6 rows and their tests stay: they are
+  table rows, not CLI runs). What the CLI sends for 5.x differs and the suites state it: its own
+  `system` entries in `messages`, a user message of one text as a plain string, the queued input
+  as a block after the tool result, no appended newline or token-budget reminder, and no
+  "Continue from where you left off." on an interrupted resume. The context-pressure constants
+  were measured again (the enabled CLI compacts at 366,184 tokens of the probe, not 365,790).
+- **String and text-block forms (S-7, lifted with a narrowed equivalence A′).** In the mock cache
+  and in the independent wire check (implemented separately), for `role: system` and `role: user`
+  entries of `messages` only, a plain string equals exactly one `{type: text, text}` block with
+  byte-identical text (cache-control placement on a message content block aside). Everything else
+  is exact: role, position, count and order of messages, `output_config`, other attributes,
+  multi-block content, tool results and images. Negative controls fail (text change across forms,
+  two blocks against one concatenated string, an extra attribute, a ToolResult body, id or order,
+  a dropped, reordered or added message, a role change, a changed system text, a tool-schema value
+  named `cache_control`); positive controls pass (system and history-user string/array swaps).
+- **Third-turn judging.** With 5.x the CLI re-serializes the message that holds the previous
+  request's cache breakpoint, first seen at the third request of a session (at the message that
+  held the second request's breakpoint). The prefix bytes change there. The 2.1.329 bundle does
+  the same on `claude-sonnet-5-5` (the same three-request probe on both bundles, identical). The
+  literal rule "the follow-up's cache read is at least the previous turn's total input minus 32"
+  cannot tell, in this fixture, a reuse of the whole history from a hit on the first entry, because
+  a second turn that reads only the first entry already reaches `T1 - 32`. The harness therefore
+  judges the third turn of each session as well (`judge_later_turn`, pure, from the usage alone):
+  it reaches the previous request's line (`T_previous - 32`), it reads more than the first
+  request's input, and the shortfall is recorded. The live check passes only if the existing
+  second-turn judging and both third-turn criteria hold for both sessions. The existing judging,
+  `TOLERANCE` and the fixture text are unchanged; the six requests and 20 minutes are unchanged.
+- **Live shape.** `claude-sonnet-5-6`, effort `low`, `max_tokens` 1024 (question-88defa8aebaff208643b538f3e430011-2;
+  the earlier 128 stays the record of fixture 1), `sdk-stage2-fixture-2`; `live_rig`, the example
+  and the rehearsal share the constants, and the rehearsal checks model, `max_tokens`, effort and
+  `thinking` on all six captured requests. The live result is recorded in the PR, not here.
+- **Restart from the previous pin.** The test rewrites a binding to 0.3.329 / 2.1.329 and checks
+  the version-difference summary boundary (new session, history kept, no re-dispatch). It edits
+  the binding; it does not use a real 2.1.329 transcript copy.
+
+## Defaults and what did not change
+
+New Claude profiles default to `claude-sonnet-5-5` (and list `claude-opus-5-5`,
+`claude-haiku-4-5`); nothing is migrated (question-88defa8aebaff208643b538f3e430011-0/-1). The
+resume-boundary policy, fallback behaviour, plan-label allowlist, the API-key wire, Node, the
+flake and CI are unchanged.
