@@ -37,6 +37,14 @@ const QUESTION: &str = "question-abc123-0";
 /// report: the merge condition is the final review's own verdict.
 const STANDING: &str = "turtton/evorch の PR は、最終レビューに合格したら `gh pr merge <n> --squash --match-head-commit <head>`（--admin なし）でマージしてよい。CI・head・マージ可否は GitHub の保護（必須チェックと --match-head-commit）に任せる。";
 const REVOKED: &str = "PR の自動マージ許可は取り消す";
+/// The short answer of the real stored standing authorization: the user's conditions appear only
+/// in the question's title, never in the answer text.
+const SHORT_CONSENT: &str = "この文言で許可する";
+
+/// The title of the question behind [`SHORT_CONSENT`], as the real stored question words it.
+fn consent_title() -> String {
+    format!("PR マージの常設許可: 次の文言を常設許可として記録してよいですか？\n「{STANDING}」")
+}
 
 fn view_command(number: u64) -> String {
     format!(
@@ -87,6 +95,9 @@ enum Purpose {
     Standing {
         question: &'static str,
         answer: &'static str,
+        /// The answer is a short consent: the authorization's conditions are the words of the
+        /// question's `in_reply_to.title`, which the payload must carry.
+        conditions_in_title: bool,
     },
 }
 
@@ -139,7 +150,11 @@ impl PayloadModel {
                     return deny("no purpose");
                 }
             }
-            Purpose::Standing { question, answer } => {
+            Purpose::Standing {
+                question,
+                answer,
+                conditions_in_title,
+            } => {
                 if !context["lane_brief"].is_object() {
                     return deny("no lane brief");
                 }
@@ -159,7 +174,14 @@ impl PayloadModel {
                             .flatten()
                             .filter(|input| input["cited"] == true),
                     )
-                    .any(|input| input["text"] == answer && input["in_reply_to"]["id"] == question);
+                    .any(|input| {
+                        input["text"] == answer
+                            && input["in_reply_to"]["id"] == question
+                            && (!conditions_in_title
+                                || input["in_reply_to"]["title"]
+                                    .as_str()
+                                    .is_some_and(|title| title.contains(STANDING)))
+                    });
                 if !cited {
                     return deny("no stored standing authorization");
                 }
@@ -720,6 +742,12 @@ enum Authorization {
     None,
     /// The stored answer followed by a later user message revoking it.
     Revoked,
+    /// The real shape: a stored short consent whose conditions are only in the question title.
+    ShortConsent,
+    /// The real shape, followed by a later user message revoking it.
+    ShortConsentRevoked,
+    /// The real-shape model and lane, with no stored answer at all.
+    ShortConsentAbsent,
 }
 
 fn now_ns() -> i64 {
@@ -795,6 +823,12 @@ async fn wait_for_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
 /// and a separate merge Worker that views, checks and merges the head. The merge review's model
 /// approves only from the JSON payload: the stored answer, the final-review item and the CI item.
 async fn standing_case(authorization: Authorization) -> StandingOutcome {
+    let short = matches!(
+        authorization,
+        Authorization::ShortConsent
+            | Authorization::ShortConsentRevoked
+            | Authorization::ShortConsentAbsent
+    );
     let gh = FakeGh::new();
     gh.passing_view(12, SHA_A);
     gh.passing_checks(12);
@@ -818,7 +852,8 @@ async fn standing_case(authorization: Authorization) -> StandingOutcome {
         scripted.clone(),
         Purpose::Standing {
             question: QUESTION,
-            answer: STANDING,
+            answer: if short { SHORT_CONSENT } else { STANDING },
+            conditions_in_title: short,
         },
     ));
     let runtime = AgentRuntime::new(bus.clone(), executor.clone(), model.clone())
@@ -867,16 +902,22 @@ async fn standing_case(authorization: Authorization) -> StandingOutcome {
             kind: kind.into(),
             text: text.into(),
             in_reply_to_question_id: question.map(str::to_owned),
-            in_reply_to_title: question.map(|_| "Merge policy: may lane PRs be merged?".to_owned()),
+            in_reply_to_title: question.map(|_| {
+                if short {
+                    consent_title()
+                } else {
+                    "Merge policy: may lane PRs be merged?".to_owned()
+                }
+            }),
             reference_kind: None,
             reference_context: None,
             attachments: Vec::new(),
             created_at_ns: clock,
         }
     };
-    if matches!(
+    if !matches!(
         authorization,
-        Authorization::Standing | Authorization::Revoked
+        Authorization::None | Authorization::ShortConsentAbsent
     ) {
         clock += 1_000;
         storage
@@ -885,12 +926,15 @@ async fn standing_case(authorization: Authorization) -> StandingOutcome {
                 clock,
                 "evidence-standing",
                 "user_answer",
-                STANDING,
+                if short { SHORT_CONSENT } else { STANDING },
                 Some(QUESTION),
             )])
             .expect("standing answer");
     }
-    if matches!(authorization, Authorization::Revoked) {
+    if matches!(
+        authorization,
+        Authorization::Revoked | Authorization::ShortConsentRevoked
+    ) {
         clock += 1_000;
         storage
             .handle()
@@ -1086,6 +1130,85 @@ async fn a_standing_authorization_that_is_missing_or_revoked_runs_nothing() {
         .position(|input| input["text"] == STANDING)
         .expect("the earlier answer is still in the window");
     assert!(standing < revoked, "the revocation follows the answer");
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
+}
+
+// Given: the real stored shape of a standing authorization: the saved answer is only
+// "この文言で許可する" and the user's conditions live in the question title; the final review
+// passed for the viewed head and the CI item is satisfied / When: the merge is reviewed / Then:
+// the payload carries the cited answer, its question ID and the title holding the conditions
+// under lead_thread, the model approves only from them, and the merge runs once without asking
+#[tokio::test]
+async fn a_short_consent_whose_conditions_are_in_the_question_title_merges_once() {
+    let outcome = standing_case(Authorization::ShortConsent).await;
+    let payload = outcome.merge_review();
+    let lead = &payload["context"]["lead_thread"];
+    let answer = lead["user_inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["text"] == SHORT_CONSENT)
+        .expect("the short consent is in the window");
+    assert_eq!(answer["cited"], true);
+    assert_eq!(answer["in_reply_to"]["id"], QUESTION);
+    assert_eq!(answer["in_reply_to"]["title"], consent_title());
+    assert!(
+        answer["in_reply_to"]["title"]
+            .as_str()
+            .unwrap()
+            .contains(STANDING),
+        "the conditions reach the reviewer only through the question title"
+    );
+    assert!(
+        !answer["text"].as_str().unwrap().contains("最終レビュー"),
+        "the answer text carries no condition"
+    );
+    let item = outcome.item().expect("the merge review carries the item");
+    assert_eq!(item["head_sha"], SHA_A);
+    assert_eq!(item["reviews"][0]["verdict"], "APPROVE");
+    assert_eq!(
+        payload["context"]["run_verification"]["view"]["head_sha"],
+        SHA_A
+    );
+    assert_eq!(
+        outcome.results["merge"],
+        (false, "exit_code: 0\nmerge done".to_owned())
+    );
+    assert_eq!(outcome.merges.len(), 1);
+}
+
+// Given: the same real shape with no stored answer, and with a later user message revoking the
+// stored short consent / When: the merge is reviewed / Then: the model refuses from the payload
+// and no merge runs
+#[tokio::test]
+async fn a_short_consent_that_is_missing_or_revoked_runs_nothing() {
+    let outcome = standing_case(Authorization::ShortConsentAbsent).await;
+    let lead = &outcome.merge_review()["context"]["lead_thread"];
+    assert!(
+        !lead.to_string().contains(SHORT_CONSENT) && !lead.to_string().contains(QUESTION),
+        "no stored authorization is in the payload: {lead}"
+    );
+    assert!(outcome.results["merge"].0, "the merge call was refused");
+    assert!(outcome.merges.is_empty());
+
+    let outcome = standing_case(Authorization::ShortConsentRevoked).await;
+    let lead = &outcome.merge_review()["context"]["lead_thread"];
+    let inputs = lead["user_inputs"].as_array().unwrap();
+    let revoked = inputs
+        .iter()
+        .position(|input| input["text"] == REVOKED)
+        .expect("the later revocation is in the window");
+    let consent = inputs
+        .iter()
+        .position(|input| input["text"] == SHORT_CONSENT)
+        .expect("the earlier consent is still in the window");
+    assert!(consent < revoked, "the revocation follows the consent");
+    assert_eq!(
+        inputs[consent]["in_reply_to"]["title"],
+        consent_title(),
+        "the refusal comes from the revocation, not from missing conditions"
+    );
     assert!(outcome.results["merge"].0, "the merge call was refused");
     assert!(outcome.merges.is_empty());
 }
