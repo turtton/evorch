@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "../login.mjs";
 
-// What the pinned CLI (2.1.329) printed for `auth login --claudeai`, with a synthetic challenge and state.
+// What the CLI of the first shape (2.1.329) printed for `auth login --claudeai`, with a synthetic challenge and state.
 const STATE = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 const CHALLENGE = "04FsnwUsYNxfMdx4qrg0frsx9-0Keqmf1DdBLmjTkns";
 const official = (extra = "", overrides = {}) => {

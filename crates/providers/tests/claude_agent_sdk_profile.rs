@@ -2987,9 +2987,10 @@ fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str,
 
 /// The tools of a request as the host declared them, in the order the pinned CLI sends them:
 /// each position holds a declared tool's full MCP name, description and schema, and the
-/// positions are sorted by the full name. The pinned Claude Code 2.1.329 sends MCP tools in
-/// name order (measured: tools declared `zeta_lookup`, `alpha_read` reach the service as
-/// `alpha_read`, `zeta_lookup`; the bridge's `mcp.mjs` keeps the declared order). The order is
+/// positions are sorted by the full name. Claude Code (2.1.329 measured, and the pinned 2.1.355
+/// by this check) sends MCP tools in name order (measured on 2.1.329: tools declared
+/// `zeta_lookup`, `alpha_read` reach the service as `alpha_read`, `zeta_lookup`; the bridge's
+/// `mcp.mjs` keeps the declared order). The order is
 /// a fixed conversion that was there before any check of a credential, and it is stable, so a
 /// prefix that was sent stays one. What is checked here is that it is that order, position by
 /// position (not a set), at every request.

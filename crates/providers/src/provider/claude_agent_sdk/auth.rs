@@ -3,9 +3,10 @@
 //! one (dummy credential, loopback mock) and the two are never mixed: [`AuthLaunch`] is exactly
 //! one of them.
 //!
-//! What the pinned Claude Code 2.1.329 reads and writes for authentication (offline analysis
-//! of the binary and the run of the launcher against a synthetic profile, see
-//! `sidecars/claude-agent-sdk/GATE.md`, "1C"):
+//! What Claude Code reads and writes for authentication: offline analysis of the binary of
+//! 2.1.329 and the run of the launcher against a synthetic profile (see
+//! `sidecars/claude-agent-sdk/GATE.md`, "1C"), and for the pinned 2.1.355 the launcher runs
+//! alone (the binary is bytecode without readable source; "Pin 0.3.355 / 2.1.355"):
 //!
 //! - `<store>/.credentials.json`, opened `O_NOFOLLOW` and written back atomically with mode
 //!   0600 when the access token is refreshed. `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`,

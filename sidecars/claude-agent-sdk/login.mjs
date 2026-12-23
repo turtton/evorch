@@ -12,7 +12,7 @@ export const LOGIN_OUTCOMES = ["signed_in", "rejected", "network", "cli_failed"]
 const AUTHORIZE_HOST = "claude.com";
 const AUTHORIZE_PATH = "/cai/oauth/authorize";
 const REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
-// The keys the pinned CLI (2.1.329) puts on its URL, in this closed set and nowhere else.
+// The keys the CLI of the first shape (2.1.329) puts on its URL, in this closed set and nowhere else.
 const QUERY_KEYS = new Set(["code", "client_id", "response_type", "redirect_uri", "scope", "code_challenge", "code_challenge_method", "state"]);
 // The second, separate shape of the page: what the pinned CLI (2.1.355) prints is
 // `https://claude.ai/oauth/authorize?<one opaque token>`, with no key, no redirect and no state

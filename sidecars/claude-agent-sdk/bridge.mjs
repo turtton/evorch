@@ -39,8 +39,9 @@ const BRIDGE_VERSION = "1";
 // The CLI's record of the service's answer about the credential only counts when it is newer than this.
 const BRIDGE_STARTED_AT = Date.now();
 const PROOF_WAIT_MS = 15_000;
-// The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
-// ambient environment variable can change it. The host may lower it for tests.
+// The CLI's own default (`Im=1e8` in 2.1.329; the bytecode of 2.1.355 has no readable source),
+// written out so that no ambient environment variable can change it. The host may lower it for
+// tests.
 const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
 // The PostToolBatch hook of a rejected batch waits for the host's release for as long as an MCP
 // call waits for its result. The unit is seconds (the same 1e8 ms). It is a safety valve only:

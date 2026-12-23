@@ -65,9 +65,10 @@ impl EgressPolicy {
     }
 
     /// What a launch with a dedicated, officially signed-in profile may reach: inference and
-    /// profile lookups on `api.anthropic.com:443`, and the OAuth token refresh the pinned
-    /// Claude Code 2.1.329 posts to `https://platform.claude.com/v1/oauth/token` when the
-    /// access token has expired. Nothing else is reachable.
+    /// profile lookups on `api.anthropic.com:443`, and the OAuth token refresh Claude Code
+    /// (2.1.329, and the pinned 2.1.355 in the expired-profile test) posts to
+    /// `https://platform.claude.com/v1/oauth/token` when the access token has expired. Nothing
+    /// else is reachable.
     pub fn anthropic_live() -> Self {
         Self::new([("api.anthropic.com", 443), ("platform.claude.com", 443)])
     }
