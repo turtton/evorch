@@ -27,6 +27,7 @@ try {
   if (op === "write") { fs.writeFileSync(target, "x"); done("ok"); }
   if (op === "require") { require(target); done("ok"); }
   if (op === "read") { fs.readFileSync(target); done("ok"); }
+  if (op === "list") { fs.readdirSync(target); done("ok"); }
   if (op === "rename") { fs.renameSync(target, extra); done("ok"); }
   if (op === "exec") {
     const run = spawnSync(target, [extra || "--version"], { stdio: "ignore" });
@@ -82,6 +83,7 @@ struct Launch {
     root: PathBuf,
     work: PathBuf,
     home: PathBuf,
+    tmp: PathBuf,
     store: PathBuf,
     outside: PathBuf,
     proxy: TcpListener,
@@ -92,9 +94,9 @@ impl Launch {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let [work, home, store, outside] =
-            ["work", "home", "store", "outside"].map(|name| root.join(name));
-        for path in [&work, &home, &store, &outside] {
+        let [work, home, tmp, store, outside] =
+            ["work", "home", "tmp", "store", "outside"].map(|name| root.join(name));
+        for path in [&work, &home, &tmp, &store, &outside] {
             fs::create_dir(path).unwrap();
         }
         fs::write(store.join("item"), b"stored").unwrap();
@@ -104,6 +106,7 @@ impl Launch {
             root,
             work,
             home,
+            tmp,
             store,
             outside,
             proxy: TcpListener::bind("127.0.0.1:0").unwrap(),
@@ -121,8 +124,8 @@ impl Launch {
                 self.bundle.standin.clone(),
             ],
             runtime,
-            read_files: Vec::new(),
-            writable: vec![self.work.clone(), self.home.clone()],
+            read_files: vec![self.work.clone()],
+            writable: vec![self.home.clone(), self.tmp.clone()],
             store: Some(self.store.clone()),
             proxy_port: self.proxy.local_addr().unwrap().port(),
             loopback_listener,
@@ -140,7 +143,7 @@ impl Launch {
             .args(args)
             .env_clear()
             .env("HOME", &self.home)
-            .env("TMPDIR", &self.work)
+            .env("TMPDIR", &self.tmp)
             .current_dir(&self.work)
             .stdin(Stdio::null())
             .output()
@@ -171,9 +174,10 @@ fn assert_denied(outcome: &str, what: &str) {
 // Given: the product profile of an inference launch
 // When: the bundle's Node loads `os`, reads the system ICU data, and writes, reads and renames
 //       inside and outside its directories
-// Then: `os` loads and the ICU data is readable, the work and home directories and the store's
-//       contents are writable, the store itself cannot be renamed, and nothing outside them can
-//       be read or written
+// Then: `os` loads and the ICU data is readable, the shared working directory can be listed but
+//       not written, HOME, TMPDIR and the store's contents are writable, a directory moves
+//       within HOME but the store itself cannot be moved there, and nothing outside them can be
+//       read or written
 #[test]
 #[ignore = "runs sandbox-exec, which cannot nest, on the darwin bundle; the macOS CI job runs it"]
 fn the_child_writes_only_its_own_directories_and_the_stores_contents() {
@@ -187,14 +191,15 @@ fn the_child_writes_only_its_own_directories_and_the_stores_contents() {
         .expect("the system ICU data");
     assert_eq!(launch.inference(&["read", path(&icu)]), "ok");
 
-    assert_eq!(
-        launch.inference(&["write", path(&launch.work.join("a"))]),
-        "ok"
+    assert_eq!(launch.inference(&["list", path(&launch.work)]), "ok");
+    assert_denied(
+        &launch.inference(&["write", path(&launch.work.join("a"))]),
+        "writing the shared working directory",
     );
-    assert_eq!(
-        launch.inference(&["write", path(&launch.home.join("a"))]),
-        "ok"
-    );
+    assert_eq!(fs::read_dir(&launch.work).unwrap().count(), 0);
+    for dir in [&launch.home, &launch.tmp] {
+        assert_eq!(launch.inference(&["write", path(&dir.join("a"))]), "ok");
+    }
     assert_eq!(
         launch.inference(&["write", path(&launch.store.join("item"))]),
         "ok"
@@ -207,11 +212,22 @@ fn the_child_writes_only_its_own_directories_and_the_stores_contents() {
         ]),
         "ok"
     );
+    // The control: a directory moves within HOME on the same volume, so the store's refusal
+    // below comes from the rule on the store itself, not from where it would go.
+    fs::create_dir(launch.home.join("movable")).unwrap();
+    assert_eq!(
+        launch.inference(&[
+            "rename",
+            path(&launch.home.join("movable")),
+            path(&launch.home.join("moved")),
+        ]),
+        "ok"
+    );
     assert_denied(
         &launch.inference(&[
             "rename",
             path(&launch.store),
-            path(&launch.root.join("gone")),
+            path(&launch.home.join("gone")),
         ]),
         "renaming the store",
     );

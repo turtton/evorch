@@ -1647,12 +1647,12 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     let mut inside = Vec::new();
     let mut listing = Vec::new();
     let mut apparatus_seen = 0;
-    // On macOS the child's directories are its own real ones (ADR 0053 D3), below the area that
-    // holds its TMPDIR.
+    // On macOS the child's directories are real ones (ADR 0053 D3): its HOME and TMPDIR side
+    // by side, and the working directory every launch shares beside their parent.
     let area = PathBuf::from(run.session().child_tmp_dir())
         .parent()
         .map(Path::to_path_buf);
-    for (dir, darwin) in [("work", "w"), ("tmp", "t"), ("home", "h")] {
+    for (dir, darwin) in [("work", "../work"), ("tmp", "t"), ("home", "h")] {
         let root = match &area {
             Some(area) if cfg!(target_os = "macos") => area.join(darwin),
             _ => child_root.join(dir),

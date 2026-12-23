@@ -24,7 +24,8 @@ pub struct AgentSdkBoundary {
     pub executables: Vec<PathBuf>,
     /// The runtime closure (`ro_paths` of `bundle.json`).
     pub runtime: Vec<PathBuf>,
-    /// Single files the child may read (a CA file).
+    /// Files and directories the child may read by their own path, but not write: a CA file, and
+    /// the shared working directory of every launch (ADR 0053 D3), whose entries it cannot reach.
     pub read_files: Vec<PathBuf>,
     /// The launch's own read-write directories.
     pub writable: Vec<PathBuf>,

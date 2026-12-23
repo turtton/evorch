@@ -109,9 +109,9 @@ impl ChildPaths {
     }
 }
 
-/// The child's own directories of a macOS launch ([`super::child_area`]): stable for every
-/// launch of one session and role, made empty again each time, and named by paths that carry no
-/// host identity.
+/// The child's directories of a macOS launch ([`super::child_area`]): the working directory
+/// every launch shares, and HOME and TMPDIR stable for every launch of one session and role and
+/// made empty again each time; named by paths that carry no host identity.
 #[cfg(target_os = "macos")]
 fn child_area_of(config: &BridgeConfig) -> std::io::Result<super::child_area::ChildArea> {
     let role = if config.reverify {
@@ -1856,13 +1856,8 @@ async fn sandboxed_command(
             .iter()
             .map(|path| real(path))
             .collect::<Result<_, _>>()?,
-        read_files: ca_file.into_iter().collect(),
-        writable: vec![
-            dirs.work.clone(),
-            dirs.home.clone(),
-            dirs.tmp.clone(),
-            config_dir,
-        ],
+        read_files: ca_file.into_iter().chain([dirs.work.clone()]).collect(),
+        writable: vec![dirs.home.clone(), dirs.tmp.clone(), config_dir],
         store: auth_dir,
         proxy_port,
         loopback_listener: config.login,
