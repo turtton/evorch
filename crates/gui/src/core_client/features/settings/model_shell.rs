@@ -5,7 +5,6 @@
 //! whichever tab is in front, and opening it neither creates nor selects the Config file tab.
 //! Each section's body is one call below (`providers_body`, `Modal::body`), so a section that
 //! moves into its own module changes that call and nothing else here.
-use super::config_file::reload_models_button;
 use super::*;
 use crate::panes::model_settings::{ModalPart, SettingsModalAction, settings_modal};
 use crate::theme::widgets::{ghost_icon_button, primary_icon_button};
@@ -25,26 +24,37 @@ enum FooterAction {
     Reread,
 }
 
+/// The one button that retries a failed apply: the saved settings are kept, and this sends the
+/// existing ReloadModels. Shown only while the last apply failed.
+fn try_again_button(ui: &mut egui::Ui, busy: bool) -> bool {
+    let response = ui.add_enabled(
+        !busy,
+        egui::Button::new(icons::with_icon(icons::ARROWS_CLOCKWISE, "Try again")),
+    );
+    accessible(&response, "Try again");
+    response.clicked()
+}
+
 /// The applied state of the saved settings, at the bottom of the navigation. Returns whether
-/// the reload was asked for.
+/// the retry was asked for.
 fn nav_footer(ui: &mut egui::Ui, snapshot: Option<&SettingsSnapshot>, busy: bool) -> bool {
     let Some(snapshot) = snapshot else {
         return false;
     };
     let applied = snapshot.applied_revision.is_some() && !snapshot.pending_apply();
     // Laid out bottom up: the button is the lowest line.
-    let reload = !applied && reload_models_button(ui, busy);
+    let retry = snapshot.apply_failure.is_some() && try_again_button(ui, busy);
     let (icon, color) = if applied {
         (icons::CHECK, palette().SUCCESS)
     } else {
         (icons::WARNING, palette().WARNING_FG)
     };
     ui.label(
-        egui::RichText::new(icons::with_icon(icon, applied_label(snapshot)))
+        egui::RichText::new(icons::with_icon(icon, applied_label(snapshot, busy)))
             .size(FONT_SMALL)
             .color(color),
     );
-    reload
+    retry
 }
 
 impl SettingsFeature {
@@ -75,9 +85,7 @@ impl SettingsFeature {
                 }
             }
             ModalPart::NavFooter => {
-                if !self.showing_initial_review() || tab != SettingsTab::Providers {
-                    reload = nav_footer(ui, snapshot.as_ref(), busy);
-                }
+                reload = nav_footer(ui, snapshot.as_ref(), busy);
             }
             ModalPart::Body { height } => match tab {
                 SettingsTab::Providers => {

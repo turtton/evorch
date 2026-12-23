@@ -283,7 +283,7 @@ fn the_running_value_follows_the_core_and_a_failed_apply_is_not_hidden() {
     );
     assert!(shows(
         &screen,
-        "The session limit was saved, but applying it failed: a project did not load Reload models to try again."
+        "The session limit was saved, but applying it failed: a project did not load Press Try again to retry."
     ));
     read_resident(&mut screen, 'c', None, resident(5, Some(4), &["claude"]));
     assert!(shows(&screen, "Running core uses: 4"));

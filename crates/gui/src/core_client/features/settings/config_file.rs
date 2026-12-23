@@ -17,36 +17,28 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-/// The button that asks the core to make the saved models, routes and roles the running ones.
-pub(super) fn reload_models_button(ui: &mut egui::Ui, busy: bool) -> bool {
-    let response = ui.add_enabled(
-        !busy,
-        egui::Button::new(icons::with_icon(icons::ARROWS_CLOCKWISE, "Reload models")),
-    );
-    accessible(&response, "Reload models");
-    response.clicked()
-}
-
 /// The saved settings against the running core: a quiet line while they are the same, a banner
-/// with the way to apply them while they are not.
-fn applied_state(ui: &mut egui::Ui, snapshot: &SettingsSnapshot, busy: bool) -> bool {
+/// while they are not. Saves apply themselves, so there is nothing to press here; a failed apply
+/// is retried from Model Settings.
+fn applied_state(ui: &mut egui::Ui, snapshot: &SettingsSnapshot, busy: bool) {
     let applied = snapshot.applied_revision.is_some() && !snapshot.pending_apply();
-    let mut reload = false;
     if applied {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(muted(applied_label(snapshot)));
-            reload = reload_models_button(ui, busy);
-        });
-        return reload;
+        ui.label(muted(applied_label(snapshot, busy)));
+        return;
+    }
+    let mut text = applied_label(snapshot, busy);
+    if snapshot.apply_failure.is_some() {
+        text = format!(
+            "{}. Fix the cause and save again, or press Try again in Model Settings.",
+            text.trim_end_matches('.')
+        );
     }
     soft_frame(palette().WARNING_SURFACE).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(icons::INFO).color(palette().WARNING_FG));
-            ui.colored_label(palette().WARNING_FG, applied_label(snapshot));
-            reload = reload_models_button(ui, busy);
+            ui.colored_label(palette().WARNING_FG, text);
         });
     });
-    reload
 }
 
 impl SettingsFeature {
@@ -73,9 +65,7 @@ impl SettingsFeature {
             });
         }
         let busy = self.running();
-        if applied_state(ui, &snapshot, busy) {
-            self.reload_models(ctx);
-        }
+        applied_state(ui, &snapshot, busy);
         if busy {
             ui.label("Working…");
         }
