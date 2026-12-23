@@ -7,8 +7,9 @@
 //! * The file is the truth. The core reads `config.toml` of its user
 //!   configuration directory and answers with its text, the provider profiles
 //!   it holds and two [`SettingsRevision`]s: the one *saved* in the file and the
-//!   one *applied* to the models the runs use. They differ between a save and a
-//!   `reload_models`.
+//!   one *applied* to the models the runs use. They differ while a save is being
+//!   applied, after a failed apply, and after the file changed outside the
+//!   settings saves.
 //! * Every state-changing command carries a client-chosen
 //!   [`OperationId`](crate::ids::OperationId) and is answered at once with the
 //!   operation in state `pending` (the shared contract of
@@ -396,8 +397,10 @@ pub enum SettingsProblem {
 pub struct SettingsSnapshot {
     /// Saved in the file now.
     pub revision: SettingsRevision,
-    /// Applied to the models the runs use. Differs from `revision` after a
-    /// save until `reload_models` succeeded (or the core restarted). `None`
+    /// Applied to the models the runs use. Differs from `revision` while a
+    /// save is being applied, after a save whose apply failed (`apply_failure`),
+    /// and after the file changed outside the settings saves, until a save or
+    /// `reload_models` succeeds (or the core restarted). `None`
     /// when it is not known: a reload that failed may have replaced some of
     /// the models, so no file is known to be what the runs use (the reason is
     /// `apply_failure`). Saving a file whose hash equals an older one does not
@@ -446,7 +449,8 @@ pub struct ResidentSessionsView {
 
 impl SettingsSnapshot {
     /// Whether the saved file is not known to be what the runs use: a save is
-    /// waiting for `reload_models`, or the last reload failed.
+    /// being applied, the last apply failed, or the file changed outside the
+    /// settings saves.
     pub fn pending_apply(&self) -> bool {
         self.applied_revision.as_ref() != Some(&self.revision)
     }
@@ -486,7 +490,10 @@ pub struct SettingsOperationView {
     pub operation: OperationView,
     pub kind: SettingsOperationKind,
     /// The revision a `Ready` save wrote (`reload_models`: the one it applied).
-    /// On a failed `resolve_initial_routing` or `save_resident_session_limit`, present only if the file was already written.
+    /// On a failed save of the user configuration (`save_document`, `save_provider`,
+    /// `save_provider_request_limit`, `delete_provider`, the routing and role saves,
+    /// `save_resident_session_limit`, `resolve_initial_routing`), present only if the
+    /// file was already written: it is saved but not applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<SettingsRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1095,7 +1102,9 @@ pub struct DeleteProvider {
 
 /// Apply the saved file to the models the requests that follow use, the next
 /// request of a running conversation included. What was already sent is kept:
-/// the reload never rewrites a provider prefix.
+/// the reload never rewrites a provider prefix. Saves apply themselves; this
+/// retries after a failed apply, or applies a file changed outside the settings
+/// saves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReloadModels {
