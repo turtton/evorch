@@ -27,6 +27,18 @@ fn detail(path: &std::path::Path, media_type: &str) -> String {
     )
 }
 
+fn write_picture(path: &std::path::Path) {
+    image::RgbImage::from_fn(320, 200, |x, y| {
+        image::Rgb([
+            (x * 255 / 319) as u8,
+            (y * 255 / 199) as u8,
+            if (x / 40 + y / 25) % 2 == 0 { 220 } else { 80 },
+        ])
+    })
+    .save(path)
+    .unwrap();
+}
+
 // Given: calls of every kind
 // Then: only a successful read that names an absolute image file has a picture; a relative path
 //       (the client knows no working folder), another tool, a failure, a text file and details
@@ -127,6 +139,20 @@ fn image_shapes(harness: &Harness<'_, ()>) -> usize {
         .count()
 }
 
+fn save_screenshot(rig: &mut Rig, name: &str) {
+    let Some(dir) = std::env::var_os("EVORCH_READ_IMAGE_SCREENSHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.harness.set_render_cursor(false);
+    rig.harness
+        .render()
+        .unwrap()
+        .save(dir.join(format!("{name}.png")))
+        .unwrap();
+}
+
 // Given: a read of an image file in view
 // When: the file is loaded
 // Then: the picture is drawn once the loader says it is done, and no placeholder stays
@@ -134,7 +160,7 @@ fn image_shapes(harness: &Harness<'_, ()>) -> usize {
 fn a_read_image_in_view_is_loaded_and_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("picture.png");
-    image::RgbImage::new(4, 3).save(&path).unwrap();
+    write_picture(&path);
     let mut rig = Rig::new(
         call("read", "succeeded", Some(&detail(&path, "image/png"))),
         0.0,
@@ -144,6 +170,53 @@ fn a_read_image_in_view_is_loaded_and_drawn() {
     rig.harness.run();
     assert!(rig.harness.query_by_label("Loading image…").is_none());
     assert!(image_shapes(&rig.harness) >= 1);
+    save_screenshot(&mut rig, "read-image-preview");
+}
+
+#[test]
+fn clicking_a_read_image_opens_an_enlarged_view_that_escape_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_picture(&path);
+    let mut rig = Rig::new(
+        call("read", "succeeded", Some(&detail(&path, "image/png"))),
+        0.0,
+    );
+    rig.harness.step();
+    assert_eq!(rig.loaded(), 1);
+    rig.harness.run();
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+    save_screenshot(&mut rig, "read-image-enlarged");
+
+    rig.harness.get_by_label("Close enlarged image").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_none());
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+    let outside = egui::pos2(5.0, 5.0);
+    rig.harness.event(egui::Event::PointerMoved(outside));
+    for pressed in [true, false] {
+        rig.harness.event(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_none());
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+    rig.harness.key_press(egui::Key::Escape);
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_none());
 }
 
 // Given: a read whose card is far below the view
