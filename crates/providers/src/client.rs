@@ -289,6 +289,14 @@ pub trait ProviderClient: Send + Sync {
     ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
+    /// Why this client would refuse `request` before sending anything because it cannot honour
+    /// the model or generation settings, or `None`. Reads only `model`, `temperature`,
+    /// `max_tokens` and `reasoning_effort`; starts, reads and sends nothing. The reason is the
+    /// client's own text (never upstream content) and is shown to the user. It is exactly what
+    /// the send refuses for these fields: a client answering `None` sends them as it does today.
+    fn generation_refusal(&self, _request: &ChatRequest) -> Option<String> {
+        None
+    }
     /// Whether this client is set up to serve a run at all. A client that is not (the resident
     /// SDK backend of a profile that has no launch material) says why, so that the run is refused
     /// before anything is sent instead of failing as a request. Judged on every call and never

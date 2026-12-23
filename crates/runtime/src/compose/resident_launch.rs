@@ -276,6 +276,10 @@ impl ProviderClient for PlacedClient {
         self.raw.attribute_refusal(auth, request).await
     }
 
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        self.raw.generation_refusal(request)
+    }
+
     fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
         self.raw.setup_readiness()
     }

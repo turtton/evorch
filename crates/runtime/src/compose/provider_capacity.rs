@@ -998,6 +998,10 @@ impl ProviderClient for CapacityClient {
         self.inner.attribute_refusal(auth, request).await
     }
 
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        self.inner.generation_refusal(request)
+    }
+
     fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
         self.inner.setup_readiness()
     }

@@ -1044,3 +1044,64 @@ async fn a_history_that_ends_in_an_sdk_rejection_is_never_compacted() {
     }
     assert!(model.prepared.lock().unwrap().is_empty());
 }
+
+/// A model whose SDK member refuses the run's settings when its boundary is grounded.
+struct RefusingMember(String);
+
+#[async_trait::async_trait]
+impl AgentModel for RefusingMember {
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "sdk/model".into()
+    }
+
+    async fn complete(
+        &self,
+        _: &AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[ToolSpec],
+    ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+        unreachable!("a refused preparation asks no model")
+    }
+
+    async fn sdk_member_summary_grounded(
+        &self,
+        _: SdkBoundaryRequest<'_>,
+    ) -> Result<bool, SdkBoundaryRefusal> {
+        Err(SdkBoundaryRefusal(self.0.clone()))
+    }
+}
+
+// Given: a switch toward an SDK member whose settings the member refuses
+// When: the switch is prepared
+// Then: the preparation fails with the refusal named (the loop ends the run with this text),
+//       and nothing of the history changed
+#[tokio::test]
+async fn a_preparation_refused_for_its_settings_ends_the_run_with_the_reason() {
+    let refusal = "profile=profile-1 model=model-1: unsupported: a temperature cannot be honoured; nothing was sent";
+    let (_dir, _storage, runtime, mut state) =
+        stored_fixture_in("sdk-member-refusal.db", false).await;
+    state.shared.model = Arc::new(RefusingMember(refusal.into()));
+    let raw = state.context.messages.clone();
+
+    let error = crate::compaction::prepare_model_switch(
+        &mut state,
+        "profile-1/model-1",
+        false,
+        Some(routing::member_key(
+            "profile-1",
+            "model-1",
+            Default::default(),
+        )),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!("cannot prepare durable context boundary: {refusal}")
+    );
+    assert!(state.context.checkpoints().is_empty());
+    assert_eq!(state.context.messages, raw);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}

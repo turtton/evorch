@@ -23,6 +23,7 @@ mod compaction_window;
 mod continuation_sdk;
 mod edit_tools;
 mod fallback;
+mod generation_refusal;
 mod hosted_search;
 mod image_generation;
 mod live;

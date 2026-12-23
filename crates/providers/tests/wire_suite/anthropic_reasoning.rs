@@ -242,3 +242,103 @@ async fn always_thinking_models_require_the_default_temperature_without_an_effor
     let (body, _) = send(&input).await.unwrap();
     assert_eq!(body["temperature"], 0.2);
 }
+
+// Given: settings that thinking or an always-thinking model cannot carry, and settings that are
+// sent today (an unsupported effort is omitted, not refused)
+// When: the client is asked before any send and the same request is then sent
+// Then: it refuses exactly when the send does, with the send's own text and no HTTP request
+#[tokio::test]
+async fn anthropic_generation_refusal_is_exactly_the_send_refusal() {
+    // (model, effort, temperature, max_tokens, refused)
+    let rows = [
+        (
+            "claude-sonnet-4-6",
+            Some("high"),
+            Some(0.2),
+            Some(8192),
+            true,
+        ),
+        (
+            "claude-sonnet-4-6",
+            Some("high"),
+            Some(1.0),
+            Some(8192),
+            false,
+        ),
+        ("claude-fable-5-2", None, Some(0.2), Some(8192), true),
+        ("claude-opus-5-5", None, Some(0.2), Some(8192), true),
+        ("claude-opus-4-7", None, Some(0.2), Some(8192), false),
+        ("claude-sonnet-4-5", Some("low"), Some(0.2), None, true),
+        ("claude-sonnet-4-6", Some("high"), None, Some(8192), false),
+        (
+            "some-gateway/claude",
+            Some("high"),
+            Some(0.2),
+            Some(8192),
+            false,
+        ),
+        (
+            "claude-sonnet-4-6",
+            Some("xhigh"),
+            Some(0.2),
+            Some(8192),
+            false,
+        ),
+        (
+            "claude-sonnet-4-5",
+            Some("max"),
+            Some(0.2),
+            Some(8192),
+            false,
+        ),
+        (
+            "claude-mythos-preview",
+            Some("none"),
+            None,
+            Some(8192),
+            false,
+        ),
+        (
+            "claude-sonnet-4-5",
+            Some("low"),
+            Some(0.2),
+            Some(1024),
+            false,
+        ),
+        (
+            "claude-sonnet-4-6",
+            Some("none"),
+            Some(0.2),
+            Some(8192),
+            false,
+        ),
+        ("claude-opus-4-7", None, None, None, false),
+    ];
+    for (model, effort, temperature, max_tokens, refused) in rows {
+        let mut input = request(model, effort);
+        input.temperature = temperature;
+        input.max_tokens = max_tokens;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(json_response(200, &fixture("anthropic", "send_text.json")))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        let asked = client.generation_refusal(&input);
+        let sent = client.send(&ProviderAuth::new("sk-ant-test"), &input).await;
+        let case = format!("{model} {effort:?} {temperature:?} {max_tokens:?}");
+        assert_eq!(asked.is_some(), refused, "{case}");
+        if let Some(reason) = asked {
+            let Err(ProviderError::Request(text)) = sent else {
+                panic!("{case}: the send must refuse too");
+            };
+            assert_eq!(reason, text, "{case}");
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "{case}"
+            );
+        } else {
+            sent.unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+    }
+}

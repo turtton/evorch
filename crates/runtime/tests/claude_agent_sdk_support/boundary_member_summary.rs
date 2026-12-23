@@ -759,10 +759,11 @@ pub async fn product_member_summary_b_refused_again() {
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
-/// The member the run is moved to cannot be sent the role's effective settings (an output limit
-/// of 70,000 tokens, which the first member takes and Haiku caps at 64,000), so the switch is refused when the
-/// candidate is prepared, before the host commits any checkpoint: the history and the record
-/// stay as they were and nothing reaches the next member.
+/// The only member the run could be moved to cannot be sent the role's effective settings (an
+/// output limit of 70,000 tokens, which the first member takes and Haiku caps at 64,000). The 429
+/// moves the run toward it; its refusal is known before anything is sent, and the first member is
+/// paused, so the chain is exhausted and the run ends naming both. The host commits no checkpoint:
+/// the history and the record stay as they were and nothing reaches the next member.
 pub async fn product_member_summary_refused_before_commit_for_unsendable_settings() {
     let (rig, _presets) = member_rig(Members {
         chain: &["worker", "third"],
@@ -814,6 +815,10 @@ pub async fn product_member_summary_refused_before_commit_for_unsendable_setting
         reason.contains("70000") && reason.contains("64000"),
         "the reason names the limit and the member's upper limit: {reason}"
     );
+    assert!(
+        reason.contains("unsupported:") && reason.contains("fell back to"),
+        "the reason lists the first failure and then the refusal: {reason}"
+    );
     // Nothing was committed: no checkpoint, no summary event, the history as it was. Nothing was sent to the next member.
     assert_eq!(stored_checkpoints(&rig, run).len(), 0);
     assert_eq!(
@@ -833,6 +838,191 @@ pub async fn product_member_summary_refused_before_commit_for_unsendable_setting
     assert_eq!(requests.len(), before.len() + 1, "only the refused request");
     assert!(requests.iter().all(|request| request.model == MODEL));
     assert!(boundary_notices(&seen).is_empty());
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// The member the 429 would move the run to (Haiku) cannot be sent the role's output limit
+/// (70,000 tokens, which Haiku caps at 64,000), but the member after it can. The refusal is
+/// known before anything is sent, so Haiku is passed over with its reason shown and the run
+/// moves to the next member on one host summary and one new session: Haiku receives no
+/// request, nothing is prepared for it, and the new session's prefix is reused afterwards.
+pub async fn product_member_summary_passes_over_a_member_that_cannot_carry_the_role_limit() {
+    let (rig, _presets) = member_rig(Members {
+        chain: &["worker", "third", "opus"],
+        max_tokens: Some(ROLE_LIMIT),
+    })
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-member-summary-pass-over");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let read_it = format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#);
+    turn(&rig, &mut events, run, &read_it).await;
+    assert_eq!(rig.executed.count(), 1);
+    let copy = rig.copy_of(run).unwrap();
+    let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let before = rig.mock.requests();
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    let refused_ordinal = before.len() + 1;
+    rig.mock.rate_limit_response(refused_ordinal);
+    let latest = "third question";
+    turn(&rig, &mut events, run, latest).await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        refused_ordinal + 1,
+        "the refused request, then B on the member after Haiku and nothing else"
+    );
+    assert!(
+        requests.iter().all(|request| request.model != THIRD),
+        "Haiku received nothing"
+    );
+    let (refused, b) = (&requests[refused_ordinal - 1], &requests[refused_ordinal]);
+    assert_eq!((refused.model.as_str(), b.model.as_str()), (MODEL, OPUS));
+    assert_eq!(b.message_count, 1, "B is the one input of a new session");
+    assert_eq!(refused.body["max_tokens"], ROLE_LIMIT);
+    assert_eq!(b.body["max_tokens"], ROLE_LIMIT);
+    let raw_after = stored_messages(&rig, run);
+    let checkpoint_id = format!("ckpt-{run}-0");
+    let call_ids = stored_call_ids(&raw_after);
+    assert_eq!(call_ids.len(), 1);
+    assert_eq!(
+        host_texts(b),
+        [expected_b(
+            &checkpoint_id,
+            &call_ids[0],
+            result_position(&raw_after),
+            latest
+        )]
+    );
+    assert_eq!(tool_pairs(refused), [fixture_pair(&call_ids[0])]);
+    assert!(tool_pairs(b).is_empty(), "B holds no call of the old copy");
+
+    // What was said of the move: the 429 moved the run to Haiku, and Haiku's refusal (the limit
+    // and what it takes) moved it on, shown in the event and in the transcript row it becomes.
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let fallbacks: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::FallbackTriggered {
+                from_model,
+                to_model,
+                failure,
+                detail,
+                ..
+            }) => Some((
+                from_model.clone().unwrap_or_default(),
+                to_model.clone(),
+                *failure,
+                detail.clone(),
+                event.kind.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let [
+        (from_a, to_a, failure_a, detail_a, _),
+        (from_b, to_b, failure_b, detail_b, passed),
+    ] = fallbacks.as_slice()
+    else {
+        panic!("two fallbacks expected: {fallbacks:?}");
+    };
+    assert_eq!(
+        (from_a.as_str(), to_a.as_str(), *failure_a, detail_a),
+        (
+            MODEL,
+            THIRD,
+            event_bus::ProviderFailureKind::RateLimited,
+            &None
+        )
+    );
+    assert_eq!(
+        (from_b.as_str(), to_b.as_str(), *failure_b),
+        (THIRD, OPUS, event_bus::ProviderFailureKind::Other)
+    );
+    let reason = detail_b.as_deref().expect("the refusal is shown");
+    assert!(
+        reason.contains("70000") && reason.contains("64000"),
+        "{reason}"
+    );
+    let row: String = storage::history::rows::committed(passed, false, None)
+        .expect("the fallback is a transcript row")
+        .parts
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(row.contains(THIRD) && row.contains("70000"), "{row}");
+    let warnings = seen
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE
+                    && diagnostic.severity == event_bus::DiagnosticSeverity::Warning)
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let failures: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestFailed { failure, .. }) => Some(*failure),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
+
+    // One host summary and one new session of the member after Haiku, for the member change.
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    assert_eq!(boundary_notices(&seen).len(), 1);
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session);
+    assert_eq!(binding["model"], OPUS);
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["reasons"], json!(["compaction", "member"]));
+    assert_eq!(transition["old_model"], MODEL);
+    assert_eq!(transition["new_model"], OPUS);
+    sdk::wait_retired().await;
+    let staged: Vec<_> = std::fs::read_dir(copy.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(staged, std::slice::from_ref(&new_session));
+    assert_eq!(rig.executed.count(), 1, "the call was not run again");
+
+    // The new session's prefix is reused: N reuses F's whole input.
+    let f_ordinal = rig.mock.requests().len();
+    turn(&rig, &mut events, run, "F follow-up on the next member").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests = rig.mock.requests();
+    let (f, n) = (&requests[f_ordinal], &requests[f_ordinal + 1]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (OPUS, OPUS));
+    assert_eq!(prefix_broken(b, f), None);
+    assert_eq!(prefix_broken(f, n), None);
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());

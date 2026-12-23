@@ -1590,10 +1590,35 @@ impl RoutedModel {
             );
             // The speed and Daybreak are judged before any scope resolution or send, from the
             // wire's own snapshot: a candidate the catalog rules out receives no inference HTTP.
+            //
+            // A verified candidate whose client cannot carry the run's model or generation
+            // settings is judged next, in the same place: it receives nothing either. The output
+            // limit it is judged with is the one the request is sent with.
+            let mut refused_settings = false;
+            let mut judged_limit = None;
             let unavailable = if self.verify_candidates().await.contains(&route.profile) {
-                self.attribute_refusal(provider, &route, service_tier)
-                    .await?
-                    .map(|reason| format!("unsupported: {reason}"))
+                let mut refusal = self
+                    .attribute_refusal(provider, &route, service_tier)
+                    .await?;
+                if refusal.is_none()
+                    && invocation.purpose == event_bus::RequestPurpose::Agent
+                    && benchmark.is_none()
+                {
+                    let limit = self
+                        .output_limit(&invocation.run_id, &route, generation.max_tokens)
+                        .await;
+                    judged_limit = Some(limit);
+                    refusal = client.generation_refusal(&generation_probe(
+                        base_model_id,
+                        generation.temperature,
+                        limit,
+                        reasoning_effort.clone(),
+                    ));
+                }
+                refusal.map(|reason| {
+                    refused_settings = true;
+                    format!("unsupported: {reason}")
+                })
             } else {
                 Some(
                     self.verification
@@ -1623,12 +1648,46 @@ impl RoutedModel {
                     attributes_label(route.attributes)
                         .map_or_else(String::new, |label| format!(" attributes={label}"))
                 );
-                let detail = if provider.auth.api_key.is_empty() {
-                    detail
-                } else {
-                    detail.replace(&provider.auth.api_key, "***")
-                };
-                let detail: String = detail.chars().take(500).collect();
+                let detail: String = scrub_secret(&detail, &provider.auth.api_key)
+                    .chars()
+                    .take(500)
+                    .collect();
+                // The request is the held target's one request: whatever makes that member
+                // unavailable ends the run here, before any other member is looked at.
+                if release.is_some() {
+                    if let Some(bus) = bus.or(self.event_bus.as_deref()) {
+                        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                            source: "runtime::compose".into(),
+                            severity: event_bus::DiagnosticSeverity::Error,
+                            code: event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+                            detail: detail.clone(),
+                            run_id: Some(invocation.run_id.clone()),
+                            thread_id: None,
+                            call_id: None,
+                        }));
+                    }
+                    return Err(RuntimeError::Model {
+                        reason: format!(
+                            "{} ({detail})",
+                            crate::sdk_rejection::CONTINUATION_REFUSED
+                        ),
+                    });
+                }
+                // Shown with the fallback and in the log: the member's own refusal of the run's
+                // settings, for an agent request only.
+                let shown = (refused_settings
+                    && invocation.purpose == event_bus::RequestPurpose::Agent)
+                    .then(|| {
+                        scrub_secret(&failure, &provider.auth.api_key)
+                            .chars()
+                            .take(500)
+                            .collect::<String>()
+                    });
+                if let Some(shown) = &shown {
+                    tracing::warn!(run_id = %invocation.run_id, profile = %route.profile,
+                        model = %route.model_id, reason = %shown,
+                        "role-chain member refused the request's settings before sending");
+                }
                 let next = match (chain.as_ref(), position) {
                     (Some(chain), Some(failed)) => {
                         let step = FallbackAttempt {
@@ -1637,6 +1696,7 @@ impl RoutedModel {
                             failure: routing::FailureKind::Other,
                             transient: false,
                             retry_after: None,
+                            detail: shown,
                         };
                         self.advance_fallback(router, chain, &mut cycle, step, invocation, bus)
                             .await
@@ -1801,6 +1861,8 @@ impl RoutedModel {
                 temperature: generation.temperature,
                 max_tokens: if benchmark.is_some() {
                     generation.max_tokens.map(u64::from)
+                } else if let Some(limit) = judged_limit {
+                    limit
                 } else {
                     self.output_limit(&invocation.run_id, &route, generation.max_tokens)
                         .await
@@ -2058,6 +2120,7 @@ impl RoutedModel {
                 failure,
                 transient: routing::is_transient(&error),
                 retry_after: routing::retry_after(&error),
+                detail: None,
             };
             let Some(next) = self
                 .advance_fallback(router, chain, &mut cycle, step, invocation, bus)
@@ -2114,6 +2177,7 @@ impl RoutedModel {
                     session_id: invocation.run_id.clone(),
                     failure: step.failure.into(),
                     request_id: None,
+                    detail: step.detail,
                 },
             ));
         }
@@ -2127,6 +2191,42 @@ struct FallbackAttempt<'a> {
     failure: routing::FailureKind,
     transient: bool,
     retry_after: Option<std::time::Duration>,
+    /// What a member's refusal of the run's settings shows next to the switch.
+    detail: Option<String>,
+}
+
+/// `text` without the profile's API key.
+fn scrub_secret(text: &str, api_key: &str) -> String {
+    if api_key.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(api_key, "***")
+    }
+}
+
+/// The four values a client judges a request's model and generation settings by; everything else
+/// of the request is empty, as the judgement reads nothing else.
+fn generation_probe(
+    model: &str,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+    reasoning_effort: Option<String>,
+) -> ChatRequest {
+    ChatRequest {
+        sdk_boundary: None,
+        tool_choice: None,
+        responses_replay: None,
+        output_schema: None,
+        model: model.to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        temperature,
+        max_tokens,
+        reasoning_effort,
+        service_tier: None,
+        access_program: None,
+        observation: None,
+    }
 }
 
 #[async_trait]
@@ -2751,9 +2851,24 @@ impl AgentModel for RoutedModel {
         request: crate::SdkBoundaryRequest<'_>,
     ) -> Result<bool, crate::SdkBoundaryRefusal> {
         let refusal = |error: RuntimeError| crate::SdkBoundaryRefusal(error.to_string());
-        let Some((host, chat, ..)) = self.sdk_next_request(&request).await.map_err(refusal)? else {
+        let Some((host, chat, first, raw)) =
+            self.sdk_next_request(&request).await.map_err(refusal)?
+        else {
             return Ok(false);
         };
+        // The member's own settings are judged before the host is asked: a member that would
+        // refuse them is named, and nothing is staged for it.
+        if let Some(reason) = raw.generation_refusal(&chat) {
+            return Err(crate::SdkBoundaryRefusal(
+                format!(
+                    "profile={} model={}: unsupported: {reason}; nothing was sent",
+                    first.route.profile, first.route.model_id
+                )
+                .chars()
+                .take(500)
+                .collect(),
+            ));
+        }
         host.member_summary_grounded(&chat, request.before, request.boundary)
             .await
             .map_err(|error| crate::SdkBoundaryRefusal(error.to_string()))

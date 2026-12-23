@@ -151,6 +151,7 @@ fn metrics_count_the_agent_and_keep_the_simulated_user_apart() {
             request_id: None,
             from_attributes: None,
             to_attributes: None,
+            detail: None,
         }),
     ];
     events.extend(tool_call(

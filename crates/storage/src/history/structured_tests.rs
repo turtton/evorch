@@ -248,6 +248,7 @@ fn notices_errors_and_reasoning_are_rows_of_a_closed_set() {
             request_id: None,
             from_attributes: None,
             to_attributes: None,
+            detail: None,
         },
     );
     append(
@@ -661,6 +662,47 @@ fn an_inline_event_has_no_tokens() {
         row.presentation.unwrap().title,
         Some(("\u{e000}evorch-body:v1:text".into(), false))
     );
+}
+
+// Given: a fallback past a member that refused the run's settings, and one with no reason
+// Then: the first row shows the reason after the switch, and the second keeps today's text
+#[test]
+fn a_fallback_past_a_refusal_shows_its_reason() {
+    let fallback = |detail: Option<&str>| {
+        EventKind::from(ProviderEvent::FallbackTriggered {
+            from_provider: "a".into(),
+            from_model: Some("m1".into()),
+            to_provider: "b".into(),
+            to_model: "m2".into(),
+            logical_model: "l".into(),
+            session_id: "run".into(),
+            failure: ProviderFailureKind::Other,
+            request_id: None,
+            from_attributes: None,
+            to_attributes: None,
+            detail: detail.map(str::to_owned),
+        })
+    };
+    let text = |kind: &EventKind| {
+        let row = rows::committed(kind, false, None).unwrap();
+        assert_eq!(row.role, Role::Notice);
+        row.parts
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<String>()
+    };
+    let with = text(&fallback(Some("unsupported: no temperature")));
+    let without = text(&fallback(None));
+    assert_eq!(
+        with,
+        format!("{without}: unsupported: no temperature"),
+        "{with}"
+    );
+    assert!(
+        with.starts_with("Switched from a/m1 to b/m2 after "),
+        "{with}"
+    );
+    assert!(!without.contains("unsupported"), "{without}");
 }
 
 // Given: presentations with none, one and the most artifacts
