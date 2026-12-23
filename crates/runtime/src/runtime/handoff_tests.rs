@@ -1278,3 +1278,93 @@ async fn initial_control_event_failure_rolls_back_commit_and_keeps_source_runnin
     runtime.stop(source, StopScope::SelfOnly).unwrap();
     runtime.wait(source).await.unwrap();
 }
+
+/// Starts a handoff whose seed stores `stored` as the source's budget, on a runtime whose shared
+/// budget differs from every stored value, and returns the target's registered budget.
+async fn started_handoff_target_budget(
+    stored: crate::budget_tracker::BudgetSettings,
+    shared: &crate::budget_tracker::BudgetSettings,
+) -> crate::budget_tracker::BudgetSettings {
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("handoff-budget.db"),
+        ..Default::default()
+    };
+    let db = storage::Storage::open(config.clone()).unwrap();
+    let model = Arc::new(Model {
+        worker_entered: Notify::new(),
+        target_calls: Default::default(),
+    });
+    let bus = Arc::new(EventBus::new(128));
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(crate::RunStore::open(&config, db.handle()).unwrap());
+    assert!(runtime.shared.budget.set(shared.clone()).is_ok());
+    let authority = RunConfig {
+        budget: stored,
+        ..RunConfig::default()
+    };
+    let source = runtime
+        .delegate_chat("source", Role::Worker, "work".into(), authority.clone())
+        .unwrap();
+    model.worker_entered.notified().await;
+    let publication = runtime.execution_snapshot(source).unwrap().publication();
+    let target = runtime
+        .prepare_handoff_to_lane(&memo(source), &authority, Default::default(), &publication)
+        .unwrap();
+    runtime.stop(source, crate::StopScope::SelfOnly).unwrap();
+    assert_eq!(runtime.wait(source).await.unwrap(), AgentRunPhase::Stopped);
+    runtime
+        .start_committed_handoff(source, &publication.incarnation(), &authority)
+        .unwrap();
+    assert_eq!(runtime.wait(target).await.unwrap(), AgentRunPhase::Done);
+    runtime
+        .shared
+        .runs
+        .lock()
+        .unwrap()
+        .get(&target)
+        .unwrap()
+        .config
+        .budget
+        .clone()
+}
+
+#[tokio::test]
+async fn started_handoff_reads_a_stored_default_budget_as_unspecified() {
+    use crate::budget_tracker::{BudgetSettings, ResourceLimit};
+    // Given: a seed holding the budget an older build resolved for an unspecified budget,
+    // and a runtime whose shared (configured) budget has other diagnostic thresholds.
+    let legacy_default = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(std::time::Duration::from_secs(2 * 60 * 60)),
+        ..BudgetSettings::default()
+    };
+    let shared = BudgetSettings {
+        max_no_progress_rounds: 7,
+        ..BudgetSettings::default()
+    };
+    // Then: the target takes the shared budget (lane scope lifts only the quantity caps).
+    assert_eq!(
+        started_handoff_target_budget(legacy_default, &shared).await,
+        shared.with_unlimited_resources()
+    );
+}
+
+#[tokio::test]
+async fn started_handoff_keeps_a_stored_non_default_budget() {
+    use crate::budget_tracker::{BudgetSettings, ResourceLimit};
+    // Given: a seed holding a non-default budget (the old default with another reread limit).
+    let stored = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(std::time::Duration::from_secs(2 * 60 * 60)),
+        max_file_rereads: 9,
+        ..BudgetSettings::default()
+    };
+    let shared = BudgetSettings {
+        max_no_progress_rounds: 7,
+        ..BudgetSettings::default()
+    };
+    // Then: the stored value is used as it was, apart from lifting the lane-scope quantity caps.
+    assert_eq!(
+        started_handoff_target_budget(stored.clone(), &shared).await,
+        stored.with_unlimited_resources()
+    );
+}

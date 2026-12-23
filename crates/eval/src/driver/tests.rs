@@ -427,6 +427,40 @@ async fn a_question_answered_while_the_user_decides_is_not_answered_again() {
     assert!(payloads[1]["pending_question"].is_null(), "{payloads:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_default_runtime_budget_does_not_stop_a_replay_after_two_hours() {
+    // Given: an agent whose first request stays in flight past two hours of virtual time
+    // before it runs a tool, and an evaluation deadline far beyond that.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let harness = Harness::new(
+        [
+            Step::Gated {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                then: Box::new(tool("inbox", serde_json::json!({}))),
+            },
+            text("done"),
+        ],
+        10,
+        [decision("finish", "")],
+    );
+    let budget = EvalBudgetConfig {
+        max_elapsed_secs: 1_000_000,
+        ..EvalBudgetConfig::default()
+    };
+
+    // When: the tool result is checkpointed against the replay root's runtime budget.
+    let (outcome, ()) = tokio::join!(harness.drive(&budget), async {
+        entered.notified().await;
+        tokio::time::advance(std::time::Duration::from_secs(2 * 60 * 60 + 60)).await;
+        release.notify_one();
+    });
+
+    // Then: the root is not stopped by an elapsed-time cap that nobody configured.
+    assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
+}
+
 #[tokio::test]
 async fn exhausted_budgets_cancel_the_replay_as_incomplete() {
     // Given: replays that exceed the cost, user turn and elapsed time budgets.

@@ -13,8 +13,10 @@ pub struct BudgetConfig {
     /// This is not a context-window limit and is disabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    /// Maximum elapsed run time in seconds.
-    pub max_elapsed_secs: u64,
+    /// Optional cap, in seconds, on a run's active elapsed time (time spent waiting is excluded).
+    /// Unset by default: runs have no elapsed-time cap. Lane roots are never capped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_elapsed_secs: Option<u64>,
     /// Number of rounds without a successful non-meta tool result that is tolerated (default: 100).
     pub max_no_progress_rounds: u32,
     /// Number of re-reads of the same file after the first that is tolerated (default: 20).
@@ -29,7 +31,7 @@ impl Default for BudgetConfig {
         Self {
             max_tool_calls: 1000,
             max_tokens: None,
-            max_elapsed_secs: 7_200,
+            max_elapsed_secs: None,
             max_no_progress_rounds: 100,
             max_file_rereads: 20,
             max_identical_tool_call_repeats: 10,

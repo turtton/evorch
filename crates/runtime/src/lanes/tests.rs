@@ -818,6 +818,34 @@ async fn lane_unlimited_quantities_preserve_configured_runtime_runaway_threshold
     }
 }
 
+#[tokio::test]
+async fn configured_elapsed_cap_applies_to_the_lead_but_never_to_a_lane_root() {
+    use crate::budget_tracker::ResourceLimit;
+    let mut f = Fixture::new();
+    let mut config = config::Config::default();
+    config.budget.max_elapsed_secs = Some(600);
+    f.runtime = f.runtime.with_model_resolution_and_catalog_cache(
+        &config,
+        None,
+        None,
+        Arc::new(providers::CodexCatalogCache::new()),
+    );
+    let lead = f.lead().await;
+    let lane = f.runtime.open_lane(lead, "elapsed-cap", brief()).unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        f.config(lead).budget.max_elapsed,
+        ResourceLimit::Bounded(std::time::Duration::from_secs(600))
+    );
+    assert_eq!(
+        f.config(lane.root_run_id).budget.max_elapsed,
+        ResourceLimit::Unlimited
+    );
+    for id in [lane.root_run_id, lead] {
+        f.cancel(id).await;
+    }
+}
+
 impl Fixture {
     fn activity_time(&self, at_ns: i64) {
         *self.runtime.shared.lanes.activity_time.lock().unwrap() = Some(at_ns);

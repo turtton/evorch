@@ -529,8 +529,8 @@ async fn unlimited_resources_never_stop_on_volume_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn default_settings_still_stop_at_the_existing_caps() {
-    // Given: the unchanged default settings (1000 calls, 2 hours, no token cap).
+async fn default_settings_still_stop_at_the_tool_call_cap() {
+    // Given: the default settings (1000 calls, no elapsed-time cap, no token cap).
     let bus = EventBus::new(16);
     let settings = BudgetSettings::default();
     let context = context(&bus, &settings);
@@ -541,15 +541,6 @@ async fn default_settings_still_stop_at_the_existing_caps() {
         counters.publish(1000, &context),
         BudgetDecision::Exhausted(breach) if breach.detail.contains("max_tool_calls=1000")
     ));
-    // Given: a fresh run that has used exactly two hours, then a bit more.
-    let mut counters = BudgetCounters::default();
-    tokio::time::advance(Duration::from_secs(7_200)).await;
-    assert_eq!(counters.publish(0, &context), BudgetDecision::Continue);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(matches!(
-        counters.publish(0, &context),
-        BudgetDecision::Exhausted(breach) if breach.detail.contains("max_elapsed_ms=7200000")
-    ));
     // Token usage alone never stops a default run.
     let mut counters = BudgetCounters::default();
     counters.usage(Usage {
@@ -558,6 +549,77 @@ async fn default_settings_still_stop_at_the_existing_caps() {
         ..Default::default()
     });
     assert_eq!(counters.publish(0, &context), BudgetDecision::Continue);
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_settings_have_no_elapsed_cap() {
+    // Given: the default settings and a fresh run that has been active for ten hours.
+    let bus = EventBus::new(16);
+    let mut receiver = bus.subscribe();
+    let settings = BudgetSettings::default();
+    let context = context(&bus, &settings);
+    let mut counters = BudgetCounters::default();
+    tokio::time::advance(Duration::from_secs(10 * 60 * 60)).await;
+    // Then: elapsed time alone neither stops it nor warns.
+    assert_eq!(counters.publish(0, &context), BudgetDecision::Continue);
+    assert_no_event(&mut receiver);
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_elapsed_cap_stops_once_exceeded() {
+    // Given: an explicit two-hour cap and a fresh run that has used exactly two hours.
+    let bus = EventBus::new(16);
+    let settings = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(Duration::from_secs(7_200)),
+        ..Default::default()
+    };
+    let context = context(&bus, &settings);
+    let mut counters = BudgetCounters::default();
+    tokio::time::advance(Duration::from_secs(7_200)).await;
+    assert_eq!(counters.publish(0, &context), BudgetDecision::Continue);
+    // Then: a bit more stops it.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(matches!(
+        counters.publish(0, &context),
+        BudgetDecision::Exhausted(breach) if breach.detail.contains("max_elapsed_ms=7200000")
+    ));
+}
+
+const LEGACY_DEFAULT_JSON: &str = r#"{"max_tool_calls":{"Bounded":1000},"max_elapsed":{"Bounded":{"secs":7200,"nanos":0}},"max_tokens":"Unlimited","max_file_rereads":20,"max_no_progress_rounds":100,"max_identical_tool_call_repeats":10}"#;
+
+#[test]
+fn normalize_persisted_reads_only_the_old_default_as_unspecified() {
+    // Given: a budget in the form a build before the removal persisted for an unspecified budget.
+    let stored: BudgetSettings = serde_json::from_str(LEGACY_DEFAULT_JSON).unwrap();
+    // Then: the literal is the legacy default and normalizes to the new default.
+    assert_eq!(stored, LEGACY_DEFAULT);
+    assert_eq!(
+        serde_json::to_value(LEGACY_DEFAULT).unwrap(),
+        serde_json::from_str::<serde_json::Value>(LEGACY_DEFAULT_JSON).unwrap()
+    );
+    assert_eq!(stored.normalize_persisted(), BudgetSettings::default());
+    // And: any other value is kept as stored.
+    let custom_diagnostics = BudgetSettings {
+        max_no_progress_rounds: 7,
+        ..LEGACY_DEFAULT
+    };
+    assert_eq!(
+        custom_diagnostics.clone().normalize_persisted(),
+        custom_diagnostics
+    );
+    let custom_elapsed = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(Duration::from_secs(3_600)),
+        ..LEGACY_DEFAULT
+    };
+    assert_eq!(custom_elapsed.clone().normalize_persisted(), custom_elapsed);
+    assert_eq!(
+        BudgetSettings::lane_scope().normalize_persisted(),
+        BudgetSettings::lane_scope()
+    );
+    assert_eq!(
+        BudgetSettings::default().normalize_persisted(),
+        BudgetSettings::default()
+    );
 }
 
 #[tokio::test]

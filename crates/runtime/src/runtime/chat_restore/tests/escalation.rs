@@ -388,3 +388,83 @@ async fn legacy_escalate_toolset_restores_with_current_schema_and_unchanged_hist
         );
     }
 }
+
+/// Resumes a pending handoff seed that stores `stored` as the source's budget, on a runtime
+/// whose shared budget differs from every stored value, and returns the target's budget.
+async fn resumed_pending_handoff_budget(
+    stored: crate::budget_tracker::BudgetSettings,
+    shared: &crate::budget_tracker::BudgetSettings,
+) -> crate::budget_tracker::BudgetSettings {
+    let fixture = Fixture::new();
+    let runtime = &fixture.runtime;
+    assert!(runtime.shared.budget.set(shared.clone()).is_ok());
+    let source = runtime
+        .delegate_chat(
+            "source",
+            Role::Worker,
+            "trusted original".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    runtime.wait(source).await.unwrap();
+    let target = runtime.shared.run_ids.next();
+    crate::restore::persist_escalation_seed(
+        runtime,
+        target,
+        source,
+        "worker memo",
+        &RunConfig {
+            budget: stored,
+            ..RunConfig::default()
+        },
+        &Default::default(),
+        None,
+    )
+    .unwrap();
+    runtime.resume_chat(target, RunConfig::default()).unwrap();
+    runtime.wait_admission(target).await.unwrap();
+    let budget = runtime.entry(target).unwrap().config.budget.clone();
+    runtime.stop(target, StopScope::SelfOnly).unwrap();
+    runtime.wait(target).await.unwrap();
+    budget
+}
+
+#[tokio::test]
+async fn resumed_pending_handoff_reads_a_stored_default_budget_as_unspecified() {
+    use crate::budget_tracker::{BudgetSettings, ResourceLimit};
+    // Given: a seed holding the budget an older build resolved for an unspecified budget,
+    // and a runtime whose shared (configured) budget has other diagnostic thresholds.
+    let legacy_default = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(std::time::Duration::from_secs(2 * 60 * 60)),
+        ..BudgetSettings::default()
+    };
+    let shared = BudgetSettings {
+        max_no_progress_rounds: 7,
+        ..BudgetSettings::default()
+    };
+    // Then: the resumed target takes the shared budget.
+    assert_eq!(
+        resumed_pending_handoff_budget(legacy_default, &shared).await,
+        shared
+    );
+}
+
+#[tokio::test]
+async fn resumed_pending_handoff_keeps_a_stored_non_default_budget() {
+    use crate::budget_tracker::{BudgetSettings, ResourceLimit};
+    // Given: a seed holding a non-default budget (the old default with another reread limit).
+    let stored = BudgetSettings {
+        max_elapsed: ResourceLimit::Bounded(std::time::Duration::from_secs(2 * 60 * 60)),
+        max_file_rereads: 9,
+        ..BudgetSettings::default()
+    };
+    let shared = BudgetSettings {
+        max_no_progress_rounds: 7,
+        ..BudgetSettings::default()
+    };
+    // Then: the stored value is used as it was.
+    assert_eq!(
+        resumed_pending_handoff_budget(stored.clone(), &shared).await,
+        stored
+    );
+}

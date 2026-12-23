@@ -52,7 +52,6 @@
       "description": "Per-run tool execution budget.",
       "$ref": "#/$defs/BudgetConfig",
       "default": {
-        "max_elapsed_secs": 7200,
         "max_file_rereads": 20,
         "max_identical_tool_call_repeats": 10,
         "max_no_progress_rounds": 100,
@@ -759,10 +758,12 @@
       "type": "object",
       "properties": {
         "max_elapsed_secs": {
-          "description": "Maximum elapsed run time in seconds.",
-          "type": "integer",
+          "description": "Optional cap, in seconds, on a run's active elapsed time (time spent waiting is excluded).\nUnset by default: runs have no elapsed-time cap. Lane roots are never capped.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
-          "default": 7200,
           "minimum": 0
         },
         "max_file_rereads": {

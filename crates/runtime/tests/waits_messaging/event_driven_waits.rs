@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
+use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{AgentRuntime, Role, RunConfig, RunId, RunStore};
 use serde_json::json;
 use storage::{Storage, StorageConfig};
@@ -112,8 +113,18 @@ async fn one_wait_covers_hours_of_child_work_without_repeated_turns() {
     let bus = Arc::new(EventBus::new(4096));
     let mut phases = bus.subscribe();
     let runtime = runtime(&model, &bus);
-    let parent =
-        runtime.delegate_background(Role::Orchestrator, "PARENT".into(), RunConfig::default());
+    // An explicit two-hour cap keeps "waiting time is not counted" observable.
+    let parent = runtime.delegate_background(
+        Role::Orchestrator,
+        "PARENT".into(),
+        RunConfig {
+            budget: BudgetSettings {
+                max_elapsed: ResourceLimit::Bounded(Duration::from_secs(2 * 60 * 60)),
+                ..BudgetSettings::default()
+            },
+            ..RunConfig::default()
+        },
+    );
     waiting(&mut phases, parent, 1).await;
     // When: hours pass before the child finishes.
     tokio::time::advance(Duration::from_secs(6 * 60 * 60)).await;
