@@ -510,7 +510,7 @@ fn an_opened_member_is_read_again_with_its_thread_and_dropped_with_it() {
 #[test]
 fn the_band_and_the_screen_read_apart() {
     use crate::core_client::features::execution::tests::{answer, asked, query_of, screen};
-    let mut screen = screen(Box::<EvaluationFeature>::default(), Some("t1"));
+    let mut screen = screen(Box::new(EvaluationFeature::manual()), Some("t1"));
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(screen_list)) = query_of(&first[0])

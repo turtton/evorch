@@ -369,6 +369,14 @@ fn answer_feature(query: &Query) -> QueryReply {
 }
 
 impl Screen {
+    /// The Evaluations tab alone in a leaf as wide as the window, which is wide enough for the
+    /// groups to sit beside what is opened.
+    fn evaluation_alone(&mut self) {
+        self.harness.state_mut().dock =
+            egui_dock::DockState::new(vec![CoreTab::Feature(FeatureId::Evaluation)]);
+        self.harness.run_steps(3);
+    }
+
     fn read_in_front(&mut self, feature: FeatureId) {
         shell::focus(
             &mut self.harness.state_mut().dock,
@@ -482,34 +490,37 @@ fn the_improvement_tab_lists_and_opens_a_candidate_in_english() {
     screen.capture("improvement");
 }
 
-// Given: four evaluation groups, the newest running with two threads
-// When: the Evaluations tab opens the running group
-// Then: its badge, candidate configuration and threads are drawn as the legacy page
+// Given: four evaluation groups, the newest running with two threads, and a tab wide enough for
+//        the groups to sit beside what is opened
+// When: the Evaluations tab is opened
+// Then: the running group is opened by itself and drawn beside the list of the groups: its row
+//       and the others are there with its badge, candidate configuration and threads
 #[test]
-fn the_evaluations_tab_opens_a_group_in_english() {
+fn the_evaluations_tab_opens_the_running_group_beside_the_groups_in_english() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
+    screen.evaluation_alone();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("record missing");
-    screen.harness.get_by_label("Unverified");
-    screen.capture("evaluation-groups");
-    screen.harness.get_by_label("eval-20261020").click();
-    screen.settle_read(FeatureId::Evaluation);
+    for label in [
+        "eval-20261020: Running",
+        "eval-20261018: Finished",
+        "eval-20261015: Unverified",
+        "eval-20261012: record missing",
+        "Threads",
+        "Live",
+        "thr-11: Finished",
+        "thr-12: Running trials",
+    ] {
+        screen.harness.get_by_label(label);
+    }
     screen
         .harness
         .get_by_label("Candidate configuration")
         .click();
     screen.settle_read(FeatureId::Evaluation);
-    for label in [
-        "Groups",
-        "Threads",
-        "Live",
-        "thr-11: Finished",
-        "thr-12: Running trials",
-        "Running trials",
-    ] {
-        screen.harness.get_by_label(label);
-    }
+    screen
+        .harness
+        .get_by_label("model = \"candidate\"\nmax_turns = 40");
     screen.capture("evaluation");
 }
 
@@ -521,7 +532,6 @@ fn the_notified_badge_opens_the_told_run_as_a_tab() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     assert!(screen.run_tabs().is_empty());
     screen.harness.get_by_label("Notified").click();
@@ -538,7 +548,6 @@ fn the_notified_badge_selects_the_told_thread_and_opens_its_run() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     assert!(screen.run_tabs().is_empty());
     screen.harness.get_by_label("Notified").click();
@@ -559,7 +568,6 @@ fn the_notified_badge_of_an_unloaded_thread_says_it_cannot_open_it() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("Notified").click();
     screen.settle_runs();
@@ -575,9 +583,6 @@ fn a_thread_shows_its_trials_and_a_trial_its_conversation_and_summary() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.capture("evaluation-trial-group");
-    screen.harness.get_by_label("eval-20261020").click();
-    screen.settle_read(FeatureId::Evaluation);
     screen.capture("evaluation-trial-notice");
     screen
         .harness
@@ -615,7 +620,6 @@ fn finished_trial_cards_show_their_turns_and_their_verify() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("thr-11: Finished").click();
     screen.settle_read(FeatureId::Evaluation);
@@ -647,7 +651,6 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
         Vec::new(),
     ));
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("thr-11: Finished").click();
     screen.settle_read(FeatureId::Evaluation);

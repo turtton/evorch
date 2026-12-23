@@ -232,6 +232,21 @@ impl EvaluationFeature {
         self.trials.open = None;
     }
 
+    /// Lets go of the opened trial and of the asks out for its summary and its conversation. Only
+    /// one trial is open at a time, so every such ask still out belongs to the one let go of; its
+    /// answer, or its failure, finds nothing it waits for and is dropped, and cannot end a read
+    /// of a trial opened after it. The reads of the member's trial list are guarded by the
+    /// generation of their own read, which is kept.
+    pub(super) fn drop_open_trial(&mut self) {
+        self.trials.open = None;
+        self.pending.retain(|_, pending| {
+            !matches!(
+                pending,
+                FeaturePending::Trials(Pending::Summary { .. } | Pending::Transcript { .. })
+            )
+        });
+    }
+
     fn ask_trial_list(&mut self, ctx: &mut FeatureContext<'_>, request: ListEvaluationTrials) {
         self.trials.list_asked = Some(Instant::now());
         let tag = self.tag(FeaturePending::Trials(Pending::List {
@@ -450,6 +465,7 @@ impl EvaluationFeature {
             } => {
                 if let Some(open) = self.trials.open.as_mut().filter(|open| open.key == key)
                     && open.transcript.inflight.as_ref() == Some(&ask)
+                    && open.transcript.read.is_current(generation)
                 {
                     open.transcript.read.fail(generation, message);
                     open.transcript.failed();

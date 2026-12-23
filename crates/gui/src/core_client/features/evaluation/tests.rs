@@ -3,6 +3,8 @@
 //! present, missing or unavailable, the pages follow the legacy panel's breadcrumb,
 //! and the screen only ever sends queries.
 use super::*;
+use crate::core_client::features::FeatureAction;
+use crate::core_client::features::FeatureError;
 use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of, screen};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -12,12 +14,31 @@ use workbench_protocol::{
     management::EvaluationArtifactKind,
     namespaces::{
         diagnostics::{BoundedText, ReadOutcome},
-        evaluation::{EvaluationList, EvaluationMemberSummary, EvaluationTrialCounts},
+        evaluation::{
+            EvaluationList, EvaluationMemberCounts, EvaluationMemberSummary, EvaluationTrialCounts,
+        },
     },
     operation::{OperationState, OperationView},
     views::Page,
     wire::Revision,
 };
+
+/// A screen the width of one column: the tab pages from the groups to a thread.
+pub(super) const NARROW: egui::Vec2 = egui::vec2(700.0, 600.0);
+
+/// A screen wide enough for the groups to sit beside what is opened.
+pub(super) const WIDE: egui::Vec2 = egui::vec2(1000.0, 600.0);
+
+/// `feature` on a screen `size` wide, as the dock draws a tab.
+pub(super) fn screen_of(
+    feature: EvaluationFeature,
+    thread: Option<&str>,
+    size: egui::Vec2,
+) -> Harness<'static, Screen> {
+    let mut screen = screen(Box::new(feature), thread);
+    screen.set_size(size);
+    screen
+}
 
 pub(super) fn view(id: &OperationId, state: OperationState) -> OperationView {
     OperationView {
@@ -139,7 +160,7 @@ pub(super) fn detail(
 
 /// A screen listing `g-ok`, with `g-ok` clicked: returns the group ask.
 fn screen_with_group_asked() -> (Harness<'static, Screen>, u64, GetEvaluation) {
-    let mut screen = screen(Box::<EvaluationFeature>::default(), None);
+    let mut screen = screen_of(EvaluationFeature::manual(), None, NARROW);
     let first = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
         panic!("a list was expected");
@@ -152,7 +173,7 @@ fn screen_with_group_asked() -> (Harness<'static, Screen>, u64, GetEvaluation) {
             vec![row("g-ok", ArtifactPresence::Present)],
         ),
     );
-    screen.get_by_label("g-ok").click();
+    screen.get_by_label("g-ok: Finished").click();
     let group_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(&group_ask[0]) else {
         panic!("a group was expected");
@@ -163,7 +184,7 @@ fn screen_with_group_asked() -> (Harness<'static, Screen>, u64, GetEvaluation) {
 
 #[test]
 fn three_kinds_of_group_three_kinds_of_report_and_no_command() {
-    let mut screen = screen(Box::<EvaluationFeature>::default(), None);
+    let mut screen = screen_of(EvaluationFeature::manual(), None, NARROW);
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
@@ -181,15 +202,15 @@ fn three_kinds_of_group_three_kinds_of_report_and_no_command() {
             ],
         ),
     );
-    screen.get_by_label("g-ok");
+    screen.get_by_label("g-ok: Finished");
     screen.get_by_label("Finished");
-    screen.get_by_label("2026-10-20 · 1 threads");
-    screen.get_by_label("g-gone");
+    screen.get_by_label("2026-10-20");
+    screen.get_by_label("g-gone: record missing");
     screen.get_by_label("record missing");
-    screen.get_by_label("g-bad");
+    screen.get_by_label("g-bad: artifact problem");
     screen.get_by_label("Artifact problem: malformed");
 
-    screen.get_by_label("g-ok").click();
+    screen.get_by_label("g-ok: Finished").click();
     let group_ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(&group_ask[0]) else {
         panic!("a group was expected");
@@ -386,10 +407,10 @@ fn a_report_link_opens_externally_only_when_it_is_a_web_page() {
 fn the_groups_link_goes_back_and_a_late_group_answer_is_dropped() {
     let (mut screen, tag, get) = screen_with_group_asked();
     screen.get_by_label("Loading…");
-    screen.get_by_label("Groups").click();
+    screen.get_by_label("‹ Groups").click();
     screen.run();
-    screen.get_by_label("2026-10-20 · 1 threads");
-    assert!(screen.query_by_label("Groups").is_none());
+    screen.get_by_label("g-ok: Finished");
+    assert!(screen.query_by_label("‹ Groups").is_none());
 
     // The group was forgotten with the page: its answer does not bring the page back.
     answer(
@@ -404,7 +425,7 @@ fn the_groups_link_goes_back_and_a_late_group_answer_is_dropped() {
         ),
     );
     assert!(screen.query_by_label("thread-1: Finished").is_none());
-    screen.get_by_label("2026-10-20 · 1 threads");
+    screen.get_by_label("g-ok: Finished");
     assert!(asked(&mut screen).is_empty());
 }
 
@@ -538,7 +559,7 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
 //       cursor of the first page, after the install
 #[test]
 fn the_next_page_waits_for_the_install_and_is_asked_once_after_it() {
-    let mut screen = screen(Box::<EvaluationFeature>::default(), None);
+    let mut screen = screen_of(EvaluationFeature::manual(), None, NARROW);
     let first = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
         panic!("a list was expected");
@@ -593,12 +614,26 @@ pub(super) fn member_in(
     }
 }
 
+/// The group `g-ok` open on a screen one column wide, as a person who chose it left it.
 pub(super) fn open_group(
     feature: EvaluationFeature,
     detail: EvaluationGroupDetail,
     named_threads: &[(&str, &str)],
 ) -> Harness<'static, Screen> {
-    let mut screen = screen(Box::new(feature), None);
+    open_group_on(feature, detail, named_threads, NARROW)
+}
+
+pub(super) fn open_group_on(
+    feature: EvaluationFeature,
+    detail: EvaluationGroupDetail,
+    named_threads: &[(&str, &str)],
+    size: egui::Vec2,
+) -> Harness<'static, Screen> {
+    let feature = EvaluationFeature {
+        auto_select: false,
+        ..feature
+    };
+    let mut screen = screen_of(feature, None, size);
     for (id, title) in named_threads {
         screen.state_mut().cache.threads.insert(
             (*id).into(),
@@ -621,7 +656,7 @@ pub(super) fn open_group(
             vec![row("g-ok", ArtifactPresence::Present)],
         ),
     );
-    screen.get_by_label("g-ok").click();
+    screen.get_by_label("g-ok: Finished").click();
     let ask = asked(&mut screen);
     let Query::Evaluation(EvaluationQuery::GetEvaluation(get)) = query_of(&ask[0]) else {
         panic!("a group was expected");
@@ -819,4 +854,618 @@ fn the_cards_keep_what_the_thread_rows_showed() {
     screen.get_by_label("thr-bad: Failed").hover();
     screen.run();
     screen.get_by_label("thread thr-bad\nmember m-bad");
+}
+
+// ---- the groups beside what is opened ----------------------------------------------------------
+
+pub(super) fn row_with(id: &str, phase: EvaluationGroupPhase) -> EvaluationGroupSummary {
+    EvaluationGroupSummary {
+        phase: Some(phase),
+        ..row(id, ArtifactPresence::Present)
+    }
+}
+
+pub(super) fn detail_of(
+    group: &str,
+    phase: EvaluationGroupPhase,
+    members: Vec<EvaluationMemberSummary>,
+) -> EvaluationGroupDetail {
+    EvaluationGroupDetail {
+        group: group_id(group),
+        ..detail(phase, members)
+    }
+}
+
+fn running_member() -> EvaluationMemberSummary {
+    member_in("m-run", 0, "thr-run", EvaluationMemberPhase::RunningTrials)
+}
+
+pub(super) fn read_failed() -> FeatureReply {
+    FeatureReply::Query(Err(FeatureError::new("the core could not read it")))
+}
+
+/// Every group the asks name, with the tag of each.
+pub(super) fn gets(acts: &[FeatureAction]) -> Vec<(u64, GetEvaluation)> {
+    acts.iter()
+        .filter_map(|act| match query_of(act) {
+            Query::Evaluation(EvaluationQuery::GetEvaluation(get)) => Some((act.tag, get.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn is_list(act: &FeatureAction) -> bool {
+    matches!(
+        query_of(act),
+        Query::Evaluation(EvaluationQuery::ListEvaluations(_))
+    )
+}
+
+/// The list the first frame asked for, answered with `groups`.
+pub(super) fn answer_first_list(
+    screen: &mut Harness<'static, Screen>,
+    groups: Vec<EvaluationGroupSummary>,
+) {
+    let first = asked(screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&first[0]) else {
+        panic!("a list was expected");
+    };
+    answer(
+        screen,
+        first[0].tag,
+        list_answer(&list.operation_id, groups),
+    );
+}
+
+/// `g-a` (running, read) and `g-b` (finished) listed on a wide screen, `g-a` opened by the
+/// person, and its reread, which is due at once, asked and left waiting. Returns the reread.
+fn live_group_a() -> (Harness<'static, Screen>, u64, GetEvaluation) {
+    let feature = EvaluationFeature {
+        poll: Duration::ZERO,
+        ..EvaluationFeature::manual()
+    };
+    let mut screen = screen_of(feature, None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![
+            row_with("g-a", EvaluationGroupPhase::Running),
+            row_with("g-b", EvaluationGroupPhase::Finished),
+        ],
+    );
+    screen.get_by_label("g-a: Running").click();
+    let opened = gets(&asked(&mut screen));
+    let [(tag, get)] = opened.as_slice() else {
+        panic!("one read of g-a was expected, got {opened:?}");
+    };
+    answer(
+        &mut screen,
+        *tag,
+        group_answer(
+            &get.operation_id,
+            detail_of("g-a", EvaluationGroupPhase::Running, vec![running_member()]),
+        ),
+    );
+    let reread = gets(&asked(&mut screen));
+    let [(tag, get)] = reread.as_slice() else {
+        panic!("one reread of g-a was expected, got {reread:?}");
+    };
+    (screen, *tag, get.clone())
+}
+
+fn running_a(get: &GetEvaluation) -> FeatureReply {
+    group_answer(
+        &get.operation_id,
+        detail_of("g-a", EvaluationGroupPhase::Running, vec![running_member()]),
+    )
+}
+
+fn press(screen: &mut Harness<'static, Screen>, at: egui::Pos2, pressed: bool) {
+    screen.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.step();
+}
+
+// Given: groups whose first two are finished (the newer) and running (the older), then a list
+//        that has a group that could not be read first, then a list with nothing to open
+// When: the groups are first read
+// Then: the running group is opened, else the first that could be read; with nothing readable
+//       nothing is asked, and the group that turns up after Refresh is opened
+#[test]
+fn the_first_running_group_is_opened_by_itself_else_the_first_that_was_read() {
+    let mut screen = screen_of(EvaluationFeature::default(), None, NARROW);
+    answer_first_list(
+        &mut screen,
+        vec![
+            row_with("g-new", EvaluationGroupPhase::Finished),
+            row_with("g-old", EvaluationGroupPhase::Running),
+            row("g-gone", ArtifactPresence::Missing),
+        ],
+    );
+    let opened = gets(&asked(&mut screen));
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0].1.group.as_str(), "g-old");
+
+    let mut screen = screen_of(EvaluationFeature::default(), None, NARROW);
+    answer_first_list(
+        &mut screen,
+        vec![
+            row("g-gone", ArtifactPresence::Missing),
+            row_with("g-first", EvaluationGroupPhase::Finished),
+            row_with("g-second", EvaluationGroupPhase::Finished),
+        ],
+    );
+    let opened = gets(&asked(&mut screen));
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0].1.group.as_str(), "g-first");
+
+    let mut screen = screen_of(EvaluationFeature::default(), None, WIDE);
+    answer_first_list(&mut screen, Vec::new());
+    assert!(asked(&mut screen).is_empty(), "nothing to open");
+    screen.get_by_label("Refresh").click();
+    let again = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&again[0]) else {
+        panic!("a list was expected");
+    };
+    answer(
+        &mut screen,
+        again[0].tag,
+        list_answer(
+            &list.operation_id,
+            vec![row_with("g-late", EvaluationGroupPhase::Finished)],
+        ),
+    );
+    let opened = gets(&asked(&mut screen));
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0].1.group.as_str(), "g-late");
+}
+
+// Given: the first group opened by itself, and another opened by the person
+// When: Refresh brings a running group to the front of the list
+// Then: the person's group stays open and nothing is opened for the new one
+#[test]
+fn a_refresh_after_the_person_chose_does_not_open_another_group() {
+    let mut screen = screen_of(EvaluationFeature::default(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![
+            row_with("g-a", EvaluationGroupPhase::Finished),
+            row_with("g-b", EvaluationGroupPhase::Finished),
+        ],
+    );
+    let auto = gets(&asked(&mut screen));
+    answer(
+        &mut screen,
+        auto[0].0,
+        group_answer(
+            &auto[0].1.operation_id,
+            detail_of("g-a", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+    screen.get_by_label("g-b: Finished").click();
+    let chosen = gets(&asked(&mut screen));
+    assert_eq!(chosen[0].1.group.as_str(), "g-b");
+    answer(
+        &mut screen,
+        chosen[0].0,
+        group_answer(
+            &chosen[0].1.operation_id,
+            detail_of("g-b", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+
+    screen.get_by_label("Refresh").click();
+    let again = asked(&mut screen);
+    let list = again.iter().find(|act| is_list(act)).expect("a list");
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list_ask)) = query_of(list) else {
+        unreachable!()
+    };
+    answer(
+        &mut screen,
+        list.tag,
+        list_answer(
+            &list_ask.operation_id,
+            vec![
+                row_with("g-c", EvaluationGroupPhase::Running),
+                row_with("g-a", EvaluationGroupPhase::Finished),
+                row_with("g-b", EvaluationGroupPhase::Finished),
+            ],
+        ),
+    );
+    let after = gets(&asked(&mut screen));
+    assert!(
+        after.iter().all(|(_, get)| get.group.as_str() != "g-c"),
+        "{after:?}"
+    );
+    let feature = screen.state().feature.as_evaluation().unwrap();
+    assert_eq!(feature.selected, Some(group_id("g-b")));
+}
+
+// Given: a group opened in one column, then the way back to the groups
+// When: Refresh brings the groups again
+// Then: the link back shows the groups and the group is not opened again by itself
+#[test]
+fn the_link_back_ends_the_opening_by_itself() {
+    let mut screen = screen_of(EvaluationFeature::default(), None, NARROW);
+    answer_first_list(&mut screen, vec![row("g-ok", ArtifactPresence::Present)]);
+    let opened = gets(&asked(&mut screen));
+    answer(
+        &mut screen,
+        opened[0].0,
+        group_answer(
+            &opened[0].1.operation_id,
+            detail_of("g-ok", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+    screen.get_by_label("‹ Groups").click();
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("g-ok: Finished");
+
+    screen.get_by_label("Refresh").click();
+    let again = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&again[0]) else {
+        panic!("a list was expected");
+    };
+    answer(
+        &mut screen,
+        again[0].tag,
+        list_answer(
+            &list.operation_id,
+            vec![row("g-ok", ArtifactPresence::Present)],
+        ),
+    );
+    assert!(asked(&mut screen).is_empty(), "nothing is opened again");
+    screen.get_by_label("g-ok: Finished");
+}
+
+// Given: a group with counts of its threads and trials, one that is missing and one unusable
+// When: the groups are drawn
+// Then: a row says its state, its trials, how many threads finished, failed and were not read;
+//       the missing row cannot be pressed, and pressing the unusable one reads it
+#[test]
+fn a_row_says_how_far_its_group_is_and_only_a_readable_record_opens() {
+    let mut counted = row_with("g-a", EvaluationGroupPhase::Running);
+    counted.members_total = Some(5);
+    counted.member_counts = Some(EvaluationMemberCounts {
+        running: 1,
+        failed: 1,
+        unverified: 0,
+        finished: 2,
+    });
+    counted.trial_counts = Some(EvaluationTrialCounts {
+        planned: 10,
+        queued: 0,
+        running: 2,
+        finished: 4,
+        failed: 1,
+        interrupted: 0,
+        unavailable: 0,
+        unverified: 0,
+    });
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![
+            counted,
+            row("g-gone", ArtifactPresence::Missing),
+            row("g-bad", ArtifactPresence::Problem),
+        ],
+    );
+    screen.get_by_label("g-a: Running");
+    screen.get_by_label("2/5");
+    screen.get_by_label("· 1 failed");
+    screen.get_by_label("· 1 not read");
+    screen.get_by_label("4 of 10 trials finished");
+    // A group whose counts the core did not send has a dash where they would be.
+    screen.get_by_label("g-bad: artifact problem");
+    screen.get_by_label("Artifact problem: malformed");
+
+    screen.get_by_label("g-gone: record missing").click();
+    assert!(
+        asked(&mut screen).is_empty(),
+        "a missing record is not read"
+    );
+    screen.get_by_label("g-bad: artifact problem").click();
+    let read = gets(&asked(&mut screen));
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].1.group.as_str(), "g-bad");
+}
+
+// Given: a group that runs and is open
+// When: it is read again several times by itself
+// Then: only the group is asked for each time; the list is read on request only
+#[test]
+fn a_running_group_is_read_again_without_the_list() {
+    let (mut screen, tag, get) = live_group_a();
+    let mut reread = (tag, get);
+    for _ in 0..4 {
+        answer(&mut screen, reread.0, running_a(&reread.1));
+        let acts = asked(&mut screen);
+        assert!(!acts.is_empty(), "a running group is read again");
+        assert!(
+            !acts.iter().any(is_list),
+            "the list is read on request only"
+        );
+        let next = gets(&acts);
+        let [(tag, get)] = next.as_slice() else {
+            panic!("one reread was expected, got {next:?}");
+        };
+        reread = (*tag, get.clone());
+    }
+}
+
+// Given: a group that runs, its reread left waiting
+// When: Refresh is pressed
+// Then: only the list is asked for: what the screen reads by itself is left to it
+#[test]
+fn refresh_while_a_group_runs_asks_for_the_list_alone() {
+    let (mut screen, _, _) = live_group_a();
+    screen.get_by_label("Refresh").click();
+    let acts = asked(&mut screen);
+    assert!(acts.len() == 1 && is_list(&acts[0]), "{acts:?}");
+}
+
+// Given: every phase of a member
+// When: the core's count and the filter chips place it
+// Then: both place it under the same one of the four states
+#[test]
+fn the_counts_and_the_chips_gather_the_phases_alike() {
+    for phase in [
+        EvaluationMemberPhase::Starting,
+        EvaluationMemberPhase::RunningTrials,
+        EvaluationMemberPhase::Reporting,
+        EvaluationMemberPhase::Finished,
+        EvaluationMemberPhase::FinishedWithoutReport,
+        EvaluationMemberPhase::Failed,
+        EvaluationMemberPhase::Unverified,
+    ] {
+        let mut counts = EvaluationMemberCounts::default();
+        counts.add(phase);
+        let expected = match MemberFilter::of(phase) {
+            MemberFilter::Running => EvaluationMemberCounts {
+                running: 1,
+                ..Default::default()
+            },
+            MemberFilter::Failed => EvaluationMemberCounts {
+                failed: 1,
+                ..Default::default()
+            },
+            MemberFilter::Unverified => EvaluationMemberCounts {
+                unverified: 1,
+                ..Default::default()
+            },
+            MemberFilter::Finished => EvaluationMemberCounts {
+                finished: 1,
+                ..Default::default()
+            },
+            MemberFilter::All => unreachable!("a phase is never counted under All"),
+        };
+        assert_eq!(counts, expected, "{phase:?}");
+    }
+}
+
+// Given: a group that runs and is open, the list read before the group and then read again
+//        while the group's own reread is out
+// When: the answers come in either order
+// Then: the row shows the newer read: the list's when it was begun after the detail, the detail's
+//       when the detail was begun after the list
+#[test]
+fn a_row_follows_the_read_that_began_last() {
+    // The session began again: the list is asked first, the open group after it, and the
+    // group's answer comes first.
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![row_with("g-ok", EvaluationGroupPhase::Running)],
+    );
+    screen.get_by_label("g-ok: Running").click();
+    let opened = gets(&asked(&mut screen));
+    answer(
+        &mut screen,
+        opened[0].0,
+        group_answer(
+            &opened[0].1.operation_id,
+            detail_of("g-ok", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+    screen.state_mut().feature.reset();
+    let again = asked(&mut screen);
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert!(is_list(&again[0]), "the list is asked first");
+    let reread = gets(&again[1..]);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&again[0]) else {
+        unreachable!()
+    };
+    answer(
+        &mut screen,
+        reread[0].0,
+        group_answer(
+            &reread[0].1.operation_id,
+            detail_of("g-ok", EvaluationGroupPhase::Finished, Vec::new()),
+        ),
+    );
+    answer(
+        &mut screen,
+        again[0].tag,
+        list_answer(
+            &list.operation_id,
+            vec![row_with("g-ok", EvaluationGroupPhase::Running)],
+        ),
+    );
+    screen.get_by_label("g-ok: Finished");
+    assert!(screen.query_by_label("g-ok: Running").is_none());
+}
+
+// Given: a running group open and read again, with the reread left waiting
+// When: Refresh reads the list, which says the group finished, and then the late reread says
+//       it still runs
+// Then: the row says Finished: the list was begun after the reread, and nothing the screen
+//       received was changed
+#[test]
+fn a_late_reread_does_not_cover_a_newer_list() {
+    let (mut screen, tag, get) = live_group_a();
+    screen.get_by_label("Refresh").click();
+    let acts = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&acts[0]) else {
+        panic!("a list was expected");
+    };
+    let finished = row_with("g-a", EvaluationGroupPhase::Finished);
+    answer(
+        &mut screen,
+        acts[0].tag,
+        list_answer(&list.operation_id, vec![finished.clone()]),
+    );
+    screen.get_by_label("g-a: Finished");
+    answer(&mut screen, tag, running_a(&get));
+    screen.get_by_label("g-a: Finished");
+    assert!(screen.query_by_label("g-a: Running").is_none());
+    let feature = screen.state().feature.as_evaluation().unwrap();
+    assert_eq!(feature.groups, vec![finished]);
+}
+
+// Given: the same, with the list saying the group became unusable or missing
+// When: the late reread arrives, and then a reread begun after the list succeeds
+// Then: the row tells the problem or the missing record and no counts, and the late reread does
+//       not cover it; the reread begun later does, and the row is the group's again
+#[test]
+fn a_group_that_became_unusable_is_not_covered_by_an_older_detail() {
+    for presence in [ArtifactPresence::Problem, ArtifactPresence::Missing] {
+        let (mut screen, tag, get) = live_group_a();
+        screen.get_by_label("Refresh").click();
+        let acts = asked(&mut screen);
+        let Query::Evaluation(EvaluationQuery::ListEvaluations(list)) = query_of(&acts[0]) else {
+            panic!("a list was expected");
+        };
+        let received = row("g-a", presence);
+        answer(
+            &mut screen,
+            acts[0].tag,
+            list_answer(&list.operation_id, vec![received.clone()]),
+        );
+        let label = if presence == ArtifactPresence::Problem {
+            "g-a: artifact problem"
+        } else {
+            "g-a: record missing"
+        };
+        screen.get_by_label(label);
+        assert!(screen.query_by_label("2/5").is_none());
+        answer(&mut screen, tag, running_a(&get));
+        screen.get_by_label(label);
+        let feature = screen.state().feature.as_evaluation().unwrap();
+        assert_eq!(feature.groups, vec![received], "{presence:?}");
+
+        // The detail on screen still runs, so it is read again, after the list.
+        let later = gets(&asked(&mut screen));
+        let [(tag, get)] = later.as_slice() else {
+            panic!("one reread was expected, got {later:?}");
+        };
+        answer(&mut screen, *tag, running_a(get));
+        screen.get_by_label("g-a: Running");
+    }
+}
+
+// Given: a running group A open and read again, the reread waiting, and the row of group B
+// When: B's row is pressed and the reread's answer arrives before the release, in frames of
+//       one event each
+// Then: the frame that takes the release asks for B once and for nothing else
+#[test]
+fn choosing_another_group_asks_for_it_once_even_when_a_reread_has_just_come_in() {
+    let (mut screen, tag, get) = live_group_a();
+    std::mem::take(&mut screen.state_mut().frame.actions);
+    let at = screen.get_by_label("g-b: Finished").rect().center();
+    screen.event(egui::Event::PointerMoved(at));
+    screen.step();
+    press(&mut screen, at, true);
+    screen.state_mut().feature.reply(tag, running_a(&get));
+    std::mem::take(&mut screen.state_mut().frame.actions);
+    press(&mut screen, at, false);
+    let acts = std::mem::take(&mut screen.state_mut().frame.actions);
+    let read = gets(&acts);
+    assert!(acts.len() == 1 && read.len() == 1, "{acts:?}");
+    assert_eq!(read[0].1.group.as_str(), "g-b");
+}
+
+// Given: the same, and A's row pressed instead
+// When: the release comes after the reread's answer
+// Then: the frame asks once, for A's own reread that was due, and nothing for the press
+#[test]
+fn pressing_the_open_group_asks_for_nothing_but_what_was_due() {
+    let (mut screen, tag, get) = live_group_a();
+    std::mem::take(&mut screen.state_mut().frame.actions);
+    let at = screen.get_by_label("g-a: Running").rect().center();
+    screen.event(egui::Event::PointerMoved(at));
+    screen.step();
+    press(&mut screen, at, true);
+    screen.state_mut().feature.reply(tag, running_a(&get));
+    std::mem::take(&mut screen.state_mut().frame.actions);
+    press(&mut screen, at, false);
+    let acts = std::mem::take(&mut screen.state_mut().frame.actions);
+    let read = gets(&acts);
+    assert!(acts.len() == 1 && read.len() == 1, "{acts:?}");
+    assert_eq!(read[0].1.group.as_str(), "g-a");
+}
+
+// Given: a finished group with a thread open
+// When: the group's row is pressed
+// Then: the group's page comes back without being read again and without "Loading…"
+#[test]
+fn pressing_the_open_group_from_a_thread_goes_back_to_its_page() {
+    let mut screen = screen_of(EvaluationFeature::manual(), None, WIDE);
+    answer_first_list(
+        &mut screen,
+        vec![row_with("g-a", EvaluationGroupPhase::Finished)],
+    );
+    screen.get_by_label("g-a: Finished").click();
+    let opened = gets(&asked(&mut screen));
+    answer(
+        &mut screen,
+        opened[0].0,
+        group_answer(
+            &opened[0].1.operation_id,
+            detail_of(
+                "g-a",
+                EvaluationGroupPhase::Finished,
+                vec![member_in(
+                    "m-a",
+                    0,
+                    "thr-a",
+                    EvaluationMemberPhase::Finished,
+                )],
+            ),
+        ),
+    );
+    screen.get_by_label("thr-a: Finished").click();
+    asked(&mut screen);
+    assert!(screen.query_by_label("thr-a: Finished").is_none());
+
+    screen.get_by_label("g-a: Finished").click();
+    let acts = asked(&mut screen);
+    assert!(gets(&acts).is_empty(), "{acts:?}");
+    screen.get_by_label("thr-a: Finished");
+    assert!(screen.query_by_label("Loading…").is_none());
+}
+
+// Given: a group that runs and is read again, with the reread waiting, and the row of B
+// When: B's row is pressed and B's read fails, and then A's reread answers for the first time
+// Then: B's failure is shown and A's threads are not; A's late answer shows nothing
+#[test]
+fn an_answer_for_the_group_that_was_left_is_dropped_whatever_the_new_group_answers() {
+    let (mut screen, tag, get) = live_group_a();
+    screen.get_by_label("g-b: Finished").click();
+    let opened = gets(&asked(&mut screen));
+    let [(b_tag, _)] = opened.as_slice() else {
+        panic!("one read of g-b was expected, got {opened:?}");
+    };
+    assert!(screen.query_by_label("thr-run: Running trials").is_none());
+    answer(&mut screen, *b_tag, read_failed());
+    screen.get_by_label("the core could not read it");
+    assert!(screen.query_by_label("thr-run: Running trials").is_none());
+
+    answer(&mut screen, tag, running_a(&get));
+    assert!(screen.query_by_label("thr-run: Running trials").is_none());
+    screen.get_by_label("the core could not read it");
+    assert!(asked(&mut screen).is_empty());
 }
