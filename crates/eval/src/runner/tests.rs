@@ -350,6 +350,116 @@ async fn preflight_checks_user_simulator_before_starting_replays() {
     assert!(!output.join("runs").exists());
 }
 
+const MANAGED_PROFILE: &str = "claude-personal";
+
+/// Adds a managed Claude Agent SDK profile (no sign-in material in the configuration) and a
+/// `simulator` route to it. A test process has no Nix bundle, so one is named here; readiness
+/// reads only the profile's directory, never the bundle. Every caller names the same value.
+fn add_managed_sdk_simulator(config: &mut Config) {
+    providers::provider::claude_agent_sdk::set_managed_bundle_for_tests(Some(
+        "/nonexistent/managed-bundle".into(),
+    ));
+    config.providers.insert(
+        MANAGED_PROFILE.into(),
+        toml::from_str(
+            r#"
+type = "anthropic-subscription"
+credential = { type = "keyring", service = "evorch", account = "claude" }
+models = ["claude-sonnet-4-5"]
+default_model = "claude-sonnet-4-5"
+"#,
+        )
+        .unwrap(),
+    );
+    config.routing.routes.insert(
+        "simulator".into(),
+        vec![config::RouteCandidateConfig {
+            profile: MANAGED_PROFILE.into(),
+            model: Some("claude-sonnet-4-5".into()),
+            auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }],
+    );
+    config.eval.user_simulator = Some(config::RoleBindingConfig {
+        models: vec![config::ChainEntryConfig::route("simulator")],
+        ..Default::default()
+    });
+}
+
+#[test]
+fn eval_models_build_a_managed_sdk_profile_from_the_user_config_dir() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    add_managed_sdk_simulator(&mut config);
+    config
+        .routing
+        .routes
+        .insert("worker".into(), config.routing.routes["simulator"].clone());
+    let credentials: Arc<dyn CredentialStore> = Arc::new(
+        sandbox::credential::FileCredentialStore::open(fixture.path().join("credentials")).unwrap(),
+    );
+    let env: Arc<dyn EnvLookup> = Arc::new(routing::MapEnv::default());
+    let bus = Arc::new(EventBus::new(BUS_CAPACITY));
+    let model =
+        configured_routed_model(&config, Some(fixture.path()), &credentials, &env, &bus).unwrap();
+    // Built from the profile directory below the user configuration directory: it asks for the
+    // sign-in, not for a build that carries the SDK.
+    assert_eq!(
+        AgentModel::new_run_setup_problem(model.as_ref(), MANAGED_PROFILE),
+        Some(event_bus::setup_required::sign_in_required(MANAGED_PROFILE))
+    );
+}
+
+#[tokio::test]
+async fn preflight_rejects_a_user_simulator_whose_profile_is_not_set_up() {
+    let fixture = Fixture::new().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data": [{"id": "gpt-4o"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut config = preflight_config(&fixture, server.uri());
+    add_managed_sdk_simulator(&mut config);
+    std::fs::write(
+        fixture.user.path().join("config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let mut deps = fixture.deps(vec![], vec![]);
+    deps.models = None;
+    deps.env = Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")]));
+    let args = fixture.args(None);
+    let output = args.output.clone().unwrap();
+    let error = run(args, deps, |_| panic!("no replay may start"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EvalError::Preflight { .. }), "{error}");
+    let sign_in = event_bus::setup_required::sign_in_required(MANAGED_PROFILE);
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("user_simulator: {sign_in}")),
+        "{error}"
+    );
+    let report = read_json(&output.join(preflight::REPORT_FILE));
+    assert!(report["checks"][0]["error"].is_null(), "{report}");
+    assert_eq!(report["checks"][1]["label"], "user_simulator");
+    assert_eq!(report["checks"][1]["error"], sign_in.as_str());
+    assert!(!output.join("runs").exists());
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
+
 fn conversation_only_config(fixture: &Fixture, base_url: String) -> Config {
     let mut config = preflight_config(fixture, base_url);
     let chat = config.routing.routes.remove("worker").unwrap();
