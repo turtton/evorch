@@ -1877,9 +1877,6 @@ async fn sandboxed_command(
     Ok((command, paths))
 }
 
-/// What is noted for the run about the retirement of a launch that ended before it was a session.
-/// The check of a changed credential notes a fixed kind only: the retirement's error can hold
-/// the lines of `/proc`, and the note reaches the caller that ends the run.
 /// The `boundary` frame of a macOS launch and the probes it names (ADR 0053 D3), bound in a
 /// private directory of the run area that the boundary does not open. `None` elsewhere.
 fn launch_boundary(
@@ -1919,6 +1916,9 @@ fn launch_boundary(
     Ok(Some((probes.frame(proxy_port, standin), probes)))
 }
 
+/// What is noted for the run about the retirement of a launch that ended before it was a session.
+/// The check of a changed credential notes a fixed kind only: the retirement's error can hold
+/// the lines of `/proc`, and the note reaches the caller that ends the run.
 fn retirement_record(error: &RetireError, reverify: bool) -> String {
     if reverify {
         NotRetired::of(error).to_string()
