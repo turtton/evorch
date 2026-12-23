@@ -24,9 +24,13 @@ pub mod claude_agent_sdk;
 /// group and transcript copy. A no-op for a run that never used the SDK, and on
 /// platforms without the backend.
 pub fn release_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
-    claude_agent_sdk::release_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    // With the platform switch off nothing of the backend runs, and nothing is recorded for
+    // the run either (ADR 0053).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if claude_agent_sdk::PLATFORM_ENABLED {
+        claude_agent_sdk::release_run(run_id);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
 }
 
@@ -36,9 +40,13 @@ pub fn release_agent_sdk_run(run_id: &str) {
 /// that the next request resumes the same SDK session. A no-op for a run that never used the
 /// SDK, and on platforms without the backend.
 pub fn finish_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
-    claude_agent_sdk::finish_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    // With the platform switch off nothing of the backend runs, and nothing is recorded for
+    // the run either (ADR 0053).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if claude_agent_sdk::PLATFORM_ENABLED {
+        claude_agent_sdk::finish_run(run_id);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
 }
 
@@ -46,8 +54,31 @@ pub fn finish_agent_sdk_run(run_id: &str) {
 /// not even the record that keeps a terminal run from sending again a first request whose
 /// outcome is unknown.
 pub fn forget_agent_sdk_run(run_id: &str) {
-    #[cfg(target_os = "linux")]
-    claude_agent_sdk::forget_run(run_id);
-    #[cfg(not(target_os = "linux"))]
+    // With the platform switch off nothing of the backend runs, and nothing is recorded for
+    // the run either (ADR 0053).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if claude_agent_sdk::PLATFORM_ENABLED {
+        claude_agent_sdk::forget_run(run_id);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = run_id;
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod agent_sdk_run_tests {
+    // Given: a run whose thread is deleted
+    // When: the deletion reaches the Agent SDK backend
+    // Then: the backend records the run as deleted only where the platform switch is on; with it
+    //       off (macOS until ADR 0053 step 6) nothing of the run is kept
+    #[test]
+    fn a_deleted_run_is_recorded_only_where_the_backend_is_on() {
+        let run_id = "run-platform-switch-deleted";
+
+        super::forget_agent_sdk_run(run_id);
+
+        assert_eq!(
+            super::claude_agent_sdk::run_is_deleted(run_id),
+            super::claude_agent_sdk::PLATFORM_ENABLED
+        );
+    }
 }

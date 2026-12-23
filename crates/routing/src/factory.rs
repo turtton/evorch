@@ -242,8 +242,8 @@ fn build_agent_sdk(
             reason: "backend can only be set on an anthropic-subscription profile".into(),
         });
     }
-    #[cfg(target_os = "linux")]
-    {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
         use providers::provider::claude_agent_sdk::{
             AccountId, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
         };
@@ -279,17 +279,14 @@ fn build_agent_sdk(
             bundle_dir,
             launch,
         };
-        Ok(Box::new(
+        return Ok(Box::new(
             providers::provider::claude_agent_sdk::ClaudeAgentSdkClient::new(settings, event_bus),
-        ))
+        ));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (setup, event_bus);
-        Err(RoutingError::InvalidProfile {
-            reason: "the agent-sdk backend needs Linux".into(),
-        })
-    }
+    let _ = (setup, event_bus);
+    Err(RoutingError::InvalidProfile {
+        reason: "the agent-sdk backend needs Linux".into(),
+    })
 }
 
 /// The clients of a subscription profile: the resident SDK's. A client that cannot be built is
@@ -314,8 +311,8 @@ fn managed_sdk(
     options: &FactoryOptions,
     event_bus: Option<Arc<EventBus>>,
 ) -> Box<dyn ProviderClient> {
-    #[cfg(target_os = "linux")]
-    {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
         use providers::provider::claude_agent_sdk::{
             ClaudeAgentSdkClient, ManagedProfile, SdkLaunch, SdkSettings, managed_bundle,
         };

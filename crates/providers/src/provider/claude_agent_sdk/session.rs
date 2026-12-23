@@ -335,7 +335,9 @@ pub struct BridgeConfig {
     pub(super) login: bool,
     /// Where the relay's socket is made, when it is not below `work_dir`: a unix socket path is
     /// at most 107 bytes, and a sign-in's work areas are below the config directory, which can be
-    /// long. The socket's directory is the caller's (made private by it).
+    /// long. The socket's directory is the caller's (made private by it). On macOS, where the
+    /// relay is a loopback listener, the boundary's Unix probe takes this name instead (ADR 0053
+    /// D3).
     pub(super) relay_socket: Option<PathBuf>,
     /// The launch is the check of a changed credential over a running session's store
     /// (`prove_again`). Its tree is taken at `hello`, and a launch that is refused after the
@@ -1718,9 +1720,19 @@ fn launch_boundary(
         .bundle
         .security_standin()
         .ok_or_else(|| missing("a bundle with the security stand-in"))?;
-    let dir = config.work_dir.join("p");
-    create_private_dir(&dir).map_err(BridgeError::Spawn)?;
-    let probes = probes::BoundaryProbes::bind(&dir).map_err(BridgeError::Spawn)?;
+    // The relay needs no socket on macOS, so a launch whose run area is too long for a socket
+    // path (a sign-in's login and check, below the config directory) gives the probe the name
+    // it has in its short area of its own (`relay_area`). Any other launch makes it below its run
+    // area, where `p/p.sock` is shorter than the `relay/e.sock` that binds there on Linux.
+    let unix_probe = match &config.relay_socket {
+        Some(socket) => socket.clone(),
+        None => {
+            let dir = config.work_dir.join("p");
+            create_private_dir(&dir).map_err(BridgeError::Spawn)?;
+            dir.join("p.sock")
+        }
+    };
+    let probes = probes::BoundaryProbes::bind(&unix_probe).map_err(BridgeError::Spawn)?;
     Ok(Some((probes.frame(proxy_port, standin), probes)))
 }
 

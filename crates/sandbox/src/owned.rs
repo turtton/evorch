@@ -321,7 +321,9 @@ impl OwnedChild {
         // The worker owns the launch: its result is awaited, never dropped. A target that was
         // committed before the cancel is stopped here, so a cancel leaves no child.
         let mut child = launch_result(launch.await)?;
-        match child.kill_and_wait().await {
+        // The whole group, not only the target and the launcher: what the target started before
+        // the cancel is confirmed gone too (ADR 0053 D4).
+        match child.kill_and_confirm_group(CANCEL_CONFIRM).await {
             Ok(_) => Err(reason.into()),
             Err(error) => Err(io::Error::other(LaunchCleanupUnconfirmed(format!(
                 "the launch was {} after its target started, and the stop is unconfirmed: {error}",
@@ -334,6 +336,10 @@ impl OwnedChild {
         }
     }
 }
+
+/// How long a cancelled launch waits for its started group to be confirmed empty (macOS).
+#[cfg(target_os = "macos")]
+const CANCEL_CONFIRM: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A launch error after which a started group could not be confirmed gone (macOS).
 #[cfg(target_os = "macos")]
@@ -558,6 +564,41 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(again, status);
+        }
+
+        // Given: a launched target whose group was killed, and a group wait that fails once
+        // When: the group confirmation fails, and is then made again with the real wait
+        // Then: the failure leaves the launcher exited but unreaped (its group id reserved), and
+        //       the retry confirms the group empty and reaps it
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failed_group_confirmation_can_be_made_again() {
+            let mut command = OwnedCommand::new("/bin/sh");
+            command
+                .args(["-c", "sleep 30 & wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let later = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut child = launch(command, false, later).await.unwrap();
+            let launcher = child.id().unwrap();
+            let refuse: fn(u32, &[u32], std::time::Instant) -> Result<(), crate::group::WaitError> =
+                |_, _, _| Err(crate::group::WaitError::StillRunning(1));
+
+            let failed = child
+                .kill_and_confirm_group_with(Duration::from_secs(10), refuse)
+                .await;
+            let held = crate::group::Source::process(&crate::group::Kernel, launcher).unwrap();
+            let retried = child.kill_and_confirm_group(Duration::from_secs(10)).await;
+
+            assert!(failed.is_err());
+            assert!(held.is_some_and(|process| process.zombie), "{held:?}");
+            assert!(retried.is_ok(), "{retried:?}");
+            assert_eq!(
+                crate::group::Source::process(&crate::group::Kernel, launcher)
+                    .unwrap()
+                    .filter(|process| process.zombie),
+                None
+            );
         }
 
         // Given: a commit gate that fails after it has acknowledged the launch

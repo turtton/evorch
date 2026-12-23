@@ -486,14 +486,16 @@ decides whether to offer the platform.
    relay listener replacing the relay socket on macOS, the bridge's frame-first start-up and
    self-check (D3), the core-alive checks without `/proc`, and the production wiring (bootstrap
    host services, routing factory, managed auth area) on aarch64-darwin, still behind the
-   `candidate` pin.
+   `candidate` pin and one platform switch (`claude_agent_sdk::PLATFORM_ENABLED`), off on macOS
+   until step 6. A sign-in's login and check keep their short socket area on macOS, where it
+   holds the boundary's Unix probe instead of relay sockets.
 5. **Product boundary and suites**: the dedicated profile, the sign-in listener rule, the Mach
    measurement, the exec allowlist, the survivor test, the ported provider and real-core suites for
    every launch mode, and the darwin rejected-batch verification for `rejection.rs`.
 6. **Real-account check, then enablement.** With the pin still `candidate`, a user-approved check
    on macOS with a locally built core (the open question), recorded without identifiers. Only after
-   it, a PR promotes the pin to `verified` (the macOS job passing every gate on it), removes the
-   platform refusal on aarch64-darwin and adds the user documentation of the level and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
+   it, a PR promotes the pin to `verified` (the macOS job passing every gate on it), turns the
+   platform switch on for aarch64-darwin and adds the user documentation of the level and gaps. Any cache measurement for a default switch stays as ADR 0048 Appendix A requires; this
    check does not replace it.
 
 ## Owner decisions

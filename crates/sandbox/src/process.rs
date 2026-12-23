@@ -480,6 +480,22 @@ mod legacy {
             &mut self,
             within: std::time::Duration,
         ) -> io::Result<ExitStatus> {
+            self.kill_and_confirm_group_with(within, crate::group::wait_until_only)
+                .await
+        }
+
+        /// [`kill_and_confirm_group`](Self::kill_and_confirm_group) with the group's wait given
+        /// (a test makes it fail).
+        #[cfg(target_os = "macos")]
+        pub(crate) async fn kill_and_confirm_group_with(
+            &mut self,
+            within: std::time::Duration,
+            wait_until_only: fn(
+                u32,
+                &[u32],
+                std::time::Instant,
+            ) -> Result<(), crate::group::WaitError>,
+        ) -> io::Result<ExitStatus> {
             let Some(leader) = self.group.leader() else {
                 return self.kill_and_wait().await;
             };
@@ -490,16 +506,14 @@ mod legacy {
             self.leader_exited().await?;
             let pgid = leader.as_raw_nonzero().get().unsigned_abs();
             let until = std::time::Instant::now() + within;
-            tokio::task::spawn_blocking(move || {
-                crate::group::wait_until_only(pgid, &[pgid], until)
-            })
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "the killed process group {pgid} was not confirmed empty: {error}"
-                ))
-            })?;
+            tokio::task::spawn_blocking(move || wait_until_only(pgid, &[pgid], until))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "the killed process group {pgid} was not confirmed empty: {error}"
+                    ))
+                })?;
             self.wait().await
         }
     }
