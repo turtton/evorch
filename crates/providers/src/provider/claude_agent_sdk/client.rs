@@ -5428,13 +5428,34 @@ mod tests {
             ("claude-sonnet-4-6", "xhigh"),
             ("claude-sonnet-4-6", "turbo"),
             ("claude-test", "high"),
+            ("claude-sonnet-5-6", "none"),
+            ("claude-sonnet-5-6", "turbo"),
+            ("claude-mythos-preview", "xhigh"),
         ] {
             let error = refused(model, json!({"reasoning_effort": effort}));
             assert!(
-                error.contains("reasoning effort") && error.contains(effort),
+                error.contains("reasoning effort")
+                    && error.contains(effort)
+                    && error.contains(limits::PINNED_CLAUDE_CODE),
                 "{error}"
             );
         }
+        // The refusal lists the levels that model does carry: for 5.6 those the CLI was
+        // observed to put on the wire.
+        assert!(
+            refused("claude-sonnet-5-6", json!({"reasoning_effort": "none"}))
+                .contains("carries: low, medium, high, xhigh, max")
+        );
+        assert!(
+            refused(
+                "claude-mythos-preview",
+                json!({"reasoning_effort": "xhigh"})
+            )
+            .contains("carries: low, medium, high, max")
+        );
+        let carried =
+            generation("claude-sonnet-5-6", json!({"reasoning_effort": "xhigh"})).unwrap();
+        assert_eq!(carried.effort.as_deref(), Some("xhigh"));
     }
 
     // Given: settings the SDK cannot carry / When: the client is asked before any send

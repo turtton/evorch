@@ -771,6 +771,10 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
         ("claude-opus-4-6", "none"),
         ("claude-opus-4-5", "max"),
         ("claude-sonnet-4-6", "turbo"),
+        // `none` has no SDK option, also on a model only the SDK backend's table knows
+        ("claude-sonnet-5-6", "none"),
+        // the CLI would carry this level, but the model does not take it
+        ("claude-mythos-preview", "xhigh"),
     ];
     let models: Vec<&str> = refused.iter().map(|(model, _)| *model).collect();
     let rig = Rig::start_configured(|config| list_models(config, &models, Some(8_000))).await;
@@ -787,6 +791,18 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
             reason.contains("reasoning effort")
                 && reason.contains(effort)
                 && reason.contains(model),
+            "{reason}"
+        );
+        // The refusal names the Claude Code build and the levels that model does carry.
+        let carries = match (model, sdk::effort_levels(model)) {
+            // as observed on the wire (the bridge probe), not derived from the table under test
+            ("claude-sonnet-5-6", _) => "low, medium, high, xhigh, max".to_owned(),
+            (_, levels) if levels.is_empty() => "none for this model".to_owned(),
+            (_, levels) => levels.join(", "),
+        };
+        assert!(
+            reason.contains(sdk::PINNED_CLAUDE_CODE)
+                && reason.contains(&format!("carries: {carries}")),
             "{reason}"
         );
     }

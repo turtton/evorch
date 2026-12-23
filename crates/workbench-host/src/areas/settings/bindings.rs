@@ -163,7 +163,7 @@ fn candidate_efforts(profile: &ProviderProfileConfig, model: &str) -> Vec<String
     let written = profile.effort_levels_by_model();
     let levels = written.get(model).map(Vec::as_slice);
     if profile.provider_type == ProviderTypeConfig::AnthropicSubscription {
-        let supported = providers::provider::claude::effort_levels(model);
+        let supported = providers::provider::claude_agent_sdk::subscription_effort_levels(model);
         return levels.map_or_else(
             || supported.iter().map(|level| (*level).to_owned()).collect(),
             |levels| {
@@ -228,7 +228,7 @@ pub(crate) fn claude_subscription_effort_levels(
         if resolved.contains_key(&model) {
             continue;
         }
-        let supported = providers::provider::claude::effort_levels(&model);
+        let supported = providers::provider::claude_agent_sdk::subscription_effort_levels(&model);
         let levels: Vec<String> = match configured.get(&model) {
             None => supported.iter().map(|level| (*level).to_owned()).collect(),
             Some(written) => written
@@ -941,6 +941,23 @@ mod tests {
             "an explicit empty list offers none"
         );
         assert!(!resolved.contains_key("mystery"));
+    }
+
+    // Given: a Claude subscription model only the SDK backend knows (the shared profile has no row)
+    // When: the levels the chat picker offers are resolved
+    // Then: it offers the SDK-only levels, which are not the shared profile's (none)
+    #[test]
+    fn a_model_only_the_sdk_backend_knows_offers_its_sdk_levels() {
+        assert!(providers::provider::claude::effort_levels("claude-sonnet-5-6").is_empty());
+        let resolved = claude_subscription_effort_levels(
+            &strings(&["claude-sonnet-5-6"]),
+            Some("claude-sonnet-5-6"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            resolved["claude-sonnet-5-6"],
+            strings(&["low", "medium", "high", "xhigh", "max"])
+        );
     }
 
     // Given: more models than a reply may list / When: they are resolved / Then: the default

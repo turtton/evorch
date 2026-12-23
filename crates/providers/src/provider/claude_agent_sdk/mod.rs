@@ -67,7 +67,7 @@ pub use hub::{RestartStop, RestartStopping};
 pub use hub::{end_pending_for_tests, retire_with_proc_source_for_tests};
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
-    effort_levels, output_upper,
+    SDK_ONLY_EFFORT_ROWS, effort_levels, output_upper, subscription_effort_levels,
 };
 pub use managed::{
     CommitError, ManagedProfile, Readiness, ReadinessRefusal, clean_leftovers, managed_root,

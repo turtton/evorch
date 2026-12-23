@@ -1467,6 +1467,173 @@ async fn the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assume
     }
 }
 
+/// What the pinned CLI put on the wire for one model and one effort.
+#[derive(Debug, PartialEq)]
+struct Observed {
+    /// The `model` of the request.
+    model: String,
+    /// `output_config.effort`, when the request carries one.
+    effort: Option<String>,
+    thinking: Value,
+    max_tokens: Value,
+}
+
+async fn observe_model_effort(model: &str, effort: Option<&str>) -> Result<Observed, String> {
+    let mut rig = match rig_with(|config| {
+        config.model = model.to_owned();
+        config.effort = effort.map(str::to_owned);
+        config.max_output_tokens = Some(1_000_000);
+    })
+    .await
+    {
+        Ok(rig) => rig,
+        Err((error, _)) => return Err(error.to_string()),
+    };
+    run_turn(&mut rig.session, "t1", "hello").await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 1, "{model} {effort:?}");
+    let body = &requests[0].body;
+    let observed = Observed {
+        model: requests[0].model.clone(),
+        effort: body["output_config"]["effort"].as_str().map(str::to_owned),
+        thinking: body["thinking"].clone(),
+        max_tokens: body["max_tokens"].clone(),
+    };
+    rig.session.shutdown().await.unwrap();
+    Ok(observed)
+}
+
+/// Model IDs the pinned Claude Code 2.1.355 names, found as strings in its executable. Its
+/// model table is compiled without source and cannot be read, so this list is not derived
+/// from the host's tables (which are added to it below): a model the CLI knows and the host
+/// has no row for is still measured. Recorded in `sidecars/claude-agent-sdk/GATE.md`.
+const CLI_CANDIDATES: &[&str] = &[
+    "claude-opus-4",
+    "claude-opus-4-0",
+    "claude-opus-4-1",
+    "claude-opus-4-5",
+    "claude-opus-4-6",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-4",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-6",
+    "claude-sonnet-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-haiku-4-5",
+    "claude-haiku-5-5",
+    "claude-3-5-haiku",
+    "claude-3-5-sonnet",
+    "claude-3-7-sonnet",
+    "claude-fable-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+    "claude-mythos-preview",
+];
+
+/// The (model, level) pairs the CLI carries as asked and the host does not offer, with the
+/// basis that is missing. `model_lacks_level`: the model's own levels (the shared reasoning
+/// profile, `provider::claude::effort_levels`) do not include the level, so the CLI carries
+/// what the model would not take. `no_model_basis`: nothing shows the model takes the level.
+/// A pair whose basis exists and which the CLI carries belongs in the offered table instead.
+const NOT_OFFERED: &[(&str, &str, &str)] =
+    &[("claude-mythos-preview", "xhigh", "model_lacks_level")];
+
+// Given: every model the pinned Claude Code names or the host has a row for, at every level
+// the SDK's `effort` option takes, with a limit far above every model's
+// When: one turn runs per pair
+// Then: every level the host offers is on the wire exactly as asked, a level the CLI carries
+// without the host offering it is listed with the basis it lacks, and the request's
+// `max_tokens` is the upper limit the host assumes. The observed table is printed: it is the
+// per-model record in GATE.md, to repeat (and `limits.rs` to update) whenever the pin moves.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_cli_carries_the_offered_efforts_and_lowers_each_limit_as_assumed() {
+    use providers::provider::claude_agent_sdk::{
+        EFFORT_MODELS, OUTPUT_UPPER_ROWS, SDK_EFFORTS, SDK_ONLY_EFFORT_ROWS, effort_levels,
+        output_upper,
+    };
+    // The efforts are offered for exact model IDs only; the dated spellings of the limit
+    // table are measured for their limit alone.
+    let mut effort_ids: Vec<&str> = CLI_CANDIDATES.to_vec();
+    effort_ids.extend(EFFORT_MODELS);
+    effort_ids.extend(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| *id));
+    effort_ids.sort_unstable();
+    effort_ids.dedup();
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut runs = tokio::task::JoinSet::new();
+    let mut spawn = |id: &'static str, level: &'static str| {
+        let gate = gate.clone();
+        runs.spawn(async move {
+            let _slot = gate.acquire().await.unwrap();
+            (id, level, observe_model_effort(id, Some(level)).await)
+        });
+    };
+    for id in &effort_ids {
+        for level in SDK_EFFORTS {
+            spawn(id, level);
+        }
+    }
+    for (id, _) in OUTPUT_UPPER_ROWS {
+        if !effort_ids.contains(id) {
+            spawn(id, SDK_EFFORTS[0]);
+        }
+    }
+    let mut table = std::collections::BTreeMap::new();
+    while let Some(done) = runs.join_next().await {
+        let (id, level, observed) = done.unwrap();
+        table.insert(
+            (id, level),
+            observed.unwrap_or_else(|error| panic!("{id} {level}: {error}")),
+        );
+    }
+
+    let mut listed = BTreeSet::new();
+    for ((id, level), observed) in &table {
+        eprintln!(
+            "PROBE {id} {level} -> served={} effort={:?} thinking={} max_tokens={}",
+            observed.model, observed.effort, observed.thinking, observed.max_tokens
+        );
+        assert_eq!(
+            observed.max_tokens,
+            output_upper(id),
+            "{id} {level}: the CLI's upper limit"
+        );
+        if !effort_ids.contains(id) {
+            continue;
+        }
+        let carried = observed.model == *id && observed.effort.as_deref() == Some(*level);
+        if effort_levels(id).contains(level) {
+            assert!(
+                carried,
+                "{id} {level}: offered, yet the CLI sent {observed:?}"
+            );
+        } else if carried {
+            assert!(
+                NOT_OFFERED.contains(&(id, level, "no_model_basis"))
+                    || NOT_OFFERED.contains(&(id, level, "model_lacks_level")),
+                "{id} {level}: the CLI carries it, the host does not offer it, and NOT_OFFERED does not say why"
+            );
+            listed.insert((*id, *level));
+        }
+    }
+    for (id, level, _) in NOT_OFFERED {
+        assert!(
+            listed.contains(&(*id, *level)),
+            "{id} {level}: listed in NOT_OFFERED, but the CLI does not carry it"
+        );
+    }
+}
+
 // Stage B of G0 runs on Linux only; its helpers are unused elsewhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod continuation {
