@@ -4595,8 +4595,9 @@ async fn measure_bus_lag_under_blocked_refresh() {
         } else {
             // The same wakeup, but its refresh is not held: wait until it is done, so
             // the burst meets an idle model task.
+            let before = *refreshes.borrow_and_update();
             bus.emit(wakeup(cycle));
-            refreshes.wait_for(|count| *count > cycle).await.unwrap();
+            refreshes.wait_for(|count| *count > before).await.unwrap();
             None
         };
         for run in RUNS {
@@ -4624,6 +4625,13 @@ async fn measure_bus_lag_under_blocked_refresh() {
                     bus.emit(event);
                     // Spreads the load; it is not a synchronization point.
                     if n % batch == batch - 1 {
+                        #[cfg_attr(
+                            dylint_lib = "evorch_lints",
+                            allow(
+                                evorch_std_thread_sleep,
+                                reason = "measurement load pacing on the sender's own thread, not a wait for completion"
+                            )
+                        )]
                         std::thread::sleep(pause);
                     }
                 }
