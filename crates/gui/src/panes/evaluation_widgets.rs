@@ -5,8 +5,8 @@
 //! The embedded panel maps its own phases to the protocol's before it draws them.
 
 use egui::{
-    Align, Color32, CornerRadius, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, Ui,
-    WidgetInfo,
+    Color32, CornerRadius, Frame, Label, Margin, Rect, Response, RichText, Role, Sense, Sides,
+    Stroke, Ui, WidgetInfo,
 };
 use workbench_protocol::namespaces::evaluation::{
     EvaluationGroupPhase, EvaluationMemberPhase, EvaluationProblemKind, EvaluationTrialCounts,
@@ -14,8 +14,8 @@ use workbench_protocol::namespaces::evaluation::{
 
 use super::phase_glyph::{self, Glyph};
 use crate::theme::text::muted;
-use crate::theme::tokens::{R_MD, SP_3, palette};
-use crate::theme::widgets::{badge, spinner_with, status_dot, surface_frame};
+use crate::theme::tokens::{R_MD, R_SM, SP_1, SP_2, SP_3, palette};
+use crate::theme::widgets::{badge, spinner_with, status_dot};
 
 /// What "unverified" means, wherever it is shown.
 pub const UNVERIFIED_HINT: &str = "Nothing shows that the evaluation process still runs or how it ended: it was started by another session. Its files are shown as they are.";
@@ -68,15 +68,12 @@ pub const fn member_is_active(phase: EvaluationMemberPhase) -> bool {
 }
 
 pub fn group_badge(ui: &mut Ui, phase: EvaluationGroupPhase) -> Response {
-    let color = phase_color(
-        phase == EvaluationGroupPhase::Running,
-        phase == EvaluationGroupPhase::Incomplete,
-        matches!(
-            phase,
-            EvaluationGroupPhase::Unverified | EvaluationGroupPhase::Partial
-        ),
-    );
-    badge(ui, group_phase_label(phase), palette().CANVAS, color)
+    badge(
+        ui,
+        group_phase_label(phase),
+        palette().CANVAS,
+        group_tone(phase),
+    )
 }
 
 pub fn member_badge(ui: &mut Ui, phase: EvaluationMemberPhase) -> Response {
@@ -311,67 +308,294 @@ pub fn trial_band(ui: &mut Ui, width: f32, trials: &EvaluationTrialCounts) -> Re
     response
 }
 
-/// What a member card shows; the screen fills it from the group's member summary.
-pub struct MemberCard<'a> {
+/// How far a group's threads are: the counts its row shows beside the trial band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupProgress {
+    /// Threads that finished.
+    pub finished: u32,
+    /// Threads the group has.
+    pub total: u32,
+    /// Threads that failed or ended without a report.
+    pub failed: u32,
+    /// Threads of the group that were not read, so that no state is known of them.
+    pub not_read: u32,
+}
+
+/// What a group's row says besides its id.
+pub enum GroupRowBody<'a> {
+    /// A group that was read: its phase, its trials as a band, how far its threads are and a
+    /// word of time. A count that is not there is shown as a dash.
+    Present {
+        phase: EvaluationGroupPhase,
+        trials: Option<&'a EvaluationTrialCounts>,
+        progress: Option<GroupProgress>,
+        time: &'a str,
+    },
+    /// The group's record is not there; its row cannot be opened.
+    Missing,
+    /// The group's record is there and cannot be used.
+    Problem(&'a str),
+}
+
+/// A group in the column of groups.
+pub struct GroupRow<'a> {
+    pub id: &'a str,
+    pub body: GroupRowBody<'a>,
+    /// The group that is open beside the list.
+    pub selected: bool,
+}
+
+/// The width of the band in a row.
+const ROW_BAND_WIDTH: f32 = 90.0;
+/// The line of the selected row on its left, in the color of its state, and on its right.
+const ROW_STATE_LINE: f32 = 3.0;
+const ROW_ACCENT_LINE: f32 = 2.0;
+
+/// The color a group's phase is shown in, shared by its badge and its row.
+#[must_use]
+pub fn group_tone(phase: EvaluationGroupPhase) -> Color32 {
+    phase_color(
+        phase == EvaluationGroupPhase::Running,
+        phase == EvaluationGroupPhase::Incomplete,
+        matches!(
+            phase,
+            EvaluationGroupPhase::Unverified | EvaluationGroupPhase::Partial
+        ),
+    )
+}
+
+/// One group as a row of two lines `width` wide: its phase by a mark and the badge, then its
+/// trials as a band with how far its threads are. The whole row is the click target, named
+/// "id: phase"; a row whose record is missing is not one.
+pub fn group_row(ui: &mut Ui, width: f32, row: &GroupRow<'_>) -> Response {
+    let palette = palette();
+    let id = ui.next_auto_id();
+    let (tone, name) = match &row.body {
+        GroupRowBody::Present { phase, .. } => (
+            group_tone(*phase),
+            format!("{}: {}", row.id, group_phase_label(*phase)),
+        ),
+        GroupRowBody::Missing => (palette.TEXT_MUTED, format!("{}: record missing", row.id)),
+        GroupRowBody::Problem(_) => (palette.WARNING_FG, format!("{}: artifact problem", row.id)),
+    };
+    let clickable = !matches!(row.body, GroupRowBody::Missing);
+    let inner_width = (width - 2.0 * SP_2).max(0.0);
+    let background = ui.painter().add(egui::Shape::Noop);
+    let frame = Frame::new()
+        .inner_margin(Margin::symmetric(SP_2 as i8, SP_1 as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.vertical(|ui| {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        match &row.body {
+                            GroupRowBody::Present { phase, .. } => match phase {
+                                EvaluationGroupPhase::Running => {
+                                    spinner_with(ui, 14.0, Some(tone));
+                                }
+                                EvaluationGroupPhase::Finished => {
+                                    phase_glyph::glyph(ui, Glyph::Check, tone);
+                                }
+                                _ => {
+                                    phase_glyph::glyph(ui, Glyph::Triangle, tone);
+                                }
+                            },
+                            GroupRowBody::Missing => {}
+                            GroupRowBody::Problem(_) => {
+                                phase_glyph::glyph(ui, Glyph::Triangle, tone);
+                            }
+                        }
+                        ui.add(Label::new(RichText::new(row.id).strong()).truncate());
+                    },
+                    |ui| {
+                        if let GroupRowBody::Present { phase, .. } = &row.body {
+                            group_badge(ui, *phase);
+                        }
+                    },
+                );
+                match &row.body {
+                    GroupRowBody::Present {
+                        trials,
+                        progress,
+                        time,
+                        ..
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            match trials {
+                                Some(trials) => {
+                                    trial_band(ui, ROW_BAND_WIDTH, trials);
+                                }
+                                None => {
+                                    ui.label(muted("—"));
+                                }
+                            }
+                            match progress {
+                                Some(progress) => {
+                                    ui.label(muted(format!(
+                                        "{}/{}",
+                                        progress.finished, progress.total
+                                    )));
+                                    if progress.failed > 0 {
+                                        ui.label(muted(format!("· {} failed", progress.failed)));
+                                    }
+                                    if progress.not_read > 0 {
+                                        ui.label(muted(format!(
+                                            "· {} not read",
+                                            progress.not_read
+                                        )));
+                                    }
+                                }
+                                None => {
+                                    ui.label(muted("—"));
+                                }
+                            }
+                            ui.label(muted(*time));
+                        });
+                    }
+                    GroupRowBody::Missing => {
+                        ui.label(muted("record missing"));
+                    }
+                    GroupRowBody::Problem(word) => {
+                        problem_line(ui, word);
+                    }
+                }
+            });
+        });
+    let rect = frame.response.rect;
+    let response = ui.interact(
+        rect,
+        id,
+        if clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            if clickable { Role::Button } else { Role::Label },
+            true,
+            name.clone(),
+        )
+    });
+    let fill = if row.selected {
+        Some(palette.ACTIVE_ROW)
+    } else if clickable && response.hovered() {
+        Some(palette.HOVER_ROW)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter().set(
+            background,
+            egui::Shape::rect_filled(rect, CornerRadius::same(R_SM), fill),
+        );
+    }
+    let painter = ui.painter();
+    if row.selected {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, egui::vec2(ROW_STATE_LINE, rect.height())),
+            CornerRadius::ZERO,
+            tone,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(rect.max.x - ROW_ACCENT_LINE, rect.min.y),
+                egui::vec2(ROW_ACCENT_LINE, rect.height()),
+            ),
+            CornerRadius::ZERO,
+            palette.ACCENT,
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(R_SM),
+            Stroke::new(2.0, palette.ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if clickable {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// What a thread's row shows; the screen fills it from the group's member summary.
+pub struct MemberRow<'a> {
     pub title: &'a str,
     pub index: u32,
     pub phase: EvaluationMemberPhase,
     pub trials: &'a EvaluationTrialCounts,
     pub failure: Option<&'a str>,
     pub problems: u32,
-    /// How the report and the replay stand, in words.
-    pub artifacts: String,
-    /// What the card says on hover: the ids that the title leaves out.
+    /// How the report stands, in words.
+    pub report: String,
+    /// What the row says on hover: the ids that the title leaves out.
     pub ids: String,
 }
 
-/// One evaluated thread as a card `width` wide: its phase by a stripe, a mark and the badge, its
-/// trials as a band. The whole card is the click target, named "title: phase".
-pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
-    let tone = member_tone(card.phase);
+/// One evaluated thread as a row `width` wide: its phase by a mark, the badge and a stripe, its
+/// trials as a band, and whether it has a report. The whole row is the click target, named
+/// "title: phase".
+pub fn member_row(ui: &mut Ui, width: f32, row: &MemberRow<'_>) -> Response {
+    let tone = member_tone(row.phase);
     let id = ui.next_auto_id();
     let inner_width = (width - 2.0 * (SP_3 + 1.0)).max(0.0);
-    let frame = surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
-        ui.set_width(inner_width);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                if member_is_active(card.phase) {
-                    spinner_with(ui, 14.0, Some(tone));
-                } else if let Some(glyph) = member_glyph(card.phase) {
-                    phase_glyph::glyph(ui, glyph, tone);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(muted(format!("#{}", card.index + 1)));
-                    ui.add(Label::new(RichText::new(card.title).strong()).truncate());
-                });
-            });
-            member_badge_plain(ui, card.phase);
-            trial_band(ui, inner_width, card.trials);
-            ui.label(trial_counts_text(card.trials));
-            if let Some(failure) = card.failure {
-                ui.label(RichText::new(format!("Failed: {failure}")).color(palette().ERROR_FG));
-            }
-            if card.problems > 0 {
-                ui.colored_label(
-                    palette().WARNING_FG,
-                    format!("{} artifact problems", card.problems),
+    let frame = Frame::new()
+        .fill(palette().SURFACE_RAISED)
+        .inner_margin(Margin::symmetric(SP_3 as i8, SP_2 as i8))
+        .corner_radius(CornerRadius::same(R_MD))
+        .stroke(Stroke::new(1.0, palette().BORDER))
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.vertical(|ui| {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        if member_is_active(row.phase) {
+                            spinner_with(ui, 14.0, Some(tone));
+                        } else if let Some(glyph) = member_glyph(row.phase) {
+                            phase_glyph::glyph(ui, glyph, tone);
+                        }
+                        ui.add(Label::new(RichText::new(row.title).strong()).truncate());
+                    },
+                    |ui| {
+                        ui.label(muted("›"));
+                        member_badge_plain(ui, row.phase);
+                        ui.label(muted(format!("#{}", row.index + 1)));
+                    },
                 );
-            }
-            ui.label(muted(&card.artifacts));
+                ui.horizontal_wrapped(|ui| {
+                    trial_band(ui, ROW_BAND_WIDTH, row.trials);
+                    ui.label(trial_counts_text(row.trials));
+                    ui.label(muted(&row.report));
+                });
+                if let Some(failure) = row.failure {
+                    ui.label(RichText::new(format!("Failed: {failure}")).color(palette().ERROR_FG));
+                }
+                if row.problems > 0 {
+                    ui.colored_label(
+                        palette().WARNING_FG,
+                        format!("{} artifact problems", row.problems),
+                    );
+                }
+            });
         });
-    });
     let rect = frame.response.rect;
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| {
         WidgetInfo::labeled(
             Role::Button,
             true,
-            format!("{}: {}", card.title, member_phase_label(card.phase)),
+            format!("{}: {}", row.title, member_phase_label(row.phase)),
         )
     });
     let painter = ui.painter();
     painter.rect_filled(
-        Rect::from_min_size(rect.min, egui::vec2(CARD_STRIPE, rect.height())),
+        Rect::from_min_size(rect.min, egui::vec2(ROW_STRIPE, rect.height())),
         CornerRadius::same(R_MD),
         tone,
     );
@@ -386,13 +610,13 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
             egui::StrokeKind::Inside,
         );
     }
-    // What the card leaves out of its face (the ids, what Unverified means) is its description
+    // What the row leaves out of its face (the ids, what Unverified means) is its description
     // every frame, and its tooltip while the pointer or the keyboard focus is on it.
-    let unverified = card.phase == EvaluationMemberPhase::Unverified;
+    let unverified = row.phase == EvaluationMemberPhase::Unverified;
     let about = if unverified {
-        format!("{}\n{UNVERIFIED_HINT}", card.ids)
+        format!("{}\n{UNVERIFIED_HINT}", row.ids)
     } else {
-        card.ids.clone()
+        row.ids.clone()
     };
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_description(about);
@@ -404,7 +628,7 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
     };
     tooltip.show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width);
-        ui.label(&card.ids);
+        ui.label(&row.ids);
         if unverified {
             ui.label(UNVERIFIED_HINT);
         }
@@ -412,7 +636,7 @@ pub fn member_card(ui: &mut Ui, width: f32, card: &MemberCard<'_>) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-const CARD_STRIPE: f32 = 3.0;
+const ROW_STRIPE: f32 = 3.0;
 
 /// The line mark of a member that is not running; the running ones carry a spinner.
 const fn member_glyph(phase: EvaluationMemberPhase) -> Option<Glyph> {
@@ -566,7 +790,7 @@ mod tests {
         assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]), "{ranks:?}");
     }
 
-    fn card_harness(
+    fn row_harness(
         phase: EvaluationMemberPhase,
         failure: Option<&'static str>,
     ) -> Harness<'static> {
@@ -575,30 +799,30 @@ mod tests {
             .allow_missing_glyphs()
             .with_size(egui::vec2(400.0, 300.0))
             .build_ui(move |ui| {
-                let card = MemberCard {
+                let row = MemberRow {
                     title: "Docs ledger",
                     index: 0,
                     phase,
                     trials: &counts,
                     failure,
                     problems: 0,
-                    artifacts: "Report: missing · Replay: missing".into(),
+                    report: "Report: missing".into(),
                     ids: "thread thr-a\nmember m-a".into(),
                 };
-                member_card(ui, 260.0, &card);
+                member_row(ui, 260.0, &row);
             });
         harness.run_steps(2);
         harness
     }
 
-    // Given: an unverified card
+    // Given: an unverified row
     // When: the pointer is on it, or it is focused with the keyboard
     // Then: one tooltip holds both the ids and what Unverified means, the ids are its accessible
     //       description, and focus draws the accent outline that hover draws
     #[test]
-    fn a_card_says_its_ids_and_what_unverified_means_in_one_tooltip_and_shows_focus() {
+    fn a_row_says_its_ids_and_what_unverified_means_in_one_tooltip_and_shows_focus() {
         let card = "Docs ledger: Unverified";
-        let mut harness = card_harness(EvaluationMemberPhase::Unverified, None);
+        let mut harness = row_harness(EvaluationMemberPhase::Unverified, None);
         harness.get_by_label(card).hover();
         harness.run_steps(6);
         harness.get_by_label("thread thr-a\nmember m-a");
@@ -608,7 +832,7 @@ mod tests {
             Some(format!("thread thr-a\nmember m-a\n{UNVERIFIED_HINT}"))
         );
 
-        let mut harness = card_harness(EvaluationMemberPhase::Unverified, None);
+        let mut harness = row_harness(EvaluationMemberPhase::Unverified, None);
         assert!(!has_accent_outline(&harness, 2.0));
         harness.get_by_label(card).focus();
         harness.event(egui::Event::PointerGone);
@@ -634,14 +858,14 @@ mod tests {
             .any(|clipped| found(&clipped.shape, wanted))
     }
 
-    // Given: a failed card with a reason longer than the card is wide
+    // Given: a failed row with a reason longer than the row is wide
     // When: it is drawn
     // Then: the reason wraps over lines, so the whole text is on the face and needs no hover
     #[test]
-    fn a_long_failure_reason_wraps_on_the_card() {
-        let short = card_harness(EvaluationMemberPhase::Failed, Some("exit 1"));
+    fn a_long_failure_reason_wraps_on_the_row() {
+        let short = row_harness(EvaluationMemberPhase::Failed, Some("exit 1"));
         let long_text = "verify command exited 1 after the candidate changed the routing table and the retry budget ran out";
-        let long = card_harness(EvaluationMemberPhase::Failed, Some(long_text));
+        let long = row_harness(EvaluationMemberPhase::Failed, Some(long_text));
         let short_height = short.get_by_label("Failed: exit 1").rect().height();
         let long_label = format!("Failed: {long_text}");
         let long_height = long.get_by_label(&long_label).rect().height();
