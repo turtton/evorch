@@ -9,6 +9,8 @@ mod lead_evidence;
 mod plan;
 #[path = "recovery_tests.rs"]
 mod recovery;
+#[path = "unreadable_tests.rs"]
+mod unreadable;
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
 use providers::{ContentBlock, Message, ToolSpec};
 use std::sync::Arc;
@@ -25,6 +27,8 @@ pub(super) struct Model {
     switch_lane: std::sync::atomic::AtomicBool,
     switched: Mutex<HashSet<String>>,
     lead: Mutex<Option<String>>,
+    /// Runs once when the model is asked to list lanes, just before it answers with the call.
+    pub(super) before_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     admission_entered: tokio::sync::Notify,
     release_admission: tokio::sync::Notify,
     execution_entered: tokio::sync::Notify,
@@ -79,6 +83,9 @@ impl crate::AgentModel for Model {
                 .iter()
                 .any(|b| matches!(b, ContentBlock::Text { text } if text == "list lanes"))
         }) {
+            if let Some(hook) = self.before_list.lock().unwrap().take() {
+                hook();
+            }
             return Ok(providers::ChatResponse {
                 message: Message {
                     role: providers::Role::Assistant,

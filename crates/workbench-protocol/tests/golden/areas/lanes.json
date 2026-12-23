@@ -175,7 +175,13 @@
             "thread_id": "thread-6"
           }
         ],
-        "snapshot_revision": "9"
+        "snapshot_revision": "9",
+        "unreadable_lanes": {
+          "lane_ids": [
+            "lane-7"
+          ],
+          "omitted": 1
+        }
       },
       "type": "lanes"
     },

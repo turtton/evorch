@@ -182,7 +182,7 @@ impl Fixture {
         &self,
         policy: Option<ManagedLanePolicy>,
         page: PageRequest,
-    ) -> Page<workbench_protocol::namespaces::lanes::LaneSummary> {
+    ) -> workbench_protocol::namespaces::lanes::LanePage {
         match self
             .query(Query::Lanes(LanesQuery::ListLanes(ListLanes {
                 lead_thread: ThreadId::new("lead").unwrap(),
@@ -1125,7 +1125,7 @@ async fn one_undecodable_latest_report_keeps_the_other_lanes_listed_announced_an
     // The listing keeps every lane; only the broken one is unreadable, and only it lacks a status.
     let page = f.lane_page(None, PageRequest::default());
     assert_eq!(page.items.len(), 3);
-    let shown = |page: &Page<workbench_protocol::namespaces::lanes::LaneSummary>, id: &str| {
+    let shown = |page: &workbench_protocol::namespaces::lanes::LanePage, id: &str| {
         page.items
             .iter()
             .find(|lane| lane.lane_id.as_str() == id)
@@ -1208,4 +1208,202 @@ async fn one_undecodable_latest_report_keeps_the_other_lanes_listed_announced_an
     assert_eq!(changed.len(), 1);
     assert!(changed[0].0.latest_report_unreadable);
     f.stop().await;
+}
+
+/// A lane row that does not decode is named in the reply's warning, not listed, and does not
+/// fail the listing of the lead's other lanes (#2002).
+mod unreadable_rows {
+    use super::*;
+    use std::io::Write;
+    use workbench_protocol::namespaces::lanes::LanePage;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn secret_shaped() -> String {
+        format!("sk-{}", "abcdefghijklmnopqrstuvwxyz0123456789")
+    }
+
+    impl Fixture {
+        fn break_brief(&self, lane_id: &str, text: &str) {
+            rusqlite::Connection::open(self.dir.path().join("host.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE lanes SET brief_json = ?2 WHERE lane_id = ?1",
+                    rusqlite::params![lane_id, text],
+                )
+                .unwrap();
+        }
+
+        fn detached_page(&self) -> LanePage {
+            match self
+                .query(Query::Lanes(LanesQuery::ListLanes(ListLanes {
+                    lead_thread: ThreadId::new("lead").unwrap(),
+                    policy: None,
+                    detached: true,
+                    page: PageRequest::default(),
+                })))
+                .unwrap()
+            {
+                QueryReply::Lanes(LanesReply::Lanes(page)) => page,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn named(page: &LanePage) -> Vec<String> {
+        page.unreadable_lanes
+            .iter()
+            .flat_map(|warning| warning.lane_ids.iter().map(|id| id.as_str().to_owned()))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_managed_list_names_the_lane_it_cannot_read_on_every_page() {
+        let f = Fixture::new(3).await;
+        let broken = f.lanes[1].lane_id.clone();
+        f.break_brief(&broken, "not json");
+
+        let page = f.lane_page(None, PageRequest::default());
+        assert_eq!(page.items.len(), 2);
+        assert!(
+            page.items
+                .iter()
+                .all(|lane| lane.lane_id.as_str() != broken)
+        );
+        assert_eq!(named(&page), [broken.as_str()]);
+        assert_eq!(page.unreadable_lanes.as_ref().unwrap().omitted, 0);
+
+        let first = f.lane_page(None, page_request(1, None));
+        let second = f.lane_page(None, page_request(1, first.next_cursor.clone()));
+        assert_eq!(first.items.len() + second.items.len(), 2);
+        assert_eq!(named(&first), [broken.as_str()]);
+        assert_eq!(named(&second), [broken.as_str()]);
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_list_names_the_detached_lane_it_cannot_read() {
+        let mut f = Fixture::new(2).await;
+        for (n, revision) in [(0, 1), (1, 1)] {
+            f.host
+                .handle_command(
+                    f.manage(
+                        n,
+                        &format!("detach-{n}"),
+                        revision,
+                        LaneManagementAction::Detach,
+                    ),
+                    common::web(),
+                )
+                .unwrap();
+        }
+        let broken = f.lanes[0].lane_id.clone();
+        f.break_brief(&broken, "not json");
+
+        let page = f.detached_page();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(named(&page), [broken]);
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_of_readable_lanes_has_no_warning_and_no_new_key() {
+        let f = Fixture::new(2).await;
+        let page = f.lane_page(None, PageRequest::default());
+        assert_eq!(page.items.len(), 2);
+        assert!(page.unreadable_lanes.is_none());
+        let wire = serde_json::to_value(QueryReply::Lanes(LanesReply::Lanes(page))).unwrap();
+        assert!(wire.to_string().find("unreadable_lanes").is_none());
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_of_only_unreadable_lanes_is_an_empty_page_with_the_warning() {
+        let f = Fixture::new(2).await;
+        for lane in &f.lanes {
+            f.break_brief(&lane.lane_id, "not json");
+        }
+        let page = f.lane_page(None, PageRequest::default());
+        assert!(page.items.is_empty());
+        assert_eq!(named(&page).len(), 2);
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_shaped_lane_id_is_counted_and_neither_the_reply_nor_the_log_shows_it() {
+        let (logs, _guard) = capture_logs();
+        let f = Fixture::new(2).await;
+        let broken = f.lanes[0].lane_id.clone();
+        f.break_brief(&broken, &format!("not json {}", secret_shaped()));
+        f.storage
+            .handle()
+            .create_lane(storage::lanes::NewLane {
+                lane_id: secret_shaped(),
+                thread_id: "secret-thread".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: f.lead.to_string(),
+                creation_key: "secret-call".into(),
+                brief: serde_json::from_value(json!({
+                    "objective": "o", "inputs": [], "deliverables": ["patch"],
+                    "acceptance_criteria": ["review"], "constraints": [], "workspace": {},
+                    "report_policy": "attached"
+                }))
+                .unwrap(),
+                start_seed: String::new(),
+                project_id: None,
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            })
+            .unwrap();
+        f.break_brief(&secret_shaped(), "not json");
+
+        let page = f.lane_page(None, PageRequest::default());
+        assert_eq!(named(&page), [broken]);
+        assert_eq!(page.unreadable_lanes.as_ref().unwrap().omitted, 1);
+        assert!(
+            !serde_json::to_string(&page)
+                .unwrap()
+                .contains(&secret_shaped())
+        );
+        let logged = logs.text();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("lanes could not be read"))
+            .expect("the warning is logged, so the capture works");
+        assert!(!logged.contains(&secret_shaped()));
+        assert!(!line.contains("lead="), "the line names no lead: {line}");
+        f.stop().await;
+    }
 }
