@@ -10,6 +10,8 @@ mod auth_store;
 mod auxiliary;
 mod billing;
 mod bundle;
+#[cfg(any(target_os = "macos", test))]
+mod child_area;
 mod client;
 mod convert;
 mod fork;
@@ -313,6 +315,7 @@ pub use session::{
     DarwinProc, HostProc, LinuxProc, LoopbackUpstream, ProcId, ProcSource, ProcStat,
     RETIRE_DEADLINE, ReadyInfo, RetireError, Retired, StartupTimings, TreeWatch,
 };
+pub use session::{BoundaryProbes, ProbeFinding};
 pub use signals::{SdkSignal, SdkSignalEvent, subscribe_signals};
 
 /// The loopback stand-in of the official hosts that every live launch of this process goes to

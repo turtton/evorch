@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use crate::SandboxError;
 use crate::boundary::{BoundarySnapshot, PathAccess};
 
+mod agent_sdk;
+pub use agent_sdk::AgentSdkBoundary;
+
 const HEADER: &str = "(version 1)\n(deny default)\n";
 
 /// A compiled profile: SBPL source plus the parameters it names.

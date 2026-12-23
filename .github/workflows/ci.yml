@@ -1586,8 +1586,12 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/)'
+          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/) | test(/claude_agent_sdk::relay_area::/) | test(/claude_agent_sdk::child_area::/) | test(/the_macos_probe_sockets_fit/)'
           --success-output immediate --no-tests fail
+      # ADR 0053 step 4d: with the platform switch off, a profile that chose the backend is refused.
+      - name: Claude Agent SDK platform switch on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: cargo nextest run --locked -p routing --test claude_backend_platform_switch --success-output immediate --no-tests fail
       # ADR 0053 D3: the bridge's frame-first self-check on the bundle's own bridge and Node under
       # a test Seatbelt profile, with its negative controls.
       - name: Claude Agent SDK boundary self-check
@@ -1597,6 +1601,43 @@ jobs:
         run: >-
           cargo nextest run --locked -p providers
           --test claude_agent_sdk_darwin_boundary --run-ignored only
+          --success-output immediate --no-tests fail
+      # ADR 0053 step 5: the product profile of the SDK child, run on the bundle's own Node.
+      - name: Claude Agent SDK product profile
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_CODE_DARWIN_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p sandbox
+          --test seatbelt_agent_sdk --run-ignored only
+          --success-output immediate --no-tests fail
+      # ADR 0053 step 5: the Linux bridge suite through the production launch on macOS (the
+      # product profile, the loopback relay, the launcher's group), offline against the mock. The
+      # rejected-batch cases need the observing bundle, as on Linux; the others the product one.
+      - name: Claude Agent SDK bridge suite on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_bridge --run-ignored only
+          -E 'not test(/^rejection::/)'
+          --success-output immediate --no-tests fail
+      - name: Build the aarch64-darwin observing bridge bundle
+        id: sdk-observed
+        if: steps.scope.outputs.run == 'true'
+        timeout-minutes: 20
+        run: |
+          nix build -L .#claude-agent-sdk-bridge-mcp-observed --out-link "$RUNNER_TEMP/claude-agent-sdk-bridge-mcp-observed"
+          echo "bundle=$(readlink "$RUNNER_TEMP/claude-agent-sdk-bridge-mcp-observed")" >> "$GITHUB_OUTPUT"
+      - name: Claude Agent SDK rejected batches on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-observed.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_bridge --run-ignored only
+          -E 'test(/^rejection::/)'
           --success-output immediate --no-tests fail
       # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt
       # profile, offline, synthetic tokens only.

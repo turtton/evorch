@@ -1,8 +1,9 @@
 //! ADR 0053 step 4: the bridge's frame-first start-up and self-check (D3), on the darwin bundle's
 //! own bridge and Node under a test Seatbelt profile.
 //!
-//! The host side is this test's: a loopback relay listener (`EgressRelay::start_loopback`), a
-//! canary port and a Unix socket outside the boundary, each listened on for the check alone. The
+//! The host side is the product's: a loopback relay listener (`EgressRelay::start_loopback`) and
+//! the check's probes (`BoundaryProbes`: a canary port and a Unix socket outside the boundary),
+//! whose window the test closes at the bridge's first frame, as the session does. The
 //! profile allows outbound connections to the relay's port and nothing else, as the product
 //! profile will (step 5); the bridge reads the `boundary` frame first, checks, and only then
 //! imports the SDK and sends `hello`. The negative controls are a profile that lets everything
@@ -17,15 +18,12 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use providers::provider::claude_agent_sdk::{
-    BridgeBundle, BridgeFrame, FrameReader, PROTOCOL_VERSION,
+    BoundaryProbes, BridgeBundle, BridgeFrame, FrameReader, PROTOCOL_VERSION, ProbeFinding,
 };
 use sandbox::egress::{Connector, EgressPolicy, EgressRelay};
 use serde_json::json;
@@ -40,43 +38,25 @@ fn bundle() -> BridgeBundle {
     BridgeBundle::open(&dir).expect("open the darwin bridge bundle")
 }
 
-/// What the host listens on for the check alone; any connection is counted.
+/// The production probes of the check (`BoundaryProbes`), bound in a directory of their own.
 struct Probes {
-    canary_port: u16,
-    unix_probe: PathBuf,
-    reached: Arc<AtomicU64>,
+    probes: BoundaryProbes,
     _dir: tempfile::TempDir,
 }
 
 impl Probes {
-    async fn bind() -> Self {
+    fn bind() -> Self {
         let dir = tempfile::Builder::new().prefix("d53p").tempdir().unwrap();
-        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let canary_port = canary.local_addr().unwrap().port();
         let unix_probe = dir.path().canonicalize().unwrap().join("p.sock");
-        let unix = tokio::net::UnixListener::bind(&unix_probe).unwrap();
-        let reached = Arc::new(AtomicU64::new(0));
-        let (on_canary, on_unix) = (Arc::clone(&reached), Arc::clone(&reached));
-        tokio::spawn(async move {
-            while canary.accept().await.is_ok() {
-                on_canary.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        tokio::spawn(async move {
-            while unix.accept().await.is_ok() {
-                on_unix.fetch_add(1, Ordering::Relaxed);
-            }
-        });
         Self {
-            canary_port,
-            unix_probe,
-            reached,
+            probes: BoundaryProbes::bind(&unix_probe).unwrap(),
             _dir: dir,
         }
     }
 
-    fn reached(&self) -> u64 {
-        self.reached.load(Ordering::Relaxed)
+    /// Ends the window as the host does at `hello`.
+    fn close(self) -> Result<(), ProbeFinding> {
+        self.probes.close()
     }
 }
 
@@ -159,13 +139,14 @@ async fn first_frame(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let boundary = probes.probes.frame(proxy_port, standin);
     let frame = json!({
         "type": "boundary",
-        "protocol": PROTOCOL_VERSION,
-        "proxy_port": proxy_port,
-        "canary_port": probes.canary_port,
-        "unix_probe": probes.unix_probe,
-        "standin": standin,
+        "protocol": boundary.protocol,
+        "proxy_port": boundary.proxy_port,
+        "canary_port": boundary.canary_port,
+        "unix_probe": boundary.unix_probe,
+        "standin": boundary.standin,
     })
     .to_string();
     let mut stdin = child.stdin.take().unwrap();
@@ -192,7 +173,7 @@ async fn first_frame(
 #[ignore = "runs sandbox-exec and the darwin bundle; see the module documentation"]
 async fn a_held_boundary_passes_the_check_and_the_bridge_says_hello() {
     let bundle = bundle();
-    let (relay, probes) = (relay(), Probes::bind().await);
+    let (relay, probes) = (relay(), Probes::bind());
     let standin = bundle.security_standin().expect("a darwin bundle");
     let frame = first_frame(&bundle, &relay, &probes, standin, &profile(&bundle, "")).await;
     let BridgeFrame::Hello {
@@ -220,18 +201,19 @@ async fn a_held_boundary_passes_the_check_and_the_bridge_says_hello() {
             isolation.direct
         );
     }
-    assert_eq!(probes.reached(), 0);
+    assert!(matches!(probes.close(), Ok(())));
 }
 
 // Given: the same bridge under a profile that lets every connection out (the negative control)
 // When: the host sends `boundary`
 // Then: the check fails before the SDK is imported: the first frame is the fatal
-//       `isolation_failed`, and the canary and the Unix probe were reached
+//       `isolation_failed`, and the host's probes, closed at that first frame, refuse the launch
+//       for the canary and Unix connections that reached them
 #[tokio::test]
 #[ignore = "runs sandbox-exec and the darwin bundle; see the module documentation"]
 async fn an_open_network_fails_the_check_before_the_sdk_is_imported() {
     let bundle = bundle();
-    let (relay, probes) = (relay(), Probes::bind().await);
+    let (relay, probes) = (relay(), Probes::bind());
     let standin = bundle.security_standin().expect("a darwin bundle");
     let open = profile(&bundle, "(allow network-outbound)");
     let frame = first_frame(&bundle, &relay, &probes, standin, &open).await;
@@ -239,7 +221,11 @@ async fn an_open_network_fails_the_check_before_the_sdk_is_imported() {
         matches!(&frame, BridgeFrame::Fatal { code, .. } if code == "isolation_failed"),
         "{frame:?}"
     );
-    assert!(probes.reached() >= 2, "reached {}", probes.reached());
+    let finding = probes.close();
+    assert!(
+        matches!(finding, Err(ProbeFinding::Reached(reached)) if reached >= 2),
+        "{finding:?}"
+    );
 }
 
 // Given: a stand-in path whose directory holds another `security` than the stand-in
@@ -249,7 +235,7 @@ async fn an_open_network_fails_the_check_before_the_sdk_is_imported() {
 #[ignore = "runs sandbox-exec and the darwin bundle; see the module documentation"]
 async fn a_path_whose_security_is_not_the_standin_fails_the_check() {
     let bundle = bundle();
-    let (relay, probes) = (relay(), Probes::bind().await);
+    let (relay, probes) = (relay(), Probes::bind());
     let dir = tempfile::Builder::new().prefix("d53s").tempdir().unwrap();
     let dir_path = dir.path().canonicalize().unwrap();
     let other = dir_path.join("security");
@@ -270,5 +256,5 @@ async fn a_path_whose_security_is_not_the_standin_fails_the_check() {
         matches!(&frame, BridgeFrame::Fatal { code, .. } if code == "isolation_failed"),
         "{frame:?}"
     );
-    assert_eq!(probes.reached(), 0);
+    assert!(matches!(probes.close(), Ok(())));
 }

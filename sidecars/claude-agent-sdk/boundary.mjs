@@ -60,9 +60,11 @@ export function parseBoundary(frame, protocol) {
 }
 
 // The environment both CLI launches (`login` and `start`) take from the boundary: `PATH` holds
-// the stand-in's directory and nothing else, so `security` resolves to the stand-in.
-export function boundaryEnv(boundary) {
-  return boundary ? { PATH: dirname(boundary.standin) } : {};
+// the stand-in's directory and nothing else, so `security` resolves to the stand-in, and the
+// CLI's own temporary directory is the launch's `TMPDIR` (it would otherwise use the shared
+// `/tmp/claude-<uid>`, which the profile keeps closed).
+export function boundaryEnv(boundary, tmpDir) {
+  return boundary ? { PATH: dirname(boundary.standin), CLAUDE_CODE_TMPDIR: tmpDir } : {};
 }
 
 // The program `PATH` resolves `name` to, as a shell's lookup would: the first directory that
@@ -118,5 +120,7 @@ export async function checkBoundary(
 // Whether the effective environment of a CLI launch keeps the boundary's `PATH`. Checked at both
 // spawns (`login` and the SDK's `start`), right before the CLI is executed.
 export function launchEnvHolds(boundary, env) {
-  return !boundary || env?.PATH === boundaryEnv(boundary).PATH;
+  if (!boundary) return true;
+  const expected = boundaryEnv(boundary, env?.TMPDIR);
+  return env?.PATH === expected.PATH && typeof env?.TMPDIR === "string" && env.CLAUDE_CODE_TMPDIR === expected.CLAUDE_CODE_TMPDIR;
 }

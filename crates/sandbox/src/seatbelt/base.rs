@@ -134,3 +134,34 @@ pub(super) const MINIMAL: &str = concat!(
     "(allow file-read* file-write-data (literal \"/dev/null\"))\n",
     "(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
 );
+
+/// The fixed part of the Claude Agent SDK child's profile (ADR 0053 D3, D4) besides its own
+/// paths, its executables and its one loopback port: no Mach service, no Unix socket, signals and process information only within its sandbox, the null and random
+/// devices, and the system reads that Node and its children need to start.
+pub(super) const AGENT_SDK: &str = concat!(
+    // Node forks the CLI, and the CLI its tool-free helpers; what each may execute is the exec
+    // allowlist the compiler adds with the executables' paths.
+    "(allow process-fork)\n",
+    // dyld opens `/` while starting every process and aborts when it cannot.
+    "(allow file-read-data (literal \"/\"))\n",
+    // The dyld shared cache, which holds the system libraries.
+    "(allow file-read* file-map-executable\n",
+    "  (subpath \"/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld\"))\n",
+    // `/etc`, `/tmp` and `/var` are links into `/private`; following one reads the link itself.
+    "(allow file-read-metadata (literal \"/etc\") (literal \"/tmp\") (literal \"/var\"))\n",
+    // Time zone data, which Node's `Intl` and `Date` read.
+    "(allow file-read* (literal \"/private/etc/localtime\") (subpath \"/private/var/db/timezone\"))\n",
+    // The system ICU data. The CLI uses the system's ICU, and without its data it stops before it
+    // answers (measured on the pinned CLI; ADR 0053 step 5).
+    "(allow file-read* (subpath \"/usr/share/icu\"))\n",
+    // The reviewed names, and the host name: Node's `os` module, which the bridge and the SDK
+    // import, aborts when `uname` fails, and `uname` fails as a whole when `kern.hostname` is
+    // denied (measured on the bundle's Node; ADR 0053 step 5).
+    "(allow sysctl-read\n",
+    sysctl_names!(),
+    "  (sysctl-name \"kern.hostname\"))\n",
+    "(allow process-info* (target same-sandbox))\n",
+    "(allow signal (target same-sandbox))\n",
+    "(allow file-read* file-write-data file-ioctl (literal \"/dev/null\"))\n",
+    "(allow file-read* (literal \"/dev/random\") (literal \"/dev/urandom\"))\n",
+);

@@ -2,7 +2,9 @@
 //! for real against a loopback TLS stand-in for the upstream (no real account,
 //! no real Anthropic traffic; dummy credential only).
 //!
-//! Needs bubblewrap with user namespaces and the pinned bundle:
+//! Needs the pinned bundle, and on Linux bubblewrap with user namespaces. On macOS the same
+//! cases run through the product Seatbelt profile and the launcher (ADR 0053 step 5); the
+//! bubblewrap-only cases and the Linux CLI's G0 stage B are left out there:
 //!
 //! ```text
 //! nix build .#claude-agent-sdk-bridge --out-link $TMPDIR/bridge
@@ -10,7 +12,7 @@
 //!     --test claude_agent_sdk_bridge --run-ignored only --no-capture
 //! ```
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
@@ -21,26 +23,27 @@ mod tree;
 
 use std::{
     collections::BTreeSet,
-    future::Future,
-    io,
     path::{Path, PathBuf},
-    pin::Pin,
-    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{future::Future, io, pin::Pin, sync::Arc};
 
 use mock::Mock;
 use providers::provider::claude_agent_sdk::{
-    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, LinuxProc,
+    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, HostProc,
     LoopbackUpstream, PROTOCOL_VERSION, ProcId, ProcSource, ProcStat, RetireError, ToolContent,
 };
+use sandbox::SpawnLedger;
+#[cfg(target_os = "linux")]
 use sandbox::{
-    ChildKind, SpawnLedger,
+    ChildKind,
     egress::{Connector, EgressPolicy, EgressRelay},
     inference::InferenceSandbox,
     owned::OwnedChild,
 };
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -70,6 +73,7 @@ fn catalog() -> Vec<CatalogTool> {
     ]
 }
 
+#[cfg(target_os = "linux")]
 fn to_mock(addr: std::net::SocketAddr) -> Connector {
     Arc::new(move |_, _| {
         Box::pin(async move { TcpStream::connect(addr).await })
@@ -220,6 +224,18 @@ async fn assert_all_gone(pids: &[u32]) {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// After the bridge exited by itself: every process of `pids` is gone, except on macOS the
+/// launcher, which holds the group's id until the owner stops the group (ADR 0053 D4).
+async fn assert_exited_but_launcher(session: &BridgeSession, pids: &[u32]) {
+    let launcher = session.host_pid().filter(|_| cfg!(target_os = "macos"));
+    let exited: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| Some(*pid) != launcher)
+        .collect();
+    assert_all_gone(&exited).await;
 }
 
 async fn assert_ledger_clean(ledger: &SpawnLedger) {
@@ -469,13 +485,14 @@ async fn an_mcp_timeout_kills_the_cli_before_any_followup_inference() {
     assert_eq!(code, "mcp_tool_timeout", "{frames:#?}");
     // The bridge exits right after reporting.
     drain_to_eof(&mut rig.session).await;
-    assert_all_gone(&pids).await;
+    assert_exited_but_launcher(&rig.session, &pids).await;
     assert_eq!(
         rig.mock.requests().len(),
         1,
         "no inference after the timeout"
     );
     rig.session.kill().await.unwrap();
+    assert_all_gone(&pids).await;
     assert_ledger_clean(&rig.ledger).await;
 }
 
@@ -535,13 +552,13 @@ struct ReusedRoot {
 
 impl ProcSource for ReusedRoot {
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        LinuxProc.ns_pids(pid)
+        HostProc.ns_pids(pid)
     }
 
     fn pids(&self) -> Result<Vec<u32>, String> {
         let mut listings = self.listings.lock().unwrap();
         *listings += 1;
-        let mut pids = LinuxProc.pids()?;
+        let mut pids = HostProc.pids()?;
         if *listings >= 2 && !pids.contains(&self.root.pid) {
             pids.push(self.root.pid);
         }
@@ -558,7 +575,7 @@ impl ProcSource for ReusedRoot {
                 start: self.root.start + 1,
             }));
         }
-        LinuxProc.stat(pid)
+        HostProc.stat(pid)
     }
 }
 
@@ -569,11 +586,11 @@ struct Lingering {
 
 impl ProcSource for Lingering {
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        LinuxProc.ns_pids(pid)
+        HostProc.ns_pids(pid)
     }
 
     fn pids(&self) -> Result<Vec<u32>, String> {
-        let mut pids = LinuxProc.pids()?;
+        let mut pids = HostProc.pids()?;
         if !pids.contains(&self.stuck.pid) {
             pids.push(self.stuck.pid);
         }
@@ -590,7 +607,7 @@ impl ProcSource for Lingering {
                 start: self.stuck.start,
             }));
         }
-        LinuxProc.stat(pid)
+        HostProc.stat(pid)
     }
 }
 
@@ -640,11 +657,17 @@ async fn retiring_a_session_with_a_held_call_confirms_the_whole_tree_and_answers
 
     let retired = rig.session.retire().await.unwrap();
 
+    #[cfg(target_os = "linux")]
     assert!(
         retired
             .namespace_init
             .is_some_and(|init| before.contains(&init.pid)),
         "the init of the session's PID namespace was pinned and ended: {retired:?}"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        retired.namespace_init.is_none(),
+        "macOS has no PID namespace; the launcher's group is the evidence: {retired:?}"
     );
     for pid in &before {
         assert!(
@@ -719,7 +742,7 @@ async fn a_process_that_keeps_running_is_not_a_confirmation_and_can_be_looked_at
     let mut rig = rig().await;
     let before = hold_a_call(&mut rig).await;
     let root = rig.session.host_pid().unwrap();
-    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let start = HostProc.stat(root).unwrap().unwrap().start;
     let lingering = Lingering {
         stuck: ProcId { pid: root, start },
     };
@@ -753,7 +776,7 @@ async fn a_reused_pid_is_not_a_survivor_and_the_old_side_stays_silent() {
     let mut rig = rig().await;
     let before = hold_a_call(&mut rig).await;
     let root = rig.session.host_pid().unwrap();
-    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let start = HostProc.stat(root).unwrap().unwrap().start;
     let source = ReusedRoot {
         root: ProcId { pid: root, start },
         listings: std::sync::Mutex::new(0),
@@ -781,7 +804,7 @@ struct Gate {
 
 impl ProcSource for Gate {
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        LinuxProc.ns_pids(pid)
+        HostProc.ns_pids(pid)
     }
 
     fn pids(&self) -> Result<Vec<u32>, String> {
@@ -797,7 +820,7 @@ impl ProcSource for Gate {
     }
 
     fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
-        LinuxProc.stat(pid)
+        HostProc.stat(pid)
     }
 }
 
@@ -806,7 +829,7 @@ impl ProcSource for Gate {
 fn running_of(ids: &[ProcId]) -> Vec<ProcId> {
     ids.iter()
         .copied()
-        .filter(|id| match LinuxProc.stat(id.pid) {
+        .filter(|id| match HostProc.stat(id.pid) {
             Ok(Some(stat)) => stat.start == id.start && !matches!(stat.state, 'Z' | 'X' | 'x'),
             Ok(None) => false,
             Err(error) => panic!("{id} cannot be observed: {error}"),
@@ -823,7 +846,7 @@ async fn an_owner_that_fails_during_a_retirement_leaves_no_survivor_and_no_furth
         .iter()
         .map(|pid| ProcId {
             pid: *pid,
-            start: LinuxProc.stat(*pid).unwrap().unwrap().start,
+            start: HostProc.stat(*pid).unwrap().unwrap().start,
         })
         .collect();
     let Rig {
@@ -966,18 +989,26 @@ async fn session_cost_is_measured() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_effective_catalog_is_one_evorch_server_with_no_builtin_tool() {
     let mut rig = rig().await;
-    assert_eq!(
-        rig.session.identity().isolation.interfaces,
-        vec!["lo".to_owned()]
-    );
-    assert!(
-        rig.session
-            .identity()
-            .isolation
-            .direct
-            .values()
-            .all(|outcome| outcome == "ENETUNREACH")
-    );
+    let isolation = &rig.session.identity().isolation;
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(isolation.interfaces, vec!["lo".to_owned()]);
+        assert!(
+            isolation
+                .direct
+                .values()
+                .all(|outcome| outcome == "ENETUNREACH")
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let outcome = |name: &str| isolation.direct.get(name).map(String::as_str);
+        for name in ["ipv4", "ipv6", "canary", "unix"] {
+            assert_eq!(outcome(name), Some("EPERM"), "{name}: {isolation:?}");
+        }
+        assert_eq!(outcome("proxy"), Some("CONNECTED"), "{isolation:?}");
+        assert_eq!(outcome("security"), Some("standin"), "{isolation:?}");
+    }
     let servers = &rig.session.ready().mcp_servers;
     assert_eq!(servers.len(), 1, "{servers:?}");
     assert_eq!(
@@ -1048,6 +1079,7 @@ async fn a_new_session_cannot_opt_out_of_a_saved_snapshot() {
     assert_ledger_clean(&ledger).await;
 }
 
+#[cfg(target_os = "linux")]
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_bubblewrap_refuses_to_start_and_spawns_nothing() {
@@ -1102,6 +1134,7 @@ async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream(
     );
 }
 
+#[cfg(target_os = "linux")]
 const PROBE: &str = r#"
 const fs = require("node:fs");
 const net = require("node:net");
@@ -1139,6 +1172,7 @@ const viaRelay = (target, payload) => new Promise((resolve) => {
 })();
 "#;
 
+#[cfg(target_os = "linux")]
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_child_reaches_only_the_allowed_destination_and_sees_no_host_state() {
@@ -1327,6 +1361,7 @@ process.stdin.on("end", () => process.exit(0));
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
+    mock::copy_standin(&mut manifest, dir);
     manifest["ro_paths"]
         .as_array_mut()
         .unwrap()
@@ -1432,6 +1467,8 @@ async fn the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assume
     }
 }
 
+// Stage B of G0 runs on Linux only; its helpers are unused elsewhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod continuation {
     use super::*;
     use mock::{BYTES_PER_TOKEN, Recorded};
@@ -1660,9 +1697,11 @@ mod continuation {
     fn cli_image_source(block: &Value) -> bool {
         block["type"] == "text"
             && block["text"].as_str().is_some_and(|t| {
-                (t.starts_with("[Image: source: /tmp/claude-") && t.contains("/images/")
-                    || t.starts_with("[Image: source: /session/config/projects/")
-                        && t.contains("/tool-results/mcp-evorch-blob-"))
+                // The CLI's temporary directory (`/tmp` on Linux, the launch's real one on
+                // macOS) and the config directory (`/session/config` or its real path).
+                t.starts_with("[Image: source: /")
+                    && (t.contains("/claude-") && t.contains("/images/")
+                        || t.contains("/projects/") && t.contains("/tool-results/mcp-evorch-blob-"))
                     && t.ends_with(".png]")
                     && !t.contains("G0 ")
                     && !t.contains(ARTIFACT)
@@ -1862,6 +1901,7 @@ mod continuation {
                 serde_json::from_slice(&fs::read(root.join("bundle.json")).unwrap()).unwrap();
             let cli = bin.join("claude");
             fs::copy(real.cli(), &cli).unwrap();
+            mock::copy_standin(&mut manifest, &bin);
             manifest["entry"] = json!(entry);
             manifest["cli"] = json!(cli);
             manifest["ro_paths"]
@@ -1888,12 +1928,22 @@ mod continuation {
             mut options: Value,
         ) -> Result<(BridgeSession, SpawnLedger), BridgeError> {
             options["entry"] = json!(self.entry);
+            let work_dir = self._dir.path().join("relay");
+            if cfg!(target_os = "macos") {
+                // No mount points on macOS: the probe is told the real paths the launch uses.
+                let real = |path: &Path| {
+                    let existing = path.ancestors().find(|dir| dir.exists()).unwrap();
+                    let rest = path.strip_prefix(existing).unwrap();
+                    existing.canonicalize().unwrap().join(rest)
+                };
+                options["config_dir"] = json!(real(config_dir));
+            }
             fs::write(self.bin.join("probe.json"), options.to_string()).unwrap();
             fs::write(&self.ca, &mock.ca_pem).unwrap();
             let ledger = SpawnLedger::new();
             let mut config = BridgeConfig::offline(
                 BridgeBundle::open(&self.bin).unwrap(),
-                self._dir.path().join("relay"),
+                work_dir,
                 "claude-sonnet-4-6".into(),
                 SYSTEM.into(),
                 tools
@@ -2373,6 +2423,8 @@ mod continuation {
         messages
     }
 
+    // Stage B writes transcript rows for the Linux CLI's exact bytes and its `/work` project.
+    #[cfg(target_os = "linux")]
     #[ignore = "Offline G0 experiment: bwrap and pinned EVORCH_CLAUDE_AGENT_SDK_BUNDLE required"]
     #[tokio::test(flavor = "multi_thread")]
     async fn g0_synthetic_restarts() {

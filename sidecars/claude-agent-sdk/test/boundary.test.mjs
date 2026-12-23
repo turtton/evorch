@@ -112,11 +112,15 @@ test("security that does not resolve to the stand-in fails the check", async () 
   assert.equal(linked.direct.security, "standin");
 });
 
-test("the CLI's PATH is the stand-in's directory alone, and both launches are checked against it", () => {
-  assert.deepEqual(boundaryEnv(BOUNDARY), { PATH: STANDIN_DIR });
-  assert.deepEqual(boundaryEnv(null), {});
-  assert.equal(launchEnvHolds(BOUNDARY, { PATH: STANDIN_DIR }), true);
-  assert.equal(launchEnvHolds(BOUNDARY, { PATH: `/usr/bin:${STANDIN_DIR}` }), false);
+test("the CLI's PATH is the stand-in's directory alone, its temporary directory the launch's, and both launches are checked against it", () => {
+  const tmp = "/private/var/run/c/t";
+  assert.deepEqual(boundaryEnv(BOUNDARY, tmp), { PATH: STANDIN_DIR, CLAUDE_CODE_TMPDIR: tmp });
+  assert.deepEqual(boundaryEnv(null, tmp), {});
+  const held = { PATH: STANDIN_DIR, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp };
+  assert.equal(launchEnvHolds(BOUNDARY, held), true);
+  assert.equal(launchEnvHolds(BOUNDARY, { ...held, PATH: `/usr/bin:${STANDIN_DIR}` }), false);
+  assert.equal(launchEnvHolds(BOUNDARY, { ...held, CLAUDE_CODE_TMPDIR: "/tmp" }), false);
+  assert.equal(launchEnvHolds(BOUNDARY, { PATH: STANDIN_DIR, TMPDIR: tmp }), false);
   assert.equal(launchEnvHolds(BOUNDARY, {}), false);
   assert.equal(launchEnvHolds(null, {}), true);
 });
@@ -133,6 +137,6 @@ test("PATH lookup takes the first executable of the name in absolute directories
 // effective environment before the CLI is executed.
 test("both CLI launches of the bridge build and check the boundary's environment", () => {
   const source = readFileSync(new URL("../bridge.mjs", import.meta.url), "utf8");
-  assert.equal(source.match(/\.\.\.boundaryEnv\(boundary\),/g)?.length, 2);
+  assert.equal(source.match(/\.\.\.boundaryEnv\(boundary, (login|start)\.tmp_dir\),/g)?.length, 2);
   assert.equal(source.match(/launchEnvHolds\(boundary, (env|spawnEnv)\)/g)?.length, 2);
 });

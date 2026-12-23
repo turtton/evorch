@@ -11,7 +11,8 @@
 //! - `$XDG_RUNTIME_DIR` is taken only when it is UTF-8, absolute, at most 48 bytes, a private
 //!   directory of this user, and all of the above holds. Otherwise it is not used.
 //! - `/tmp` is taken when it belongs to this user or root and, if others can write in it, is
-//!   sticky.
+//!   sticky. On macOS `/tmp` is a link, which the no-follow open refuses, so the shared base is
+//!   its literal target `/private/tmp`, judged by the same rules.
 //! - When neither is fit the sign-in does not start. There is no other place.
 //!
 //! The area is made with `mkdirat` from the judged base's descriptor (mode 0700, a name of the
@@ -58,14 +59,21 @@ pub(super) fn candidates(runtime_dir: Option<OsString>) -> Vec<Base> {
         });
     }
     found.push(Base {
-        path: PathBuf::from("/tmp"),
+        path: PathBuf::from(SHARED_BASE),
         private: false,
     });
     found
 }
 
+/// The shared base: `/tmp`, or on macOS its literal target, since `/tmp` is a link there.
+pub(super) const SHARED_BASE: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 /// Whether a base, with the directories above it, can hold the area. Decided on metadata alone.
-fn fit(base: &ChildMeta, ancestors: &[ChildMeta], uid: u32, private: bool) -> bool {
+pub(super) fn fit(base: &ChildMeta, ancestors: &[ChildMeta], uid: u32, private: bool) -> bool {
     let trusted =
         |meta: &ChildMeta| meta.kind == ChildKind::Directory && (meta.uid == uid || meta.uid == 0);
     let replaceable = |meta: &ChildMeta| meta.mode & 0o022 != 0 && meta.mode & 0o1000 == 0;
@@ -276,7 +284,7 @@ mod tests {
     fn a_runtime_dir_that_is_not_a_short_absolute_utf8_path_is_not_a_candidate() {
         use std::os::unix::ffi::OsStringExt;
         let tmp = Base {
-            path: PathBuf::from("/tmp"),
+            path: PathBuf::from(SHARED_BASE),
             private: false,
         };
         let usable = candidates(Some(OsString::from("/run/user/1000")));
@@ -498,5 +506,24 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&in_tmp).unwrap();
+    }
+
+    // Given: a macOS host with no usable $XDG_RUNTIME_DIR, where /tmp is a link
+    // When: an area is made from the candidates of that environment
+    // Then: it is made below the literal /private/tmp, private to this user, and removed on drop
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn with_no_runtime_dir_a_mac_makes_the_area_below_private_tmp() {
+        let area = RelayArea::make_in(&candidates(None), uid()).unwrap();
+        let path = area.socket("p.sock").parent().unwrap().to_path_buf();
+        let meta = std::fs::metadata(&path).unwrap();
+
+        assert!(path.starts_with("/private/tmp"), "{}", path.display());
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
+            0o700
+        );
+        drop(area);
+        assert!(!path.exists());
     }
 }

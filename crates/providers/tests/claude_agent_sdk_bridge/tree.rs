@@ -1,4 +1,5 @@
-//! Process-tree inspection through /proc, for counting and cleanup checks.
+//! Process-tree inspection, for counting and cleanup checks: through /proc on Linux and through
+//! `ps` on macOS, which has no /proc.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,12 +12,14 @@ pub struct Proc {
     pub pss_kib: Option<u64>,
 }
 
+#[cfg(target_os = "linux")]
 fn field_kib(text: &str, key: &str) -> Option<u64> {
     text.lines()
         .find_map(|line| line.strip_prefix(key))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
+#[cfg(target_os = "linux")]
 fn all() -> BTreeMap<u32, Proc> {
     let mut procs = BTreeMap::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -58,6 +61,52 @@ fn all() -> BTreeMap<u32, Proc> {
     procs
 }
 
+/// Every process `ps` lists, with its parent, state, resident size and command name.
+#[cfg(target_os = "macos")]
+fn listed() -> Vec<(Proc, String)> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,stat=,rss=,comm="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let state = fields.next()?.to_owned();
+            let rss_kib = fields.next()?.parse().ok()?;
+            let command = fields.collect::<Vec<_>>().join(" ");
+            let comm = command.rsplit('/').next().unwrap_or_default().to_owned();
+            Some((
+                Proc {
+                    pid,
+                    ppid,
+                    comm,
+                    rss_kib,
+                    pss_kib: None,
+                },
+                state,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all() -> BTreeMap<u32, Proc> {
+    listed()
+        .into_iter()
+        .map(|(proc, _)| (proc.pid, proc))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn alive(pid: u32) -> bool {
+    listed()
+        .iter()
+        .any(|(proc, state)| proc.pid == pid && !state.starts_with('Z'))
+}
+
 /// `root` and every descendant of it.
 pub fn tree(root: u32) -> Vec<Proc> {
     let procs = all();
@@ -79,6 +128,7 @@ pub fn tree(root: u32) -> Vec<Proc> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 pub fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         // A zombie awaiting reap is not running.

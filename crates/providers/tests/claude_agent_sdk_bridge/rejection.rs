@@ -314,13 +314,14 @@ async fn a_mixed_batch_stops_the_session_with_no_further_request() {
     };
     assert_eq!(code, "rejection_gate", "{frames:#?}");
     drain_to_eof(&mut rig.session).await;
-    assert_all_gone(&pids).await;
+    assert_exited_but_launcher(&rig.session, &pids).await;
     assert_eq!(
         rig.mock.requests().len(),
         2,
         "no inference after a mixed batch"
     );
     rig.session.kill().await.unwrap();
+    assert_all_gone(&pids).await;
     assert_ledger_clean(&rig.ledger).await;
 }
 

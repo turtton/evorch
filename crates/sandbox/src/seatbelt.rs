@@ -4,6 +4,8 @@
 //! size rules are tested on Linux as well. The launch path, [`SeatbeltSandbox`],
 //! exists on macOS only, where [`crate::platform::detect`] returns it.
 
+#[cfg(target_os = "macos")]
+mod agent_sdk;
 mod base;
 #[cfg(target_os = "macos")]
 mod home;
@@ -16,7 +18,9 @@ mod minimal;
 mod profile;
 
 #[cfg(target_os = "macos")]
+pub use agent_sdk::AgentSdkSandbox;
+#[cfg(target_os = "macos")]
 pub use launch::{SANDBOX_EXEC, SeatbeltSandbox};
 #[cfg(target_os = "macos")]
 pub use minimal::MinimalSandbox;
-pub use profile::{SeatbeltProfile, system_arg_max};
+pub use profile::{AgentSdkBoundary, SeatbeltProfile, system_arg_max};
