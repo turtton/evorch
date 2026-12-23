@@ -1,6 +1,9 @@
 //! The picture of a `read` call in its card: which calls get one, and what the card draws while
 //! the file is read, once it is, and when it cannot be.
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_protocol::views::ToolCallView;
@@ -28,10 +31,14 @@ fn detail(path: &std::path::Path, media_type: &str) -> String {
 }
 
 fn write_picture(path: &std::path::Path) {
-    image::RgbImage::from_fn(320, 200, |x, y| {
+    write_picture_sized(path, 320, 200);
+}
+
+fn write_picture_sized(path: &std::path::Path, width: u32, height: u32) {
+    image::RgbImage::from_fn(width, height, |x, y| {
         image::Rgb([
-            (x * 255 / 319) as u8,
-            (y * 255 / 199) as u8,
+            (x * 255 / (width - 1)) as u8,
+            (y * 255 / (height - 1)) as u8,
             if (x / 40 + y / 25) % 2 == 0 { 220 } else { 80 },
         ])
     })
@@ -97,16 +104,29 @@ type Loads = Rc<RefCell<Option<Box<dyn Fn() -> usize>>>>;
 struct Rig {
     harness: Harness<'static, ()>,
     loads: Loads,
+    draw_card: Rc<Cell<bool>>,
+    transcript: Rc<Cell<egui::Id>>,
+    discard_once: Rc<Cell<bool>>,
 }
 
 impl Rig {
     /// `tool` drawn `above` points below the top of a small view.
     fn new(tool: ToolCallView, above: f32) -> Self {
+        Self::with_size(tool, above, egui::vec2(400.0, 300.0))
+    }
+
+    fn with_size(tool: ToolCallView, above: f32, size: egui::Vec2) -> Self {
         let loads: Loads = Rc::default();
         let installed = loads.clone();
+        let draw_card = Rc::new(Cell::new(true));
+        let show_card = draw_card.clone();
+        let transcript = Rc::new(Cell::new(egui::Id::unique("read-image-test-transcript")));
+        let draw_transcript = transcript.clone();
+        let discard_once = Rc::new(Cell::new(false));
+        let draw_discard_once = discard_once.clone();
         let harness = Harness::builder()
             .allow_missing_glyphs()
-            .with_size(egui::vec2(400.0, 300.0))
+            .with_size(size)
             .build_ui(move |ui| {
                 if installed.borrow().is_none() {
                     *installed.borrow_mut() =
@@ -114,10 +134,22 @@ impl Rig {
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(above);
-                    show(ui, &tool);
+                    if show_card.get() {
+                        show(ui, &tool, draw_transcript.get());
+                    }
                 });
+                show_enlarged(ui.ctx(), draw_transcript.get());
+                if draw_discard_once.replace(false) {
+                    ui.ctx().request_discard("test repeated transcript pass");
+                }
             });
-        Self { harness, loads }
+        Self {
+            harness,
+            loads,
+            draw_card,
+            transcript,
+            discard_once,
+        }
     }
 
     /// Blocks on the loader's completion signal; how many loads it had started.
@@ -160,10 +192,11 @@ fn save_screenshot(rig: &mut Rig, name: &str) {
 fn a_read_image_in_view_is_loaded_and_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("picture.png");
-    write_picture(&path);
-    let mut rig = Rig::new(
+    write_picture_sized(&path, 1024, 640);
+    let mut rig = Rig::with_size(
         call("read", "succeeded", Some(&detail(&path, "image/png"))),
         0.0,
+        egui::vec2(1280.0, 800.0),
     );
     rig.harness.step();
     assert_eq!(rig.loaded(), 1);
@@ -174,19 +207,21 @@ fn a_read_image_in_view_is_loaded_and_drawn() {
 }
 
 #[test]
-fn clicking_a_read_image_opens_an_enlarged_view_that_escape_closes() {
+fn clicking_a_read_image_opens_a_modal_that_each_close_path_dismisses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("picture.png");
-    write_picture(&path);
-    let mut rig = Rig::new(
+    write_picture_sized(&path, 1024, 640);
+    let mut rig = Rig::with_size(
         call("read", "succeeded", Some(&detail(&path, "image/png"))),
         0.0,
+        egui::vec2(1280.0, 800.0),
     );
     rig.harness.step();
     assert_eq!(rig.loaded(), 1);
     rig.harness.run();
 
     rig.harness.get_by_label("Read image preview").click();
+    rig.discard_once.set(true);
     rig.harness.run();
     assert!(rig.harness.query_by_label("Close enlarged image").is_some());
     save_screenshot(&mut rig, "read-image-enlarged");
@@ -215,6 +250,51 @@ fn clicking_a_read_image_opens_an_enlarged_view_that_escape_closes() {
     rig.harness.run();
     assert!(rig.harness.query_by_label("Close enlarged image").is_some());
     rig.harness.key_press(egui::Key::Escape);
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_none());
+}
+
+#[test]
+fn enlarged_modal_stays_open_when_the_read_card_is_not_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_picture(&path);
+    let mut rig = Rig::new(
+        call("read", "succeeded", Some(&detail(&path, "image/png"))),
+        0.0,
+    );
+    rig.harness.step();
+    assert_eq!(rig.loaded(), 1);
+    rig.harness.run();
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+
+    rig.draw_card.set(false);
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Read image preview").is_none());
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+}
+
+#[test]
+fn enlarged_modal_is_not_shown_in_a_different_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picture.png");
+    write_picture(&path);
+    let mut rig = Rig::new(
+        call("read", "succeeded", Some(&detail(&path, "image/png"))),
+        0.0,
+    );
+    rig.harness.step();
+    assert_eq!(rig.loaded(), 1);
+    rig.harness.run();
+
+    rig.harness.get_by_label("Read image preview").click();
+    rig.harness.run();
+    assert!(rig.harness.query_by_label("Close enlarged image").is_some());
+
+    rig.transcript.set(egui::Id::unique("another-transcript"));
     rig.harness.run();
     assert!(rig.harness.query_by_label("Close enlarged image").is_none());
 }

@@ -23,6 +23,13 @@ const ENLARGED_MARGIN: f32 = 32.0;
 /// The place held for the image until it is first in view and loaded.
 const PLACEHOLDER_HEIGHT: f32 = 24.0;
 
+#[derive(Clone)]
+struct EnlargedImage {
+    transcript: Id,
+    uri: String,
+    last_pass: Option<u64>,
+}
+
 fn enlarged_image_id() -> Id {
     Id::unique("read-image-enlarged")
 }
@@ -31,15 +38,22 @@ fn enlarged_modal_id() -> Id {
     Id::unique("read-image-enlarged-modal")
 }
 
-fn show_enlarged(ctx: &egui::Context) {
-    let Some(uri) = ctx.data(|data| data.get_temp::<String>(enlarged_image_id())) else {
+/// Draw outside the virtualized rows so an open image survives scrolling its card away.
+/// The owner check keeps the temporary image URI from appearing in another transcript.
+pub(super) fn show_enlarged(ctx: &egui::Context, transcript: Id) {
+    let Some(mut image) = ctx.data(|data| data.get_temp::<EnlargedImage>(enlarged_image_id()))
+    else {
         return;
     };
-    let frame = ctx.cumulative_frame_nr();
-    if ctx.data(|data| data.get_temp::<u64>(enlarged_modal_id())) == Some(frame) {
+    if image.transcript != transcript {
         return;
     }
-    ctx.data_mut(|data| data.insert_temp(enlarged_modal_id(), frame));
+    let pass = ctx.cumulative_pass_nr();
+    if image.last_pass == Some(pass) {
+        return;
+    }
+    image.last_pass = Some(pass);
+    ctx.data_mut(|data| data.insert_temp(enlarged_image_id(), image.clone()));
 
     // Keep enough room for the modal frame, its close row, and a margin from the window edge.
     let available =
@@ -59,13 +73,13 @@ fn show_enlarged(ctx: &egui::Context) {
             });
             ui.add_space(SP_2);
             let size = (available - vec2(0.0, ROW_DENSE + SP_2)).max(Vec2::ZERO);
-            let image = egui::Image::new(uri.as_str())
-                .maintain_aspect_ratio(true)
+            let image_widget = egui::Image::new(image.uri.as_str())
+                .fit_to_original_size(1.0)
                 .max_size(size)
                 .alt_text("Enlarged read image");
-            match image.load_for_size(ctx, size) {
+            match image_widget.load_for_size(ctx, size) {
                 Ok(egui::load::TexturePoll::Ready { .. }) => {
-                    ui.add(image);
+                    ui.add(image_widget);
                 }
                 Ok(egui::load::TexturePoll::Pending { .. }) => {
                     ui.label(muted("Loading image…").size(FONT_SMALL));
@@ -74,7 +88,7 @@ fn show_enlarged(ctx: &egui::Context) {
             }
         });
     if close || modal.should_close() {
-        ctx.data_mut(|data| data.remove::<String>(enlarged_image_id()));
+        ctx.data_mut(|data| data.remove::<EnlargedImage>(enlarged_image_id()));
     }
 }
 
@@ -100,8 +114,7 @@ pub fn image_path(tool: &ToolCallView) -> Option<PathBuf> {
 
 /// Draws the picture of `tool` if it is a `read` that returned an image and the file can be
 /// shown; anything else draws nothing.
-pub(super) fn show(ui: &mut Ui, tool: &ToolCallView) {
-    show_enlarged(ui.ctx());
+pub(super) fn show(ui: &mut Ui, tool: &ToolCallView, transcript: Id) {
     let Some(path) = image_path(tool) else {
         return;
     };
@@ -137,7 +150,16 @@ pub(super) fn show(ui: &mut Ui, tool: &ToolCallView) {
                 .add(image.alt_text("Read image preview"))
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
-                ctx.data_mut(|data| data.insert_temp(enlarged_image_id(), uri));
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        enlarged_image_id(),
+                        EnlargedImage {
+                            transcript,
+                            uri,
+                            last_pass: None,
+                        },
+                    )
+                });
                 ctx.request_repaint();
             }
         }
