@@ -383,12 +383,8 @@ fn metric_parts(label: &str) -> (&'static str, &str, &'static str) {
         (icons::CURRENCY_DOLLAR, value, "Cost")
     } else if let Some(value) = rest.strip_prefix("cache ") {
         (icons::DATABASE, value, "Prompt cache retention")
-    } else if rest.starts_with("Effective ") {
-        // The three request-timing metrics keep their names on screen: their icons do not
-        // tell them apart (both rates use the same one).
-        (icons::LIGHTNING, rest, "Effective request throughput")
-    } else if rest.starts_with("Generation ") {
-        (icons::LIGHTNING, rest, "Estimated generation throughput")
+    } else if rest.starts_with("TPS ") {
+        (icons::LIGHTNING, rest, "Tokens per second")
     } else if rest.starts_with("TTFT ") {
         (icons::TIMER, rest, "Time to first token")
     } else if let Some(value) = rest.strip_prefix("ctx ") {
@@ -407,8 +403,6 @@ fn metric_parts(label: &str) -> (&'static str, &str, &'static str) {
     let hint = match (average, hint) {
         (true, "Prompt cache retention") => "Average prompt cache retention",
         (true, "Time to first token") => "Average time to first token",
-        (true, "Effective request throughput") => "Average effective request throughput",
-        (true, "Estimated generation throughput") => "Average estimated generation throughput",
         (_, hint) => hint,
     };
     (icon, value, hint)
@@ -715,57 +709,21 @@ mod tests {
             (icons::LIGHTNING, "— tok/s", "Effective request throughput")
         );
         assert_eq!(
-            metric_parts("Effective 33.3 tok/s (avg 50.0 tok/s)"),
-            (
-                icons::LIGHTNING,
-                "Effective 33.3 tok/s (avg 50.0 tok/s)",
-                "Effective request throughput"
-            )
-        );
-        assert_eq!(
-            metric_parts("Generation ~45.0 tok/s (avg ~75.0 tok/s)"),
-            (
-                icons::LIGHTNING,
-                "Generation ~45.0 tok/s (avg ~75.0 tok/s)",
-                "Estimated generation throughput"
-            )
-        );
-        assert_eq!(
-            metric_parts("Effective avg 50.0 tok/s"),
-            (
-                icons::LIGHTNING,
-                "Effective avg 50.0 tok/s",
-                "Effective request throughput"
-            )
-        );
-        assert_eq!(
-            metric_parts("Generation avg ~75.0 tok/s"),
-            (
-                icons::LIGHTNING,
-                "Generation avg ~75.0 tok/s",
-                "Estimated generation throughput"
-            )
+            metric_parts("TPS avg ~75.0 tok/s"),
+            (icons::LIGHTNING, "TPS avg ~75.0 tok/s", "Tokens per second")
         );
         assert_eq!(metric_parts("wall 12s"), (icons::CLOCK, "12s", "Wall time"));
     }
 
-    // Given: the two rate labels and the TTFT label of a card / When: each is drawn
-    // Then: the three are distinguishable by their visible text, not only by their icon or
-    //       accessible name
     #[test]
-    fn the_three_metrics_stay_distinguishable_in_the_drawn_text() {
+    fn tps_and_ttft_stay_distinguishable_in_the_drawn_text() {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
-            super::metric_detailed(ui, "Effective avg 50.0 tok/s", "effective", false);
-            super::metric_detailed(ui, "Generation avg ~75.0 tok/s", "generation", false);
+            super::metric_detailed(ui, "TPS avg ~75.0 tok/s", "both rates", false);
             super::metric_detailed(ui, "TTFT avg 1.2s", "ttft", false);
         });
         harness.run();
-        for label in [
-            "Effective avg 50.0 tok/s",
-            "Generation avg ~75.0 tok/s",
-            "TTFT avg 1.2s",
-        ] {
+        for label in ["TPS avg ~75.0 tok/s", "TTFT avg 1.2s"] {
             harness.get_by_label(label);
         }
     }

@@ -45,8 +45,8 @@ pub(crate) fn cache_notice(notice: &CacheMissNoticeView) -> (String, String) {
 
 pub(crate) const CACHE_HINT: &str =
     "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";
-pub(crate) const RATE_HINT: &str = "Effective: reported output / total API time, including the initial wait. Output tokens may include reasoning produced before that first output. Average: total output / total API time.";
-pub(crate) const GENERATION_HINT: &str = "Generation (estimated, ~): (output - 1) / time from the first streamed output to completion, including reasoning and the final wait. Average: sums over measurable streams only. Not available for old history, single-output bursts, non-streaming requests or unobserved reasoning.";
+pub(crate) const EFFECTIVE_TPS_HINT: &str = "Effective: output tokens ÷ total request time";
+pub(crate) const GENERATION_TPS_HINT: &str = "Generation: output speed after first token";
 pub(crate) const TTFT_HINT: &str = "TTFT: time to the first observed reasoning, text or tool-call output (unlike the usage analysis' TTFT, which counts only visible output). Average: mean of the requests that observed one.";
 
 /// The cache hit rate of the latest request, `cache 80.0%`: `cache —` when no request
@@ -104,6 +104,21 @@ pub(crate) fn rate_value(tenths: Option<u64>) -> String {
 /// An estimated rate's numeric part, marked with `~`; a missing one stays a bare dash.
 pub(crate) fn generation_rate_value(tenths: Option<u64>) -> String {
     tenths.map_or_else(|| "—".into(), |n| format!("~{}.{}", n / 10, n % 10))
+}
+
+/// One display value: prefer Generation; use unmarked Effective only as fallback.
+pub(crate) fn tps_value(generation: Option<u64>, effective: Option<u64>) -> Option<String> {
+    if generation.is_some() {
+        Some(generation_rate_value(generation))
+    } else if effective.is_some() {
+        Some(rate_value(effective))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn tps_tooltip(generation: &str, effective: &str) -> String {
+    format!("{GENERATION_TPS_HINT}\n{generation}\n{EFFECTIVE_TPS_HINT}\n{effective}")
 }
 
 pub(crate) fn ttft_text(ms: Option<u64>) -> String {
@@ -224,6 +239,13 @@ mod tests {
         assert!(hint.ends_with("1,200,000 / 1,500,000"), "{hint}");
         assert!(cache_hint(Some(&usage(0, 0))).ends_with(": —"));
         assert!(cache_hint(None).ends_with(": —"));
+    }
+
+    #[test]
+    fn tps_prefers_generation_then_falls_back_to_effective_and_omits_missing_rates() {
+        assert_eq!(tps_value(Some(456), Some(333)).as_deref(), Some("~45.6"));
+        assert_eq!(tps_value(None, Some(333)).as_deref(), Some("33.3"));
+        assert_eq!(tps_value(None, None), None);
     }
 
     #[test]
