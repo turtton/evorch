@@ -380,6 +380,19 @@ import, aborts when `uname` fails, and Seatbelt fails `uname` as a whole when th
 (measured in step 5). On Linux the UTS namespace hides the host name; on macOS the child can read
 it. Noted as a gap.
 
+*Measured in step 5b* (the macOS CI job's "Seatbelt denials of the SDK child" step, which groups
+what Seatbelt denied to the bundle's `node` and CLI during the SDK suites, with every session,
+turn and sign-in of those suites succeeding). No Mach service is added. Denied, and not needed:
+for the CLI `com.apple.FSEvents` (its file watcher), `com.apple.SecurityServer` and
+`com.apple.securityd.xpc` (the Security subsystem, never added), `com.apple.logd` and
+`com.apple.system.notification_center`; for both `com.apple.system.opendirectoryd.libinfo` (the
+user lookup, which falls back after the denied read of `/private/etc/passwd`). `trustd` is never
+asked for, so it is not added either. The other denials are reads outside the closure
+(`/Library`, the cryptex roots, logging and security preference files, `/dev/dtracehelper`), a
+few `sysctl` names outside the reviewed set, and the self-check's own probes (port 443 on the
+documentation addresses, the canary ports and the Unix probe socket). The step is a measurement,
+not a gate; a later pin's run shows any change.
+
 *Alternatives.* (a) A forwarder in the child on a port the host chose: needs bind and inbound rules
 for every launch and leaves a window in which another process can take the port. (b) All loopback
 for the child: the Web adapter and DevTools become reachable (rejected for the same reason as
@@ -392,7 +405,8 @@ not relied on.
 - `process-exec` is allowed only for three literal paths: the bundle's `node`, the pinned CLI and
   the stand-in. Everything else the CLI tries on macOS (`defaults`, `open`, `osascript`,
   `launchctl`, `git`, `ps`, `/usr/bin/security` and so on) fails, and the product gate shows that
-  each launch mode still works.
+  each launch mode still works. Measured in step 5b (D3, Mach services): the only other exec the
+  pinned CLI tried during the SDK suites is `/bin/sh`, denied, with no launch mode affected.
 - **Retirement evidence on macOS.** ADR 0048 makes several steps wait until a launch's process tree
   is confirmed gone: releasing a resident place, keeping a transcript copy, the sign-in and its
   account check, the re-proof launch, the summary boundaries (including the observed-429 case,
