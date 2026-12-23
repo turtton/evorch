@@ -323,7 +323,7 @@ fn publish(dir: &Path, run_id: &str, ticket: &str, n: u32, record: &StoredRecord
         tracing::warn!(run_id, %error, "the launch record could not be written");
         return Done::Failed;
     }
-    sync_dir(dir, fault, false)
+    sync_dir(dir, fault)
 }
 
 /// Unlink, then sync of the directory. A file that is not there is removed.
@@ -341,19 +341,18 @@ fn unpublish(dir: &Path, run_id: &str) -> Done {
         tracing::warn!(run_id, %error, "the launch record could not be removed");
         return Done::Failed;
     }
-    sync_dir(dir, fault, true)
+    sync_dir(dir, fault)
 }
 
-fn sync_dir(dir: &Path, fault: RecordFault, missing_dir_is_done: bool) -> Done {
+/// Only a successful sync of the directory makes a write or a removal durable. A directory that
+/// cannot be opened (a missing one included) proves nothing, so it is never `Durable`. A file that
+/// is not there counts as removed only after this sync succeeded.
+fn sync_dir(dir: &Path, fault: RecordFault) -> Done {
     if fault == RecordFault::DirSync {
         return Done::Visible;
     }
     match std::fs::File::open(dir) {
         Ok(handle) if handle.sync_all().is_ok() => Done::Durable,
-        // Nothing to unlink in a directory that is not there.
-        Err(error) if missing_dir_is_done && error.kind() == std::io::ErrorKind::NotFound => {
-            Done::Durable
-        }
         _ => Done::Visible,
     }
 }
@@ -596,6 +595,11 @@ fn finish_as(ticket: Ticket, launch: &str, pin: Option<&TreeRecord>) -> Finished
             run_id = %ticket.run_id,
             "the launch record was replaced by a later launch or changed: this launch's final record is not written"
         );
+        if mine {
+            // The file changed under this launch's claim; no later launch holds the run, so the
+            // claim is given up here (a ticket that is done does not release on drop).
+            open(&mut guard).remove(&ticket.run_id);
+        }
         return Finished::Superseded;
     }
     let record = match pin.and_then(stored_tree) {

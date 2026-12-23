@@ -451,17 +451,6 @@ fn a_record_is_judged_by_its_tree_alone() {
     assert_eq!(rig.judged(), Err(StopCause::RecordInvalid), "a link");
 }
 
-// Given: a record in a directory beside a binding of an older build
-// When: it is judged
-// Then: nothing but the record is read: the binding and the holder it names decide nothing
-#[test]
-fn a_binding_alone_is_never_evidence() {
-    let rig = Rig::new("binding-alone");
-    std::fs::write(rig.dir.0.join("binding.json"), br#"{"holder":0}"#).unwrap();
-    assert_eq!(rig.judged(), Err(StopCause::NotRecorded));
-    assert_eq!(rig.names(), ["binding.json"]);
-}
-
 // Given: each cause
 // When: its diagnostic is made
 // Then: the code, the severity, the word and the fixed text, and nothing of the observation
@@ -1299,10 +1288,36 @@ fn a_final_write_that_cannot_read_its_marker_writes_nothing() {
     hooks::fail_read(&rig.run);
     assert_eq!(finish(ticket, Some(&tree())), Finished::Superseded);
     assert_eq!(rig.bytes(), marker);
+    assert_eq!(
+        rig.open_id(),
+        None,
+        "a refused final write gives its claim up"
+    );
 
     let rig = Rig::new("final-other-record");
     let ticket = mark(&rig.dir, &rig.run).unwrap();
     rig.put(b"not json");
     assert_eq!(finish(ticket, Some(&tree())), Finished::Superseded);
     assert_eq!(rig.bytes().as_deref(), Some(&b"not json"[..]));
+    assert_eq!(
+        rig.open_id(),
+        None,
+        "a refused final write gives its claim up"
+    );
+}
+
+// Given: a run directory that is not there
+// When: a launch is marked, and a check of a changed credential is marked
+// Then: both are refused, for nothing proves that the removal of a record in a directory that
+//       cannot be opened is durable; nothing is created and no claim is left
+#[test]
+fn a_run_directory_that_is_missing_refuses_the_launch_and_the_check() {
+    let rig = Rig::new("missing-dir");
+    std::fs::remove_dir(&rig.dir.0).unwrap();
+    assert_eq!(mark(&rig.dir, &rig.run).unwrap_err(), RecordRefused);
+    assert_eq!(rig.open_id(), None);
+    let launched = rig.launched(L, None);
+    assert!(matches!(mark_check(&launched), Err(RecordRefused)));
+    assert_eq!(rig.open_id(), None);
+    assert!(!rig.dir.0.exists());
 }

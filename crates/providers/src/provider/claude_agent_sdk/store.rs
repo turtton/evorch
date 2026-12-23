@@ -3652,6 +3652,11 @@ mod tests {
         let bytes = std::fs::read(dir.0.join(BINDING_FILE)).unwrap();
         let token = dir.read().unwrap().unwrap().token();
         assert_eq!(token, binding.token());
+        // A loadable session record that names no holder (holder 0, as an older build leaves it)
+        // is not evidence of anything: only the launch record is read.
+        assert_eq!(binding.holder, 0);
+        let alone = stop::judge(&dir, "run-1", &crate::provider::claude_agent_sdk::HostProc);
+        assert_eq!(alone.unwrap_err().cause(), stop::StopCause::NotRecorded);
         let ticket = stop::mark(&dir, "run-1").unwrap();
         let _ = stop::judge(&dir, "run-1", &crate::provider::claude_agent_sdk::HostProc);
         stop::finish(ticket, None);

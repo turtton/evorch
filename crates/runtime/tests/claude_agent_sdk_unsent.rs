@@ -952,12 +952,23 @@ async fn committed_unadopted(rig: &Rig) -> (std::path::PathBuf, String, std::pat
     let answered = rig.client.send(&rig.auth, &first).await.unwrap();
     let run_dir = run_copy_dir(RUN).unwrap();
     let old_session = binding(&run_dir)["session_id"].as_str().unwrap().to_owned();
+    let launch_id = |run_dir: &std::path::Path| -> String {
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(run_dir.join("launch.json")).unwrap()).unwrap();
+        record["launch"].as_str().unwrap().to_owned()
+    };
+    let old_launch = launch_id(&run_dir);
     let before = [message(Role::User, "hello"), answered.message];
     let staged = rig
         .client
         .stage_summary_boundary(&after_checkpoint(MODEL), &before, &boundary())
         .await
         .unwrap();
+    assert_ne!(
+        launch_id(&run_dir),
+        old_launch,
+        "the candidate's launch, not the old session's, is the record"
+    );
     let blocker = run_dir.join("binding.json.tmp");
     std::fs::create_dir(&blocker).unwrap();
     assert!(staged.adopt("boundary-1", "ckpt-1").is_err());
