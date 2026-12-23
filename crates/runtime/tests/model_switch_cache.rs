@@ -9,6 +9,8 @@ mod input_selection;
 #[path = "model_switch_cache/model_presets.rs"]
 mod model_presets;
 mod support;
+#[path = "model_switch_cache/unavailable_member.rs"]
+mod unavailable_member;
 use std::sync::Arc;
 
 use config::{Config, LoadOptions};

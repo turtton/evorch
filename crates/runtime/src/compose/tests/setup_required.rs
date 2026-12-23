@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use config::SubscriptionBackend::AgentSdk;
 use routing::factory::SubscriptionClients;
 
+use super::generation_refusal::{observe, switch_to, watch};
+use super::unavailable_member::{
+    BUILD_FAILED, Kind, assert_passed_by, build, not_set_up, warnings,
+};
 use super::*;
 use crate::{ModelPreference, ProviderCapacity, ReviewBasis, RunId};
 
@@ -53,8 +57,8 @@ impl ProviderClient for Sdk {
 
 pub(super) struct Fixture {
     pub(super) model: RoutedModel,
-    ready: Arc<AtomicBool>,
-    sdk: Requests,
+    pub(super) ready: Arc<AtomicBool>,
+    pub(super) sdk: Requests,
     pub(super) plain: Vec<Requests>,
 }
 
@@ -153,7 +157,7 @@ pub(super) fn fixture(
     }
 }
 
-fn stop_rule(profile: &str) -> ProviderCapacity {
+pub(super) fn stop_rule(profile: &str) -> ProviderCapacity {
     let mut config = config::Config::default();
     config.providers.insert(
         profile.into(),
@@ -178,7 +182,7 @@ fn invocation(run: &str) -> AgentInvocationContext {
     }
 }
 
-fn review(run: &str) -> AgentInvocationContext {
+pub(super) fn review(run: &str) -> AgentInvocationContext {
     AgentInvocationContext {
         run_id: run.into(),
         review_basis: Some(ReviewBasis {
@@ -192,7 +196,7 @@ fn review(run: &str) -> AgentInvocationContext {
     }
 }
 
-fn preference(profile: &str) -> Option<ModelPreference> {
+pub(super) fn preference(profile: &str) -> Option<ModelPreference> {
     Some(ModelPreference {
         profile: profile.into(),
         model: None,
@@ -203,7 +207,7 @@ fn preference(profile: &str) -> Option<ModelPreference> {
 }
 
 /// The profile a setup refusal names.
-fn refused(error: &RuntimeError) -> &str {
+pub(super) fn refused(error: &RuntimeError) -> &str {
     let RuntimeError::SetupRequired { profile, .. } = error else {
         panic!("not a setup refusal: {error:?}");
     };
@@ -211,7 +215,7 @@ fn refused(error: &RuntimeError) -> &str {
 }
 
 /// The position in its chain of the member a run was pinned to.
-fn pinned(model: &RoutedModel, run: &str) -> Option<usize> {
+pub(super) fn pinned(model: &RoutedModel, run: &str) -> Option<usize> {
     model
         .route_pins(run)
         .iter()
@@ -221,18 +225,15 @@ fn pinned(model: &RoutedModel, run: &str) -> Option<usize> {
 
 // Given: a new run whose head is not set up, with healthy members behind it
 // When: the run is admitted, and when it is admitted with the head chosen by name
-// Then: both end with the typed refusal naming the profile and nothing is sent anywhere; the same
-//       choice of a member that is set up is admitted although the head is not
+// Then: the new run is admitted (its send passes the head by); the named head is refused with the
+//       typed refusal naming the profile; the same choice of a member that is set up is admitted
+//       although the head is not; nothing is sent anywhere
 #[tokio::test]
-async fn a_new_run_and_a_named_selection_are_refused_and_nothing_moves_on() {
+async fn a_new_run_is_admitted_past_its_unset_head_and_a_named_selection_is_refused() {
     let fixture = fixture(0, false, None);
     let model = &fixture.model;
     model.pin_new_run_backends("new");
-    let error = model
-        .admit(&invocation("new"), Role::Worker)
-        .await
-        .unwrap_err();
-    assert_eq!(refused(&error), "profile-0");
+    model.admit(&invocation("new"), Role::Worker).await.unwrap();
 
     model.pin_new_run_backends("named");
     let named = AgentInvocationContext {
@@ -252,22 +253,147 @@ async fn a_new_run_and_a_named_selection_are_refused_and_nothing_moves_on() {
     assert_eq!(fixture.plain_sent(), 0);
 }
 
-// Given: a head that is not set up and is stopped by its quota rule
-// When: a new run is admitted
-// Then: it is refused at once: the stop does not hold it back for a placement on a free member
+// Given: a role chain [0, 1, 2] in one pool whose quota rule stops the head, and a head that is
+//        not set up, one that stands in for a client that could not be built, and (the control)
+//        a healthy one
+// When: a new run is admitted and makes its first selection
+// Then: a head that cannot serve here is admitted at once (no hold on its validation), is never the
+//       run's choice, and the run is pinned to the next member with no wait on the head's quota; the
+//       move is shown once with the reason; the healthy stopped head is passed by in its pool as
+//       ever, with nothing shown; nothing is sent
 #[tokio::test]
-async fn a_head_that_is_not_set_up_is_refused_even_when_its_quota_stops_it() {
-    let capacity = stop_rule("profile-0");
-    let fixture = fixture(0, false, Some(&capacity));
-    fixture.model.pin_new_run_backends("held");
-    let error = fixture
-        .model
-        .admit(&invocation("held"), Role::Worker)
+async fn a_head_that_cannot_serve_here_is_passed_by_in_its_pool_even_when_its_quota_stops_it() {
+    for kind in [Kind::NotSetUp, Kind::BuildFailed, Kind::Healthy] {
+        let capacity = stop_rule("profile-0");
+        let (mut model, requests) = build(
+            &[kind, Kind::Healthy, Kind::Healthy],
+            vec![None; 3],
+            None,
+            Some(&capacity),
+        );
+        let mut rx = watch(&mut model);
+        model.pin_new_run_backends("held");
+        model
+            .admit(&invocation("held"), Role::Worker)
+            .await
+            .unwrap();
+        assert!(model.take_held_admission("held").is_none(), "{kind:?}");
+
+        let selection = model
+            .initial_provider_selection(&invocation("held"), Role::Worker, false)
+            .await
+            .unwrap();
+
+        assert!(selection.is_some(), "{kind:?}");
+        assert_eq!(pinned(&model, "held"), Some(1), "{kind:?}");
+        assert!(
+            model
+                .initial_quota_hold(&invocation("held"), Role::Worker)
+                .is_none(),
+            "{kind:?}"
+        );
+        let seen = observe(&mut rx);
+        match kind {
+            Kind::Healthy => {
+                assert!(seen.fallbacks.is_empty() && warnings(&seen).is_empty());
+            }
+            Kind::NotSetUp => assert_passed_by(&seen, 0, 1, &not_set_up(0)),
+            Kind::BuildFailed => assert_passed_by(&seen, 0, 1, BUILD_FAILED),
+        }
+        assert!(requests.iter().all(|sent| sent.lock().unwrap().is_empty()));
+    }
+}
+
+// Given: a role chain of two pools, [profile-0] then [profile-1, profile-2], whose quota rule
+//        stops profile-0; the head not set up, a stand-in client, and (the control) a healthy one
+// When: a new run is admitted and makes its first selection
+// Then: a head that cannot serve here does not hold the new run in its stopped pool: it is pinned
+//       to the next pool's member with no hold and one notice; the healthy stopped head keeps its
+//       wait (pinned, held, nothing shown)
+#[tokio::test]
+async fn a_head_that_cannot_serve_here_does_not_hold_a_new_run_in_its_stopped_pool() {
+    for kind in [Kind::NotSetUp, Kind::BuildFailed, Kind::Healthy] {
+        let capacity = stop_rule("profile-0");
+        let (mut model, _) = build(
+            &[kind, Kind::Healthy, Kind::Healthy],
+            vec![None; 3],
+            Some(&[&[0], &[1, 2]]),
+            Some(&capacity),
+        );
+        let mut rx = watch(&mut model);
+        model.pin_new_run_backends("split");
+        model
+            .admit(&invocation("split"), Role::Worker)
+            .await
+            .unwrap();
+
+        let selection = model
+            .initial_provider_selection(&invocation("split"), Role::Worker, false)
+            .await
+            .unwrap();
+
+        assert!(selection.is_some(), "{kind:?}");
+        let hold = model.initial_quota_hold(&invocation("split"), Role::Worker);
+        let seen = observe(&mut rx);
+        match kind {
+            Kind::Healthy => {
+                assert_eq!(pinned(&model, "split"), Some(0));
+                assert!(hold.is_some());
+                assert!(seen.fallbacks.is_empty() && warnings(&seen).is_empty());
+            }
+            Kind::NotSetUp | Kind::BuildFailed => {
+                assert_eq!(pinned(&model, "split"), Some(1), "{kind:?}");
+                assert!(hold.is_none(), "{kind:?}");
+                let reason = if kind == Kind::NotSetUp {
+                    not_set_up(0)
+                } else {
+                    BUILD_FAILED.to_owned()
+                };
+                assert_passed_by(&seen, 0, 1, &reason);
+            }
+        }
+    }
+}
+
+// Given: a role chain [profile-0] then [profile-1], where profile-0 is not set up but is neither
+//        stopped nor full, and profile-1 is set up but stopped by its quota rule
+// When: a new run makes its first selection
+// Then: the head is not taken with a slot of its own: the run is pinned to profile-1 with no
+//       reservation and waits there for the stop to lift; the move from profile-0 is shown once
+//       and nothing is sent
+#[tokio::test]
+async fn a_free_head_that_cannot_serve_here_is_not_taken_with_a_reservation() {
+    let capacity = stop_rule("profile-1");
+    let (mut model, requests) = build(
+        &[Kind::NotSetUp, Kind::Healthy],
+        vec![None; 2],
+        Some(&[&[0], &[1]]),
+        Some(&capacity),
+    );
+    let mut rx = watch(&mut model);
+    model.pin_new_run_backends("free");
+    model
+        .admit(&invocation("free"), Role::Worker)
         .await
-        .unwrap_err();
-    assert_eq!(refused(&error), "profile-0");
-    assert!(fixture.model.take_held_admission("held").is_none());
-    assert_eq!(fixture.plain_sent(), 0);
+        .unwrap();
+
+    let selection = model
+        .initial_provider_selection(&invocation("free"), Role::Worker, false)
+        .await
+        .unwrap()
+        .expect("the run chose a member");
+
+    assert!(selection.reservation.is_none());
+    assert_eq!(pinned(&model, "free"), Some(1));
+    assert!(
+        model
+            .initial_quota_hold(&invocation("free"), Role::Worker)
+            .is_some()
+    );
+    assert_passed_by(&observe(&mut rx), 0, 1, &not_set_up(0));
+    assert!(requests.iter().all(|sent| sent.lock().unwrap().is_empty()));
+    // The head had a free slot all along: it was only never the choice.
+    assert!(model.capacity.try_acquire("profile-0").is_some());
 }
 
 // Given: a head that is stopped by its quota rule, a member behind it that is not set up, and a
@@ -351,23 +477,67 @@ async fn a_staged_final_review_refuses_its_head_and_passes_others_by() {
     assert_eq!(pinned(&fixture.model, "stage"), Some(2));
 }
 
-// Given: a run admitted while its profile was set up, whose profile then stops being set up
+// Given: a run admitted while its profile was set up and answered by it, whose profile then stops
+//        being set up, and then is set up again; and the same run with the profile chosen by name
 // When: it sends
-// Then: it ends with the typed refusal at the send and no other member is asked
+// Then: the role-chain run is switched to the next member by the ordinary model switch (nothing is
+//       sent to the member that lost its set-up, the move is shown once) and answered there, and
+//       stays there when the member is set up again; the named run ends with the typed refusal and
+//       no other member is asked
 #[tokio::test]
-async fn a_send_after_the_set_up_was_lost_ends_without_moving_on() {
-    let fixture = fixture(0, true, None);
+async fn a_send_after_the_set_up_was_lost_moves_a_role_chain_run_and_refuses_a_named_one() {
+    let mut fixture = fixture(0, true, None);
+    let mut rx = watch(&mut fixture.model);
     let model = &fixture.model;
     model.pin_new_run_backends("send");
     model
         .admit(&invocation("send"), Role::Worker)
         .await
         .unwrap();
+    complete(model, "send").await.unwrap();
+    assert_eq!(fixture.sdk.lock().unwrap().len(), 1);
+    assert_eq!(pinned(model, "send"), Some(0));
+
     fixture.ready.store(false, Ordering::SeqCst);
-    let error = complete(model, "send").await.unwrap_err();
-    assert_eq!(refused(&error), "profile-0");
-    assert!(fixture.sdk.lock().unwrap().is_empty());
+    let switched = complete(model, "send").await;
+
+    assert_eq!(
+        switched,
+        Err(switch_to(
+            1,
+            Some("profile=profile-0 model=model-0: provider unavailable")
+        ))
+    );
+    assert_eq!(fixture.sdk.lock().unwrap().len(), 1);
     assert_eq!(fixture.plain_sent(), 0);
+    assert_eq!(pinned(model, "send"), Some(1));
+    assert_passed_by(&observe(&mut rx), 0, 1, "this profile is not set up");
+
+    complete(model, "send").await.unwrap();
+    fixture.ready.store(true, Ordering::SeqCst);
+    complete(model, "send").await.unwrap();
+    assert_eq!(fixture.sdk.lock().unwrap().len(), 1);
+    assert_eq!(fixture.plain[0].lock().unwrap().len(), 2);
+    assert_eq!(pinned(model, "send"), Some(1));
+    assert!(observe(&mut rx).fallbacks.is_empty());
+
+    // The same loss of set-up, for a run that named the member.
+    fixture.ready.store(true, Ordering::SeqCst);
+    let named = AgentInvocationContext {
+        model_preference: preference("profile-0"),
+        ..invocation("named")
+    };
+    model.pin_new_run_backends("named");
+    model.admit(&named, Role::Worker).await.unwrap();
+    fixture.ready.store(false, Ordering::SeqCst);
+    let error = model
+        .complete(&named, Role::Worker, &super::sdk_recovery::work(), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(refused(&error), "profile-0");
+    assert_eq!(fixture.sdk.lock().unwrap().len(), 1);
+    assert_eq!(fixture.plain[0].lock().unwrap().len(), 2);
+    assert!(observe(&mut rx).fallbacks.is_empty());
 }
 
 // Given: a run saved with the retired `native` choice on a profile whose SDK is not set up, and a
@@ -387,10 +557,11 @@ async fn a_run_saved_without_a_usable_choice_is_judged_by_the_sdk() {
     };
     model.restore_route_pins("retired", &[pin]);
     for run in ["retired", "predates"] {
-        let error = model
-            .admit(&invocation(run), Role::Worker)
-            .await
-            .unwrap_err();
+        let named = AgentInvocationContext {
+            model_preference: preference("profile-0"),
+            ..invocation(run)
+        };
+        let error = model.admit(&named, Role::Worker).await.unwrap_err();
         assert_eq!(refused(&error), "profile-0", "{run}");
     }
     assert!(fixture.sdk.lock().unwrap().is_empty());
@@ -405,12 +576,11 @@ async fn setting_up_takes_effect_without_a_new_verification() {
     let fixture = fixture(0, false, None);
     let model = &fixture.model;
     model.pin_new_run_backends("first");
-    assert!(
-        model
-            .admit(&invocation("first"), Role::Worker)
-            .await
-            .is_err()
-    );
+    let named = AgentInvocationContext {
+        model_preference: preference("profile-0"),
+        ..invocation("first")
+    };
+    assert!(model.admit(&named, Role::Worker).await.is_err());
     fixture.ready.store(true, Ordering::SeqCst);
     model.pin_new_run_backends("second");
     model
@@ -540,8 +710,9 @@ impl Cold {
 // Given: a head that is not set up and has not been verified, with a Claude subscription
 //        profile and an API-key provider behind it
 // When: a new run, a named head, a final-review run and a staged final-review run are admitted
-// Then: each is refused with the typed refusal before any catalog lookup, and neither provider
-//       behind the head sees a lookup or a request
+// Then: the named head and both final reviews are refused with the typed refusal before any
+//       catalog lookup, and neither provider behind the head sees a lookup or a request; the new
+//       run is admitted (its send passes the head by) and nothing is sent to any provider
 #[tokio::test]
 async fn an_unset_head_is_refused_before_a_catalog_lookup_or_a_request_reaches_a_member_behind() {
     let capacity = stop_rule("profile-2");
@@ -567,6 +738,13 @@ async fn an_unset_head_is_refused_before_a_catalog_lookup_or_a_request_reaches_a
         } else {
             Role::Worker
         };
+        if route == "new" {
+            cold.model.admit(&invocation, role).await.unwrap();
+            for requests in &cold.requests {
+                assert!(requests.lock().unwrap().is_empty(), "{route}: request");
+            }
+            continue;
+        }
         let error = cold.model.admit(&invocation, role).await.unwrap_err();
         assert_eq!(refused(&error), "profile-0", "{route}");
         cold.assert_untouched(route);
@@ -588,10 +766,11 @@ async fn a_run_restored_on_the_sdk_is_refused_again_by_its_saved_choice() {
     };
     let model = &fixture.model;
     model.restore_route_pins("restored", &[pin]);
-    let error = model
-        .admit(&invocation("restored"), Role::Worker)
-        .await
-        .unwrap_err();
+    let named = AgentInvocationContext {
+        model_preference: preference("profile-0"),
+        ..invocation("restored")
+    };
+    let error = model.admit(&named, Role::Worker).await.unwrap_err();
     assert_eq!(refused(&error), "profile-0");
     assert!(fixture.sdk.lock().unwrap().is_empty());
     assert_eq!(fixture.plain_sent(), 0);
