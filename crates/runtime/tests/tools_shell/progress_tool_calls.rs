@@ -248,7 +248,9 @@ impl runtime::AgentModel for LaneModel {
                     event_bus::LaneReportInput {
                         status,
                         summary: format!("summary {n}"),
-                        artifact_refs: vec![format!("artifact:{n}")],
+                        artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                            path: format!("artifact:{n}"),
+                        }],
                         artifact_revision: Some(event_bus::lane::ArtifactRevision::Sha256(
                             format!(
                                 "{:064x}",

@@ -550,7 +550,11 @@ async fn moved_lane_run(handed: Handed) -> MovedRun {
                 &mut events,
             )
             .await;
-            let reports = db.handle().lane_reports(&record.lane_id, 0, 8).unwrap();
+            let reports = db
+                .handle()
+                .lane_reports(&record.lane_id, 0, 8)
+                .unwrap()
+                .reports;
             assert!(
                 reports
                     .iter()

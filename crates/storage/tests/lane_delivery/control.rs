@@ -13,6 +13,8 @@ mod inspect_lanes;
 mod management;
 #[path = "plan_link.rs"]
 mod plan_link;
+#[path = "typed_refs.rs"]
+mod typed_refs;
 #[path = "unreadable_report.rs"]
 mod unreadable_report;
 use storage::lane_control::*;

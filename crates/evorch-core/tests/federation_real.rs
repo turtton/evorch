@@ -272,7 +272,7 @@ async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_r
     let (first, arrivals) = w.provider.script_calls(&[
         ("report-1", "lane_report", serde_json::json!({"status": "working", "summary": "half way"})),
         ("report-2", "lane_report", serde_json::json!({"status": "failed", "summary": "the check failed", "reason_code": "check"})),
-        ("report-3", "lane_report", serde_json::json!({"status": "ready", "summary": "done", "artifact_revision": artifact})),
+        ("report-3", "lane_report", serde_json::json!({"status": "ready", "summary": "done", "artifact_revision": artifact, "artifact_refs": typed_refs()})),
     ]);
     w.settle().await;
     let arrivals = arrived(arrivals).await;
@@ -328,6 +328,7 @@ async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_r
     };
     let ready = body_of(&ids[2]);
     assert_eq!(ready["report"]["report_seq"], 3);
+    assert_eq!(ready["report"]["artifact_refs"], typed_refs());
     // The lead's record: each presented once, with its receipt (a milestone at most once).
     let received = w.core.received(&w.binding);
     for id in &ids {
@@ -342,6 +343,16 @@ async fn the_cluster_the_link_and_the_conversation_keep_the_same_ledger_with_a_r
         .current
         .expect("the cluster's current values were read");
     assert_eq!(current["latest_report"]["report_seq"], 3);
+    assert_eq!(current["latest_report"]["artifact_refs"], typed_refs());
+    let lead_view = w.lead;
+    w.core
+        .call(lead_view, "list-1", "lane_list", serde_json::json!({}))
+        .await;
+    let seen = w.core.conversation(lead_view);
+    assert!(
+        seen.contains("pull_request") && seen.contains("turtton/evorch"),
+        "the lead's lane_list shows the typed references: {seen}"
+    );
     let lead = w.lead;
     w.core
         .call(
@@ -1220,4 +1231,13 @@ async fn a_lane_whose_open_committed_before_its_start_is_started_once_by_the_sta
         .unwrap();
     assert_eq!(answered.state, "done");
     assert_eq!(w.cluster.applied_ops(&open.op_id), 1);
+}
+
+/// The references the worker's Ready carries: they must reach the cluster's journal, this core's
+/// stored state and the lead's `lane_list` as the same typed values.
+fn typed_refs() -> serde_json::Value {
+    serde_json::json!([
+        {"kind": "pull_request", "repo": "turtton/evorch", "number": 1930},
+        {"kind": "path", "path": "out/report.html"}
+    ])
 }

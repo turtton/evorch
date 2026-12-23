@@ -241,6 +241,7 @@ impl Scenario {
             .handle()
             .lane_reports(&self.lane.lane_id, 0, 50)
             .unwrap()
+            .reports
     }
     fn record(&self) -> storage::RunContextRecord {
         self.f

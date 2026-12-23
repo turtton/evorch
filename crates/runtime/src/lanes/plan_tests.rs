@@ -640,7 +640,8 @@ async fn a_cancel_of_a_started_lane_interrupts_its_leaf_and_a_resume_of_the_same
         .storage
         .handle()
         .lane_reports(&lane.lane_id, 0, 10)
-        .unwrap();
+        .unwrap()
+        .reports;
     let last = report.last().unwrap();
     assert_eq!(
         (last.status, last.producer, last.reason_code.as_deref()),

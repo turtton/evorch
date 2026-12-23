@@ -5,14 +5,17 @@ use super::*;
 use serde_json::Value;
 use storage::lane_control::LaneAttentionKind;
 
+/// A well-formed value of the wrong type: it does not decode as any reference.
+const MISMATCH: &str = r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#;
+
 /// A later report row that does not decode becomes the lane's latest (reports are immutable).
-fn break_latest_report(f: &Fixture, lane_id: &str) {
+fn break_latest_report(f: &Fixture, lane_id: &str, damage: &str) {
     f.sql()
         .execute_batch(&format!(
             "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
                  summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
              SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
-                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
+                 '{damage}',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
              UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{lane_id}';"
         ))
         .unwrap();
@@ -36,6 +39,12 @@ fn kinds_of(f: &Fixture, lane_id: &str) -> Vec<&'static str> {
 
 #[test]
 fn attention_and_inspect_keep_the_other_lanes_when_one_latest_report_is_undecodable() {
+    for damage in ["not json", MISMATCH] {
+        keeps_the_other_lanes(damage);
+    }
+}
+
+fn keeps_the_other_lanes(damage: &str) {
     let f = Fixture::new();
     started(&f);
     f.lane(2, LanePolicy::Attached);
@@ -49,7 +58,7 @@ fn attention_and_inspect_keep_the_other_lanes_when_one_latest_report_is_undecoda
         .unwrap();
     assert_eq!(kinds_of(&f, "lane-1"), ["blocked", "question"]);
 
-    break_latest_report(&f, "lane-1");
+    break_latest_report(&f, "lane-1", damage);
 
     // Attention: lane-2's report item stays, lane-1 keeps what does not come from its report.
     assert_eq!(kinds_of(&f, "lane-2"), ["ready_unclosed"]);

@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 
 pub use event_bus::{
     LANE_ARTIFACT_REFS_MAX, LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LANE_QUESTION_REFS_MAX,
-    LANE_REPORT_MAX_BYTES, LANE_SUMMARY_MAX_BYTES, LaneBrief, LaneInput, LaneInputKind, LanePolicy,
-    LaneReport, LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneValidationError,
-    LaneValidationKind, LaneWorkspaceDeclaration,
+    LANE_REPORT_MAX_BYTES, LANE_SUMMARY_MAX_BYTES, LaneArtifactRef, LaneBrief, LaneInput,
+    LaneInputKind, LanePolicy, LaneReport, LaneReportArtifactRef, LaneReportInput,
+    LaneReportProducer, LaneScope, LaneStatus, LaneValidationError, LaneValidationKind,
+    LaneWorkspaceDeclaration,
 };
 
 pub use crate::error::{LaneConflictReason, LaneCursorError};
@@ -222,6 +223,26 @@ pub struct QuestionContextRow {
 pub struct QuestionGroupReports {
     pub lane_thread_id: String,
     pub reports: Vec<QuestionContextRow>,
+    /// Sequences of reports the read found but whose row does not decode, ascending, each once.
+    pub unreadable: Vec<u64>,
+}
+
+/// One window of a lane's report history: the reports that decoded, and the sequences in the
+/// same window whose rows do not decode (ascending, each once). A database failure fails the
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaneReportPage {
+    pub reports: Vec<LaneReport>,
+    pub unreadable: Vec<u64>,
+}
+
+impl LaneReportPage {
+    /// The highest sequence the window covered, readable or not: the next `after_seq`.
+    #[must_use]
+    pub fn last_seq(&self) -> Option<u64> {
+        let readable = self.reports.last().map(|report| report.report_seq);
+        readable.max(self.unreadable.last().copied())
+    }
 }
 
 /// The result of [`StorageHandle::append_lane_report`](crate::StorageHandle::append_lane_report).
@@ -391,18 +412,32 @@ impl crate::Database {
         crate::repo::lanes::lane_finders(&self.conn, lane_id)
     }
 
-    /// Reports of a lane after `after_seq`, oldest first, at most
-    /// [`LANE_REPORTS_PAGE_MAX`].
+    /// Reports of a lane after `after_seq`, oldest first, at most [`LANE_REPORTS_PAGE_MAX`]
+    /// rows. A row that does not decode is listed in [`LaneReportPage::unreadable`] (and
+    /// counts toward the window) instead of failing the read.
     ///
     /// # Errors
-    /// Returns an error if SQLite access or row decoding fails.
+    /// Returns an error if SQLite access fails.
     pub fn lane_reports(
         &self,
         lane_id: &str,
         after_seq: u64,
         limit: usize,
-    ) -> Result<Vec<LaneReport>, crate::StorageError> {
+    ) -> Result<LaneReportPage, crate::StorageError> {
         crate::repo::lanes::reports(&self.conn, lane_id, after_seq, limit)
+    }
+
+    /// The report with exactly this sequence, or `None` when the lane has none. A row that
+    /// does not decode is an error; no other report stands in for it.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access or row decoding fails.
+    pub fn lane_report(
+        &self,
+        lane_id: &str,
+        seq: u64,
+    ) -> Result<Option<LaneReport>, crate::StorageError> {
+        crate::repo::lanes::report_at(&self.conn, lane_id, seq)
     }
 
     /// The lane's report as every reader of its present state sees it: the latest report, or

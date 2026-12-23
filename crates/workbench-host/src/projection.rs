@@ -1568,6 +1568,9 @@ impl Projection {
             .with_storage_reader(|db| db.question_group_reports(context.group_id.as_str()))
             .map_err(queries::storage_error)?
             .flatten();
+        let unreadable_reports = reports.as_ref().map_or(0, |found| {
+            u32::try_from(found.unreadable.len()).unwrap_or(u32::MAX)
+        });
         let reports = reports
             .map(|found| {
                 let lane_thread = ThreadId::new(&found.lane_thread_id).ok();
@@ -1597,6 +1600,7 @@ impl Projection {
         Ok(QuestionsReply::GroupContext(QuestionGroupContextView {
             group: context.group_id.clone(),
             reports,
+            unreadable_reports,
         }))
     }
 

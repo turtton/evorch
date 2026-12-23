@@ -34,6 +34,7 @@ mod lane_close_archive_description;
 mod lane_detach_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
+mod lane_report_refs;
 mod lane_revision_description;
 mod lane_send_schema;
 mod module_fix_category;
@@ -125,6 +126,9 @@ enum SchemaCase {
     /// The same on the catalog of a lane root.
     PlanOmitLaneRoot,
     PlanOmitUnchanged,
+    /// The `lane_report` of a lane root took typed `artifact_refs` instead of strings.
+    LaneReportRefs,
+    LaneReportRefsUnchanged,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -515,6 +519,8 @@ async fn recover_case(
             | SchemaCase::AskUserLaneRootUnchanged
             | SchemaCase::ModuleFixLaneRoot
             | SchemaCase::PlanOmitLaneRoot
+            | SchemaCase::LaneReportRefs
+            | SchemaCase::LaneReportRefsUnchanged
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -522,6 +528,17 @@ async fn recover_case(
     let planner_delegate = matches!(schema_case, SchemaCase::PlannerDelegate);
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
     let lane_close = matches!(schema_case, SchemaCase::LaneClose);
+    let lane_report_refs = matches!(schema_case, SchemaCase::LaneReportRefs);
+    let lane_report_refs_scenario = matches!(
+        schema_case,
+        SchemaCase::LaneReportRefs | SchemaCase::LaneReportRefsUnchanged
+    );
+    // The call the previous build made, and the one tool call whose dispatch is audited.
+    let audited_call = if lane_report_refs_scenario {
+        lane_report_refs::AUDITED
+    } else {
+        module_fix_category::AUDITED
+    };
     let lane_detach = matches!(schema_case, SchemaCase::LaneDetach);
     let candidate_send = matches!(schema_case, SchemaCase::CandidateSend);
     let module_fix_change = matches!(
@@ -589,6 +606,7 @@ async fn recover_case(
         || lane_send
         || planner_delegate
         || lane_close
+        || lane_report_refs
         || lane_detach
         || lane_answer
         || candidate_send
@@ -610,6 +628,7 @@ async fn recover_case(
                 | SchemaCase::PlannerDelegateUnchanged
                 | SchemaCase::LaneAnswerUnchanged
                 | SchemaCase::LaneCloseUnchanged
+                | SchemaCase::LaneReportRefsUnchanged
                 | SchemaCase::LaneDetachUnchanged
                 | SchemaCase::CandidateSendUnchanged
                 | SchemaCase::ModuleFixUnchanged
@@ -686,6 +705,9 @@ async fn recover_case(
     }
     if lane_close {
         script.insert(0, lane_close_archive_description::legacy_call());
+    }
+    if lane_report_refs_scenario {
+        script.insert(0, lane_report_refs::legacy_call());
     }
     if lane_detach {
         script.insert(0, lane_detach_description::legacy_call());
@@ -783,6 +805,7 @@ async fn recover_case(
             planner_delegate,
             lane_answer,
             lane_close,
+            lane_report_refs,
             lane_detach,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
@@ -826,7 +849,8 @@ async fn recover_case(
         extra_tools.clone(),
         predecessor.clone(),
     );
-    let mut old_dispatch_audit = module_fix.then(|| old.event_bus().subscribe());
+    let mut old_dispatch_audit =
+        (module_fix || lane_report_refs_scenario).then(|| old.event_bus().subscribe());
     let attachment = CacheAttachment::new(&old, "wire-recovery-thread");
     let prompt = attachment.prompt("Keep original task");
     // Current-thread test: pin is installed before the admitted task is polled.
@@ -1030,7 +1054,11 @@ async fn recover_case(
         before.len(),
         if reminder_due {
             plan_reminder_due::PREDECESSOR_REQUESTS
-        } else if schema_change || apply_patch_description || module_fix {
+        } else if schema_change
+            || apply_patch_description
+            || module_fix
+            || lane_report_refs_scenario
+        {
             3
         } else if tools_case {
             2
@@ -1063,7 +1091,8 @@ async fn recover_case(
         None,
         successor_prompts(),
     );
-    let mut new_dispatch_audit = module_fix.then(|| restarted.event_bus().subscribe());
+    let mut new_dispatch_audit =
+        (module_fix || lane_report_refs_scenario).then(|| restarted.event_bus().subscribe());
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
         .unwrap()
@@ -1118,8 +1147,9 @@ async fn recover_case(
                     .count(),
                 before.len()
             );
-            if module_fix {
-                module_fix_category::assert_dispatched_once_before(
+            if module_fix || lane_report_refs_scenario {
+                module_fix_category::assert_dispatched_once_before_for(
+                    audited_call,
                     run,
                     old_dispatch_audit.as_mut().unwrap(),
                     new_dispatch_audit.as_mut().unwrap(),
@@ -1148,6 +1178,7 @@ async fn recover_case(
             || planner_delegate
             || lane_answer
             || lane_close
+            || lane_report_refs
             || lane_detach
             || candidate_send
             || module_fix_change
@@ -1243,6 +1274,7 @@ async fn recover_case(
                 || planner_delegate
                 || lane_answer
                 || lane_close
+                || lane_report_refs
                 || lane_detach
                 || candidate_send
                 || module_fix_change
@@ -1571,6 +1603,14 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::LaneReportRefsUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"lane_report\""),
+                "the unchanged control must carry lane_report"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneDetachUnchanged) {
         for request in &requests {
             assert!(
@@ -1808,6 +1848,20 @@ async fn recover_case(
                 .unwrap(),
         );
     }
+    if lane_report_refs {
+        lane_report_refs::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
     if lane_detach {
         lane_detach_description::assert_transition(
             h.wire,
@@ -2020,8 +2074,9 @@ async fn recover_case(
             module_fix_family,
         );
     }
-    if module_fix {
-        module_fix_category::assert_reexecution_absent(
+    if module_fix || lane_report_refs_scenario {
+        module_fix_category::assert_reexecution_absent_for(
+            audited_call,
             h.wire,
             &requests,
             run,

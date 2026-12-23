@@ -128,7 +128,10 @@ fn a_chat_continuation_uses_up_the_notice_once_and_leaves_the_history_alone() {
     );
     assert_eq!(ledger_revision(&f), before + 1);
     // The report, its outbox entry and the lane's counters are exactly as written.
-    assert_eq!(f.h().lane_reports("lane-1", 0, 10).unwrap().len(), 1);
+    assert_eq!(
+        f.h().lane_reports("lane-1", 0, 10).unwrap().reports.len(),
+        1
+    );
     assert_eq!(f.count("lane_notifications"), notices);
     assert_eq!(
         f.h().lane("lane-1").unwrap().unwrap().latest_report_seq,
@@ -136,7 +139,13 @@ fn a_chat_continuation_uses_up_the_notice_once_and_leaves_the_history_alone() {
     );
     assert!(
         f.h()
-            .lane_report_consumed(f.h().lane_reports("lane-1", 0, 1).unwrap().remove(0))
+            .lane_report_consumed(
+                f.h()
+                    .lane_reports("lane-1", 0, 1)
+                    .unwrap()
+                    .reports
+                    .remove(0)
+            )
             .unwrap()
     );
     // Applying it again is not a change.
