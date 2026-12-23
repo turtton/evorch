@@ -407,6 +407,7 @@ async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_savin
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
+                supports_fast: false,
             },
             management_key: None,
         }))),

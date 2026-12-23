@@ -100,6 +100,7 @@ fn openrouter(credential: CredentialRef, management: Option<CredentialRef>) -> P
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: Some(5),
         management_credential: management,
+        supports_fast: false,
     }
 }
 

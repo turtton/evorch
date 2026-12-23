@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use crate::save::{MaxConcurrentEdit, ProfileKeyEdits, ShowQuotaEdit, StopRuleEdit};
+use crate::save::{
+    MaxConcurrentEdit, ProfileKeyEdits, ShowQuotaEdit, StopRuleEdit, SupportsFastEdit,
+};
 use crate::{Config, ConfigError, LoadOptions};
 
 /// A save must be validated in the layers used by its caller, not guessed from a path.
@@ -56,6 +58,14 @@ impl<'a> LayeredSaveContext<'a> {
     #[must_use]
     pub const fn with_stop_below_balance_usd(mut self, usd: Option<u32>) -> Self {
         self.edits.stop_below_balance_usd = StopRuleEdit::Set(usd);
+        self
+    }
+
+    /// Provider saves of this context also set `supports_fast` (`false`: removes the key) in the
+    /// same write. Without it a save keeps the value the profile had.
+    #[must_use]
+    pub const fn with_supports_fast(mut self, enabled: bool) -> Self {
+        self.edits.supports_fast = SupportsFastEdit::Set(enabled);
         self
     }
 

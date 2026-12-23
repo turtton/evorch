@@ -796,6 +796,13 @@ impl ConfigStore {
                     .map(|reference| credential_input(&credential_ref(reference)));
                 *requested != current
             });
+        // Fast is turned on for a Custom profile only, and written only when it differs from what
+        // the effective profile has (or the profile is renamed, as for the limit above): a value a
+        // drop-in gives is never copied into this file, and an unchanged key stays as written.
+        let fast_edit = input.supports_fast().filter(|requested| {
+            kind == ProviderKind::OpenaiCompatible
+                && (renamed || *requested != saved.is_some_and(|profile| profile.supports_fast))
+        });
         let revision = self.typed_save(expected, |options, path| {
             let context = config::LayeredSaveContext::new(options);
             // A rename leaves a Management key reference that another layer defines under the old
@@ -816,6 +823,10 @@ impl ConfigStore {
             };
             let context = match usd_edit {
                 Some(usd) => context.with_stop_below_balance_usd(usd),
+                None => context,
+            };
+            let context = match fast_edit {
+                Some(enabled) => context.with_supports_fast(enabled),
                 None => context,
             };
             Self::save_provider_unchecked(
@@ -1708,6 +1719,8 @@ fn provider_view((name, profile): (&String, &ProviderProfileConfig)) -> Provider
         stop_at_quota_used_percent: profile.stop_at_quota_used_percent,
         stop_below_balance_usd: profile.stop_below_balance_usd,
         management_credential: profile.management_credential.as_ref().map(credential_ref),
+        supports_fast: profile.supports_fast
+            && profile.provider_type == ProviderTypeConfig::OpenAiCompatible,
     }
 }
 
@@ -1828,6 +1841,7 @@ mod tests {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
+                supports_fast: false,
             };
 
             store
@@ -2404,6 +2418,7 @@ mod tests {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         }
     }
 

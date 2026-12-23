@@ -244,6 +244,7 @@ fn provider(name: &str, default_model: &str) -> ProviderInput {
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
         management_credential: None,
+        supports_fast: false,
     }
 }
 
@@ -1592,3 +1593,6 @@ mod stop_rule;
 
 #[path = "settings_save/openrouter.rs"]
 mod openrouter;
+
+#[path = "settings_save/supports_fast.rs"]
+mod supports_fast;

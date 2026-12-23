@@ -826,6 +826,11 @@ fn attribute_row(
                     "not offered",
                     Offer::NotOffered.reason().unwrap_or_default(),
                 ),
+                Some(Offer::NotEnabled) => (
+                    palette().WARNING_FG,
+                    "not enabled",
+                    Offer::NotEnabled.reason().unwrap_or_default(),
+                ),
                 None => (
                     palette().ERROR_FG,
                     "cannot be sent",
@@ -942,6 +947,7 @@ mod attribute_tests {
         codex.attributes = AttributeReach {
             fast: true,
             catalog: true,
+            fast_not_enabled: false,
         };
         let mut model = RoutingSettingsModel::seed_from_view(&view(
             vec![codex],
@@ -1082,6 +1088,7 @@ mod attribute_tests {
         codex.attributes = AttributeReach {
             fast: true,
             catalog: true,
+            fast_not_enabled: false,
         };
         let mut tier = provider(
             "tier",
@@ -1093,6 +1100,7 @@ mod attribute_tests {
         tier.attributes = AttributeReach {
             fast: true,
             catalog: false,
+            fast_not_enabled: false,
         };
         let local = provider(
             "local",
@@ -1352,6 +1360,7 @@ mod attribute_tests {
         turbo.attributes = AttributeReach {
             fast: true,
             catalog: false,
+            fast_not_enabled: false,
         };
         let mut model = RoutingSettingsModel::seed_from_view(&view(
             vec![turbo],
@@ -1549,6 +1558,7 @@ mod attribute_tests {
             turbo.attributes = AttributeReach {
                 fast: true,
                 catalog: false,
+                fast_not_enabled: false,
             };
             let fast_row = RouteCandidateView {
                 speed: ModelSpeed::Fast,

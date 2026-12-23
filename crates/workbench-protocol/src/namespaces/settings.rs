@@ -332,6 +332,11 @@ pub struct ProviderView {
     /// balance. A reference, never the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_credential: Option<CredentialRef>,
+    /// Custom (`openai-compatible`) only: the endpoint accepts the `service_tier` Fast sends
+    /// (`providers.<name>.supports_fast`, the effective value of all layers). Always `false` for
+    /// any other kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
 }
 
 impl ProviderKind {
@@ -568,6 +573,10 @@ pub enum ProviderInput {
         stop_below_balance_usd: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         management_credential: Option<CredentialRef>,
+        /// Custom (`openai-compatible`) only: turn on Fast (`providers.<name>.supports_fast`).
+        /// `true` for any other kind is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_fast: bool,
     },
     /// The Anthropic Messages API with an API key (the `Claude API` entry, not
     /// the Claude subscription): an environment variable or keychain entry as
@@ -732,6 +741,26 @@ impl ProviderInput {
         self.validate_for(false, false)
     }
 
+    /// Whether the input turns Fast on (Custom only). `None` for a kind that has no such field.
+    pub const fn supports_fast(&self) -> Option<bool> {
+        match self {
+            Self::OpenaiCompatible { supports_fast, .. } => Some(*supports_fast),
+            _ => None,
+        }
+    }
+
+    fn check_supports_fast(&self) -> Result<(), ValidationError> {
+        if self.supports_fast() == Some(true)
+            && self.provider_kind() != ProviderKind::OpenaiCompatible
+        {
+            return Err(invalid(
+                "supports_fast",
+                "only a Custom (openai-compatible) provider takes it",
+            ));
+        }
+        Ok(())
+    }
+
     /// The Management key reference the input writes (OpenRouter only).
     pub const fn management_credential(&self) -> Option<&CredentialRef> {
         match self {
@@ -811,6 +840,7 @@ impl ProviderInput {
     ) -> Result<(), ValidationError> {
         check_request_limit(self.max_concurrent_requests())?;
         self.check_stop_rules()?;
+        self.check_supports_fast()?;
         self.check_management_credential(auto_management)?;
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
@@ -1610,6 +1640,7 @@ mod tests {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
+                supports_fast: false,
             },
             ProviderInput::Anthropic {
                 name: "a".into(),
@@ -1913,6 +1944,7 @@ mod tests {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         };
         assert!(
             fetch(custom(), "work", "test-draft-key-1")
@@ -1998,6 +2030,7 @@ mod tests {
             stop_at_quota_used_percent: percent,
             stop_below_balance_usd: usd,
             management_credential: None,
+            supports_fast: false,
         };
         let codex = |percent| ProviderInput::Codex {
             name: "p".into(),
@@ -2081,6 +2114,7 @@ mod tests {
             stop_at_quota_used_percent: percent,
             stop_below_balance_usd: usd,
             management_credential: management,
+            supports_fast: false,
         }
     }
 
@@ -2097,6 +2131,40 @@ mod tests {
             provider,
             api_key: None,
             management_key: management_key.map(super::super::auth::SecretValue::new),
+        }
+    }
+
+    // Given: an input that turns Fast on, of each OpenAI-compatible kind
+    // When: it is validated
+    // Then: only a Custom provider takes it; any other kind is refused, and off is always accepted
+    #[test]
+    fn supports_fast_is_refused_for_any_kind_but_custom() {
+        let with = |kind, supports_fast| {
+            let mut input = openrouter(CredentialRef::Env { var: "K".into() }, None, None, None);
+            if let ProviderInput::OpenaiCompatible {
+                kind: slot,
+                supports_fast: flag,
+                ..
+            } = &mut input
+            {
+                *slot = kind;
+                *flag = supports_fast;
+            }
+            input
+        };
+        assert!(
+            with(OpenaiCompatibleKind::OpenaiCompatible, true)
+                .validate()
+                .is_ok()
+        );
+        for kind in [
+            OpenaiCompatibleKind::KimiSubscription,
+            OpenaiCompatibleKind::Openrouter,
+            OpenaiCompatibleKind::OpencodeGo,
+            OpenaiCompatibleKind::Neuralwatt,
+        ] {
+            assert!(with(kind, true).validate().is_err(), "{kind:?}");
+            assert!(with(kind, false).validate().is_ok(), "{kind:?}");
         }
     }
 

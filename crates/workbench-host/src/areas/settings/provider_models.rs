@@ -364,6 +364,7 @@ mod tests {
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         };
         let discovery = ModelFetch::production(store, None);
         let fetched = (discovery.fetcher)("profile-name".into(), profile, FetchCredential::Saved)

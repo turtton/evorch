@@ -1689,3 +1689,96 @@ async fn a_batch_for_a_named_profile_changes_only_that_profile() {
     assert_eq!(default_after.roles, default_before.roles);
     assert!(f.file().contains("# the person's note"));
 }
+
+const CUSTOM_FAST: &str = r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:1/v1"
+api_key_env = "KEY"
+models = ["m"]
+default_model = "m"
+SWITCH
+[providers.api]
+type = "openai"
+api_key_env = "OPENAI_KEY"
+models = ["gpt-5"]
+default_model = "gpt-5"
+
+[routing.routes]
+main = [{ profile = "local", model = "m", speed = "fast" }]
+"#;
+
+fn custom_fast(switch: &str) -> String {
+    CUSTOM_FAST.replace("SWITCH", switch)
+}
+
+fn attributes_of(
+    view: &BindingSettingsView,
+    name: &str,
+) -> workbench_protocol::model_attributes::AttributeReach {
+    view.providers
+        .iter()
+        .find(|provider| provider.name == name)
+        .unwrap()
+        .attributes
+}
+
+fn snapshot_fast(f: &Fixture, name: &str) -> bool {
+    f.snapshot()
+        .providers
+        .into_iter()
+        .find(|provider| provider.name == name)
+        .unwrap()
+        .supports_fast
+}
+
+// Given: a Custom provider whose `supports_fast` a drop-in overrides, in either direction
+// When: the provider screen's snapshot and the Routing view are read from the same file
+// Then: Routing agrees with the snapshot (the layered value), a built-in provider is never marked
+//       not enabled, and a saved Fast route stays Fast and the file is left as it was
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_fast_in_routing_follows_the_layered_value_in_both_directions() {
+    // (a) the file turns it on, a drop-in turns it off
+    let mut f = Fixture::new(&format!(
+        "{INCLUDE_ALL}{}",
+        custom_fast("supports_fast = true")
+    ));
+    f.drop_in("10-fast.toml", "[providers.local]\nsupports_fast = false\n");
+    f.refresh("refresh-off").await;
+    assert!(!snapshot_fast(&f, "local"));
+    let view = f.binding_view(None).unwrap();
+    assert!(attributes_of(&view, "local").fast_not_enabled);
+    assert!(attributes_of(&view, "local").fast);
+
+    // (b) the file says nothing, a drop-in turns it on
+    std::fs::write(
+        f.dir.path().join("config.toml"),
+        format!("{INCLUDE_ALL}{}", custom_fast("")),
+    )
+    .unwrap();
+    f.drop_in("10-fast.toml", "[providers.local]\nsupports_fast = true\n");
+    f.refresh("refresh-on").await;
+    assert!(snapshot_fast(&f, "local"));
+    let view = f.binding_view(None).unwrap();
+    assert!(!attributes_of(&view, "local").fast_not_enabled);
+
+    // (c) a built-in provider is never marked not enabled
+    assert!(attributes_of(&view, "api").fast);
+    assert!(!attributes_of(&view, "api").fast_not_enabled);
+
+    // (d) only the file, Fast off: the saved Fast route is kept, and nothing is written
+    let f = Fixture::new(&custom_fast(""));
+    let before = f.file();
+    let view = f.binding_view(None).unwrap();
+    assert!(attributes_of(&view, "local").fast_not_enabled);
+    let main = view
+        .routes
+        .iter()
+        .find(|route| route.name == "main")
+        .unwrap();
+    assert_eq!(
+        main.candidates[0].speed,
+        workbench_protocol::model_attributes::ModelSpeed::Fast
+    );
+    assert_eq!(f.file(), before);
+}

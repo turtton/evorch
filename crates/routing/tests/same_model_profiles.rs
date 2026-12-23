@@ -33,6 +33,7 @@ fn profile(name: &str, default_model: &str) -> ProviderProfile {
         sdk_live: None,
         sdk_fallback: None,
         max_concurrent_requests: None,
+        supports_fast: false,
     };
     ProviderProfile::try_from((name, &profile_config)).expect("有効な設定は変換できる")
 }

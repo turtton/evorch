@@ -8,9 +8,10 @@
 //! something establishes it: the model list for a Codex subscription's catalog values and for
 //! the `fast` tier of OpenCode Go and Neuralwatt (whose adapters can send the tier, but whose
 //! models are not all served fast), the adapter itself for the `fast` tier of any other
-//! non-catalog adapter. Otherwise it is listed as not
-//! offered (the list says so) or unconfirmed (the list was not read, was silent or unreadable);
-//! neither is offered for a new choice, but a value already saved is kept and shown with it.
+//! non-catalog adapter, except a Custom provider's, which its settings must turn on. Otherwise it
+//! is listed as not offered (the list says so), unconfirmed (the list was not read, was silent or
+//! unreadable) or not enabled (a Custom provider's settings); none is offered for a new choice,
+//! but a value already saved is kept and shown with it.
 
 use workbench_protocol::model_attributes::{AttributeReach, DaybreakAccess, ModelSpeed};
 use workbench_protocol::namespaces::settings::{CapabilityState, ModelCapabilities, ProviderKind};
@@ -23,6 +24,8 @@ pub enum Offer {
     NotOffered,
     /// Nothing establishes it.
     Unconfirmed,
+    /// The provider's settings have not turned it on (a Custom provider's Fast).
+    NotEnabled,
 }
 
 impl Offer {
@@ -40,6 +43,7 @@ impl Offer {
             Self::Offered => None,
             Self::NotOffered => Some("The model list says this model does not offer it"),
             Self::Unconfirmed => Some("Not confirmed by the model list"),
+            Self::NotEnabled => Some("Not enabled in this provider's settings"),
         }
     }
 }
@@ -137,6 +141,9 @@ impl AttributeOptions {
                 // These adapters can send the tier, but only some of their models are served
                 // fast: only the model's own list entry establishes it.
                 speed.push((ModelSpeed::Fast, catalog(|d| d.fast)));
+            } else if reach.fast_not_enabled {
+                // A Custom provider whose settings have not turned Fast on: a saved Fast is kept.
+                speed.push((ModelSpeed::Fast, Offer::NotEnabled));
             } else {
                 // An adapter that sends a service tier but has no catalog: fast is what it sends.
                 speed.push((ModelSpeed::Fast, Offer::Offered));
@@ -203,6 +210,7 @@ mod tests {
     const CODEX: AttributeReach = AttributeReach {
         fast: true,
         catalog: true,
+        fast_not_enabled: false,
     };
 
     // Given: each kind of adapter, and a Codex model the list says three things of
@@ -218,6 +226,7 @@ mod tests {
             AttributeReach {
                 fast: true,
                 catalog: false,
+                fast_not_enabled: false,
             },
             Some(ProviderKind::Openai),
             None,
@@ -293,6 +302,7 @@ mod tests {
         const TIER: AttributeReach = AttributeReach {
             fast: true,
             catalog: false,
+            fast_not_enabled: false,
         };
         for kind in [ProviderKind::OpencodeGo, ProviderKind::Neuralwatt] {
             let fast = |details: Option<&ModelCapabilities>| {
@@ -346,6 +356,50 @@ mod tests {
                 .speed
                 .offers(ModelSpeed::Fast)
         );
+    }
+
+    // Given: a Custom provider whose adapter can send the tier but whose settings have not turned
+    //        Fast on
+    // Then: Fast is not offered for a new choice and nothing else is to choose, yet a saved Fast is
+    //       kept among the choices, marked as not enabled; turning it on offers Fast again
+    #[test]
+    fn fast_a_custom_profile_has_not_enabled_is_kept_but_not_offered() {
+        let off = AttributeOptions::of(
+            AttributeReach {
+                fast: true,
+                catalog: false,
+                fast_not_enabled: true,
+            },
+            Some(ProviderKind::OpenaiCompatible),
+            None,
+        );
+        assert_eq!(off.speed.offer(ModelSpeed::Fast), Some(Offer::NotEnabled));
+        assert!(!off.speed.offers(ModelSpeed::Fast));
+        assert!(!off.speed.has_choice(ModelSpeed::Standard));
+        assert!(off.speed.has_choice(ModelSpeed::Fast));
+        assert_eq!(
+            off.speed.choices(ModelSpeed::Fast),
+            vec![
+                (ModelSpeed::Standard, Some(Offer::Offered)),
+                (ModelSpeed::Fast, Some(Offer::NotEnabled))
+            ]
+        );
+        assert_eq!(
+            Offer::NotEnabled.reason(),
+            Some("Not enabled in this provider's settings")
+        );
+
+        let on = AttributeOptions::of(
+            AttributeReach {
+                fast: true,
+                catalog: false,
+                fast_not_enabled: false,
+            },
+            Some(ProviderKind::OpenaiCompatible),
+            None,
+        );
+        assert!(on.speed.offers(ModelSpeed::Fast));
+        assert!(on.speed.has_choice(ModelSpeed::Standard));
     }
 
     #[test]

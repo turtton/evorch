@@ -393,6 +393,10 @@ impl RoutedModel {
                     .then(|| provider.profile.default_model.clone()),
                 effort_levels: self.effort_levels.get(name).cloned().unwrap_or_default(),
                 api_protocol: provider.profile.api_protocol,
+                supports_fast: self
+                    .provider_configs
+                    .get(name)
+                    .is_some_and(|config| config.supports_fast),
             })
             .collect()
     }
@@ -3433,6 +3437,9 @@ pub struct ProfileSummary {
     pub effort_levels: BTreeMap<String, Vec<String>>,
     /// The protocol the profile's adapter speaks, which decides the attributes it can send.
     pub api_protocol: model::ApiProtocol,
+    /// The `supports_fast` of the profile's applied configuration; it only matters for a Custom
+    /// (`openai-compatible`) profile, whose Fast is offered only when this is on.
+    pub supports_fast: bool,
 }
 
 /// Route and request settings resolved for one invocation.

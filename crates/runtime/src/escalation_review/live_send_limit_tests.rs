@@ -74,6 +74,7 @@ fn config_with(profiles: &[(&str, config::ProviderTypeConfig)]) -> config::Confi
         sdk_live: None,
         sdk_fallback: None,
         max_concurrent_requests: None,
+        supports_fast: false,
     };
     let mut config = config::Config {
         providers: profiles

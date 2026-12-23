@@ -57,6 +57,7 @@ fn config() -> Config {
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         )]),
         ..Config::default()

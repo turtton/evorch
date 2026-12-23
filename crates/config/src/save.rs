@@ -365,8 +365,9 @@ fn included_files_defining(
         .collect()
 }
 
-/// Refuses to change `max_concurrent_requests` of the provider `name` when a layer other than this
-/// file also defines it (an included file, or an environment or command-line override): the
+/// Refuses to change `max_concurrent_requests`, a stop rule or `supports_fast` of the provider
+/// `name` when a layer other than this file also defines it (an included file, or an
+/// environment or command-line override): the
 /// effective value would not become what was asked for, and the other definition would stay.
 /// Only an edit that sets the key is checked; whether the value changed is for the caller to
 /// decide (an unchanged one is not written at all). Decided on the merge of the layers with this
@@ -390,6 +391,10 @@ pub(crate) fn refuse_limit_defined_in_another_layer(
         (
             STOP_BALANCE_KEY,
             matches!(edits.stop_below_balance_usd, StopRuleEdit::Set(_)),
+        ),
+        (
+            SUPPORTS_FAST_KEY,
+            matches!(edits.supports_fast, SupportsFastEdit::Set(_)),
         ),
     ];
     for (key, is_set) in set_keys {
@@ -429,6 +434,8 @@ fn refuse_key_defined_in_another_layer(
         "limit"
     } else if key == MANAGEMENT_KEY {
         "Management key reference"
+    } else if key == SUPPORTS_FAST_KEY {
+        "Fast setting"
     } else {
         "stop rule"
     };
@@ -988,10 +995,24 @@ const HAND_WRITTEN_PROFILE_KEYS: &[&str] = &[
     "stop_at_quota_used_percent",
     "stop_below_balance_usd",
     MANAGEMENT_KEY,
+    SUPPORTS_FAST_KEY,
 ];
 
 /// OpenRouter の Management key の参照。フォームの保存では、明示的に変えない限り引き継ぐ。
 const MANAGEMENT_KEY: &str = "management_credential";
+
+/// `openai-compatible` の Fast の提供 (`supports_fast`)。フォームの保存では、明示的に変えない限り引き継ぐ。
+const SUPPORTS_FAST_KEY: &str = "supports_fast";
+
+/// 保存時の `supports_fast` の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupportsFastEdit {
+    /// 置き換え前の値 (または未指定) を引き継ぐ。
+    #[default]
+    Keep,
+    /// この値にする。`false` は既定に戻す (キーを書かない)。
+    Set(bool),
+}
 
 /// 保存時の `show_quota` の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1030,6 +1051,7 @@ pub struct ProfileKeyEdits {
     pub max_concurrent_requests: MaxConcurrentEdit,
     pub stop_at_quota_used_percent: StopRuleEdit<u8>,
     pub stop_below_balance_usd: StopRuleEdit<u32>,
+    pub supports_fast: SupportsFastEdit,
 }
 
 impl ProfileKeyEdits {
@@ -1039,6 +1061,7 @@ impl ProfileKeyEdits {
         max_concurrent_requests: MaxConcurrentEdit::Keep,
         stop_at_quota_used_percent: StopRuleEdit::Keep,
         stop_below_balance_usd: StopRuleEdit::Keep,
+        supports_fast: SupportsFastEdit::Keep,
     };
 
     /// 指定のあるキーだけを `table` に書く (`None` はキーを消す)。
@@ -1057,6 +1080,13 @@ impl ProfileKeyEdits {
         }
         if let StopRuleEdit::Set(usd) = self.stop_below_balance_usd {
             set_integer_key(table, STOP_BALANCE_KEY, usd.map(i64::from));
+        }
+        if let SupportsFastEdit::Set(enabled) = self.supports_fast {
+            if !enabled {
+                table.remove(SUPPORTS_FAST_KEY);
+            } else if table.get(SUPPORTS_FAST_KEY).and_then(Item::as_bool) != Some(true) {
+                set_item(table, SUPPORTS_FAST_KEY, value(true));
+            }
         }
     }
 }

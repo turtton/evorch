@@ -50,6 +50,7 @@ fn subscription_composition_does_not_treat_the_token_bundle_as_a_request_api_key
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         );
         let composed = compose_providers(

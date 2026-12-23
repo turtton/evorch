@@ -214,6 +214,7 @@ fn routed_model_lists_available_profiles() {
                 default_model: Some("model-a".into()),
                 effort_levels: BTreeMap::new(),
                 api_protocol: model::ApiProtocol::OpenAiCompletions,
+                supports_fast: false,
             },
             ProfileSummary {
                 name: "profile-b".into(),
@@ -222,8 +223,33 @@ fn routed_model_lists_available_profiles() {
                 default_model: Some("model-b".into()),
                 effort_levels: BTreeMap::new(),
                 api_protocol: model::ApiProtocol::OpenAiCompletions,
+                supports_fast: false,
             },
         ]
+    );
+}
+
+// Given: a routed model whose applied configuration turns Fast on for one profile
+// When: the profiles are listed
+// Then: only that profile reports `supports_fast`
+#[test]
+fn routed_model_reports_the_applied_supports_fast() {
+    let (mut model, _) = fixture();
+    model.provider_configs.insert(
+        "local".into(),
+        config::ProviderProfileConfig {
+            supports_fast: true,
+            ..Default::default()
+        },
+    );
+    let fast: Vec<_> = model
+        .available_profiles()
+        .into_iter()
+        .map(|summary| (summary.name, summary.supports_fast))
+        .collect();
+    assert_eq!(
+        fast,
+        vec![("local".to_owned(), true), ("profile-b".to_owned(), false)]
     );
 }
 

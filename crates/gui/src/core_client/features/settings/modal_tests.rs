@@ -2777,12 +2777,14 @@ fn discard_is_off_while_the_view_of_a_save_is_awaited() {
 }
 
 /// [`bindings_view`] with `local` able to carry the fast tier (as the core judges an adapter
-/// that sends `service_tier` without a catalog) and `fast` holding `candidates`.
+/// that sends `service_tier` without a catalog, and, for a Custom provider, one whose settings have
+/// turned Fast on: `fast_not_enabled` is false) and `fast` holding `candidates`.
 fn fast_capable(letter: char, candidates: Vec<RouteCandidateView>) -> BindingSettingsView {
     let mut view = bindings_view(letter);
     view.providers[0].attributes = workbench_protocol::model_attributes::AttributeReach {
         fast: true,
         catalog: false,
+        fast_not_enabled: false,
     };
     view.routes[0].candidates = candidates;
     view
@@ -2871,6 +2873,66 @@ fn the_same_model_in_two_rows_with_other_speeds_is_saved_and_shown_again() {
             .and_then(|modal| modal.routing.as_ref())
             .is_some_and(|routing| routing.model.dirty_routes().is_empty()),
         "the save is confirmed"
+    );
+}
+
+/// [`fast_capable`] for a Custom provider whose settings have not turned Fast on.
+fn fast_not_enabled(letter: char, candidates: Vec<RouteCandidateView>) -> BindingSettingsView {
+    let mut view = fast_capable(letter, candidates);
+    view.providers[0].attributes.fast_not_enabled = true;
+    view
+}
+
+// Given: a Custom provider that can send the tier but has not turned Fast on, and a route that
+//        does not use Fast
+// When: the route is opened
+// Then: no speed choice is drawn at all, so Fast cannot be picked
+#[test]
+fn a_custom_provider_without_fast_enabled_offers_no_fast() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let one = vec![candidate("local", None, ModelKind::Chat)];
+    open_with(&mut screen, "Routing", fast_not_enabled('a', one));
+    open_route(&mut screen, "fast");
+    assert!(
+        screen
+            .query_by_label("fast candidate 1 speed Fast")
+            .is_none()
+    );
+    assert!(
+        screen
+            .query_by_label("fast candidate 1 speed Standard")
+            .is_none()
+    );
+}
+
+// Given: a saved Fast on a Custom provider that has not turned Fast on
+// When: the route is opened, the Fast row is duplicated and the route is saved
+// Then: the saved Fast stays selected, it is marked as not enabled, and the save sends it
+//       unchanged
+#[test]
+fn a_saved_custom_fast_is_kept_with_a_not_enabled_mark() {
+    use workbench_protocol::model_attributes::ModelSpeed;
+    let mut screen = loaded_with(DOCUMENT, None);
+    let rows = vec![
+        candidate("local", None, ModelKind::Chat),
+        RouteCandidateView {
+            speed: ModelSpeed::Fast,
+            ..candidate("local", None, ModelKind::Chat)
+        },
+    ];
+    open_with(&mut screen, "Routing", fast_not_enabled('a', rows));
+    open_route(&mut screen, "fast");
+    assert_eq!(speed_of(&screen, 2, "Fast"), (true, false));
+    screen.get_by_label_contains("Fast not enabled");
+
+    click(&mut screen, "Duplicate candidate 2");
+    click(&mut screen, "Save routing");
+    let save = typed_routing(&mut screen);
+    let speeds: Vec<_> = save.edits[0].candidates.iter().map(|c| c.speed).collect();
+    assert_eq!(
+        speeds,
+        vec![ModelSpeed::Standard, ModelSpeed::Fast, ModelSpeed::Standard],
+        "the saved Fast stays; the copy of it starts without the value it is not offered"
     );
 }
 

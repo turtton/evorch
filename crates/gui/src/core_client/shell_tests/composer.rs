@@ -1556,6 +1556,7 @@ fn a_speed_chosen_in_the_picker_is_saved_for_the_next_input_only_on_apply() {
         profiles[0].attributes = workbench_protocol::model_attributes::AttributeReach {
             fast: true,
             catalog: false,
+            fast_not_enabled: false,
         };
     });
     screen.settle();
@@ -1641,6 +1642,7 @@ fn opening_the_model_picker_starts_reading_the_model_lists() {
         profiles[0].attributes = workbench_protocol::model_attributes::AttributeReach {
             fast: true,
             catalog: true,
+            fast_not_enabled: false,
         };
     });
     screen.settle();

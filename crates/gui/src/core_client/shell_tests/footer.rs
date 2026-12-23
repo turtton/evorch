@@ -746,6 +746,7 @@ fn the_settings_menu_opens_model_settings_without_a_config_file_tab() {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         }],
         problem: None,
         provider_templates: vec![],

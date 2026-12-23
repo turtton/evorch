@@ -100,6 +100,7 @@ pub fn snapshot() -> SettingsSnapshot {
                 service: "evorch".into(),
                 account: "work-management".into(),
             }),
+            supports_fast: false,
         }],
         provider_templates: vec![ProviderTemplate {
             kind: ProviderKind::KimiSubscription,
@@ -323,6 +324,7 @@ pub fn samples() -> AreaSamples {
                         service: "evorch".into(),
                         account: String::new(),
                     }),
+                    supports_fast: false,
                 },
                 management_key: Some(SecretValue::new("placeholder-management-key")),
             }))),
