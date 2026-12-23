@@ -101,12 +101,20 @@ pub enum Move {
 /// Where the scroll area was seen and where it is to go.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scroll {
-    /// The reader is at the end of what is shown (true until the area has been seen).
+    /// The reader is at the end of what is shown (true until the area has been seen). Once
+    /// false it turns true only when the reader scrolls to the end or asks for it, not when a
+    /// change of width clamps the view to a shorter content.
     pub at_bottom: bool,
     /// Go to the end once.
     pub bottom_once: bool,
     /// Bring this row into view once: its top, or its bottom.
     pub to_row: Option<(u64, bool)>,
+    /// The width the rows were last laid out at.
+    pub width: Option<f32>,
+    /// The row at the top of the view, and how far down it the view starts, as a part of its height.
+    pub anchor: Option<(u64, f32)>,
+    /// The offset that puts the anchor row back where it was once the width has changed.
+    pub restore: Option<f32>,
 }
 
 impl Default for Scroll {
@@ -115,6 +123,9 @@ impl Default for Scroll {
             at_bottom: true,
             bottom_once: false,
             to_row: None,
+            width: None,
+            anchor: None,
+            restore: None,
         }
     }
 }

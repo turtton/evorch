@@ -3565,7 +3565,8 @@ async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
 // When: the next input is handed over, and another one
 // Then: the input is the typed refusal of its kind; not a byte of it reached the pipe; no
 //       Messages request was made for it; the later input is refused as that of a stopped
-//       session; no process is left; and a run of another profile goes on
+//       session; no process is left; a session of another profile that was already running
+//       answers its next turn; and a run of another profile started afterwards goes on
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
     let cases = [
@@ -3584,6 +3585,20 @@ async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
         let stub = private_dir();
         let mut run = watched(&mock, &profile, stub.path()).await;
         run_turn(run.session(), "t1", "hello").await;
+        // A session of another profile (its own service, root and profile) that was already
+        // running, with a turn behind it, before the refusal.
+        let unrelated_mock = Mock::start().await;
+        let unrelated_root = private_dir();
+        let unrelated_profile = Profile::create(unrelated_root.path(), "max", false);
+        unrelated_profile.serve(&unrelated_mock);
+        let mut unrelated = launch(
+            &unrelated_mock,
+            &unrelated_profile,
+            unrelated_profile.account(),
+        )
+        .await;
+        let frames = run_turn(session_of(&mut unrelated), "u1", "hello").await;
+        assert!(reply_of(&frames).starts_with("Mock reply"), "{case}");
         let before = run.input_bytes();
         let others = Profile {
             account_uuid: unique("another-account-uuid"),
@@ -3640,6 +3655,14 @@ async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
         assert_eq!(run.input_bytes(), before, "{case}: nothing was written");
         assert_eq!(mock.requests().len(), 1, "{case}: no Messages request");
         assert_nothing_left(&mut run).await;
+
+        // The session that was already running goes on: it is handed another turn after the
+        // refusal and answers it.
+        let frames = run_turn(session_of(&mut unrelated), "u2", "still there").await;
+        assert!(
+            reply_of(&frames).starts_with("Mock reply"),
+            "{case}: the unrelated session still answers"
+        );
 
         if case == "another account" {
             let other_mock = Mock::start().await;

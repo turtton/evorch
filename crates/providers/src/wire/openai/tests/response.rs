@@ -81,3 +81,77 @@ fn finish_reason_mapping_is_exhaustive_for_known_values() {
         assert_eq!(to_finish_reason(wire), expected);
     }
 }
+
+fn reasoning_response(message: serde_json::Value) -> Vec<ContentBlock> {
+    let wire: WireChatResponse = serde_json::from_value(json!({
+        "choices": [{"message": message, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+    }))
+    .expect("fixture must deserialize");
+    from_wire_response(&wire)
+        .expect("wire response must convert")
+        .message
+        .content
+}
+
+fn reasoning(text: &str) -> ContentBlock {
+    ContentBlock::Reasoning { text: text.into() }
+}
+
+// Given: reasoning_content / reasoning のみ・両方・空文字 / When: 変換 / Then: streaming と同じ優先順位で Reasoning ブロックになる
+#[test]
+fn non_streaming_reasoning_matches_streaming_precedence() {
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let cases = [
+        (
+            json!({"reasoning_content": "full"}),
+            vec![reasoning("full")],
+        ),
+        (json!({"reasoning": "alias"}), vec![reasoning("alias")]),
+        (
+            json!({"reasoning_content": "full", "reasoning": "alias"}),
+            vec![reasoning("full")],
+        ),
+        (
+            json!({"reasoning_content": "", "content": "a"}),
+            vec![text("a")],
+        ),
+        (json!({"reasoning": "", "content": ""}), vec![]),
+        (
+            json!({"reasoning_content": "", "reasoning": "alias"}),
+            vec![],
+        ),
+    ];
+    for (mut message, expected) in cases {
+        message["role"] = json!("assistant");
+        assert_eq!(reasoning_response(message.clone()), expected, "{message}");
+    }
+}
+
+// Given: reasoning・text・複数 tool call / When: 変換 / Then: Reasoning → Text → ToolUse の順で tool call の対応と順序が保たれる
+#[test]
+fn non_streaming_reasoning_precedes_text_and_keeps_tool_call_pairing() {
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "read", "arguments": "{}"}});
+    let blocks = reasoning_response(json!({
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_content": "think",
+        "tool_calls": [call("call_1"), call("call_2")]
+    }));
+    let tool = |id: &str| ContentBlock::ToolUse {
+        id: id.into(),
+        name: "read".into(),
+        input: json!({}),
+    };
+    assert_eq!(
+        blocks,
+        vec![
+            reasoning("think"),
+            ContentBlock::Text {
+                text: "answer".into()
+            },
+            tool("call_1"),
+            tool("call_2"),
+        ]
+    );
+}

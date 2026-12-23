@@ -33,6 +33,8 @@ impl Drop for Seal {
     }
 }
 const DAY: i64 = NANOS_PER_DAY;
+/// The family size the fixtures are sized for, kept apart from the default member limit.
+const FAMILY_MEMBERS: usize = 64;
 fn measure<T>(label: &str, work: impl FnOnce() -> T) -> T {
     measure_ms(label, work).0
 }
@@ -239,7 +241,7 @@ fn online_retention_writer_budget_measurement() {
                 let family_runs = if group.lane_shaped() {
                     0
                 } else {
-                    budget.members - 1
+                    FAMILY_MEMBERS - 1
                 };
                 for i in 0..family_runs {
                     let id = format!("run-{i}");
@@ -260,7 +262,7 @@ fn online_retention_writer_budget_measurement() {
                 if let Some(profile) = decision_profile {
                     seed_decision_budget(&tx, profile);
                 }
-                let members = budget.members as u64;
+                let members = FAMILY_MEMBERS as u64;
                 match group {
                     Group::Existing => {}
                     Group::A1 => {
@@ -351,7 +353,7 @@ fn online_retention_writer_budget_measurement() {
                 if matches!(group, Group::A1 | Group::B)
                     || (group == Group::Existing && targets == 500)
                 {
-                    assert_eq!(expected.threads.len() + expected.runs.len(), budget.members);
+                    assert_eq!(expected.threads.len() + expected.runs.len(), FAMILY_MEMBERS);
                 }
                 let binding = BindingInput {
                     ownership_root: root.to_str().unwrap().into(),
@@ -389,8 +391,7 @@ fn online_retention_writer_budget_measurement() {
                 );
                 let timing = Arc::new(Timing::default());
                 println!(
-                    "fixture threads={unrelated}, closure={}, tasks={task_count}, trigger_state={targets}, decision={decision_profile:?}, trial={trial}",
-                    budget.members
+                    "fixture threads={unrelated}, closure={FAMILY_MEMBERS}, tasks={task_count}, trigger_state={targets}, decision={decision_profile:?}, trial={trial}"
                 );
                 let admitted = request.expected.clone();
                 let (result, confirm_ms) = measure_ms(
