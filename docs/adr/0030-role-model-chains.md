@@ -181,6 +181,9 @@ switch that applies a user's new thread model selection.
   effort or generation settings differ), the cache may survive, so the earlier stricter rule still applies to that switch. Any
   required re-summary/compaction is the boundary's single history replacement; only the model-dependent System sections fixed at
   run start (family baseline and model-specific preset) may be re-selected at the first request to the new member; all other
-  System content, tools (schemas/order/descriptions), sent history, ToolResults and the cache affinity key stay unchanged.
+  System content, tools (schemas/order/descriptions), sent history, ToolResults and the cache affinity key stay unchanged,
+  except that tools the new member cannot handle may be omitted and any results of those tools included in the history must
+  be sent as text. Already-sent reasoning may also be dropped from the replay at that switch (encrypted reasoning cannot be
+  replayed to another profile, account or endpoint).
 - The rule permits a rebuild; it does not require one. Runtime behaviour does not change with this amendment. The Claude Agent SDK
   host-summary boundaries of [ADR 0048](0048-claude-subscription-agent-sdk.md) are separate and unchanged.
