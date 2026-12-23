@@ -626,6 +626,38 @@ summary_idle_timeout_secs = 60
         &record.messages,
         &["note", "call-0"],
     );
+    // The whole conversation stored before the switch, the user's and the assistant's words
+    // included, stays the unchanged start of the record whether or not the switch compacted:
+    // a re-summary only changes what the new member is sent.
+    let conversation = |messages: &[providers::Message]| -> Vec<providers::Message> {
+        messages
+            .iter()
+            .filter(|message| message.role != providers::Role::System)
+            .cloned()
+            .collect()
+    };
+    let (kept, now) = (
+        conversation(&record_before.messages),
+        conversation(&record.messages),
+    );
+    let says = |role: providers::Role, wanted: &str| {
+        kept.iter().any(|message| {
+            message.role == role
+                && message.content.iter().any(|block| {
+                    matches!(block, providers::ContentBlock::Text { text } if text.contains(wanted))
+                })
+        })
+    };
+    assert!(says(providers::Role::User, "Preserve this original goal"));
+    assert!(says(providers::Role::Assistant, &old_reply));
+    if let Some(at) = (0..kept.len()).find(|&i| now.get(i) != Some(&kept[i])) {
+        panic!(
+            "stored message {at} of {} changed or was lost at the switch: {:?} became {:?}",
+            kept.len(),
+            kept[at].role,
+            now.get(at).map(|message| message.role)
+        );
+    }
     assert_append_only(CacheProtocol::OpenAi, &after[0], &after[1]).unwrap();
     let note_blocks = |request: &Value| {
         request["messages"]
