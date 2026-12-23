@@ -564,14 +564,33 @@ async fn mcp_role_chain_switch_preserves_post_boundary_prefix() {
     assert_eq!(after.len(), 2);
     assert_frozen(&primary, &before);
     assert_usage_reuse(&before_events, 2);
-    let mut boundary = before.last().unwrap().clone();
-    boundary["model"] = json!(SMALL);
-    assert_compaction_transition(primary.protocol(), &boundary, &after[0], checkpoints[0]).unwrap();
+    // The fallback serves another model, so its first request may be rebuilt (AGENTS.md
+    // "Role-chain model switch") and is not compared with the primary's last one. The switch
+    // keeps the MCP lease, never calls the peer again for the primary's read, keeps that call
+    // and its result in the run's own record, and the new prefix is reused.
+    let marker = format!("[COMPACTION CHECKPOINT {}]", checkpoints[0]);
+    assert_eq!(after[0]["messages"].to_string().matches(&marker).count(), 1);
     assert_append_only(primary.protocol(), &after[0], &after[1]).unwrap();
-    assert_eq!(before[0]["tools"], after[0]["tools"]);
     assert_usage_reuse(&events, 2);
     assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
     assert_eq!(*project.peer.calls.lock().unwrap(), ["read", "read"]);
+    let primary_call = before[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| message["tool_calls"][0]["id"].as_str())
+        .expect("the primary's read call");
+    let record = h
+        .runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context");
+    assert!(record.messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, providers::ContentBlock::ToolResult { tool_call_id, is_error: false, .. }
+                if tool_call_id == primary_call)
+        })
+    }));
     assert_eq!(small.remaining_scripts(), 0);
     stop(&mut h, run).await;
 }

@@ -240,17 +240,27 @@ async fn reload_retargets_only_at_wire_boundaries_using_the_start_generation() {
         assert_eq!(request["model"], model);
     }
     assert_append_only(CacheProtocol::OpenAi, &wire[0], &wire[1]).unwrap();
-    let mut transition = wire[1].clone();
-    transition["model"] = json!(B);
-    transition["messages"][0]["content"] = json!(
-        system(&wire[1])
-            .replacen(BASE_A, BASE_B, 1)
-            .replacen(OLD_A, OLD_B, 1)
-    );
-    assert_append_only(CacheProtocol::OpenAi, &transition, &wire[2]).unwrap();
+    // The move to B changes the model, so its first request may be rebuilt (AGENTS.md
+    // "Role-chain model switch"); its System uses B's texts frozen at run start, not the
+    // reloaded ones, and the new prefix is reused.
+    let switched = system(&wire[2]);
+    for frozen in [BASE_B, OLD_B] {
+        assert_eq!(switched.matches(frozen).count(), 1, "{switched}");
+    }
+    for absent in [BASE_A, OLD_A, NEW_A, "Only for a new run on Gemini"] {
+        assert!(!switched.contains(absent), "{switched}");
+    }
     assert_append_only(CacheProtocol::OpenAi, &wire[2], &wire[3]).unwrap();
-    for request in &wire[4..7] {
+    for request in &wire[4..6] {
         assert_eq!(system(&wire[0]), system(request));
+    }
+    // Returning to A is another model switch: A's texts frozen at run start come back.
+    let returned = system(&wire[6]);
+    for frozen in [BASE_A, OLD_A] {
+        assert_eq!(returned.matches(frozen).count(), 1, "{returned}");
+    }
+    for absent in [BASE_B, OLD_B, NEW_A] {
+        assert!(!returned.contains(absent), "{returned}");
     }
     assert_eq!(system(&wire[7]), system(&wire[0]).replacen(OLD_A, NEW_A, 1));
     let usage = |events: &[event_bus::Event]| {
@@ -530,10 +540,14 @@ async fn anthropic_system_transitions_to_responses_instructions_then_reuses_pref
         .map(|request| request.body)
         .collect();
     assert_eq!(wire.len(), 2);
+    // Another provider and model: the first GPT request may be rebuilt (AGENTS.md "Role-chain
+    // model switch"); it carries the GPT family baseline frozen at run start, not Claude's.
+    let instructions = wire[0]["instructions"].as_str().unwrap();
     assert_eq!(
-        wire[0]["instructions"],
-        old_system.replacen(BASE_A, "GPT family baseline, frozen", 1)
+        instructions.matches("GPT family baseline, frozen").count(),
+        1
     );
+    assert!(!instructions.contains(BASE_A));
     assert_append_only(CacheProtocol::Codex, &wire[0], &wire[1]).unwrap();
     let usage = |events: &[event_bus::Event]| {
         events

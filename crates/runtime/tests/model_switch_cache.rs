@@ -290,7 +290,7 @@ summary_idle_timeout_secs = 60
     .runtime
     .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap())
     .with_compaction(config.compaction.clone());
-    // The unchanged allowed section stays in protected System across the boundary.
+    // The allowed directory stays listed in System across the boundary, never restated.
     let root = directory.path().canonicalize().unwrap();
     let shared = root.join("shared");
     std::fs::create_dir(&shared).unwrap();
@@ -565,11 +565,11 @@ summary_idle_timeout_secs = 60
     for pair in before.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }
-    // The original scenarios change only model and output ceiling. The new
-    // scenarios independently substitute the two allowed System sections.
-    let mut last_primary = before.last().unwrap().clone();
-    last_primary["model"] = json!(small_model);
-    last_primary["max_tokens"] = json!(16_384);
+    // The primary and the fallback serve different models, so the first request to the
+    // fallback may be rebuilt (AGENTS.md "Role-chain model switch") and is not compared with
+    // the primary's last one. The new member's frozen preset is the one fixed at run start.
+    let last_primary = before.last().unwrap();
+    let new_system = after[0]["messages"][0]["content"].as_str().unwrap();
     if presets != Presets::None {
         let (old, new) = match presets {
             Presets::Entry => (
@@ -589,28 +589,29 @@ summary_idle_timeout_secs = 60
         };
         let old_system = last_primary["messages"][0]["content"].as_str().unwrap();
         assert_eq!(old_system.matches(&old).count(), 1);
-        last_primary["messages"][0]["content"] = json!(old_system.replacen(&old, new, 1));
-        assert!(
-            !after[0]["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains(&old)
-        );
-        assert_eq!(after[0]["messages"][0], last_primary["messages"][0]);
+        assert!(!new_system.contains(&old));
+        if !new.is_empty() {
+            assert_eq!(new_system.matches(new.trim()).count(), 1);
+        }
     }
     if compacts {
         let (reason, checkpoint_id) = &checkpoints[0];
         assert_eq!(*reason, CompactionReason::ModelSwitch);
-        assert_compaction_transition(
-            CacheProtocol::OpenAi,
-            &last_primary,
-            &after[0],
-            checkpoint_id,
-        )
-        .unwrap();
-    } else {
-        assert_append_only(CacheProtocol::OpenAi, &last_primary, &after[0]).unwrap();
+        let marker = format!("[COMPACTION CHECKPOINT {checkpoint_id}]");
+        assert_eq!(
+            after[0]["messages"].to_string().matches(&marker).count(),
+            1,
+            "the switch's re-summary reaches the new member once"
+        );
     }
+    // What the switch keeps: no call is dispatched again, the run's own record still holds the
+    // calls completed before it, and the new member's prefix is reused (wire and mock cache).
+    support::assert_no_tool_call_redispatched(&events);
+    let record = runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context");
+    support::assert_host_record_keeps_calls(&record.messages, &["note", "call-0"]);
     assert_append_only(CacheProtocol::OpenAi, &after[0], &after[1]).unwrap();
     let note_blocks = |request: &Value| {
         request["messages"]
@@ -650,13 +651,13 @@ summary_idle_timeout_secs = 60
             .to_string()
             .contains(&listed)
     );
-    if presets == Presets::None {
-        for request in &after {
-            assert_eq!(
-                request["messages"][0], before[0]["messages"][0],
-                "System retained byte-for-byte"
-            );
-        }
+    for request in &after {
+        assert!(
+            request["messages"][0]["content"]
+                .to_string()
+                .contains(&listed),
+            "the new member's System still lists the allowed directory"
+        );
     }
     assert_eq!(restatements(before.last().unwrap()), 0);
     assert_eq!(restatements(&after[0]), 0);

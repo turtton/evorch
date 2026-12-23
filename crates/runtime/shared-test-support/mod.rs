@@ -548,6 +548,53 @@ pub fn assert_no_unexpected_input(events: &[Event]) {
     }
 }
 
+/// What a role-chain switch to another provider or resolved model still keeps (AGENTS.md cache
+/// gate): the first request to the new member may be rebuilt, but no tool call is started twice,
+/// so a call completed before the switch is never dispatched again.
+pub fn assert_no_tool_call_redispatched(events: &[Event]) {
+    let mut started: HashMap<(Option<&str>, &str), usize> = HashMap::new();
+    for event in events {
+        if let EventKind::Tool(ToolEvent::ToolStarted {
+            call_id, run_id, ..
+        }) = &event.kind
+        {
+            *started
+                .entry((run_id.as_deref(), call_id.as_str()))
+                .or_default() += 1;
+        }
+    }
+    assert!(!started.is_empty(), "no tool call was started");
+    for ((run, call), count) in started {
+        assert_eq!(
+            count, 1,
+            "tool call {call} of run {run:?} started {count} times"
+        );
+    }
+}
+
+/// The run's canonical host record (its persisted context) still holds each of `calls` with
+/// its successful result, whatever the provider request after a role-chain switch shows of it.
+pub fn assert_host_record_keeps_calls(messages: &[Message], calls: &[&str]) {
+    let holds = |found: &dyn Fn(&ContentBlock) -> bool| {
+        messages
+            .iter()
+            .any(|message| message.content.iter().any(found))
+    };
+    for call in calls {
+        assert!(
+            holds(&|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == call)),
+            "the host record lost the call {call}"
+        );
+        assert!(
+            holds(&|block| matches!(
+                block,
+                ContentBlock::ToolResult { tool_call_id, is_error: false, .. } if tool_call_id == call
+            )),
+            "the host record lost the result of {call}"
+        );
+    }
+}
+
 /// The input diagnosis of every Agent request in `events`, in send order. An Agent request
 /// without a diagnosis (no observation handle) is `None`.
 pub fn agent_diagnoses(events: &[Event]) -> Vec<Option<event_bus::CacheInputDiagnosis>> {

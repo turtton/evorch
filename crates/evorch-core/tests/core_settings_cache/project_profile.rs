@@ -844,11 +844,10 @@ async fn explicit_reload_takes_an_old_conversation_to_the_saved_selection(projec
     let sequence = [before[0].clone(), before[1].clone()];
     cache::assert_frozen(&w.first, &sequence);
     // The request after the reload is the first one on the new member, which serves another
-    // model: with only that substituted it extends what the conversation sent before, and
-    // its cache restarts on the new endpoint (the mock reported nothing read for it).
-    let mut last = before[1].clone();
-    last["model"] = serde_json::json!(SECOND_MODEL);
-    mock_openai::cache_contract::assert_append_only(w.second.protocol(), &last, &moved[0]).unwrap();
+    // model: it may be rebuilt (AGENTS.md "Role-chain model switch"), so it is not compared
+    // with what the conversation sent before, and its cache restarts on the new endpoint (the
+    // mock reported nothing read for it).
+    assert_eq!(moved[0]["model"], SECOND_MODEL);
     cache::assert_usage_reuse(&usage, 2);
     cache::assert_usage_reuse(&after, 1);
     assert_eq!(w.of(Side::Second, "fresh").len(), 1);

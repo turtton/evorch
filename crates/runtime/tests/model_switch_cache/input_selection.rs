@@ -366,7 +366,6 @@ summarizer = "structural"
         assert_eq!(pair[0]["service_tier"].as_str(), tier, "turn {i}");
         assert_eq!(pair[1]["service_tier"].as_str(), tier, "turn {i}");
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
-        assert_eq!(pair[0]["tools"], requests[0]["tools"]);
         // The diagnosis follows what was applied, not what was asked: a turn whose wire settings
         // changed carries the user-selection reason (never a warning); every other request,
         // including the second of a turn, is an ordinary append.
@@ -405,8 +404,10 @@ summarizer = "structural"
             diagnoses[i * 2 + 1].outcome,
             event_bus::CacheInputOutcome::Stable
         );
-        assert_eq!(pair[0]["messages"][0], requests[0]["messages"][0]);
-        if i > 0 {
+        // A turn that moves to another model may rebuild its first request (AGENTS.md
+        // "Role-chain model switch"); any other turn keeps System, tools and history.
+        let model_changed = i > 0 && requests[i * 2 - 1]["model"] != pair[0]["model"];
+        if i > 0 && !model_changed {
             let mut previous = requests[i * 2 - 1].clone();
             if attributes {
                 // Only the speed may differ from the previous turn: a turn that keeps it sends
@@ -460,6 +461,15 @@ summarizer = "structural"
             }
         }
     }
+    // No switch dispatches a completed call again, and the run's own record keeps every call.
+    support::assert_no_tool_call_redispatched(&observed);
+    let record = runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context");
+    let calls: Vec<_> = (0..choices.len()).map(|i| format!("call-{i}")).collect();
+    let calls: Vec<_> = calls.iter().map(String::as_str).collect();
+    support::assert_host_record_keeps_calls(&record.messages, &calls);
     assert_eq!(mock.remaining_scripts(), 0);
     runtime.cancel(run).unwrap();
     runtime.wait(run).await.unwrap();
