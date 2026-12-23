@@ -97,6 +97,8 @@ pub struct TrialCardView<'a> {
     pub started_at: Option<&'a str>,
     /// Files of the trial that were there and unusable.
     pub problems: usize,
+    /// The trial that is open beside the cards.
+    pub selected: bool,
 }
 
 fn status_of(card: &TrialCardView<'_>) -> Option<EvaluationRunStatus> {
@@ -157,7 +159,12 @@ pub fn trial_card(ui: &mut Ui, width: f32, card: &TrialCardView<'_>) -> Response
     let id = ui.next_auto_id();
     let inner_width = (width - 2.0 * (SP_3 + 1.0)).max(0.0);
     let numbers = trial_numbers(card);
-    let frame = surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
+    let fill = if card.selected {
+        palette().ACTIVE_ROW
+    } else {
+        palette().SURFACE_RAISED
+    };
+    let frame = surface_frame(fill).show(ui, |ui| {
         ui.set_width(inner_width);
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
@@ -212,7 +219,7 @@ pub fn trial_card(ui: &mut Ui, width: f32, card: &TrialCardView<'_>) -> Response
         CornerRadius::same(R_MD),
         tone,
     );
-    if response.hovered() || response.has_focus() {
+    if card.selected || response.hovered() || response.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::same(R_MD),

@@ -28,11 +28,21 @@ use crate::panes::evaluation_trial_widgets::{
     trial_is_running, trial_state_word, trial_summary, trial_tone,
 };
 use crate::panes::evaluation_widgets::{member_is_active, problem_line, problem_word};
-use crate::theme::text::{h3, h4, muted};
+use crate::theme::icons;
+use crate::theme::text::{h3, muted};
 use crate::theme::tokens::{SP_2, palette};
+use crate::theme::widgets::{ghost_icon_button, icon_button};
 
-/// The width a column of trial cards is given at least; narrower, the columns stack.
-const COLUMN_MIN_WIDTH: f32 = 220.0;
+/// Where an opened trial is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chrome {
+    /// The whole of the tab, as one page of the column.
+    Stacked,
+    /// A panel beside the thread's page.
+    Panel,
+    /// The whole width beside the groups' rail.
+    Full,
+}
 
 /// One trial of one member of one group: what a read of it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +118,9 @@ pub struct Trials {
     pub open: Option<Open>,
     /// What the person last chose to look at; kept from one trial to the next.
     pub pref: View,
+    /// The opened trial is shown over the whole width: kept from one trial to the next, and
+    /// ended when the trial is closed.
+    pub full: bool,
     pub caps: Caps,
 }
 
@@ -118,6 +131,28 @@ impl Trials {
         self.list_request = None;
         self.list_due = false;
         self.open = None;
+        self.full = false;
+    }
+
+    /// The member's trial cards in the order they are shown: the configurations in plan order
+    /// and the repeats of one by number.
+    pub fn ordered(&self) -> Vec<&EvaluationTrialCard> {
+        let Some(list) = &self.list else {
+            return Vec::new();
+        };
+        let mut labels: Vec<&str> = Vec::new();
+        for card in &list.trials {
+            if !labels.contains(&card.trial.label.as_str()) {
+                labels.push(card.trial.label.as_str());
+            }
+        }
+        let mut order = Vec::with_capacity(list.trials.len());
+        for label in labels {
+            let start = order.len();
+            order.extend(list.trials.iter().filter(|card| card.trial.label == label));
+            order[start..].sort_by_key(|card| card.trial.index);
+        }
+        order
     }
 
     /// A session began again: the reads are made again, the opened trial from its start.
@@ -222,14 +257,47 @@ impl EvaluationFeature {
         })
     }
 
+    /// Opens `trial`, in place of the one open: the asks out for that one are let go of first
+    /// ([`Self::drop_open_trial`]), so that a trial opened again after another one does not meet
+    /// the answers of its earlier opening. The one already open stays as it is.
     pub(super) fn open_trial(&mut self, trial: EvaluationTrialRef) {
-        if let Some(key) = self.trial_key(trial) {
-            self.trials.open_trial(key);
+        let Some(key) = self.trial_key(trial) else {
+            return;
+        };
+        if self
+            .trials
+            .open
+            .as_ref()
+            .is_some_and(|open| open.key == key)
+        {
+            return;
         }
+        self.drop_open_trial();
+        self.trials.open_trial(key);
     }
 
     pub(super) fn close_trial(&mut self) {
-        self.trials.open = None;
+        self.drop_open_trial();
+        self.trials.full = false;
+    }
+
+    /// Opens the trial `step` places on in the order the cards are shown; at an end nothing
+    /// happens.
+    pub(super) fn step_trial(&mut self, step: isize) {
+        let Some(open) = &self.trials.open else {
+            return;
+        };
+        let order = self.trials.ordered();
+        let Some(at) = order.iter().position(|card| card.trial == open.key.trial) else {
+            return;
+        };
+        if let Some(next) = at
+            .checked_add_signed(step)
+            .and_then(|next| order.get(next))
+            .map(|card| card.trial.clone())
+        {
+            self.open_trial(next);
+        }
     }
 
     /// Lets go of the opened trial and of the asks out for its summary and its conversation. Only
@@ -490,7 +558,11 @@ impl EvaluationFeature {
 
     // ---- drawing --------------------------------------------------------------------------
 
-    fn card_view<'a>(label_index: &'a str, card: &'a EvaluationTrialCard) -> TrialCardView<'a> {
+    fn card_view<'a>(
+        label_index: &'a str,
+        card: &'a EvaluationTrialCard,
+        selected: bool,
+    ) -> TrialCardView<'a> {
         TrialCardView {
             title: label_index,
             state: card.state,
@@ -498,14 +570,15 @@ impl EvaluationFeature {
             tokens: card.tokens,
             started_at: card.started_at.as_deref(),
             problems: card.problems.len(),
+            selected,
         }
     }
 
-    /// The trials of the member as cards, one column for each configuration in plan order and the
-    /// repeats of a configuration by number. Returns the trial pressed.
-    pub(super) fn trial_columns(&self, ui: &mut egui::Ui) -> Option<EvaluationTrialRef> {
+    /// The trials of the member as cards in one column: a heading for each configuration in plan
+    /// order and, under it, its repeats by number, the open one marked. What the list leaves out
+    /// and a replay that cannot be used end it. Returns the trial pressed.
+    pub(super) fn trial_list(&self, ui: &mut egui::Ui) -> Option<EvaluationTrialRef> {
         ui.add_space(SP_2);
-        ui.label(h4("Trials"));
         let Some(list) = &self.trials.list else {
             match self.trials.list_read.phase() {
                 Phase::Idle | Phase::Waiting => {
@@ -518,45 +591,23 @@ impl EvaluationFeature {
         if !matches!(self.trials.list_read.phase(), Phase::Ready | Phase::Waiting) {
             phase_label(ui, self.trials.list_read.phase());
         }
-        let mut labels: Vec<&str> = Vec::new();
-        for card in &list.trials {
-            if !labels.contains(&card.trial.label.as_str()) {
-                labels.push(card.trial.label.as_str());
-            }
-        }
+        let cards = self.trials.ordered();
+        let opened = self.trials.open.as_ref().map(|open| &open.key.trial);
         let mut open = None;
-        if labels.is_empty() {
+        if cards.is_empty() {
             ui.label(muted("No trials are planned or recorded yet."));
-        } else {
-            let gap = SP_2;
-            let fit =
-                (((ui.available_width() + gap) / (COLUMN_MIN_WIDTH + gap)).floor() as usize).max(1);
-            let per_row = fit.min(labels.len());
-            for chunk in labels.chunks(per_row) {
-                let width =
-                    (ui.available_width() - gap * (chunk.len() - 1) as f32) / chunk.len() as f32;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for label in chunk {
-                        ui.vertical(|ui| {
-                            ui.set_width(width);
-                            ui.label(muted(*label).strong());
-                            let mut cards: Vec<&EvaluationTrialCard> = list
-                                .trials
-                                .iter()
-                                .filter(|card| card.trial.label == *label)
-                                .collect();
-                            cards.sort_by_key(|card| card.trial.index);
-                            for card in cards {
-                                let title = format!("{} #{}", card.trial.label, card.trial.index);
-                                let view = Self::card_view(&title, card);
-                                if trial_card(ui, width, &view).clicked() {
-                                    open = Some(card.trial.clone());
-                                }
-                            }
-                        });
-                    }
-                });
+        }
+        let width = ui.available_width();
+        let mut heading: Option<&str> = None;
+        for card in cards {
+            if heading != Some(card.trial.label.as_str()) {
+                heading = Some(card.trial.label.as_str());
+                ui.label(muted(card.trial.label.as_str()).strong());
+            }
+            let title = format!("{} #{}", card.trial.label, card.trial.index);
+            let view = Self::card_view(&title, card, opened == Some(&card.trial));
+            if trial_card(ui, width, &view).clicked() {
+                open = Some(card.trial.clone());
             }
         }
         if list.trials_omitted > 0 {
@@ -575,7 +626,9 @@ impl EvaluationFeature {
     }
 
     /// The screen of one opened trial: its heading, then its Summary or its conversation.
-    pub(super) fn trial_page(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+    /// `chrome` is where it is shown; beside the thread's page and over the whole width it
+    /// carries the buttons that change that.
+    pub(super) fn trial_page(&mut self, ui: &mut egui::Ui, chrome: Chrome) -> Option<Go> {
         let live_member = self.live_member_shown();
         let card = {
             let open = self.trials.open.as_ref()?;
@@ -591,6 +644,24 @@ impl EvaluationFeature {
         let word = trial_state_word(state, status);
         let tone = trial_tone(state, status);
         let running = trial_is_running(state);
+        let mut go = None;
+        if chrome != Chrome::Stacked {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, icons::X, "Close trial").clicked() {
+                        go = Some(Go::MemberOnly);
+                    }
+                    let (icon, name) = if chrome == Chrome::Full {
+                        (icons::ARROWS_IN_SIMPLE, "Back to panel")
+                    } else {
+                        (icons::ARROWS_OUT_SIMPLE, "Full view")
+                    };
+                    if ghost_icon_button(ui, icon, name).clicked() {
+                        go = Some(Go::Full(chrome == Chrome::Panel));
+                    }
+                });
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(h3(format!(
                 "{} #{}",
@@ -641,26 +712,40 @@ impl EvaluationFeature {
             }
         });
         ui.separator();
-        let mut go = None;
         match open.shown {
             View::Summary => {
-                if let Some(summary) = &open.summary {
-                    if let Some(SummaryAction::OpenReport) = trial_summary(ui, summary, running) {
-                        go = Some(Go::Report);
+                let summary = |ui: &mut egui::Ui| {
+                    if let Some(summary) = &open.summary {
+                        if let Some(SummaryAction::OpenReport) = trial_summary(ui, summary, running)
+                        {
+                            return Some(Go::Report);
+                        }
+                    } else {
+                        match open.summary_read.phase() {
+                            Phase::Failed(text) => {
+                                ui.colored_label(palette().ERROR_FG, text);
+                            }
+                            _ if is_waiting(state) => {
+                                ui.label(muted("The summary appears when this run ends."));
+                            }
+                            _ => {
+                                ui.label(muted("Loading the summary…"));
+                            }
+                        }
                     }
+                    None
+                };
+                // Beside the page the trial has the height of the tab, and the summary scrolls in it.
+                let report = if chrome == Chrome::Stacked {
+                    summary(ui)
                 } else {
-                    match open.summary_read.phase() {
-                        Phase::Failed(text) => {
-                            ui.colored_label(palette().ERROR_FG, text);
-                        }
-                        _ if is_waiting(state) => {
-                            ui.label(muted("The summary appears when this run ends."));
-                        }
-                        _ => {
-                            ui.label(muted("Loading the summary…"));
-                        }
-                    }
-                }
+                    ScrollArea::vertical()
+                        .id_salt("evaluation-trial-summary")
+                        .auto_shrink([false, false])
+                        .show(ui, summary)
+                        .inner
+                };
+                go = go.or(report);
             }
             View::Transcript => draw_transcript(ui, open),
         }
@@ -713,28 +798,82 @@ fn draw_transcript(ui: &mut egui::Ui, open: &mut Open) {
     let bottom_once = std::mem::take(&mut transcript.scroll.bottom_once);
     let height = list_height(ui, &[]);
     let empty = transcript.is_empty();
-    let rows = transcript.rows();
-    let output = ScrollArea::vertical()
+    // `at_bottom` is the reader's wish to follow the end, so only the reader's own scrolling
+    // changes it. It is read here before it changes: the egui area keeps the end sticky by
+    // itself whenever a layout change (the panel and the whole width wrap lines differently)
+    // clamps the offset to a new, smaller end, and that is not the reader coming back.
+    let was_at_bottom = transcript.scroll.at_bottom;
+    let width = ui.available_width();
+    let resized = transcript
+        .scroll
+        .width
+        .is_some_and(|before| (before - width).abs() > 0.5);
+    transcript.scroll.width = Some(width);
+    let sticks = follow && was_at_bottom;
+    let anchor = transcript.scroll.anchor;
+    let mut area = ScrollArea::vertical()
         .id_salt("evaluation-trial-transcript")
         .max_height(height)
         .auto_shrink([false, true])
-        .stick_to_bottom(follow)
-        .show(ui, |ui| {
-            for row in rows {
-                let response = transcript_row(ui, row);
-                if let Some((wanted, top)) = want
-                    && wanted == row.row
+        .stick_to_bottom(sticks);
+    if let Some(offset) = transcript.scroll.restore.take() {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let rows = transcript.rows();
+    let mut started_at = 0.0_f32;
+    // The row at the top of the view and how far down it the view starts (as a part of its
+    // height, which the width changes), or, after the width changed, where that row is now.
+    let mut seen: Option<(u64, f32)> = None;
+    let mut moved_to = None;
+    let output = area.show_viewport(ui, |ui, viewport| {
+        started_at = viewport.min.y;
+        let origin = ui.cursor().min.y;
+        for row in rows {
+            let response = transcript_row(ui, row);
+            if let Some((wanted, top)) = want
+                && wanted == row.row
+            {
+                response.scroll_to_me(Some(if top { Align::TOP } else { Align::BOTTOM }));
+            }
+            let (top, bottom) = (response.rect.min.y - origin, response.rect.max.y - origin);
+            if resized {
+                if let Some((kept, inside)) = anchor
+                    && kept == row.row
                 {
-                    response.scroll_to_me(Some(if top { Align::TOP } else { Align::BOTTOM }));
+                    moved_to = Some(top + inside * (bottom - top).max(1.0));
                 }
+            } else if seen.is_none() && bottom > viewport.min.y {
+                seen = Some((row.row, (viewport.min.y - top) / (bottom - top).max(1.0)));
             }
-            if bottom_once {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-            }
-        });
-    let at_bottom = output.state.unclamped_offset().y + output.inner_rect.height()
-        >= output.content_size.y - 2.0;
+        }
+        if bottom_once {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+    });
+    let ends_at = |offset: f32| offset + output.inner_rect.height() >= output.content_size.y - 2.0;
+    let now_at_end = ends_at(output.state.unclamped_offset().y);
+    let at_bottom = if was_at_bottom {
+        now_at_end
+    } else {
+        // The reader above the end comes back only by getting there: the area was not already
+        // at the end of the content as it is now when the frame began (that is the clamp of a
+        // shorter content), or they asked for the end.
+        now_at_end && (bottom_once || !ends_at(started_at))
+    };
     transcript.scroll.at_bottom = at_bottom;
+    if resized {
+        // What the reader reads stays at the top of the view once the lines wrap as they do now.
+        if !sticks
+            && want.is_none()
+            && !bottom_once
+            && let Some(offset) = moved_to
+        {
+            transcript.scroll.restore = Some(offset);
+            ui.ctx().request_repaint();
+        }
+    } else {
+        transcript.scroll.anchor = seen;
+    }
     if empty && transcript.unreadable.is_none() && transcript.requested {
         let text = if live {
             "Nothing has been said yet."
