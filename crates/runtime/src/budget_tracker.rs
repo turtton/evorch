@@ -86,11 +86,15 @@ pub struct BudgetSettings {
     pub max_identical_tool_call_repeats: u32,
 }
 
+/// The default is "1000 tool calls, no elapsed-time cap, no token cap". It is
+/// also the "unspecified" value: a run registered with exactly this budget gets
+/// the runtime-wide shared budget instead. [`Self::lane_scope`] always differs
+/// from it (at least in `max_tool_calls`).
 impl Default for BudgetSettings {
     fn default() -> Self {
         Self {
             max_tool_calls: ResourceLimit::Bounded(1000),
-            max_elapsed: ResourceLimit::Bounded(Duration::from_secs(2 * 60 * 60)),
+            max_elapsed: ResourceLimit::Unlimited,
             max_tokens: ResourceLimit::Unlimited,
             max_file_rereads: 20,
             max_no_progress_rounds: 100,
@@ -120,7 +124,36 @@ impl BudgetSettings {
     pub fn lane_scope() -> Self {
         Self::default().with_unlimited_resources()
     }
+
+    /// Resolves a budget read back from a persisted record.
+    ///
+    /// A record written before the elapsed-time cap was removed holds the old
+    /// `default()` for an unspecified budget. That value equals neither the
+    /// new `default()` nor `lane_scope()`, so registration would keep it as an
+    /// explicit budget; read it as "unspecified" again. Any other value is
+    /// returned unchanged. Only for reading persisted budgets: the stored
+    /// record is never rewritten and explicit budgets are never normalized.
+    #[must_use]
+    pub(crate) fn normalize_persisted(self) -> Self {
+        if self == LEGACY_DEFAULT {
+            Self::default()
+        } else {
+            self
+        }
+    }
 }
+
+/// The `default()` before the elapsed-time cap was removed (1000 tool calls,
+/// 2 hours, no token cap). Written out in full so later changes to `default()`
+/// cannot move it. Only for [`BudgetSettings::normalize_persisted`].
+const LEGACY_DEFAULT: BudgetSettings = BudgetSettings {
+    max_tool_calls: ResourceLimit::Bounded(1000),
+    max_elapsed: ResourceLimit::Bounded(Duration::from_secs(2 * 60 * 60)),
+    max_tokens: ResourceLimit::Unlimited,
+    max_file_rereads: 20,
+    max_no_progress_rounds: 100,
+    max_identical_tool_call_repeats: 10,
+};
 
 impl From<&config::BudgetConfig> for BudgetSettings {
     fn from(config: &config::BudgetConfig) -> Self {
@@ -129,7 +162,11 @@ impl From<&config::BudgetConfig> for BudgetSettings {
             max_tokens: config
                 .max_tokens
                 .map_or(ResourceLimit::Unlimited, ResourceLimit::Bounded),
-            max_elapsed: ResourceLimit::Bounded(Duration::from_secs(config.max_elapsed_secs)),
+            max_elapsed: config
+                .max_elapsed_secs
+                .map_or(ResourceLimit::Unlimited, |secs| {
+                    ResourceLimit::Bounded(Duration::from_secs(secs))
+                }),
             max_no_progress_rounds: config.max_no_progress_rounds,
             max_file_rereads: config.max_file_rereads,
             max_identical_tool_call_repeats: config.max_identical_tool_call_repeats,

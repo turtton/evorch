@@ -3000,7 +3000,7 @@ impl AgentRuntime {
         let thread = event_bus::escalation_thread_id(&target.to_string());
         self.bind_thread_root(&thread, target)?;
         let config = RunConfig {
-            budget: pending.budget.clone(),
+            budget: pending.budget.clone().normalize_persisted(),
             lane_scope: descriptor.lane_scope,
             interactive: descriptor.interactive,
             keep_alive: descriptor.keep_alive,

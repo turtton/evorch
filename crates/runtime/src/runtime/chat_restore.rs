@@ -1105,7 +1105,7 @@ impl AgentRuntime {
             spawn_credits: descriptor.spawn_credits.clone(),
             budget: pending_handoff
                 .as_ref()
-                .map(|pending| pending.budget.clone())
+                .map(|pending| pending.budget.clone().normalize_persisted())
                 .unwrap_or_else(|| authority.budget.clone()),
             project_root,
             initial_prompt_id: prompt_id,

@@ -7,7 +7,7 @@ fn maps_all_configured_budgets_without_changing_other_limits() {
     let config = BudgetConfig {
         max_tool_calls: 31,
         max_tokens: Some(123_456),
-        max_elapsed_secs: 600,
+        max_elapsed_secs: Some(600),
         max_no_progress_rounds: 7,
         max_file_rereads: 9,
         max_identical_tool_call_repeats: 2,
@@ -32,13 +32,10 @@ fn maps_all_configured_budgets_without_changing_other_limits() {
 fn default_config_maps_to_the_runtime_defaults() {
     // Given/When: the untouched config schema defaults become runtime settings.
     let settings = BudgetSettings::from(&BudgetConfig::default());
-    // Then: 1000 calls, 2 hours and no token cap are preserved, none of them lifted.
+    // Then: 1000 calls is kept, and neither elapsed time nor tokens has a cap.
     assert_eq!(settings, BudgetSettings::default());
     assert_eq!(settings.max_tool_calls, ResourceLimit::Bounded(1000));
-    assert_eq!(
-        settings.max_elapsed,
-        ResourceLimit::Bounded(std::time::Duration::from_secs(7_200))
-    );
+    assert_eq!(settings.max_elapsed, ResourceLimit::Unlimited);
     assert_eq!(settings.max_tokens, ResourceLimit::Unlimited);
 }
 
@@ -47,7 +44,7 @@ fn config_values_are_never_mapped_to_unlimited_caps() {
     // Given: a config with the largest representable caps.
     let config = BudgetConfig {
         max_tool_calls: u32::MAX,
-        max_elapsed_secs: u64::MAX,
+        max_elapsed_secs: Some(u64::MAX),
         max_tokens: Some(u64::MAX),
         ..Default::default()
     };
@@ -56,4 +53,13 @@ fn config_values_are_never_mapped_to_unlimited_caps() {
     assert_eq!(settings.max_tool_calls, ResourceLimit::Bounded(u32::MAX));
     assert_eq!(settings.max_tokens, ResourceLimit::Bounded(u64::MAX));
     assert!(matches!(settings.max_elapsed, ResourceLimit::Bounded(_)));
+    // And: an explicit zero is a real (immediately exhausted) cap, not "unset".
+    let zero = BudgetSettings::from(&BudgetConfig {
+        max_elapsed_secs: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(
+        zero.max_elapsed,
+        ResourceLimit::Bounded(std::time::Duration::ZERO)
+    );
 }

@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::budget_tracker::{BudgetContext, BudgetDecision};
+use crate::budget_tracker::{BudgetContext, BudgetDecision, BudgetSettings, ResourceLimit};
 use crate::escalation_review::support::SingleQuestion as _;
 use event_bus::{AgentMessage, AgentMessageKind, EventKind, OrchestratorEvent};
 use futures_util::poll;
@@ -128,6 +128,8 @@ async fn running_parent_messages_reset_on_consumption_not_arrival() {
 #[tokio::test(start_paused = true)]
 async fn interactive_parent_turns_get_fresh_windows_and_still_exclude_waiting() {
     let (_cancel, _runtime, mut state) = child_fixture().await;
+    // The default has no elapsed-time cap; an explicit one keeps the waiting exclusion observable.
+    state.task.config.budget.max_elapsed = ResourceLimit::Bounded(Duration::from_secs(7_200));
     let (_input, input_rx) = tokio::sync::mpsc::channel(1);
     state.channels.inbox_rx = input_rx.into();
     for checkpoint in [50, 100] {
@@ -327,4 +329,74 @@ async fn parent_answers_reset_once_on_injection_not_when_stored() {
     tokio::time::advance(Duration::from_secs(7)).await;
     assert!(!state.flush_user_answers().unwrap());
     assert_eq!(elapsed_ms(&mut state, 150), 7_000);
+}
+
+/// The budgets a started root and its child resolve to at registration.
+async fn started_root_and_child_budgets(
+    config: Option<&config::Config>,
+) -> (BudgetSettings, BudgetSettings) {
+    let bus = Arc::new(EventBus::new(128));
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let mut runtime = crate::AgentRuntime::new(
+        bus.clone(),
+        Arc::new(ToolExecutor::new(bus)),
+        Arc::new(StartedModel(started)),
+    );
+    if let Some(config) = config {
+        runtime = runtime.with_model_resolution_and_catalog_cache(
+            config,
+            None,
+            None,
+            Arc::new(providers::CodexCatalogCache::new()),
+        );
+    }
+    let root = runtime.delegate_background(Role::Orchestrator, "root".into(), RunConfig::default());
+    starts.recv().await.unwrap();
+    let child = runtime
+        .delegate_background_as_child(root, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    starts.recv().await.unwrap();
+    let budget = |id: RunId| {
+        runtime
+            .shared
+            .runs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .config
+            .budget
+            .clone()
+    };
+    (budget(root), budget(child))
+}
+
+#[tokio::test]
+async fn configured_runtime_defaults_leave_root_and_child_without_an_elapsed_cap() {
+    let (root, child) = started_root_and_child_budgets(Some(&config::Config::default())).await;
+    for budget in [root, child] {
+        assert_eq!(budget.max_elapsed, ResourceLimit::Unlimited);
+        assert_eq!(budget.max_tool_calls, ResourceLimit::Bounded(1000));
+    }
+}
+
+#[tokio::test]
+async fn configured_elapsed_cap_applies_to_root_and_child() {
+    let mut config = config::Config::default();
+    config.budget.max_elapsed_secs = Some(600);
+    let (root, child) = started_root_and_child_budgets(Some(&config)).await;
+    for budget in [root, child] {
+        assert_eq!(
+            budget.max_elapsed,
+            ResourceLimit::Bounded(Duration::from_secs(600))
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtime_without_configuration_leaves_root_and_child_without_an_elapsed_cap() {
+    let (root, child) = started_root_and_child_budgets(None).await;
+    for budget in [root, child] {
+        assert_eq!(budget.max_elapsed, ResourceLimit::Unlimited);
+    }
 }
