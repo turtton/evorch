@@ -71,6 +71,37 @@ fn history(specs: &[Spec]) -> Vec<Message> {
     ]
 }
 
+fn history_with_call(id: &str, name: &str) -> Vec<Message> {
+    vec![
+        message(
+            Role::System,
+            vec![ContentBlock::Text { text: "sys".into() }],
+        ),
+        message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "goal".into(),
+            }],
+        ),
+        message(
+            Role::Assistant,
+            vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            }],
+        ),
+        message(
+            Role::User,
+            vec![ContentBlock::ToolResult {
+                tool_call_id: id.into(),
+                content: vec![text("ok")],
+                is_error: false,
+            }],
+        ),
+    ]
+}
+
 fn render(messages: &[Message], budget: usize) -> Result<ResultSection, ResultSectionError> {
     render_result_section(messages, ASSISTANT, &TypedValues::new(), budget)
 }
@@ -244,6 +275,30 @@ fn renders_every_call_in_batch_order_with_identity_rows() {
     assert!(section.text.contains("> before\n> after\n"));
     assert!(section.text.contains("> exit 1\n"));
     assert_section_shape(&section);
+}
+
+#[test]
+fn a_credential_in_the_call_id_is_redacted_in_the_results_column() {
+    let secret = format!("ghp_{}", "G".repeat(36));
+    let id = format!("call-{secret}");
+    let messages = history_with_call(&id, "safe_tool");
+
+    let section = render(&messages, BIG).unwrap();
+
+    assert!(!section.text.contains(&secret));
+    assert!(section.text.contains("[REDACTED:github-token]"));
+}
+
+#[test]
+fn a_credential_in_the_tool_name_is_redacted_in_the_results_column() {
+    let secret = format!("ghp_{}", "G".repeat(36));
+    let name = format!("tool-{secret}");
+    let messages = history_with_call("safe-id", &name);
+
+    let section = render(&messages, BIG).unwrap();
+
+    assert!(!section.text.contains(&secret));
+    assert!(section.text.contains("[REDACTED:github-token]"));
 }
 
 // Given: a history with a system message, reasoning, text and tool blocks before the results
