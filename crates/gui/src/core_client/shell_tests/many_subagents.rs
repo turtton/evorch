@@ -392,12 +392,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
         let (_, queries) = screen.flush_recording(ROWS);
         inspect(&screen, queries);
     }
-    screen
-        .harness
-        .get_by_label("Effective 33.3 tok/s (avg 50.0)");
-    screen
-        .harness
-        .get_by_label("Generation ~45.0 tok/s (avg ~75.0)");
+    screen.harness.get_by_label("TPS ~45.0 tok/s (avg ~75.0)");
     screen.harness.get_by_label("TTFT 300ms (avg 900ms)");
     // The runs list is scrolled with the wheel until its tail comes into view and asks for the
     // next page.
@@ -522,10 +517,7 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
     // The list card and the stacked pane both carry the name.
     assert!(screen.harness.get_all_by_label("kid 0").count() >= 1);
     screen.harness.get_by_label("TTFT avg 900ms");
-    screen
-        .harness
-        .get_by_label("Generation avg ~75.0 tok/s")
-        .hover();
+    screen.harness.get_by_label("TPS avg ~75.0 tok/s").hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(

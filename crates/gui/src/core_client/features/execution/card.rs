@@ -5,8 +5,8 @@ use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
-        GENERATION_HINT, RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint,
-        cache_notice, cache_text, context_metric, generation_rate_value, rate_value, ttft_text,
+        RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
+        context_metric, generation_rate_value, rate_value, tps_tooltip, tps_value, ttft_text,
         wall_text,
     },
 };
@@ -77,27 +77,24 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
             let (label, hint) = cache_notice(notice);
             metric_detailed(ui, &label, &hint, true);
         }
-        metric_detailed(
-            ui,
-            &format!("Effective avg {} tok/s", rate_value(average.tokens_per_second_x10)),
-            &format!(
-                "{RATE_HINT}\nShown: average of the run's retained requests. Latest request: {} tok/s",
-                rate_value(latest.tokens_per_second_x10)
-            ),
-            false,
-        );
-        metric_detailed(
-            ui,
-            &format!(
-                "Generation avg {} tok/s",
-                generation_rate_value(average.generation_tokens_per_second_x10)
-            ),
-            &format!(
-                "{GENERATION_HINT}\nShown: average of the run's retained requests. Latest request: {} tok/s",
-                generation_rate_value(latest.generation_tokens_per_second_x10)
-            ),
-            false,
-        );
+        if let Some(average_tps) = tps_value(
+            average.generation_tokens_per_second_x10,
+            average.tokens_per_second_x10,
+        ) {
+            let hint = tps_tooltip(
+                &format!(
+                    "Average: {} tok/s; latest: {} tok/s",
+                    generation_rate_value(average.generation_tokens_per_second_x10),
+                    generation_rate_value(latest.generation_tokens_per_second_x10),
+                ),
+                &format!(
+                    "Average: {} tok/s; latest: {} tok/s",
+                    rate_value(average.tokens_per_second_x10),
+                    rate_value(latest.tokens_per_second_x10),
+                ),
+            );
+            metric_detailed(ui, &format!("TPS avg {average_tps} tok/s"), &hint, false);
+        }
         metric_detailed(
             ui,
             &format!("TTFT avg {}", ttft_text(average.generation_ttft_ms)),
@@ -299,13 +296,8 @@ mod tests {
         namespaces::diagnostics::{RequestTiming, UsageTotals, UsageValue},
     };
 
-    // Given: a run whose latest request and retained-request average differ, including both
-    //        rate measures and the TTFT
-    // When: its metric row is drawn and the rates and TTFT are hovered
-    // Then: the row shows the averages and the latest request's cache rate, and the hovers name
-    //       the latest request, the estimate and the cumulative cache tokens
     #[test]
-    fn a_wrapped_metric_row_shows_averages_and_hovers_the_latest_request() {
+    fn metric_row_shows_preferred_tps_and_tooltips_both_rates() {
         let usage = RunUsage {
             measured: None,
             wall_ms: 0,
@@ -361,27 +353,17 @@ mod tests {
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
-        harness.get_by_label("Effective avg 50.0 tok/s");
-        harness.get_by_label("Generation avg ~98.7 tok/s");
+        harness.get_by_label("TPS avg ~98.7 tok/s");
         harness.get_by_label("TTFT avg 900ms");
         harness.get_by_label("ctx 25%");
-        assert!(harness.query_by_label("33.3 tok/s").is_none());
         assert!(harness.query_by_label("TTFT 840ms").is_none());
-        // Each hover moves the pointer off the row first: an open tooltip would otherwise stay
-        // under the pointer and be the one read.
         let away = egui::pos2(220.0, 200.0);
-        harness.get_by_label("Effective avg 50.0 tok/s").hover();
+        harness.get_by_label("TPS avg ~98.7 tok/s").hover();
         harness.run();
-        harness.get_by_label_contains("Latest request: 33.3 tok/s");
-        harness.hover_at(away);
-        harness.run();
-        {
-            // A wrapped label's centre falls between its two lines; hover its first line.
-            let rect = harness.get_by_label("Generation avg ~98.7 tok/s").rect();
-            harness.hover_at(egui::pos2(rect.left() + 30.0, rect.bottom() - 5.0));
-        }
-        harness.run();
-        harness.get_by_label_contains("Latest request: ~123.4 tok/s");
+        harness.get_by_label_contains("Generation: output speed after first token");
+        harness.get_by_label_contains("Average: ~98.7 tok/s; latest: ~123.4 tok/s");
+        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
+        harness.get_by_label_contains("Average: 50.0 tok/s; latest: 33.3 tok/s");
         harness.hover_at(away);
         harness.run();
         harness.get_by_label("TTFT avg 900ms").hover();
@@ -393,11 +375,8 @@ mod tests {
         harness.get_by_label_contains("Cumulative cached / all input tokens: 30 / 100");
     }
 
-    // Given: a run with no observed generation span or generation TTFT
-    // When: its metric row is drawn
-    // Then: the missing values are dashes, never a fake zero or a `~` before a dash
     #[test]
-    fn a_missing_generation_is_a_dash_without_the_estimate_mark() {
+    fn a_missing_tps_average_omits_tps_and_keeps_missing_ttft() {
         let usage = RunUsage {
             measured: None,
             wall_ms: 0,
@@ -424,10 +403,51 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("Effective avg — tok/s");
-        harness.get_by_label("Generation avg — tok/s");
+        assert!(harness.query_by_label("TPS avg — tok/s").is_none());
         harness.get_by_label("TTFT avg —");
-        assert!(harness.query_by_label("Generation avg ~— tok/s").is_none());
+    }
+
+    #[test]
+    fn a_missing_generation_falls_back_to_effective_tps() {
+        let usage = RunUsage {
+            measured: None,
+            wall_ms: 0,
+            running: false,
+            run: RunId::new("child").unwrap(),
+            total: Default::default(),
+            latest: RequestTiming {
+                tokens_per_second_x10: Some(333),
+                ..Default::default()
+            },
+            average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ..Default::default()
+            },
+        };
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(230.0, 220.0))
+            .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                metrics(
+                    ui,
+                    CardMetrics {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                        context: None,
+                        notice: None,
+                        idle_compact_due_at: None,
+                    },
+                );
+            });
+        harness.run();
+        harness.get_by_label("TPS avg 50.0 tok/s").hover();
+        harness.run();
+        harness.get_by_label_contains("Generation: output speed after first token");
+        harness.get_by_label_contains("Average: — tok/s; latest: — tok/s");
+        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
+        harness.get_by_label_contains("Average: 50.0 tok/s; latest: 33.3 tok/s");
     }
 
     // Given: a run whose latest request changed an input nothing explains
