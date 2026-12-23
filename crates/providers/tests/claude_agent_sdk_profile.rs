@@ -4132,6 +4132,11 @@ async fn a_run_with_history_and_no_usable_session_record_is_refused_and_the_next
 /// The record of the run's last launch (`launch.json`) as the product client keeps it, and the
 /// judgement built on it, against the live launch and the credential check of a changed
 /// credential.
+///
+/// Linux only, like the live-rig suites around it: the tests read the recorded tree in `/proc`
+/// and count the starts of Claude Code from the Linux helpers (L6: the macOS judgement is covered
+/// by the unit tests of `stop`).
+#[cfg(target_os = "linux")]
 mod stop_evidence {
     use providers::provider::claude_agent_sdk as sdk;
 
