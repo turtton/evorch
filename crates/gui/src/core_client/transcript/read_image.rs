@@ -9,17 +9,90 @@
 //! card with its text.
 use std::path::PathBuf;
 
-use egui::{Id, Rect, Ui, vec2};
+use egui::{Align, Id, Layout, Modal, Rect, Ui, Vec2, vec2};
 use workbench_protocol::views::{MessageContent, ToolCallStatus, ToolCallView};
 
 use crate::panes::file_viewer::{image_uri, install_image_loader};
 use crate::theme::text::muted;
-use crate::theme::tokens::{FONT_SMALL, SP_1};
+use crate::theme::tokens::{FONT_SMALL, ROW_DENSE, SP_1, SP_2, palette};
+use crate::theme::widgets::surface_frame;
 
 const MAX_WIDTH: f32 = 640.0;
 const MAX_HEIGHT: f32 = 480.0;
+const ENLARGED_MARGIN: f32 = 32.0;
 /// The place held for the image until it is first in view and loaded.
 const PLACEHOLDER_HEIGHT: f32 = 24.0;
+
+#[derive(Clone)]
+struct EnlargedImage {
+    transcript: Id,
+    uri: String,
+    last_pass: Option<(u64, usize)>,
+}
+
+fn enlarged_image_id() -> Id {
+    Id::unique("read-image-enlarged")
+}
+
+fn enlarged_modal_id() -> Id {
+    Id::unique("read-image-enlarged-modal")
+}
+
+/// Draw outside the virtualized rows so an open image survives scrolling its card away.
+/// The owner check keeps the temporary image URI from appearing in another transcript.
+pub(super) fn show_enlarged(ctx: &egui::Context, transcript: Id) {
+    let Some(mut image) = ctx.data(|data| data.get_temp::<EnlargedImage>(enlarged_image_id()))
+    else {
+        return;
+    };
+    if image.transcript != transcript {
+        return;
+    }
+    // A discarded pass has a new pass index in the same frame; the frame number also lets the
+    // next ordinary frame draw again, while duplicate transcript calls in one pass draw once.
+    let pass = (ctx.cumulative_frame_nr(), ctx.current_pass_index());
+    if image.last_pass == Some(pass) {
+        return;
+    }
+    image.last_pass = Some(pass);
+    ctx.data_mut(|data| data.insert_temp(enlarged_image_id(), image.clone()));
+
+    // Keep enough room for the modal frame, its close row, and a margin from the window edge.
+    let available =
+        (ctx.content_rect().size() - Vec2::splat(ENLARGED_MARGIN * 2.0)).max(Vec2::ZERO);
+    let mut close = false;
+    let colors = palette();
+    let modal = Modal::new(enlarged_modal_id())
+        .backdrop_color(colors.OVERLAY)
+        .frame(surface_frame(colors.SURFACE_RAISED))
+        .show(ctx, |ui| {
+            ui.set_max_size(available);
+            ui.horizontal(|ui| {
+                ui.label("Image preview");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui.button("Close enlarged image").clicked();
+                });
+            });
+            ui.add_space(SP_2);
+            let size = (available - vec2(0.0, ROW_DENSE + SP_2)).max(Vec2::ZERO);
+            let image_widget = egui::Image::new(image.uri.as_str())
+                .maintain_aspect_ratio(true)
+                .max_size(size)
+                .alt_text("Enlarged read image");
+            match image_widget.load_for_size(ctx, size) {
+                Ok(egui::load::TexturePoll::Ready { .. }) => {
+                    ui.add(image_widget);
+                }
+                Ok(egui::load::TexturePoll::Pending { .. }) => {
+                    ui.label(muted("Loading image…").size(FONT_SMALL));
+                }
+                Err(_) => {}
+            }
+        });
+    if close || modal.should_close() {
+        ctx.data_mut(|data| data.remove::<EnlargedImage>(enlarged_image_id()));
+    }
+}
 
 /// The value of the first `key: value` line of the details text.
 fn field<'a>(details: &'a str, key: &str) -> Option<&'a str> {
@@ -43,7 +116,7 @@ pub fn image_path(tool: &ToolCallView) -> Option<PathBuf> {
 
 /// Draws the picture of `tool` if it is a `read` that returned an image and the file can be
 /// shown; anything else draws nothing.
-pub(super) fn show(ui: &mut Ui, tool: &ToolCallView) {
+pub(super) fn show(ui: &mut Ui, tool: &ToolCallView, transcript: Id) {
     let Some(path) = image_path(tool) else {
         return;
     };
@@ -71,10 +144,26 @@ pub(super) fn show(ui: &mut Ui, tool: &ToolCallView) {
     let size = vec2(width, MAX_HEIGHT);
     let image = egui::Image::new(uri.as_str())
         .maintain_aspect_ratio(true)
+        .sense(egui::Sense::click())
         .max_size(size);
     match image.load_for_size(&ctx, size) {
         Ok(egui::load::TexturePoll::Ready { .. }) => {
-            ui.add(image);
+            let response = ui
+                .add(image.alt_text("Read image preview"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        enlarged_image_id(),
+                        EnlargedImage {
+                            transcript,
+                            uri,
+                            last_pass: None,
+                        },
+                    )
+                });
+                ctx.request_repaint();
+            }
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
             ui.label(muted("Loading image…").size(FONT_SMALL));
