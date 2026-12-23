@@ -987,6 +987,16 @@ impl ProviderClient for ClaudeAgentSdkClient {
         crate::RetryPolicy::no_retry()
     }
 
+    /// The same judgement the send makes (`effort_for`), given before the send so that the member
+    /// can be skipped without anything having been sent.
+    fn effort_refusal(&self, model: &str, effort: Option<&str>) -> Option<String> {
+        match effort_for(model, effort) {
+            Ok(_) => None,
+            Err(ProviderError::Request(detail)) => Some(detail),
+            Err(other) => Some(other.to_string()),
+        }
+    }
+
     /// A managed profile is set up once it is signed in; what the directory says is read now
     /// (a stat and a 64-byte record), never kept, so the answer follows a sign-in at once.
     fn setup_readiness(&self) -> Result<(), crate::SetupProblem> {
@@ -5425,6 +5435,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn the_effort_refusal_agrees_with_the_send() {
+        let client = client();
+        for (model, effort) in [
+            ("claude-sonnet-4-6", Some("max")),
+            ("claude-sonnet-4-6", None),
+            ("claude-haiku-4-5", Some("low")),
+            ("claude-sonnet-4-6", Some("xhigh")),
+            ("claude-test", Some("high")),
+        ] {
+            assert_eq!(
+                client.effort_refusal(model, effort).is_some(),
+                effort_for(model, effort).is_err(),
+                "{model} {effort:?}"
+            );
+        }
+        let haiku = client
+            .effort_refusal("claude-haiku-4-5", Some("low"))
+            .unwrap();
+        assert!(haiku.starts_with("Claude Agent SDK backend: "), "{haiku}");
+        assert!(haiku.contains("carries: none for this model"), "{haiku}");
     }
 
     fn identity() -> hub::Identity {

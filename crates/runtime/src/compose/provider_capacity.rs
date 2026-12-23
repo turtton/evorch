@@ -998,6 +998,10 @@ impl ProviderClient for CapacityClient {
         self.inner.attribute_refusal(auth, request).await
     }
 
+    fn effort_refusal(&self, model: &str, effort: Option<&str>) -> Option<String> {
+        self.inner.effort_refusal(model, effort)
+    }
+
     fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
         self.inner.setup_readiness()
     }

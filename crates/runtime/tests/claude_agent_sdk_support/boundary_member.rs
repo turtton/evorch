@@ -8,6 +8,10 @@
 //! loop prepares the switch and declares the member boundary, and the SDK client resumes the
 //! run's own confirmed copy under the new member's model and frozen instructions, on the same
 //! SDK session ID and without a `/model` command. A mid-turn fallback does not stand in for it.
+//!
+//! The same boundary is also reached from the send path (#1947): the member the run is pinned to
+//! stays in the chain but its configured effort is one the SDK cannot carry, so it is skipped
+//! before anything is sent and the run moves to the next member through the same switch.
 use super::{
     Executed, HOST_TOOL_DESCRIPTION, MODEL, PROFILE, READ, Rig, compose_model, config_with,
     host_tool_schema, host_tools, mock, observed_bundle_dir, sdk_profile_on, until_phase,
@@ -563,7 +567,16 @@ fn session_binding(rig: &Rig, run: runtime::RunId) -> Value {
     serde_json::from_slice(&std::fs::read(copy.join("binding.json")).unwrap()).unwrap()
 }
 
-pub async fn product_member_switch() {
+/// How the member the run is pinned to stops being the member to send to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberMove {
+    /// The reconfigured chain no longer has it.
+    Removed,
+    /// The chain keeps it, with an effort the SDK cannot carry for its model.
+    EffortRefused,
+}
+
+pub async fn product_member_switch(case: MemberMove) {
     let mock = mock::Mock::start().await;
     let dir = test_socket_dir::SplitDir::new();
     let ca = dir.sockets().join("mock-ca.pem");
@@ -588,7 +601,17 @@ pub async fn product_member_switch() {
     );
     // The same profile, account and models; the member the run is pinned to is gone.
     let mut reconfigured = config_with(sdk_profile_on(&mock, ca, observed_bundle_dir()));
-    configure(&mut reconfigured, &[("opus", OPUS_ENTRY)]);
+    match case {
+        MemberMove::Removed => configure(&mut reconfigured, &[("opus", OPUS_ENTRY)]),
+        MemberMove::EffortRefused => {
+            configure(
+                &mut reconfigured,
+                &[("worker", SONNET_ENTRY), ("opus", OPUS_ENTRY)],
+            );
+            // Sonnet 4.6 does not carry `xhigh`: the pinned member is refused before the send.
+            reconfigured.agents.worker.base.models[0].reasoning_effort = Some("xhigh".into());
+        }
+    }
 
     let live = Arc::new(SwitchableModel::new(
         compose_model(&started, &bus).expect("the SDK profile composes"),
@@ -758,6 +781,8 @@ pub async fn product_member_switch() {
     assert_eq!(lag, 0, "no event was missed");
     let mut boundary_notes = Vec::new();
     let mut started_calls = 0;
+    let mut fallbacks = Vec::new();
+    let mut unavailable = Vec::new();
     for event in events {
         match event.kind {
             EventKind::Diagnostic(diagnostic)
@@ -766,11 +791,49 @@ pub async fn product_member_switch() {
             {
                 boundary_notes.push(diagnostic.detail);
             }
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE =>
+            {
+                unavailable.push(diagnostic);
+            }
             EventKind::Tool(ToolEvent::ToolStarted { .. }) => started_calls += 1,
-            EventKind::Provider(
-                ProviderEvent::FallbackTriggered { .. } | ProviderEvent::RequestFailed { .. },
-            ) => panic!("the switch is a route change between turns, not a failed request"),
+            EventKind::Provider(ProviderEvent::FallbackTriggered {
+                from_model,
+                to_model,
+                failure,
+                ..
+            }) => fallbacks.push((from_model, to_model, failure)),
+            EventKind::Provider(ProviderEvent::RequestFailed { .. }) => {
+                panic!("the switch is a route change between turns, not a failed request")
+            }
             _ => {}
+        }
+    }
+    match case {
+        MemberMove::Removed => assert!(
+            fallbacks.is_empty() && unavailable.is_empty(),
+            "the switch is a route change between turns, not a failed request: {fallbacks:?}"
+        ),
+        // One move to the next member, announced once, with no failed request: the refused
+        // member was skipped unsent (the wire holds no request for it past O).
+        MemberMove::EffortRefused => {
+            assert_eq!(
+                fallbacks,
+                [(
+                    Some(MODEL.to_owned()),
+                    OPUS.to_owned(),
+                    event_bus::ProviderFailureKind::Other
+                )]
+            );
+            let [warning] = unavailable.as_slice() else {
+                panic!("expected one provider-unavailable diagnostic: {unavailable:?}");
+            };
+            assert_eq!(warning.severity, event_bus::DiagnosticSeverity::Warning);
+            assert!(
+                warning.detail.contains(MODEL) && warning.detail.contains("xhigh"),
+                "{}",
+                warning.detail
+            );
         }
     }
     assert_eq!(boundary_notes.len(), 1, "{boundary_notes:?}");

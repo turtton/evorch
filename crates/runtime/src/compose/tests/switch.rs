@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::fallback::fixture_with;
+use super::fallback::{EffortRefusing, fixture_with};
 use super::*;
 use providers::{CompactionResult, Compactor};
 
@@ -172,6 +172,33 @@ async fn checkpoint_blob_is_never_sent_to_a_member_that_cannot_replay_it() {
     );
     assert!(carries_blob(&head.lock().unwrap()[1]));
     assert!(next.lock().unwrap().is_empty());
+    assert_eq!(model.route_pins("run"), [pin(1)]);
+}
+
+#[tokio::test]
+async fn a_pinned_member_that_cannot_carry_its_effort_moves_through_the_switch() {
+    // Given: a run pinned to a head whose backend cannot carry the effort of its chain entry.
+    let (mut model, requests) = fixture_with(vec![None, None], &[Some("high"), Some("low")], &[]);
+    let refused = EffortRefusing::install(&mut model, "profile-0", Some("high"), Ok(response()));
+    model.restore_route_pins("run", &[pin(0)]);
+    // When
+    let switch = send(&model, event_bus::RequestPurpose::Agent, &[]).await;
+    // Then: the loop is told to switch, and nothing was sent to either member.
+    assert_eq!(
+        switch,
+        Err(RuntimeError::ModelSwitch {
+            member: Some(Box::new(routing::member_key(
+                "profile-1",
+                "model-1",
+                Default::default()
+            ))),
+            selected: "profile-1/model-1".into(),
+            resummarize: false,
+            last_failure: Some("profile=profile-0 model=model-0: provider unavailable".into()),
+        })
+    );
+    assert!(refused.lock().unwrap().is_empty());
+    assert!(requests[1].lock().unwrap().is_empty());
     assert_eq!(model.route_pins("run"), [pin(1)]);
 }
 

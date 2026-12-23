@@ -735,3 +735,237 @@ async fn failing_route_pool_falls_back_to_the_next_chain_entry() {
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
 }
+
+/// A client of a backend that cannot carry some reasoning effort: it refuses the effort before
+/// anything is sent (`effort_refusal`), and otherwise answers like [`StubClient`].
+#[derive(Clone)]
+pub(super) struct EffortRefusing {
+    inner: StubClient,
+    /// The one effort it refuses; `None` refuses every request, whatever its effort.
+    refuses: Option<&'static str>,
+}
+
+impl EffortRefusing {
+    /// Replaces the client of `profile`; the returned log records what is sent to it.
+    pub(super) fn install(
+        model: &mut RoutedModel,
+        profile: &str,
+        refuses: Option<&'static str>,
+        result: Result<ChatResponse, ProviderError>,
+    ) -> Requests {
+        let requests = Requests::default();
+        model.providers.get_mut(profile).unwrap().client = Arc::new(Self {
+            inner: StubClient {
+                result,
+                requests: requests.clone(),
+            },
+            refuses,
+        });
+        requests
+    }
+}
+
+#[async_trait]
+impl ProviderClient for EffortRefusing {
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn effort_refusal(&self, model: &str, effort: Option<&str>) -> Option<String> {
+        match self.refuses {
+            Some(level) if effort != Some(level) => None,
+            _ => Some(format!(
+                "stub backend: the reasoning effort {effort:?} cannot be honoured for {model}"
+            )),
+        }
+    }
+
+    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
+        self.inner.supports_tool_choice_none(request).await
+    }
+
+    async fn send(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.inner.send(auth, request).await
+    }
+
+    async fn stream(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<DeltaStream, ProviderError> {
+        self.inner.stream(auth, request).await
+    }
+}
+
+fn fallback_events(
+    rx: &mut event_bus::EventReceiver,
+) -> (Vec<event_bus::DiagnosticEvent>, Vec<EventKind>) {
+    let mut diagnostics = Vec::new();
+    let mut provider = Vec::new();
+    for event in rx.drain_pending_snapshot() {
+        match event.kind {
+            EventKind::Diagnostic(diagnostic) => diagnostics.push(diagnostic),
+            kind @ EventKind::Provider(_) => provider.push(kind),
+            _ => {}
+        }
+    }
+    (diagnostics, provider)
+}
+
+#[tokio::test]
+async fn a_member_that_cannot_carry_its_effort_is_skipped_unsent() {
+    // Given: the head's backend cannot carry its "high", the next member asks for "low"; the
+    // clients are wrapped as in production.
+    let (mut model, requests) =
+        fixture_with_efforts(vec![None, None], &[Some("high"), Some("low")]);
+    let refused = EffortRefusing::install(&mut model, "profile-0", Some("high"), Ok(response()));
+    let mut model = model.with_capacity(crate::ProviderCapacity::new());
+    let bus = Arc::new(EventBus::new(64));
+    let mut rx = bus.subscribe();
+    model.event_bus = Some(bus);
+    // When
+    assert_eq!(complete(&model, "session").await, Ok(response()));
+    // Then: nothing reached the head, and the next member got its own effort.
+    assert!(refused.lock().unwrap().is_empty());
+    let efforts: Vec<_> = requests[1]
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|sent| sent.reasoning_effort.clone())
+        .collect();
+    assert_eq!(efforts, [Some("low".to_owned())]);
+    let (diagnostics, provider) = fallback_events(&mut rx);
+    let [unavailable] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(
+        unavailable.code,
+        event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE
+    );
+    assert_eq!(unavailable.severity, event_bus::DiagnosticSeverity::Warning);
+    assert!(unavailable.detail.contains("profile=profile-0"));
+    assert!(unavailable.detail.contains("unsupported: stub backend"));
+    let [
+        EventKind::Provider(ProviderEvent::FallbackTriggered {
+            from_provider,
+            to_provider,
+            failure,
+            ..
+        }),
+    ] = provider.as_slice()
+    else {
+        panic!("expected exactly one fallback and no cooldown, got {provider:?}");
+    };
+    assert_eq!(
+        (from_provider.as_str(), to_provider.as_str(), *failure),
+        (
+            "profile-0",
+            "profile-1",
+            event_bus::ProviderFailureKind::Other
+        )
+    );
+    // When: the same run sends again.
+    assert_eq!(complete(&model, "session").await, Ok(response()));
+    // Then: the pin moved, so the head is not judged and skipped again.
+    assert!(refused.lock().unwrap().is_empty());
+    assert_eq!(requests[1].lock().unwrap().len(), 2);
+    let (diagnostics, provider) = fallback_events(&mut rx);
+    assert!(diagnostics.is_empty() && provider.is_empty());
+}
+
+#[tokio::test]
+async fn a_send_time_request_error_still_does_not_fall_back() {
+    // The classification is not by text: the effort refusal's own wording, sent as a request
+    // error, ends the run like any other.
+    for detail in [
+        "connection reset",
+        "Claude Agent SDK backend: the reasoning effort \"high\" cannot be honoured for model-0",
+    ] {
+        // Given: nothing is refused before the send, and the send fails with a request error.
+        let (model, requests) = fixture_with_efforts(
+            vec![Some(ProviderError::Request(detail.into())), None],
+            &[Some("high"), Some("low")],
+        );
+        // When
+        let result = complete(&model, "session").await;
+        // Then
+        assert!(result.is_err(), "{detail}");
+        assert_eq!(requests[0].lock().unwrap().len(), 1);
+        assert!(requests[1].lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn explicit_preference_never_falls_back_on_an_effort_refusal() {
+    // Given: an explicit selection of the head with an effort its backend cannot carry.
+    let (mut model, requests) =
+        fixture_with_efforts(vec![None, None], &[Some("high"), Some("low")]);
+    let refused = EffortRefusing::install(&mut model, "profile-0", Some("high"), Ok(response()));
+    let invocation = AgentInvocationContext {
+        run_id: "session".into(),
+        model_preference: Some(crate::ModelPreference {
+            profile: "profile-0".into(),
+            model: None,
+            reasoning_effort: Some("high".into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    };
+    // When
+    let result = model.complete(&invocation, Role::Worker, &[], &[]).await;
+    // Then: the run is refused with the reason, and nothing was sent to any member.
+    let Err(RuntimeError::Model { reason }) = result else {
+        panic!("expected a model error, got {result:?}");
+    };
+    assert!(reason.contains("profile=profile-0"), "{reason}");
+    assert!(reason.contains("stub backend"), "{reason}");
+    assert!(refused.lock().unwrap().is_empty());
+    assert!(requests[1].lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_keeps_its_use_refusal_and_moves_to_no_other_member() {
+    // Given: the head refuses every effort, and answers a compaction request with the SDK's
+    // refusal of that use.
+    let (mut model, requests) =
+        fixture_with_efforts(vec![None, None], &[Some("high"), Some("low")]);
+    let refused = EffortRefusing::install(
+        &mut model,
+        "profile-0",
+        None,
+        Err(ProviderError::Request(
+            "Claude Agent SDK backend: it serves a run's own inference only, not compaction requests"
+                .into(),
+        )),
+    );
+    let bus = Arc::new(EventBus::new(64));
+    let mut rx = bus.subscribe();
+    model.event_bus = Some(bus);
+    // When
+    let result = model
+        .complete(
+            &AgentInvocationContext {
+                run_id: "session".into(),
+                purpose: event_bus::RequestPurpose::Compaction,
+                ..Default::default()
+            },
+            Role::Worker,
+            &[],
+            &[],
+        )
+        .await;
+    // Then: the use refusal of its own send ends it; the effort is not judged for this use.
+    let Err(RuntimeError::Model { reason }) = result else {
+        panic!("expected a model error, got {result:?}");
+    };
+    assert!(reason.contains("not compaction requests"), "{reason}");
+    assert_eq!(refused.lock().unwrap().len(), 1);
+    assert!(requests[1].lock().unwrap().is_empty());
+    let (diagnostics, provider) = fallback_events(&mut rx);
+    assert!(diagnostics.is_empty() && provider.is_empty());
+}

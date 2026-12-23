@@ -276,6 +276,10 @@ impl ProviderClient for PlacedClient {
         self.raw.attribute_refusal(auth, request).await
     }
 
+    fn effort_refusal(&self, model: &str, effort: Option<&str>) -> Option<String> {
+        self.raw.effort_refusal(model, effort)
+    }
+
     fn setup_readiness(&self) -> Result<(), providers::SetupProblem> {
         self.raw.setup_readiness()
     }

@@ -1591,9 +1591,28 @@ impl RoutedModel {
             // The speed and Daybreak are judged before any scope resolution or send, from the
             // wire's own snapshot: a candidate the catalog rules out receives no inference HTTP.
             let unavailable = if self.verify_candidates().await.contains(&route.profile) {
-                self.attribute_refusal(provider, &route, service_tier)
+                let refusal = match self
+                    .attribute_refusal(provider, &route, service_tier)
                     .await?
-                    .map(|reason| format!("unsupported: {reason}"))
+                {
+                    Some(reason) => Some(reason),
+                    // #1947: a member whose backend cannot carry its effort is skipped unsent,
+                    // like an unsupported speed; the effort is never dropped. Only for the uses
+                    // the SDK checks the effort of: any other use (a compaction, an escalation
+                    // review, which is refused whole) keeps the refusal its own send gives, and
+                    // moves to no other member.
+                    None if matches!(
+                        invocation.purpose,
+                        event_bus::RequestPurpose::Agent
+                            | event_bus::RequestPurpose::Title
+                            | event_bus::RequestPurpose::Routing
+                    ) =>
+                    {
+                        client.effort_refusal(&route.model_id, reasoning_effort.as_deref())
+                    }
+                    None => None,
+                };
+                refusal.map(|reason| format!("unsupported: {reason}"))
             } else {
                 Some(
                     self.verification

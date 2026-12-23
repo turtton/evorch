@@ -370,6 +370,90 @@ async fn a_send_after_the_set_up_was_lost_ends_without_moving_on() {
     assert_eq!(fixture.plain_sent(), 0);
 }
 
+/// An SDK client that refuses every effort before the send, and refuses the send itself.
+struct SdkRefusingEffort {
+    inner: StubClient,
+}
+
+#[async_trait]
+impl ProviderClient for SdkRefusingEffort {
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn supports_structured_output(&self) -> bool {
+        true
+    }
+
+    fn effort_refusal(&self, model: &str, _effort: Option<&str>) -> Option<String> {
+        Some(format!("sdk stub: no effort can be carried for {model}"))
+    }
+
+    async fn send(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.inner.send(auth, request).await
+    }
+
+    async fn stream(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<DeltaStream, ProviderError> {
+        self.inner.stream(auth, request).await
+    }
+}
+
+// Given: an escalation review the SDK serves, whose member refuses its effort before the send
+// When: the structured review is requested
+// Then: the effort is not judged for this use, so the review is refused whole by its own send and
+//       no other member is asked
+#[tokio::test]
+async fn an_sdk_escalation_review_is_refused_whole_on_an_effort_refusal() {
+    let mut fixture = fixture(0, true, None);
+    let sdk: Requests = Arc::default();
+    let client: Arc<dyn ProviderClient> = Arc::new(SdkRefusingEffort {
+        inner: StubClient {
+            result: Err(ProviderError::Request(
+                "Claude Agent SDK backend: the reasoning effort cannot be honoured".into(),
+            )),
+            requests: Arc::clone(&sdk),
+        },
+    });
+    let provider = fixture.model.providers.get_mut("profile-0").unwrap();
+    provider.subscription = Some(SubscriptionClients {
+        sdk: Arc::clone(&client),
+    });
+    provider.client = client;
+    let model = &fixture.model;
+    model.pin_new_run_backends("review");
+    let invocation = AgentInvocationContext {
+        purpose: event_bus::RequestPurpose::EscalationReview,
+        ..invocation("review")
+    };
+    model.admit(&invocation, Role::Worker).await.unwrap();
+    let result = model
+        .complete_structured(
+            &invocation,
+            Role::Worker,
+            &[],
+            &providers::JsonSchema {
+                name: "verdict".into(),
+                schema: serde_json::json!({"type":"object"}),
+            },
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        sdk.lock().unwrap().len(),
+        1,
+        "the review reached its own send"
+    );
+    assert_eq!(fixture.plain_sent(), 0);
+}
+
 // Given: a run saved with the retired `native` choice on a profile whose SDK is not set up, and a
 //        run with no saved choice (it predates the choice)
 // When: each is admitted

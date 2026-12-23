@@ -289,6 +289,13 @@ pub trait ProviderClient: Send + Sync {
     ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
+    /// Why this client cannot carry the reasoning `effort` for `model`, judged locally before
+    /// anything is sent: no I/O and no credential. A client that refuses here would refuse the
+    /// same request when sent. The caller skips the member and never drops or lowers the effort
+    /// to make the request go through. `None` means it can be carried, including no effort.
+    fn effort_refusal(&self, _model: &str, _effort: Option<&str>) -> Option<String> {
+        None
+    }
     /// Whether this client is set up to serve a run at all. A client that is not (the resident
     /// SDK backend of a profile that has no launch material) says why, so that the run is refused
     /// before anything is sent instead of failing as a request. Judged on every call and never

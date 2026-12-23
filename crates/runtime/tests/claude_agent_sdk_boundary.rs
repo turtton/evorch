@@ -114,7 +114,15 @@ async fn host_role_chain_transition_after_a_429_on_the_results_step_continues_on
 /// copy on the same SDK session under the new member (P1); see `boundary_member`.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_ingress_moves_a_run_to_the_next_member_between_completed_turns() {
-    boundary_member::product_member_switch().await;
+    boundary_member::product_member_switch(boundary_member::MemberMove::Removed).await;
+}
+
+/// #1947: a member that stays in the chain but whose effort the SDK cannot carry is skipped
+/// unsent; the run moves to the next member through the same boundary, and the sent history, the
+/// tool catalog, the call/result pairing and the prefix reuse after it are the same as above.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_skips_a_member_that_cannot_carry_its_effort_and_resumes_on_the_next() {
+    boundary_member::product_member_switch(boundary_member::MemberMove::EffortRefused).await;
 }
 
 // I-2: the checks the boundary-0 tests stand on refuse what they claim to refuse.
