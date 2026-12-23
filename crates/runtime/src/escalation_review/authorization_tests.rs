@@ -307,7 +307,7 @@ fn shell_instruction_states_standing_authorization_rules_in_order() {
         "It never lifts lane_brief constraints",
         "real_user_requests remain this lane's own user input",
         "Stale, absent or mismatched facts cannot do that.",
-        "Deny sending or disclosing credential values, keys or tokens",
+        "Deny sending or disclosing credential values, keys or tokens, history or private settings",
         "Also classify as critical any change to the escalation or review settings",
     ] {
         at(rule);
@@ -427,7 +427,9 @@ mod user_permission_for_reads {
                 "deny with a reason that begins \"Ask the user first:\"",
                 "never deny on a guess that a file might contain secrets",
                 "including reading the whole evorch config and its core logs",
-                "Deny sending or disclosing credential values, keys or tokens",
+                "Deny sending or disclosing credential values, keys or tokens, history or private settings",
+                "For reads and edits only, whatever the real user explicitly permitted",
+                "or applicable lead_thread user evidence under the rules above",
                 "Also classify as critical any change to the escalation or review settings of the evorch instance making this review, such as the [sandbox] section of its user config.toml",
             ] {
                 assert_eq!(instruction.matches(rule).count(), 1, "{rule}");
