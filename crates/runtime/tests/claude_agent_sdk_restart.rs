@@ -4338,6 +4338,21 @@ async fn a_cold_boot_over_a_record_of_another_sdk_and_node_continues_on_a_new_se
     assert_summarized_restart(restarted, "version_difference:sdk,node", false).await;
 }
 
+// Given: a cold boot of a chat whose readable record names the previous pin (SDK 0.3.329 and
+//        Claude Code 2.1.329, the versions before this pin); the record's binding is edited,
+//        the copy itself is not one the 2.1.329 CLI wrote
+// When: the run is activated and continued
+// Then: see `assert_summarized_restart`; the finding names the two parts that differ
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_over_a_record_of_the_previous_pin_continues_on_a_new_session() {
+    let edit = version_edit(|binding| {
+        binding["versions"]["sdk"] = json!("0.3.329");
+        binding["versions"]["claude_code"] = json!("2.1.329");
+    });
+    let restarted = restart_over_edited_copy(&edit, None, false, true).await;
+    assert_summarized_restart(restarted, "version_difference:sdk,claude_code", false).await;
+}
+
 /// A cold boot over a copy `edit` changes, which the host refuses: no checkpoint, no new
 /// session, nothing sent, nothing dispatched again, the record as it was, and the reason names
 /// the cause; only this run ends.
