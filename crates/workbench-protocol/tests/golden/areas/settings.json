@@ -176,6 +176,13 @@
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
           },
+          "run_js": {
+            "enabled": true,
+            "scopes": [
+              "worker:wide",
+              "reviewer:plan-review"
+            ]
+          },
           "sandbox_escalation": {
             "mode": "user"
           },
@@ -595,6 +602,24 @@
           "browser"
         ],
         "revision": "2222222222222222222222222222222222222222222222222222222222222222",
+        "run_js": {
+          "available": true,
+          "roles": [
+            {
+              "categories": [
+                "quick",
+                "wide"
+              ],
+              "role": "worker"
+            },
+            {
+              "categories": [
+                "plan-review"
+              ],
+              "role": "reviewer"
+            }
+          ]
+        },
         "running": {
           "agent_web_tools": true,
           "browser": {
@@ -640,6 +665,10 @@
             "pending_poll_seconds": 30,
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
+          },
+          "run_js": {
+            "enabled": false,
+            "scopes_count": 2
           },
           "sandbox_escalation": {
             "escalate_to_user_on_deny": false,
@@ -708,6 +737,14 @@
             "pending_poll_seconds": 30,
             "stable_poll_seconds": 300,
             "timeout_seconds": 20
+          },
+          "run_js": {
+            "enabled": true,
+            "scopes": [
+              "worker:wide",
+              "worker:conversation"
+            ],
+            "scopes_count": 2
           },
           "sandbox_escalation": {
             "escalate_to_user_on_deny": false,

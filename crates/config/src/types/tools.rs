@@ -59,6 +59,10 @@ pub const RUN_JS_SCOPE_ROLES: &[&str] = &[
 /// Scopes of the default config: the exploring Worker categories (`wide`, `focused`) only.
 pub const DEFAULT_RUN_JS_SCOPES: &[&str] = &["worker:wide", "worker:focused"];
 
+/// Whether this build's platform runs `run_js`. On Windows it is never offered or run,
+/// whatever `[tools.run_js]` says (the setting still loads).
+pub const RUN_JS_PLATFORM_SUPPORTED: bool = !cfg!(windows);
+
 /// Checks one `scopes` entry: a known role, optionally with `:<category>` that
 /// is registered for that role (the rule of `agents.<role>.categories`).
 ///

@@ -56,6 +56,8 @@ impl runtime::SandboxFactory for Unisolated {
 mod provider_capacity;
 #[path = "core_settings_cache/quota_hold.rs"]
 mod quota_hold;
+#[path = "core_settings_cache/run_js.rs"]
+mod run_js;
 #[path = "core_settings_cache/slot_mode.rs"]
 mod slot_mode;
 

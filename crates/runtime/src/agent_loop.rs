@@ -1171,7 +1171,11 @@ pub(crate) async fn run_agent(
                     .runtime()
                     .is_some_and(|r| r.artifact_pages().is_some()),
                 run_js: state.runtime().is_some_and(|r| {
-                    r.run_js_offered_to(state.task.role, state.task.config.category.as_deref())
+                    r.run_js_in_catalog(
+                        state.last_provider_input.as_ref(),
+                        state.task.role,
+                        state.task.config.category.as_deref(),
+                    )
                 }),
                 run_js_settings: &run_js_settings,
                 family,

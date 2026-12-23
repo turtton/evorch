@@ -183,6 +183,12 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
             allowed_hosts_count: 1,
             allowed_origins_count: 2,
         },
+        run_js: RunJsFeature {
+            enabled: !browser_enabled,
+            scopes: (!browser_enabled)
+                .then(|| vec!["worker:wide".into(), "worker:conversation".into()]),
+            scopes_count: 2,
+        },
     }
 }
 
@@ -202,6 +208,19 @@ pub fn feature_settings() -> FeatureSettingsView {
             failure: Some("port 7878 is already in use".into()),
             forced: true,
         }),
+        run_js: RunJsOptions {
+            available: true,
+            roles: vec![
+                RunJsRoleOption {
+                    role: "worker".into(),
+                    categories: vec!["quick".into(), "wide".into()],
+                },
+                RunJsRoleOption {
+                    role: "reviewer".into(),
+                    categories: vec!["plan-review".into()],
+                },
+            ],
+        },
     }
 }
 
@@ -392,6 +411,10 @@ pub fn samples() -> AreaSamples {
                         port: None,
                         allowed_hosts: Some(vec!["evorch.example.ts.net".into()]),
                         retry: true,
+                    }),
+                    run_js: Some(RunJsPatch {
+                        enabled: Some(true),
+                        scopes: Some(vec!["worker:wide".into(), "reviewer:plan-review".into()]),
                     }),
                 },
             })),

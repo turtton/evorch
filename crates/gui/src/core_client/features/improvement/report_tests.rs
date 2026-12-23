@@ -214,6 +214,10 @@ fn values(enabled: bool, boundary_learning: bool) -> FeatureValues {
             allowed_hosts_count: 0,
             allowed_origins_count: 0,
         },
+        run_js: crate::core_client::features::settings::tests::run_js_saved(
+            false,
+            &["worker:wide", "worker:focused"],
+        ),
     }
 }
 
@@ -227,6 +231,7 @@ pub(super) fn features(saved: bool, running: bool, boundary_learning: bool) -> F
             idle_defaults: vec![],
             problem: None,
             web_access: None,
+            run_js: crate::core_client::features::settings::tests::run_js_options(true),
         }),
     ))))
 }

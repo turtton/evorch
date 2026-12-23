@@ -902,3 +902,32 @@ fn a_lane_page_without_a_warning_has_the_bytes_of_a_page_and_a_warning_is_bounde
     assert!(too_many.validate().is_err());
     assert!(serde_json::from_value::<LanePage>(with_warning(1, json!({"rows": 1}))).is_err());
 }
+
+#[test]
+fn a_features_view_carries_saved_run_js_scopes_within_the_bounds_and_only_counts_the_running_ones()
+{
+    use workbench_protocol::namespaces::settings::{
+        MAX_RUN_JS_SCOPES, RunJsFeature, SettingsReply,
+    };
+    let reply = |saved: RunJsFeature, running: RunJsFeature| {
+        let mut view = common::areas::settings::feature_settings();
+        view.saved.run_js = saved;
+        view.running.run_js = running;
+        SettingsReply::FeatureSettings(Box::new(view)).validate(&WireLimits::default())
+    };
+    let feature = |scopes: Option<usize>, count: u32| RunJsFeature {
+        enabled: true,
+        scopes: scopes.map(|n| vec!["worker:wide".to_owned(); n]),
+        scopes_count: count,
+    };
+    assert!(reply(feature(Some(2), 2), feature(None, 2)).is_ok());
+    assert!(reply(feature(None, 1025), feature(None, 1025)).is_ok());
+    assert!(
+        reply(
+            feature(Some(MAX_RUN_JS_SCOPES + 1), 1025),
+            feature(None, 1025)
+        )
+        .is_err()
+    );
+    assert!(reply(feature(None, 2), feature(Some(2), 2)).is_err());
+}

@@ -102,7 +102,11 @@ fn not_effective(path: &str, reason: &str) -> ConfigError {
     crate::save::invalid_field(path, &format!("the saved value would not apply: {reason}"))
 }
 
-fn set_scopes(doc: &mut DocumentMut, scopes: &[String], source: &str) -> Result<(), ConfigError> {
+pub(crate) fn set_scopes(
+    doc: &mut DocumentMut,
+    scopes: &[String],
+    source: &str,
+) -> Result<(), ConfigError> {
     for scope in scopes {
         crate::validate_run_js_scope(scope)
             .map_err(|message| crate::save::invalid_field("tools.run_js.scopes", &message))?;

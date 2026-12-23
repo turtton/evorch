@@ -46,6 +46,7 @@ use runtime::quiesce::{HostRestartGate, HostRestartPhase, RecoveryRecipe, Resume
 use runtime::{CurrentRecoveryAuthority, Role, RunConfig, RunId};
 use serde_json::{Value, json};
 use storage::recovery::restart::RestartMutation;
+use tools::tools::run_js::description as run_js_description;
 
 const TOLERANCE_TOKENS: usize = 32;
 const NEW_BUILD: &str = "different-fixture-build";
@@ -887,13 +888,23 @@ async fn plain_resume(mut restarted: Restarted) {
     for (previous, following) in [(original, after), (after, next)] {
         assert_eq!(host_continuity_broken(previous, following), None);
     }
+    // A catalog that offers run_js points the edit tool at it (ADR 0039); the same text must
+    // stay in all three requests, so the expected description is the one the first request had.
+    let offers_run_js = catalog(original)
+        .iter()
+        .any(|tool| tool["name"] == "mcp__evorch__run_js");
     for request in [original, after, next] {
         for name in [READ, SHOT, BIG, FAIL] {
             let tool = catalog(request)
                 .into_iter()
                 .find(|tool| tool["name"] == format!("mcp__evorch__{name}"))
                 .unwrap_or_else(|| panic!("{name} is in the catalog"));
-            assert_eq!(tool["description"], HOST_TOOL_DESCRIPTION);
+            let expected = if offers_run_js && name == FAIL {
+                format!("{HOST_TOOL_DESCRIPTION}{}", run_js_description::EDIT_HINT)
+            } else {
+                HOST_TOOL_DESCRIPTION.to_owned()
+            };
+            assert_eq!(tool["description"], expected.as_str());
             assert_eq!(tool["input_schema"], host_tool_schema());
         }
     }
@@ -907,6 +918,14 @@ async fn plain_resume(mut restarted: Restarted) {
     );
     assert_eq!(pairing(after), pairing(original));
     assert_eq!(pairing(next), pairing(original));
+    let run_js_of = |request: &Recorded| {
+        catalog(request)
+            .into_iter()
+            .filter(|tool| tool["name"] == "mcp__evorch__run_js")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_js_of(after), run_js_of(original));
+    assert_eq!(run_js_of(next), run_js_of(original));
     assert_eq!(after.body["metadata"], original.body["metadata"]);
     assert_eq!(after.body["model"], original.body["model"]);
     assert!(
@@ -940,6 +959,71 @@ async fn plain_resume(mut restarted: Restarted) {
 async fn a_planned_handoff_with_an_unchanged_catalog_is_a_plain_resume() {
     let restarted = planned_handoff(false).await;
     assert!(!restarted.boundary_applied);
+    plain_resume(restarted).await;
+}
+
+fn run_js_settings(enabled: bool) -> config::RunJsConfig {
+    config::RunJsConfig {
+        enabled,
+        scopes: vec!["worker".into()],
+        ..config::RunJsConfig::default()
+    }
+}
+
+// Given: a Worker that was offered run_js and sent requests on an SDK session, and a planned
+// handoff to a build whose run_js switch is off (both builds register run_js)
+// When: the run takes two normal turns
+// Then: the run keeps the tool list it sent: no boundary applies, the same SDK session resumes,
+// the host's input is continuous, the ordered MCP catalog still lists run_js with the same
+// description and schema in all three requests, the call/result pairing is unchanged, the call
+// is not run again, and each request reuses the whole input of the one before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_handoff_with_run_js_switched_off_keeps_the_catalog_the_run_sent() {
+    let rig = Rig::start_with(|executor, _| {
+        executor.register(Arc::new(tools::RunJs::new())).unwrap();
+    })
+    .await
+    .with_storage();
+    rig.runtime.set_run_js_settings(run_js_settings(true));
+    let restarted = planned_handoff_of(
+        rig,
+        Handoff {
+            role: runtime::Role::Worker,
+            run_config: run_config(),
+            prompt: format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            changed: false,
+            executed: 1,
+            next_process: &|rig| {
+                let process = rig.next_process_custom(vec![Arc::new(tools::RunJs::new())], |_| {});
+                process.runtime.set_run_js_settings(run_js_settings(false));
+                process
+            },
+            change: &|_| {},
+        },
+        Ack::Seen,
+    )
+    .await;
+    assert!(!restarted.boundary_applied);
+    let offers = |tools: &[providers::ToolSpec]| tools.iter().any(|tool| tool.name == "run_js");
+    assert!(offers(&restarted.old_tools), "the run was offered run_js");
+    assert!(
+        restarted
+            .process
+            .runtime
+            .restart_builtin_tool_names()
+            .iter()
+            .any(|name| name == "run_js"),
+        "the successor registers run_js"
+    );
+    assert!(
+        catalog(&restarted.original)
+            .iter()
+            .any(|tool| tool["name"] == "mcp__evorch__run_js")
+    );
+    assert!(
+        !restarted.process.runtime.run_js_settings().enabled,
+        "the successor's switch is off"
+    );
     plain_resume(restarted).await;
 }
 

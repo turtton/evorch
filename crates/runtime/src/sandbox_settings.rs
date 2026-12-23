@@ -416,17 +416,46 @@ impl AgentRuntime {
             .clone()
     }
 
-    /// Whether `run_js` is switched on and scoped to a run of `role` with
-    /// `category`. The role's capability is checked separately.
-    pub fn run_js_offered_to(&self, role: Role, category: Option<&str>) -> bool {
-        self.shared
+    /// Replaces only the `run_js` switch and scopes, in one step; the limits stay as the core
+    /// started with them. Only new runs see the change (see `run_js_in_catalog`).
+    pub fn set_run_js_switch(&self, enabled: bool, scopes: Vec<String>) {
+        let mut settings = self
+            .shared
             .run_js
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .offered_to(role.config_key(), category)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        settings.enabled = enabled;
+        settings.scopes = scopes;
     }
 
-    /// Whether the `run_js` switch is on, whatever the scopes.
+    /// Whether `run_js` is switched on and scoped to a run of `role` with `category`, on a
+    /// platform that runs it. The role's capability is checked separately.
+    pub fn run_js_offered_to(&self, role: Role, category: Option<&str>) -> bool {
+        let settings = self
+            .shared
+            .run_js
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run_js_offered(config::RUN_JS_PLATFORM_SUPPORTED, &settings, role, category)
+    }
+
+    /// Whether a run's tool list carries `run_js`. Once the run has sent a request, that
+    /// request decides (a setting changed later neither adds nor removes the tool, in this
+    /// process or after a restart; ADR 0039); before, the current switch and scopes do.
+    pub(crate) fn run_js_in_catalog(
+        &self,
+        sent: Option<&crate::quiesce::ProviderInput>,
+        role: Role,
+        category: Option<&str>,
+    ) -> bool {
+        match sent {
+            Some(input) => run_js_kept(config::RUN_JS_PLATFORM_SUPPORTED, input),
+            None => self.run_js_offered_to(role, category),
+        }
+    }
+
+    /// The raw `run_js` switch, whatever the scopes and the platform. Whether a run is
+    /// offered the tool is `run_js_in_catalog` and `run_js_offered_to`.
     pub fn run_js_enabled(&self) -> bool {
         self.shared
             .run_js
@@ -461,5 +490,115 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
         self
+    }
+}
+
+/// `run_js` is offered to a run when the platform runs it and the switch and scopes name the
+/// run. A pure function of its inputs, so a platform that never runs it is testable anywhere.
+pub(crate) fn run_js_offered(
+    platform_supported: bool,
+    settings: &config::RunJsConfig,
+    role: Role,
+    category: Option<&str>,
+) -> bool {
+    platform_supported && settings.offered_to(role.config_key(), category)
+}
+
+/// Whether a request already sent carried `run_js`, on a platform that runs it.
+pub(crate) fn run_js_kept(platform_supported: bool, sent: &crate::quiesce::ProviderInput) -> bool {
+    platform_supported
+        && sent
+            .request
+            .tools
+            .iter()
+            .any(|tool| tool.name == tools::tools::run_js::NAME)
+}
+
+#[cfg(test)]
+mod run_js_platform_tests {
+    use super::*;
+
+    fn settings(enabled: bool, scopes: &[&str]) -> config::RunJsConfig {
+        config::RunJsConfig {
+            enabled,
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_unsupported_platform_never_offers_run_js_whatever_the_settings_say() {
+        let on = settings(true, &["worker", "reviewer", "explorer", "planner"]);
+        for role in Role::ALL {
+            for category in [None, Some("wide"), Some("plan-review")] {
+                assert!(!run_js_offered(false, &on, role, category));
+                assert_eq!(
+                    run_js_offered(true, &on, role, category),
+                    on.offered_to(role.config_key(), category)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_supported_platform_follows_the_switch_and_the_scopes() {
+        let scoped = settings(true, &["worker:wide"]);
+        assert!(run_js_offered(true, &scoped, Role::Worker, Some("wide")));
+        assert!(!run_js_offered(
+            true,
+            &scoped,
+            Role::Worker,
+            Some("focused")
+        ));
+        assert!(!run_js_offered(
+            true,
+            &settings(false, &["worker"]),
+            Role::Worker,
+            Some("wide")
+        ));
+    }
+
+    fn sent_with(names: &[&str]) -> crate::quiesce::ProviderInput {
+        let tools = names
+            .iter()
+            .map(|name| providers::ToolSpec {
+                name: (*name).to_owned(),
+                description: String::new(),
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                input_schema: serde_json::json!({"type": "object"}),
+            })
+            .collect();
+        crate::quiesce::ProviderInput {
+            profile: "test".into(),
+            protocol: model::ApiProtocol::OpenAiCompletions,
+            edit_tool: config::EditToolConfig::Edit,
+            affinity_key: "run".into(),
+            replay: None,
+            request: providers::ChatRequest {
+                sdk_boundary: None,
+                model: "test".into(),
+                messages: Vec::new(),
+                tools,
+                tool_choice: None,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                service_tier: None,
+                output_schema: None,
+                observation: None,
+                responses_replay: None,
+                access_program: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_sent_request_decides_whether_the_catalog_keeps_run_js() {
+        let with = sent_with(&["shell", "run_js"]);
+        let without = sent_with(&["shell"]);
+        assert!(run_js_kept(true, &with));
+        assert!(!run_js_kept(true, &without));
+        assert!(!run_js_kept(false, &with));
     }
 }

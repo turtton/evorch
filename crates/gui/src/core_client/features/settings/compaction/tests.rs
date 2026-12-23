@@ -54,6 +54,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
             allowed_hosts_count: 0,
             allowed_origins_count: 0,
         },
+        run_js: super::super::tests::run_js_saved(false, &["worker:wide", "worker:focused"]),
     };
     FeatureSettingsView {
         revision: SettingsRevision::new(revision.to_string().repeat(64)).unwrap(),
@@ -63,6 +64,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
         idle_defaults: vec![],
         problem: None,
         web_access: None,
+        run_js: super::super::tests::run_js_options(true),
     }
 }
 

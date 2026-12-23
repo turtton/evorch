@@ -98,8 +98,8 @@ pub use storage::{
     MIN_THREAD_INDEX_MAX_BYTES, StorageConfig, ThreadIndexConfig, ThreadRetentionConfig,
 };
 pub use tools::{
-    BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,
-    validate_run_js_scope,
+    BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_PLATFORM_SUPPORTED, RUN_JS_SCOPE_ROLES,
+    RunJsConfig, ToolsConfig, validate_run_js_scope,
 };
 
 /// 現在の設定スキーマバージョン (ADR 0014)。
