@@ -1039,14 +1039,22 @@ fn configured_routed_model(
             event_bus: Some(Arc::clone(bus)),
             env: Arc::clone(env),
             catalog: model::ModelCatalog::new(),
-            factory: routing::factory::FactoryOptions {
-                codex_lock_dir: user_dir.as_ref().map(|dir| dir.join("locks")),
-                ..Default::default()
-            },
+            factory: factory_options(user_dir.as_deref()),
         },
         None,
     )
     .map_err(|error| error.to_string())
+}
+
+/// The client-factory options of an evaluation model. The managed Claude Agent SDK profiles
+/// live below the user configuration directory, so it is passed as the runtime composition
+/// does; without it such a profile resolves to a client that refuses every request.
+fn factory_options(user_dir: Option<&Path>) -> routing::factory::FactoryOptions {
+    routing::factory::FactoryOptions {
+        codex_lock_dir: user_dir.map(|dir| dir.join("locks")),
+        claude_sdk_config_dir: user_dir.map(Path::to_path_buf),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

@@ -42,6 +42,8 @@ test-support = []
 
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }
+# Tests only: names a managed-profile bundle, which a non-Nix build does not carry.
+providers = { path = "../providers", features = ["live-test-endpoints"] }
 tempfile = { workspace = true }
 test-support = { path = "../test-support" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

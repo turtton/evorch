@@ -218,6 +218,18 @@ async fn check_config(
         if check.models.is_empty() {
             return Err("no model routes are configured for the preflight roles".into());
         }
+        // A profile whose Claude Agent SDK backend is not set up lists its models like any
+        // other, then refuses every request: only its own readiness says so before a replay.
+        for profile in check
+            .models
+            .iter()
+            .map(|model| model.profile.as_str())
+            .collect::<BTreeSet<_>>()
+        {
+            if let Some(reason) = AgentModel::new_run_setup_problem(model.as_ref(), profile) {
+                return Err(reason);
+            }
+        }
         let routes: Vec<_> = check
             .models
             .iter()
