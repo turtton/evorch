@@ -6,10 +6,12 @@
 //! against a process table taken just before the launch that no process the launch started
 //! remains. A CLI version that leaves its group fails here and needs a new decision.
 //!
-//! Each mode is stopped only once the CLI is known to run: the stand-in service holds the CLI's
-//! first request of the stopped phase (a Messages request, or the profile lookup of a start or a
-//! check), the test waits for that request to arrive and for the CLI's process to be listed, and
-//! only then stops the launch. A start dropped while only Node runs is a case of its own.
+//! Each in-flight cancellation or retirement comes only once the CLI is known to run: the stand-in
+//! service holds the CLI's first request of the stopped phase (a Messages request, or the profile
+//! lookup of a start or a check), the test waits for that request to arrive and for the CLI's
+//! process to be listed, and only then stops the launch. Answered calls, the login at its page and the killed owner have
+//! the CLI's answer, page or completed turn and a listed CLI instead; a start dropped as soon as
+//! Node runs is a case of its own, which does not establish whether the CLI exists yet.
 //!
 //! The processes of a launch are the ones that appeared after the baseline and run the bundle's
 //! programs, the launcher or `sandbox-exec`. Ignored by default and run alone (one test at a
@@ -236,12 +238,12 @@ async fn a_session_retired_while_its_cli_waits_for_an_answer_leaves_no_process()
 }
 
 // Given: a process table taken before the launch
-// When: the start is dropped as soon as the bridge's Node runs, before the host sent `start`
-//       (a launch cancelled before its CLI exists)
+// When: the start is dropped as soon as a Node process of the launch is listed (an early
+//       cancellation; whether the CLI exists yet is not established here)
 // Then: no process the launch started is left
 #[ignore = "runs the darwin bundle under sandbox-exec, alone; the macOS CI job runs it"]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_cancelled_while_only_node_runs_leaves_no_process() {
+async fn a_start_cancelled_as_soon_as_node_runs_leaves_no_process() {
     let baseline = table();
     let launch = launch().await;
     let mut start = Box::pin(BridgeSession::start(launch.config.clone()));

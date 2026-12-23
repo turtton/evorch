@@ -36,8 +36,8 @@ async fn arrivals_after(failure: MessagesFailure) -> (LiveRig, usize, bool) {
     (rig, arrived, outcome.is_err())
 }
 
-/// The requests the darwin CLI of the pin may make once per launch attempt, before its first
-/// turn, and the linux CLI never does under the same bridge environment
+/// The requests the darwin CLI of the pin may make at the start of a CLI process, before its
+/// first turn, and the linux CLI never does under the same bridge environment
 /// (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set for both): the organisation's policy limits
 /// and settings, on the API host. Whether it makes them depends on the host (seen on one Mac and in
 /// one CI suite, not in another). A macOS CLI difference recorded in ADR 0053 D3.
@@ -51,50 +51,119 @@ fn is(entry: &Logged, method: &str, path: &str) -> bool {
     entry.host == API_HOST && entry.method == method && entry.path == path
 }
 
-/// The request log without the optional start requests, after checking each of them: exact
-/// method, host and path; at most once per launch attempt; and before the attempt's first
-/// Messages request. A launch attempt begins with its credential's profile lookup, the first
-/// request each start of the CLI makes. Where they are not allowed (`allow` false: Linux) nothing
-/// is taken out, so any of them stays in what the caller compares.
-fn without_optional_start_requests(log: &[Logged], allow: bool) -> Result<Vec<Logged>, String> {
-    let mut rest = Vec::new();
-    let mut seen_in_attempt: Vec<&str> = Vec::new();
-    let mut turn_started = false;
-    for (index, entry) in log.iter().enumerate() {
-        if is(entry, "GET", "/api/oauth/profile") {
-            seen_in_attempt.clear();
-            turn_started = false;
-        }
-        if is(entry, "POST", "/v1/messages") {
-            turn_started = true;
-        }
-        let optional = allow
-            && OPTIONAL_START_PATHS
-                .iter()
-                .any(|path| is(entry, "GET", path));
-        if !optional {
-            rest.push(entry.clone());
-            continue;
-        }
-        if turn_started {
-            return Err(format!(
-                "request {index} came after the attempt's first turn: {log:?}"
-            ));
-        }
-        if seen_in_attempt.contains(&entry.path.as_str()) {
-            return Err(format!(
-                "request {index} is the second of its attempt: {log:?}"
-            ));
-        }
-        seen_in_attempt.push(&entry.path);
-    }
-    Ok(rest)
+fn is_optional_start_request(entry: &Logged) -> bool {
+    OPTIONAL_START_PATHS
+        .iter()
+        .any(|path| is(entry, "GET", path))
 }
 
-/// [`without_optional_start_requests`] of a rig's log, as the platform allows them.
-fn checked_log(rig: &LiveRig) -> Vec<Logged> {
-    without_optional_start_requests(&rig.mock.request_log(), cfg!(target_os = "macos"))
-        .unwrap_or_else(|why| panic!("{why}"))
+/// One place of an expected request sequence: a request exactly as given, or the known place
+/// where a CLI process's optional start requests may come (each at most once, in either order,
+/// or not at all).
+enum Step {
+    Request(Logged),
+    OptionalStart,
+}
+
+/// Whether `log`, in arrival order, is exactly `expected`. Optional start requests are accepted
+/// only at an [`Step::OptionalStart`] place and only where `allow` (macOS); anywhere else, twice at
+/// one place, or on Linux, they are unexpected requests.
+fn matches_sequence(log: &[Logged], expected: &[Step], allow: bool) -> Result<(), String> {
+    let mut at = 0;
+    for step in expected {
+        match step {
+            Step::Request(want) => {
+                if log.get(at) != Some(want) {
+                    return Err(format!("request {at} is not {want:?}: {log:?}"));
+                }
+                at += 1;
+            }
+            Step::OptionalStart => {
+                let mut taken: Vec<&str> = Vec::new();
+                while let Some(entry) = log.get(at)
+                    && allow
+                    && is_optional_start_request(entry)
+                    && !taken.contains(&entry.path.as_str())
+                {
+                    taken.push(&entry.path);
+                    at += 1;
+                }
+            }
+        }
+    }
+    if at == log.len() {
+        Ok(())
+    } else {
+        Err(format!("request {at} was not expected: {log:?}"))
+    }
+}
+
+/// Asserts that what reached a rig's service is exactly `expected`, as this platform allows.
+fn assert_sequence(rig: &LiveRig, expected: &[Step]) {
+    matches_sequence(&rig.mock.request_log(), expected, cfg!(target_os = "macos"))
+        .unwrap_or_else(|why| panic!("{why}"));
+}
+
+fn logged(host: &str, method: &str, path: &str) -> Logged {
+    Logged {
+        host: host.into(),
+        method: method.into(),
+        path: path.into(),
+    }
+}
+
+fn profile_lookup() -> Logged {
+    logged(API_HOST, "GET", "/api/oauth/profile")
+}
+
+fn messages() -> Logged {
+    logged(API_HOST, "POST", "/v1/messages")
+}
+
+fn token_refresh() -> Logged {
+    logged("platform.claude.com", "POST", "/v1/oauth/token")
+}
+
+fn settings() -> Logged {
+    logged(API_HOST, "GET", "/api/claude_code/settings")
+}
+
+fn policy_limits() -> Logged {
+    logged(API_HOST, "GET", "/api/claude_code/policy_limits")
+}
+
+/// One start on a valid credential, then its one permitted send.
+fn one_send() -> Vec<Step> {
+    vec![
+        Step::Request(profile_lookup()),
+        Step::OptionalStart,
+        Step::Request(messages()),
+    ]
+}
+
+/// One start on a valid credential, then two turns.
+fn two_turns_fresh() -> Vec<Step> {
+    vec![
+        Step::Request(profile_lookup()),
+        Step::OptionalStart,
+        Step::Request(messages()),
+        Step::Request(messages()),
+    ]
+}
+
+/// A start on an expired credential: the refresh, the first CLI's lookup and its lookup again,
+/// that CLI's start requests; then the one restart, its lookup and start requests, and two turns.
+fn two_turns_expired() -> Vec<Step> {
+    vec![
+        Step::Request(token_refresh()),
+        Step::Request(profile_lookup()),
+        Step::Request(profile_lookup()),
+        Step::OptionalStart,
+        Step::Request(profile_lookup()),
+        Step::OptionalStart,
+        Step::Request(messages()),
+        Step::Request(messages()),
+    ]
 }
 
 macro_rules! one_arrival {
@@ -107,13 +176,7 @@ macro_rules! one_arrival {
                 arrived, 1,
                 "one host permission is one upstream attempt: no internal resend"
             );
-            let rest = checked_log(&rig);
-            assert!(
-                rest.iter()
-                    .all(|entry| is(entry, "GET", "/api/oauth/profile")
-                        || is(entry, "POST", "/v1/messages")),
-                "no other request follows a failure: {rest:?}"
-            );
+            assert_sequence(&rig, &one_send());
         }
     };
 }
@@ -298,12 +361,14 @@ async fn a_service_that_reports_no_overage_leaves_the_fields_but_the_cli_default
     );
 }
 
-/// Every request that reached the service, as \`METHOD host path\` with how many times, sorted.
-/// What reached the service, the optional start requests checked and taken out, counted by
-/// method, host and path.
+/// What reached the service, the optional start requests left out, counted by method, host and
+/// path. Each test checks the exact sequence first.
 fn inventory(rig: &LiveRig) -> Vec<String> {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for entry in checked_log(rig) {
+    for entry in rig.mock.request_log() {
+        if cfg!(target_os = "macos") && is_optional_start_request(&entry) {
+            continue;
+        }
         *counts
             .entry(format!("{} {} {}", entry.method, entry.host, entry.path))
             .or_default() += 1;
@@ -314,95 +379,117 @@ fn inventory(rig: &LiveRig) -> Vec<String> {
         .collect()
 }
 
-fn logged(host: &str, method: &str, path: &str) -> Logged {
-    Logged {
-        host: host.into(),
-        method: method.into(),
-        path: path.into(),
-    }
+fn rejected(log: &[Logged], expected: &[Step]) -> bool {
+    matches_sequence(log, expected, true).is_err()
 }
 
-fn profile_lookup() -> Logged {
-    logged(API_HOST, "GET", "/api/oauth/profile")
-}
-
-fn messages() -> Logged {
-    logged(API_HOST, "POST", "/v1/messages")
-}
-
-fn settings() -> Logged {
-    logged(API_HOST, "GET", "/api/claude_code/settings")
-}
-
-fn policy_limits() -> Logged {
-    logged(API_HOST, "GET", "/api/claude_code/policy_limits")
-}
-
-// Given: the log of two launch attempts, each with its profile lookup, its optional requests in
-//        either order before the first turn, and the turns of the second
-// When: the optional start requests are checked where they are allowed, and where they are not
-// Then: allowed, exactly they are taken out and the rest keeps its order; not allowed, nothing is
-//       taken out
+// Given: the sequences the pinned darwin CLI makes, with the optional start requests in either
+//        order or left out
+// When: each is matched against its expected sequence, where they are allowed and where not
+// Then: allowed, each matches; not allowed (Linux), only the one without them does
 #[test]
-fn the_optional_start_requests_are_taken_out_once_per_attempt_before_its_turn() {
-    let log = vec![
+fn the_known_sequences_match_with_their_optional_start_requests() {
+    let observed_expired = vec![
+        token_refresh(),
+        profile_lookup(),
         profile_lookup(),
         settings(),
         policy_limits(),
         profile_lookup(),
         policy_limits(),
+        settings(),
         messages(),
         messages(),
     ];
     assert_eq!(
-        without_optional_start_requests(&log, true).unwrap(),
-        vec![profile_lookup(), profile_lookup(), messages(), messages()]
+        matches_sequence(&observed_expired, &two_turns_expired(), true),
+        Ok(())
     );
-    assert_eq!(without_optional_start_requests(&log, false).unwrap(), log);
+    assert!(matches_sequence(&observed_expired, &two_turns_expired(), false).is_err());
+    let without = vec![profile_lookup(), messages(), messages()];
+    assert_eq!(matches_sequence(&without, &two_turns_fresh(), true), Ok(()));
+    assert_eq!(
+        matches_sequence(&without, &two_turns_fresh(), false),
+        Ok(())
+    );
+    let failed = vec![profile_lookup(), policy_limits(), settings(), messages()];
+    assert_eq!(matches_sequence(&failed, &one_send(), true), Ok(()));
 }
 
-// Given: requests that only look like the optional ones: another path below or beside them, the
-//        same path on the platform host, and another method
-// When: they are checked where the optional requests are allowed
-// Then: none of them is taken out, so an inventory that compares the rest sees each
+// Given: the expired start with three settings requests over its two CLI processes (two in the
+//        first, around its refresh and its second lookup)
+// When: it is matched
+// Then: it is refused
 #[test]
-fn a_request_that_only_resembles_an_optional_one_is_kept() {
-    let resembling = vec![
+fn three_settings_requests_over_two_starts_are_refused() {
+    let log = vec![
+        profile_lookup(),
+        settings(),
+        token_refresh(),
+        profile_lookup(),
+        settings(),
+        profile_lookup(),
+        settings(),
+        messages(),
+        messages(),
+    ];
+    assert!(rejected(&log, &two_turns_expired()));
+}
+
+// Given: one start with a settings request before its lookup and another after it
+// When: it is matched
+// Then: it is refused
+#[test]
+fn two_settings_requests_in_one_start_are_refused() {
+    let log = vec![
+        settings(),
+        profile_lookup(),
+        settings(),
+        messages(),
+        messages(),
+    ];
+    assert!(rejected(&log, &two_turns_fresh()));
+}
+
+// Given: a single send that failed, followed by another lookup and a settings request
+// When: it is matched
+// Then: it is refused
+#[test]
+fn requests_after_a_failed_send_are_refused() {
+    let log = vec![profile_lookup(), messages(), profile_lookup(), settings()];
+    assert!(rejected(&log, &one_send()));
+}
+
+// Given: requests that only look like the optional ones (another path below or beside them, the
+//        same path on the platform host, another method), at the optional place
+// When: each is matched
+// Then: each is refused
+#[test]
+fn a_request_that_only_resembles_an_optional_one_is_refused() {
+    for resembling in [
         logged(API_HOST, "GET", "/api/claude_code/settings_extra"),
         logged(API_HOST, "GET", "/api/claude_code/policy_limits/other"),
         logged("platform.claude.com", "GET", "/api/claude_code/settings"),
         logged(API_HOST, "POST", "/api/claude_code/settings"),
-    ];
-    let mut log = vec![profile_lookup()];
-    log.extend(resembling.iter().cloned());
-    let mut kept = vec![profile_lookup()];
-    kept.extend(resembling);
-    assert_eq!(without_optional_start_requests(&log, true).unwrap(), kept);
+    ] {
+        let log = vec![profile_lookup(), resembling.clone(), messages()];
+        assert!(rejected(&log, &one_send()), "{resembling:?}");
+    }
 }
 
-// Given: an optional request after the attempt's first Messages request (late, or after a failure)
-// When: it is checked
-// Then: it is refused
+// Given: an optional request after the first Messages request, and one asked twice at its place
+// When: each is matched
+// Then: each is refused
 #[test]
-fn an_optional_request_after_the_first_turn_is_refused() {
-    let log = vec![profile_lookup(), messages(), settings()];
-    assert!(without_optional_start_requests(&log, true).is_err());
-}
-
-// Given: two attempts, the first with the settings asked twice and the second with none (the same
-//        total as once each)
-// When: it is checked
-// Then: the second request of the first attempt is refused
-#[test]
-fn an_optional_request_twice_in_one_attempt_is_refused_whatever_the_total() {
-    let log = vec![
-        profile_lookup(),
-        settings(),
-        settings(),
-        profile_lookup(),
-        messages(),
-    ];
-    assert!(without_optional_start_requests(&log, true).is_err());
+fn a_late_or_repeated_optional_request_is_refused() {
+    assert!(rejected(
+        &[profile_lookup(), messages(), settings()],
+        &one_send()
+    ));
+    assert!(rejected(
+        &[profile_lookup(), settings(), settings(), messages()],
+        &one_send()
+    ));
 }
 
 async fn two_turns(rig: &LiveRig, run: &str) {
@@ -421,12 +508,13 @@ async fn two_turns(rig: &LiveRig, run: &str) {
 //       one Messages request per turn, and the one token refresh the expired start needs; the
 //       organisation settings, policy limits and every other non-essential request are never
 //       made, so none of their answers (a body, \`{}\`, 404) can cause a resend; on macOS the
-//       darwin CLI may ask for the policy limits and the settings, at most once per launch
-//       attempt and before its first turn, and nothing else
+//       darwin CLI may ask for the policy limits and the settings, each at most once at the start
+//       of a CLI process and before its first turn, and the sequence is exactly the expected one
 #[tokio::test(flavor = "multi_thread")]
 async fn the_requests_of_a_start_and_of_each_turn_are_all_accounted_for() {
     let rig = LiveRig::new().await;
     two_turns(&rig, "run-inv").await;
+    assert_sequence(&rig, &two_turns_fresh());
     assert_eq!(
         inventory(&rig),
         vec![
@@ -447,6 +535,7 @@ async fn an_expired_credential_adds_exactly_one_token_refresh() {
     })
     .await;
     two_turns(&rig, "run-inv-expired").await;
+    assert_sequence(&rig, &two_turns_expired());
     let found = inventory(&rig);
     // The start looks the credential up (refused with the expired token), refreshes it once, and
     // looks it up again, the second time for the account check of the next attempt.

@@ -365,17 +365,18 @@ and both spawns check them.
 **Requests the darwin CLI may add (measured in step 5).** With the same bridge environment as on
 Linux (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` included), the pinned darwin CLI may ask the API
 host for `GET /api/claude_code/policy_limits` and `GET /api/claude_code/settings`, at most once
-each per launch attempt, before that attempt's first turn; the Linux CLI of the same pin makes neither. Whether it does
-depends on the host: seen on a developer Mac and in the CI bridge suite, not in the CI stage-2
-suite. Both go through the relay to `api.anthropic.com`, which the egress policy already allows,
-carry the session's credential like the profile lookup, and come before any Messages request, so
-they cause no resend. Recorded as a macOS CLI difference, not blocked: on macOS the stage-2 request
-inventory reads the service's requests in arrival order, splits them into launch attempts at each
-attempt's credential lookup (the first request every start of the CLI makes), and takes out a
-request only if its method, host and path (the query split off) are exactly one of these two, it
-is the first of its path in its attempt, and the attempt has sent no Messages request yet; every
-other request stays in the inventory it compares. Fixtures that resemble them (another path, the
-platform host, another method), a late one and two in one attempt are refused.
+each at the start of a CLI process, before its first turn; the Linux CLI of the same pin makes
+neither. Whether it does depends on the host: seen on a developer Mac and in the CI bridge suite,
+not in the CI stage-2 suite. Both go through the relay to `api.anthropic.com`, which the egress
+policy already allows, carry the session's credential like the profile lookup, and come before any
+Messages request, so they cause no resend. Recorded as a macOS CLI difference, not blocked: each
+stage-2 fixture asserts the exact sequence of requests in arrival order (method, host and path, the
+query split off), and the two requests are accepted only on macOS, only at the known places of
+that sequence (after a CLI process's credential lookups, before its first Messages request), and
+each at most once there. The expired-credential start, whose first CLI looks up, refreshes and
+looks up again before the one restart, has two such places; a single send has one and nothing
+after its Messages request. Resembling requests, late or repeated ones, extra ones spread over the
+two places of a restart and requests after a failed send are refused by fixtures of their own.
 
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
@@ -454,15 +455,18 @@ not relied on.
   the pin (`claude_agent_sdk_survivor`, run alone in the macOS job) checks, against a process
   baseline taken before the launch, that no process started by the launch remains after its stop.
   It covers the resident session (shut down after a turn, retired while its CLI waits for a held
-  answer, its start cancelled while only Node runs and again while the CLI's held profile lookup
-  waits, and its owner killed with `SIGKILL` after a turn), a structured auxiliary request, the
-  `WebSearch` session, the `/btw` fork (each answered, then cancelled while its held Messages
-  request waits), the sign-in's login (released at its page), the account check after it
-  (answered, then cancelled at its held profile lookup) and the re-proof after a rotated credential
-  (answered, then cancelled at its held profile lookup). Every stop comes after positive evidence
-  that the CLI runs: the held request has arrived and the CLI's process is listed while the
-  operation is still alive. A CLI version that leaves its group fails that test and needs a new
-  decision.
+  answer, its start cancelled while the CLI's held profile lookup waits, its start dropped as soon
+  as the bridge's Node runs, and its owner killed with `SIGKILL` after a turn), a structured
+  auxiliary request, the `WebSearch` session, the `/btw` fork (each answered, then cancelled while
+  its held Messages request waits), the sign-in's login (released at its page), the account check
+  after it and the re-proof after a rotated credential (each answered, then cancelled at its held
+  profile lookup). The evidence before a stop differs by kind: an in-flight cancellation or
+  retirement waits until the held request has arrived and the CLI's process is listed while the
+  operation is still alive; an answered call has the CLI's answer; the login has its page and a
+  listed CLI; the owner is killed after a completed turn and a listed CLI. The early Node case only
+  shows that Node ran; it does not show that the CLI is absent or that `start` was not yet sent,
+  so cancellation with a running CLI rests on the held-lookup case. A CLI version that leaves its
+  group fails that test and needs a new decision.
 - A survivor also keeps its profile's permission to connect to the launch's relay port after the
   host closed that listener; if an unrelated local service later takes the same port, the survivor
   could reach it. This needs both an escape and a port reuse; noted under the same owner decision,
