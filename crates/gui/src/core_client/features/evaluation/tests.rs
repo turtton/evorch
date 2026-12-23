@@ -43,6 +43,8 @@ pub(super) fn row(id: &str, presence: ArtifactPresence) -> EvaluationGroupSummar
         started_at: present.then(|| "2026-10-20".to_owned()),
         finished_at: None,
         members_total: present.then_some(1),
+        member_counts: None,
+        trial_counts: None,
         revision: Revision(1),
     }
 }

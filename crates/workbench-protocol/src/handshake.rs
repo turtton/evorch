@@ -153,7 +153,9 @@ impl ProtocolVersion {
     /// which an earlier peer cannot decode (it denies unknown fields).
     /// Version 64 adds `CoreStatus::tool_sandbox` (the tool sandbox backend and its guarantee level,
     /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
-    pub const CURRENT: Self = Self(64);
+    /// Version 65 adds `EvaluationGroupSummary::member_counts` and `EvaluationGroupSummary::trial_counts`, which an
+    /// earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(65);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

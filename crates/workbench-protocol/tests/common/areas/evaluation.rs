@@ -122,7 +122,11 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "groups": {"items": [
                         {"group": "20260101-000000", "presence": "present", "phase": "finished",
-                         "started_at": "2026-01-01T00:00:00Z", "members_total": 1, "revision": "5"},
+                         "started_at": "2026-01-01T00:00:00Z", "members_total": 1,
+                         "member_counts": {"running": 1, "failed": 0, "unverified": 0, "finished": 0},
+                         "trial_counts": {"planned": 4, "queued": 1, "running": 1, "finished": 2,
+                                          "failed": 0, "interrupted": 0, "unavailable": 0, "unverified": 0},
+                         "revision": "5"},
                         {"group": "20251231-000000", "presence": "problem", "problem": "malformed",
                          "revision": "6"}],
                      "snapshot_revision": "9"},

@@ -40,11 +40,11 @@ use workbench_protocol::{
         diagnostics::ReadOutcome,
         evaluation::{
             EvaluationEvent, EvaluationGroupDetail, EvaluationGroupPhase, EvaluationGroupSummary,
-            EvaluationJobView, EvaluationList, EvaluationMemberPhase, EvaluationMemberSummary,
-            EvaluationMemberTrials, EvaluationProblemKind, EvaluationReportText,
-            EvaluationTranscriptPage, EvaluationTrialCounts, EvaluationTrialSummary, GetEvaluation,
-            GetEvaluationReport, ListEvaluations, MAX_EVALUATION_MEMBERS, StartEvaluationReport,
-            StartEvaluationRun,
+            EvaluationJobView, EvaluationList, EvaluationMemberCounts, EvaluationMemberPhase,
+            EvaluationMemberSummary, EvaluationMemberTrials, EvaluationProblemKind,
+            EvaluationReportText, EvaluationTranscriptPage, EvaluationTrialCounts,
+            EvaluationTrialSummary, GetEvaluation, GetEvaluationReport, ListEvaluations,
+            MAX_EVALUATION_MEMBERS, StartEvaluationReport, StartEvaluationRun,
         },
     },
     operation::OperationView,
@@ -450,6 +450,8 @@ fn group_summary(
         started_at: None,
         finished_at: None,
         members_total: None,
+        member_counts: None,
+        trial_counts: None,
         revision: Revision(0),
     };
     match group {
@@ -459,6 +461,16 @@ fn group_summary(
             summary.started_at = Some(first_line(&group.started_at, 256));
             summary.finished_at = group.finished_at.as_deref().map(|at| first_line(at, 256));
             summary.members_total = Some(count(group.members_total));
+            // One pass over the members already read: no further I/O. The same bound as the
+            // detail, so a list row and `GetEvaluation` agree.
+            let mut members = EvaluationMemberCounts::default();
+            let mut trials = EvaluationTrialCounts::default();
+            for member in group.members.iter().take(MAX_EVALUATION_MEMBERS) {
+                members.add(member_phase(member.phase));
+                trials.add(&trial_counts(&member.tally));
+            }
+            summary.member_counts = Some(members);
+            summary.trial_counts = Some(trials);
         }
         Artifact::Missing => {}
         Artifact::Problem(problem) => {
@@ -475,6 +487,19 @@ fn artifact_presence(state: &FileState) -> ArtifactPresence {
         FileState::Present { .. } => ArtifactPresence::Present,
         FileState::Missing => ArtifactPresence::Missing,
         FileState::Rejected(_) => ArtifactPresence::Problem,
+    }
+}
+
+fn trial_counts(tally: &eval::inspection::TrialTally) -> EvaluationTrialCounts {
+    EvaluationTrialCounts {
+        planned: count(tally.planned),
+        queued: count(tally.queued),
+        running: count(tally.running),
+        finished: count(tally.finished),
+        failed: count(tally.failed),
+        interrupted: count(tally.interrupted),
+        unavailable: count(tally.unavailable),
+        unverified: count(tally.unverified),
     }
 }
 
@@ -512,16 +537,7 @@ fn member_summary(
         index: count(member.index),
         thread_id: first_line(&member.thread_id, 256),
         phase: member_phase(member.phase),
-        trials: EvaluationTrialCounts {
-            planned: count(tally.planned),
-            queued: count(tally.queued),
-            running: count(tally.running),
-            finished: count(tally.finished),
-            failed: count(tally.failed),
-            interrupted: count(tally.interrupted),
-            unavailable: count(tally.unavailable),
-            unverified: count(tally.unverified),
-        },
+        trials: trial_counts(tally),
         report: EvaluationArtifactRef {
             group: group.clone(),
             member: id.clone(),

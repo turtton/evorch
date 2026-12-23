@@ -509,6 +509,12 @@ pub struct EvaluationGroupSummary {
     pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub members_total: Option<u32>,
+    /// The listed members (at most [`MAX_EVALUATION_MEMBERS`]) by state, for a `Present` group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_counts: Option<EvaluationMemberCounts>,
+    /// The trials of the listed members summed, for a `Present` group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_counts: Option<EvaluationTrialCounts>,
     /// Changes whenever the summary does; compare for equality only.
     pub revision: Revision,
 }
@@ -517,6 +523,22 @@ impl EvaluationGroupSummary {
     pub fn validate(&self) -> Result<(), ValidationError> {
         for value in [&self.started_at, &self.finished_at].into_iter().flatten() {
             check_line("timestamp", value, MAX_NAME_BYTES, true)?;
+        }
+        if self.presence != ArtifactPresence::Present
+            && (self.member_counts.is_some() || self.trial_counts.is_some())
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "member_counts",
+                reason: "only a present group carries counts",
+            });
+        }
+        if let Some(counts) = &self.member_counts
+            && counts.counted() > self.members_total.unwrap_or(0)
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "member_counts",
+                reason: "more members are counted than the group has",
+            });
         }
         Ok(())
     }
@@ -549,6 +571,58 @@ pub struct EvaluationTrialCounts {
     pub interrupted: u32,
     pub unavailable: u32,
     pub unverified: u32,
+}
+
+impl EvaluationTrialCounts {
+    /// Adds `other` field by field, saturating.
+    pub fn add(&mut self, other: &Self) {
+        self.planned = self.planned.saturating_add(other.planned);
+        self.queued = self.queued.saturating_add(other.queued);
+        self.running = self.running.saturating_add(other.running);
+        self.finished = self.finished.saturating_add(other.finished);
+        self.failed = self.failed.saturating_add(other.failed);
+        self.interrupted = self.interrupted.saturating_add(other.interrupted);
+        self.unavailable = self.unavailable.saturating_add(other.unavailable);
+        self.unverified = self.unverified.saturating_add(other.unverified);
+    }
+}
+
+/// How many members of a group are in each of four states, the existing member phases gathered:
+/// starting, running trials and reporting are `running`; failed and finished without a report are
+/// `failed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationMemberCounts {
+    pub running: u32,
+    pub failed: u32,
+    pub unverified: u32,
+    pub finished: u32,
+}
+
+impl EvaluationMemberCounts {
+    /// Counts one member under the state its phase belongs to, saturating.
+    pub fn add(&mut self, phase: EvaluationMemberPhase) {
+        let slot = match phase {
+            EvaluationMemberPhase::Starting
+            | EvaluationMemberPhase::RunningTrials
+            | EvaluationMemberPhase::Reporting => &mut self.running,
+            EvaluationMemberPhase::Failed | EvaluationMemberPhase::FinishedWithoutReport => {
+                &mut self.failed
+            }
+            EvaluationMemberPhase::Unverified => &mut self.unverified,
+            EvaluationMemberPhase::Finished => &mut self.finished,
+        };
+        *slot = slot.saturating_add(1);
+    }
+
+    /// The members counted, saturating.
+    #[must_use]
+    pub fn counted(&self) -> u32 {
+        self.running
+            .saturating_add(self.failed)
+            .saturating_add(self.unverified)
+            .saturating_add(self.finished)
+    }
 }
 
 /// One member: the evaluation of one thread.
