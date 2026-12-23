@@ -36,6 +36,38 @@ async fn arrivals_after(failure: MessagesFailure) -> (LiveRig, usize, bool) {
     (rig, arrived, outcome.is_err())
 }
 
+/// The requests the darwin CLI of the pin makes once per start, before the first turn, and the
+/// linux CLI never does under the same bridge environment (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
+/// is set for both): the organisation's policy limits and settings. A macOS CLI difference
+/// recorded in ADR 0053 D3; the tests count them exactly rather than ignore them.
+const DARWIN_START_REQUESTS: [&str; 2] = [
+    "GET /api/claude_code/policy_limits",
+    "GET /api/claude_code/settings",
+];
+
+/// The start requests a run of `starts` starts adds to an inventory on this platform.
+fn start_requests(starts: usize) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        DARWIN_START_REQUESTS
+            .iter()
+            .map(|request| {
+                let (method, path) = request.split_once(' ').unwrap();
+                format!("{method} api.anthropic.com {path} x{starts}")
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// An inventory with the platform's start requests added, sorted as [`inventory`] is.
+fn with_start_requests(starts: usize, expected: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = expected.iter().map(|line| (*line).to_owned()).collect();
+    all.extend(start_requests(starts));
+    all.sort();
+    all
+}
+
 macro_rules! one_arrival {
     ($name:ident, $failure:expr) => {
         #[tokio::test(flavor = "multi_thread")]
@@ -46,13 +78,23 @@ macro_rules! one_arrival {
                 arrived, 1,
                 "one host permission is one upstream attempt: no internal resend"
             );
+            let seen = rig.mock.seen_requests();
+            let start_request = |line: &str| {
+                cfg!(target_os = "macos")
+                    && DARWIN_START_REQUESTS
+                        .iter()
+                        .any(|request| line.starts_with(&format!("{request} ")))
+            };
             assert!(
-                rig.mock
-                    .seen_requests()
-                    .iter()
-                    .all(|(_, line)| line.starts_with("GET /api/oauth/profile")),
-                "no other request follows a failure: {:?}",
-                rig.mock.seen_requests()
+                seen.iter().all(|(_, line)| {
+                    line.starts_with("GET /api/oauth/profile") || start_request(line)
+                }),
+                "no other request follows a failure: {seen:?}"
+            );
+            assert_eq!(
+                seen.iter().filter(|(_, line)| start_request(line)).count(),
+                start_requests(1).len(),
+                "each start request of the platform once, for the one start: {seen:?}"
             );
         }
     };
@@ -273,17 +315,22 @@ async fn two_turns(rig: &LiveRig, run: &str) {
 // Then: the whole of what reached the service is the credential's profile lookup once per start,
 //       one Messages request per turn, and the one token refresh the expired start needs; the
 //       organisation settings, policy limits and every other non-essential request are never
-//       made, so none of their answers (a body, \`{}\`, 404) can cause a resend
+//       made, so none of their answers (a body, \`{}\`, 404) can cause a resend; on macOS the
+//       darwin CLI asks for the policy limits and the settings exactly once per start, before the
+//       first turn, and nothing else
 #[tokio::test(flavor = "multi_thread")]
 async fn the_requests_of_a_start_and_of_each_turn_are_all_accounted_for() {
     let rig = LiveRig::new().await;
     two_turns(&rig, "run-inv").await;
     assert_eq!(
         inventory(&rig),
-        vec![
-            "GET api.anthropic.com /api/oauth/profile x1",
-            "POST api.anthropic.com /v1/messages x2",
-        ]
+        with_start_requests(
+            1,
+            &[
+                "GET api.anthropic.com /api/oauth/profile x1",
+                "POST api.anthropic.com /v1/messages x2",
+            ]
+        )
     );
 }
 
@@ -303,11 +350,14 @@ async fn an_expired_credential_adds_exactly_one_token_refresh() {
     // looks it up again, the second time for the account check of the next attempt.
     assert_eq!(
         found,
-        vec![
-            "GET api.anthropic.com /api/oauth/profile x3",
-            "POST api.anthropic.com /v1/messages x2",
-            "POST platform.claude.com /v1/oauth/token x1",
-        ]
+        with_start_requests(
+            2,
+            &[
+                "GET api.anthropic.com /api/oauth/profile x3",
+                "POST api.anthropic.com /v1/messages x2",
+                "POST platform.claude.com /v1/oauth/token x1",
+            ]
+        )
     );
 }
 

@@ -362,6 +362,15 @@ the proxy variables and the fixed variables the bridge already sets. Nothing els
 The bridge sets `PATH` and `CLAUDE_CODE_TMPDIR` only for a launch that had a `boundary` frame,
 and both spawns check them.
 
+**A request the darwin CLI adds (measured in step 5).** With the same bridge environment as on
+Linux (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` included), the pinned darwin CLI asks the API
+host for `GET /api/claude_code/policy_limits` and `GET /api/claude_code/settings` once per start,
+before the first turn; the Linux CLI of the same pin makes neither. Both go through the relay to
+`api.anthropic.com`, which the egress policy already allows, carry the session's credential like
+the profile lookup, and come before any Messages request, so they cause no resend. Recorded as a
+macOS CLI difference, not blocked: the stage-2 request inventory counts them exactly on macOS
+(one of each per start) and still refuses any other request.
+
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
 test; the Security subsystem, Launch Services, the pasteboard and Apple Events are never added.
