@@ -36,36 +36,38 @@ async fn arrivals_after(failure: MessagesFailure) -> (LiveRig, usize, bool) {
     (rig, arrived, outcome.is_err())
 }
 
-/// The requests the darwin CLI of the pin makes once per start, before the first turn, and the
+/// The requests the darwin CLI of the pin may make once per start, before the first turn, and the
 /// linux CLI never does under the same bridge environment (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
-/// is set for both): the organisation's policy limits and settings. A macOS CLI difference
-/// recorded in ADR 0053 D3; the tests count them exactly rather than ignore them.
+/// is set for both): the organisation's policy limits and settings. Whether it makes them depends
+/// on the host (seen on one Mac and in one CI suite, not in another). A macOS CLI difference
+/// recorded in ADR 0053 D3: each is allowed at most once per start, and nothing else.
 const DARWIN_START_REQUESTS: [&str; 2] = [
     "GET /api/claude_code/policy_limits",
     "GET /api/claude_code/settings",
 ];
 
-/// The start requests a run of `starts` starts adds to an inventory on this platform.
-fn start_requests(starts: usize) -> Vec<String> {
-    if cfg!(target_os = "macos") {
-        DARWIN_START_REQUESTS
+fn is_darwin_start_request(method_and_path: &str) -> bool {
+    cfg!(target_os = "macos")
+        && DARWIN_START_REQUESTS
             .iter()
-            .map(|request| {
-                let (method, path) = request.split_once(' ').unwrap();
-                format!("{method} api.anthropic.com {path} x{starts}")
-            })
-            .collect()
-    } else {
-        Vec::new()
-    }
+            .any(|request| method_and_path.starts_with(request))
 }
 
-/// An inventory with the platform's start requests added, sorted as [`inventory`] is.
-fn with_start_requests(starts: usize, expected: &[&str]) -> Vec<String> {
-    let mut all: Vec<String> = expected.iter().map(|line| (*line).to_owned()).collect();
-    all.extend(start_requests(starts));
-    all.sort();
-    all
+/// An inventory without the darwin start requests, after checking that each came at most once
+/// per start of the `starts` the run made.
+fn without_start_requests(found: Vec<String>, starts: usize) -> Vec<String> {
+    let (start, rest): (Vec<_>, Vec<_>) = found.into_iter().partition(|line| {
+        let mut parts = line.split(' ');
+        let (method, _host, path) = (parts.next(), parts.next(), parts.next());
+        method
+            .zip(path)
+            .is_some_and(|(method, path)| is_darwin_start_request(&format!("{method} {path}")))
+    });
+    for line in &start {
+        let count: usize = line.rsplit_once(" x").unwrap().1.parse().unwrap();
+        assert!(count <= starts, "at most one per start: {line}");
+    }
+    rest
 }
 
 macro_rules! one_arrival {
@@ -79,23 +81,23 @@ macro_rules! one_arrival {
                 "one host permission is one upstream attempt: no internal resend"
             );
             let seen = rig.mock.seen_requests();
-            let start_request = |line: &str| {
-                cfg!(target_os = "macos")
-                    && DARWIN_START_REQUESTS
-                        .iter()
-                        .any(|request| line.starts_with(&format!("{request} ")))
-            };
             assert!(
                 seen.iter().all(|(_, line)| {
-                    line.starts_with("GET /api/oauth/profile") || start_request(line)
+                    line.starts_with("GET /api/oauth/profile") || is_darwin_start_request(line)
                 }),
                 "no other request follows a failure: {seen:?}"
             );
-            assert_eq!(
-                seen.iter().filter(|(_, line)| start_request(line)).count(),
-                start_requests(1).len(),
-                "each start request of the platform once, for the one start: {seen:?}"
-            );
+            for request in DARWIN_START_REQUESTS {
+                assert!(
+                    seen.iter()
+                        .filter(
+                            |(_, line)| is_darwin_start_request(line) && line.starts_with(request)
+                        )
+                        .count()
+                        <= 1,
+                    "at most once for the one start: {seen:?}"
+                );
+            }
         }
     };
 }
@@ -316,21 +318,18 @@ async fn two_turns(rig: &LiveRig, run: &str) {
 //       one Messages request per turn, and the one token refresh the expired start needs; the
 //       organisation settings, policy limits and every other non-essential request are never
 //       made, so none of their answers (a body, \`{}\`, 404) can cause a resend; on macOS the
-//       darwin CLI asks for the policy limits and the settings exactly once per start, before the
-//       first turn, and nothing else
+//       darwin CLI may ask for the policy limits and the settings, at most once per start, and
+//       nothing else
 #[tokio::test(flavor = "multi_thread")]
 async fn the_requests_of_a_start_and_of_each_turn_are_all_accounted_for() {
     let rig = LiveRig::new().await;
     two_turns(&rig, "run-inv").await;
     assert_eq!(
-        inventory(&rig),
-        with_start_requests(
-            1,
-            &[
-                "GET api.anthropic.com /api/oauth/profile x1",
-                "POST api.anthropic.com /v1/messages x2",
-            ]
-        )
+        without_start_requests(inventory(&rig), 1),
+        vec![
+            "GET api.anthropic.com /api/oauth/profile x1",
+            "POST api.anthropic.com /v1/messages x2",
+        ]
     );
 }
 
@@ -349,15 +348,12 @@ async fn an_expired_credential_adds_exactly_one_token_refresh() {
     // The start looks the credential up (refused with the expired token), refreshes it once, and
     // looks it up again, the second time for the account check of the next attempt.
     assert_eq!(
-        found,
-        with_start_requests(
-            2,
-            &[
-                "GET api.anthropic.com /api/oauth/profile x3",
-                "POST api.anthropic.com /v1/messages x2",
-                "POST platform.claude.com /v1/oauth/token x1",
-            ]
-        )
+        without_start_requests(found, 2),
+        vec![
+            "GET api.anthropic.com /api/oauth/profile x3",
+            "POST api.anthropic.com /v1/messages x2",
+            "POST platform.claude.com /v1/oauth/token x1",
+        ]
     );
 }
 
