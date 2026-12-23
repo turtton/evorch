@@ -863,6 +863,7 @@ pub async fn product_member_summary_passes_over_a_member_that_cannot_carry_the_r
     assert_eq!(rig.executed.count(), 1);
     let copy = rig.copy_of(run).unwrap();
     let old_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let old_list = mcp_lists(&copy);
     let before = rig.mock.requests();
     let _ = audit.drain_pending_snapshot_counting_lag();
 
@@ -997,6 +998,17 @@ pub async fn product_member_summary_passes_over_a_member_that_cannot_carry_the_r
     assert_eq!(transition["reasons"], json!(["compaction", "member"]));
     assert_eq!(transition["old_model"], MODEL);
     assert_eq!(transition["new_model"], OPUS);
+
+    // The catalog the new session's CLI listed is the one the old session's was.
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(!new_lists.is_empty());
+    for list in &new_lists {
+        assert_eq!(
+            Some(list),
+            old_list.last(),
+            "the same tools in the same order"
+        );
+    }
     sdk::wait_retired().await;
     let staged: Vec<_> = std::fs::read_dir(copy.join("stage"))
         .unwrap()
