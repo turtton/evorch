@@ -61,7 +61,7 @@ impl runtime::SandboxFactory for FixtureSandbox {
 
 /// A synthetic load added to the family before its deletion starts: the largest side-effect
 /// fixture (256 tasks, 500 trigger targets, 56 notices of 15 KB) and usage-ledger rows over
-/// a family of `budget.members` members, the extra ones known to the ledger only.
+/// a family of 64 members, the extra ones known to the ledger only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum HostLoad {
     /// One ledger row per member.

@@ -1013,16 +1013,16 @@ fn scheduled_reminder_in_family_holds_archive_until_last_cancellation() {
 // and a cause that went away lets it be deleted.
 #[test]
 fn a_family_held_over_budget_is_evaluated_again_after_a_day() {
-    // `thread` (A) has 64 runs, so its 65 members exceed the closure limit of 64. `b` (B) is
-    // an unrelated family: its own run, no lane and no ledger link to A.
-    let w = World::new(64);
+    // `thread` (A) has 1,024 runs, so its 1,025 members exceed the closure limit of 1,024. `b`
+    // (B) is an unrelated family: its own run, no lane and no ledger link to A.
+    let w = World::new(1_024);
     {
         let lock = w.store.lock().unwrap();
         let mut doc = w.store.read(&lock).unwrap();
         let mut b = ThreadRecord::new(ThreadId::new("b"), ProjectId::new("project"), "b");
         b.created_at = 0;
         b.updated_at = 0;
-        b.root_run_id = Some("run-65".into());
+        b.root_run_id = Some("run-1025".into());
         doc.sidebar.threads.push(b);
         for id in ["thread", "b"] {
             doc.sidebar
@@ -1032,8 +1032,12 @@ fn a_family_held_over_budget_is_evaluated_again_after_a_day() {
         w.store.write(&lock, &doc).unwrap();
     }
     let sql = w.sql();
-    sql.execute("INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES('run-65','b','run-65',1)", []).unwrap();
-    sql.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Message','MessageCompleted','run-65',0,'{}')", []).unwrap();
+    sql.execute(
+        "INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES('run-1025','b','run-1025',1)",
+        [],
+    )
+    .unwrap();
+    sql.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Message','MessageCompleted','run-1025',0,'{}')", []).unwrap();
     live!(w, leases, storage, host, a, c);
     w.runtime(&host)
         .set_tombstone_guard(runtime::thread_retention::TombstoneGuard::new(
@@ -1070,8 +1074,11 @@ fn a_family_held_over_budget_is_evaluated_again_after_a_day() {
     assert!(!deleted("thread"));
 
     // 2. The cause is gone, but A is not looked at again before a day has passed.
-    sql.execute("DELETE FROM thread_runs WHERE run_id='run-64'", [])
-        .unwrap();
+    sql.execute(
+        "DELETE FROM thread_runs WHERE thread_id='thread' AND run_id<>'run-1'",
+        [],
+    )
+    .unwrap();
     let (mut visited, mut confirmed) = (false, 0);
     for _ in 0..6 {
         let r = c.tick(&host, Some(&a), now0 + DAY - 1);
@@ -1112,4 +1119,49 @@ fn a_family_held_over_budget_is_evaluated_again_after_a_day() {
         }
     }
     assert!(deleted("thread") && confirmed >= 1);
+}
+
+// A fully archived family past its retention with 65 members (a thread and 64 runs) is no
+// longer held by the closure's member budget: one tick deletes it.
+#[test]
+fn a_fully_archived_expired_family_of_65_members_is_deleted() {
+    let w = World::new(64);
+    {
+        let lock = w.store.lock().unwrap();
+        let mut doc = w.store.read(&lock).unwrap();
+        doc.sidebar
+            .set_family_archived(&ThreadId::new("thread"), true, 0)
+            .unwrap();
+        w.store.write(&lock, &doc).unwrap();
+    }
+    live!(w, leases, storage, host, a, c);
+    w.runtime(&host)
+        .set_tombstone_guard(runtime::thread_retention::TombstoneGuard::new(
+            storage::thread_retention::TombstoneSet::default(),
+        ))
+        .unwrap();
+    c = c.with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
+        archived_delete_after_days: 1,
+        ..Default::default()
+    });
+    let sql = w.sql();
+    let deleted = || {
+        sql.query_row(
+            "SELECT count(*) FROM thread_tombstones WHERE thread_id='thread'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    };
+    let mut held_over_budget = false;
+    for _ in 0..8 {
+        let r = c.tick(&host, Some(&a), 30 * DAY);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        held_over_budget |= r.holds.contains_key("ClosureMemberBudget");
+        if deleted() {
+            break;
+        }
+    }
+    assert!(deleted() && !held_over_budget);
 }

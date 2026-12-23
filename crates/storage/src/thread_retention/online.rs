@@ -16,7 +16,7 @@ pub struct OnlineBudget {
 impl Default for OnlineBudget {
     fn default() -> Self {
         Self {
-            members: 64,
+            members: 1_024,
             edges: 2_048,
             tasks: 256,
             side_effect_rows: 1_024,
