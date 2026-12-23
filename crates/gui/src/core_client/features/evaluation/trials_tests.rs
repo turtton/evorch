@@ -1156,8 +1156,7 @@ fn a_reader_at_the_end_of_a_long_conversation_keeps_following_between_the_panel_
         page_reply(&first.operation_id, wrapping_rows(1, 40), "c1", false),
     );
     assert!(at_bottom(&mut screen));
-    let mut next = 41;
-    for name in ["Full view", "Back to panel"] {
+    for (next, name) in (41..).zip(["Full view", "Back to panel"]) {
         screen.get_by_label(name).click();
         screen.run_steps(4);
         assert!(at_bottom(&mut screen), "{name}: the reader is at the end");
@@ -1166,7 +1165,6 @@ fn a_reader_at_the_end_of_a_long_conversation_keeps_following_between_the_panel_
         assert!(at_bottom(&mut screen), "{name}: the new line is followed");
         let rect = screen.get_by_label(&format!("line {next}")).rect();
         assert!(rect.max.y <= 600.0, "{name}: the new line is in view");
-        next += 1;
     }
 }
 
