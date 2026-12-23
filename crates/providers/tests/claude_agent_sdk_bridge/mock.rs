@@ -1590,6 +1590,14 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
     out
 }
 
+/// A shallow base for test directories whose Unix socket paths must stay short. It names no
+/// link: macOS's `/tmp` is one, and a store below a link is refused as not plain.
+pub const SHORT_TMP: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 /// Copies a darwin bundle's `security` stand-in into a directory of its own below `dir` and
 /// points `manifest` at the copy, so that a test bundle written in `dir` keeps every program it
 /// names inside itself (the bundle check refuses one that does not). A Linux bundle has none.

@@ -2744,6 +2744,8 @@ pub enum LocalProblem {
     BwrapMissing,
     /// Bubblewrap cannot create the namespaces the inference boundary needs.
     BwrapProbe,
+    /// macOS: `sandbox-exec` cannot apply a profile.
+    SeatbeltProbe,
     /// The bundle is refused, or its Claude Code does not match its hash.
     Bundle,
 }
@@ -2757,6 +2759,7 @@ impl LocalProblem {
             Self::GuardBundle => "guard_bundle",
             Self::BwrapMissing => "bwrap_missing",
             Self::BwrapProbe => "bwrap_probe",
+            Self::SeatbeltProbe => "seatbelt_probe",
             Self::Bundle => "bundle",
         }
     }
@@ -2773,7 +2776,8 @@ fn relay_socket_fits(work_root: &std::path::Path) -> bool {
 }
 
 /// Checks the host side of a launch with `settings` and sends nothing: the session directory
-/// holds a relay socket, the guard bundle opens, bubblewrap runs, and the bundle's Claude Code
+/// holds a relay socket, the guard bundle opens, the boundary runs (bubblewrap on Linux, Seatbelt
+/// on macOS), and the bundle's Claude Code
 /// is the pinned file. Everything is local; no profile is read.
 ///
 /// # Errors
@@ -2795,6 +2799,7 @@ pub async fn local_preflight(settings: &SdkSettings) -> Result<(), LocalProblem>
             sandbox::inference::HostProblem::GuardBundle => LocalProblem::GuardBundle,
             sandbox::inference::HostProblem::BwrapMissing => LocalProblem::BwrapMissing,
             sandbox::inference::HostProblem::BwrapProbe => LocalProblem::BwrapProbe,
+            sandbox::inference::HostProblem::SeatbeltProbe => LocalProblem::SeatbeltProbe,
         })?;
     let dir = settings.bundle_dir.clone();
     tokio::task::spawn_blocking(move || {

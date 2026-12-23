@@ -15,7 +15,7 @@
 //!
 //! The count is process-wide state: run each test in its own process (nextest does).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
@@ -57,7 +57,7 @@ impl Rig {
         // Unix socket paths are short: keep the prefix small and the root shallow.
         let dir = tempfile::Builder::new()
             .prefix("sdk")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::mock::SHORT_TMP)
             .unwrap();
         let ca = dir.path().join("ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();

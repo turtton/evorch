@@ -5,7 +5,7 @@
 //!
 //! What they establish is what the measurement relies on and cannot observe live: how many
 //! requests reach the service for one host permission, whatever the service answers.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/live_rig.rs"]
 mod live_rig;

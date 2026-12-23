@@ -14,7 +14,7 @@
 //!
 //! The hub is process-wide state: run each test in its own process (nextest does).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/mock.rs"]
 mod mock;
@@ -33,7 +33,7 @@ use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, LinuxProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
+        ClaudeAgentSdkClient, HostProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
         SdkSettings, install_host_services, live_sessions, release_run, run_copy_dir, suspend_all,
         wait_retired,
     },
@@ -59,7 +59,7 @@ impl Rig {
         // Unix socket paths are short: keep the prefix small and the root shallow.
         let dir = tempfile::Builder::new()
             .prefix("sdk")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::mock::SHORT_TMP)
             .unwrap();
         let ca = dir.path().join("ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -527,11 +527,9 @@ fn wire_count(rig: &Rig, marker: &str) -> usize {
         .sum()
 }
 
-/// The start time of a running process (`stat` field 22), as a restarted core would have read it.
+/// The start time of a running process, as a restarted core would have read it.
 fn start_time(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let after_comm = &stat[stat.rfind(')').unwrap() + 2..];
-    after_comm.split(' ').nth(19).unwrap().parse().unwrap()
+    HostProc.stat(pid).unwrap().expect("the process runs").start
 }
 
 /// Makes the candidate's directory impossible to create, so that a stage fails at its launch,
@@ -677,9 +675,10 @@ async fn a_session_killed_with_a_call_waiting_is_held_until_the_same_boundary_co
     assert_eq!(record["resumable"], false);
     assert_eq!(record["old_session"], old_id);
     assert_eq!(record["key"]["checkpoint"], "ckpt-1");
-    assert!(
+    assert_eq!(
         record["tree"]["init"].is_object(),
-        "the namespace init was recorded before the kill: {record}"
+        !cfg!(target_os = "macos"),
+        "the namespace init (Linux; macOS has none) was recorded before the kill: {record}"
     );
     assert_eq!(
         std::fs::read(run_dir.join("binding.json")).unwrap(),
@@ -830,8 +829,13 @@ async fn a_launch_after_a_restart_goes_on_only_when_the_recorded_tree_is_seen_go
     let error = restage().await.map(|_| ()).unwrap_err();
     assert!(error.to_string().contains("still run"), "{error}");
 
-    // No namespace init, or no bridge process, was recorded: nothing proves the end.
-    for field in ["init", "root"] {
+    // No namespace init (Linux only), or no bridge process, was recorded: nothing proves the end.
+    let fields: &[&str] = if cfg!(target_os = "macos") {
+        &["root"]
+    } else {
+        &["init", "root"]
+    };
+    for field in fields {
         edited(&|record| record["tree"][field] = serde_json::Value::Null);
         let error = restage().await.map(|_| ()).unwrap_err();
         assert!(
@@ -925,18 +929,18 @@ impl ProcSource for Failing {
         if self.mode() == Self::LISTING {
             return Err("injected: the process table cannot be listed".into());
         }
-        LinuxProc.pids()
+        HostProc.pids()
     }
 
     fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
         if self.mode() == Self::ENTRIES {
             return Err(format!("injected: pid {pid} cannot be read"));
         }
-        LinuxProc.stat(pid)
+        HostProc.stat(pid)
     }
 
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        LinuxProc.ns_pids(pid)
+        HostProc.ns_pids(pid)
     }
 }
 
@@ -998,7 +1002,10 @@ async fn a_tree_that_cannot_be_taken_whole_stops_nothing_and_is_looked_at_again(
     let staged = stage().await.unwrap();
     let record = intent_of(&run_dir).expect("the record was written before the kill");
     assert!(record["tree"]["root"]["pid"].as_u64().is_some());
-    assert!(record["tree"]["init"]["pid"].as_u64().is_some());
+    assert_eq!(
+        record["tree"]["init"]["pid"].as_u64().is_some(),
+        !cfg!(target_os = "macos")
+    );
     assert!(
         members.iter().all(|pid| !tree::alive(*pid)),
         "the old tree was stopped by the stage that could record it"
