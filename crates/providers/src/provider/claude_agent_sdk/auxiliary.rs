@@ -1,5 +1,6 @@
 //! Disposable SDK sessions for the requests that are not a run's own inference (ADR 0048,
-//! "Auxiliary requests"): a title, a routing question and an escalation review.
+//! "Auxiliary requests"): a title, a routing question, an escalation review, and an
+//! evaluation's user simulation and judging.
 //!
 //! Each request starts a session of its own, under a new session ID and a scratch directory of
 //! its own, with no built-in tool and no MCP server, gets one answer and is retired. It never
@@ -81,7 +82,7 @@ pub(super) struct Request {
     pub model: String,
     pub system: String,
     pub user: String,
-    /// The schema of the answer: the request is then an escalation review.
+    /// The schema of the answer (an escalation review, a user simulation or a judging).
     pub schema: Option<Value>,
     /// The request is a web search: the session offers the CLI's own `WebSearch` and the answer
     /// is what the model says after exactly one search, with the hits the CLI reported.

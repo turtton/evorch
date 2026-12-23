@@ -268,6 +268,62 @@ async fn a_review_is_answered_by_one_structured_output_on_a_disposable_session()
 }
 
 // Given: an SDK profile
+// When: an evaluation's user simulation and judging ask, each under the synthetic run id of its
+//       evaluation thread
+// Then: each is one inference on a disposable session whose only tool is the structured output (no
+//       MCP server), the answer is the validated object, and no session of the owner's remains
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_simulation_and_a_judging_are_answered_on_disposable_structured_sessions() {
+    let aux = Aux::start().await;
+    for (owner, purpose) in [
+        ("user-simulator:t1", RequestPurpose::UserSimulation),
+        ("judge:t1", RequestPurpose::Judging),
+    ] {
+        aux.mock.structured_answer(json!({"verdict": "approve"}));
+        let response = aux
+            .model
+            .complete_structured(
+                &Aux::invocation(owner, purpose),
+                Role::Worker,
+                &[
+                    text(MessageRole::System, "Decide the next step."),
+                    text(MessageRole::User, "{\"replay\":[]}"),
+                ],
+                &verdict_schema(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{purpose:?} is answered: {error}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer_text(&response)).unwrap(),
+            json!({"verdict": "approve"}),
+            "{purpose:?}"
+        );
+        assert_eq!(
+            sdk::session_record_of(owner).unwrap(),
+            sdk::SessionRecord::Absent,
+            "{purpose:?}"
+        );
+    }
+    let requests = aux.mock.requests();
+    assert_eq!(requests.len(), 2, "one inference each");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.tools == vec!["StructuredOutput".to_owned()]),
+        "{requests:?}"
+    );
+    assert!(
+        aux.mock
+            .other_paths()
+            .iter()
+            .all(|line| line.starts_with("GET ")),
+        "{:?}",
+        aux.mock.other_paths()
+    );
+    aux.assert_clean().await;
+}
+
+// Given: an SDK profile
 // When: a title and a routing question ask
 // Then: each is one plain inference with no tool at all, on a session of its own
 #[tokio::test(flavor = "multi_thread")]
