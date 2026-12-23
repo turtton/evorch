@@ -475,6 +475,8 @@ impl BrowserFeature {
     }
 
     fn remove_preview(&mut self, id: PreviewId, ctx: &mut FeatureContext<'_>) {
+        // A slot is released, so the "up to N can be open" notice no longer holds.
+        self.notice = None;
         if self.images.contains(id) {
             self.images.close(id);
             self.select_default();
@@ -973,6 +975,7 @@ impl Feature for BrowserFeature {
         ctx.cache().card_snapshots.clear();
         self.previews.clear();
         self.images.clear();
+        self.notice = None;
         self.inline = None;
         self.selected = None;
         // The next conversation decides again what the pane shows first.

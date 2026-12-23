@@ -13,7 +13,10 @@
 //! feature reads and verifies it).
 use std::hash::{Hash, Hasher};
 
-use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
+use egui::{
+    Align, Align2, Color32, FontId, Label, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    pos2, vec2,
+};
 use workbench_protocol::{
     ids::ThreadId,
     namespaces::{
@@ -832,56 +835,85 @@ fn row(
     pressed
 }
 
+/// Room the split button's parts are measured in: more than any card is wide.
+const SPLIT_MEASURE_WIDTH: f32 = 4096.0;
+
+/// The two buttons of the split button and the thin line between them: the main part and the ▾.
+fn split_parts(ui: &mut Ui) -> (egui::Response, egui::Response) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let main = ui.add(ghost(RichText::new(icons::with_icon(
+        feature_icon(FeatureId::Browser),
+        VIEW_LABEL,
+    ))));
+    let (line, _) = ui.allocate_exact_size(
+        vec2(1.0, ui.spacing().interact_size.y.min(CONTROL_COMPACT)),
+        Sense::hover(),
+    );
+    ui.painter().rect_filled(line, 0.0, palette().BORDER);
+    let caret = ui.add(ghost(RichText::new(icons::CARET_DOWN)));
+    (main, caret)
+}
+
 /// The split button: "Open in View" and, joined to it by a thin line, a ▾ that opens the menu
 /// of the other way (the system's program for a page, the Artifacts pane for an image).
 /// Returns what was pressed: View, the other entry.
 fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
     let (mut view, mut other) = (false, false);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let main = ui.add(ghost(RichText::new(icons::with_icon(
-            feature_icon(FeatureId::Browser),
-            VIEW_LABEL,
-        ))));
-        accessible(&main, &format!("Open {title} in View"));
-        view = main.clicked();
-        let (line, _) = ui.allocate_exact_size(
-            vec2(1.0, ui.spacing().interact_size.y.min(CONTROL_COMPACT)),
-            Sense::hover(),
-        );
-        ui.painter().rect_filled(line, 0.0, palette().BORDER);
-        let caret = labeled(
-            ui.add(ghost(RichText::new(icons::CARET_DOWN))),
-            &format!("More ways to open {title}"),
-        );
-        egui::Popup::menu(&caret).show(|ui| {
-            let button = ui.button(icons::with_icon(
-                feature_icon(FeatureId::Browser),
-                VIEW_LABEL,
-            ));
-            accessible(&button, VIEW_LABEL);
-            if button.clicked() {
-                view = true;
-                ui.close();
-            }
-            let (icon, label, name) = match alternate {
-                Alternate::DefaultApp => (
-                    icons::ARROW_SQUARE_OUT,
-                    enlarged::OPEN_LABEL,
-                    format!("Open {title} in default app"),
-                ),
-                Alternate::Artifacts => {
-                    (icons::PACKAGE, ARTIFACTS_LABEL, ARTIFACTS_LABEL.to_owned())
+    // A plain `horizontal` asks the row for all the width left in it, so it never moves to the
+    // next line and its end can run past the card's edge. So the width the two parts need is
+    // measured in an invisible pass and that is the width asked of the row: when it does not
+    // fit, the split button goes to the next line as one piece.
+    let mut measure = ui.new_child(
+        UiBuilder::new()
+            .id_salt("open-split-measure")
+            .max_rect(Rect::from_min_size(
+                ui.cursor().min,
+                vec2(SPLIT_MEASURE_WIDTH, CONTROL_COMPACT),
+            ))
+            .layout(Layout::left_to_right(Align::Center))
+            .sizing_pass()
+            .invisible(),
+    );
+    split_parts(&mut measure);
+    let width = measure.min_rect().width().ceil() + 1.0;
+    let height = ui.spacing().interact_size.y.max(CONTROL_COMPACT);
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let (main, caret) = split_parts(ui);
+            accessible(&main, &format!("Open {title} in View"));
+            view = main.clicked();
+            let caret = labeled(caret, &format!("More ways to open {title}"));
+            egui::Popup::menu(&caret).show(|ui| {
+                let button = ui.button(icons::with_icon(
+                    feature_icon(FeatureId::Browser),
+                    VIEW_LABEL,
+                ));
+                accessible(&button, VIEW_LABEL);
+                if button.clicked() {
+                    view = true;
+                    ui.close();
                 }
-            };
-            let button = ui.button(icons::with_icon(icon, label));
-            accessible(&button, &name);
-            if button.clicked() {
-                other = true;
-                ui.close();
-            }
-        });
-    });
+                let (icon, label, name) = match alternate {
+                    Alternate::DefaultApp => (
+                        icons::ARROW_SQUARE_OUT,
+                        enlarged::OPEN_LABEL,
+                        format!("Open {title} in default app"),
+                    ),
+                    Alternate::Artifacts => {
+                        (icons::PACKAGE, ARTIFACTS_LABEL, ARTIFACTS_LABEL.to_owned())
+                    }
+                };
+                let button = ui.button(icons::with_icon(icon, label));
+                accessible(&button, &name);
+                if button.clicked() {
+                    other = true;
+                    ui.close();
+                }
+            });
+        },
+    );
     (view, other)
 }
 

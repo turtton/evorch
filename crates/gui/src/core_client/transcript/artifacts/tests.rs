@@ -2290,18 +2290,16 @@ fn pressing_the_picture_opens_the_image_in_view() {
     );
 }
 
-// Given: a narrow conversation (320 wide)
-// Then: the split button stays in one piece: the caret is on the main part's line
-#[test]
-fn the_split_button_is_not_cut_in_two_in_a_narrow_view() {
+/// A conversation `width` wide with the image card and the page card, drawn in View mode.
+fn narrow_harness(width: f32) -> Harness<'static, State> {
     let state = State {
         cache: cache(image_and_page(), &[("thr", "p-1")]),
         requested: BTreeSet::new(),
         effects: Vec::new(),
     };
-    let mut harness = Harness::builder()
+    Harness::builder()
         .allow_missing_glyphs()
-        .with_size(egui::vec2(320.0, 700.0))
+        .with_size(egui::vec2(width, 700.0))
         .build_ui_state(
             |ui, state: &mut State| {
                 let thread = ThreadId::new("thr").unwrap();
@@ -2326,7 +2324,14 @@ fn the_split_button_is_not_cut_in_two_in_a_narrow_view() {
                 );
             },
             state,
-        );
+        )
+}
+
+// Given: a narrow conversation (320 wide)
+// Then: the split button stays in one piece: the caret is on the main part's line
+#[test]
+fn the_split_button_is_not_cut_in_two_in_a_narrow_view() {
+    let mut harness = narrow_harness(320.0);
     harness.run_steps(3);
     for title in ["Shot", "Report"] {
         let main = harness
@@ -2335,6 +2340,35 @@ fn the_split_button_is_not_cut_in_two_in_a_narrow_view() {
         let caret = harness
             .get_by_label(&format!("More ways to open {title}"))
             .rect();
+        assert!((main.center().y - caret.center().y).abs() < 1.0, "{title}");
+        assert!(caret.left() >= main.right() - 1.0, "{title}");
+    }
+}
+
+// Given: a conversation too narrow for a card's title and its whole split button on one line
+// Then: the split button moves to the next line as one piece: both parts, and the line between
+//       them, are inside the visible area and the caret is still joined to the main part
+#[test]
+fn the_split_button_wraps_as_one_piece_when_it_does_not_fit() {
+    let width = 190.0;
+    let mut harness = narrow_harness(width);
+    harness.run_steps(3);
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
+    for title in ["Shot", "Report"] {
+        let main = harness
+            .get_by_label(&format!("Open {title} in View"))
+            .rect();
+        let caret = harness
+            .get_by_label(&format!("More ways to open {title}"))
+            .rect();
+        assert!(
+            area.contains_rect(main),
+            "{title}: main {main:?} in {area:?}"
+        );
+        assert!(
+            area.contains_rect(caret),
+            "{title}: caret {caret:?} in {area:?}"
+        );
         assert!((main.center().y - caret.center().y).abs() < 1.0, "{title}");
         assert!(caret.left() >= main.right() - 1.0, "{title}");
     }

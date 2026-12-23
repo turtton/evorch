@@ -514,6 +514,10 @@ impl Images {
         let shown = original * now;
         let content = shown.max(area);
         if scroll_to.is_some() {
+            // The area that is left is not drawn again: its saved state is dropped, so a long
+            // session of zooming does not keep one per step.
+            let left = ui.make_persistent_id(("view-image", id, tab.scrolled));
+            ui.data_mut(|data| data.remove::<egui::scroll_area::State>(left));
             tab.scrolled = tab.scrolled.wrapping_add(1);
         }
         let mut scroll = egui::ScrollArea::both()
