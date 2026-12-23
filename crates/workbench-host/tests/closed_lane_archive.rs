@@ -691,9 +691,9 @@ fn a_big_lane_family_with_a_live_lead_is_held_by_the_lead_not_by_a_budget() {
     assert_eq!(core.tick(T + DAY).closed_lane_archives, 1);
     w.sql()
         .execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<70)
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1030)
              INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth)
-             SELECT printf('extra-%03d',i),'lane-thread',printf('extra-%03d',i),1 FROM n;",
+             SELECT printf('extra-%04d',i),'lane-thread',printf('extra-%04d',i),1 FROM n;",
         )
         .unwrap();
     assert_eq!(
