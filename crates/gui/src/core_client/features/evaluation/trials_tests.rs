@@ -986,6 +986,223 @@ fn a_reader_above_the_end_stays_there_between_the_panel_and_the_whole_width() {
     }
 }
 
+/// A statement that wraps onto many lines in the panel and onto few in the whole width.
+fn wrapping(row: u64) -> String {
+    format!("row {row} {}", vec!["wrapping"; 60].join(" "))
+}
+
+fn wrapping_rows(from: u64, to: u64) -> Vec<Value> {
+    (from..=to)
+        .map(|row| entry(row, "assistant", &wrapping(row)))
+        .collect()
+}
+
+fn scroll_of(screen: &Harness<'static, Screen>) -> super::transcript::Scroll {
+    evaluation(screen)
+        .trials
+        .open
+        .as_ref()
+        .unwrap()
+        .transcript
+        .scroll
+}
+
+/// Frames, none of which the actions are dropped from, in which the reader stays above the end;
+/// `no_read` is set when a full window means that nothing is read while they are there.
+fn stays_above_the_end(screen: &mut Harness<'static, Screen>, after: &str, no_read: bool) {
+    for step in 0..6 {
+        screen.step();
+        let acts = std::mem::take(&mut screen.state_mut().frame.actions);
+        assert!(
+            !scroll_of(screen).at_bottom,
+            "{after}, step {step}: the reader is still above the end"
+        );
+        assert!(
+            !no_read || pick_transcript(&acts).is_none(),
+            "{after}, step {step}: nothing is read while the reader is above the end"
+        );
+    }
+}
+
+fn wheel_at(screen: &mut Harness<'static, Screen>, row: u64, delta: f32) {
+    // The pointer goes to the lower end of the row, which shows even when the row is taller
+    // than the view.
+    let rect = screen.get_by_label(&wrapping(row)).rect();
+    screen.event(egui::Event::PointerMoved(egui::pos2(
+        rect.center().x,
+        rect.max.y - 4.0,
+    )));
+    screen.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Wheel,
+        delta: egui::vec2(0.0, delta),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    screen.run_steps(4);
+}
+
+// Given: a running trial whose long statements wrap onto many lines in the 300px panel and onto
+//        few in the whole width, read in the panel by a reader several screens above its end
+//        (the window is at twice its size, so nothing more is read while they are there)
+// When: the trial goes to the whole width, where the end of the shorter content is above the
+//       place that was read, and back to the panel
+// Then: in the first frame and the frames after, the reader is still above the end: no page is
+//       dropped, nothing is read, and the statement they read is still at the top of the view;
+//       reaching the end by scrolling brings the following back
+#[test]
+fn a_reader_in_a_long_conversation_stays_above_the_end_when_the_lines_wrap_differently() {
+    let mut feature = polling();
+    feature.trials.caps = super::transcript::Caps {
+        entries: 40,
+        bytes: usize::MAX / 4,
+    };
+    let mut screen = member_screen_on(
+        feature,
+        EvaluationMemberPhase::RunningTrials,
+        vec![card("baseline", 1, "running", None)],
+        WIDEST,
+    );
+    let (tag, first, _) = open_running_trial(&mut screen);
+    let mut rows = wrapping_rows(1, 39);
+    rows.push(entry(40, "assistant", "tail"));
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&first.operation_id, rows, "c1", true),
+    );
+    let acts = asked(&mut screen);
+    let (tag, next) = pick_transcript(&acts).expect("the next page is read");
+    assert!(
+        at_bottom(&mut screen),
+        "a followed conversation sticks to its end"
+    );
+
+    scroll_by(&mut screen, "tail", 2_500.0);
+    assert!(!at_bottom(&mut screen), "the reader went up");
+    let (read, _) = scroll_of(&screen)
+        .anchor
+        .expect("the row at the top is known");
+    assert!(
+        (3..36).contains(&read),
+        "the reader is in the middle, at row {read}"
+    );
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&next.operation_id, lines(41, 80), "c2", false),
+    );
+    screen.run_steps(3);
+    assert!(!at_bottom(&mut screen));
+    let transcript = &evaluation(&screen).trials.open.as_ref().unwrap().transcript;
+    assert!(transcript.lo == 0 && transcript.pages.len() == 2);
+    assert!(pick_transcript(&asked(&mut screen)).is_none());
+
+    for (name, full) in [("Full view", true), ("Back to panel", false)] {
+        screen.get_by_label(name).click();
+        stays_above_the_end(&mut screen, name, true);
+        let transcript = &evaluation(&screen).trials.open.as_ref().unwrap().transcript;
+        assert!(
+            transcript.lo == 0 && transcript.pages.len() == 2,
+            "{name}: no page was dropped"
+        );
+        assert_eq!(evaluation(&screen).trials.full, full);
+        assert_eq!(
+            scroll_of(&screen).anchor.map(|(row, _)| row),
+            Some(read),
+            "{name}: the reader still reads the same statement"
+        );
+        let rect = screen.get_by_label(&wrapping(read)).rect();
+        assert!(
+            rect.max.y > 0.0 && rect.min.y < 600.0,
+            "{name}: that statement is in view"
+        );
+    }
+
+    wheel_at(&mut screen, read, -100_000.0);
+    assert!(at_bottom(&mut screen), "the reader came back to the end");
+    let page = next_page(&mut screen, (81, 81), "c3");
+    assert_eq!(page.after.as_ref().map(|c| c.as_str()), Some("c2"));
+    screen.run_steps(3);
+    assert!(
+        evaluation(&screen)
+            .trials
+            .open
+            .as_ref()
+            .unwrap()
+            .transcript
+            .lo
+            > 0,
+        "at the end the oldest pages are dropped again"
+    );
+}
+
+// Given: a running trial of long statements in the panel, and a reader at its end
+// When: the trial goes to the whole width and back, and a new page arrives each time
+// Then: the reader is at the end throughout and the new lines are followed
+#[test]
+fn a_reader_at_the_end_of_a_long_conversation_keeps_following_between_the_panel_and_the_whole_width()
+ {
+    let mut screen = member_screen_on(
+        polling(),
+        EvaluationMemberPhase::RunningTrials,
+        vec![card("baseline", 1, "running", None)],
+        WIDEST,
+    );
+    let (tag, first, _) = open_running_trial(&mut screen);
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&first.operation_id, wrapping_rows(1, 40), "c1", false),
+    );
+    assert!(at_bottom(&mut screen));
+    let mut next = 41;
+    for name in ["Full view", "Back to panel"] {
+        screen.get_by_label(name).click();
+        screen.run_steps(4);
+        assert!(at_bottom(&mut screen), "{name}: the reader is at the end");
+        next_page(&mut screen, (next, next), &format!("c{next}"));
+        screen.run_steps(4);
+        assert!(at_bottom(&mut screen), "{name}: the new line is followed");
+        let rect = screen.get_by_label(&format!("line {next}")).rect();
+        assert!(rect.max.y <= 600.0, "{name}: the new line is in view");
+        next += 1;
+    }
+}
+
+// Given: a running trial of three long statements that scroll in the panel but fit the whole
+//        width, and a reader above its end
+// When: the trial goes to the whole width
+// Then: the reader stays where they are, not following, until they ask for the latest: Back to
+//       latest brings the following back even though there is nothing to scroll
+#[test]
+fn a_reader_above_the_end_of_a_conversation_that_fits_the_whole_width_comes_back_by_asking() {
+    let mut screen = member_screen_on(
+        polling(),
+        EvaluationMemberPhase::RunningTrials,
+        vec![card("baseline", 1, "running", None)],
+        WIDEST,
+    );
+    let (tag, first, _) = open_running_trial(&mut screen);
+    answer(
+        &mut screen,
+        tag,
+        page_reply(&first.operation_id, wrapping_rows(1, 3), "c1", false),
+    );
+    assert!(at_bottom(&mut screen));
+    wheel_at(&mut screen, 3, 100_000.0);
+    assert!(!at_bottom(&mut screen), "the reader went up");
+
+    screen.get_by_label("Full view").click();
+    stays_above_the_end(&mut screen, "Full view", false);
+    screen.get_by_label("Back to latest").click();
+    screen.run_steps(4);
+    assert!(
+        at_bottom(&mut screen),
+        "asked for the end, the reader is there"
+    );
+}
+
 fn verified(label: &str, index: u32, status: &str, passed: Option<bool>) -> EvaluationTrialCard {
     let mut card = serde_json::to_value(finished(label, index, status, 182_000)).unwrap();
     card["outcome"]["verification_passed"] = json!(passed);

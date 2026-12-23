@@ -798,28 +798,82 @@ fn draw_transcript(ui: &mut egui::Ui, open: &mut Open) {
     let bottom_once = std::mem::take(&mut transcript.scroll.bottom_once);
     let height = list_height(ui, &[]);
     let empty = transcript.is_empty();
-    let rows = transcript.rows();
-    let output = ScrollArea::vertical()
+    // `at_bottom` is the reader's wish to follow the end, so only the reader's own scrolling
+    // changes it. It is read here before it changes: the egui area keeps the end sticky by
+    // itself whenever a layout change (the panel and the whole width wrap lines differently)
+    // clamps the offset to a new, smaller end, and that is not the reader coming back.
+    let was_at_bottom = transcript.scroll.at_bottom;
+    let width = ui.available_width();
+    let resized = transcript
+        .scroll
+        .width
+        .is_some_and(|before| (before - width).abs() > 0.5);
+    transcript.scroll.width = Some(width);
+    let sticks = follow && was_at_bottom;
+    let anchor = transcript.scroll.anchor;
+    let mut area = ScrollArea::vertical()
         .id_salt("evaluation-trial-transcript")
         .max_height(height)
         .auto_shrink([false, true])
-        .stick_to_bottom(follow)
-        .show(ui, |ui| {
-            for row in rows {
-                let response = transcript_row(ui, row);
-                if let Some((wanted, top)) = want
-                    && wanted == row.row
+        .stick_to_bottom(sticks);
+    if let Some(offset) = transcript.scroll.restore.take() {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let rows = transcript.rows();
+    let mut started_at = 0.0_f32;
+    // The row at the top of the view and how far down it the view starts (as a part of its
+    // height, which the width changes), or, after the width changed, where that row is now.
+    let mut seen: Option<(u64, f32)> = None;
+    let mut moved_to = None;
+    let output = area.show_viewport(ui, |ui, viewport| {
+        started_at = viewport.min.y;
+        let origin = ui.cursor().min.y;
+        for row in rows {
+            let response = transcript_row(ui, row);
+            if let Some((wanted, top)) = want
+                && wanted == row.row
+            {
+                response.scroll_to_me(Some(if top { Align::TOP } else { Align::BOTTOM }));
+            }
+            let (top, bottom) = (response.rect.min.y - origin, response.rect.max.y - origin);
+            if resized {
+                if let Some((kept, inside)) = anchor
+                    && kept == row.row
                 {
-                    response.scroll_to_me(Some(if top { Align::TOP } else { Align::BOTTOM }));
+                    moved_to = Some(top + inside * (bottom - top).max(1.0));
                 }
+            } else if seen.is_none() && bottom > viewport.min.y {
+                seen = Some((row.row, (viewport.min.y - top) / (bottom - top).max(1.0)));
             }
-            if bottom_once {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-            }
-        });
-    let at_bottom = output.state.unclamped_offset().y + output.inner_rect.height()
-        >= output.content_size.y - 2.0;
+        }
+        if bottom_once {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+    });
+    let ends_at = |offset: f32| offset + output.inner_rect.height() >= output.content_size.y - 2.0;
+    let now_at_end = ends_at(output.state.unclamped_offset().y);
+    let at_bottom = if was_at_bottom {
+        now_at_end
+    } else {
+        // The reader above the end comes back only by getting there: the area was not already
+        // at the end of the content as it is now when the frame began (that is the clamp of a
+        // shorter content), or they asked for the end.
+        now_at_end && (bottom_once || !ends_at(started_at))
+    };
     transcript.scroll.at_bottom = at_bottom;
+    if resized {
+        // What the reader reads stays at the top of the view once the lines wrap as they do now.
+        if !sticks
+            && want.is_none()
+            && !bottom_once
+            && let Some(offset) = moved_to
+        {
+            transcript.scroll.restore = Some(offset);
+            ui.ctx().request_repaint();
+        }
+    } else {
+        transcript.scroll.anchor = seen;
+    }
     if empty && transcript.unreadable.is_none() && transcript.requested {
         let text = if live {
             "Nothing has been said yet."
