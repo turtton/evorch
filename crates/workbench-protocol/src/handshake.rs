@@ -157,7 +157,10 @@ impl ProtocolVersion {
     /// earlier peer cannot decode (it denies unknown fields).
     /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it
     /// denies unknown fields).
-    pub const CURRENT: Self = Self(66);
+    /// Version 67 adds `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
+    /// `ProviderInput::OpenaiCompatible::supports_fast` (Custom providers offer Fast only when it is
+    /// turned on), which an earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(67);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
