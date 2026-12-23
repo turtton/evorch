@@ -6,7 +6,9 @@ mod module_fix_delegate_fixture;
 mod support;
 use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, Event, EventKind};
 use mcp_cache_support::*;
-use mock_openai::cache_contract::{assert_append_only, assert_compaction_transition};
+use mock_openai::cache_contract::{
+    assert_append_only, assert_compaction_transition, assert_new_checkpoint,
+};
 use runtime::{Role, RunConfig, RunId, mcp::McpGuiService};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -532,6 +534,11 @@ async fn mcp_role_chain_switch_preserves_post_boundary_prefix() {
     let mut h = harness(&project, &config);
     let run = start(&h);
     let before_events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let record_before = h
+        .runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context before the switch");
     // Exhausting only the primary script makes its next request fail, selecting
     // the smaller configured chain member without changing the MCP lease.
     h.runtime
@@ -565,15 +572,23 @@ async fn mcp_role_chain_switch_preserves_post_boundary_prefix() {
     assert_frozen(&primary, &before);
     assert_usage_reuse(&before_events, 2);
     // The fallback serves another model, so its first request may be rebuilt (AGENTS.md
-    // "Role-chain model switch") and is not compared with the primary's last one. The switch
-    // keeps the MCP lease, never calls the peer again for the primary's read, keeps that call
-    // and its result in the run's own record, and the new prefix is reused.
-    let marker = format!("[COMPACTION CHECKPOINT {}]", checkpoints[0]);
-    assert_eq!(after[0]["messages"].to_string().matches(&marker).count(), 1);
+    // "Role-chain model switch") and is not compared with the primary's last one: its
+    // re-summary is the one new checkpoint. The switch keeps the MCP lease, starts each call
+    // once (the peer serves the primary's read and the fallback's own one), keeps the call
+    // completed before it as it was in the run's own record, and the new prefix is reused.
+    assert_new_checkpoint(
+        primary.protocol(),
+        before.last().unwrap(),
+        &after[0],
+        checkpoints[0],
+    )
+    .unwrap();
     assert_append_only(primary.protocol(), &after[0], &after[1]).unwrap();
     assert_usage_reuse(&events, 2);
     assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
     assert_eq!(*project.peer.calls.lock().unwrap(), ["read", "read"]);
+    let started: Vec<_> = before_events.iter().chain(&events).cloned().collect();
+    support::assert_no_tool_call_redispatched(&started);
     let primary_call = before[1]["messages"]
         .as_array()
         .unwrap()
@@ -585,12 +600,11 @@ async fn mcp_role_chain_switch_preserves_post_boundary_prefix() {
         .run_context_view(run)
         .unwrap()
         .expect("the run's persisted context");
-    assert!(record.messages.iter().any(|message| {
-        message.content.iter().any(|block| {
-            matches!(block, providers::ContentBlock::ToolResult { tool_call_id, is_error: false, .. }
-                if tool_call_id == primary_call)
-        })
-    }));
+    support::assert_host_record_keeps_calls(
+        &record_before.messages,
+        &record.messages,
+        &[primary_call],
+    );
     assert_eq!(small.remaining_scripts(), 0);
     stop(&mut h, run).await;
 }

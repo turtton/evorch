@@ -8,6 +8,8 @@ mod force;
 mod input_selection;
 #[path = "model_switch_cache/model_presets.rs"]
 mod model_presets;
+#[path = "model_switch_cache/permissions.rs"]
+mod permissions;
 mod support;
 use std::sync::Arc;
 
@@ -17,7 +19,7 @@ use event_bus::{
     ProviderEvent,
 };
 use mock_openai::cache_contract::{
-    CacheProtocol, assert_append_only, assert_compaction_transition,
+    CacheProtocol, assert_append_only, assert_compaction_transition, assert_new_checkpoint,
 };
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use routing::MapEnv;
@@ -290,7 +292,8 @@ summary_idle_timeout_secs = 60
     .runtime
     .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap())
     .with_compaction(config.compaction.clone());
-    // The allowed directory stays listed in System across the boundary, never restated.
+    // The new member is still told the allowed directory in System, never by a restatement.
+    // That the switch keeps the permission itself is proved by execution in `permissions.rs`.
     let root = directory.path().canonicalize().unwrap();
     let shared = root.join("shared");
     std::fs::create_dir(&shared).unwrap();
@@ -345,6 +348,10 @@ summary_idle_timeout_secs = 60
         }
     };
     through(AgentRunPhase::Waiting).await;
+    let record_before = runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context before the switch");
     if presets == Presets::Entry {
         std::fs::write(
             preset_dir.join("entry-a.md"),
@@ -595,23 +602,30 @@ summary_idle_timeout_secs = 60
         }
     }
     if compacts {
+        // The switch's re-summary is the one new checkpoint the new member gets.
         let (reason, checkpoint_id) = &checkpoints[0];
         assert_eq!(*reason, CompactionReason::ModelSwitch);
-        let marker = format!("[COMPACTION CHECKPOINT {checkpoint_id}]");
-        assert_eq!(
-            after[0]["messages"].to_string().matches(&marker).count(),
-            1,
-            "the switch's re-summary reaches the new member once"
-        );
+        assert_new_checkpoint(
+            CacheProtocol::OpenAi,
+            last_primary,
+            &after[0],
+            checkpoint_id,
+        )
+        .unwrap();
     }
-    // What the switch keeps: no call is dispatched again, the run's own record still holds the
-    // calls completed before it, and the new member's prefix is reused (wire and mock cache).
+    // What the switch keeps: no call is dispatched again, the run's own record keeps the calls
+    // completed before it as they were, and the new member's prefix is reused (wire and mock
+    // cache).
     support::assert_no_tool_call_redispatched(&events);
     let record = runtime
         .run_context_view(run)
         .unwrap()
         .expect("the run's persisted context");
-    support::assert_host_record_keeps_calls(&record.messages, &["note", "call-0"]);
+    support::assert_host_record_keeps_calls(
+        &record_before.messages,
+        &record.messages,
+        &["note", "call-0"],
+    );
     assert_append_only(CacheProtocol::OpenAi, &after[0], &after[1]).unwrap();
     let note_blocks = |request: &Value| {
         request["messages"]

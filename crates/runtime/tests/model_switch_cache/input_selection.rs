@@ -189,7 +189,15 @@ summarizer = "structural"
         .unwrap();
     let mut observed = vec![];
     waiting(&mut events, run, &mut observed).await;
+    // The run's persisted context before each turn's selection is applied.
+    let mut records = Vec::new();
     for (turn, (profile, model, effort, explicit, speed)) in choices[1..].iter().enumerate() {
+        records.push(
+            runtime
+                .run_context_view(run)
+                .unwrap()
+                .expect("the run's persisted context"),
+        );
         let update = if *explicit {
             ModelPreferenceUpdate::explicit(ModelPreference {
                 profile: (*profile).into(),
@@ -461,15 +469,18 @@ summarizer = "structural"
             }
         }
     }
-    // No switch dispatches a completed call again, and the run's own record keeps every call.
+    // No switch dispatches a completed call again, and the run's own record keeps the calls
+    // completed before each selection as they were.
     support::assert_no_tool_call_redispatched(&observed);
     let record = runtime
         .run_context_view(run)
         .unwrap()
         .expect("the run's persisted context");
-    let calls: Vec<_> = (0..choices.len()).map(|i| format!("call-{i}")).collect();
-    let calls: Vec<_> = calls.iter().map(String::as_str).collect();
-    support::assert_host_record_keeps_calls(&record.messages, &calls);
+    for (turn, before) in records.iter().enumerate() {
+        let calls: Vec<_> = (0..=turn).map(|i| format!("call-{i}")).collect();
+        let calls: Vec<_> = calls.iter().map(String::as_str).collect();
+        support::assert_host_record_keeps_calls(&before.messages, &record.messages, &calls);
+    }
     assert_eq!(mock.remaining_scripts(), 0);
     runtime.cancel(run).unwrap();
     runtime.wait(run).await.unwrap();

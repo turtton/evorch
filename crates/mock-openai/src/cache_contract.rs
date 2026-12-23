@@ -96,6 +96,40 @@ pub fn assert_compaction_transition(
     if instructions(&previous_history) != instructions(&current_history) {
         return Err("system/developer messages changed during compaction".to_owned());
     }
+    new_checkpoint(protocol, &previous_history, &current_history, checkpoint_id)
+}
+
+/// Require the one new compaction checkpoint of [`assert_compaction_transition`] and nothing
+/// else: settings, tools and system/developer instructions may differ.
+///
+/// This is for a boundary whose request may be rebuilt besides its history replacement (a
+/// role-chain switch to another provider or resolved model). The caller MUST identify the
+/// boundary with a successful `Compacted` event of the same run and pass its checkpoint ID,
+/// exactly as for [`assert_compaction_transition`].
+///
+/// # Errors
+/// Returns an explanation for an invalid ID, malformed input, or a missing, reused, or
+/// duplicated checkpoint.
+pub fn assert_new_checkpoint(
+    protocol: CacheProtocol,
+    previous: &Value,
+    current: &Value,
+    checkpoint_id: &str,
+) -> Result<(), String> {
+    if checkpoint_id.is_empty() || checkpoint_id.contains(['\n', '\r', '[', ']']) {
+        return Err("invalid compaction checkpoint ID".to_owned());
+    }
+    let (_, previous_history) = request_parts(protocol, previous)?;
+    let (_, current_history) = request_parts(protocol, current)?;
+    new_checkpoint(protocol, &previous_history, &current_history, checkpoint_id)
+}
+
+fn new_checkpoint(
+    protocol: CacheProtocol,
+    previous_history: &[Value],
+    current_history: &[Value],
+    checkpoint_id: &str,
+) -> Result<(), String> {
     if protocol == CacheProtocol::Codex {
         let new_items: Vec<_> = current_history
             .iter()
@@ -984,6 +1018,44 @@ mod codex_developer_tests {
         assert!(
             assert_compaction_transition(CacheProtocol::Codex, &previous, &dropped, "ckpt-1")
                 .is_err()
+        );
+    }
+
+    // Given: a boundary request rebuilt with another model, tools and developer message
+    // When: only its checkpoint is checked
+    // Then: one new checkpoint with a summary passes; a missing, duplicated, reused or empty
+    //       one, or one of another boundary, does not
+    #[test]
+    fn a_new_checkpoint_is_required_whatever_else_the_request_changes() {
+        let checkpoint = item("user", "[COMPACTION CHECKPOINT ckpt-1]\nsummary");
+        let previous = request(vec![developer("rules"), item("user", "one")]);
+        let mut rebuilt = request(vec![developer("other rules"), checkpoint.clone()]);
+        rebuilt["model"] = json!("other");
+        rebuilt["tools"] = json!([{"type": "function", "name": "read"}]);
+        assert_new_checkpoint(CacheProtocol::Codex, &previous, &rebuilt, "ckpt-1").unwrap();
+        let rejected = [
+            request(vec![developer("other rules"), item("user", "one")]),
+            request(vec![
+                developer("other rules"),
+                checkpoint.clone(),
+                checkpoint.clone(),
+            ]),
+            request(vec![
+                developer("other rules"),
+                item("user", "[COMPACTION CHECKPOINT ckpt-1]\n "),
+            ]),
+        ];
+        for current in &rejected {
+            assert!(
+                assert_new_checkpoint(CacheProtocol::Codex, &previous, current, "ckpt-1").is_err()
+            );
+        }
+        let already_sent = request(vec![developer("rules"), checkpoint]);
+        assert!(
+            assert_new_checkpoint(CacheProtocol::Codex, &already_sent, &rebuilt, "ckpt-1").is_err()
+        );
+        assert!(
+            assert_new_checkpoint(CacheProtocol::Codex, &previous, &rebuilt, "ckpt-2").is_err()
         );
     }
 }

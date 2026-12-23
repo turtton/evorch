@@ -2,12 +2,11 @@
 
 use event_bus::AgentRunPhase;
 
-use mock_openai::cache_contract::assert_compaction_transition;
-use serde_json::json;
+use mock_openai::cache_contract::assert_new_checkpoint;
 
 use super::switching::{
-    assert_post_boundary, astra_with_a_video_history, astra_with_a_video_history_ending, opening,
-    tools_without_declaration, without_input_and_tools,
+    assert_post_boundary, assert_same_affinity, astra_with_a_video_history,
+    astra_with_a_video_history_ending, opening,
 };
 use super::*;
 
@@ -38,11 +37,12 @@ async fn a_restart_on_the_same_build_keeps_the_native_history_and_the_declaratio
     assert_eq!(world.astra.remaining_scripts(), 0);
 }
 
-/// E5: the switch to a member with a smaller window compacts the history (the one history
-/// replacement of that boundary), and so does nothing else. Coming back to astra restores the
-/// declaration although the video reference is gone from the compacted window. After each of
-/// the two boundaries the next ordinary turn reuses the prefix the boundary sent (P), on the
-/// wire and in the mock cache.
+/// E5: the switch to a member with a smaller window compacts the history (one new checkpoint),
+/// and coming back compacts nothing. Coming back to astra restores the declaration although the
+/// video reference is gone from the compacted window. The members serve different models, so
+/// each boundary request may otherwise be rebuilt (AGENTS.md "Role-chain model switch"); it
+/// keeps the run's cache affinity key, and the next ordinary turn reuses the prefix the boundary
+/// sent (P), on the wire and in the mock cache.
 #[tokio::test]
 async fn a_switch_that_compacts_projects_once_and_each_new_prefix_is_reused() {
     if skipped() {
@@ -69,17 +69,9 @@ async fn a_switch_that_compacts_projects_once_and_each_new_prefix_is_reused() {
     };
     let plain = world.plain_requests();
     assert_eq!(plain.len(), 2);
-    // What astra would have sent as the member that cannot read video: only the model and the
-    // declaration differ, then the compaction is the single replacement of the history.
-    let mut astra_as_plain = last_astra.clone();
-    astra_as_plain["model"] = json!(PLAIN);
-    astra_as_plain["tools"] = json!(tools_without_declaration(&last_astra));
-    assert_compaction_transition(PROTOCOL, &astra_as_plain, &plain[0], checkpoint).unwrap();
+    assert_new_checkpoint(PROTOCOL, &last_astra, &plain[0], checkpoint).unwrap();
     assert!(!declares_video(&plain[0]));
-    assert_eq!(
-        plain[0]["tools"].as_array().unwrap().clone(),
-        tools_without_declaration(&last_astra)
-    );
+    assert_same_affinity(&last_astra, &plain[0]);
     let serialized = serde_json::to_string(&plain[0]).unwrap();
     assert!(
         !serialized.contains("openai.video")
@@ -111,20 +103,7 @@ async fn a_switch_that_compacts_projects_once_and_each_new_prefix_is_reused() {
     let back = &astra[astra_seen..];
     assert_eq!(back.len(), 2);
     assert!(declares_video(&back[0]) && declares_video(&back[1]));
-    assert_eq!(
-        without_input_and_tools(&plain[1]),
-        without_input_and_tools(&back[0]),
-        "instructions, settings and the cache affinity key stay as they were"
-    );
-    assert_eq!(
-        tools_without_declaration(&back[0]),
-        plain[1]["tools"].as_array().unwrap().clone()
-    );
-    assert_eq!(
-        input(&plain[1])[..],
-        input(&back[0])[..input(&plain[1]).len()],
-        "the compacted history is sent as it was"
-    );
+    assert_same_affinity(&plain[1], &back[0]);
     let usage = world.usage();
     assert_post_boundary(back, &usage[usage.len() - 2..]);
     assert_eq!(world.plain.remaining_scripts(), 0);
