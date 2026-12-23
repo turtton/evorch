@@ -20,20 +20,22 @@ pub const USER_INPUT_TAIL: &str = "\n\nThis is how Claude Code surfaces messages
 /// Texts the SDK (Claude Code) wraps around the host's own content.
 pub fn sdk_owned(block: &Value) -> bool {
     block["type"] == "text"
-        && block["text"]
+        && (block["text"]
             .as_str()
             .is_some_and(|text| text.trim_start().starts_with(REMINDER_OPEN))
+            || framed_user_input(block).is_some())
 }
 
 /// The host's own input inside Claude Code's frame for a message the user sent while the
 /// turn ran: only the frame is the SDK's, the text between its head and tail is the
-/// host's, byte for byte.
+/// host's, byte for byte. The frame is wrapped in a system reminder for some models and
+/// stands alone for others (the 5.x models).
 pub fn framed_user_input(block: &Value) -> Option<String> {
     let text = block["text"].as_str()?.trim();
-    let inner = text
-        .strip_prefix(REMINDER_OPEN)?
-        .strip_suffix(REMINDER_CLOSE)?
-        .trim_matches('\n');
+    let inner = match text.strip_prefix(REMINDER_OPEN) {
+        Some(wrapped) => wrapped.strip_suffix(REMINDER_CLOSE)?.trim_matches('\n'),
+        None => text,
+    };
     Some(
         inner
             .strip_prefix(USER_INPUT_HEAD)?
@@ -50,6 +52,38 @@ pub fn host_block(block: &Value) -> Option<Value> {
     }
     framed_user_input(block)
         .map(|input| json!({"type": "text", "text": input, "surfaced_as": "user_input"}))
+}
+
+/// A `role: "system"` entry of `messages`: the CLI's own record of the environment, the model's
+/// identity and the date, which it puts after the first user input for the models that take it
+/// there (the host's instructions never travel in `messages`; the client extracts them).
+pub fn is_cli_system_entry(message: &Value) -> bool {
+    message["role"] == "system"
+}
+
+/// The `role: "system"` entries of a request, wherever the mock kept them: still among the
+/// messages, or taken out of them by `Mock::separate_cli_system_entries`.
+fn cli_system_entries(request: &Recorded) -> Vec<&Value> {
+    request.body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| is_cli_system_entry(message))
+        .chain(request.cli_system_entries.iter())
+        .collect()
+}
+
+/// The text of a message's content: a plain string, or its text blocks joined.
+fn content_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
 }
 
 /// The host-owned content of a message: its role and its blocks without the SDK's own
@@ -86,7 +120,12 @@ pub fn dropped_texts(request: &Recorded) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
+    for message in request.body["messages"].as_array().into_iter().flatten() {
+        if !is_cli_system_entry(message) {
+            walk(message, &mut out);
+        }
+    }
+    out.extend(cli_system_entries(request).into_iter().map(content_text));
     out
 }
 
@@ -117,7 +156,13 @@ pub fn strip_cache_control(value: &mut Value) {
 pub fn host_messages(request: &Recorded) -> Vec<Value> {
     request.body["messages"]
         .as_array()
-        .map(|messages| messages.iter().map(host_blocks).collect())
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| !is_cli_system_entry(message))
+                .map(host_blocks)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -211,8 +256,8 @@ pub enum SdkReminder {
 
 /// What the SDK calls each model the fixtures route to, and the knowledge cutoff it states.
 const MODEL_NAMES: [(&str, &str, &str); 2] = [
-    ("claude-sonnet-4-6", "Sonnet 4.6", "August 2025"),
-    ("claude-opus-4-6", "Opus 4.6", "May 2025"),
+    ("claude-sonnet-5-5", "Sonnet 5.5", "June 2026"),
+    ("claude-opus-5-5", "Opus 5.5", "June 2026"),
 ];
 
 /// The kernel release the sandbox reports as the OS version, read here and not taken from the
@@ -313,7 +358,32 @@ pub fn sdk_first_input_reminder(text: &str, model: &str) -> Option<SdkReminder> 
     None
 }
 
-/// Every text block of a request's messages, in order.
+/// The reminders a `role: "system"` entry carries, when the whole of its text is exactly them: the
+/// environment, the model's identity and the date, one after the other, each separated by an
+/// empty line. Nothing else is the SDK's.
+fn system_entry_reminders(text: &str, model: &str) -> Option<Vec<SdkReminder>> {
+    let wrap = |part: &str| format!("{REMINDER_OPEN}\n{part}\n{REMINDER_CLOSE}");
+    let parts: Vec<&str> = text.split("\n\n").collect();
+    let [_, ..] = parts.as_slice() else {
+        return None;
+    };
+    // The environment reminder holds one empty line itself (none): its bullets are lines.
+    let kinds: Option<Vec<SdkReminder>> = parts
+        .iter()
+        .map(|part| sdk_first_input_reminder(&wrap(part), model))
+        .collect();
+    let kinds = kinds?;
+    (kinds
+        == [
+            SdkReminder::Environment,
+            SdkReminder::Model,
+            SdkReminder::Date,
+        ])
+    .then_some(kinds)
+}
+
+/// Every text block of a request's messages, in order. The text of a CLI `role: "system"` entry is
+/// one text, whatever its form.
 fn message_texts(request: &Recorded) -> Vec<String> {
     fn walk(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -330,7 +400,16 @@ fn message_texts(request: &Recorded) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
+    for message in request.body["messages"].as_array().into_iter().flatten() {
+        if is_cli_system_entry(message) {
+            continue;
+        }
+        match &message["content"] {
+            Value::String(text) => out.push(text.clone()),
+            content => walk(content, &mut out),
+        }
+    }
+    out.extend(cli_system_entries(request).into_iter().map(content_text));
     out
 }
 
@@ -339,18 +418,30 @@ fn message_texts(request: &Recorded) -> Vec<String> {
 pub fn host_first_input_texts(request: &Recorded) -> Vec<String> {
     let model = request.body["model"].as_str().unwrap_or_default();
     let mut seen = Vec::new();
+    let system_entries: Vec<String> = cli_system_entries(request)
+        .into_iter()
+        .map(content_text)
+        .collect();
     let host: Vec<String> = message_texts(request)
         .into_iter()
-        .filter(|text| match sdk_first_input_reminder(text, model) {
-            Some(kind) => {
+        .filter(|text| {
+            let kinds = if system_entries.contains(text) {
+                system_entry_reminders(text, model)
+            } else {
+                None
+            }
+            .or_else(|| sdk_first_input_reminder(text, model).map(|kind| vec![kind]));
+            let Some(kinds) = kinds else {
+                return true;
+            };
+            for kind in kinds {
                 assert!(
                     !seen.contains(&kind),
                     "{kind:?} appears twice in one request"
                 );
                 seen.push(kind);
-                false
             }
-            None => true,
+            false
         })
         .collect();
     host

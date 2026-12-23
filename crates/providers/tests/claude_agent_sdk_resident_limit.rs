@@ -39,7 +39,7 @@ use providers::{
 use sandbox::SpawnLedger;
 use serde_json::json;
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-5";
 const HELD_INPUT: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
 
 struct Rig {
@@ -54,6 +54,8 @@ impl Rig {
     async fn new(limit: u32) -> Self {
         set_max_resident_sessions(limit);
         let mock = Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         // Unix socket paths are short: keep the prefix small and the root shallow.
         let dir = tempfile::Builder::new()
             .prefix("sdk")

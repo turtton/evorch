@@ -1840,3 +1840,53 @@ async fn a_sign_of_paid_overflow_stops_the_run_and_sends_nothing_more() {
         .await
         .expect("a warning of the allowance and a rejected overflow alone are not a stop");
 }
+
+// Given: the messages of a request of a 5.x model (a `role: "system"` entry of the CLI, user
+//        messages as a plain string, as one text block and as several, an assistant message, a
+//        tool result whose content is a string) recorded with the options the runtime suites use
+// When: the stand-in records them
+// Then: the system entry is kept apart and unchanged, a user message of one plain string is the
+//       one text block of the same bytes, and nothing else is rewritten (the other attributes of
+//       a message, a list of blocks, an assistant string, a tool result)
+#[test]
+fn the_recording_options_of_the_runtime_suites_rewrite_only_the_two_forms() {
+    let messages = serde_json::json!([
+        {"role": "user", "content": "first"},
+        {"role": "system", "output_config": {"effort": "medium"}, "content": "# Environment"},
+        {"role": "assistant", "content": "an assistant string"},
+        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+        {"role": "user", "name": "n", "content": "with an attribute"},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "a result string"}]},
+        {"role": "user", "content": [{"type": "text", "text": "one block", "cache_control": {"type": "ephemeral"}}]},
+    ]);
+    let mut recorded = mock::Recorded {
+        tools: Vec::new(),
+        model: String::new(),
+        message_count: messages.as_array().unwrap().len(),
+        tool_results: Vec::new(),
+        last_is_tool_result: false,
+        last_user_text: String::new(),
+        body: serde_json::json!({"model": "m", "messages": messages.clone()}),
+        prompt_bytes: 0,
+        cached_bytes: 0,
+        cli_system_entries: Vec::new(),
+    };
+    recorded.separate_cli_system_entries();
+    recorded.user_strings_as_text_blocks();
+    let kept = |index: usize| messages[index].clone();
+    assert_eq!(recorded.cli_system_entries, [kept(1)]);
+    assert_eq!(recorded.message_count, 6);
+    assert_eq!(recorded.body["model"], "m");
+    assert_eq!(
+        recorded.body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            kept(2),
+            kept(3),
+            {"role": "user", "name": "n", "content": [{"type": "text", "text": "with an attribute"}]},
+            kept(5),
+            kept(6),
+        ])
+    );
+}

@@ -19,7 +19,7 @@ use tokio::{
     net::TcpStream,
 };
 
-pub const OPUS: &str = "claude-opus-4-6";
+pub const OPUS: &str = "claude-opus-5-5";
 pub const OLD_PROMPT: &str = "G1 host base. Model preset: OLD-SONNET.";
 pub const NEW_PROMPT: &str = "G1 host base. Model preset: NEW-OPUS.";
 
@@ -75,6 +75,8 @@ pub struct Harness {
 impl Harness {
     pub async fn start() -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("ca.pem");
         let config = dir.sockets().join("config");

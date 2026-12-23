@@ -41,7 +41,7 @@ use providers::{
 use sandbox::SpawnLedger;
 use serde_json::json;
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-5";
 
 struct Rig {
     mock: Mock,
@@ -56,6 +56,8 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let mock = Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         // Unix socket paths are short: keep the prefix small and the root shallow.
         let dir = tempfile::Builder::new()
             .prefix("sdk")
@@ -1101,7 +1103,7 @@ async fn an_adopted_boundarys_record_is_removed_only_over_a_tree_seen_gone() {
 
 // ---- S2-F2: a boundary whose session was not sent its first request ----
 
-const OTHER_MODEL: &str = "claude-opus-4-6";
+const OTHER_MODEL: &str = "claude-opus-5-5";
 
 /// A client for the same upstream that lists both models.
 fn client_with_both_models(rig: &Rig) -> ClaudeAgentSdkClient {

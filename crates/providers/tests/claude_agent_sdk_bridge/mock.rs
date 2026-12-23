@@ -48,6 +48,39 @@ pub struct Recorded {
     /// mock already carried as a prefix: the input-derived cache.
     pub prompt_bytes: usize,
     pub cached_bytes: usize,
+    /// The `role: "system"` entries of `messages` the mock took out of `body` and
+    /// `message_count` (see `Mock::separate_cli_system_entries`), as the CLI sent them.
+    pub cli_system_entries: Vec<Value>,
+}
+
+impl Recorded {
+    pub fn separate_cli_system_entries(&mut self) {
+        let Some(messages) = self.body["messages"].as_array_mut() else {
+            return;
+        };
+        let (system, host): (Vec<Value>, Vec<Value>) = messages
+            .drain(..)
+            .partition(|message| message["role"] == "system");
+        *messages = host;
+        self.message_count = messages.len();
+        self.cli_system_entries = system;
+    }
+
+    /// Writes the content of each `user` message that is a plain string as the one text block
+    /// of the same bytes (see `Mock::user_strings_as_text_blocks`). Nothing else changes.
+    pub fn user_strings_as_text_blocks(&mut self) {
+        let Some(messages) = self.body["messages"].as_array_mut() else {
+            return;
+        };
+        for message in messages
+            .iter_mut()
+            .filter(|message| message["role"] == "user")
+        {
+            if let Value::String(text) = message["content"].clone() {
+                message["content"] = serde_json::json!([{"type": "text", "text": text}]);
+            }
+        }
+    }
 }
 
 /// One token is counted as this many bytes of input. No offline tokenizer of the
@@ -68,6 +101,12 @@ struct State {
     /// Whether a message whose content is a plain string counts as the one text block the CLI
     /// writes for the same message later (see `Mock::count_string_content_as_text_blocks`).
     string_content_as_blocks: bool,
+    /// Whether the CLI's own `role: "system"` entries are kept apart from the host's messages in
+    /// what is recorded (see `Mock::separate_cli_system_entries`).
+    separate_cli_system_entries: bool,
+    /// Whether a `user` message whose content is a plain string is recorded as the one text block
+    /// of the same bytes (see `Mock::user_strings_as_text_blocks`).
+    user_strings_as_text_blocks: bool,
     count: tokio::sync::watch::Sender<usize>,
     oauth: Option<OAuth>,
     /// The bearer credential each Messages request carried, by ordinal (synthetic in these tests).
@@ -243,6 +282,8 @@ impl Default for State {
             other_paths: Vec::new(),
             prompts: Vec::new(),
             string_content_as_blocks: false,
+            separate_cli_system_entries: false,
+            user_strings_as_text_blocks: false,
             count: tokio::sync::watch::channel(0).0,
             oauth: None,
             bearers: Vec::new(),
@@ -371,6 +412,25 @@ impl Mock {
     /// answers with. Off (the default) keeps every other suite's cache derivation as it is.
     pub fn count_string_content_as_text_blocks(&self) {
         self.state.lock().unwrap().string_content_as_blocks = true;
+    }
+
+    /// The CLI adds a `role: "system"` entry (the environment, the model's identity, the date) to
+    /// `messages` for the models that take it there; the host's instructions never travel in
+    /// `messages`, so the entry is the CLI's own. With this on, what the mock records as
+    /// `body["messages"]` and `message_count` is the host's conversation alone, and the entries are
+    /// kept in `cli_system_entries`; the cache the mock derives still counts the whole request.
+    pub fn separate_cli_system_entries(&self) {
+        self.state.lock().unwrap().separate_cli_system_entries = true;
+    }
+
+    /// The CLI writes the content of a `user` message that holds one text as a plain string (the
+    /// newest one for some models, every one for the 5.x models) and as a list of text blocks
+    /// otherwise. With this on, what the mock records as `body["messages"]` has the one text block
+    /// of the same bytes for such a message: a user message of one string and of one block are
+    /// the same message, and nothing else is rewritten (a message of another role, a list, a
+    /// tool result, and the cache the mock derives from the request as the CLI sent it).
+    pub fn user_strings_as_text_blocks(&self) {
+        self.state.lock().unwrap().user_strings_as_text_blocks = true;
     }
 
     /// Sets the profile the service holds for this credential family: what a lookup with the
@@ -821,6 +881,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             body: Value::Null,
             prompt_bytes: 0,
             cached_bytes: 0,
+            cli_system_entries: Vec::new(),
         });
         state
             .message_hosts
@@ -1010,8 +1071,22 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
     let mut recorded = describe(&body);
-    let string_content_as_blocks = state.lock().unwrap().string_content_as_blocks;
+    let (string_content_as_blocks, separate_system, user_strings) = {
+        let state = state.lock().unwrap();
+        (
+            state.string_content_as_blocks,
+            state.separate_cli_system_entries,
+            state.user_strings_as_text_blocks,
+        )
+    };
+    // The cache is derived from what the CLI sent, the entries included.
     let prompt = prompt_bytes(&body, string_content_as_blocks);
+    if separate_system {
+        recorded.separate_cli_system_entries();
+    }
+    if user_strings {
+        recorded.user_strings_as_text_blocks();
+    }
     let reply = if let Some(script) = script {
         let Some(blocks) = script.get(ordinal - 1) else {
             return respond_json(
@@ -1235,6 +1310,7 @@ fn describe(body: &Value) -> Recorded {
         body: body.clone(),
         prompt_bytes: 0,
         cached_bytes: 0,
+        cli_system_entries: Vec::new(),
     }
 }
 

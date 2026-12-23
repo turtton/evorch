@@ -561,7 +561,7 @@ async fn the_output_limit_and_the_reasoning_effort_reach_the_request() {
 // Then: it is refused before anything is sent, with the reason, and nothing started.
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent() {
-    for effort in ["xhigh", "none", "turbo"] {
+    for effort in ["none", "turbo"] {
         let rig = Rig::start().await;
         let mut events = rig.bus.subscribe();
         let run = rig.spawn_with_effort("hello", Some(effort));
@@ -706,7 +706,7 @@ async fn the_hosts_default_limits_are_within_what_the_cli_sends() {
 // reason before anything is sent: nothing reaches the upstream and no process starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_output_limit_is_carried_to_the_models_upper_limit_and_refused_above_it() {
-    for (model, upper) in [("claude-sonnet-4-6", 128_000), ("claude-haiku-4-5", 64_000)] {
+    for (model, upper) in [("claude-sonnet-5-5", 128_000), ("claude-haiku-4-5", 64_000)] {
         let rig = Rig::start_configured(|config| list_models(config, &[model], Some(upper))).await;
         let run = rig.spawn_model("hello", model, None);
         assert_eq!(rig.finish(run).await, AgentRunPhase::Done, "{model}");

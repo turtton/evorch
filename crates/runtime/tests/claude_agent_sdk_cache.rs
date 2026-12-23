@@ -165,6 +165,7 @@ async fn a_cache_that_misses_the_previous_turn_fails_the_contract() {
         body: serde_json::Value::Null,
         prompt_bytes,
         cached_bytes,
+        cli_system_entries: Vec::new(),
     };
     let allowed = TOLERANCE_TOKENS * BYTES_PER_TOKEN;
     let previous = record(10_000, 0);
@@ -333,17 +334,26 @@ async fn the_host_owned_input_survives_a_tool_result_and_the_normal_turn_after_i
 const FIRST_INPUT: &str = "first follow-up\nline <b> é日本 & `code`";
 const SECOND_INPUT: &str = "second follow-up";
 
+/// The blocks the input sits among: the parts of the tool result for some models, the blocks of
+/// the result's message (the result, then the input) for the 5.x models.
 fn tool_result_parts(body: &mut Value) -> &mut Vec<Value> {
-    body["messages"][2]["content"][0]["content"]
-        .as_array_mut()
-        .expect("the tool result's parts")
+    let nested = body["messages"][2]["content"][0]["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| framed_user_input(part).is_some()));
+    let content = &mut body["messages"][2]["content"];
+    if nested {
+        content[0]["content"].as_array_mut()
+    } else {
+        content.as_array_mut()
+    }
+    .expect("the blocks of the tool result's message")
 }
 
 fn framed_index(parts: &[Value]) -> usize {
     parts
         .iter()
         .position(|part| framed_user_input(part).is_some())
-        .expect("the user-input frame is in the tool result")
+        .expect("the user-input frame is in or beside the tool result")
 }
 
 // Given: a chat whose tool call waits for approval, two follow-ups queued to be
@@ -391,22 +401,29 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
 
     // The result the model gets: the call ID and the tool's own text, then the input.
     let host = host_messages(&requests[1]);
-    let result = &host[2]["content"][0];
+    // The CLI hands the input over in the message of the result: nested in the result for some
+    // models, a block after it for the 5.x models.
+    let blocks = host[2]["content"].as_array().unwrap();
+    let result = &blocks[0];
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["tool_use_id"], "toolu_mock1a");
-    let parts = result["content"].as_array().unwrap();
-    assert_eq!(parts.len(), 2, "tool output, then the input: {parts:?}");
+    let nested = result["content"].as_array().unwrap();
+    let (output, input) = match (nested.as_slice(), blocks.as_slice()) {
+        ([output, input], [_]) => (output, input),
+        ([output], [_, input]) => (output, input),
+        _ => panic!("tool output, then the input: {blocks:?}"),
+    };
     assert_eq!(
-        parts[0]["text"].as_str().unwrap().trim_end(),
+        output["text"].as_str().unwrap().trim_end(),
         "contents of a.txt"
     );
     assert!(
-        parts[0].get("surfaced_as").is_none(),
+        output.get("surfaced_as").is_none(),
         "tool output is not user input"
     );
-    assert_eq!(parts[1]["surfaced_as"], "user_input");
+    assert_eq!(input["surfaced_as"], "user_input");
     // Content, order and the join of the two messages, byte for byte.
-    assert_eq!(parts[1]["text"], format!("{FIRST_INPUT}\n\n{SECOND_INPUT}"));
+    assert_eq!(input["text"], format!("{FIRST_INPUT}\n\n{SECOND_INPUT}"));
     // Not a user message of its own: the user's turn in this request is the one question.
     assert_eq!(
         host.iter().filter(|m| m["role"] == "user").count(),
@@ -455,8 +472,8 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
     let (before, after) = (host_messages(previous), host_messages(next));
     assert_eq!(after[..before.len()], before[..], "the same prefix");
     assert_eq!(
-        after[2]["content"][0]["content"][1]["text"],
-        before[2]["content"][0]["content"][1]["text"]
+        after[2], before[2],
+        "the result and the input stay in place"
     );
 
     // Each way the input could be damaged between two requests is caught.

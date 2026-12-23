@@ -54,6 +54,8 @@ const THREE: Members<'static> = Members {
 /// on. The presets directory lives as long as the returned guard.
 async fn member_rig(members: Members<'_>) -> (Rig, tempfile::TempDir) {
     let mock = super::mock::Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let dir = test_socket_dir::SplitDir::new();
     let ca = dir.sockets().join("mock-ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -183,6 +185,12 @@ fn host_texts(request: &Recorded) -> Vec<String> {
             Value::Object(map) => {
                 if map.get("type").and_then(Value::as_str) == Some("text")
                     && let Some(text) = map.get("text").and_then(Value::as_str)
+                {
+                    out.push(text.to_owned());
+                }
+                // A message whose content is a plain string (the newest one, for some models).
+                if map.contains_key("role")
+                    && let Some(text) = map.get("content").and_then(Value::as_str)
                 {
                     out.push(text.to_owned());
                 }
@@ -1042,20 +1050,28 @@ pub async fn product_member_summary_passes_over_a_member_that_cannot_carry_the_r
 
 const WIRE_READ: &str = "mcp__evorch__read";
 
-fn text_result() -> Value {
-    json!([{"type": "text", "text": "contents of a.txt\n"}])
+/// The result text as the model `model` gets it: the output the host's tool gives, and for the
+/// third member (a 4.x model) the newline Claude Code adds to it; the 5.x models get it as it is.
+fn text_result(model: &str) -> Value {
+    let newline = if model == THIRD { "\n" } else { "" };
+    json!([{"type": "text", "text": format!("contents of a.txt{newline}")}])
 }
 
-/// One call and its result as the fixture writes them: the ID the host's history names, the
-/// tool and arguments the test asked for, the output the host's tool gives (and the newline
-/// Claude Code adds to it).
-fn fixture_pair(id: &str) -> (String, String, Value, Value) {
+/// One call and its result as the fixture writes them for a request to `model`: the ID the
+/// host's history names, the tool and arguments the test asked for, the output the host's tool
+/// gives.
+fn fixture_pair_for(id: &str, model: &str) -> (String, String, Value, Value) {
     (
         id.to_owned(),
         WIRE_READ.to_owned(),
         json!({"path": "a.txt"}),
-        text_result(),
+        text_result(model),
     )
+}
+
+/// [`fixture_pair_for`] a request to the first member's model.
+fn fixture_pair(id: &str) -> (String, String, Value, Value) {
+    fixture_pair_for(id, MODEL)
 }
 
 /// Every call a request carries, in order, with the result that answers the same ID. A call
@@ -1123,12 +1139,22 @@ fn mcp_results(seen: &McpSeen) -> usize {
 /// with the mock's reply to the request before it (a reply names the number of messages the
 /// request had).
 fn expected_after_b(b_input: &str, call: Option<&str>, inputs: &[&str]) -> Vec<Value> {
+    expected_after_b_on(OPUS, b_input, call, inputs)
+}
+
+/// [`expected_after_b`] for a request to the model `model`.
+fn expected_after_b_on(
+    model: &str,
+    b_input: &str,
+    call: Option<&str>,
+    inputs: &[&str],
+) -> Vec<Value> {
     let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
     let assistant =
         |text: String| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
     let mut out = vec![user(b_input)];
     if let Some(id) = call {
-        let (id, name, input, result) = fixture_pair(id);
+        let (id, name, input, result) = fixture_pair_for(id, model);
         out.push(json!({"role": "assistant", "content": [
             {"type": "tool_use", "id": id, "name": name, "input": input}]}));
         out.push(json!({"role": "user", "content": [
@@ -1606,7 +1632,7 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
     );
     assert_eq!(
         tool_pairs(&requests[third_result - 1]),
-        [fixture_pair(&call_ids[2])]
+        [fixture_pair_for(&call_ids[2], THIRD)]
     );
     let (b, third) = (&requests[b_call - 1], &requests[third_b - 1]);
     assert_eq!(host_texts(b).len(), 1);
@@ -1688,7 +1714,8 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
     );
     assert_eq!(
         owned_messages(f),
-        expected_after_b(
+        expected_after_b_on(
+            THIRD,
             &b_input,
             Some(call_ids[2].as_str()),
             &["F follow-up on the third member"]
@@ -1696,18 +1723,20 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
     );
     assert_eq!(
         owned_messages(n),
-        expected_after_b(
+        expected_after_b_on(
+            THIRD,
             &b_input,
             Some(call_ids[2].as_str()),
             &["F follow-up on the third member", "N the next normal turn"]
         )
     );
-    assert_eq!(tool_pairs(f), [fixture_pair(&call_ids[2])]);
-    assert_eq!(tool_pairs(n), [fixture_pair(&call_ids[2])]);
+    assert_eq!(tool_pairs(f), [fixture_pair_for(&call_ids[2], THIRD)]);
+    assert_eq!(tool_pairs(n), [fixture_pair_for(&call_ids[2], THIRD)]);
     // The comparisons are not vacuous: every leaf, key, block and message of N is changed one at a
     // time, against F -> N and against the fixture, and each change is caught for its own reason
     // (except what the comparison leaves out).
-    let fixture_n = expected_after_b(
+    let fixture_n = expected_after_b_on(
+        THIRD,
         &b_input,
         Some(call_ids[2].as_str()),
         &["F follow-up on the third member", "N the next normal turn"],

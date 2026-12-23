@@ -26,8 +26,8 @@ use providers::{
 use sandbox::SpawnLedger;
 use serde_json::{Value, json};
 
-const MODEL: &str = "claude-sonnet-4-6";
-const OTHER_MODEL: &str = "claude-opus-4-6";
+const MODEL: &str = "claude-sonnet-5-5";
+const OTHER_MODEL: &str = "claude-opus-5-5";
 const SYSTEM: &str = claude_agent_sdk_support::continuity::HOST_INSTRUCTIONS;
 const RUN: &str = "f2-unsent";
 const CHECKPOINT_TEXT: &str = "a summary stands here";
@@ -48,6 +48,8 @@ struct Rig {
 impl Rig {
     async fn new() -> Self {
         let mock = Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();

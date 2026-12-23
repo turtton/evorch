@@ -100,6 +100,8 @@ async fn rig_with(
     mutate: impl FnOnce(&mut BridgeConfig),
 ) -> Result<Rig, (BridgeError, SpawnLedger)> {
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let dir = private_dir();
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -107,7 +109,7 @@ async fn rig_with(
     let mut config = BridgeConfig::offline(
         bundle(),
         dir.path().join("session"),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         ledger.clone(),
@@ -292,7 +294,7 @@ async fn two_turns_run_in_the_same_process_and_the_same_session() {
         2,
         "exactly one inference per turn: {requests:#?}"
     );
-    assert!(requests.iter().all(|r| r.model == "claude-sonnet-4-6"));
+    assert!(requests.iter().all(|r| r.model == "claude-sonnet-5-5"));
     assert_eq!(requests[0].message_count, 1);
     assert_eq!(
         requests[1].message_count, 3,
@@ -1100,6 +1102,8 @@ async fn a_missing_bubblewrap_refuses_to_start_and_spawns_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream() {
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let dir = private_dir();
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -1109,7 +1113,7 @@ async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream(
     let config = BridgeConfig::offline(
         bundle(),
         work_dir.clone(),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         ledger.clone(),
@@ -1395,6 +1399,8 @@ async fn refuse_bundle_of_protocol(protocol: u32) {
     let stub_dir = private_dir();
     let old = old_bridge_bundle(stub_dir.path(), protocol);
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let dir = private_dir();
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -1402,7 +1408,7 @@ async fn refuse_bundle_of_protocol(protocol: u32) {
     let config = BridgeConfig::offline(
         old,
         dir.path().join("session"),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         ledger.clone(),
