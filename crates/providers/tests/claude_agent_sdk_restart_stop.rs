@@ -5,7 +5,7 @@
 //! need the pinned bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail, never skip, without it.
 //!
 //! The hub is process-wide state: run each test in its own process (nextest does).
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/live_rig.rs"]
 mod live_rig;
@@ -20,7 +20,7 @@ use live_rig::{LiveRig, RigSpec};
 use providers::{
     Message, Role,
     provider::claude_agent_sdk::{
-        LinuxProc, ProcSource, ProcStat, begin_restart_stop, live_sessions, release_run,
+        HostProc, ProcSource, ProcStat, begin_restart_stop, live_sessions, release_run,
         retire_with_proc_source_for_tests, run_copy_dir, wait_retired,
     },
 };
@@ -195,13 +195,13 @@ impl Held {
 impl ProcSource for Held {
     fn pids(&self) -> Result<Vec<u32>, String> {
         self.wait();
-        LinuxProc.pids()
+        HostProc.pids()
     }
     fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
-        LinuxProc.stat(pid)
+        HostProc.stat(pid)
     }
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
-        LinuxProc.ns_pids(pid)
+        HostProc.ns_pids(pid)
     }
 }
 

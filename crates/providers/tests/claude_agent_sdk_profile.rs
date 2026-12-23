@@ -6,7 +6,7 @@
 //! These tests are part of the cache gate (non-ignored); like the SDK E2E they need the pinned
 //! bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail, never skip, without it.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/diag.rs"]
 mod diag;
@@ -27,9 +27,10 @@ use std::{
 };
 
 use diag::{
-    Cli, Entry, Lingering, Scan, TEE_IN, TEE_OUT, cli_starts, contains, kill_claude, marker,
-    scan_tree, stand_in_bundle, swapping_bwrap, tee_bytes,
+    Cli, Entry, Scan, TEE_IN, TEE_OUT, contains, marker, scan_tree, stand_in_bundle, tee_bytes,
 };
+#[cfg(target_os = "linux")]
+use diag::{Lingering, cli_starts, kill_claude, swapping_bwrap};
 use mock::{Arrival, BYTES_PER_TOKEN, Mock, Recorded};
 use profile::{Profile, private, private_dir, unique};
 use providers::provider::claude_agent_sdk::{
@@ -148,6 +149,7 @@ impl<'a> Spec<'a> {
         self
     }
 
+    #[cfg(target_os = "linux")]
     fn bwrap(mut self, program: PathBuf) -> Self {
         self.bwrap = Some(program);
         self
@@ -320,23 +322,34 @@ fn run_root(launched: &Launch) -> PathBuf {
     launched._dir.path().join("session")
 }
 
+/// A process's arguments and environment: two files of `/proc` on Linux; on macOS one `ps`
+/// line that shows both, which only a process of this user that is not a platform binary gives.
+fn argv_and_environ(pid: u32) -> Vec<(&'static str, std::io::Result<Vec<u8>>)> {
+    if cfg!(target_os = "macos") {
+        let shown = std::process::Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| out.stdout);
+        return vec![("argv and environ", shown)];
+    }
+    vec![
+        ("argv", std::fs::read(format!("/proc/{pid}/cmdline"))),
+        ("environ", std::fs::read(format!("/proc/{pid}/environ"))),
+    ]
+}
+
 fn count_in_tree(session: &BridgeSession, needles: &[String]) -> Vec<String> {
     let mut hits = Vec::new();
     let tree = tree::tree(session.host_pid().expect("host pid"));
     let mut readable_environ = 0;
     for process in &tree {
-        for (what, bytes) in [
-            (
-                "argv",
-                std::fs::read(format!("/proc/{}/cmdline", process.pid)),
-            ),
-            (
-                "environ",
-                std::fs::read(format!("/proc/{}/environ", process.pid)),
-            ),
-        ] {
+        for (what, bytes) in argv_and_environ(process.pid) {
             let Ok(bytes) = bytes else { continue };
-            if what == "environ" && !bytes.is_empty() {
+            let names_environ = match what {
+                "environ" => !bytes.is_empty(),
+                _ => contains(&bytes, "HOME="),
+            };
+            if what != "argv" && names_environ {
                 readable_environ += 1;
             }
             let text = String::from_utf8_lossy(&bytes);
@@ -462,18 +475,26 @@ async fn an_expired_profile_is_refreshed_through_the_official_hosts_and_infers()
         })
         .collect();
     assert_eq!(init_tools, vec![&vec!["mcp__evorch__read_file".to_owned()]]);
-    assert_eq!(
-        session.identity().isolation.interfaces,
-        vec!["lo".to_owned()]
-    );
-    assert!(
-        session
-            .identity()
-            .isolation
-            .direct
-            .values()
-            .all(|outcome| outcome == "ENETUNREACH")
-    );
+    let isolation = &session.identity().isolation;
+    if cfg!(target_os = "macos") {
+        // Seatbelt (ADR 0053 D3): no interface list; every direct way out is refused and only
+        // the relay port and the stand-in are reached.
+        let outcome = |name: &str| isolation.direct.get(name).map(String::as_str);
+        assert!(isolation.interfaces.is_empty(), "{isolation:?}");
+        for name in ["ipv4", "ipv6", "canary", "unix"] {
+            assert_eq!(outcome(name), Some("EPERM"), "{name}: {isolation:?}");
+        }
+        assert_eq!(outcome("proxy"), Some("CONNECTED"), "{isolation:?}");
+        assert_eq!(outcome("security"), Some("standin"), "{isolation:?}");
+    } else {
+        assert_eq!(isolation.interfaces, vec!["lo".to_owned()]);
+        assert!(
+            isolation
+                .direct
+                .values()
+                .all(|outcome| outcome == "ENETUNREACH")
+        );
+    }
 }
 
 // ---- S4: one profile, several sessions ------------------------------------------------
@@ -1626,11 +1647,29 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     let mut inside = Vec::new();
     let mut listing = Vec::new();
     let mut apparatus_seen = 0;
-    for dir in ["work", "tmp", "home"] {
-        let root = child_root.join(dir);
+    // On macOS the child's directories are real ones (ADR 0053 D3): its HOME and TMPDIR side
+    // by side, and the working directory every launch shares beside their parent.
+    let area = PathBuf::from(run.session().child_tmp_dir())
+        .parent()
+        .map(Path::to_path_buf);
+    for (dir, darwin) in [("work", "../work"), ("tmp", "t"), ("home", "h")] {
+        let root = match &area {
+            Some(area) if cfg!(target_os = "macos") => area.join(darwin),
+            _ => child_root.join(dir),
+        };
         let scan = scan_tree(&root, &tokens, &apparatus).unwrap_or_else(|e| panic!("{e}"));
         apparatus_seen += scan.fixtures;
-        inside.push((dir, scan.files, scan.symlinks, scan.hits));
+        // The macOS CLI leaves the probe of its file watcher in its TMPDIR (scanned above, like
+        // every file): the one file it may leave there.
+        let watcher_probes = entries_under(&root)
+            .iter()
+            .filter(|(path, kind)| {
+                cfg!(target_os = "macos")
+                    && kind.is_file()
+                    && path.to_string_lossy().contains("/fswatch-probe-")
+            })
+            .count();
+        inside.push((dir, scan.files - watcher_probes, scan.symlinks, scan.hits));
         // What a mismatch shows: each entry's path, type and size, never its content.
         for (path, kind) in entries_under(&root) {
             let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
@@ -1906,6 +1945,8 @@ async fn start_shape(
 // Then: offline, the value is in the fatal frame's detail and in the raw bytes of the pipe;
 //       live, the fatal frame is the closed `cli_exit` with its fixed message and no detail,
 //       the value is nowhere in the raw bytes, the error text, the kept stderr or the frames
+// macOS: a stand-in CLI cannot run under the exec allowlist (ADR 0053 D4).
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cli_stderr_reaches_the_pipe_offline_and_never_live() {
     for shape in [Shape::Offline, Shape::Live] {
@@ -2022,6 +2063,7 @@ fn decoy_store(root: &Path, profile: &Profile) -> PathBuf {
 // Then: it is the typed \`StoreChanged\` refusal, Claude Code was never started (its stand-in
 //       recorded no start), the service saw no HTTP request at all, and nothing of the launch
 //       is left
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_swapped_before_the_mount_never_starts_claude_code() {
     let mock = Mock::start().await;
@@ -2169,16 +2211,8 @@ async fn a_second_session_passes_the_check_while_the_first_holds_the_refresh_loc
 fn claude_pids_of_run(root: &Path) -> Vec<u32> {
     let mut found = Vec::new();
     let needle = root.to_string_lossy().into_owned();
-    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if String::from_utf8_lossy(&cmdline).contains(&needle) {
+    for (pid, cmdline) in command_lines() {
+        if cmdline.contains(&needle) {
             found.extend(
                 tree::tree(pid)
                     .into_iter()
@@ -2188,6 +2222,33 @@ fn claude_pids_of_run(root: &Path) -> Vec<u32> {
         }
     }
     found
+}
+
+/// Every process with its command line: from `/proc` on Linux, from `ps` on macOS.
+fn command_lines() -> Vec<(u32, String)> {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ps");
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pid, command) = line.trim_start().split_once(' ')?;
+                Some((pid.parse().ok()?, command.to_owned()))
+            })
+            .collect();
+    }
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .map(|pid| {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            (pid, String::from_utf8_lossy(&cmdline).into_owned())
+        })
+        .collect()
 }
 
 // Given: a first session killed while it holds the refresh lock (the lock directory and its
@@ -2484,6 +2545,8 @@ async fn only_a_change_of_the_credential_file_is_a_new_generation() {
 //       attempt is gone before the second one is made, and the new proof is the new
 //       credential's) and no Messages request was made before the ready of the second; a
 //       second change stops the launch after the second attempt with the typed refusal
+// macOS: a stand-in CLI cannot run under the exec allowlist (ADR 0053 D4).
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_is_repeated_once_when_the_credential_changed_under_it() {
     // Unchanged: one start.
@@ -3683,6 +3746,7 @@ async fn a_rotated_credential_that_cannot_be_accepted_stops_that_run_only() {
 // Then: the refusal does not come back, and the check's area is not removed, while that process
 //       still runs (the tree is retired first, and the area is removed only after it is gone);
 //       once the process is let go, the input is the plain account refusal and nothing is left
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_check_is_retired_before_its_area_is_removed() {
     // The race this guards is real and below a millisecond: the processes of the check's
@@ -3800,11 +3864,20 @@ async fn a_check_area_that_cannot_be_removed_is_reported_with_the_refusal() {
         sent = &mut send => panic!("the check ended before its lookup: {sent:?}"),
         () = mock.wait_profile_received(2) => {}
     }
-    // Moved from outside the namespace: what the check's processes have mounted is the
-    // directory itself, which stays where it is. A plain file takes its place, so that the
-    // removal of the area is refused (not a directory), whoever the user is.
-    std::fs::rename(&area, &held).unwrap();
-    std::fs::write(&area, b"in the way").unwrap();
+    let stuck = area.join("stuck");
+    if cfg!(target_os = "macos") {
+        // Seatbelt grants the area by its path, so moving it would break the running check: a
+        // directory inside it that nobody may change stops the removal instead.
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("kept"), b"in the way").unwrap();
+        private(&stuck, 0o500);
+    } else {
+        // Moved from outside the namespace: what the check's processes have mounted is the
+        // directory itself, which stays where it is. A plain file takes its place, so that the
+        // removal of the area is refused (not a directory), whoever the user is.
+        std::fs::rename(&area, &held).unwrap();
+        std::fs::write(&area, b"in the way").unwrap();
+    }
     mock.oauth_release_profile();
     let refused = send.await;
     let text = match &refused {
@@ -3830,8 +3903,13 @@ async fn a_check_area_that_cannot_be_removed_is_reported_with_the_refusal() {
         (0, true),
         "the check's tree is confirmed gone"
     );
-    std::fs::remove_file(&area).unwrap();
-    std::fs::remove_dir_all(&held).unwrap();
+    if cfg!(target_os = "macos") {
+        private(&stuck, 0o700);
+        std::fs::remove_dir_all(&area).unwrap();
+    } else {
+        std::fs::remove_file(&area).unwrap();
+        std::fs::remove_dir_all(&held).unwrap();
+    }
     assert_nothing_left(&mut run).await;
 }
 

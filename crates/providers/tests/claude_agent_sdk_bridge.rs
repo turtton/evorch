@@ -1104,7 +1104,9 @@ async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream(
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
     let ledger = SpawnLedger::new();
-    // A Unix socket path longer than sun_path: the relay socket cannot be created.
+    // A Unix socket path longer than sun_path. On Linux the relay socket cannot be created; on
+    // macOS the relay is a loopback listener and starts, and the boundary probe socket below the
+    // run area cannot be bound.
     let work_dir = dir.path().join("s".repeat(120));
     let config = BridgeConfig::offline(
         bundle(),
@@ -1120,6 +1122,11 @@ async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream(
     };
     assert!(matches!(error, BridgeError::Spawn(_)), "{error}");
     assert_eq!(
+        error.to_string().contains("the boundary probe socket"),
+        cfg!(target_os = "macos"),
+        "the failure is the one of this platform: {error}"
+    );
+    assert_eq!(
         ledger.child_stats().registered,
         0,
         "neither the probe nor the bridge was registered"
@@ -1132,6 +1139,31 @@ async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream(
         !work_dir.join("relay/e.sock").exists(),
         "no relay socket was left behind"
     );
+}
+
+// Given: a macOS launch whose session started, so the bridge's first frame closed the probe window
+// When: the session is still alive and the Unix probe of its boundary frame is looked at
+// Then: the probe's socket is gone and a connection to its path is refused, before any retirement
+#[cfg(target_os = "macos")]
+#[ignore = "固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_session_no_longer_listens_on_its_unix_probe() {
+    let mut rig = rig().await;
+    let probe = rig._dir.path().join("session").join("p").join("s");
+    assert!(
+        rig.session.host_pid().is_some(),
+        "the control: the bridge is still running"
+    );
+    assert!(
+        !probe.exists(),
+        "the probe socket was removed at the first frame"
+    );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&probe).is_err(),
+        "nothing listens on the probe's path"
+    );
+    let reply = run_turn(&mut rig.session, "t1", "hello").await;
+    assert!(text_of(&reply).starts_with("Mock reply"), "{reply:#?}");
 }
 
 #[cfg(target_os = "linux")]

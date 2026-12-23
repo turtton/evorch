@@ -74,6 +74,8 @@ struct State {
     bearers: Vec<Option<String>>,
     /// Every request that is not a Messages request: its Host header and request line.
     seen: Vec<(String, String)>,
+    /// Every request in the order its head arrived: Host header, method and path without query.
+    log: Vec<Logged>,
     /// What `GET /api/claude_code/settings` answers (an account without any gets 404).
     claude_code_settings: Option<Value>,
     /// When set, every Messages request fails this way.
@@ -144,6 +146,14 @@ impl SearchScript {
             twice: false,
         }
     }
+}
+
+/// One request as it arrived: its Host header, its method and its path with the query split off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    pub host: String,
+    pub method: String,
+    pub path: String,
 }
 
 /// What kind of request an entry of [`Mock::arrivals`] is.
@@ -247,6 +257,7 @@ impl Default for State {
             oauth: None,
             bearers: Vec::new(),
             seen: Vec::new(),
+            log: Vec::new(),
             claude_code_settings: None,
             messages_failure: None,
             success_headers: Vec::new(),
@@ -597,6 +608,11 @@ impl Mock {
         self.state.lock().unwrap().bearers.clone()
     }
 
+    /// Every request, Messages requests included, in the order its head arrived.
+    pub fn request_log(&self) -> Vec<Logged> {
+        self.state.lock().unwrap().log.clone()
+    }
+
     /// `(Host header, request line)` of every request that was not a Messages request.
     pub fn seen_requests(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().seen.clone()
@@ -798,6 +814,23 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     };
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
     let request_line = head.lines().next().unwrap_or_default().to_owned();
+    {
+        let mut parts = request_line.split(' ');
+        let method = parts.next().unwrap_or_default().to_owned();
+        let path = parts
+            .next()
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let host = header_value(&head, "host").unwrap_or_default();
+        state
+            .lock()
+            .unwrap()
+            .log
+            .push(Logged { host, method, path });
+    }
     let path = request_line
         .split(' ')
         .nth(1)
@@ -1589,6 +1622,14 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
     send("message_stop", json!({"type":"message_stop"}));
     out
 }
+
+/// A shallow base for test directories whose Unix socket paths must stay short. It names no
+/// link: macOS's `/tmp` is one, and a store below a link is refused as not plain.
+pub const SHORT_TMP: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
 
 /// Copies a darwin bundle's `security` stand-in into a directory of its own below `dir` and
 /// points `manifest` at the copy, so that a test bundle written in `dir` keeps every program it

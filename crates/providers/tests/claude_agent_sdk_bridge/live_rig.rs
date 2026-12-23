@@ -84,7 +84,7 @@ impl LiveRig {
         }
         let work = tempfile::Builder::new()
             .prefix("sdk")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::mock::SHORT_TMP)
             .unwrap();
         let ca = work.path().join("ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();

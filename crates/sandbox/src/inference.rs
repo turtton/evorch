@@ -281,6 +281,8 @@ pub enum HostProblem {
     BwrapMissing,
     /// Bubblewrap is there but cannot create the namespaces this boundary needs.
     BwrapProbe,
+    /// macOS: `sandbox-exec` cannot apply a profile (ADR 0053 D3).
+    SeatbeltProbe,
 }
 
 impl HostProblem {
@@ -290,6 +292,7 @@ impl HostProblem {
             Self::GuardBundle => "guard_bundle",
             Self::BwrapMissing => "bwrap_missing",
             Self::BwrapProbe => "bwrap_probe",
+            Self::SeatbeltProbe => "seatbelt_probe",
         }
     }
 }
@@ -306,11 +309,21 @@ pub fn check_host(ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem
     crate::bwrap::probe_owned(&bwrap, ledger).map_err(|_| HostProblem::BwrapProbe)
 }
 
-/// [`check_host`] where bubblewrap does not exist: the boundary cannot be built.
+/// [`check_host`] on macOS, for the Claude Agent SDK child's Seatbelt boundary (ADR 0053 D3):
+/// the Seatbelt probe its launch makes, which is started through the same owned launcher.
+///
+/// # Errors
+/// The first [`HostProblem`] found.
+#[cfg(target_os = "macos")]
+pub fn check_host(ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem> {
+    crate::seatbelt::AgentSdkSandbox::check_host(ledger).map_err(|_| HostProblem::SeatbeltProbe)
+}
+
+/// [`check_host`] where neither boundary exists: the boundary cannot be built.
 ///
 /// # Errors
 /// Always [`HostProblem::BwrapMissing`].
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn check_host(_ledger: Option<&crate::SpawnLedger>) -> Result<(), HostProblem> {
     Err(HostProblem::BwrapMissing)
 }

@@ -91,15 +91,42 @@ pub const TEE_IN: &str = ".pipe-in.bin";
 pub const TEE_ENTRY: &str = r#"
 import { spawn } from "node:child_process";
 import { openSync, writeSync, unlinkSync } from "node:fs";
-const out = openSync("/session/config/.pipe-out.bin", "a");
-const inn = openSync("/session/config/.pipe-in.bin", "a");
+import { join } from "node:path";
+// The run's config directory and store are what the `start` or `login` frame names: the mount
+// points on Linux, real paths on macOS. Both directions are held until that frame has passed.
+let out = null, inn = null, authDir = null;
+const held = { out: [], inn: [] };
+let seen = Buffer.alloc(0);
+const learn = (chunk) => {
+  seen = Buffer.concat([seen, chunk]);
+  while (out === null && seen.length >= 4 && seen.length >= 4 + seen.readUInt32BE(0)) {
+    const length = seen.readUInt32BE(0);
+    const frame = JSON.parse(seen.subarray(4, 4 + length).toString("utf8"));
+    seen = seen.subarray(4 + length);
+    if (frame.type !== "start" && frame.type !== "login") continue;
+    authDir = frame.auth?.dir ?? null;
+    out = openSync(join(frame.config_dir, ".pipe-out.bin"), "a");
+    inn = openSync(join(frame.config_dir, ".pipe-in.bin"), "a");
+    for (const part of held.out) writeSync(out, part);
+    for (const part of held.inn) writeSync(inn, part);
+  }
+};
+const keep = (which, chunk) => {
+  const fd = which === "out" ? out : inn;
+  if (fd === null) held[which].push(chunk);
+  else writeSync(fd, chunk);
+};
 const child = spawn(process.execPath, [REAL_ENTRY], { stdio: ["pipe", "pipe", "inherit"] });
 child.stdout.on("data", (chunk) => {
   DROP_AT_READY
-  writeSync(out, chunk);
+  keep("out", chunk);
   process.stdout.write(chunk);
 });
-process.stdin.on("data", (chunk) => { writeSync(inn, chunk); child.stdin.write(chunk); });
+process.stdin.on("data", (chunk) => {
+  if (out === null) learn(chunk);
+  keep("inn", chunk);
+  child.stdin.write(chunk);
+});
 process.stdin.on("end", () => child.stdin.end());
 child.on("close", (code) => process.exit(code ?? 1));
 "#;
@@ -145,7 +172,7 @@ pub fn stand_in_bundle(dir: &Path, entry: Entry<'_>, cli: Cli<'_>) -> BridgeBund
             .replace("REAL_ENTRY", &json!(real_entry).to_string())
             .replace(
                 "DROP_AT_READY",
-                "if (chunk.includes('\"type\":\"ready\"')) { try { unlinkSync(\"/session/auth/.credentials.json\"); } catch {} }",
+                "if (chunk.includes('\"type\":\"ready\"')) { try { if (authDir !== null) unlinkSync(join(authDir, \".credentials.json\")); } catch {} }",
             ),
         Entry::NoisyAndGone(marker) => format!(
             "process.stderr.write({} + \"\\n\", () => setTimeout(() => process.exit(0), 700));\n",
@@ -155,6 +182,13 @@ pub fn stand_in_bundle(dir: &Path, entry: Entry<'_>, cli: Cli<'_>) -> BridgeBund
     let entry_path = dir.join("entry.mjs");
     std::fs::write(&entry_path, entry_source).unwrap();
 
+    // On macOS the product profile lets the bridge execute only the bundle's CLI (ADR 0053 D4),
+    // so a wrapper there could not start the real, native CLI: the bundle keeps the real one.
+    let wraps = !cfg!(target_os = "macos");
+    assert!(
+        wraps || matches!(cli, Cli::PassThrough),
+        "a stand-in CLI cannot run under the macOS exec allowlist"
+    );
     let before_cli = match cli {
         Cli::PassThrough => String::new(),
         Cli::ReplaceCredential => r#"
@@ -170,23 +204,32 @@ renameSync(tmp, file);
     };
     let wrapper = format!(
         "#!{node}\nconst {{ spawn }} = require(\"node:child_process\");\n\
-         require(\"node:fs\").appendFileSync(\"/session/config/.cli-starts\", process.pid + \"\\n\");\n{before_cli}\
+         require(\"node:fs\").appendFileSync(process.env.CLAUDE_CONFIG_DIR + \"/.cli-starts\", process.pid + \"\\n\");\n{before_cli}\
          const child = spawn({}, process.argv.slice(2), {{ stdio: \"inherit\" }});\n\
          child.on(\"exit\", (code, signal) => process.exit(code ?? (signal ? 137 : 1)));\n",
         json!(real_cli)
     );
-    let cli_path = dir.join("claude");
-    std::fs::write(&cli_path, wrapper).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     manifest["entry"] = json!(entry_path);
-    manifest["cli"] = json!(cli_path);
-    manifest["cli_sha256"] = json!(
-        Sha256::digest(std::fs::read(&cli_path).unwrap())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    if wraps {
+        let cli_path = dir.join("claude");
+        std::fs::write(&cli_path, wrapper).unwrap();
+        std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        manifest["cli"] = json!(cli_path);
+        manifest["cli_sha256"] = json!(
+            Sha256::digest(std::fs::read(&cli_path).unwrap())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+    } else {
+        let cli_path = dir.join("claude");
+        let shared = shared_cli_copy(
+            Path::new(&real_cli),
+            manifest["cli_sha256"].as_str().unwrap(),
+        );
+        std::fs::hard_link(&shared, &cli_path).unwrap();
+        manifest["cli"] = json!(cli_path);
+    }
     crate::mock::copy_standin(&mut manifest, dir);
     let ro = manifest["ro_paths"].as_array_mut().unwrap();
     ro.push(json!(dir));
@@ -195,6 +238,21 @@ renameSync(tmp, file);
     }
     std::fs::write(dir.join("bundle.json"), manifest.to_string()).unwrap();
     BridgeBundle::open(dir).expect("the stand-in bundle")
+}
+
+/// One copy of the native CLI per digest in the temporary directory, shared by the test processes
+/// (each of which makes its own stand-in bundle): a bundle must hold its CLI, and the CLI is too
+/// large to copy for every test. A copy is published whole, by rename, so a reader never sees
+/// part of one.
+fn shared_cli_copy(real: &Path, digest: &str) -> PathBuf {
+    let shared = std::env::temp_dir().join(format!("evorch-test-cli-{digest}"));
+    if !shared.exists() {
+        let partial = std::env::temp_dir().join(format!("{}.{}", unique("cli"), digest));
+        std::fs::copy(real, &partial).unwrap();
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::rename(&partial, &shared).unwrap();
+    }
+    shared
 }
 
 /// The process IDs (in the sandbox's namespace) of the Claude Code launches this run's stand-in
@@ -207,6 +265,7 @@ pub fn cli_starts(config: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 /// A `bwrap` that swaps the credential store for `decoy` at the moment the launch asks the
 /// sandbox to mount it (an argument that names `/session/auth`), and otherwise is the real one.
 /// Whatever was checked before is then not what is mounted.
@@ -227,6 +286,7 @@ pub fn swapping_bwrap(dir: &Path, store: &Path, decoy: &Path) -> PathBuf {
     script
 }
 
+#[cfg(target_os = "linux")]
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")
         .into_iter()
@@ -235,6 +295,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+#[cfg(target_os = "linux")]
 fn real_bwrap() -> PathBuf {
     on_path("bwrap").unwrap_or_else(|| {
         PathBuf::from("/nix/store/lqndphylsxqwbwm804n473pb4sqb98sh-bubblewrap-0.11.2/bin/bwrap")
@@ -256,12 +317,14 @@ fn real_bwrap() -> PathBuf {
 /// runs bwrap. So when `report` is readable the helper has called `setsid()`, has `hold` open
 /// for reading, and is a direct child of the wrapper (which becomes bwrap by `exec`, and is the
 /// root of the tree the host takes). Nothing is waited for by time.
+#[cfg(target_os = "linux")]
 pub struct Lingering {
     holder: std::fs::File,
     report: PathBuf,
     bwrap: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 /// The helper of a [`Lingering`] as it recorded itself.
 #[derive(Debug, Clone, Copy)]
 pub struct Helper {
@@ -274,6 +337,7 @@ pub struct Helper {
     pub start: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl Lingering {
     /// `aux` is a private directory of the test, apart from the run's; `check_config` is the host
     /// path of the config directory of the check (`<run>/session/v/config`), the source of the

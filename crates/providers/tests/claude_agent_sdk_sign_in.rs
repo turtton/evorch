@@ -6,7 +6,7 @@
 //! Like the SDK E2E these need the pinned bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail,
 //! never skip, without it. They run under nextest (a process each).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/diag.rs"]
 mod diag;
@@ -63,7 +63,7 @@ async fn rig() -> Rig {
     let mock = Mock::start().await;
     let root = tempfile::Builder::new()
         .prefix("sg")
-        .tempdir_in("/tmp")
+        .tempdir_in(crate::mock::SHORT_TMP)
         .unwrap();
     let profile = Profile::create(root.path(), "max", false);
     let ca = root.path().join("ca.pem");
@@ -400,7 +400,7 @@ async fn another_account_never_replaces_the_stored_credential() {
     let rig = rig().await;
     let managed_root = tempfile::Builder::new()
         .prefix("mp")
-        .tempdir_in("/tmp")
+        .tempdir_in(crate::mock::SHORT_TMP)
         .unwrap();
     let managed = ManagedProfile::locate(managed_root.path(), "claude-personal");
     let mut first = SignInAttempt::begin(rig.config.clone()).await.unwrap();

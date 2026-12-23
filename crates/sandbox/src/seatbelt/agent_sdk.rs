@@ -49,6 +49,15 @@ impl AgentSdkSandbox {
         Ok(Self { profile, arg_max })
     }
 
+    /// The host side of [`detect`](Self::detect) alone, for a check that starts no launch: the
+    /// `sandbox-exec` probe, registered in `ledger`.
+    ///
+    /// # Errors
+    /// Seatbelt is unusable.
+    pub fn check_host(ledger: Option<&SpawnLedger>) -> Result<(), SandboxError> {
+        probe(ledger)
+    }
+
     /// A guard-ownable command that runs `program` with `args` in `cwd` under the profile. Its
     /// whole environment is `env`; nothing is inherited.
     ///
