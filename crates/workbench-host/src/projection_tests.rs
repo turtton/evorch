@@ -4470,3 +4470,164 @@ mod system_stats;
 
 #[path = "projection/refresh_sequence_tests.rs"]
 mod refresh_sequence;
+
+/// Blocks the next model refresh after its storage read, so the model task awaits
+/// its job. The returned receiver fires once the refresh is blocked; sending on
+/// the sender (or dropping it) lets the refresh finish.
+fn hold_next_refresh(
+    p: &Projection,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+    p.state.lock().unwrap().refresh_hook = Some(Arc::new(move || {
+        if let Some(entered) = entered_tx.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+    }));
+    (entered_rx, release_tx)
+}
+
+fn reminder_event(thread: &str, revision: u64) -> Event {
+    Event::new(EventKind::ReminderChanged {
+        thread_id: thread.into(),
+        reminder_id: format!("reminder-{revision}"),
+        revision,
+    })
+}
+
+/// The revisions of the reminder notices the projection has published, in order.
+fn replayed_reminders(p: &Projection) -> Vec<u64> {
+    p.state
+        .lock()
+        .unwrap()
+        .replay
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            UiEvent::Conversation(ConversationEvent::ReminderChanged { revision, .. }) => {
+                Some(revision.0)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Measurement, not a regression test: what a refresh that is blocked on its job
+/// costs the event bus at its production capacity. Run it with
+/// `cargo test --release -p workbench-host --lib -- --ignored --exact
+/// projection::tests::measure_bus_lag_under_blocked_refresh --nocapture`.
+/// The numbers are printed; nothing about time is asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn measure_bus_lag_under_blocked_refresh() {
+    const CYCLES: usize = 5;
+    const BURST: usize = 12_000;
+    const BUS_CAPACITY: usize = 4096;
+    const RUNS: [&str; 4] = ["lane-run-0", "lane-run-1", "lane-run-2", "lane-run-3"];
+    log_capture::install();
+    let bus = Arc::new(EventBus::new(BUS_CAPACITY));
+    let executor = Arc::new(tools::ToolExecutor::new(bus.clone()));
+    let (dir, store, runtime) = stored_with_executor(&bus, executor);
+    seed_run_models(
+        &store,
+        dir.path(),
+        [
+            ("lane-0", RUNS[0]),
+            ("lane-1", RUNS[1]),
+            ("lane-2", RUNS[2]),
+            ("lane-3", RUNS[3]),
+        ],
+    );
+    let p = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let mut drained = p.model_event_batches.subscribe();
+    let first_epoch = p.instance_epoch().get();
+    let (mut lagged_epochs, mut dropped_total, mut previews_seen) = (0, 0, 0);
+    println!("cycles={CYCLES} burst={BURST} bus_capacity={BUS_CAPACITY}");
+    for cycle in 0..CYCLES {
+        let epoch_before = p.instance_epoch().get();
+        let (entered, release) = hold_next_refresh(&p);
+        bus.emit(wakeup(cycle));
+        entered.await.unwrap();
+        for run in RUNS {
+            bus.emit(Event::new(model_boundary(run)));
+        }
+        // A different body in every cycle, so a preview of an earlier cycle (or the
+        // notice that clears one) cannot pass for this cycle's.
+        let body = char::from(b'a' + cycle as u8).to_string().repeat(40);
+        // Emitted from a plain thread: a task that wakes the model task from a worker
+        // leaves it in that worker's LIFO slot, which no other worker steals, so it
+        // would not run until the producer yields. Real producers are not that tight.
+        let producer = tokio::task::spawn_blocking({
+            let (bus, body) = (bus.clone(), body.clone());
+            move || {
+                for n in 0..BURST {
+                    let event = match n % 100 {
+                        0..=93 => Event::new(body_delta(RUNS[n % 4], &body)),
+                        94 | 95 => {
+                            activity_start(&format!("c{cycle}-{n}"), "shell", serde_json::json!({}))
+                        }
+                        96 | 97 => activity_done(&format!("c{cycle}-{}", n - 2), 1500, false),
+                        _ => shell_output_event(n as u64, &"x".repeat(512), "running"),
+                    };
+                    bus.emit(event);
+                    // Spreads the load; it is not a synchronization point.
+                    if n % 1000 == 999 {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        producer.await.unwrap();
+        release.send(()).unwrap();
+        let sentinel = cycle as u64 + 1;
+        bus.emit(reminder_event("lane-0", sentinel));
+        // The last event is processed once its notice is published.
+        loop {
+            drained.borrow_and_update();
+            if replayed_reminders(&p).contains(&sentinel) {
+                break;
+            }
+            drained.changed().await.unwrap();
+        }
+        p.flush_composing(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600 * (cycle as u64 + 1)),
+        );
+        let previewed = composing_replay(&p)
+            .iter()
+            .any(|(_, text)| text.as_deref().is_some_and(|text| text.contains(&body)));
+        let mut reasons = Vec::new();
+        let mut dropped = 0;
+        for epoch in epoch_before..p.instance_epoch().get() {
+            for line in log_capture::epoch_changes(epoch) {
+                reasons.push(line.text("reason").to_owned());
+                dropped += line.number("dropped");
+            }
+        }
+        lagged_epochs += reasons.iter().filter(|r| *r == "BusLagged").count();
+        dropped_total += dropped;
+        previews_seen += usize::from(previewed);
+        println!(
+            "cycle={cycle} epoch_changes={} reasons={reasons:?} dropped={dropped} sentinel=processed preview_of_this_cycle={}",
+            reasons.len(),
+            if previewed { "yes" } else { "no" },
+        );
+    }
+    println!(
+        "total: epoch_diff={} bus_lagged_epoch_changes={lagged_epochs} sum_dropped={dropped_total} cycles_with_preview={previews_seen}/{CYCLES}",
+        p.instance_epoch().get() - first_epoch,
+    );
+}
