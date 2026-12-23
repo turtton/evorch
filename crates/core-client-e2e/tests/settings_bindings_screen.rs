@@ -275,7 +275,7 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     until(&mut window, |w| shows(w, "Route planner")).await;
 
     // A rename carries the explicit reference of the explorer with it, in one write, and keeps
-    // the rest of the file; saving is not applying.
+    // the rest of the file; saving applies the saved settings.
     click(&mut window, "Route fast");
     click(&mut window, "Rename route fast");
     window
@@ -304,8 +304,8 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
         "the explorer's reference followed the rename: {renamed}"
     );
     assert!(
-        shows(&window, "Saved settings are not applied"),
-        "saving a route does not apply it"
+        shows(&window, "Saved settings are applied."),
+        "saving a route applies it"
     );
     assert!(shows(&window, "Route quick"));
 
