@@ -424,6 +424,8 @@ async fn evaluation_host_reload_uses_strict_saved_configuration() {
     let dir = test_socket_dir::SplitDir::new();
     write_config(dir.path());
     let mut boot = BootstrappedHost::open(options(&dir)).await.unwrap();
+    // `Areas::new` shares the settings writer with the Evaluator's apply (#1750).
+    assert!(boot.evaluator.config_writer().is_some());
     boot.evaluator.reload_config().unwrap();
     std::fs::write(dir.path().join("config.toml"), "[invalid").unwrap();
     assert!(boot.evaluator.reload_config().is_err());

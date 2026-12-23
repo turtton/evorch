@@ -516,8 +516,8 @@ async fn a_file_that_does_not_load_has_no_view_to_edit() {
 }
 
 // Given: two routes / When: one is edited, another added, and a clashing add is tried
-// Then: only the edited route changes, the comment and the cooldown are kept, nothing is
-// applied, and a name that is taken is refused with the file untouched
+// Then: only the edited route changes, the comment and the cooldown are kept, the save is
+// applied by itself, and a name that is taken is refused with the file untouched
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_is_edited_and_added_without_touching_the_rest() {
     let mut f = Fixture::new(TWO_ROUTES);
@@ -537,8 +537,10 @@ async fn a_route_is_edited_and_added_without_touching_the_rest() {
     assert_eq!(config.routing.routes["slow"][0].model.as_deref(), Some("n"));
     assert_eq!(config.routing.cooldown.quota_secs, 7);
     assert!(f.file().contains("# the person's note"));
-    assert_eq!(f.snapshot().applied_revision, applied);
-    assert!(f.snapshot().pending_apply());
+    // The save applied itself: the revision it wrote is the applied one.
+    assert_eq!(f.snapshot().applied_revision, Some(f.snapshot().revision));
+    assert_ne!(f.snapshot().applied_revision, applied);
+    assert!(!f.snapshot().pending_apply());
 
     let (state, message) = f
         .save_route(

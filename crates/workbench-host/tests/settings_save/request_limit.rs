@@ -50,7 +50,7 @@ fn limit_of(f: &Fixture, name: &str) -> Option<u32> {
 // Given: an OpenAI API profile, a type the provider form does not write back
 // When: its limit is set, set to the same value, changed and removed
 // Then: only the key is written (comments and other keys stay), the same value writes nothing,
-//       a change waits for a reload and an unchanged save does not
+//       a change applies itself with a reload and an unchanged save does not
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limit_of_a_provider_the_form_cannot_write_is_set_and_removed_on_its_own() {
     let mut f = Fixture::new(OPENAI);
@@ -78,15 +78,21 @@ async fn the_limit_of_a_provider_the_form_cannot_write_is_set_and_removed_on_its
     assert_eq!(limit_of(&f, "api"), Some(4));
     assert_eq!(limit_of(&f, "local"), None);
     assert!(
-        f.snapshot().pending_apply(),
-        "the runs use the new limit after a reload"
+        !f.snapshot().pending_apply(),
+        "the save applied the new limit"
     );
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 2);
 
     let written = f.file();
     let revision = f.snapshot().revision;
     assert_eq!(
         set_limit(&mut f, "same", "api", Some(4)).await,
         OperationState::Ready
+    );
+    assert_eq!(
+        f.reload.calls.load(Ordering::SeqCst),
+        2,
+        "an unchanged value reloads nothing"
     );
     assert_eq!(f.file(), written, "the same value writes nothing");
     assert_eq!(f.snapshot().revision, revision);

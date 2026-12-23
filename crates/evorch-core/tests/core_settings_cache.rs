@@ -1010,13 +1010,11 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         .await,
         OperationState::Ready
     );
-    // Saved, not applied: the running core still holds what it applied before the saves.
+    // Saved and applied by the saves themselves: the running core holds what the last one wrote.
     let after = snapshot(&core);
-    assert_eq!(after.applied_revision, applied);
-    assert!(
-        after.pending_apply(),
-        "the saves wait for an explicit reload"
-    );
+    assert_ne!(after.applied_revision, applied);
+    assert_eq!(after.applied_revision, Some(after.revision.clone()));
+    assert!(!after.pending_apply(), "the saves apply themselves");
 
     mock.enqueue([answer("after-saves")]);
     core.runtime
