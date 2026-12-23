@@ -6,7 +6,7 @@
 //! two a row shows is decided when it is drawn ([`EvaluationFeature::row_view`]).
 use chrono::{DateTime, Utc};
 
-use super::layout::LIST_WIDTH;
+use super::layout::{LIST_WIDTH, RAIL_WIDTH};
 use super::{EvaluationFeature, Go};
 use crate::core_client::features::diagnostics::read::{Phase, phase_label};
 use crate::core_client::features::layout::{
@@ -14,10 +14,13 @@ use crate::core_client::features::layout::{
 };
 use crate::format;
 use crate::panes::evaluation_widgets::{
-    GroupProgress, GroupRow, GroupRowBody, group_row, problem_line, problem_word,
+    GroupProgress, GroupRow, GroupRowBody, group_phase_label, group_row, group_tone, problem_line,
+    problem_word,
 };
+use crate::theme::icons;
 use crate::theme::text::muted;
-use crate::theme::widgets::empty_state;
+use crate::theme::tokens::{SP_1, SP_2, palette};
+use crate::theme::widgets::{accessible, empty_state, icon_button};
 use workbench_protocol::{
     ids::EvaluationGroupId,
     management::ArtifactPresence,
@@ -283,6 +286,113 @@ impl EvaluationFeature {
         ui.separator();
         self.group_list(ui, true)
     }
+
+    /// The groups shrunk to a rail: the button that opens them over the page, and a dot of the
+    /// color of each group's row, made from the same [`Self::row_view`]. Returns the group
+    /// whose dot was pressed.
+    pub(super) fn rail_column(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+        ui.set_width(RAIL_WIDTH);
+        let (icon, name) = if self.rail_open {
+            (icons::CARET_DOUBLE_LEFT, "Hide groups")
+        } else {
+            (icons::CARET_DOUBLE_RIGHT, "Show groups")
+        };
+        if icon_button(ui, icon, name).clicked() {
+            self.rail_open = !self.rail_open;
+        }
+        ui.separator();
+        let mut open = None;
+        egui::ScrollArea::vertical()
+            .id_salt("evaluation-rail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for group in &self.groups {
+                    let view = self.row_view(group);
+                    let selected = self.selected.as_ref() == Some(&group.group);
+                    if group_dot(ui, group.group.as_str(), &view, selected).clicked() {
+                        open = Some(group.group.clone());
+                    }
+                }
+            });
+        open.map(Go::Group)
+    }
+
+    /// The rows of the groups laid over the page, from the rail's button: one pressed, a press
+    /// outside them and the button again close them. Returns the group pressed.
+    pub(super) fn groups_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        rail: egui::Rect,
+        height: f32,
+    ) -> Option<Go> {
+        let at = egui::pos2(rail.max.x + SP_2, rail.min.y);
+        let area = egui::Area::new(egui::Id::unique("evaluation-groups-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        ui.set_max_height(height);
+                        self.list_column(ui)
+                    })
+                    .inner
+            });
+        let go = area.inner;
+        let pressed_outside = ui.ctx().input(|input| {
+            input.pointer.any_pressed()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !area.response.rect.contains(pos) && !rail.contains(pos))
+        });
+        if go.is_some() || pressed_outside {
+            self.rail_open = false;
+        }
+        go
+    }
+}
+
+/// The side of the dot a group is shown by in the rail.
+const DOT_SIDE: f32 = 24.0;
+
+/// A group as a dot in the rail: the color its row's mark has, ringed when the group is open. It
+/// is named "Open id: phase"; a group whose record is missing is not one that can be pressed.
+fn group_dot(ui: &mut egui::Ui, id: &str, view: &RowView<'_>, selected: bool) -> egui::Response {
+    let palette = palette();
+    let (tone, word) = match (view.presence, view.phase) {
+        (ArtifactPresence::Present, Some(phase)) => (group_tone(phase), group_phase_label(phase)),
+        (ArtifactPresence::Missing, _) => (palette.TEXT_MUTED, "record missing"),
+        _ => (palette.WARNING_FG, "artifact problem"),
+    };
+    let clickable = view.presence != ArtifactPresence::Missing;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(RAIL_WIDTH - 2.0 * SP_1, DOT_SIDE),
+        if clickable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    accessible(&response, &format!("Open {id}: {word}"));
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, egui::CornerRadius::same(4), palette.ACTIVE_ROW);
+    } else if clickable && response.hovered() {
+        painter.rect_filled(rect, egui::CornerRadius::same(4), palette.HOVER_ROW);
+    }
+    painter.circle_filled(rect.center(), 5.0, tone);
+    if selected {
+        painter.circle_stroke(rect.center(), 8.0, egui::Stroke::new(1.5, palette.ACCENT));
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(2.0, palette.ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(format!("{id}: {word}"))
 }
 
 #[cfg(test)]

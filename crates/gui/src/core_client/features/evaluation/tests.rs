@@ -332,7 +332,7 @@ fn a_present_report_shows_its_cut_text() {
             }),
         )))),
     );
-    screen.get_by_label("Report");
+    screen.get_by_label("Trials 2");
     screen.get_by_label_contains("the candidate won");
     screen.get_by_label("Showing the start of report.md (28 of 9000 bytes).");
 }
@@ -457,7 +457,7 @@ fn an_unverified_group_says_what_unverified_means_and_its_candidate_folds() {
     // A member's page, then the group's link in the breadcrumb, back to the threads.
     screen.get_by_label("thread-1: Finished").click();
     asked(&mut screen);
-    screen.get_by_label("Report");
+    screen.get_by_label("Trials 2");
     // The breadcrumb and the heading both name the thread.
     assert_eq!(screen.query_all_by_label("thread-1").count(), 2);
     screen.get_by_label("g-ok").click();
@@ -534,7 +534,7 @@ fn refresh_on_a_report_page_re_reads_the_group_and_the_report_and_stays() {
         .expect("the report is re-read");
     assert_eq!(report_again.1.member.as_str(), "member-a");
     // While both are in flight the page stays the member's, never the threads list.
-    screen.get_by_label("Report");
+    screen.get_by_label("Trials");
     assert!(screen.query_by_label("Threads").is_none());
 
     answer(

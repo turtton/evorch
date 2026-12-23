@@ -7,9 +7,11 @@
 //! path.
 //!
 //! Where the tab is wide enough ([`layout::NARROW_BELOW`]) the groups are a column of their own
-//! and the opened group or thread is beside it. Narrower, the screen pages as the legacy
-//! Evaluations panel does: the groups, then one group's threads, then one thread's report, with
-//! a link back.
+//! and the opened group or thread is beside it. A thread's page has two tabs, its Report and its
+//! Trials; a trial opened from the cards takes a panel at the right of the page, or the whole
+//! width, and the groups shrink to a rail of dots when the room is short ([`layout::arrange`]).
+//! Narrower, the screen pages as the legacy Evaluations panel does: the groups, then one group's
+//! threads, then one thread's page, then one trial, with a link back.
 //!
 //! Apart from that screen, [`related`] reads the evaluations that name the selected thread,
 //! for the band of the Subagents tab, with a state of its own.
@@ -29,9 +31,11 @@ use crate::panes::evaluation_widgets::{
 use crate::panes::markdown_render::render_markdown;
 use crate::theme::text::{h3, h4, muted};
 use crate::theme::tokens::{SP_2, palette};
-use layout::{Arrangement, LIST_WIDTH, arrange};
+use egui::{FocusDirection, Key, Modifiers};
+use layout::{Arrangement, Content, LIST_WIDTH, ListColumn, NARROW_BELOW, RAIL_WIDTH, arrange};
 use list::DetailFacts;
 use related::Related;
+use trials::Chrome;
 use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
@@ -109,8 +113,21 @@ pub struct EvaluationFeature {
     trials: trials::Trials,
     /// The run a notice badge was pressed for; the shell opens it.
     open_run: Option<(RunPane, Option<ProjectId>)>,
-    /// The thread's page is to bring its Report into view once: "Open the report" was pressed.
-    report_scroll: bool,
+    /// Which of the thread page's two tabs is in front. Not kept anywhere.
+    member_tab: MemberTab,
+    /// The groups, shrunk to a rail beside an opened trial, are open over the page.
+    rail_open: bool,
+    /// Whether a text field had the keyboard when the last drawing ended. Escape takes the
+    /// focus from a field before the drawing begins, so that is the only place to learn it.
+    text_focus_seen: bool,
+}
+
+/// The two tabs of a thread's page: its report, and its trials as cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MemberTab {
+    #[default]
+    Report,
+    Trials,
 }
 
 #[cfg(test)]
@@ -166,7 +183,9 @@ impl Default for EvaluationFeature {
             related: Related::default(),
             trials: trials::Trials::default(),
             open_run: None,
-            report_scroll: false,
+            member_tab: MemberTab::Report,
+            rail_open: false,
+            text_focus_seen: false,
         }
     }
 }
@@ -218,9 +237,13 @@ enum Go {
     GroupOnly,
     /// From a trial's summary to the Report of its thread's page.
     Report,
+    /// A tab of the thread's page was pressed.
+    Tab(MemberTab),
     /// Back from a trial's screen to its thread's page.
     MemberOnly,
     Trial(EvaluationTrialRef),
+    /// The opened trial over the whole width (true), or back in its panel (false).
+    Full(bool),
 }
 
 impl EvaluationFeature {
@@ -451,9 +474,18 @@ impl Feature for EvaluationFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let go = match arrange(ui.available_width()) {
+        let narrow = ui.available_width() < NARROW_BELOW;
+        if narrow {
+            self.rail_open = false;
+        }
+        self.keys(ui, narrow);
+        let go = match arrange(
+            ui.available_width(),
+            self.trials.open.is_some(),
+            self.trials.full,
+        ) {
             Arrangement::Stacked => self.stacked(ui, ctx.cache()),
-            Arrangement::Split => self.split(ui, ctx.cache()),
+            Arrangement::Split { list, content } => self.split(ui, ctx.cache(), list, content),
         };
         if let Some(go) = go {
             self.go(go);
@@ -526,6 +558,7 @@ impl Feature for EvaluationFeature {
             self.ask_report(ctx, request);
         }
         self.drive_trials(ctx);
+        self.text_focus_seen = ui.ctx().text_edit_focused();
     }
 }
 
@@ -545,11 +578,55 @@ impl EvaluationFeature {
             Go::GroupOnly => self.show(self.selected.clone(), None),
             Go::Member(member) => self.show(self.selected.clone(), Some(member)),
             Go::MemberOnly => self.close_trial(),
-            Go::Report => {
-                self.close_trial();
-                self.report_scroll = true;
-            }
+            Go::Report => self.show_tab(MemberTab::Report),
+            Go::Tab(tab) => self.show_tab(tab),
             Go::Trial(trial) => self.open_trial(trial),
+            Go::Full(full) => self.trials.full = full,
+        }
+    }
+
+    /// Brings a tab of the thread's page to the front. The Report has no trial beside it, so
+    /// the opened trial is closed.
+    fn show_tab(&mut self, tab: MemberTab) {
+        self.member_tab = tab;
+        if tab == MemberTab::Report {
+            self.close_trial();
+        }
+    }
+
+    /// What the keyboard does while the pointer is on this tab and no text field has it, now or
+    /// had it when the last drawing ended: Escape ends the innermost of the groups laid over the
+    /// page, the whole-width trial and the trial; the arrows move to the trial before or after
+    /// the open one, and the focus of no widget moves with them. A key is used up only when it
+    /// does something.
+    fn keys(&mut self, ui: &egui::Ui, narrow: bool) {
+        let ctx = ui.ctx();
+        let body = ui.max_rect().intersect(ui.clip_rect());
+        let over = ctx
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| body.contains(pos));
+        if !over || ctx.text_edit_focused() || self.text_focus_seen {
+            return;
+        }
+        if (self.rail_open || self.trials.open.is_some())
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if self.rail_open {
+                self.rail_open = false;
+            } else if self.trials.full && !narrow {
+                self.trials.full = false;
+            } else {
+                self.close_trial();
+            }
+        }
+        if self.trials.open.is_none() {
+            return;
+        }
+        for (key, step) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
+                ctx.memory_mut(|memory| memory.move_focus(FocusDirection::None));
+                self.step_trial(step);
+            }
         }
     }
 
@@ -608,13 +685,13 @@ impl EvaluationFeature {
     }
 
     fn forget_member(&mut self) {
-        self.member = None;
         self.report = None;
         self.report_read.forget();
         self.report_request = None;
         self.report_due = false;
         self.trials.reset();
         self.drop_open_trial();
+        self.member_tab = MemberTab::Report;
     }
 
     /// The member as the screen last read it: its trial list is the newer read, its group's
@@ -721,26 +798,57 @@ impl EvaluationFeature {
         } else if self.member.is_none() {
             self.group_page(ui, cache)
         } else {
-            self.member_page(ui)
+            self.member_page(ui, true)
         };
         go.or(page)
     }
 
-    /// The groups in a column of their own, and the open group or thread beside it. Each column
-    /// has the height the tab has and scrolls inside it.
-    fn split(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
+    /// The groups in a column of their own, and what is opened beside it: the open group or
+    /// thread, with an opened trial in a panel at its right, or the trial over the whole width.
+    /// Each column has the height the tab has and scrolls inside it.
+    fn split(
+        &mut self,
+        ui: &mut egui::Ui,
+        cache: &Cache,
+        list: ListColumn,
+        content: Content,
+    ) -> Option<Go> {
         let full = ui.available_rect_before_wrap();
         let height = if full.height().is_finite() {
             full.height()
         } else {
             LIST_MAX_HEIGHT
         };
-        let list_rect = egui::Rect::from_min_size(full.min, egui::vec2(LIST_WIDTH, height));
+        let list_width = match list {
+            ListColumn::Full => LIST_WIDTH,
+            ListColumn::Rail => RAIL_WIDTH,
+        };
+        let list_rect = egui::Rect::from_min_size(full.min, egui::vec2(list_width, height));
         let rule_x = list_rect.max.x + SP_2;
-        let content_rect = egui::Rect::from_min_max(
-            egui::pos2(rule_x + SP_2, full.min.y),
-            egui::pos2(full.max.x, full.min.y + height),
-        );
+        let content_left = rule_x + SP_2;
+        let bottom = full.min.y + height;
+        let (page_rect, panel_rect) = match content {
+            Content::Page | Content::FullView => (
+                egui::Rect::from_min_max(
+                    egui::pos2(content_left, full.min.y),
+                    egui::pos2(full.max.x, bottom),
+                ),
+                None,
+            ),
+            Content::Panel { width } => {
+                let panel_left = full.max.x - width;
+                (
+                    egui::Rect::from_min_max(
+                        egui::pos2(content_left, full.min.y),
+                        egui::pos2(panel_left - 2.0 * SP_2, bottom),
+                    ),
+                    Some(egui::Rect::from_min_max(
+                        egui::pos2(panel_left, full.min.y),
+                        egui::pos2(full.max.x, bottom),
+                    )),
+                )
+            }
+        };
         let column = |id: &'static str, rect: egui::Rect| {
             egui::UiBuilder::new()
                 .id_salt(id)
@@ -748,16 +856,37 @@ impl EvaluationFeature {
                 .layout(egui::Layout::top_down(egui::Align::Min))
         };
         let mut list_ui = ui.new_child(column("evaluation-list-column", list_rect));
-        let from_list = self.list_column(&mut list_ui);
-        let mut content_ui = ui.new_child(column("evaluation-content-column", content_rect));
-        let from_content = self.content_column(&mut content_ui, cache);
-        ui.painter().vline(
-            rule_x,
-            full.min.y..=full.min.y + height,
-            egui::Stroke::new(1.0, palette().BORDER),
-        );
-        ui.advance_cursor_after_rect(list_ui.min_rect().union(content_ui.min_rect()));
-        from_list.or(from_content)
+        let from_list = match list {
+            ListColumn::Full => {
+                self.rail_open = false;
+                self.list_column(&mut list_ui)
+            }
+            ListColumn::Rail => self.rail_column(&mut list_ui),
+        };
+        let mut content_ui = ui.new_child(column("evaluation-content-column", page_rect));
+        let from_content = if content == Content::FullView {
+            self.trial_page(&mut content_ui, Chrome::Full)
+        } else {
+            self.content_column(&mut content_ui, cache)
+        };
+        let mut used = list_ui.min_rect().union(content_ui.min_rect());
+        let mut from_panel = None;
+        let stroke = egui::Stroke::new(1.0, palette().BORDER);
+        ui.painter().vline(rule_x, full.min.y..=bottom, stroke);
+        if let Some(rect) = panel_rect {
+            let mut panel_ui = ui.new_child(column("evaluation-trial-panel", rect));
+            from_panel = self.trial_page(&mut panel_ui, Chrome::Panel);
+            used = used.union(panel_ui.min_rect());
+            ui.painter()
+                .vline(rect.min.x - SP_2, full.min.y..=bottom, stroke);
+        }
+        ui.advance_cursor_after_rect(used);
+        let from_overlay = if list == ListColumn::Rail && self.rail_open {
+            self.groups_overlay(ui, list_rect, height)
+        } else {
+            None
+        };
+        from_list.or(from_content).or(from_panel).or(from_overlay)
     }
 
     /// The open group or thread beside the groups.
@@ -775,7 +904,7 @@ impl EvaluationFeature {
                 let page = if self.member.is_none() {
                     self.group_page(ui, cache)
                 } else {
-                    self.member_page(ui)
+                    self.member_page(ui, false)
                 };
                 go.or(page)
             })
@@ -929,29 +1058,75 @@ impl EvaluationFeature {
         open.map(Go::Member)
     }
 
-    /// The member's page. While its group is re-read (Refresh, a reconnect) the
-    /// summary is gone for a moment: the page keeps its place under the member id.
-    fn member_page(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+    /// The member's page: its heading, then the Report or the Trials tab. In one column (`stacked`)
+    /// an opened trial is a page of its own, in place of this one. While its group is re-read
+    /// (Refresh, a reconnect) the summary is gone for a moment: the page keeps its place under
+    /// the member id.
+    fn member_page(&mut self, ui: &mut egui::Ui, stacked: bool) -> Option<Go> {
         let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone()) else {
             return None;
         };
-        if self.trials.open.is_some() {
-            return self.trial_page(ui);
+        if stacked && self.trials.open.is_some() {
+            return self.trial_page(ui, Chrome::Stacked);
         }
-        let scroll_to_report = std::mem::take(&mut self.report_scroll);
         let view = MemberView {
             group: &group,
             member: &member,
             shown: self.shown_member(),
             report: self.report.as_ref(),
             id_prefix: "core-evaluation-report",
-            scroll_to_report,
         };
         member_head(ui, &view, self.live_member_shown());
-        let open = self.trial_columns(ui);
-        member_report(ui, &view);
-        member_replay(ui, view.shown, false);
-        open.map(Go::Trial)
+        let tab = self.member_tabs(ui, view.shown);
+        ui.separator();
+        let open = match self.member_tab {
+            MemberTab::Report => {
+                member_report(ui, &view);
+                None
+            }
+            MemberTab::Trials => {
+                let open = self.trial_list(ui);
+                member_replay(ui, view.shown, false);
+                open
+            }
+        };
+        tab.map(Go::Tab).or(open.map(Go::Trial))
+    }
+
+    /// The tabs of the member's page: Report, and Trials with how many are planned and how many
+    /// run. Returns the tab pressed.
+    fn member_tabs(
+        &self,
+        ui: &mut egui::Ui,
+        shown: Option<&EvaluationMemberSummary>,
+    ) -> Option<MemberTab> {
+        let trials = shown.map_or_else(
+            || "Trials".to_owned(),
+            |member| {
+                let counts = &member.trials;
+                let mut text = format!("Trials {}", counts.planned);
+                if counts.running > 0 {
+                    text.push_str(&format!(" · {} running", counts.running));
+                }
+                text
+            },
+        );
+        let mut pressed = None;
+        ui.horizontal(|ui| {
+            for (tab, name) in [
+                (MemberTab::Report, "Report".to_owned()),
+                (MemberTab::Trials, trials),
+            ] {
+                if ui
+                    .add(egui::Button::selectable(self.member_tab == tab, name))
+                    .clicked()
+                    && self.member_tab != tab
+                {
+                    pressed = Some(tab);
+                }
+            }
+        });
+        pressed
     }
 }
 
@@ -964,8 +1139,6 @@ pub(crate) struct MemberView<'a> {
     pub report: Option<&'a EvaluationReportText>,
     /// What starts the id of the report's text, so that two views of one report do not share it.
     pub id_prefix: &'a str,
-    /// Brings the Report heading into view when it is drawn.
-    pub scroll_to_report: bool,
 }
 
 /// A member's page: its progress, its report as it stands, and its replay. While its group
@@ -1013,13 +1186,9 @@ fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
         shown,
         report,
         id_prefix,
-        scroll_to_report,
     } = *view;
     ui.add_space(SP_2);
-    let heading = ui.label(h4("Report"));
-    if scroll_to_report {
-        heading.scroll_to_me(Some(egui::Align::TOP));
-    }
+    ui.label(h4("Report"));
     if let Some(report) = report {
         match (report.artifact.presence, &report.text) {
             (ArtifactPresence::Present, Some(text)) => {
