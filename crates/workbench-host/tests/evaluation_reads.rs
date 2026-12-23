@@ -15,9 +15,10 @@ use workbench_protocol::ids::{EvaluationGroupId, EvaluationMemberId};
 use workbench_protocol::management::ArtifactPresence;
 use workbench_protocol::namespaces::diagnostics::ReadOutcome;
 use workbench_protocol::namespaces::evaluation::{
-    EvaluationGroupDetail, EvaluationGroupPhase, EvaluationList, EvaluationProblemKind,
-    EvaluationQuery, EvaluationReply, EvaluationReportText, GetEvaluation, GetEvaluationReport,
-    ListEvaluations,
+    EvaluationGroupDetail, EvaluationGroupPhase, EvaluationList, EvaluationMemberCounts,
+    EvaluationProblemKind, EvaluationQuery, EvaluationReply, EvaluationReportText,
+    EvaluationTrialCounts, GetEvaluation, GetEvaluationReport, ListEvaluations,
+    MAX_EVALUATION_MEMBERS,
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{PageRequest, Query, QueryReply};
@@ -387,4 +388,82 @@ fn a_credential_longer_than_any_search_range_leaves_no_fragment_in_a_report() {
         assert!(!text.text.contains("sk-"), "{opening}");
         assert!(!text.text.contains("Ab1Cd2"), "{opening}");
     }
+}
+
+/// Writes a finished group of `members` members, none with a report.
+fn seed_many(w: &World, id: &str, members: usize) {
+    let root = w.dir.path().join("eval");
+    let group_dir = root.join(".groups").join(id);
+    std::fs::create_dir_all(&group_dir).unwrap();
+    std::fs::write(group_dir.join("candidate.toml"), "[agents.worker]\n").unwrap();
+    let members: Vec<_> = (0..members)
+        .map(|n| member(&root, id, &format!("member-{n:03}"), true))
+        .collect();
+    std::fs::write(
+        group_dir.join("group.json"),
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "id": id,
+            "run_id": "run-8",
+            "started_at": "2026-10-20T00:00:00.000Z",
+            "candidate": group_dir.join("candidate.toml"),
+            "members": members,
+            "finished_at": "2026-10-20T00:02:00.000Z",
+            "notice": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+// Given: a group with members and a group whose record is broken
+// When: the list is read and the good group is read in full
+// Then: the row's counts equal the counts made from the group's own members, the counts validate,
+//       and the broken group carries none
+#[test]
+fn a_listed_groups_counts_are_those_of_its_members_read_in_full() {
+    let w = evaluation_world();
+    seed(&w);
+    let groups = w.read(|| list(&w, "list")).data.unwrap().groups.items;
+    let detail = w.read(|| group(&w, "group", GOOD)).data.unwrap();
+
+    let mut members = EvaluationMemberCounts::default();
+    let mut trials = EvaluationTrialCounts::default();
+    for member in &detail.members {
+        members.add(member.phase);
+        trials.add(&member.trials);
+    }
+    let good = groups.iter().find(|g| g.group.as_str() == GOOD).unwrap();
+    assert_eq!(good.member_counts, Some(members));
+    assert_eq!(good.trial_counts, Some(trials));
+    assert_eq!(members.counted(), 3);
+    good.validate().unwrap();
+    let broken = groups.iter().find(|g| g.group.as_str() == BROKEN).unwrap();
+    assert!(broken.member_counts.is_none() && broken.trial_counts.is_none());
+    broken.validate().unwrap();
+}
+
+// Given: a group of 65 members next to a group of 3
+// When: the list is read
+// Then: the big group counts the 64 members the core lists and still says 65 in total, every row
+//       validates, and the other group is listed beside it
+#[test]
+fn a_group_beyond_the_member_bound_counts_the_listed_members_and_does_not_hide_the_others() {
+    let w = evaluation_world();
+    seed(&w);
+    const BIG: &str = "20261021-000000-big001";
+    seed_many(&w, BIG, MAX_EVALUATION_MEMBERS + 1);
+
+    let groups = w.read(|| list(&w, "list")).data.unwrap().groups.items;
+
+    let big = groups.iter().find(|g| g.group.as_str() == BIG).unwrap();
+    assert_eq!(big.members_total, Some(MAX_EVALUATION_MEMBERS as u32 + 1));
+    assert_eq!(
+        big.member_counts.unwrap().counted(),
+        MAX_EVALUATION_MEMBERS as u32
+    );
+    groups.iter().for_each(|g| g.validate().unwrap());
+    let good = groups.iter().find(|g| g.group.as_str() == GOOD).unwrap();
+    assert_eq!(good.member_counts.unwrap().counted(), 3);
+    assert!(groups.iter().any(|g| g.group.as_str() == BROKEN));
 }
