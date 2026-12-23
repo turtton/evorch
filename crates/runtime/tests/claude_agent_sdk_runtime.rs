@@ -794,7 +794,7 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
             "{reason}"
         );
         // The refusal names the Claude Code build and the levels that model does carry.
-        let carries = match (model, sdk::effort_levels(model)) {
+        let carries = match (*model, sdk::effort_levels(model)) {
             // as observed on the wire (the bridge probe), not derived from the table under test
             ("claude-sonnet-5-6", _) => "low, medium, high, xhigh, max".to_owned(),
             (_, levels) if levels.is_empty() => "none for this model".to_owned(),
