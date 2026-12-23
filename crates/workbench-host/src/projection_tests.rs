@@ -4522,6 +4522,19 @@ fn replayed_reminders(p: &Projection) -> Vec<u64> {
 /// `cargo test --release -p workbench-host --lib -- --ignored --exact
 /// projection::tests::measure_bus_lag_under_blocked_refresh --nocapture`.
 /// The numbers are printed; nothing about time is asserted.
+///
+/// The sender is paced: `MT_BATCH` events (default 100), then `MT_PAUSE_US` microseconds
+/// (default 1000) of sleep on its blocking thread, which is load pacing and not
+/// synchronization. About 50-90k events/s is far above what a real core emits, yet below
+/// what the receiver can take: unpaced (millions of events/s) the receiver lags even with
+/// no refresh held, so such a burst would measure receive throughput, not the stall.
+///
+/// `MT_STALL=0` is the control: the same burst with no refresh held. It needs
+/// `MT_DELTAS_ONLY=1` (every event a body delta) to be a clean control: the activity and
+/// shell output events of the full mix lag the bus even with no refresh held, before and
+/// after the read-ahead (by the model loop's guards, most likely because it stops reading
+/// once 64 of them are pending during the 500 ms refresh cooldown), which the read-ahead
+/// does not cover.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measurement"]
 async fn measure_bus_lag_under_blocked_refresh() {
@@ -4529,6 +4542,16 @@ async fn measure_bus_lag_under_blocked_refresh() {
     const BURST: usize = 12_000;
     const BUS_CAPACITY: usize = 4096;
     const RUNS: [&str; 4] = ["lane-run-0", "lane-run-1", "lane-run-2", "lane-run-3"];
+    let knob = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let stall = knob("MT_STALL", 1) != 0;
+    let deltas_only = knob("MT_DELTAS_ONLY", 0) != 0;
+    let batch = knob("MT_BATCH", 100) as usize;
+    let pause = std::time::Duration::from_micros(knob("MT_PAUSE_US", 1000));
     log_capture::install();
     let bus = Arc::new(EventBus::new(BUS_CAPACITY));
     let executor = Arc::new(tools::ToolExecutor::new(bus.clone()));
@@ -4556,12 +4579,26 @@ async fn measure_bus_lag_under_blocked_refresh() {
     let mut drained = p.model_event_batches.subscribe();
     let first_epoch = p.instance_epoch().get();
     let (mut lagged_epochs, mut dropped_total, mut previews_seen) = (0, 0, 0);
-    println!("cycles={CYCLES} burst={BURST} bus_capacity={BUS_CAPACITY}");
+    let mut refreshes = p.model_refreshes.subscribe();
+    println!(
+        "mode={} cycles={CYCLES} burst={BURST} bus_capacity={BUS_CAPACITY} batch={batch} pause_us={}",
+        if stall { "stall" } else { "control" },
+        pause.as_micros(),
+    );
     for cycle in 0..CYCLES {
         let epoch_before = p.instance_epoch().get();
-        let (entered, release) = hold_next_refresh(&p);
-        bus.emit(wakeup(cycle));
-        entered.await.unwrap();
+        let release = if stall {
+            let (entered, release) = hold_next_refresh(&p);
+            bus.emit(wakeup(cycle));
+            entered.await.unwrap();
+            Some(release)
+        } else {
+            // The same wakeup, but its refresh is not held: wait until it is done, so
+            // the burst meets an idle model task.
+            bus.emit(wakeup(cycle));
+            refreshes.wait_for(|count| *count > cycle).await.unwrap();
+            None
+        };
         for run in RUNS {
             bus.emit(Event::new(model_boundary(run)));
         }
@@ -4577,6 +4614,7 @@ async fn measure_bus_lag_under_blocked_refresh() {
                 for n in 0..BURST {
                     let event = match n % 100 {
                         0..=93 => Event::new(body_delta(RUNS[n % 4], &body)),
+                        _ if deltas_only => Event::new(body_delta(RUNS[n % 4], &body)),
                         94 | 95 => {
                             activity_start(&format!("c{cycle}-{n}"), "shell", serde_json::json!({}))
                         }
@@ -4585,14 +4623,18 @@ async fn measure_bus_lag_under_blocked_refresh() {
                     };
                     bus.emit(event);
                     // Spreads the load; it is not a synchronization point.
-                    if n % 1000 == 999 {
-                        std::thread::yield_now();
+                    if n % batch == batch - 1 {
+                        std::thread::sleep(pause);
                     }
                 }
             }
         });
+        let sent_at = std::time::Instant::now();
         producer.await.unwrap();
-        release.send(()).unwrap();
+        let rate = BURST as f64 / sent_at.elapsed().as_secs_f64();
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
         let sentinel = cycle as u64 + 1;
         bus.emit(reminder_event("lane-0", sentinel));
         // The last event is processed once its notice is published.
@@ -4621,7 +4663,7 @@ async fn measure_bus_lag_under_blocked_refresh() {
         dropped_total += dropped;
         previews_seen += usize::from(previewed);
         println!(
-            "cycle={cycle} epoch_changes={} reasons={reasons:?} dropped={dropped} sentinel=processed preview_of_this_cycle={}",
+            "cycle={cycle} sent_per_s={rate:.0} epoch_changes={} reasons={reasons:?} dropped={dropped} sentinel=processed preview_of_this_cycle={}",
             reasons.len(),
             if previewed { "yes" } else { "no" },
         );
