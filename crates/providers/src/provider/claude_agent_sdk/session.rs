@@ -19,8 +19,8 @@ use sandbox::{
     ChildKind, SpawnLedger,
     egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
     inference::{
-        InferenceSandbox, SANDBOX_AUTH_DIR, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET,
-        SANDBOX_TMP, SANDBOX_WORK,
+        SANDBOX_AUTH_DIR, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET, SANDBOX_TMP,
+        SANDBOX_WORK,
     },
     owned::{OwnedChild, OwnedGroup},
 };
@@ -32,6 +32,7 @@ use tokio::{
 mod probes;
 mod tree;
 
+pub use probes::{BoundaryProbes, ProbeFinding};
 pub use tree::{
     DarwinProc, HostProc, LinuxProc, ProcId, ProcSource, ProcStat, RetireError, Retired, TreeWatch,
 };
@@ -64,11 +65,68 @@ fn relay_dir_of(work_dir: &std::path::Path, check: bool) -> PathBuf {
     work_dir.join(if check { "r" } else { "relay" })
 }
 
+/// The Unix probe of a macOS launch below its run area (ADR 0053 D3). Named so short that the
+/// check of a changed credential's `v/p/s` is shorter than the Linux session's `relay/e.sock`:
+/// macOS allows 104 bytes where Linux allows 107, and wherever the Linux socket binds, both of
+/// these do.
+fn probe_socket_of(work_dir: &std::path::Path) -> PathBuf {
+    work_dir.join("p").join("s")
+}
+
 fn reverify_area(work_dir: &std::path::Path) -> PathBuf {
     work_dir.join(REVERIFY_AREA)
 }
 
 const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
+
+/// The directories and files of a launch as the child names them: bubblewrap's mount points on
+/// Linux, the real paths on macOS, where nothing is remapped (ADR 0053 D3).
+#[derive(Debug, Clone)]
+struct ChildPaths {
+    cwd: String,
+    config_dir: String,
+    home: String,
+    tmp_dir: String,
+    auth_dir: String,
+    ca_file: String,
+    /// macOS: the launch's own directories, emptied once the launch is confirmed stopped.
+    #[cfg(target_os = "macos")]
+    area: Option<super::child_area::ChildArea>,
+}
+
+impl ChildPaths {
+    fn remapped() -> Self {
+        Self {
+            cwd: SANDBOX_WORK.to_owned(),
+            config_dir: SANDBOX_CONFIG_DIR.to_owned(),
+            home: SANDBOX_HOME.to_owned(),
+            tmp_dir: SANDBOX_TMP.to_owned(),
+            auth_dir: SANDBOX_AUTH_DIR.to_owned(),
+            ca_file: SANDBOX_CA_FILE.to_owned(),
+            #[cfg(target_os = "macos")]
+            area: None,
+        }
+    }
+}
+
+/// The child's own directories of a macOS launch ([`super::child_area`]): stable for every
+/// launch of one session and role, made empty again each time, and named by paths that carry no
+/// host identity.
+#[cfg(target_os = "macos")]
+fn child_area_of(config: &BridgeConfig) -> std::io::Result<super::child_area::ChildArea> {
+    let role = if config.reverify {
+        "check"
+    } else if config.login {
+        "login"
+    } else {
+        "session"
+    };
+    super::child_area::ChildArea::fresh(&super::child_area::key(
+        &config.run_id,
+        &config.session_id,
+        role,
+    ))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
@@ -84,6 +142,8 @@ pub enum BridgeError {
     Protocol(#[from] ProtocolError),
     #[error("bridge did not become ready: {0}")]
     Startup(String),
+    #[error(transparent)]
+    Probe(#[from] ProbeFinding),
     #[error("the first attempt of the launch could not be confirmed gone")]
     FirstAttemptNotGone(#[source] RetireError),
     #[error("the effective MCP catalog is not the expected one: {0}")]
@@ -165,7 +225,7 @@ impl BridgeError {
         match self {
             Self::Bundle(_) => F::Bundle,
             Self::Auth(_) => F::CredentialCheck,
-            Self::Sandbox(_) | Self::Relay(_) => F::Sandbox,
+            Self::Sandbox(_) | Self::Relay(_) | Self::Probe(_) => F::Sandbox,
             Self::Spawn(_) => F::Spawn,
             Self::Protocol(_) => F::Protocol,
             Self::Startup(_) => F::Startup,
@@ -257,10 +317,10 @@ impl AuthLaunch {
         }
     }
 
-    fn auth_start(&self, store: Option<&StoreIdentity>) -> AuthStart {
+    fn auth_start(&self, store: Option<&StoreIdentity>, auth_dir: &str) -> AuthStart {
         match (self, store) {
             (Self::Live(_), Some(store)) => AuthStart::Profile {
-                dir: SANDBOX_AUTH_DIR.to_owned(),
+                dir: auth_dir.to_owned(),
                 dev: store.dev.to_string(),
                 ino: store.ino.to_string(),
             },
@@ -273,13 +333,17 @@ impl AuthLaunch {
     /// credential (the dummy one); a live launch carries none: the child reads the profile's
     /// store itself, and no token ever travels in the environment, argv or a frame.
     pub fn child_env(&self) -> Vec<(String, String)> {
+        self.child_env_at(&ChildPaths::remapped())
+    }
+
+    fn child_env_at(&self, paths: &ChildPaths) -> Vec<(String, String)> {
         let mut env = vec![
-            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
-            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
+            ("HOME".to_owned(), paths.home.clone()),
+            ("TMPDIR".to_owned(), paths.tmp_dir.clone()),
             ("LANG".to_owned(), "C.UTF-8".to_owned()),
         ];
         if self.ca_file().is_some() {
-            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()));
+            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), paths.ca_file.clone()));
         }
         if !self.is_live() {
             env.push((
@@ -522,6 +586,8 @@ pub struct BridgeSession {
     /// macOS: the `boundary` frame sent before `hello`, and the probes it names, which must not
     /// be reached (ADR 0053 D3). `None` on Linux.
     boundary: Option<(super::protocol::BoundaryFrame, probes::BoundaryProbes)>,
+    /// What the `start` or `login` frame names the child's directories.
+    paths: ChildPaths,
 }
 
 impl BridgeSession {
@@ -712,54 +778,10 @@ impl BridgeSession {
         launch_started: Instant,
         permit: ResidentPermit,
     ) -> Result<Self, BridgeError> {
-        let config_dir = config_dir.to_path_buf();
-        let bundle = config.bundle.clone();
-        let detect_ledger = config.ledger.clone();
         let spawn_ledger = config.ledger.clone();
-        let bwrap_program = config.bwrap_program.clone();
         let boundary = launch_boundary(config, &relay)?;
-        let socket = relay
-            .socket_path()
-            .map(std::path::Path::to_path_buf)
-            .ok_or_else(|| {
-                BridgeError::Spawn(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "the Claude Agent SDK child has no macOS sandbox profile yet (ADR 0053 step 5)",
-                ))
-            })?;
-        let (runtime_ro, loader, cfg_dir) = (
-            bundle.ro_paths().to_vec(),
-            bundle.loader().map(std::path::Path::to_path_buf),
-            config_dir.clone(),
-        );
-        let mut sandbox = tokio::task::spawn_blocking(move || match bwrap_program {
-            Some(program) => InferenceSandbox::detect_with_program(
-                &program,
-                runtime_ro,
-                loader,
-                cfg_dir,
-                socket,
-                Some(&detect_ledger),
-            ),
-            None => {
-                InferenceSandbox::detect(runtime_ro, loader, cfg_dir, socket, Some(&detect_ledger))
-            }
-        })
-        .await
-        .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
-
-        let env = config.launch.child_env();
-        if let Some(ca) = config.launch.ca_file() {
-            sandbox = sandbox.with_ro_file(ca.to_path_buf(), PathBuf::from(SANDBOX_CA_FILE))?;
-        }
-        if let Some(store) = &store {
-            sandbox = sandbox.with_auth_dir(store.path().to_path_buf())?;
-        }
-        let mut command = sandbox.command(
-            bundle.node(),
-            &[bundle.entry().to_string_lossy().into_owned()],
-            &env,
-        );
+        let (mut command, paths) =
+            sandboxed_command(config, config_dir, &relay, store.as_deref()).await?;
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -893,6 +915,7 @@ impl BridgeSession {
             permit: Some(permit),
             unconfirmed: false,
             boundary,
+            paths,
         };
         let identity = store.as_ref().map(|store| store.identity());
         match session
@@ -933,6 +956,12 @@ impl BridgeSession {
         let hello = tokio::time::timeout(deadline, self.read_frame())
             .await
             .map_err(|_| BridgeError::Timeout)??;
+        // The bridge's first frame ends the window of the macOS boundary's probes: whatever
+        // reached them before it is counted, and nothing is listened for after it.
+        let probed = self
+            .boundary
+            .take()
+            .map_or(Ok(()), |(_, probes)| probes.close());
         // A refused check retires its tree, and a bridge that reports a fatal error exits by itself:
         // the tree has to be taken while it is there.
         if config.reverify {
@@ -953,13 +982,7 @@ impl BridgeSession {
                 other => BridgeError::Startup(format!("expected hello, got {other:?}")),
             });
         };
-        if let Some((_, probes)) = &self.boundary
-            && probes.reached() > 0
-        {
-            return Err(BridgeError::Startup(
-                "a probe of the macOS boundary was reached: the boundary did not hold".to_owned(),
-            ));
-        }
+        probed?;
         let bundle = &config.bundle;
         check_protocol(protocol)?;
         if sdk != bundle.sdk_version() || claude_code != bundle.claude_code_version() {
@@ -997,11 +1020,11 @@ impl BridgeSession {
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                 },
-                auth: config.launch.auth_start(store),
-                cwd: SANDBOX_WORK.to_owned(),
-                config_dir: SANDBOX_CONFIG_DIR.to_owned(),
-                home: SANDBOX_HOME.to_owned(),
-                tmp_dir: SANDBOX_TMP.to_owned(),
+                auth: config.launch.auth_start(store, &self.paths.auth_dir),
+                cwd: self.paths.cwd.clone(),
+                config_dir: self.paths.config_dir.clone(),
+                home: self.paths.home.clone(),
+                tmp_dir: self.paths.tmp_dir.clone(),
                 relay_socket: self
                     .relay
                     .socket_path()
@@ -1030,11 +1053,11 @@ impl BridgeSession {
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             },
-            auth: config.launch.auth_start(store),
-            cwd: SANDBOX_WORK.to_owned(),
-            config_dir: SANDBOX_CONFIG_DIR.to_owned(),
-            home: SANDBOX_HOME.to_owned(),
-            tmp_dir: SANDBOX_TMP.to_owned(),
+            auth: config.launch.auth_start(store, &self.paths.auth_dir),
+            cwd: self.paths.cwd.clone(),
+            config_dir: self.paths.config_dir.clone(),
+            home: self.paths.home.clone(),
+            tmp_dir: self.paths.tmp_dir.clone(),
             relay_socket: self
                 .relay
                 .socket_path()
@@ -1468,6 +1491,12 @@ impl BridgeSession {
         self.timings
     }
 
+    /// The child's TMPDIR as the child names it: `/tmp` on Linux, its own real directory on
+    /// macOS (ADR 0053 D3), emptied once the launch is confirmed stopped.
+    pub fn child_tmp_dir(&self) -> &str {
+        &self.paths.tmp_dir
+    }
+
     /// The bridge process (the bwrap launcher is its parent) as the host sees it.
     pub fn host_pid(&self) -> Option<u32> {
         self.child.id()
@@ -1505,7 +1534,22 @@ impl BridgeSession {
         }
         self.stopped = true;
         self.unconfirmed = false;
+        self.clear_child_area().await;
         Ok(())
+    }
+
+    /// macOS: empties the launch's own directories once its process group is confirmed stopped
+    /// (ADR 0053 D3), so that what the child wrote there (an input image below its TMPDIR, say)
+    /// does not outlast the launch. Done once; a failure is logged and leaves the directories to
+    /// the next launch of the session, which makes them again.
+    async fn clear_child_area(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(area) = self.paths.area.take() {
+            let cleared = tokio::task::spawn_blocking(move || area.clear()).await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                tracing::warn!("could not empty a stopped Claude Agent SDK child's directories");
+            }
+        }
     }
 
     /// The tree of this session could not be confirmed gone: its count stays held, for good.
@@ -1629,6 +1673,7 @@ impl BridgeSession {
             self.stopped = true;
             self.unconfirmed = false;
         }
+        self.clear_child_area().await;
         if let Some(error) = &self.tree_unknown {
             return Err(RetireError::Unobservable(error.clone()));
         }
@@ -1696,6 +1741,147 @@ impl Drop for BridgeSession {
     }
 }
 
+/// The bridge's command under the launch's sandbox, and what its frames name the child's paths.
+#[cfg(not(target_os = "macos"))]
+async fn sandboxed_command(
+    config: &BridgeConfig,
+    config_dir: &std::path::Path,
+    relay: &EgressRelay,
+    store: Option<&PreparedStore>,
+) -> Result<(sandbox::owned::OwnedCommand, ChildPaths), BridgeError> {
+    use sandbox::inference::InferenceSandbox;
+
+    let bundle = &config.bundle;
+    let detect_ledger = config.ledger.clone();
+    let bwrap_program = config.bwrap_program.clone();
+    let socket = relay
+        .socket_path()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| {
+            BridgeError::Spawn(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the Claude Agent SDK child on Linux needs the relay's Unix socket",
+            ))
+        })?;
+    let (runtime_ro, loader, cfg_dir) = (
+        bundle.ro_paths().to_vec(),
+        bundle.loader().map(std::path::Path::to_path_buf),
+        config_dir.to_path_buf(),
+    );
+    let mut sandbox = tokio::task::spawn_blocking(move || match bwrap_program {
+        Some(program) => InferenceSandbox::detect_with_program(
+            &program,
+            runtime_ro,
+            loader,
+            cfg_dir,
+            socket,
+            Some(&detect_ledger),
+        ),
+        None => InferenceSandbox::detect(runtime_ro, loader, cfg_dir, socket, Some(&detect_ledger)),
+    })
+    .await
+    .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
+    let paths = ChildPaths::remapped();
+    if let Some(ca) = config.launch.ca_file() {
+        sandbox = sandbox.with_ro_file(ca.to_path_buf(), PathBuf::from(&paths.ca_file))?;
+    }
+    if let Some(store) = store {
+        sandbox = sandbox.with_auth_dir(store.path().to_path_buf())?;
+    }
+    let command = sandbox.command(
+        bundle.node(),
+        &[bundle.entry().to_string_lossy().into_owned()],
+        &config.launch.child_env_at(&paths),
+    );
+    Ok((command, paths))
+}
+
+/// The bridge's command under the launch's Seatbelt profile (ADR 0053 D3), and the real paths
+/// its frames name. The child may write its fresh directories, the run's config directory and
+/// the store's contents, execute Node, the CLI and the `security` stand-in, and connect to the
+/// relay's loopback port; a sign-in may also listen on loopback for the CLI's callback.
+#[cfg(target_os = "macos")]
+async fn sandboxed_command(
+    config: &BridgeConfig,
+    config_dir: &std::path::Path,
+    relay: &EgressRelay,
+    store: Option<&PreparedStore>,
+) -> Result<(sandbox::owned::OwnedCommand, ChildPaths), BridgeError> {
+    let bundle = &config.bundle;
+    let missing = |what: &str| {
+        BridgeError::Spawn(std::io::Error::other(format!(
+            "a macOS launch needs {what}"
+        )))
+    };
+    let proxy_port = relay
+        .loopback_port()
+        .ok_or_else(|| missing("a loopback relay"))?;
+    let standin = bundle
+        .security_standin()
+        .ok_or_else(|| missing("a bundle with the security stand-in"))?;
+    let dirs = child_area_of(config).map_err(BridgeError::Spawn)?;
+    let real = |path: &std::path::Path| path.canonicalize().map_err(BridgeError::Spawn);
+    let config_dir = real(config_dir)?;
+    let auth_dir = store.map(|store| real(store.path())).transpose()?;
+    let ca_file = config.launch.ca_file().map(real).transpose()?;
+    let text = |path: &std::path::Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| missing(&format!("UTF-8 paths, not {}", path.display())))
+    };
+    let paths = ChildPaths {
+        cwd: text(&dirs.work)?,
+        config_dir: text(&config_dir)?,
+        home: text(&dirs.home)?,
+        tmp_dir: text(&dirs.tmp)?,
+        auth_dir: auth_dir
+            .as_deref()
+            .map(text)
+            .transpose()?
+            .unwrap_or_default(),
+        ca_file: ca_file
+            .as_deref()
+            .map(text)
+            .transpose()?
+            .unwrap_or_default(),
+        area: Some(dirs.clone()),
+    };
+    let boundary = sandbox::seatbelt::AgentSdkBoundary {
+        executables: [bundle.node(), bundle.cli(), standin]
+            .into_iter()
+            .map(real)
+            .collect::<Result<_, _>>()?,
+        runtime: bundle
+            .ro_paths()
+            .iter()
+            .map(|path| real(path))
+            .collect::<Result<_, _>>()?,
+        read_files: ca_file.into_iter().collect(),
+        writable: vec![
+            dirs.work.clone(),
+            dirs.home.clone(),
+            dirs.tmp.clone(),
+            config_dir,
+        ],
+        store: auth_dir,
+        proxy_port,
+        loopback_listener: config.login,
+    };
+    let ledger = config.ledger.clone();
+    let sandbox = tokio::task::spawn_blocking(move || {
+        sandbox::seatbelt::AgentSdkSandbox::detect(&boundary, Some(&ledger))
+    })
+    .await
+    .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
+    let command = sandbox.command(
+        bundle.node(),
+        &[bundle.entry().to_string_lossy().into_owned()],
+        &config.launch.child_env_at(&paths),
+        &dirs.work,
+    )?;
+    Ok((command, paths))
+}
+
 /// What is noted for the run about the retirement of a launch that ended before it was a session.
 /// The check of a changed credential notes a fixed kind only: the retirement's error can hold
 /// the lines of `/proc`, and the note reaches the caller that ends the run.
@@ -1723,13 +1909,15 @@ fn launch_boundary(
     // The relay needs no socket on macOS, so a launch whose run area is too long for a socket
     // path (a sign-in's login and check, below the config directory) gives the probe the name
     // it has in its short area of its own (`relay_area`). Any other launch makes it below its run
-    // area, where `p/p.sock` is shorter than the `relay/e.sock` that binds there on Linux.
+    // area ([`probe_socket_of`]).
     let unix_probe = match &config.relay_socket {
         Some(socket) => socket.clone(),
         None => {
-            let dir = config.work_dir.join("p");
-            create_private_dir(&dir).map_err(BridgeError::Spawn)?;
-            dir.join("p.sock")
+            let socket = probe_socket_of(&config.work_dir);
+            if let Some(dir) = socket.parent() {
+                create_private_dir(dir).map_err(BridgeError::Spawn)?;
+            }
+            socket
         }
     };
     let probes = probes::BoundaryProbes::bind(&unix_probe).map_err(BridgeError::Spawn)?;
@@ -2035,6 +2223,34 @@ mod tests {
         for socket in [&session, &check] {
             std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
             UnixListener::bind(socket).unwrap_or_else(|e| panic!("{}: {e}", socket.display()));
+        }
+    }
+
+    // Given: the longest run area whose Linux relay socket still binds (107 bytes)
+    // When: the macOS probe sockets of the session and of the check of a changed credential
+    //       (below `v`) are named for that area
+    // Then: both fit Darwin's 104 bytes, and on macOS both bind
+    #[test]
+    fn the_macos_probe_sockets_fit_wherever_the_linux_relay_socket_does() {
+        let base = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let linux = |area: &std::path::Path| relay_dir_of(area, false).join("e.sock");
+        let padding = 107 - linux(base.path()).as_os_str().len() - 1;
+        let work_dir = base.path().join("w".repeat(padding));
+        assert_eq!(linux(&work_dir).as_os_str().len(), 107);
+
+        let session = probe_socket_of(&work_dir);
+        let check = probe_socket_of(&reverify_area(&work_dir));
+
+        for socket in [&session, &check] {
+            assert!(socket.as_os_str().len() <= 104, "{}", socket.display());
+            if cfg!(target_os = "macos") {
+                std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+                std::os::unix::net::UnixListener::bind(socket)
+                    .unwrap_or_else(|e| panic!("{}: {e}", socket.display()));
+            }
         }
     }
 

@@ -9,13 +9,13 @@ const probe = JSON.parse(readFileSync(new URL("./probe.json", import.meta.url)))
 const entry = pathToFileURL(probe.entry).href;
 const sdkUrl = new URL("./node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs", entry).href;
 const sdk = await import(sdkUrl);
-const configDir = "/session/config";
+const configDir = probe.config_dir ?? "/session/config";
 const audit = (kind, value) => appendFileSync(`${configDir}/g0-audit.jsonl`, JSON.stringify({ kind, value }) + "\n");
 
 let forkId;
 if (probe.fork) {
   process.env.CLAUDE_CONFIG_DIR = configDir;
-  const result = await sdk.forkSession(probe.fork, { dir: "/work" });
+  const result = await sdk.forkSession(probe.fork, { dir: process.cwd() });
   forkId = result.sessionId;
   audit("fork", { from: probe.fork, to: forkId });
 }

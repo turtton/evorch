@@ -264,12 +264,23 @@ frames, so no remapping is needed):
 | Region | Access | Notes |
 |---|---|---|
 | Runtime closure (`ro_paths` of `bundle.json`) | read, map-executable | Libraries outside it come from the dyld shared cache, as in step 10. |
-| System reads | read | The step 10 set: the dyld cache directory, a data read of `/`, the reviewed `sysctl` names, `/dev/null` and similar; time zone data if the measurement needs it. Not `/usr/bin`, not the user's home. |
-| Work directory | read-write | A fresh empty directory per launch. |
-| Private HOME and TMPDIR | read-write | Fresh per launch, at a new path for each launch (ADR 0052 scratch generations), removed after the stop. `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
+| System reads | read | The step 10 set: the dyld cache directory, a data read of `/`, the reviewed `sysctl` names, `/dev/null` and similar; time zone data; the system ICU data (`/usr/share/icu`), which the pinned CLI cannot answer without (measured in step 5). Not `/usr/bin`, not the user's home. |
+| Work directory, private HOME and TMPDIR | read-write | `/private/tmp/evorch-cw-<uid>/<key>/{w,h,t}`: made empty again at every launch and emptied once the launch is confirmed stopped, at the same path for every launch of one session and role (`<key>` hashes the run, the session and the role). See the child area below. The rest of `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
 | Transcript directory (`CLAUDE_CONFIG_DIR`) | read-write | The run's own, as on Linux; for sign-in and the account check, their staging directories. |
 | Profile store (live launches) or staging store (sign-in, account check) | read-write on the directory's contents | Not its parent, so the child cannot rename or replace it. The bridge checks the store's device and inode against what the host checked before it starts the CLI, as on Linux (`StoreChanged`). The legacy `<store>.lock` sibling stays closed; the CLI continues without it. |
 | Ancestors of the above | metadata only, as literals | As ADR 0052 profile item 4. |
+
+**The child area** is a second owner-only area under `/private/tmp`, beside the sign-in's
+`RelayArea`, with the same checks: `/private/tmp` is entered without following a link and must
+belong to this user or root and be sticky; `evorch-cw-<uid>`, entered without following a link,
+must be a directory of this user that nobody else can enter, or the launch is refused. Its reason
+is parity with Linux's `/work` and `/tmp` (measured in step 5): the pinned CLI states its
+working directory in every request and shows the model paths under its temporary directory, so
+a path below the core's data directory would put the account name in the prompt; and when a
+relaunch of a session has another working directory, the CLI adds a "working directory changed"
+reminder to the conversation, which changes what the model sees and breaks the cache prefix. A
+session's stable path avoids both. The transcript directory stays below the core's data
+directory; the CLI names it only in the source line of an image a tool returned.
 
 Everything else, including `~/Library/Keychains`, falls to `(deny default)`. The ADR 0052 check that
 no writable region holds the launcher or its ancestors applies.
@@ -281,10 +292,11 @@ an outbound rule for the relay socket alone cannot work. Decision:
 - The **host** binds a per-launch TCP listener on `127.0.0.1:0` that applies the launch's relay
   policy (offline: `api.anthropic.com:443`; live: the two official hosts; sign-in: the sign-in
   hosts of ADR 0048) and only then compiles the profile with that port. The profile allows
-  outbound connections to exactly that loopback port (the exact SBPL filter is fixed by
-  measurement), to no other address and to no Unix socket. On macOS this listener replaces the
-  relay socket and its `RelayArea`, so nothing is staged under `/tmp`. The bridge does not start
-  its forwarder on macOS and sets the proxy to that port.
+  outbound connections to exactly that loopback port (`(remote ip "localhost:PORT")`), to no
+  other address and to no Unix socket. On macOS this listener replaces the relay socket; the
+  `RelayArea` of a sign-in's login and check (below `/private/tmp`, owner-only, as on Linux)
+  holds only the boundary's Unix probe, which the profile does not open. The bridge does not
+  start its forwarder on macOS and sets the proxy to that port.
 - Because the host holds the port for the launch's lifetime before the profile names it, nothing
   else can take it. Other loopback services stay unreachable, as in ADR 0052 loopback decision A.
   A connection to the listener from another local process reaches only the relay's destinations,
@@ -337,14 +349,21 @@ the CLI only after that. Putting them in `start` or `login` would make the bridg
 the SDK and start the CLI from one frame, before the host had judged what it imported.
 
 **Environment.** An allowlist: `HOME`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` (live and sign-in), `PATH` (the stand-in's directory), the proxy
-variables and the fixed variables the bridge already sets. Nothing else from the host.
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` (live and sign-in), `PATH` (the stand-in's directory),
+`CLAUDE_CODE_TMPDIR` (the launch's `TMPDIR`: the pinned CLI ignores `TMPDIR` and otherwise makes
+the shared `/tmp/claude-<uid>`, which the profile keeps closed, and exits; measured in step 5),
+the proxy variables and the fixed variables the bridge already sets. Nothing else from the host.
+The bridge sets `PATH` and `CLAUDE_CODE_TMPDIR` only for a launch that had a `boundary` frame,
+and both spawns check them.
 
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
 test; the Security subsystem, Launch Services, the pasteboard and Apple Events are never added.
-System V IPC falls to the default deny; `process-info*` and `signal` only for `same-sandbox`;
-`kern.hostname` is left out as in step 10.
+System V IPC falls to the default deny; `process-info*` and `signal` only for `same-sandbox`.
+`kern.hostname` is readable, unlike step 10: Node's `os` module, which the bridge and the SDK
+import, aborts when `uname` fails, and Seatbelt fails `uname` as a whole when that name is denied
+(measured in step 5). On Linux the UTS namespace hides the host name; on macOS the child can read
+it. Noted as a gap.
 
 *Alternatives.* (a) A forwarder in the child on a port the host chose: needs bind and inbound rules
 for every launch and leaves a window in which another process can take the port. (b) All loopback
@@ -404,10 +423,15 @@ not relied on.
   host closed that listener; if an unrelated local service later takes the same port, the survivor
   could reach it. This needs both an escape and a port reuse; noted under the same owner decision,
   not defended.
-- Private HOME, TMPDIR and work directories get a new path per launch so that a survivor does not
-  see the next launch's files. The transcript directory and the profile store stay at their paths
-  (they must persist); a survivor keeps access to them, which the threat model lists as not
-  protected.
+- Private HOME, TMPDIR and work directories keep one path for every launch of a session and role
+  (D3, the child area), so a survivor of one launch keeps the profile's permission on the
+  directories that the session's next launch uses and can see that launch's files there. This
+  needs an escape and is noted under the same owner decision, not defended; the paths are stable
+  because a new path per launch changes what the model sees (D3). The directories are emptied once
+  the launch is confirmed stopped and made again, empty, at the next launch, so what one launch
+  wrote (an input image the CLI keeps below TMPDIR, say) does not stay on disk after it or reach
+  the next launch. The transcript directory and the profile store stay at their paths (they must
+  persist); a survivor keeps access to them, which the threat model lists as not protected.
 
 ### D5. CI: Nix in the macOS job
 
@@ -491,7 +515,9 @@ decides whether to offer the platform.
    holds the boundary's Unix probe instead of relay sockets.
 5. **Product boundary and suites**: the dedicated profile, the sign-in listener rule, the Mach
    measurement, the exec allowlist, the survivor test, the ported provider and real-core suites for
-   every launch mode, and the darwin rejected-batch verification for `rejection.rs`.
+   every launch mode, and the darwin rejected-batch verification for `rejection.rs`. The probe
+   window closes when the bridge's first frame arrives: what reached a probe by then refuses the
+   launch, and nothing listens after it.
 6. **Real-account check, then enablement.** With the pin still `candidate`, a user-approved check
    on macOS with a locally built core (the open question), recorded without identifiers. Only after
    it, a PR promotes the pin to `verified` (the macOS job passing every gate on it), turns the

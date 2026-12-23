@@ -187,6 +187,7 @@ renameSync(tmp, file);
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
+    crate::mock::copy_standin(&mut manifest, dir);
     let ro = manifest["ro_paths"].as_array_mut().unwrap();
     ro.push(json!(dir));
     if let Some(real_dir) = Path::new(&real_entry).parent().and_then(Path::parent) {

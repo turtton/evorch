@@ -239,7 +239,7 @@ async function startLogin(login) {
     CLAUDE_CONFIG_DIR: login.config_dir,
     CLAUDE_SECURESTORAGE_CONFIG_DIR: auth.dir,
     LANG: "C.UTF-8",
-    ...boundaryEnv(boundary),
+    ...boundaryEnv(boundary, login.tmp_dir),
     HTTPS_PROXY: proxy,
     https_proxy: proxy,
     NO_PROXY: "",
@@ -266,7 +266,7 @@ async function startLogin(login) {
     urlSent = true;
     send({ type: "login_url", url: checked.url });
   };
-  if (!launchEnvHolds(boundary, env)) {
+  if (!launchEnvHolds(boundary, env, login.tmp_dir)) {
     await die("isolation_failed", "the sign-in CLI would not run with the stand-in on its PATH");
     return never();
   }
@@ -572,7 +572,7 @@ async function startSession(query, start) {
     TMPDIR: start.tmp_dir,
     CLAUDE_CONFIG_DIR: start.config_dir,
     LANG: "C.UTF-8",
-    ...boundaryEnv(boundary),
+    ...boundaryEnv(boundary, start.tmp_dir),
     HTTPS_PROXY: proxy,
     https_proxy: proxy,
     NO_PROXY: "",
@@ -662,7 +662,7 @@ async function startSession(query, start) {
       hooks,
       spawnClaudeCodeProcess: ({ command, args, cwd, env: spawnEnv }) => {
         if (command !== cliConfig.path) throw new Error("SDK asked for an unexpected executable");
-        if (!launchEnvHolds(boundary, spawnEnv)) {
+        if (!launchEnvHolds(boundary, spawnEnv, start.tmp_dir)) {
           void die("isolation_failed", "the CLI would not run with the stand-in on its PATH");
           throw new Error("the CLI launch was refused");
         }

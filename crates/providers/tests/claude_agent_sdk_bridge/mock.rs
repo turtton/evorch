@@ -1589,3 +1589,19 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
     send("message_stop", json!({"type":"message_stop"}));
     out
 }
+
+/// Copies a darwin bundle's `security` stand-in into a directory of its own below `dir` and
+/// points `manifest` at the copy, so that a test bundle written in `dir` keeps every program it
+/// names inside itself (the bundle check refuses one that does not). A Linux bundle has none.
+pub fn copy_standin(manifest: &mut Value, dir: &std::path::Path) {
+    let Some(standin) = manifest["security_standin"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let copy = dir.join("standin").join("security");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&standin, &copy).unwrap();
+    manifest["security_standin"] = json!(copy);
+}
