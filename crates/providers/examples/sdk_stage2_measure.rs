@@ -122,6 +122,13 @@ async fn main() {
     );
     println!("cache check passed: {:?}", report.cache_passed);
     println!("parallel pair (sent, never a 2/2): {:?}", report.parallel);
+    // The third turns judged on their own: numbers and booleans of the usage only.
+    if let Some(parallel) = &report.parallel {
+        println!("third turns hold: {}", parallel.third_turns_hold());
+        for (side, turn) in [("A3", parallel.a_third_turn), ("B3", parallel.b_third_turn)] {
+            println!("{side}: {turn:?}");
+        }
+    }
     println!("not measured: {:?}", report.unmeasured);
     println!(
         "refusals confirmed {}; most resends they can have caused {} (a maximum, not a count)",

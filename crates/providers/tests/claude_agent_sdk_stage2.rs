@@ -445,6 +445,14 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
             .as_ref()
             .is_some_and(|p| p.completed && p.not_crossed)
     );
+    // The third turns are judged on their own: both were computed, and each read its own
+    // session's history past the first entry to the line of the previous request.
+    let parallel = report.parallel.as_ref().unwrap();
+    assert!(
+        parallel.a_third_turn.is_some() && parallel.b_third_turn.is_some(),
+        "{parallel:?}"
+    );
+    assert!(parallel.third_turns_hold(), "{parallel:?}");
     assert!(
         report.reclaimed,
         "every session was retired and confirmed gone"
@@ -1359,15 +1367,13 @@ async fn both_parallel_requests_reach_the_service_before_either_is_answered() {
         "the sixth request did not arrive while the fifth one's answer was held"
     );
     assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    let parallel = report.parallel.as_ref().expect("the pair was sent");
+    assert!(parallel.completed && parallel.not_crossed, "{parallel:?}");
     assert_eq!(
-        report.parallel,
-        Some(providers::provider::claude_agent_sdk::measure::plan::Parallel {
-            completed: true,
-            not_crossed: true,
-            upstream_overlap:
-                providers::provider::claude_agent_sdk::measure::plan::UpstreamOverlap::Unconfirmed,
-        })
+        parallel.upstream_overlap,
+        providers::provider::claude_agent_sdk::measure::plan::UpstreamOverlap::Unconfirmed
     );
+    assert!(parallel.third_turns_hold(), "{parallel:?}");
     let sheet =
         std::fs::read_to_string(sheets.path().join("question-0123456789abcdef.jsonl")).unwrap();
     assert!(sheet.contains(r#""upstream_overlap":"unconfirmed""#));
