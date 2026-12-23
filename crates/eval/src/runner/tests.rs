@@ -351,14 +351,9 @@ async fn preflight_checks_user_simulator_before_starting_replays() {
 }
 
 const MANAGED_PROFILE: &str = "claude-personal";
+static MANAGED_BUNDLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Adds a managed Claude Agent SDK profile (no sign-in material in the configuration) and a
-/// `simulator` route to it. A test process has no Nix bundle, so one is named here; readiness
-/// reads only the profile's directory, never the bundle. Every caller names the same value.
 fn add_managed_sdk_simulator(config: &mut Config) {
-    providers::provider::claude_agent_sdk::set_managed_bundle_for_tests(Some(
-        "/nonexistent/managed-bundle".into(),
-    ));
     config.providers.insert(
         MANAGED_PROFILE.into(),
         toml::from_str(
@@ -387,8 +382,13 @@ default_model = "claude-sonnet-4-5"
     });
 }
 
-#[test]
-fn eval_models_build_a_managed_sdk_profile_from_the_user_config_dir() {
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn eval_models_build_a_managed_sdk_profile_from_the_user_config_dir() {
+    let _bundle_guard = MANAGED_BUNDLE_TEST_LOCK.lock().await;
+    providers::provider::claude_agent_sdk::set_managed_bundle_for_tests(Some(
+        "/nonexistent/managed-bundle".into(),
+    ));
     let fixture = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     add_managed_sdk_simulator(&mut config);
@@ -412,7 +412,12 @@ fn eval_models_build_a_managed_sdk_profile_from_the_user_config_dir() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn preflight_rejects_a_user_simulator_whose_profile_is_not_set_up() {
+    let _bundle_guard = MANAGED_BUNDLE_TEST_LOCK.lock().await;
+    providers::provider::claude_agent_sdk::set_managed_bundle_for_tests(Some(
+        "/nonexistent/managed-bundle".into(),
+    ));
     let fixture = Fixture::new().await;
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::path("/models"))
@@ -449,6 +454,57 @@ async fn preflight_rejects_a_user_simulator_whose_profile_is_not_set_up() {
     assert!(report["checks"][0]["error"].is_null(), "{report}");
     assert_eq!(report["checks"][1]["label"], "user_simulator");
     assert_eq!(report["checks"][1]["error"], sign_in.as_str());
+    assert!(!output.join("runs").exists());
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
+
+#[tokio::test]
+async fn preflight_rejects_a_user_simulator_when_sdk_bundle_is_not_set_up() {
+    let _bundle_guard = MANAGED_BUNDLE_TEST_LOCK.lock().await;
+    providers::provider::claude_agent_sdk::set_managed_bundle_for_tests(None);
+    let fixture = Fixture::new().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data": [{"id": "gpt-4o"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut config = preflight_config(&fixture, server.uri());
+    add_managed_sdk_simulator(&mut config);
+    std::fs::write(
+        fixture.user.path().join("config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let mut deps = fixture.deps(vec![], vec![]);
+    deps.models = None;
+    deps.env = Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")]));
+    let args = fixture.args(None);
+    let output = args.output.clone().unwrap();
+    let error = run(args, deps, |_| panic!("no replay may start"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EvalError::Preflight { .. }), "{error}");
+    let not_set_up = event_bus::setup_required::sdk_not_set_up(MANAGED_PROFILE);
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("user_simulator: {not_set_up}")),
+        "{error}"
+    );
+    let report = read_json(&output.join(preflight::REPORT_FILE));
+    assert!(report["checks"][0]["error"].is_null(), "{report}");
+    assert_eq!(report["checks"][1]["label"], "user_simulator");
+    assert_eq!(report["checks"][1]["error"], not_set_up.as_str());
     assert!(!output.join("runs").exists());
     assert!(
         server
