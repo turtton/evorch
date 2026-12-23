@@ -117,10 +117,16 @@ export async function checkBoundary(
   return { ok, interfaces: [], direct: { ...direct, proxy, security } };
 }
 
-// Whether the effective environment of a CLI launch keeps the boundary's `PATH`. Checked at both
-// spawns (`login` and the SDK's `start`), right before the CLI is executed.
-export function launchEnvHolds(boundary, env) {
+// Whether the effective environment of a CLI launch keeps the boundary's `PATH` and the frame's
+// temporary directory (`tmpDir`) as both `TMPDIR` and `CLAUDE_CODE_TMPDIR`. Checked at both spawns
+// (`login` and the SDK's `start`), right before the CLI is executed.
+export function launchEnvHolds(boundary, env, tmpDir) {
   if (!boundary) return true;
-  const expected = boundaryEnv(boundary, env?.TMPDIR);
-  return env?.PATH === expected.PATH && typeof env?.TMPDIR === "string" && env.CLAUDE_CODE_TMPDIR === expected.CLAUDE_CODE_TMPDIR;
+  const expected = boundaryEnv(boundary, tmpDir);
+  return (
+    typeof tmpDir === "string" &&
+    env?.PATH === expected.PATH &&
+    env?.TMPDIR === tmpDir &&
+    env?.CLAUDE_CODE_TMPDIR === tmpDir
+  );
 }

@@ -2785,9 +2785,47 @@ mod block_input {
             first.prompt_bytes
         );
 
+        let tmp = PathBuf::from(rig.session.child_tmp_dir());
+        let image =
+            base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, SMALL_PNG)
+                .unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(
+                files_below(&tmp)
+                    .iter()
+                    .any(|file| std::fs::read(file).is_ok_and(|got| got == image)),
+                "the CLI keeps the input image below its TMPDIR while the session runs"
+            );
+        }
+
         let ledger = rig.ledger.clone();
         rig.session.shutdown().await.unwrap();
         assert_ledger_clean(&ledger).await;
+        if cfg!(target_os = "macos") {
+            assert!(tmp.is_dir(), "the stable path stays");
+            assert_eq!(
+                files_below(&tmp),
+                Vec::<PathBuf>::new(),
+                "nothing outlasts the launch"
+            );
+        }
+    }
+
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        found
     }
 
     // Given: an image whose base64 form is above one 4 MiB frame, between two texts

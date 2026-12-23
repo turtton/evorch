@@ -117,12 +117,14 @@ test("the CLI's PATH is the stand-in's directory alone, its temporary directory 
   assert.deepEqual(boundaryEnv(BOUNDARY, tmp), { PATH: STANDIN_DIR, CLAUDE_CODE_TMPDIR: tmp });
   assert.deepEqual(boundaryEnv(null, tmp), {});
   const held = { PATH: STANDIN_DIR, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp };
-  assert.equal(launchEnvHolds(BOUNDARY, held), true);
-  assert.equal(launchEnvHolds(BOUNDARY, { ...held, PATH: `/usr/bin:${STANDIN_DIR}` }), false);
-  assert.equal(launchEnvHolds(BOUNDARY, { ...held, CLAUDE_CODE_TMPDIR: "/tmp" }), false);
-  assert.equal(launchEnvHolds(BOUNDARY, { PATH: STANDIN_DIR, TMPDIR: tmp }), false);
-  assert.equal(launchEnvHolds(BOUNDARY, {}), false);
-  assert.equal(launchEnvHolds(null, {}), true);
+  assert.equal(launchEnvHolds(BOUNDARY, held, tmp), true);
+  assert.equal(launchEnvHolds(BOUNDARY, { ...held, TMPDIR: "/other", CLAUDE_CODE_TMPDIR: "/other" }, tmp), false);
+  assert.equal(launchEnvHolds(BOUNDARY, held, undefined), false);
+  assert.equal(launchEnvHolds(BOUNDARY, { ...held, PATH: `/usr/bin:${STANDIN_DIR}` }, tmp), false);
+  assert.equal(launchEnvHolds(BOUNDARY, { ...held, CLAUDE_CODE_TMPDIR: "/tmp" }, tmp), false);
+  assert.equal(launchEnvHolds(BOUNDARY, { PATH: STANDIN_DIR, TMPDIR: tmp }, tmp), false);
+  assert.equal(launchEnvHolds(BOUNDARY, {}, tmp), false);
+  assert.equal(launchEnvHolds(null, {}, tmp), true);
 });
 
 test("PATH lookup takes the first executable of the name in absolute directories only", () => {
@@ -138,5 +140,5 @@ test("PATH lookup takes the first executable of the name in absolute directories
 test("both CLI launches of the bridge build and check the boundary's environment", () => {
   const source = readFileSync(new URL("../bridge.mjs", import.meta.url), "utf8");
   assert.equal(source.match(/\.\.\.boundaryEnv\(boundary, (login|start)\.tmp_dir\),/g)?.length, 2);
-  assert.equal(source.match(/launchEnvHolds\(boundary, (env|spawnEnv)\)/g)?.length, 2);
+  assert.equal(source.match(/launchEnvHolds\(boundary, (env, login|spawnEnv, start)\.tmp_dir\)/g)?.length, 2);
 });

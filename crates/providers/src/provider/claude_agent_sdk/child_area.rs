@@ -13,8 +13,10 @@
 //! this user or root and be sticky where others can write, and the area itself, entered without
 //! following a link, must be a directory of this user that nobody else can enter. A name someone
 //! else made refuses the launch. Inside it, the launch's directory is removed and made again,
-//! empty, at every launch. What is left after the last launch of a session is three empty
-//! directories (or what the child wrote there), inside this user's private area.
+//! empty, at every launch. Once the launch is confirmed stopped, the session empties its three
+//! directories again ([`ChildArea::clear`]): what the child wrote there (an input image the CLI
+//! keeps below TMPDIR, say) does not outlast the launch, and what is left of a finished session
+//! is three empty directories inside this user's private area.
 
 use std::{
     ffi::OsStr,
@@ -30,6 +32,7 @@ use super::relay_area::fit;
 const AREA_PREFIX: &str = "evorch-cw-";
 
 /// The directories of one launch, all made fresh and empty (see the [module documentation](self)).
+#[derive(Debug, Clone)]
 pub(super) struct ChildArea {
     pub(super) work: PathBuf,
     pub(super) home: PathBuf,
@@ -101,6 +104,23 @@ impl ChildArea {
             tmp: launch.join("t"),
         })
     }
+
+    /// Empties the launch's directories, keeping their names, once the launch is stopped.
+    ///
+    /// # Errors
+    /// A directory cannot be removed or made again.
+    pub(super) fn clear(&self) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        for dir in [&self.work, &self.home, &self.tmp] {
+            match std::fs::remove_dir_all(dir) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +186,33 @@ mod tests {
         );
         let home = std::env::var("HOME").unwrap();
         assert!(!Path::new(super::super::relay_area::SHARED_BASE).starts_with(&home));
+    }
+
+    // Given: a launch whose child left files and a nested directory in all three directories
+    // When: the stopped launch's directories are cleared
+    // Then: the same three paths remain, empty and private
+    #[test]
+    fn a_cleared_launch_keeps_its_paths_and_nothing_else() {
+        let (_dir, base) = base();
+        let area = ChildArea::fresh_in(&base, uid(), &key("run", "session", "session")).unwrap();
+        for dir in [&area.work, &area.home, &area.tmp] {
+            std::fs::create_dir_all(dir.join("claude-1/images")).unwrap();
+            std::fs::write(dir.join("claude-1/images/1.png"), b"png").unwrap();
+            std::fs::write(dir.join("left"), b"x").unwrap();
+        }
+
+        area.clear().unwrap();
+
+        for dir in [&area.work, &area.home, &area.tmp] {
+            assert_eq!(
+                std::fs::read_dir(dir).unwrap().count(),
+                0,
+                "{}",
+                dir.display()
+            );
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}", dir.display());
+        }
     }
 
     // Given: an area name already taken by a directory others can enter, or by a link

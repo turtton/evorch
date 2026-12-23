@@ -89,6 +89,9 @@ struct ChildPaths {
     tmp_dir: String,
     auth_dir: String,
     ca_file: String,
+    /// macOS: the launch's own directories, emptied once the launch is confirmed stopped.
+    #[cfg(target_os = "macos")]
+    area: Option<super::child_area::ChildArea>,
 }
 
 impl ChildPaths {
@@ -100,6 +103,8 @@ impl ChildPaths {
             tmp_dir: SANDBOX_TMP.to_owned(),
             auth_dir: SANDBOX_AUTH_DIR.to_owned(),
             ca_file: SANDBOX_CA_FILE.to_owned(),
+            #[cfg(target_os = "macos")]
+            area: None,
         }
     }
 }
@@ -1486,6 +1491,12 @@ impl BridgeSession {
         self.timings
     }
 
+    /// The child's TMPDIR as the child names it: `/tmp` on Linux, its own real directory on
+    /// macOS (ADR 0053 D3), emptied once the launch is confirmed stopped.
+    pub fn child_tmp_dir(&self) -> &str {
+        &self.paths.tmp_dir
+    }
+
     /// The bridge process (the bwrap launcher is its parent) as the host sees it.
     pub fn host_pid(&self) -> Option<u32> {
         self.child.id()
@@ -1523,7 +1534,22 @@ impl BridgeSession {
         }
         self.stopped = true;
         self.unconfirmed = false;
+        self.clear_child_area().await;
         Ok(())
+    }
+
+    /// macOS: empties the launch's own directories once its process group is confirmed stopped
+    /// (ADR 0053 D3), so that what the child wrote there (an input image below its TMPDIR, say)
+    /// does not outlast the launch. Done once; a failure is logged and leaves the directories to
+    /// the next launch of the session, which makes them again.
+    async fn clear_child_area(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(area) = self.paths.area.take() {
+            let cleared = tokio::task::spawn_blocking(move || area.clear()).await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                tracing::warn!("could not empty a stopped Claude Agent SDK child's directories");
+            }
+        }
     }
 
     /// The tree of this session could not be confirmed gone: its count stays held, for good.
@@ -1647,6 +1673,7 @@ impl BridgeSession {
             self.stopped = true;
             self.unconfirmed = false;
         }
+        self.clear_child_area().await;
         if let Some(error) = &self.tree_unknown {
             return Err(RetireError::Unobservable(error.clone()));
         }
@@ -1817,6 +1844,7 @@ async fn sandboxed_command(
             .map(text)
             .transpose()?
             .unwrap_or_default(),
+        area: Some(dirs.clone()),
     };
     let boundary = sandbox::seatbelt::AgentSdkBoundary {
         executables: [bundle.node(), bundle.cli(), standin]

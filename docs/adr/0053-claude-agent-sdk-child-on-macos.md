@@ -265,7 +265,7 @@ frames, so no remapping is needed):
 |---|---|---|
 | Runtime closure (`ro_paths` of `bundle.json`) | read, map-executable | Libraries outside it come from the dyld shared cache, as in step 10. |
 | System reads | read | The step 10 set: the dyld cache directory, a data read of `/`, the reviewed `sysctl` names, `/dev/null` and similar; time zone data; the system ICU data (`/usr/share/icu`), which the pinned CLI cannot answer without (measured in step 5). Not `/usr/bin`, not the user's home. |
-| Work directory, private HOME and TMPDIR | read-write | `/private/tmp/evorch-cw-<uid>/<key>/{w,h,t}`: made empty again at every launch, at the same path for every launch of one session and role (`<key>` hashes the run, the session and the role). See the child area below. The rest of `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
+| Work directory, private HOME and TMPDIR | read-write | `/private/tmp/evorch-cw-<uid>/<key>/{w,h,t}`: made empty again at every launch and emptied once the launch is confirmed stopped, at the same path for every launch of one session and role (`<key>` hashes the run, the session and the role). See the child area below. The rest of `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
 | Transcript directory (`CLAUDE_CONFIG_DIR`) | read-write | The run's own, as on Linux; for sign-in and the account check, their staging directories. |
 | Profile store (live launches) or staging store (sign-in, account check) | read-write on the directory's contents | Not its parent, so the child cannot rename or replace it. The bridge checks the store's device and inode against what the host checked before it starts the CLI, as on Linux (`StoreChanged`). The legacy `<store>.lock` sibling stays closed; the CLI continues without it. |
 | Ancestors of the above | metadata only, as literals | As ADR 0052 profile item 4. |
@@ -423,10 +423,15 @@ not relied on.
   host closed that listener; if an unrelated local service later takes the same port, the survivor
   could reach it. This needs both an escape and a port reuse; noted under the same owner decision,
   not defended.
-- Private HOME, TMPDIR and work directories get a new path per launch so that a survivor does not
-  see the next launch's files. The transcript directory and the profile store stay at their paths
-  (they must persist); a survivor keeps access to them, which the threat model lists as not
-  protected.
+- Private HOME, TMPDIR and work directories keep one path for every launch of a session and role
+  (D3, the child area), so a survivor of one launch keeps the profile's permission on the
+  directories that the session's next launch uses and can see that launch's files there. This
+  needs an escape and is noted under the same owner decision, not defended; the paths are stable
+  because a new path per launch changes what the model sees (D3). The directories are emptied once
+  the launch is confirmed stopped and made again, empty, at the next launch, so what one launch
+  wrote (an input image the CLI keeps below TMPDIR, say) does not stay on disk after it or reach
+  the next launch. The transcript directory and the profile store stay at their paths (they must
+  persist); a survivor keeps access to them, which the threat model lists as not protected.
 
 ### D5. CI: Nix in the macOS job
 
