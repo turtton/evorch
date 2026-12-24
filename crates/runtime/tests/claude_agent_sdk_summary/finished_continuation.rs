@@ -4,6 +4,7 @@
 //! bundle in the product sandbox and the offline loopback mock, whose cache is derived from the
 //! input it receives. No test here waits on a clock: each one waits for an event.
 use super::*;
+use claude_agent_sdk_support::no_boundary::stored;
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError, StopScope};
 
@@ -187,4 +188,162 @@ fn goal_config() -> runtime::RunConfig {
         model_preference: run_config().model_preference,
         ..Default::default()
     }
+}
+
+/// What a finished root that has no stop record to show looks like to this build: the old
+/// session's stop cannot be confirmed from anything the core holds. A finished run's dir holds
+/// nothing but its launch record (the evidence of its last tree's stop), and this rig has one
+/// run, so that dir is the only one. `whole_dir` removes the dir itself (a root that has no SDK
+/// run dir at all, as the roots of an earlier build), else just the record in it.
+fn lose_the_old_sessions_records(rig: &Rig, run: RunId, whole_dir: bool) {
+    let [dir] = rig.copy_dirs().try_into().expect("one run dir");
+    let launch = dir.join("launch.json");
+    assert!(
+        launch.is_file(),
+        "{run} keeps its launch record when it ends"
+    );
+    assert!(
+        !dir.join("binding.json").exists(),
+        "no session record is left"
+    );
+    if whole_dir {
+        std::fs::remove_dir_all(&dir).unwrap();
+    } else {
+        std::fs::remove_file(launch).unwrap();
+    }
+}
+
+/// The reason the run ends in Error with, once it does.
+async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
+    use event_bus::{EventKind, LifecycleEvent};
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+        {
+            if *to == AgentRunPhase::Error {
+                return reason.clone().unwrap_or_default();
+            }
+            assert!(
+                !matches!(to, AgentRunPhase::Done | AgentRunPhase::Stopped),
+                "the run ended as {to:?}, not as a refused continuation: {event:?}"
+            );
+        }
+    }
+}
+
+/// The user's Continue with an empty composer on the root (ContinueChat) after the refusal they
+/// saw: the observation is taken after the refusal and marked as the explicit action.
+fn press_continue(rig: &Rig, run: RunId) -> Option<u64> {
+    let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
+    let observed = observation.observed_refusal();
+    rig.runtime
+        .resume_chat_observed(run, run_config(), observation)
+        .unwrap();
+    observed
+}
+
+fn assert_refused_with_continue_guidance(reason: &str) {
+    assert!(reason.contains(sdk::STOP_UNCONFIRMED_TAG), "{reason}");
+    assert!(
+        reason.contains("press Continue with an empty composer on the root"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("nothing was sent for it"),
+        "the message stays in the conversation and nothing reached the model: {reason}"
+    );
+    assert!(
+        !reason.contains("/continue"),
+        "the guidance never names the removed command: {reason}"
+    );
+}
+
+fn occurrences(texts: &[String], needle: &str) -> usize {
+    texts.iter().map(|text| text.matches(needle).count()).sum()
+}
+
+// Given: a stopped SDK root whose old session's stop cannot be confirmed (no launch record)
+// When: its user sends it a message, and then presses Continue with an empty composer on the root
+// Then: the message is refused with the guidance to press Continue, nothing is sent and the
+//       acceptance of the input is kept; the Continue lets the one host summary through, and the
+//       refused message reaches the new session once, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_to_a_stopped_root_is_delivered_once_after_continue() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let before = rig.mock.requests().len();
+    let checkpoints = stored_checkpoints(&rig, run).len();
+
+    continue_with(&rig, run, "carry on").unwrap();
+    let reason = error_reason(&mut events, run).await;
+    assert_refused_with_continue_guidance(&reason);
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        before,
+        "nothing reached the model"
+    );
+    assert!(
+        sdk::pending_of(&run.to_string()).unwrap().is_some(),
+        "the accepted input is marked"
+    );
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the refusal is held");
+
+    assert_eq!(press_continue(&rig, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
+}
+
+// Given: the three real targets of the lead: a root that ended in Error, whose first SDK answer
+//        ended at position 2 (`@first-sdk-end=2`) and that has no SDK run dir at all
+// When: its user sends it a message, sends a second one when that is refused, and then presses
+//       Continue with an empty composer on the root
+// Then: both messages are refused with the Continue guidance and nothing is sent; the Continue
+//       delivers each of them to the new session once, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_continue() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = chat_with_two_calls(&rig);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, run, &read_a()).await;
+    rig.runtime.send_message(run, read_a()).expect("accepted");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+    let record = stored(&rig, run);
+    let pins: Value = serde_json::from_str(&record.config_json).unwrap();
+    assert!(
+        pins.to_string().contains("@first-sdk-end"),
+        "the run's first SDK answer is pinned: {pins}"
+    );
+    lose_the_old_sessions_records(&rig, run, true);
+    assert!(rig.copy_dirs().is_empty(), "no SDK run dir is left");
+    let mut events = rig.bus.subscribe();
+    let before = rig.mock.requests().len();
+    let checkpoints = stored_checkpoints(&rig, run).len();
+
+    continue_with(&rig, run, "first message").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    let first = sdk::current_refusal(&run.to_string()).expect("the refusal is held");
+    continue_with(&rig, run, "second message").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    let second = sdk::current_refusal(&run.to_string()).expect("the new refusal is held");
+    assert_ne!(first, second, "each refusal has its own number");
+    rig.settle().await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        before,
+        "nothing reached the model"
+    );
+
+    assert_eq!(press_continue(&rig, run), Some(second));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    assert_eq!(occurrences(&texts, "first message"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "second message"), 1, "{texts:?}");
 }
