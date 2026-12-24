@@ -747,7 +747,7 @@ async fn manual_resume(
 
 /// Asserts the refusal of the entry for a run the Claude Agent SDK backend served and that has
 /// finished (turtton/evorch#1820). The text is one of two (blocked, or releasing its session);
-/// they share the part that tells the operator the run cannot be continued.
+/// they share the parts that say the run has finished and that nothing was sent.
 fn assert_refused_as_a_finished_sdk_run(result: &Result<RunId, runtime::RuntimeError>) {
     assert!(
         matches!(
@@ -755,7 +755,7 @@ fn assert_refused_as_a_finished_sdk_run(result: &Result<RunId, runtime::RuntimeE
             Err(runtime::RuntimeError::RunRestoreFailed {
                 reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
                 ..
-            }) if reason.contains("cannot be continued in this build")
+            }) if reason.contains("has finished") && reason.contains("nothing was sent")
         ),
         "{result:?}"
     );

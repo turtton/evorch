@@ -171,7 +171,8 @@ fn launch_id(run: &str) -> String {
 //       terminal run
 // Then: the record names the session's tree as `recorded` and the session is `still_running`;
 //       once the finished run's session is retired it is evidence (the copy and the record are
-//       kept); a run that ended with nothing to keep leaves no record, so there is none to judge
+//       kept); a run that ended with nothing to keep leaves its launch record alone, which is the
+//       evidence of its last tree's stop that a continuation of the finished run reads
 #[tokio::test(flavor = "multi_thread")]
 async fn a_started_session_is_recorded_and_its_retirement_is_evidence() {
     const RUN: &str = "stop-evidence-1a";
@@ -195,8 +196,16 @@ async fn a_started_session_is_recorded_and_its_retirement_is_evidence() {
     let ended_dir = run_copy_dir(ENDED).unwrap();
     release_run(ENDED);
     wait_retired().await;
-    assert!(!ended_dir.exists(), "nothing of the run is kept");
-    assert_eq!(judged(ENDED), Err(StopCause::NotRecorded));
+    assert_eq!(
+        std::fs::read_dir(&ended_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>(),
+        ["launch.json"],
+        "nothing of the run is kept but its launch record"
+    );
+    assert!(judged(ENDED).is_ok(), "{:?}", judged(ENDED));
+    forget_run(ENDED);
     forget_run(RUN);
     wait_retired().await;
 }

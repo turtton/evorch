@@ -8,6 +8,8 @@
 //! sends nothing and leaves the run's record as it was. No test here waits on a clock: each waits
 //! for the event it depends on (a held launch, a held response, a held retirement).
 mod claude_agent_sdk_support;
+#[path = "claude_agent_sdk_recovery_gate/finished.rs"]
+mod finished;
 
 use std::sync::Arc;
 

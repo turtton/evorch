@@ -58,6 +58,9 @@ pub(crate) struct RestoredState {
     pub(crate) turn_completed: bool,
     /// Only graph recovery can attest that the parent already saw this idle turn.
     pub(crate) idle_turn_observed: bool,
+    /// Set for a finished SDK root run continued in place by a message of its user: what its
+    /// loop takes to the host summary that starts the run's new SDK session.
+    pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
     /// Boxed so the restore continuations stay small.
     pub(crate) allowed_directories: Box<crate::allowed_directories::ToldDirectories>,
     pub(crate) allowed_instructions: Box<crate::allowed_instructions::AllowedInstructions>,
@@ -193,6 +196,7 @@ impl RestoredState {
             trigger: None,
             turn_completed,
             idle_turn_observed: false,
+            sdk_finished: None,
             allowed_directories: Box::new(descriptor.allowed_directories),
             allowed_instructions: Box::new(descriptor.allowed_instructions),
             project_rule_injections: descriptor.project_rule_injections,
@@ -1072,6 +1076,11 @@ fn write_snapshot_gated(
         runtime.execution_hook(crate::runtime::HookPoint::SnapshotCommitted, &execution);
     }
     let reference = crate::checkpoint::SnapshotReference::RunContext { receipt };
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    runtime
+        .shared
+        .quiesce
+        .snapshot_committed(state.task.run_id, context.checkpoints().len());
     // A committed terminal snapshot ends the restart boundary this run inherited with its
     // restore. A checkpoint the loop recorded itself stays: the restart that asked for it
     // judges the run as before.

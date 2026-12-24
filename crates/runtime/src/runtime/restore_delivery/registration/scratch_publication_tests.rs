@@ -75,6 +75,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         trigger: None,
                         turn_completed: true,
                         idle_turn_observed: false,
+                        sdk_finished: None,
                         allowed_directories: Default::default(),
                         allowed_instructions: Default::default(),
                         project_rule_injections: Default::default(),

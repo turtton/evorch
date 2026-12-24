@@ -191,6 +191,20 @@ pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<St
     host_continuity_broken_with(previous, next, &[HOST_INSTRUCTIONS.to_owned()])
 }
 
+/// The request after a new session's first one (`previous`) keeps what the host owns of it and
+/// the mock's cache, derived from the input it received, reused all of `previous` but the
+/// 32-token tolerance of the cache gate.
+pub fn assert_next_turn_reuses(previous: &Recorded, next: &Recorded) {
+    assert_eq!(host_continuity_broken(previous, next), None);
+    let allowed = 32 * super::mock::BYTES_PER_TOKEN;
+    assert!(
+        next.cached_bytes + allowed >= previous.prompt_bytes,
+        "the next turn reused {} of {} bytes",
+        next.cached_bytes,
+        previous.prompt_bytes
+    );
+}
+
 /// The same comparison for a run whose host instructions are `instructions` (the host's own
 /// system text, not the fixture default): carried exactly once, unchanged, in each request.
 pub fn host_continuity_broken_with(

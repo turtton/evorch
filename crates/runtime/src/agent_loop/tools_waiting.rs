@@ -258,6 +258,11 @@ impl LoopState {
                 return false;
             }
         }
+        // A finished run that its user continues has no tool wait: its history is replaced once,
+        // by the host summary that starts the run's new session, before its first request.
+        if self.sdk_finished.is_some() {
+            return self.summarize_finished_run().await;
+        }
         if !summarizable {
             return self.summarize_unreadable_restore().await;
         }
@@ -368,6 +373,91 @@ impl LoopState {
                 stop_refusal_guidance(&error.to_string(), self.task.parent.is_none())
             ));
         }
+        false
+    }
+
+    /// The host summary that continues a finished SDK run in a new session, before its first
+    /// request (ADR 0048, host summary boundary of a finished run). It does not ask the general
+    /// judgement of a stopped boundary: the run holds the pending record of its own accepted
+    /// continuation, which that judgement refuses for everyone else, and only the provider's stage
+    /// (which judges the old session's stop and turns the record into a started boundary) decides.
+    /// Nothing is sent here and no call is dispatched.
+    ///
+    /// A summary that cannot be made leaves the history as it was and ends the run with the
+    /// reason, the user's message staying in its history.
+    async fn summarize_finished_run(&mut self) -> bool {
+        use crate::sdk_finished as finished;
+        let Some(plan) = self.sdk_finished.take() else {
+            return true;
+        };
+        let run = self.task.run_id.to_string();
+        if !matches!(
+            providers::provider::claude_agent_sdk::pending_of(&run),
+            Ok(Some(_))
+        ) {
+            self.finish_error(finished::inconsistent(
+                "the record of its accepted continuation is not its own pending one",
+            ));
+            return false;
+        }
+        let carry = finished::carry_start(
+            &self.context.messages,
+            self.context
+                .latest_checkpoint()
+                .map(|checkpoint| checkpoint.range.1),
+            plan.completed,
+        );
+        if !finished::input_follows(
+            &self.context.messages,
+            finished::raw_from(&self.context.messages, carry),
+        ) {
+            self.finish_error(finished::no_input_follows(&run));
+            return false;
+        }
+        let error = loop {
+            match crate::compaction::compact_finished(self, plan).await {
+                Ok(_) => return true,
+                Err(error) => {
+                    if self.clean_retired {
+                        return false;
+                    }
+                    if matches!(
+                        error,
+                        crate::compaction::CompactionError::Runtime(
+                            crate::RuntimeError::ResidentWithdrawn
+                        )
+                    ) {
+                        if !self
+                            .quiesce_safe_point(
+                                crate::checkpoint::CheckpointBoundary::BeforeModelRequest,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break error;
+                }
+            }
+        };
+        if let Some(kind) = self.interrupted() {
+            self.finish_interrupted(kind);
+            return false;
+        }
+        let reason = match error {
+            crate::compaction::CompactionError::Finished(reason) => reason,
+            other => {
+                let shown = other.to_string();
+                finished::refused_summary(
+                    &run,
+                    &shown,
+                    stop_refusal_guidance(&shown, true),
+                    shown.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG),
+                )
+            }
+        };
+        self.finish_error(reason);
         false
     }
 

@@ -282,6 +282,9 @@ pub(crate) struct LoopState {
     answered_questions: std::collections::HashSet<String>,
     pub(crate) resumed: bool,
     pub(crate) completed_turn_end: Option<usize>,
+    /// A finished SDK root run that its user continued: the loop summarizes its history into a
+    /// new SDK session before its first request.
+    pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
     /// reload of the model cannot lose it; the saved pins carry it.
@@ -436,6 +439,7 @@ impl LoopState {
             answered_questions: Default::default(),
             resumed: false,
             completed_turn_end: None,
+            sdk_finished: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
@@ -631,6 +635,11 @@ pub(crate) async fn run_agent(
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
     let restored_turn_observed = matches!(&restored, Some(state) if state.idle_turn_observed);
+    // Not a closure: the lint baseline keys the sites of this function by the order of its closures.
+    let sdk_finished = match &restored {
+        Some(state) => state.sdk_finished,
+        None => None,
+    };
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     let restored_host_inputs = restored
@@ -793,6 +802,7 @@ pub(crate) async fn run_agent(
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
+    state.sdk_finished = sdk_finished;
     // What the saved run knew: the restored pins are in the model by now.
     state.first_sdk_ends = state.saved_first_sdk_ends();
     state.host_input_ledger =

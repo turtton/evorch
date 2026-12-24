@@ -115,6 +115,38 @@ pub enum BoundaryFact {
     Compaction { checkpoint: String },
     /// The run moved to this role-chain member (an opaque routing identity).
     Member { to: String },
+    /// A run that had finished and whose SDK session ended with it is continued in place by a
+    /// message of its user. Declared beside the compaction that carries the host summary, and
+    /// nothing else: it is not a restart and says nothing about one.
+    Finished(FinishedFact),
+}
+
+/// How a finished run ended, and whether the host can prove its last request was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishedFact {
+    pub phase: FinishedPhase,
+    /// The host cannot prove that the run's last SDK request was settled: the summary and the
+    /// boundary record mark the new session's input as a possible duplicate.
+    pub last_request_unknown: bool,
+}
+
+/// The terminal phase a continued run was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishedPhase {
+    Done,
+    Error,
+    Stopped,
+}
+
+impl FinishedPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 /// The safe point a run stopped at with a completed tool batch the SDK never received. The set is
@@ -148,6 +180,7 @@ pub enum BoundaryFactKind {
     CompletedBatch,
     Compaction,
     Member,
+    Finished,
 }
 
 impl BoundaryFactKind {
@@ -162,6 +195,7 @@ impl BoundaryFactKind {
             Self::CompletedBatch => "completed_batch",
             Self::Compaction => "compaction",
             Self::Member => "member",
+            Self::Finished => "finished",
         }
     }
 }
@@ -178,6 +212,7 @@ impl BoundaryFact {
             Self::CompletedBatch { .. } => BoundaryFactKind::CompletedBatch,
             Self::Compaction { .. } => BoundaryFactKind::Compaction,
             Self::Member { .. } => BoundaryFactKind::Member,
+            Self::Finished(_) => BoundaryFactKind::Finished,
         }
     }
 }
@@ -440,7 +475,11 @@ impl SdkBoundary {
                 // else.
                 let unactivated = BoundaryFactKind::Unactivated;
                 let compaction = BoundaryFactKind::Compaction;
+                // A finished run's continuation stands beside its compaction, nothing else.
+                let finished = BoundaryFactKind::Finished;
                 if a == b
+                    || (a == finished && b != compaction)
+                    || (b == finished && a != compaction)
                     || a == BoundaryFactKind::Restored
                     || b == BoundaryFactKind::Restored
                     || (a == unactivated && b != compaction)

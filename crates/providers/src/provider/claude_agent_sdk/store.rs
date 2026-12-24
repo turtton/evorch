@@ -1510,6 +1510,14 @@ impl RunDir {
     /// # Errors
     /// What could not be read or removed.
     pub(super) fn reclaim(&self, end: End) -> std::io::Result<()> {
+        // A run directory that is itself a link is not the run's: only the link goes, whatever
+        // it points at is never listed or touched.
+        match std::fs::symlink_metadata(&self.0) {
+            Ok(meta) if meta.file_type().is_symlink() => return std::fs::remove_file(&self.0),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
         if end == End::Deleted {
             return self.remove();
         }
@@ -1523,23 +1531,26 @@ impl RunDir {
             Ok(None) => false,
             Err(refusal) => return Err(std::io::Error::other(refusal.to_string())),
         };
-        if !(boundary_record || unfinished) {
-            return self.remove();
-        }
+        // With neither record the run has no boundary to settle, and only the launch record stays
+        // (a finished run is continued in place on the evidence of its last tree's stop, and that
+        // is all of it that is read): the binding and the boundary record are never there to keep.
+        let boundaries = boundary_record || unfinished;
         let entries = match std::fs::read_dir(&self.0) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
+        let mut launch_kept = false;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             // The launch record is kept as a regular file only: a directory or a link of that name
             // is not one (a link is removed, not followed).
-            if name == BINDING_FILE
-                || name == super::intent::INTENT_FILE
-                || (name == super::stop::LAUNCH_FILE && entry.file_type()?.is_file())
-            {
+            if name == super::stop::LAUNCH_FILE && entry.file_type()?.is_file() {
+                launch_kept = true;
+                continue;
+            }
+            if boundaries && (name == BINDING_FILE || name == super::intent::INTENT_FILE) {
                 continue;
             }
             let path = entry.path();
@@ -1549,7 +1560,11 @@ impl RunDir {
                 std::fs::remove_file(&path)?;
             }
         }
-        Ok(())
+        if boundaries || launch_kept {
+            return Ok(());
+        }
+        // No launch record to keep either: the directory goes with the rest.
+        self.remove()
     }
 
     /// Removes the copy and the record. A missing directory is already done.
@@ -4203,7 +4218,8 @@ mod tests {
     // When: the run ends as a terminal run
     // Then: only a regular `launch.json` stays, byte for byte, beside the boundary record; a
     //       directory of that name goes with its content, a link goes and its target is not
-    //       touched, a tmp file goes; a run with no boundary leaves nothing whatever the file is
+    //       touched, a tmp file goes; a run with no boundary keeps a regular `launch.json` alone and
+    //       nothing else, and a deleted run leaves nothing whatever the file is
     #[test]
     fn a_terminal_run_keeps_its_launch_record_as_a_regular_file_only() {
         use std::os::unix::fs::symlink;
@@ -4259,12 +4275,84 @@ mod tests {
             dir.reclaim(End::Terminal).unwrap();
             assert_eq!(names(&dir), wanted, "{kind}: ending again changes nothing");
 
-            let (_temp, dir, _) = make(kind, false);
+            // No boundary record: a finished run is continued in place on the evidence of its
+            // last tree's stop, so a regular launch record alone stays and nothing else does.
+            let (_temp, dir, outside) = make(kind, false);
             dir.reclaim(End::Terminal).unwrap();
-            assert!(
-                !dir.0.exists(),
-                "{kind}: without a boundary nothing is left"
+            if kind == "file" {
+                assert_eq!(
+                    names(&dir),
+                    [launch.to_owned()],
+                    "{kind}: only the launch record"
+                );
+                assert_eq!(std::fs::read(dir.0.join(launch)).unwrap(), LAUNCH);
+            } else {
+                assert!(
+                    !dir.0.exists(),
+                    "{kind}: without a boundary or a regular launch record nothing is left"
+                );
+            }
+            assert_eq!(
+                std::fs::read(&outside).unwrap(),
+                LAUNCH,
+                "{kind}: a link's target"
             );
+            let (_temp, dir, _) = make(kind, false);
+            dir.reclaim(End::Deleted).unwrap();
+            assert!(!dir.0.exists(), "{kind}: a deleted run leaves nothing");
+        }
+    }
+
+    // Given: a run directory that is itself a link to a directory outside the run, whose content
+    //        looks like a run's (records, a launch record, a directory)
+    // When: the run ends as a terminal run (with and without a boundary record there) or is deleted
+    // Then: only the link is removed; the target and everything in it stay byte for byte
+    #[test]
+    fn ending_a_run_whose_directory_is_a_link_removes_the_link_only() {
+        use std::os::unix::fs::symlink;
+        let launch = super::super::stop::LAUNCH_FILE;
+        for (end, name) in [
+            (End::Terminal, "terminal"),
+            (End::Terminal, "terminal-with-boundary"),
+            (End::Deleted, "deleted"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("elsewhere");
+            std::fs::create_dir_all(target.join("config/projects")).unwrap();
+            std::fs::write(target.join("config/projects/t.jsonl"), b"{}").unwrap();
+            std::fs::write(target.join(launch), b"launch").unwrap();
+            std::fs::write(target.join("notes.txt"), b"not the run's").unwrap();
+            if name == "terminal-with-boundary" {
+                std::fs::write(target.join("intent.json"), b"{}").unwrap();
+            }
+            let snapshot = |root: &Path| -> Vec<(String, Option<Vec<u8>>)> {
+                let mut all = Vec::new();
+                let mut stack = vec![root.to_owned()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let path = entry.unwrap().path();
+                        let shown = path.strip_prefix(root).unwrap().display().to_string();
+                        if path.is_dir() {
+                            stack.push(path);
+                            all.push((shown, None));
+                        } else {
+                            all.push((shown, Some(std::fs::read(&path).unwrap())));
+                        }
+                    }
+                }
+                all.sort();
+                all
+            };
+            let before = snapshot(&target);
+            let dir = RunDir(temp.path().join("run"));
+            symlink(&target, &dir.0).unwrap();
+            dir.reclaim(end).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&dir.0).is_err(),
+                "{name}: the link is gone"
+            );
+            assert_eq!(snapshot(&target), before, "{name}: the target is untouched");
+            dir.reclaim(end).unwrap();
         }
     }
 

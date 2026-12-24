@@ -85,6 +85,9 @@ pub(crate) enum CompactionError {
     StoppedTail(String),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
+    /// The continuation of a finished run is refused: the complete reason, as the user is told.
+    #[error("{0}")]
+    Finished(String),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
 }
@@ -396,19 +399,58 @@ async fn compact_restart(
     state: &mut LoopState,
     restart: Vec<providers::sdk_boundary::BoundaryFact>,
 ) -> Result<CompactionOutcome, CompactionError> {
+    compact_restart_with(state, restart, None).await
+}
+
+/// The host summary that continues a finished SDK run in a new session (ADR 0048, host summary
+/// boundary of a finished run): the history before the last point the host proved a turn
+/// complete (or the latest checkpoint) is summarized, the input since then is carried in the
+/// checkpoint, and the user input the run has not answered stays raw after it. The boundary is
+/// the compaction and the finished-run fact beside it, and nothing else. The provider has judged
+/// the old session's stop and holds the durable mark of the continuation; nothing is sent here
+/// and no call is dispatched.
+///
+/// A destination that is no longer the SDK backend is an error: the run's accepted input would
+/// stay marked, and a request elsewhere would not be the continuation that was accepted.
+pub(crate) async fn compact_finished(
+    state: &mut LoopState,
+    plan: crate::sdk_finished::FinishedPlan,
+) -> Result<CompactionOutcome, CompactionError> {
+    if !sdk_summary_destination(state).await {
+        return Err(CompactionError::PrepareFailed(
+            "the run's next request is no longer routed to the SDK backend".into(),
+        ));
+    }
+    let restart = vec![providers::sdk_boundary::BoundaryFact::Finished(
+        providers::sdk_boundary::FinishedFact {
+            phase: plan.phase,
+            last_request_unknown: plan.unknown,
+        },
+    )];
+    compact_restart_with(state, restart, Some(plan)).await
+}
+
+async fn compact_restart_with(
+    state: &mut LoopState,
+    restart: Vec<providers::sdk_boundary::BoundaryFact>,
+    finished: Option<crate::sdk_finished::FinishedPlan>,
+) -> Result<CompactionOutcome, CompactionError> {
     state.restart_place = wait_for_restart_place(state).await?;
     let before = (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
+        state.compaction.finished,
     );
     state.compaction.sdk_projection = true;
     state.compaction.restart_summary = true;
+    state.compaction.finished = finished;
     let result = compact_now_inner(state, CompactionReason::Manual, None, true, &restart).await;
     // A place the staging did not use (the compaction ended first) goes back here.
     state.restart_place = None;
     (
         state.compaction.sdk_projection,
         state.compaction.restart_summary,
+        state.compaction.finished,
     ) = before;
     let outcome = result?;
     state.compaction.restart_b_pending = true;
@@ -845,7 +887,27 @@ pub(crate) async fn compact_candidate(
     });
     // A session that starts from a checkpoint is given user input only, so nothing but the
     // latest input may stay raw after the cut.
-    let mut plan = if state.compaction.restart_summary || (idle_reason && sdk) {
+    let finished_cut = state.compaction.finished.map(|plan| {
+        let carry_from = crate::sdk_finished::carry_start(
+            &context.messages,
+            context
+                .latest_checkpoint()
+                .map(|checkpoint| checkpoint.range.1),
+            plan.completed,
+        );
+        FinishedCut {
+            carry_from,
+            raw_from: crate::sdk_finished::raw_from(&context.messages, carry_from),
+            unknown: plan.unknown,
+        }
+    });
+    let mut plan = if let Some(finished) = finished_cut {
+        // A finished run's continuation: everything before the input the run has not answered
+        // is the checkpoint's; that input stays raw after it.
+        let end = indexed.partition_point(|(index, _)| *index < finished.raw_from);
+        cut::select_cut_before(&compaction_messages, protected_prefix, end)
+            .ok_or(CompactionError::NothingToCompact)?
+    } else if state.compaction.restart_summary || (idle_reason && sdk) {
         // A finished turn waits for its next input: the whole history is the checkpoint's and
         // that input is the one user message that follows it.
         cut::select_whole_cut(&compaction_messages, protected_prefix)
@@ -1131,6 +1193,7 @@ pub(crate) async fn compact_candidate(
                 text_view.as_ref(),
                 column_reserve,
                 idle_reason,
+                finished_cut,
             ),
             &mut sdk_built,
         )
@@ -1192,6 +1255,12 @@ pub(crate) async fn compact_candidate(
             }
             if matches!(error, summary::SummarizeError::ProtectedContent { .. }) {
                 return Err(CompactionError::PrepareFailed(error.to_string()));
+            }
+            if let summary::SummarizeError::SdkProjection(
+                sdk_projection::ProjectionError::Finished(reason),
+            ) = error
+            {
+                return Err(CompactionError::Finished(reason));
             }
             let error = CompactionError::SummarizeFailed(error.to_string());
             failure_diagnostic(state, reason, &error.to_string());
@@ -2039,6 +2108,7 @@ async fn resummarize_history(
                 None,
                 sdk_after_batch::Reserve::default(),
                 false,
+                None,
             ),
             &mut sdk_built,
         )
@@ -2262,6 +2332,15 @@ fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(),
     Ok(())
 }
 
+/// Where a finished run's checkpoint carries input from, and where the current input starts (raw
+/// indices), and whether the notice of a possible duplicate rides with it.
+#[derive(Clone, Copy)]
+struct FinishedCut {
+    carry_from: usize,
+    raw_from: usize,
+    unknown: bool,
+}
+
 /// What the SDK projection hands the checkpoint: its body, the typed data, the user input
 /// that rides with the results, and the working-memory attachment counted in the budget.
 struct SdkParts {
@@ -2285,6 +2364,7 @@ fn sdk_parts(
     view: Option<&Result<crate::context::TextCompactionView, &'static str>>,
     column_reserve: sdk_after_batch::Reserve,
     idle: bool,
+    finished: Option<FinishedCut>,
 ) -> Result<SdkParts, summary::SummarizeError> {
     if let Some(Err(unreadable)) = view {
         return Err(sdk_projection::ProjectionError::UnreadableProtected(unreadable).into());
@@ -2309,6 +2389,44 @@ fn sdk_parts(
             })
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
+    // A finished run's checkpoint also carries the input since its last proved turn and, when the
+    // host cannot prove its last request was settled, the notice of a possible duplicate. Both
+    // are counted before the body is built, and neither is ever cut to make room.
+    let (finished_blocks, counted) = match finished {
+        Some(cut) => {
+            let mut blocks = Vec::new();
+            if cut.unknown {
+                blocks.push(ContentBlock::Text {
+                    text: sdk_projection::DUPLICATE_NOTICE.to_owned(),
+                });
+            }
+            blocks.extend(sdk_projection::finished_carried_blocks(
+                &context.messages,
+                (cut.carry_from, cut.raw_from),
+            )?);
+            let held = counted.saturating_add(sdk_projection::blocks_bytes(&blocks));
+            (Some(blocks), held)
+        }
+        None => (None, counted),
+    };
+    let finished_refusal = |error: sdk_projection::ProjectionError| match (finished, error) {
+        (Some(cut), sdk_projection::ProjectionError::Overflow { required, limit }) => {
+            sdk_projection::ProjectionError::Finished(crate::sdk_finished::does_not_fit(
+                &state.caller_run_id().to_string(),
+                required,
+                sdk_projection::calls_in(&context.messages, (cut.carry_from, cut.raw_from)),
+                limit,
+            ))
+        }
+        (
+            Some(_),
+            error @ (sdk_projection::ProjectionError::Batch(_)
+            | sdk_projection::ProjectionError::Correspondence(_)),
+        ) => sdk_projection::ProjectionError::Finished(crate::sdk_finished::inconsistent(
+            &format!("a tool batch of its history cannot be recorded: {error}"),
+        )),
+        (_, error) => error,
+    };
     // The memo has been read once and the history is located and checked once; only the build is
     // repeated. The checkpoint's share of the limit leaves the column's share out: `wanted`
     // first, and, if the checkpoint's own required part does not fit then, `required` once more.
@@ -2350,13 +2468,41 @@ fn sdk_parts(
             {
                 column = column_reserve.required;
             }
-            Err(failure) => return Err(failure.into()),
+            Err(failure) => return Err(finished_refusal(failure).into()),
         }
     };
+    if let Some(cut) = finished {
+        let run = state.caller_run_id().to_string();
+        let range = (cut.carry_from, cut.raw_from);
+        match sdk_projection::calls_recorded(&context.messages, range, &built.data) {
+            Ok(()) => {}
+            Err(sdk_projection::CallsRecord::Mismatched) => {
+                return Err(sdk_projection::ProjectionError::Finished(
+                    crate::sdk_finished::inconsistent(
+                        "a tool batch of its history does not match its results",
+                    ),
+                )
+                .into());
+            }
+            Err(sdk_projection::CallsRecord::Omitted) => {
+                return Err(sdk_projection::ProjectionError::Finished(
+                    crate::sdk_finished::does_not_fit(
+                        &run,
+                        counted.saturating_add(built.body.len()),
+                        sdk_projection::calls_in(&context.messages, range),
+                        limit,
+                    ),
+                )
+                .into());
+            }
+        }
+    }
     Ok(SdkParts {
         body: built.body,
         data: built.data,
-        carried: if idle {
+        carried: if let Some(blocks) = finished_blocks {
+            blocks
+        } else if idle {
             // The turn an idle checkpoint covers was answered: its input is handed on as a record
             // of answered input (with its place in the history and its state), never as the
             // latest instruction, which the new session would read as one still to be done.

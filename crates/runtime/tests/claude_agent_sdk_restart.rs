@@ -21,6 +21,8 @@ mod evaluator_report_fixture;
 #[macro_use]
 #[path = "claude_agent_sdk_restart/in_flight.rs"]
 mod in_flight;
+#[path = "claude_agent_sdk_restart/finished_commit.rs"]
+mod finished_commit;
 #[path = "claude_agent_sdk_restart/module_fix_delegate.rs"]
 mod module_fix_delegate;
 #[path = "module_fix_delegate_fixture/mod.rs"]
@@ -7913,4 +7915,38 @@ async fn a_run_that_waited_for_a_place_and_was_left_out_of_a_stop_resumes_by_han
     assert!(reuses_previous_input(&requests[1], &requests[2]));
     sdk::suspend_all().await;
     restarted.rig.settle().await;
+}
+
+/// A finished SDK root is continued in place by its user's message: the call is accepted, one
+/// host summary request starts the run's new session, and the run waits for its next input. The
+/// run is then ended. `events` is a subscription taken before the call.
+async fn assert_continued_in_place(
+    rig: &Rig,
+    process: &Process,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    continued: Result<RunId, runtime::RuntimeError>,
+    sent_before: usize,
+) {
+    continued.expect("a finished SDK root is continued by its user's message");
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent_before + 1,
+        "one host summary request starts the new session"
+    );
+    turn(process, events, run, "the next normal turn").await;
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "one request for the next turn"
+    );
+    claude_agent_sdk_support::continuity::assert_next_turn_reuses(
+        &requests[sent_before],
+        &requests[sent_before + 1],
+    );
+    process.runtime.cancel(run).unwrap();
+    process.runtime.wait(run).await.unwrap();
+    rig.settle().await;
 }

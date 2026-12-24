@@ -248,6 +248,17 @@ fn binding_json(run_dir: &std::path::Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(run_dir.join("binding.json")).unwrap()).unwrap()
 }
 
+/// What a finished run whose copy is not kept leaves: its dir holds nothing but its launch
+/// record, a regular file (a continuation of the finished run reads the stop evidence there).
+fn assert_only_launch_record(run_dir: &std::path::Path, why: &str) {
+    let names: Vec<String> = std::fs::read_dir(run_dir)
+        .unwrap_or_else(|error| panic!("{why}: the dir is gone: {error}"))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["launch.json"], "{why}");
+    assert!(run_dir.join("launch.json").is_file(), "{why}");
+}
+
 impl Rig {
     /// The request that continues `RUN` after `answer`, the answer to `Rig::request(run, first)`.
     fn continuation(run: &str, first: &str, answer: Message, next: &str) -> ChatRequest {
@@ -431,9 +442,10 @@ async fn a_thread_deleted_on_no_runtime_while_a_finished_run_retires_leaves_noth
 // Given: a finished run whose session cannot be confirmed stopped / has no session left / whose
 //        record on disk is not the one the session wrote
 // When: the run is finished
-// Then: it is ended as a release does: nothing of its copy stays
+// Then: it is ended as a release does: nothing of its copy stays but its launch record (the
+//       evidence of its last tree's stop, which is all a continuation of the finished run reads)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_run_whose_stop_is_not_confirmed_keeps_nothing() {
+async fn a_finished_run_whose_stop_is_not_confirmed_keeps_only_its_launch_record() {
     const RUN: &str = "finish-blind";
     let rig = Rig::new().await;
     rig.client
@@ -445,11 +457,11 @@ async fn a_finished_run_whose_stop_is_not_confirmed_keeps_nothing() {
     finish_run(RUN);
     wait_retired().await;
     retire_with_proc_source_for_tests(None);
-    assert!(!run_dir.exists(), "an unconfirmed stop keeps no copy");
+    assert_only_launch_record(&run_dir, "an unconfirmed stop keeps no copy");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_run_without_a_session_keeps_nothing() {
+async fn a_finished_run_without_a_session_keeps_only_its_launch_record() {
     const RUN: &str = "finish-no-session";
     let rig = Rig::new().await;
     rig.client
@@ -465,14 +477,11 @@ async fn a_finished_run_without_a_session_keeps_nothing() {
     );
     finish_run(RUN);
     wait_retired().await;
-    assert!(
-        !run_dir.exists(),
-        "no session of the run was there to keep it"
-    );
+    assert_only_launch_record(&run_dir, "no session of the run was there to keep it");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_run_whose_record_is_not_the_sessions_keeps_nothing() {
+async fn a_finished_run_whose_record_is_not_the_sessions_keeps_only_its_launch_record() {
     const RUN: &str = "finish-changed";
     let rig = Rig::new().await;
     rig.client
@@ -489,10 +498,7 @@ async fn a_finished_run_whose_record_is_not_the_sessions_keeps_nothing() {
     .unwrap();
     finish_run(RUN);
     wait_retired().await;
-    assert!(
-        !run_dir.exists(),
-        "a record the session did not write is not kept"
-    );
+    assert_only_launch_record(&run_dir, "a record the session did not write is not kept");
 }
 
 // Given: the resident limit is 1 and a finished run's retirement is held, so its end is pending
@@ -563,10 +569,11 @@ async fn a_request_that_waits_for_a_finished_run_finds_its_slot_and_scratch_free
 // Given: a finished run whose transcript copy holds a credential-shaped value (assembled here,
 //        never a real one), or a link, or cannot be read
 // When: the run is finished
-// Then: the copy is not kept, though the record and the stop are as a kept copy needs: the copy
+// Then: the copy is not kept (only the launch record stays), though the record and the stop are
+//       as a kept copy needs: the copy
 //       was written before the host redacted its own saved history
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_run_whose_copy_shows_a_credential_or_cannot_be_inspected_keeps_nothing() {
+async fn a_finished_run_whose_copy_shows_a_credential_or_a_link_keeps_only_its_launch_record() {
     let rig = Rig::new().await;
     let credential = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
     for (run, plant) in [
@@ -587,11 +594,14 @@ async fn a_finished_run_whose_copy_shows_a_credential_or_cannot_be_inspected_kee
         }
         finish_run(run);
         wait_retired().await;
-        assert_eq!(
-            run_dir.exists(),
-            plant == 2,
-            "{run}: only a copy that shows nothing and can be read whole is kept"
-        );
+        if plant == 2 {
+            assert!(
+                run_dir.join("binding.json").is_file(),
+                "{run}: a copy that shows nothing and can be read whole is kept"
+            );
+        } else {
+            assert_only_launch_record(&run_dir, &format!("{run}: the copy is not kept"));
+        }
         forget_run(run);
         wait_retired().await;
         assert!(!run_dir.exists());
@@ -699,10 +709,11 @@ async fn a_finished_run_after_a_summary_boundary_keeps_only_the_copy_its_record_
 // Given: a run taken over at a summary boundary whose `stage/` is a link (the earlier sessions'
 //        copies cannot be told apart from what lies behind it, and a link is not followed)
 // When: the run is finished
-// Then: it is ended as a release does: nothing of it stays, and what the link points at is
+// Then: it is ended as a release does: nothing of it stays but its launch record, and what the
+//       link points at is
 //       untouched
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_run_after_a_summary_boundary_whose_stage_is_a_link_keeps_nothing() {
+async fn a_finished_run_after_a_boundary_with_a_linked_stage_keeps_only_its_launch_record() {
     const RUN: &str = "finish-after-boundary-link";
     let rig = Rig::new().await;
     run_after_a_summary_boundary(&rig, RUN).await;
@@ -716,8 +727,12 @@ async fn a_finished_run_after_a_summary_boundary_whose_stage_is_a_link_keeps_not
     finish_run(RUN);
     wait_retired().await;
 
-    assert!(!run_dir.exists(), "nothing of the run stays");
-    assert!(rig.leftovers().is_empty(), "{:?}", rig.leftovers());
+    assert_only_launch_record(&run_dir, "nothing but its launch record stays");
+    assert_eq!(
+        rig.leftovers(),
+        [run_dir.clone(), run_dir.join("launch.json")],
+        "only the run dir and its launch record are left"
+    );
     assert!(
         elsewhere.path().join("other").is_dir(),
         "the link was not followed"

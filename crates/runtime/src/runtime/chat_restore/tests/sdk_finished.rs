@@ -109,10 +109,12 @@ fn save_pins(fixture: &Fixture, run: RunId, pins: Vec<crate::RoutePinRecord>) {
         .unwrap();
 }
 
-// Given: a Done root whose history the SDK backend answered in, and whose SDK session is gone
+// Given: a Done root whose history the SDK backend answered in, and whose SDK session is gone,
+//        in a core whose records cannot show that no session record is left (no process ledger)
 // When: a follow-up is sent to it
 // Then: it is refused with the reason before any run is registered or model input is sent; the
-//       model was asked about this run's own request
+//       model was asked about this run's own request (the continuation that is allowed is
+//       covered by the SDK E2E `finished_continuation`)
 #[tokio::test]
 async fn follow_up_to_a_finished_sdk_root_is_refused_with_a_reason() {
     let (fixture, stub) = fixture_with(|_, _| true);
@@ -131,6 +133,8 @@ async fn follow_up_to_a_finished_sdk_root_is_refused_with_a_reason() {
         panic!("expected a refused restore, got {result:?}");
     };
     assert!(reason.contains("Claude Agent SDK") && reason.contains("new run or thread"));
+    assert!(reason.contains("nothing was sent"), "{reason}");
+    assert!(!reason.contains("/continue"), "{reason}");
     assert_eq!(
         *fixture.runtime.entry(run).unwrap().phase_rx.borrow(),
         AgentRunPhase::Done

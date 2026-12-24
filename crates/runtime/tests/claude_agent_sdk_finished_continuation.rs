@@ -1,8 +1,10 @@
 #![cfg(target_os = "linux")]
-//! #1761: a run served by the Claude Agent SDK backend that has finished is not continued: its
-//! session ended with it, and a follow-up must be refused with a reason instead of registering a
-//! run that fails. The SDK runs against the pinned bundle and the offline loopback mock; nothing
-//! leaves the machine, and no test here waits on a clock.
+//! #1761: a run served by the Claude Agent SDK backend that has finished lost its session with it.
+//! While that session is still being released, a follow-up is refused with a reason instead of
+//! registering a run that fails; once it is gone, the follow-up continues the run in place from one
+//! host summary (`finished_continuation` of the summary E2E covers that path in full). The SDK
+//! runs against the pinned bundle and the offline loopback mock; nothing leaves the machine, and
+//! no test here waits on a clock.
 mod claude_agent_sdk_support;
 
 use std::sync::{Arc, Mutex};
@@ -59,10 +61,11 @@ fn refusal(result: Result<runtime::RunId, RuntimeError>) -> String {
 // Given: a chat the SDK answered in, stopped while the end of its session is held half way (its
 //        record is still on disk, about to be reclaimed)
 // When: a follow-up is sent to it, then again once the end is done
-// Then: both are refused before any run is registered or request sent; the first says the
-//       session is still being released; nothing reaches the SDK again
+// Then: the first is refused before any run is registered or request sent, and says the session
+//       is still being released and that nothing was sent; the second continues the run in place:
+//       one host summary request starts its new session, and nothing was sent in between
 #[tokio::test(flavor = "multi_thread")]
-async fn a_follow_up_to_an_sdk_chat_is_refused_while_its_session_is_released_and_after() {
+async fn a_follow_up_to_an_sdk_chat_is_refused_while_its_session_is_released_and_continues_after() {
     let rig = Rig::start().await.with_storage();
     let mut events = rig.bus.subscribe();
     let run = rig.chat("sdk-finished", "first question");
@@ -94,16 +97,28 @@ async fn a_follow_up_to_an_sdk_chat_is_refused_while_its_session_is_released_and
     rig.settle().await;
     retire_with_proc_source_for_tests(None);
     assert!(!run_end_pending(&run.to_string()));
-    let after = refusal(
-        rig.runtime
-            .continue_goal(run, "again".into(), RunConfig::default()),
-    );
-    assert!(after.contains("has finished"), "{after}");
-    assert!(after.contains("new run or thread"), "{after}");
-
-    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent again");
     assert_eq!(
-        rig.runtime.inspect_agent(run).unwrap().phase,
-        AgentRunPhase::Stopped
+        rig.mock.requests().len(),
+        sent,
+        "nothing was sent while it was refused"
     );
+
+    let mut later = rig.bus.subscribe();
+    rig.runtime
+        .continue_goal(run, "again".into(), RunConfig::default())
+        .expect("the run is continued once its session is gone");
+    until_phase(&mut later, run, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent + 1,
+        "one host summary request starts the new session"
+    );
+
+    rig.runtime
+        .send_message(run, "the next normal turn".into())
+        .unwrap();
+    until_phase(&mut later, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 2, "one request for the next turn");
+    continuity::assert_next_turn_reuses(&requests[sent], &requests[sent + 1]);
 }

@@ -14,6 +14,7 @@ mod bundle;
 mod child_area;
 mod client;
 mod convert;
+mod finished;
 mod fork;
 mod hub;
 mod input_report;
@@ -54,6 +55,11 @@ pub use bundle::{BridgeBundle, BundleError, bundled_bundle, bundled_bundle_line,
 pub use client::{
     ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
     local_preflight, open_pinned_bundle,
+};
+#[cfg(feature = "live-test-endpoints")]
+pub use finished::write_finished_mark_for_tests;
+pub use finished::{
+    AcceptedInput, LastRequest, PendingView, accept_input, last_request_evidence, pending_of,
 };
 pub use hub::{
     AdoptError, CatalogEvidenceInput, CloseError, ClosedBoundary, EvidenceAttached, LaunchFailure,

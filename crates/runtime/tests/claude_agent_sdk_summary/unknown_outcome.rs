@@ -82,6 +82,27 @@ impl World {
         world
     }
 
+    /// Starts the same chain against the bridge that records each session's MCP tools/list.
+    async fn start_observing_mcp(name: &str) -> Self {
+        let other = another_member();
+        let rig =
+            Rig::start_observing_mcp_configured(then_a_provider_that_is_not_the_sdk(&other, None))
+                .await
+                .with_storage();
+        let events = rig.bus.subscribe();
+        let audit = rig.bus.subscribe();
+        let run = chain_chat(&rig, name);
+        let mut world = Self {
+            rig,
+            other,
+            events,
+            audit,
+            run,
+        };
+        until_phase(&mut world.events, run, AgentRunPhase::Waiting).await;
+        world
+    }
+
     async fn unopened() -> Self {
         let other = another_member();
         let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other, None))
@@ -292,13 +313,17 @@ impl World {
 
 // Given: a run on the SDK member with a confirmed position and another member behind it, and a
 //        turn whose request the model holds
-// When: the session's processes die while the turn is at the model
-// Then: the run ends with the outcome unknown (the observer saw a transport failure), nothing was
-//       sent to any member again, and the run is not continued
+// When: the session's processes die while the turn is at the model, then the user sends new input
+// Then: there is no resend before new input; the explicit input continues once, marked as a
+//       possible duplicate in a new session from one host-summary boundary
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ordinary_turn_whose_session_died_is_not_sent_elsewhere() {
-    let mut world = World::start("sdk-unknown-turn-died").await;
+async fn an_unknown_outcome_turn_is_not_resent_before_new_input_but_continues_once_marked() {
+    let mut world = World::start_observing_mcp("sdk-unknown-turn-died").await;
     world.after_a_turn().await;
+    let old_session = binding_of(&world.rig.copy_of(world.run).unwrap())["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let base = world.baseline();
     assert_eq!(sdk::live_sessions(), 1);
     world
@@ -311,7 +336,35 @@ async fn an_ordinary_turn_whose_session_died_is_not_sent_elsewhere() {
     world
         .assert_unknown(&base, "turn", 1, ProviderFailureKind::Transport)
         .await;
-    world.assert_not_continued().await;
+    let executed = world.rig.executed.count();
+    let texts = finished_continuation::continue_after_unknown(
+        &world.rig,
+        &mut world.events,
+        world.run,
+        "again",
+    )
+    .await;
+    assert_eq!(
+        world.rig.executed.count(),
+        executed,
+        "the recorded tool was not re-executed"
+    );
+    assert_eq!(world.other_requests(), 0, "no fallback provider was asked");
+    assert_eq!(texts.len(), 1, "one host summary carries the new input");
+    assert!(
+        texts[0].contains("結果不明"),
+        "the new session input marks the unknown request as a possible duplicate: {}",
+        texts[0]
+    );
+    assert!(texts[0].ends_with("again"), "{}", texts[0]);
+    let new_session = binding_of(&world.rig.copy_of(world.run).unwrap())["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        new_session, old_session,
+        "the continuation has a new SDK session"
+    );
 }
 
 // Given: the same run, and a Messages API that answers the turn with a 500

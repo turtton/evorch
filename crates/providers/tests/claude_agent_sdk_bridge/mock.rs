@@ -1495,9 +1495,17 @@ pub fn first_marker_line(body: &Value) -> Option<String> {
 }
 
 fn plan_reply(request: &Recorded) -> Reply {
+    // A host record quotes earlier inputs line by line (`> `): a marker inside a quote is a
+    // record of an input, not a request of this one.
+    let unquoted: String = request
+        .last_user_text
+        .lines()
+        .filter(|line| !line.starts_with("> "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let marker = |tag: &str| {
-        let start = request.last_user_text.find(&format!("[{tag}:"))?;
-        let rest = &request.last_user_text[start + tag.len() + 2..];
+        let start = unquoted.find(&format!("[{tag}:"))?;
+        let rest = &unquoted[start + tag.len() + 2..];
         let (name, rest) = rest.split_once(':')?;
         let end = rest.find(']')?;
         Some((
