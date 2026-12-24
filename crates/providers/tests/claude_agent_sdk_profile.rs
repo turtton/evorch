@@ -2903,9 +2903,30 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
         marker_block.clone(),
     ];
     expected.sort();
+    let heads = |body: &Value| -> Vec<String> {
+        body["messages"][0]["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .map(|block| {
+                        let text = block["text"].as_str().unwrap_or_default();
+                        format!(
+                            "{}:{}",
+                            text.len(),
+                            text.chars().take(80).collect::<String>().replace('\n', "|")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     assert_eq!(
-        differing, expected,
-        "only the billing header, the markers and the metadata differ"
+        differing,
+        expected,
+        "only the billing header, the markers and the metadata differ; first blocks a1 {:?} b1 {:?}",
+        heads(&a1),
+        heads(&b1)
     );
     let text_of = |body: &Value| {
         body["messages"][0]["content"][last_block]["text"]

@@ -6,7 +6,10 @@
 //! The sign-in and the run go to a loopback TLS stand-in of the official hosts. Like the SDK E2E
 //! these need the pinned bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail, never skip, without it.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 #[path = "../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 mod mock;

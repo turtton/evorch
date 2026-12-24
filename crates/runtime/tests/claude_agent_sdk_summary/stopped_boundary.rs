@@ -530,12 +530,12 @@ async fn a_stopped_boundary_that_never_committed_is_completed_when_the_run_is_co
     s.finish().await;
 }
 
-/// The process this test runs in, as a boundary record keeps a process (`{pid, start}`).
+/// The process this test runs in, as a boundary record keeps a process (`{pid, start}`), read
+/// through the host's own process source (`/proc` on Linux, the kernel's table on macOS).
 fn own_process() -> Value {
+    use providers::provider::claude_agent_sdk::{HostProc, ProcSource};
     let pid = std::process::id();
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let rest = stat.rsplit_once(')').unwrap().1;
-    let start: u64 = rest.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let start = HostProc.stat(pid).unwrap().unwrap().start;
     json!({ "pid": pid, "start": start })
 }
 

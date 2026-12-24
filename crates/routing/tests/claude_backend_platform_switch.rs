@@ -1,16 +1,16 @@
-//! The platform switch of ADR 0053: macOS builds the Agent SDK backend's wiring, but until the
-//! switch is turned on (step 6) a profile that chose the backend is refused there, as on any
-//! platform that does not offer it, and nothing is started.
-#![cfg(target_os = "macos")]
+//! The platform switch of ADR 0053: it is on for macOS on Apple silicon (step 6), so a profile
+//! that chose the Agent SDK backend builds its client there as on Linux. Building it starts no
+//! process and reads no credential.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use routing::ProviderProfile;
 use routing::factory::{FactoryOptions, build_subscription_clients};
 
-// Given: on macOS, a subscription profile that explicitly chose the Agent SDK backend
+// Given: on macOS (Apple silicon), a subscription profile that explicitly chose the Agent SDK backend
 // When: its clients are built
-// Then: the build is refused because the backend is not offered on this platform yet
+// Then: the build succeeds because the backend is offered on this platform
 #[test]
-fn an_explicit_sdk_backend_is_refused_while_the_platform_switch_is_off() {
+fn an_explicit_sdk_backend_is_built_with_the_platform_switch_on() {
     let config: config::ProviderProfileConfig = toml::from_str(
         r#"
 type = "anthropic-subscription"
@@ -19,11 +19,13 @@ backend = { type = "agent-sdk", offline_mock = { bundle = "/nix/store/x-bridge",
     )
     .unwrap();
     let profile = ProviderProfile::try_from(("sdk", &config)).unwrap();
-    const { assert!(!providers::provider::claude_agent_sdk::PLATFORM_ENABLED) };
+    const { assert!(providers::provider::claude_agent_sdk::PLATFORM_ENABLED) };
 
-    let Err(error) = build_subscription_clients(&profile, None, &FactoryOptions::default()) else {
-        panic!("the backend was built while the platform switch is off");
-    };
+    let built = build_subscription_clients(&profile, None, &FactoryOptions::default());
 
-    assert!(error.to_string().contains("needs Linux"), "{error}");
+    assert!(
+        built.is_ok(),
+        "{:?}",
+        built.err().map(|error| error.to_string())
+    );
 }
