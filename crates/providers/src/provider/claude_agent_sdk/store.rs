@@ -1510,6 +1510,14 @@ impl RunDir {
     /// # Errors
     /// What could not be read or removed.
     pub(super) fn reclaim(&self, end: End) -> std::io::Result<()> {
+        // A run directory that is itself a link is not the run's: only the link goes, whatever
+        // it points at is never listed or touched.
+        match std::fs::symlink_metadata(&self.0) {
+            Ok(meta) if meta.file_type().is_symlink() => return std::fs::remove_file(&self.0),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
         if end == End::Deleted {
             return self.remove();
         }
@@ -4292,6 +4300,59 @@ mod tests {
             let (_temp, dir, _) = make(kind, false);
             dir.reclaim(End::Deleted).unwrap();
             assert!(!dir.0.exists(), "{kind}: a deleted run leaves nothing");
+        }
+    }
+
+    // Given: a run directory that is itself a link to a directory outside the run, whose content
+    //        looks like a run's (records, a launch record, a directory)
+    // When: the run ends as a terminal run (with and without a boundary record there) or is deleted
+    // Then: only the link is removed; the target and everything in it stay byte for byte
+    #[test]
+    fn ending_a_run_whose_directory_is_a_link_removes_the_link_only() {
+        use std::os::unix::fs::symlink;
+        let launch = super::super::stop::LAUNCH_FILE;
+        for (end, name) in [
+            (End::Terminal, "terminal"),
+            (End::Terminal, "terminal-with-boundary"),
+            (End::Deleted, "deleted"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("elsewhere");
+            std::fs::create_dir_all(target.join("config/projects")).unwrap();
+            std::fs::write(target.join("config/projects/t.jsonl"), b"{}").unwrap();
+            std::fs::write(target.join(launch), b"launch").unwrap();
+            std::fs::write(target.join("notes.txt"), b"not the run's").unwrap();
+            if name == "terminal-with-boundary" {
+                std::fs::write(target.join("intent.json"), b"{}").unwrap();
+            }
+            let snapshot = |root: &Path| -> Vec<(String, Option<Vec<u8>>)> {
+                let mut all = Vec::new();
+                let mut stack = vec![root.to_owned()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let path = entry.unwrap().path();
+                        let shown = path.strip_prefix(root).unwrap().display().to_string();
+                        if path.is_dir() {
+                            stack.push(path);
+                            all.push((shown, None));
+                        } else {
+                            all.push((shown, Some(std::fs::read(&path).unwrap())));
+                        }
+                    }
+                }
+                all.sort();
+                all
+            };
+            let before = snapshot(&target);
+            let dir = RunDir(temp.path().join("run"));
+            symlink(&target, &dir.0).unwrap();
+            dir.reclaim(end).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&dir.0).is_err(),
+                "{name}: the link is gone"
+            );
+            assert_eq!(snapshot(&target), before, "{name}: the target is untouched");
+            dir.reclaim(end).unwrap();
         }
     }
 
