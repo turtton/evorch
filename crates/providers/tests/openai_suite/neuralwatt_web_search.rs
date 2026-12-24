@@ -60,6 +60,7 @@ fn request(usage: Option<Arc<Mutex<Vec<Usage>>>>) -> HostedWebSearchRequest {
             run_id: "search-run".into(),
             purpose: event_bus::RequestPurpose::WebSearch,
             cache_observation: None,
+            reasoning_pin: None,
         }),
         usage_sink: usage.map(|calls| {
             Arc::new(move |usage| calls.lock().unwrap().push(usage))
@@ -530,7 +531,9 @@ fn outcome(result: &Result<HostedWebSearchResponse, HostedWebSearchError>) -> Ou
         {
             Outcome::Retryable
         }
-        Err(HostedWebSearchError::Provider(_)) => Outcome::Failed,
+        Err(HostedWebSearchError::Provider(_) | HostedWebSearchError::Refused(_)) => {
+            Outcome::Failed
+        }
     }
 }
 

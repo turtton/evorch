@@ -122,6 +122,7 @@ fn restored_state() -> RestoredState {
         responses_replay: Default::default(),
         host_inputs: Vec::new(),
         cache_observation: None,
+        reasoning_pin: None,
         admission_reservation: None,
         turn: None,
         boundary_pending: false,

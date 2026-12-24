@@ -155,6 +155,7 @@ impl BtwSnapshot {
             run_id: self.source_run_id.clone(),
             purpose: event_bus::RequestPurpose::Compaction,
             cache_observation: None,
+            reasoning_pin: None,
         });
         Some(request)
     }
@@ -223,6 +224,7 @@ impl BtwSnapshot {
             run_id: self.source_run_id.clone(),
             purpose: event_bus::RequestPurpose::Btw,
             cache_observation: None,
+            reasoning_pin: None,
         });
         request
     }

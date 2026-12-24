@@ -72,6 +72,8 @@ pub(crate) struct RestoredState {
     pub(crate) host_inputs: Vec<String>,
     /// The saved prompt-cache observation of this same run; none for a fork or a new run.
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
+    /// The run's saved reasoning pin, exactly as saved: only the pin store reads it.
+    pub(crate) reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
 }
 
 /// What the saved raw history of a restored run says about offering it video reading. A run
@@ -91,6 +93,13 @@ impl RestoredState {
     ) -> crate::agent_loop::RunTask {
         task.restored = Some(self);
         task
+    }
+
+    /// The run's saved reasoning pin record, as saved (see [`RestoredState::reasoning_pin`]).
+    pub(crate) fn saved_reasoning_pin(
+        &self,
+    ) -> Option<providers::reasoning_pin::SavedReasoningPin> {
+        self.reasoning_pin.clone()
     }
 
     pub(crate) fn from_record(record: &RunContextRecord) -> Result<Self, crate::RuntimeError> {
@@ -192,6 +201,7 @@ impl RestoredState {
             loaded_skills: descriptor.loaded_skills,
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
             cache_observation: descriptor.cache_observation,
+            reasoning_pin: descriptor.reasoning_pin,
         })
     }
 }
@@ -274,6 +284,15 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "providers::cache_observation::deserialize_lenient"
     )]
     pub cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
+    /// The reasoning controls the run was first sent with (Claude API-key backend), as one
+    /// opaque record. Only an absent field is `None`: a `null` or damaged record is kept and
+    /// written back as it is, never read here, and never stops the run from being restored.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "providers::reasoning_pin::deserialize_present"
+    )]
+    pub reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -928,6 +947,11 @@ fn write_snapshot_gated(
         } else {
             providers::cache_observation::CacheObservationSnapshot::unusable()
         }),
+        reasoning_pin: state
+            .shared
+            .model
+            .reasoning_pins()
+            .and_then(|pins| pins.snapshot(&state.caller_run_id().to_string())),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {

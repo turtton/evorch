@@ -51,6 +51,7 @@ pub fn request() -> HostedWebSearchRequest {
             run_id: "search-run".into(),
             purpose: event_bus::RequestPurpose::WebSearch,
             cache_observation: None,
+            reasoning_pin: None,
         }),
         usage_sink: None,
     }

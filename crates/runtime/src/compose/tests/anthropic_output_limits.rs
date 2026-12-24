@@ -20,8 +20,38 @@ async fn fixture(id: &str) -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
     (model, requests)
 }
 
+/// What the Models API says about `model`: `claude-sonnet-4-6` thinks adaptively, every other
+/// model in these tests takes manual thinking budgets with native effort (the Opus 4.5 shape).
+fn models_listing(model: &str) -> Value {
+    let (efforts, adaptive, enabled): (&[&str], bool, bool) = if model.contains("4-6") {
+        (&["low", "medium", "high", "max"], true, false)
+    } else {
+        (&["low", "medium", "high"], false, true)
+    };
+    let mut effort = json!({"supported": true});
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        effort[level] = json!({"supported": efforts.contains(&level)});
+    }
+    json!({"data": [{
+        "id": model,
+        "display_name": model,
+        "capabilities": {
+            "effort": effort,
+            "thinking": {"supported": true, "types": {
+                "adaptive": {"supported": adaptive},
+                "enabled": {"supported": enabled},
+                "disabled": {"supported": true},
+            }},
+        },
+    }], "has_more": false})
+}
+
 async fn send_wire(request: &ChatRequest) -> Result<Value, ProviderError> {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models_listing(&request.model)))
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "role":"assistant", "content":[{"type":"text", "text":"ok"}],
@@ -37,7 +67,13 @@ async fn send_wire(request: &ChatRequest) -> Result<Value, ProviderError> {
     client
         .send(&ProviderAuth::new("test-api-key"), request)
         .await?;
-    let received = server.received_requests().await.unwrap();
+    let received: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
     assert_eq!(received.len(), 1);
     Ok(serde_json::from_slice(&received[0].body).unwrap())
 }
@@ -203,9 +239,13 @@ async fn thinking_remains_bounded_without_clamping_explicit_output_limits() {
         complete(&model, "invalid-thinking").await.unwrap();
         let request = requests.lock().unwrap().last().unwrap().clone();
         assert_eq!(request.max_tokens, Some(u64::from(limit)));
-        let result = send_wire(&request).await;
-
-        assert!(result.unwrap().get("thinking").is_none());
+        // The budget cannot fit below the output limit, so the effort is refused before
+        // anything is sent instead of being dropped.
+        let refused = send_wire(&request).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("needs max_tokens above 1024"),
+            "{refused}"
+        );
     }
 }
 
