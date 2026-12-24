@@ -91,7 +91,7 @@ async fn assert_successor_refuses(
 
     let mut later = next.bus.subscribe();
     let continued = continue_on(&next.runtime, run, "once more");
-    assert_continued_in_place(&rig, &next, &mut later, run, continued, sent_before).await;
+    assert_continued_in_place(rig, &next, &mut later, run, continued, sent_before).await;
 }
 
 // Given: a run with a confirmed position whose next turn reached the upstream and is not answered
