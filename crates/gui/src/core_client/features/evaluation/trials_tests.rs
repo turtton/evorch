@@ -1,8 +1,8 @@
 //! The trials of a member drawn headless: the cards by configuration, the live conversation of a
 //! running trial, what happens when it ends, the notice badge, and which screens keep Refresh.
 use super::tests::{
-    NARROW, WIDE, answer_first_list, detail, detail_of, gets, group_answer, is_list, member_in,
-    open_group, open_group_on, read_failed, row_with, screen_of, view,
+    NARROW, WIDE, answer_first_list, detail, detail_of, gets, group_answer, group_id, is_list,
+    member_in, open_group, open_group_on, read_failed, report_answer, row_with, screen_of, view,
 };
 use super::*;
 use crate::core_client::features::FeatureAction;
@@ -55,10 +55,19 @@ fn trials_reply(
     phase: EvaluationMemberPhase,
     cards: Vec<EvaluationTrialCard>,
 ) -> FeatureReply {
+    trials_reply_of(operation, "m-a", phase, cards)
+}
+
+fn trials_reply_of(
+    operation: &OperationId,
+    member: &str,
+    phase: EvaluationMemberPhase,
+    cards: Vec<EvaluationTrialCard>,
+) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::Trials(ready(
         operation,
         EvaluationMemberTrials {
-            member: member_in("m-a", 0, "thr-b", phase),
+            member: member_in(member, 0, "thr-b", phase),
             trials: cards,
             trials_omitted: 0,
             trials_unlisted: 0,
@@ -148,6 +157,13 @@ fn pick_transcript(acts: &[FeatureAction]) -> Option<(u64, GetEvaluationTranscri
 fn pick_summary(acts: &[FeatureAction]) -> Option<(u64, GetEvaluationTrial)> {
     pick(acts, |query| match query {
         EvaluationQuery::GetEvaluationTrial(get) => Some(get.clone()),
+        _ => None,
+    })
+}
+
+fn pick_report(acts: &[FeatureAction]) -> Option<(u64, GetEvaluationReport)> {
+    pick(acts, |query| match query {
+        EvaluationQuery::GetEvaluationReport(get) => Some(get.clone()),
         _ => None,
     })
 }
@@ -2293,4 +2309,243 @@ fn an_unusable_replay_is_said_at_the_end_of_the_trials_tab() {
     let replay = screen.get_by_label("Replay: unusable").rect();
     let last = screen.get_by_label("baseline #2: Completed").rect();
     assert!(replay.min.y > last.max.y);
+}
+
+// ---- a member opened from another pane (the Subagents band's links) ----------------------------
+
+/// The reads of `m-a` that were left waiting.
+struct Left {
+    report: (u64, GetEvaluationReport),
+    list: (u64, ListEvaluationTrials),
+    summary: (u64, GetEvaluationTrial),
+    transcript: (u64, GetEvaluationTranscript),
+}
+
+/// `m-a` of `g-ok`, which runs, on its Trials tab with its finished baseline #1 open in the
+/// panel, and every read it made left unanswered (the cards are read again at once, as the
+/// feature polls with no wait).
+fn running_member_with_a_trial_open() -> (Harness<'static, Screen>, Left) {
+    let phase = EvaluationMemberPhase::RunningTrials;
+    let mut screen = open_group_on(
+        polling(),
+        detail(
+            EvaluationGroupPhase::Running,
+            vec![member_in("m-a", 0, "thr-b", phase)],
+        ),
+        &[],
+        WIDE,
+    );
+    screen
+        .get_by_label(&format!("thr-b: {}", member_phase_label(phase)))
+        .click();
+    let acts = asked(&mut screen);
+    let report = pick_report(&acts).expect("the report is read");
+    let (tag, list) = pick_list(&acts).expect("the trials are read");
+    answer(
+        &mut screen,
+        tag,
+        trials_reply(
+            &list.operation_id,
+            phase,
+            vec![
+                finished("baseline", 1, "completed", 5_000),
+                card("baseline", 2, "running", Some(10)),
+            ],
+        ),
+    );
+    open_trials_tab(&mut screen);
+    screen.get_by_label("baseline #1: Completed").click();
+    let acts = asked(&mut screen);
+    let left = Left {
+        report,
+        list: pick_list(&acts).expect("the cards are read again"),
+        summary: pick_summary(&acts).expect("the summary"),
+        transcript: pick_transcript(&acts).expect("the conversation"),
+    };
+    screen.get_by_label("Close trial");
+    (screen, left)
+}
+
+fn open_member(screen: &mut Harness<'static, Screen>, group: &str, member: &str, tab: MemberTab) {
+    screen
+        .state_mut()
+        .feature
+        .as_evaluation_mut()
+        .unwrap()
+        .open_member(
+            group_id(group),
+            EvaluationMemberId::new(member).unwrap(),
+            tab,
+        );
+}
+
+/// [`running_member_with_a_trial_open`], then `m-b` of the same group opened on its Trials tab:
+/// the reads it asks for (its cards and its report) are the second and third returned.
+fn left_for_another_member() -> (Harness<'static, Screen>, Left, (u64, ListEvaluationTrials)) {
+    let (mut screen, left) = running_member_with_a_trial_open();
+    open_member(&mut screen, "g-ok", "m-b", MemberTab::Trials);
+    let acts = asked(&mut screen);
+    assert!(
+        screen.query_by_label("baseline #1: Completed").is_none(),
+        "m-a's cards are gone"
+    );
+    assert!(
+        screen.query_by_label("Close trial").is_none(),
+        "so is its panel"
+    );
+    screen.get_by_label("Loading trials…");
+    assert!(evaluation(&screen).report.is_none());
+    let (tag, list) = pick_list(&acts).expect("m-b's cards are read");
+    assert_eq!(list.member.as_str(), "m-b");
+    let report = pick_report(&acts).expect("m-b's report is read");
+    assert_eq!(report.1.member.as_str(), "m-b");
+    (screen, left, (tag, list))
+}
+
+// Given: m-a's reads out (its report, cards, summary and conversation) while its trial is open,
+//        and m-b of the same group opened from another pane; m-b's cards fail to read
+// When: m-a's reads answer, for the first time, with data
+// Then: m-b's failure stays and none of m-a is shown or kept
+#[test]
+fn a_member_opened_from_another_pane_does_not_show_the_answers_of_the_one_left() {
+    let (mut screen, left, b_list) = left_for_another_member();
+    answer(&mut screen, b_list.0, read_failed());
+    screen.get_by_label_contains("the core could not read it");
+
+    answer(
+        &mut screen,
+        left.report.0,
+        report_answer(&left.report.1.operation_id, "the report of m-a"),
+    );
+    answer(
+        &mut screen,
+        left.list.0,
+        trials_reply(
+            &left.list.1.operation_id,
+            EvaluationMemberPhase::RunningTrials,
+            vec![finished("baseline", 1, "completed", 5_000)],
+        ),
+    );
+    answer(
+        &mut screen,
+        left.summary.0,
+        summary_reply(&left.summary.1.operation_id, true),
+    );
+    answer(
+        &mut screen,
+        left.transcript.0,
+        page_reply(
+            &left.transcript.1.operation_id,
+            vec![entry(1, "user", "from m-a")],
+            "c1",
+            false,
+        ),
+    );
+    screen.get_by_label_contains("the core could not read it");
+    assert!(screen.query_by_label("baseline #1: Completed").is_none());
+    assert!(screen.query_by_label("Close trial").is_none());
+    assert!(evaluation(&screen).report.is_none());
+    assert!(evaluation(&screen).trials.list.is_none());
+    assert!(asked(&mut screen).is_empty());
+}
+
+// Given: the same, with m-b's cards read
+// When: m-a's reads fail, for the first time
+// Then: no failure is shown, nothing more is asked, and m-b's card stays
+#[test]
+fn a_failure_for_the_member_left_does_not_fail_the_one_opened_from_another_pane() {
+    let (mut screen, left, b_list) = left_for_another_member();
+    answer(
+        &mut screen,
+        b_list.0,
+        trials_reply_of(
+            &b_list.1.operation_id,
+            "m-b",
+            EvaluationMemberPhase::Finished,
+            vec![finished("candidate", 1, "completed", 7_000)],
+        ),
+    );
+    screen.get_by_label("candidate #1: Completed");
+    assert!(asked(&mut screen).is_empty());
+
+    for tag in [
+        left.report.0,
+        left.list.0,
+        left.summary.0,
+        left.transcript.0,
+    ] {
+        answer(&mut screen, tag, read_failed());
+    }
+    assert!(
+        screen
+            .query_by_label_contains("the core could not read it")
+            .is_none()
+    );
+    screen.get_by_label("candidate #1: Completed");
+    assert!(asked(&mut screen).is_empty());
+}
+
+// Given: a finished member's trial open in the panel, on its Trials tab
+// When: the same member is opened on its Report from another pane
+// Then: nothing is read; the Report tab is in front and the panel is closed
+#[test]
+fn opening_the_member_already_shown_reads_nothing_and_closes_its_trial() {
+    let mut screen = member_screen_on(
+        polling(),
+        EvaluationMemberPhase::Finished,
+        two_cards(),
+        WIDE,
+    );
+    screen.get_by_label("baseline #1: Completed").click();
+    asked(&mut screen);
+    assert!(open_trial_of(&screen).is_some());
+    assert_eq!(evaluation(&screen).member_tab, MemberTab::Trials);
+
+    open_member(&mut screen, "g-ok", "m-a", MemberTab::Report);
+    let acts = asked(&mut screen);
+    assert!(acts.is_empty(), "{acts:?}");
+    assert_eq!(evaluation(&screen).member_tab, MemberTab::Report);
+    assert_eq!(open_trial_of(&screen), None);
+    assert!(screen.query_by_label("Close trial").is_none());
+}
+
+// Given: m-a of g-ok shown with reads out
+// When: m-x of another group, g-2, is opened from another pane
+// Then: the group, the report and the cards of m-x are each read once, and nothing for g-ok;
+//       what g-ok's reads answer later is dropped
+#[test]
+fn a_member_of_another_group_is_read_once_and_the_old_answers_are_dropped() {
+    let (mut screen, left) = running_member_with_a_trial_open();
+    open_member(&mut screen, "g-2", "m-x", MemberTab::Report);
+    let acts = asked(&mut screen);
+    assert_eq!(acts.len(), 3, "{acts:?}");
+    let group = gets(&acts);
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0].1.group.as_str(), "g-2");
+    let (_, report) = pick_report(&acts).expect("m-x's report");
+    assert_eq!(
+        (report.group.as_str(), report.member.as_str()),
+        ("g-2", "m-x")
+    );
+    let (_, list) = pick_list(&acts).expect("m-x's cards");
+    assert_eq!((list.group.as_str(), list.member.as_str()), ("g-2", "m-x"));
+
+    answer(
+        &mut screen,
+        left.report.0,
+        report_answer(&left.report.1.operation_id, "the report of m-a"),
+    );
+    answer(
+        &mut screen,
+        left.list.0,
+        trials_reply(
+            &left.list.1.operation_id,
+            EvaluationMemberPhase::RunningTrials,
+            vec![finished("baseline", 1, "completed", 5_000)],
+        ),
+    );
+    assert!(evaluation(&screen).report.is_none());
+    assert!(evaluation(&screen).trials.list.is_none());
+    assert_eq!(open_trial_of(&screen), None);
+    assert!(asked(&mut screen).is_empty());
 }
