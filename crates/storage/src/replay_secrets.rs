@@ -384,3 +384,157 @@ mod tests {
         );
     }
 }
+
+/// Manual measurement, not a regression test. Run the same command on any commit:
+/// `cargo test --release -p storage --lib scan_measurement -- --ignored --nocapture --test-threads 1`
+/// It prints allocations, allocated bytes and median time of one scan over a ~2 MB,
+/// secret-free synthetic intent. The counting allocator wraps the whole unit-test
+/// binary, so only compare runs made with `--test-threads 1`.
+#[cfg(test)]
+mod scan_measurement {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+    use serde_json::json;
+
+    struct Counting;
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+    static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    // SAFETY: every operation is delegated unchanged to `System`; only counters are added.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+
+    const WORDS: &[&str] = &[
+        "src",
+        "crates",
+        "storage",
+        "repo",
+        "event",
+        "payload",
+        "build",
+        "test",
+        "running",
+        "passed",
+        "failed",
+        "assert",
+        "thread",
+        "main",
+        "note",
+        "consider",
+        "borrowing",
+        "module",
+        "trait",
+        "async",
+        "await",
+        "serde",
+        "json",
+        "path",
+        "file",
+        "line",
+        "diff",
+        "index",
+        "commit",
+        "merge",
+    ];
+
+    fn sentence(state: &mut u64, words: usize) -> String {
+        let mut out = String::new();
+        for index in 0..words {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            if index > 0 {
+                out.push(' ');
+            }
+            out.push_str(WORDS[(*state >> 33) as usize % WORDS.len()]);
+        }
+        out
+    }
+
+    fn intent(messages: usize) -> Value {
+        let mut state = 7_u64;
+        let mut list = Vec::with_capacity(messages);
+        for index in 0..messages {
+            let content = json!([
+                {"type": "text", "text": sentence(&mut state, 40)},
+                {"type": "tool_use", "id": format!("call_{index}"), "name": "shell",
+                 "input": {"command": sentence(&mut state, 8), "cwd": "/work/project",
+                           "env": {"A": "1", "B": ["x", "y", {"deep": sentence(&mut state, 6)}]}}},
+                {"type": "responses_reasoning", "item": {
+                    "type": "reasoning", "id": format!("rs_{index}"),
+                    "encrypted_content": sentence(&mut state, 30).replace(' ', "A"),
+                    "summary": [{"type": "summary_text", "text": sentence(&mut state, 20)}]}},
+                {"type": "anthropic", "block": {
+                    "type": "thinking", "thinking": sentence(&mut state, 20),
+                    "signature": sentence(&mut state, 20).replace(' ', "B")}},
+                {"type": "tool_result", "tool_use_id": format!("call_{index}"),
+                 "content": [{"type": "text", "text": sentence(&mut state, 40)}]}
+            ]);
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            list.push(json!({"role": role, "content": content}));
+        }
+        let compactions: Vec<Value> = (0..20)
+            .map(|index| {
+                json!({"id": index, "summary": {"role": "user",
+                       "content": [{"type": "text", "text": sentence(&mut state, 60)}]}})
+            })
+            .collect();
+        json!({
+            "active": true,
+            "provider_input": {"request": {"model": "m", "messages": list}},
+            "compactions": compactions,
+        })
+    }
+
+    fn measure<R>(label: &str, mut run: impl FnMut() -> R) {
+        let mut times = Vec::new();
+        let (mut allocations, mut bytes) = (0, 0);
+        for _ in 0..15 {
+            let (a0, b0) = (
+                ALLOCATIONS.load(Ordering::Relaxed),
+                ALLOCATED_BYTES.load(Ordering::Relaxed),
+            );
+            let start = Instant::now();
+            std::hint::black_box(run());
+            times.push(start.elapsed().as_micros());
+            allocations = ALLOCATIONS.load(Ordering::Relaxed) - a0;
+            bytes = ALLOCATED_BYTES.load(Ordering::Relaxed) - b0;
+        }
+        times.sort_unstable();
+        println!(
+            "{label}: allocations={allocations} allocated_bytes={bytes} median_micros={}",
+            times[times.len() / 2]
+        );
+    }
+
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_scan_over_a_two_megabyte_intent() {
+        let value = intent(1200);
+        println!("payload_bytes={}", value.to_string().len());
+        let redactor = SecretRedactor::from_env();
+        assert!(scan_tool_input(&value, &redactor).is_empty());
+        assert!(validate_intent(&value, &redactor).is_ok());
+        measure("scan_tool_input", || scan_tool_input(&value, &redactor));
+        measure("validate_intent", || validate_intent(&value, &redactor));
+    }
+}
