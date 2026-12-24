@@ -13,6 +13,8 @@ mod false_checkpoint;
 #[path = "claude_agent_sdk_summary/stopped_boundary.rs"]
 mod stopped_boundary;
 mod support;
+#[path = "claude_agent_sdk_summary/unknown_outcome.rs"]
+mod unknown_outcome;
 
 use claude_agent_sdk_support::continuity::{
     catalog, host_continuity_broken, host_continuity_broken_with, host_first_input_texts,

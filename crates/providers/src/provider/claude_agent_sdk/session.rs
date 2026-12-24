@@ -1316,7 +1316,35 @@ impl BridgeSession {
         if let Some(call_id) = answered {
             self.pending.remove(call_id);
         }
+        #[cfg(feature = "live-test-endpoints")]
+        if let Some(split) = self
+            .launched
+            .as_ref()
+            .and_then(|launched| super::take_write_split(&launched.run_id))
+        {
+            return self
+                .write_split_for_tests(bytes, answered.is_some(), &split)
+                .await;
+        }
         self.write_bytes(bytes).await
+    }
+
+    /// Tests only: the write of [`Self::write_gated`] in two halves, the second written once the
+    /// test lets it (see [`super::WriteSplit`]).
+    #[cfg(feature = "live-test-endpoints")]
+    async fn write_split_for_tests(
+        &mut self,
+        bytes: &[u8],
+        carries_result: bool,
+        split: &super::WriteSplit,
+    ) -> Result<(), BridgeError> {
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        self.write_bytes(first).await?;
+        split.first_half_out(carries_result);
+        split.wait_for_release().await;
+        let written = self.write_bytes(rest).await;
+        split.rest_done(written.is_err());
+        written
     }
 
     /// [`retire`](Self::retire), and its outcome is noted for the run: a launch that ends here
