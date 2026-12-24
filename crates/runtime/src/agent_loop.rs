@@ -641,9 +641,10 @@ pub(crate) async fn run_agent(
         .as_ref()
         .and_then(|restored| restored.cache_observation.clone());
     // `Some` for a restored run (whose record may be absent), `None` for a new one.
+    // (A function path, not a closure: the closures of this function number its lint baseline sites.)
     let saved_reasoning_pin = restored
         .as_ref()
-        .map(|restored| restored.reasoning_pin.clone());
+        .map(crate::restore::RestoredState::saved_reasoning_pin);
     let context = if let Some(checkpoint) = &benchmark {
         AgentContext::from_restored(
             task.run_id,

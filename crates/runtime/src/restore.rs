@@ -95,6 +95,13 @@ impl RestoredState {
         task
     }
 
+    /// The run's saved reasoning pin record, as saved (see [`RestoredState::reasoning_pin`]).
+    pub(crate) fn saved_reasoning_pin(
+        &self,
+    ) -> Option<providers::reasoning_pin::SavedReasoningPin> {
+        self.reasoning_pin.clone()
+    }
+
     pub(crate) fn from_record(record: &RunContextRecord) -> Result<Self, crate::RuntimeError> {
         Self::from_record_inner(record, false)
     }
