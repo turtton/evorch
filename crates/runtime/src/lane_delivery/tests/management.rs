@@ -1222,3 +1222,61 @@ async fn detached_runtime_restart_restores_same_root_scope_and_durable_user_ques
     fresh.wait(lane.root_run_id).await.unwrap();
     shutdown(&f, &[lead]).await;
 }
+
+// Given: two managed lanes of one lead whose wake guards are suppressed
+// When: the lead receives ordinary user input
+// Then: both lanes list a WakeSuppressed item before it, and neither does after it
+#[tokio::test]
+async fn ordinary_lead_input_clears_the_wake_suppression_listed_in_the_attention() {
+    use storage::lane_delivery::{LANE_NO_PROGRESS_LIMIT, LaneGuardSignal};
+    let mut f = Fixture::new();
+    let (lead, host) = f.lead().await;
+    *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host);
+    let lanes = [f.lane(lead, "guard-a").await, f.lane(lead, "guard-b").await];
+    let suppressed = |f: &Fixture| {
+        let items = f
+            .storage
+            .handle()
+            .lane_attention(
+                event_bus::lane::LaneAttentionFilter {
+                    lead_thread_id: "delivery-lead".into(),
+                    project_id: None,
+                },
+                None,
+                20,
+            )
+            .unwrap()
+            .items;
+        lanes
+            .iter()
+            .filter(|lane| {
+                items.iter().any(|item| {
+                    item.lane_id == lane.lane_id
+                        && matches!(
+                            item.kind,
+                            event_bus::lane::LaneAttentionKind::WakeSuppressed { .. }
+                        )
+                })
+            })
+            .count()
+    };
+    assert_eq!(suppressed(&f), 0);
+    for lane in &lanes {
+        for batch in 0..LANE_NO_PROGRESS_LIMIT {
+            f.runtime
+                .lane_guard_signal(
+                    &lane.lane_id,
+                    LaneGuardSignal::WakeBatch {
+                        batch_id: format!("batch-{batch}"),
+                    },
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(suppressed(&f), 2);
+    f.runtime
+        .lane_user_progress("delivery-lead", LaneGuardSignal::RealUserInput)
+        .unwrap();
+    assert_eq!(suppressed(&f), 0);
+    shutdown(&f, &[lead, lanes[0].root_run_id, lanes[1].root_run_id]).await;
+}

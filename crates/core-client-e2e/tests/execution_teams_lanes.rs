@@ -3097,3 +3097,84 @@ async fn a_stop_that_names_a_root_or_scope_the_core_does_not_hold_changes_nothin
     assert_eq!(phase_of(&world, tree.other), AgentRunPhase::Running);
     let _ = world.boot.runtime.cancel(tree.other);
 }
+
+// Given: a lead with a lane whose root asked a question through the runtime, and a quiet lane
+// When: the Web client and the core's own backend read the lead's attention
+// Then: both get the same page: the question is the lead's to decide (answer or hand on), the
+//   quiet lane has an empty group, and the lead's lanes are listed in lane order
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_client_and_the_core_backend_read_the_same_lead_attention() {
+    use workbench_protocol::lane_attention::{
+        LaneAttentionAction, LaneAttentionKind, LaneQuestionResponder,
+    };
+    use workbench_protocol::namespaces::lanes::ListLeadAttention;
+
+    let world = start().await;
+    let asking = world
+        .boot
+        .runtime
+        .open_lane(world.lead, "e2e-asking", brief())
+        .unwrap();
+    waiting(&world.boot.runtime, asking.root_run_id).await;
+    let quiet = world
+        .boot
+        .runtime
+        .open_lane(world.lead, "e2e-quiet", brief_of("a quiet lane"))
+        .unwrap();
+    waiting(&world.boot.runtime, quiet.root_run_id).await;
+    world
+        .boot
+        .runtime
+        .request_user_question(asking.root_run_id, "which scope?".into(), vec![], true)
+        .unwrap();
+
+    let query = Query::Lanes(LanesQuery::ListLeadAttention(ListLeadAttention {
+        lead_thread: ThreadId::new(LEAD).unwrap(),
+        after: None,
+    }));
+    let web = world.web("web-attention", query.clone()).await;
+    let ReplyPayload::Query(native) = request(
+        &world.backend,
+        "native-attention",
+        RequestBody::Query(query),
+    ) else {
+        panic!("a query reply was expected");
+    };
+    assert_eq!(web, native);
+    let QueryReply::Lanes(LanesReply::LeadAttention(page)) = web else {
+        panic!("lead attention expected");
+    };
+    page.validate().unwrap();
+    assert!(page.next_after.is_none() && page.unlisted == 0);
+    let mut lanes = [asking.lane_id.clone(), quiet.lane_id.clone()];
+    lanes.sort();
+    let listed: Vec<_> = page
+        .groups
+        .iter()
+        .map(|g| g.lane.as_str().to_owned())
+        .collect();
+    assert_eq!(listed, lanes);
+    for group in &page.groups {
+        if group.lane.as_str() == quiet.lane_id {
+            assert!(group.items.is_empty() && group.unreadable.is_empty());
+            continue;
+        }
+        let [item] = group.items.as_slice() else {
+            panic!("one item expected: {:?}", group.items);
+        };
+        assert!(matches!(
+            &item.kind,
+            LaneAttentionKind::QuestionPending {
+                responder: LaneQuestionResponder::Lead { lead_thread },
+                ..
+            } if lead_thread.as_str() == LEAD
+        ));
+        assert_eq!(
+            item.available_actions,
+            [
+                LaneAttentionAction::Answer,
+                LaneAttentionAction::RouteToUser
+            ]
+        );
+    }
+}

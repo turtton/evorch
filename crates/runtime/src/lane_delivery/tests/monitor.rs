@@ -1622,3 +1622,40 @@ async fn a_lane_with_an_undecodable_report_is_skipped_and_the_others_are_still_m
     assert_eq!(stalled[0].lane_id, healthy.lane_id);
     assert_eq!(stalled[0].classification, Class::NoReport);
 }
+// Given: a lane that has reported nothing for 30 minutes
+// When: the monitor records the stall
+// Then: the strict attention read lists a Stall item for it
+#[tokio::test(start_paused = true)]
+async fn a_stall_the_monitor_records_is_listed_in_the_lane_attention() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "stall-attention").await;
+    let host = owned(&f, &lane);
+    let base = host.now_ns();
+    let stalls = |f: &Fixture| {
+        f.storage
+            .handle()
+            .lane_attention(
+                event_bus::lane::LaneAttentionFilter {
+                    lead_thread_id: "delivery-lead".into(),
+                    project_id: None,
+                },
+                None,
+                20,
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| {
+                item.lane_id == lane.lane_id
+                    && matches!(item.kind, event_bus::lane::LaneAttentionKind::Stall { .. })
+            })
+            .count()
+    };
+    f.runtime.monitor_lanes().unwrap();
+    assert_eq!(stalls(&f), 0);
+    host.now.store(base + 30 * MINUTE, Ordering::SeqCst);
+    f.runtime.monitor_lanes().unwrap();
+    assert_eq!(episodes(&f)[0].classification, Class::NoReport);
+    assert_eq!(stalls(&f), 1);
+}

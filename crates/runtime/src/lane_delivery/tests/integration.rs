@@ -465,3 +465,49 @@ async fn run_scale() {
         f.runtime.wait(run).await.unwrap();
     }
 }
+
+// Given: a finished lead whose restore fails when a lane's notice is delivered
+// When: the failure is recorded, and then a delivery restores the root
+// Then: the attention lists RestoreFailed for the first and no longer after the second
+#[tokio::test]
+async fn a_recorded_restore_failure_is_listed_until_a_delivery_restores_the_root() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let (lead, old) = f.lead().await;
+            let lane = f.lane(lead, "restore-failure").await;
+            let host = Arc::new(Host {
+                targets: Mutex::new(HashMap::from([(
+                    "delivery-lead".into(),
+                    old.target.clone(),
+                )])),
+                deny: Mutex::new(None),
+                fail: AtomicBool::new(false),
+                restores: AtomicUsize::new(0),
+                now: AtomicI64::new(crate::run_store::review_time_ns()),
+            });
+            *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+            f.finish(lead).await;
+            f.report(&lane, Some(1), LaneStatus::Ready);
+            let restore_failed = |f: &Fixture| {
+                attention(f)
+                    .iter()
+                    .any(|i| matches!(i.kind, LaneAttentionKind::RestoreFailed { .. }))
+            };
+            assert!(!restore_failed(&f));
+            host.fail.store(true, Ordering::SeqCst);
+            assert_eq!(
+                drive(&f, "delivery-lead").await,
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+            );
+            assert!(restore_failed(&f));
+            host.fail.store(false, Ordering::SeqCst);
+            assert_eq!(
+                drive(&f, "delivery-lead").await,
+                LaneDeliveryOutcome::Delivered { notifications: 1 }
+            );
+            f.runtime.wait(lead).await.unwrap();
+            assert!(!restore_failed(&f));
+        })
+        .await;
+}

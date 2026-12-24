@@ -1622,3 +1622,90 @@ async fn verify_still_starts_with_a_caveat_when_pr_refresh_times_out() {
     drop(gate);
     f.cleanup().await;
 }
+
+/// The Ready item of the lane as the strict attention read derives it.
+fn ready_item(
+    f: &Fixture,
+) -> (
+    event_bus::lane::LaneReadyState,
+    Vec<event_bus::lane::LaneAttentionAction>,
+) {
+    let page = f
+        .storage
+        .handle()
+        .lane_attention(
+            event_bus::lane::LaneAttentionFilter {
+                lead_thread_id: "lead".into(),
+                project_id: None,
+            },
+            None,
+            20,
+        )
+        .unwrap();
+    page.items
+        .into_iter()
+        .find_map(|item| match item.kind {
+            event_bus::lane::LaneAttentionKind::ReadyUnclosed { readiness, .. } => {
+                Some((readiness, item.available_actions))
+            }
+            _ => None,
+        })
+        .expect("the lane is Ready and not closed")
+}
+
+// Given: a Ready lane whose Reviewer is running
+// When: the Reviewer is stopped, and then the lead verifies again
+// Then: the attention offers no Verify while it runs, Verify again once it was stopped (a
+//   Reviewer is never resumed), and no Verify while the second review runs
+#[tokio::test]
+async fn a_stopped_review_is_offered_again_and_never_resumed() {
+    use event_bus::lane::{LaneAttentionAction::Verify, LaneReadyState};
+    let f = Fixture::new(Mode::Hold).await;
+    assert_eq!(ready_item(&f).0, LaneReadyState::Unreviewed);
+    let v = f.verify().await;
+    f.model.entered.notified().await;
+    let (state, actions) = ready_item(&f);
+    assert_eq!(state, LaneReadyState::ReviewInProgress);
+    assert!(!actions.contains(&Verify));
+
+    let reviewer: RunId = v.reviewer_run_id.parse().unwrap();
+    f.runtime.cancel(reviewer).unwrap();
+    let _ = f.runtime.wait(reviewer).await;
+    let (state, actions) = ready_item(&f);
+    assert_eq!(state, LaneReadyState::ReviewIncomplete);
+    assert!(actions.contains(&Verify));
+    let record = f
+        .runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_record(reviewer)
+        .unwrap()
+        .expect("the Reviewer's context was saved");
+    let descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    assert!(
+        descriptor
+            .non_restorable_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("learning_purpose")),
+        "{:?}",
+        descriptor.non_restorable_reason
+    );
+
+    let second = f.verify().await;
+    f.model.entered.notified().await;
+    assert_ne!(second.verification_id, v.verification_id);
+    let (state, actions) = ready_item(&f);
+    assert_eq!(state, LaneReadyState::ReviewInProgress);
+    assert!(!actions.contains(&Verify));
+    f.runtime
+        .cancel(second.reviewer_run_id.parse().unwrap())
+        .unwrap();
+    let _ = f
+        .runtime
+        .wait(second.reviewer_run_id.parse().unwrap())
+        .await;
+    f.cleanup().await;
+}

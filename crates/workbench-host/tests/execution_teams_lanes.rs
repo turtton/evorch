@@ -250,6 +250,9 @@ fn page_request(limit: u32, cursor: Option<PageCursor>) -> PageRequest {
     PageRequest { cursor, limit }
 }
 
+#[path = "execution_teams_lanes/lead_attention.rs"]
+mod lead_attention;
+
 #[tokio::test]
 async fn a_live_run_and_its_saved_record_are_one_run_and_history_outlives_the_runtime() {
     let f = Fixture::new(1).await;
