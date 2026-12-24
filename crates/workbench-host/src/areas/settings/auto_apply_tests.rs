@@ -160,6 +160,7 @@ fn provider(name: &str) -> ProviderInput {
         }],
         excluded_models: vec![],
         default_model: "m".into(),
+        supports_fast: false,
         show_quota: None,
         max_concurrent_requests: None,
         stop_at_quota_used_percent: None,
