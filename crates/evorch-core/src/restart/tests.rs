@@ -828,7 +828,7 @@ async fn accepted_saved_compaction_retains_its_ingress_permit_until_persisted() 
         let result = host.service_mut().poll();
         assert!(
             matches!(result.as_slice(), [workbench_host::commands::HostEvent::ChatNotice { text, .. }]
-            if text.contains("complete. Use /continue"))
+            if text.contains("complete. Use the Continue button with an empty composer"))
         );
         core.cancel(id).unwrap();
     }

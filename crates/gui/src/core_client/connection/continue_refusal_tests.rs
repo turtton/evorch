@@ -241,11 +241,11 @@ async fn an_accepted_continue_clears_only_its_thread_and_a_run_clears_none() {
     assert_eq!(outcome(&shared, "background"), None);
 }
 
-// Given: a Continue sent with the composer's draft (`/continue`)
+// Given: a Continue sent by the empty-composer Continue button
 // When: the core refuses it
 // Then: the refusal is recorded the same way
 #[tokio::test]
-async fn a_slash_continue_that_is_refused_is_recorded_too() {
+async fn an_empty_composer_continue_that_is_refused_is_recorded_too() {
     let (shared, ctx) = screen();
     answer(
         &shared,
