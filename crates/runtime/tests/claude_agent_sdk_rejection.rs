@@ -1148,7 +1148,7 @@ async fn a_batch_outside_the_catalog_on_a_resumed_session_is_held_and_released_o
 }
 
 /// The model of the second member of the worker chain.
-const OTHER: &str = "claude-opus-4-6";
+const OTHER: &str = "claude-opus-5-5";
 
 // Given: a run on the first member of its worker chain, whose chain is then reconfigured so that
 // the member it is pinned to is gone, and a first input after that which makes the model call a

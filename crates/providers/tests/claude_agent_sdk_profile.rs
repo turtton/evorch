@@ -196,7 +196,7 @@ impl<'a> Spec<'a> {
         let mut config = BridgeConfig::live(
             self.bundle.unwrap_or_else(bundle),
             dir.path().join("session"),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             self.catalog.unwrap_or_else(catalog),
             self.ledger.clone(),
@@ -379,6 +379,8 @@ fn count_in_tree(session: &BridgeSession, needles: &[String]) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_profile_is_refreshed_through_the_official_hosts_and_infers() {
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", true);
     profile.serve(&mock);
@@ -1211,7 +1213,7 @@ async fn a_resumed_session_is_matched_against_the_saved_binding_first() {
             let mut config = BridgeConfig::live(
                 bundle(),
                 dir.path().join("session"),
-                "claude-sonnet-4-6".to_owned(),
+                "claude-sonnet-5-5".to_owned(),
                 "Offline test.".to_owned(),
                 catalog(),
                 SpawnLedger::new(),
@@ -1364,7 +1366,7 @@ async fn a_live_launch_without_its_relay_is_refused_and_spawns_nothing() {
     let config = BridgeConfig::live(
         bundle(),
         work_dir.clone(),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         ledger.clone(),
@@ -1920,7 +1922,7 @@ async fn start_shape(
         Shape::Offline => BridgeConfig::offline(
             bundle,
             run.to_path_buf(),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -1929,7 +1931,7 @@ async fn start_shape(
         Shape::Live => BridgeConfig::live(
             bundle,
             run.to_path_buf(),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -2124,7 +2126,7 @@ async fn a_store_that_overlaps_the_run_is_refused_before_anything_starts() {
         let config = BridgeConfig::live(
             bundle(),
             session,
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -2774,7 +2776,7 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
     let config = BridgeConfig::offline(
         bundle(),
         dir.path().join("session"),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         SpawnLedger::new(),
@@ -2896,6 +2898,7 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
         FOLLOW_UP, PRIMARY, Side, first_input,
     };
     let mock = Mock::start().await;
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -2969,7 +2972,13 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
             "{side}: instructions"
         );
         assert_eq!(first["tools"], follow["tools"], "{side}: catalog");
-        let messages = follow["messages"].as_array().unwrap();
+        // The CLI's own `role: "system"` entry (the 5.x models) is not the host's conversation.
+        let messages: Vec<&Value> = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .collect();
         assert_eq!(
             messages.len(),
             3,
@@ -3041,9 +3050,10 @@ fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str,
 
 /// The tools of a request as the host declared them, in the order the pinned CLI sends them:
 /// each position holds a declared tool's full MCP name, description and schema, and the
-/// positions are sorted by the full name. The pinned Claude Code 2.1.329 sends MCP tools in
-/// name order (measured: tools declared `zeta_lookup`, `alpha_read` reach the service as
-/// `alpha_read`, `zeta_lookup`; the bridge's `mcp.mjs` keeps the declared order). The order is
+/// positions are sorted by the full name. Claude Code (2.1.329 measured, and the pinned 2.1.355
+/// by this check) sends MCP tools in name order (measured on 2.1.329: tools declared
+/// `zeta_lookup`, `alpha_read` reach the service as `alpha_read`, `zeta_lookup`; the bridge's
+/// `mcp.mjs` keeps the declared order). The order is
 /// a fixed conversion that was there before any check of a credential, and it is stable, so a
 /// prefix that was sent stays one. What is checked here is that it is that order, position by
 /// position (not a set), at every request.
@@ -3140,6 +3150,8 @@ async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on(
     };
     let declared = vec![tool("zeta_lookup", "query"), tool("alpha_read", "path")];
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3486,6 +3498,8 @@ async fn the_last_place_is_given_to_a_new_session_while_a_credential_check_runs(
 async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
     // The first input.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3508,6 +3522,8 @@ async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
 
     // A queued input, while a call waits.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3557,6 +3573,8 @@ async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
 
     // The answers of a batch of two calls.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);

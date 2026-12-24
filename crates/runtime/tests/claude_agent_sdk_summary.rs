@@ -990,7 +990,7 @@ async fn until_step_ended(events: &mut event_bus::EventReceiver, run: RunId) -> 
 
 // ---- S2-F2: a boundary whose first request (B) was not sent or was refused for certain ----
 
-const OPUS: &str = "claude-opus-4-6";
+const OPUS: &str = "claude-opus-5-5";
 
 /// The worker chain of two members of the same SDK profile: `worker` (Sonnet), then `opus`.
 fn two_members(config: &mut config::Config) {
@@ -3608,6 +3608,7 @@ fn recorded(body: Value) -> Recorded {
         body,
         prompt_bytes: 0,
         cached_bytes: 0,
+        cli_system_entries: Vec::new(),
     }
 }
 
@@ -5164,7 +5165,7 @@ fn a_sentence_added_to_an_sdk_reminder_stays_among_the_hosts_texts() {
         SdkReminder::Tokens,
         SdkReminder::Date,
     ];
-    let model = "claude-sonnet-4-6";
+    let model = "claude-sonnet-5-5";
     let request = |texts: &[String]| {
         let content: Vec<Value> = texts
             .iter()

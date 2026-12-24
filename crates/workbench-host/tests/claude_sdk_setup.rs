@@ -44,7 +44,7 @@ use workbench_protocol::{
 
 const LOCAL_KEY: &str = "EVORCH_CLAUDE_SETUP_TEST_TOKEN";
 const LOCAL_MODEL: &str = "local-fixture";
-const CLAUDE_MODEL: &str = "claude-sonnet-4-6";
+const CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 
 fn op(id: &str) -> OperationId {
     OperationId::new(id).unwrap()
@@ -76,8 +76,8 @@ fn run_in_a_child(fixture: &str) {
 const CLAUDE_PROVIDER: &str = "[providers.claude]\n\
 type = 'anthropic-subscription'\n\
 credential = { type = 'keyring', service = 'evorch', account = 'claude' }\n\
-models = ['claude-sonnet-4-6']\n\
-default_model = 'claude-sonnet-4-6'\n";
+models = ['claude-sonnet-5-5']\n\
+default_model = 'claude-sonnet-5-5'\n";
 
 /// The directories of a world: a project, a config directory and the ownership root.
 fn prepare_dirs(root: &std::path::Path, config: &str) {
@@ -269,7 +269,7 @@ impl World {
         let state = url
             .split(['?', '&'])
             .find_map(|pair| pair.strip_prefix("state="))
-            .unwrap()
+            .unwrap_or("stand-in-state-of-an-opaque-page")
             .to_owned();
         let reply = send(AuthCommand::SubmitLoginInput(SubmitLoginInput {
             login_id: op("login-1"),
@@ -506,7 +506,7 @@ impl World {
         let state = url
             .split(['?', '&'])
             .find_map(|pair| pair.strip_prefix("state="))
-            .unwrap()
+            .unwrap_or("stand-in-state-of-an-opaque-page")
             .to_owned();
         self.command(Command::Auth(AuthCommand::SubmitLoginInput(
             SubmitLoginInput {

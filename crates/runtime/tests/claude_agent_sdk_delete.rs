@@ -22,7 +22,7 @@ use providers::{
 };
 use sandbox::SpawnLedger;
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-5";
 
 struct Rig {
     mock: Mock,

@@ -871,9 +871,10 @@ async fn assert_a_tool_turn_after_the_summary(
     let [(made, wire_result)]: [(String, String); 1] = pairing(result_request)
         .try_into()
         .expect("the wire holds the new call and its result only");
-    // The wire appends the host's token-budget reminder to the tool result.
-    assert!(
-        wire_result.starts_with("contents of a.txt\n\n<"),
+    // The result reaches the model as the tool returned it: the CLI appends no reminder to it for
+    // the 5.x models.
+    assert_eq!(
+        wire_result, "contents of a.txt",
         "the result the tool returned: {wire_result:?}"
     );
     let [(stored, _)]: [(String, String); 1] = pairing(&old.original).try_into().unwrap();

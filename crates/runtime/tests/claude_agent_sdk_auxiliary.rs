@@ -85,6 +85,8 @@ impl Aux {
 
     async fn build(second: bool, _live: bool, adjust: impl FnOnce(&mut config::Config)) -> Self {
         let mock = Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -96,6 +98,8 @@ impl Aux {
         let second =
             if second {
                 let other = Mock::start().await;
+                other.separate_cli_system_entries();
+                other.user_strings_as_text_blocks();
                 let ca2 = dir.sockets().join("mock-ca-2.pem");
                 std::fs::write(&ca2, &other.ca_pem).unwrap();
                 config
@@ -516,6 +520,8 @@ mod fallback {
     async fn rig(named: Option<&str>) -> Rig {
         sdk::turn_off_structured_output_for_tests(true);
         let sdk_mock = Mock::start().await;
+        sdk_mock.separate_cli_system_entries();
+        sdk_mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &sdk_mock.ca_pem).unwrap();
@@ -680,6 +686,8 @@ mod slots {
     impl Direct {
         async fn new() -> Self {
             let mock = Mock::start().await;
+            mock.separate_cli_system_entries();
+            mock.user_strings_as_text_blocks();
             let dir = test_socket_dir::SplitDir::new();
             let ca = dir.sockets().join("mock-ca.pem");
             std::fs::write(&ca, &mock.ca_pem).unwrap();

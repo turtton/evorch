@@ -17,7 +17,7 @@
 pub const SDK_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The Claude Code build these tables were measured with.
-pub const PINNED_CLAUDE_CODE: &str = "2.1.329";
+pub const PINNED_CLAUDE_CODE: &str = "2.1.355";
 
 /// The upper limit the CLI applies to a model it has no row for.
 pub const ASSUMED_OUTPUT_UPPER: u64 = 128_000;
@@ -67,9 +67,10 @@ pub fn output_upper(model: &str) -> u64 {
 }
 
 /// The models for which the pinned CLI puts the `effort` option into the request's
-/// `output_config.effort` (exact IDs). Every other model either ignores the option
-/// (the budgeted-thinking models) or is not recognised and gets an effort it was not
-/// asked for (`claude-opus-4-0`, `claude-opus-4-1`), so it is not offered.
+/// `output_config.effort` (exact IDs), and whose levels the model is known to take.
+/// Every other model either ignores the option (the budgeted-thinking models) or is not
+/// recognised and gets an effort it was not asked for (`claude-opus-4-0`,
+/// `claude-opus-4-1` are served as another model), so it is not offered.
 pub const EFFORT_MODELS: &[&str] = &[
     "claude-fable-5",
     "claude-fable-5-1",
@@ -84,20 +85,52 @@ pub const EFFORT_MODELS: &[&str] = &[
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-4-6",
     "claude-sonnet-5",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
 ];
 
-/// The efforts that reach the request for `model`: those the Claude reasoning profile
-/// supports for it, which the SDK's `effort` option can express, on a model in
+/// The levels of the models the shared Claude reasoning profile
+/// (`provider::claude::effort_levels`, which the API-key transport also uses) has no row
+/// for. The SDK backend takes them from here so that the API-key transport's wire
+/// behaviour stays untouched: a model moves into the shared profile only together with
+/// its API-key wire tests, and a unit test fails if a row exists in both places.
+pub const SDK_ONLY_EFFORT_ROWS: &[(&str, &[&str])] = &[
+    (
+        "claude-opus-5-6",
+        &["low", "medium", "high", "xhigh", "max"],
+    ),
+    (
+        "claude-sonnet-5-6",
+        &["low", "medium", "high", "xhigh", "max"],
+    ),
+];
+
+/// The levels the subscription (SDK) backend can offer for `model`: the shared profile's
+/// row when it has one (it includes `none`, which the SDK cannot express; see
+/// [`effort_levels`]), else the SDK-only row. This is the list a settings screen shows.
+pub fn subscription_effort_levels(model: &str) -> &'static [&'static str] {
+    let shared = crate::provider::claude::effort_levels(model);
+    if !shared.is_empty() {
+        return shared;
+    }
+    SDK_ONLY_EFFORT_ROWS
+        .iter()
+        .find_map(|(id, levels)| (*id == model).then_some(*levels))
+        .unwrap_or(&[])
+}
+
+/// The efforts that reach the request for `model`: those [`subscription_effort_levels`]
+/// lists for it, which the SDK's `effort` option can express, on a model in
 /// [`EFFORT_MODELS`]. `none` has no option in the SDK.
 pub fn effort_levels(model: &str) -> Vec<&'static str> {
     if !EFFORT_MODELS.contains(&model) {
         return Vec::new();
     }
-    crate::provider::claude::effort_levels(model)
+    subscription_effort_levels(model)
         .iter()
         .copied()
         .filter(|level| SDK_EFFORTS.contains(level))
@@ -136,11 +169,13 @@ mod tests {
     }
 
     #[test]
-    fn every_effort_model_is_one_the_native_transport_knows() {
+    fn every_effort_model_has_its_levels_from_exactly_one_table() {
         for model in EFFORT_MODELS {
+            let shared = !crate::provider::claude::effort_levels(model).is_empty();
+            let sdk_only = SDK_ONLY_EFFORT_ROWS.iter().any(|(id, _)| id == model);
             assert!(
-                !crate::provider::claude::effort_levels(model).is_empty(),
-                "{model}"
+                shared ^ sdk_only,
+                "{model}: shared {shared}, sdk-only {sdk_only}"
             );
             assert!(!effort_levels(model).is_empty(), "{model}");
         }
@@ -150,5 +185,32 @@ mod tests {
             effort_levels("claude-sonnet-4-6"),
             ["low", "medium", "high", "max"]
         );
+    }
+
+    #[test]
+    fn an_sdk_only_row_is_unknown_to_the_shared_profile() {
+        for (model, levels) in SDK_ONLY_EFFORT_ROWS {
+            assert!(
+                crate::provider::claude::effort_levels(model).is_empty(),
+                "{model} has a shared row: move it out of SDK_ONLY_EFFORT_ROWS with its API-key wire tests"
+            );
+            assert!(!levels.is_empty(), "{model}");
+            assert!(
+                levels.iter().all(|level| SDK_EFFORTS.contains(level)),
+                "{model}"
+            );
+            assert!(EFFORT_MODELS.contains(model), "{model}");
+            assert_eq!(subscription_effort_levels(model), *levels, "{model}");
+            assert_eq!(effort_levels(model), *levels, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_settings_screen_lists_the_shared_row_when_there_is_one() {
+        assert_eq!(
+            subscription_effort_levels("claude-opus-4-6"),
+            crate::provider::claude::effort_levels("claude-opus-4-6")
+        );
+        assert!(subscription_effort_levels("claude-unknown-9").is_empty());
     }
 }

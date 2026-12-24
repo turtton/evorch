@@ -33,7 +33,7 @@ use sandbox::SpawnLedger;
 use serde_json::{Value, json};
 use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolImage, ToolResult};
 
-pub const MODEL: &str = "claude-sonnet-4-6";
+pub const MODEL: &str = "claude-sonnet-5-5";
 pub const PROFILE: &str = "claude";
 
 // The names the worker role is shown, bound to the behaviours the scenarios need:
@@ -537,6 +537,8 @@ impl Rig {
         instructions: Option<Arc<runtime::SystemPromptCatalog>>,
     ) -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();

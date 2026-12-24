@@ -229,11 +229,19 @@ fn api_key_reasoning_maps_supported_efforts_and_omits_everything_else() {
         ("claude-sonnet-4-6", 4096, "minimal"),
         ("claude-mythos-preview", 4096, "none"),
         ("claude-sonnet-4-5", 1024, "low"),
+        // The Claude Agent SDK backend offers these two (its own table in `claude_agent_sdk::limits`);
+        // this shared profile does not know them, so the API-key wire stays what it was.
+        ("claude-sonnet-5-6", 64_000, "high"),
+        ("claude-opus-5-6", 64_000, "xhigh"),
     ] {
         assert_eq!(
             ClaudeWireProfile.api_key_reasoning(model, max_tokens, Some(effort)),
             none,
             "{model} {effort} must not be sent"
         );
+    }
+    for model in ["claude-sonnet-5-6", "claude-opus-5-6"] {
+        assert!(!ClaudeWireProfile.always_thinks(model), "{model}");
+        assert!(effort_levels(model).is_empty(), "{model}");
     }
 }

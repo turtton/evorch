@@ -6,9 +6,9 @@
   "description": "Resident Claude Agent SDK bridge of evorch (ADR 0048). Never installed by npm at run time: the Nix derivation unpacks the locked tarballs.",
   "engines": { "node": ">=24 <25" },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.329"
+    "@anthropic-ai/claude-agent-sdk": "0.3.355"
   },
   "optionalDependencies": {
-    "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.329"
+    "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.355"
   }
 }

@@ -1696,12 +1696,14 @@ pub(super) fn check_refused_copy(
     Ok(())
 }
 
-/// The `type`s of the lines the pinned CLI (2.1.329) writes besides the conversation, as seen in
-/// the copies of the offline runs: none of them carries a `message` of its own, except
-/// `api-request-blob`, which carries the request body it recorded. Any other kind is not one the
-/// host knows how to read, and is refused (a different CLI may write more: the pin is checked by
-/// a test, so that an update asks for this list to be looked at again).
-const BOOKKEEPING: [&str; 8] = [
+/// The `type`s of the lines the pinned CLI (2.1.355) writes besides the conversation, as seen in
+/// the copies of the offline runs (`api-request-route` and `call-started` were added for this
+/// pin): none of them carries a `message` of its own, except `api-request-blob`, which carries
+/// the request body it recorded. `call-started` records the start of a tool call (the tool's
+/// name and input, the ids of the call and of the prompt). Any other kind is not one the host
+/// knows how to read, and is refused (a different CLI may write more: the pin is checked by a
+/// test, so that an update asks for this list to be looked at again).
+const BOOKKEEPING: [&str; 10] = [
     "queue-operation",
     "atis-latch",
     "last-prompt",
@@ -1710,6 +1712,8 @@ const BOOKKEEPING: [&str; 8] = [
     "api-request",
     "api-request-shape",
     "api-request-blob",
+    "api-request-route",
+    "call-started",
 ];
 
 /// What a line of the copy after the confirmed position is, as far as the check needs.
@@ -1782,7 +1786,10 @@ fn shown_kind(kind: &str) -> String {
 ///   a boolean; it is the CLI's record of an API error only if the flag is true, `model` is
 ///   `<synthetic>` and every block is a text that is not blank;
 /// - one of the [`BOOKKEEPING`] kinds: no `message` at the top level, except `api-request-blob`,
-///   whose `message`, if there is one, is an object with the role `user` or `assistant`;
+///   whose `message`, if there is one, is an object with the role `user`, `assistant` or
+///   `system` (the entry the CLI adds to `messages` for the 5.x models; a blob is the CLI's
+///   record of what it sent, never conversation, and a `user` or `assistant` line still needs
+///   its own role);
 /// - any other `type`: refused with its name.
 fn read_line(entry: &serde_json::Value) -> Result<Line<'_>, LineFault> {
     let damaged = |what| Err(LineFault::Damaged(what));
@@ -1839,7 +1846,10 @@ fn read_line(entry: &serde_json::Value) -> Result<Line<'_>, LineFault> {
         }
         "api-request-blob" => {
             if message.is_some()
-                && !matches!(object()?["role"].as_str(), Some("user" | "assistant"))
+                && !matches!(
+                    object()?["role"].as_str(),
+                    Some("user" | "assistant" | "system")
+                )
             {
                 return damaged(Damage::Role);
             }
@@ -4620,7 +4630,7 @@ mod tests {
     /// The one line after the confirmed position, as the tests of damage replace it.
     const FIRST_TAIL_LINE: usize = 5;
 
-    // Lines of a real copy after a refused request, written by the pinned CLI (2.1.329) against the
+    // Lines of a real copy after a refused request, written by the CLI (2.1.329, the previous pin) against the
     // offline mock: the CLI's record of the 429 and the bookkeeping around it, verbatim.
     const CLI_API_ERROR: &str = r##"{"parentUuid":"dcec3d6a-7fd3-4cc8-8f55-f30b742c39bb","isSidechain":false,"type":"assistant","uuid":"15bbf72d-4306-4700-bc6e-4cd0b215ddd8","timestamp":"2026-12-06T04:10:28.355Z","message":{"diagnostics":null,"id":"1c2fe721-a2ba-4042-a927-a1d5a1557f4d","container":null,"model":"<synthetic>","role":"assistant","stop_details":null,"stop_reason":"stop_sequence","stop_sequence":"","type":"message","usage":{"output_tokens_details":null,"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":null,"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},"inference_geo":null,"iterations":null,"speed":null,"fallback_credit":null},"content":[{"type":"text","text":"You've hit your 5-hour limit · resets Jan 1, 2100, 12am (UTC)"}],"context_management":null},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"five_hour","isUsingOverage":false}},"quotaLimits":{"status":"rejected","resetsAt":4102444800,"unifiedRateLimitFallbackAvailable":false,"rateLimitType":"five_hour","isUsingOverage":false},"error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorType":"rate_limit_error","perTurnEffort":null,"failedResponseHadNoToolCall":true,"madeBy":"model","userType":"external","entrypoint":"sdk-ts","cwd":"/work","sessionId":"ac44337d-5fc7-4159-a39d-12d81b2ded2f","version":"2.1.329","gitBranch":"HEAD"}"##;
     const CLI_BOOKKEEPING: [&str; 6] = [
@@ -4723,9 +4733,27 @@ mod tests {
         assert_eq!(check(&[ASSISTANT_2_TEXT], &[]), unreceived(FIRST_TAIL_LINE));
     }
 
-    /// The two request lines the pinned CLI writes that the other fixtures lack (`api-request`
+    /// The two request lines the CLI wrote (2.1.329) that the other fixtures lack (`api-request`
     /// and `api-request-shape`), verbatim.
     const CLI_REQUEST_LINES: &str = include_str!("testdata/cli_request_lines.jsonl");
+
+    /// Every line of a real copy of the pinned CLI (2.1.355) after a refused request that is not
+    /// conversation (including the `api-request-route` kind 2.1.329 did not write), and the CLI's
+    /// record of the 429 last, verbatim.
+    const CLI_REFUSAL_LINES_2_1_355: &str =
+        include_str!("testdata/cli_refusal_lines_2_1_355.jsonl");
+
+    /// The `call-started` line of a real copy of the pinned CLI (2.1.355) that the other fixtures
+    /// lack: the CLI writes it after the model's answer holding a tool call, so the copy of a
+    /// session refused on its first batch holds it.
+    const CLI_CALL_STARTED_LINE_2_1_355: &str =
+        include_str!("testdata/cli_call_started_line_2_1_355.jsonl");
+
+    /// The `api-request-blob` line of a real copy of the pinned CLI (2.1.355) and a 5.x model
+    /// (`claude-sonnet-5-5`) that records the CLI's own `role: "system"` entry (the
+    /// environment, the model's identity and the date) of the request, verbatim.
+    const CLI_SYSTEM_BLOB_LINE_2_1_355: &str =
+        include_str!("testdata/cli_system_blob_line_2_1_355.jsonl");
 
     // Given: the lines a real copy holds after a refused request, written by the pinned CLI (its
     //        record of the 429 and every kind of bookkeeping line seen in the offline runs, one
@@ -4734,12 +4762,19 @@ mod tests {
     // Then: they are accepted, and the pin the list was taken from is the one in use
     #[test]
     fn the_lines_a_real_cli_writes_after_a_refusal_are_accepted() {
-        assert_eq!(super::super::limits::PINNED_CLAUDE_CODE, "2.1.329");
+        assert_eq!(super::super::limits::PINNED_CLAUDE_CODE, "2.1.355");
         let mut all: Vec<&str> = vec![REFUSED_INPUT];
         all.extend(CLI_BOOKKEEPING);
         all.extend(CLI_REQUEST_LINES.lines());
         all.push(CLI_API_ERROR);
         assert_eq!(check(&all, &[]), Ok(()));
+        let mut current: Vec<&str> = vec![REFUSED_INPUT];
+        current.extend(CLI_REFUSAL_LINES_2_1_355.lines());
+        assert_eq!(check(&current, &[]), Ok(()));
+        // The list is the union of what 2.1.329 and 2.1.355 wrote: both sets of lines are real.
+        all.extend(CLI_REFUSAL_LINES_2_1_355.lines());
+        all.extend(CLI_CALL_STARTED_LINE_2_1_355.lines());
+        all.extend(CLI_SYSTEM_BLOB_LINE_2_1_355.lines());
         let kinds: std::collections::BTreeSet<String> = all
             .iter()
             .map(|line| {
@@ -4828,7 +4863,8 @@ mod tests {
     // Given: bookkeeping lines that carry a top-level `message`, and a request blob whose
     //        message is or is not a conversation role
     // When: they are checked
-    // Then: only the request blob may carry a message, and only of the role user or assistant
+    // Then: only the request blob may carry a message, and only of the role user, assistant or
+    //       system (the CLI's own entry of the 5.x models)
     #[test]
     fn only_a_request_blob_may_carry_a_message_among_the_bookkeeping_lines() {
         let with = |kind: &str, message: &str| {
@@ -4860,11 +4896,18 @@ mod tests {
             check(&[r#"{"type":"api-request-blob","hash":"h"}"#], &[]),
             Ok(())
         );
+        assert_eq!(
+            blob(r#"{"role":"system","content":[{"type":"text","text":"x"}]}"#),
+            Ok(())
+        );
         for message in [
-            r#"{"role":"system","content":"x"}"#,
             r#"{"content":"x"}"#,
             r#"{"role":7}"#,
             r#"{"role":"User"}"#,
+            r#"{"role":"System","content":"x"}"#,
+            r#"{"role":" system","content":"x"}"#,
+            r#"{"role":"developer","content":"x"}"#,
+            r#"{"role":"tool","content":"x"}"#,
         ] {
             assert_eq!(
                 blob(message),
@@ -4883,6 +4926,30 @@ mod tests {
                     what: Damage::NoMessage
                 }),
                 "{message}"
+            );
+        }
+    }
+
+    // Given: lines of the type user or assistant, and of the type of a request blob, whose
+    //        message has the role system
+    // When: they are checked
+    // Then: only the blob is accepted: the role of a conversation line is its type's
+    #[test]
+    fn the_role_system_is_a_request_blobs_alone() {
+        let system = r#"{"role":"system","content":[{"type":"text","text":"x"}]}"#;
+        let assistant = r#"{"role":"system","id":"msg_9","content":[{"type":"text","text":"x"}]}"#;
+        let line = |kind: &str, message: &str| {
+            format!(r#"{{"type":"{kind}","sessionId":"s","message":{message}}}"#)
+        };
+        assert_eq!(check(&[&line("api-request-blob", system)], &[]), Ok(()));
+        for (kind, message) in [("user", system), ("assistant", assistant)] {
+            assert_eq!(
+                check(&[&line(kind, message)], &["msg_9"]),
+                Err(RefusedCopyFault::Malformed {
+                    line: FIRST_TAIL_LINE,
+                    what: Damage::Role
+                }),
+                "{kind}"
             );
         }
     }

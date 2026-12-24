@@ -561,7 +561,7 @@ async fn the_output_limit_and_the_reasoning_effort_reach_the_request() {
 // Then: it is refused before anything is sent, with the reason, and nothing started.
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent() {
-    for effort in ["xhigh", "none", "turbo"] {
+    for effort in ["none", "turbo"] {
         let rig = Rig::start().await;
         let mut events = rig.bus.subscribe();
         let run = rig.spawn_with_effort("hello", Some(effort));
@@ -706,7 +706,7 @@ async fn the_hosts_default_limits_are_within_what_the_cli_sends() {
 // reason before anything is sent: nothing reaches the upstream and no process starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_output_limit_is_carried_to_the_models_upper_limit_and_refused_above_it() {
-    for (model, upper) in [("claude-sonnet-4-6", 128_000), ("claude-haiku-4-5", 64_000)] {
+    for (model, upper) in [("claude-sonnet-5-5", 128_000), ("claude-haiku-4-5", 64_000)] {
         let rig = Rig::start_configured(|config| list_models(config, &[model], Some(upper))).await;
         let run = rig.spawn_model("hello", model, None);
         assert_eq!(rig.finish(run).await, AgentRunPhase::Done, "{model}");
@@ -771,6 +771,10 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
         ("claude-opus-4-6", "none"),
         ("claude-opus-4-5", "max"),
         ("claude-sonnet-4-6", "turbo"),
+        // `none` has no SDK option, also on a model only the SDK backend's table knows
+        ("claude-sonnet-5-6", "none"),
+        // the CLI would carry this level, but the model does not take it
+        ("claude-mythos-preview", "xhigh"),
     ];
     let models: Vec<&str> = refused.iter().map(|(model, _)| *model).collect();
     let rig = Rig::start_configured(|config| list_models(config, &models, Some(8_000))).await;
@@ -787,6 +791,18 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
             reason.contains("reasoning effort")
                 && reason.contains(effort)
                 && reason.contains(model),
+            "{reason}"
+        );
+        // The refusal names the Claude Code build and the levels that model does carry.
+        let carries = match (*model, sdk::effort_levels(model)) {
+            // as observed on the wire (the bridge probe), not derived from the table under test
+            ("claude-sonnet-5-6", _) => "low, medium, high, xhigh, max".to_owned(),
+            (_, levels) if levels.is_empty() => "none for this model".to_owned(),
+            (_, levels) => levels.join(", "),
+        };
+        assert!(
+            reason.contains(sdk::PINNED_CLAUDE_CODE)
+                && reason.contains(&format!("carries: {carries}")),
             "{reason}"
         );
     }

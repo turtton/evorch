@@ -55,6 +55,8 @@ impl Ingress {
 
     async fn start_on(bundle_dir: std::path::PathBuf) -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -598,7 +600,7 @@ fn assert_result_of(request: &mock::Recorded, id: &str, output: &str, is_error: 
 
 /// What the user typed beside the tool result in the last request of `request`: the text the
 /// CLI frames as a message sent mid-turn, and the images that follow it.
-fn queued_input_of(request: &mock::Recorded) -> (String, Vec<&serde_json::Value>) {
+fn queued_input_of(request: &mock::Recorded) -> (String, Vec<serde_json::Value>) {
     let blocks = super::last_user(request);
     let at = blocks
         .iter()
@@ -610,7 +612,7 @@ fn queued_input_of(request: &mock::Recorded) -> (String, Vec<&serde_json::Value>
         .filter(|(_, block)| block["type"] == "image")
         .map(|(index, block)| {
             assert!(index > at, "the CLI puts the images after the framed text");
-            block
+            block.clone()
         })
         .collect();
     (
@@ -827,7 +829,7 @@ pub async fn product_queued_user_images() {
     let (framed, images) = queued_input_of(&wire[1]);
     assert_eq!(framed, "QUEUE-left\nQUEUE-mid\nQUEUE-right");
     assert_eq!(images.len(), 2);
-    super::assert_wire_image(images[0], PNG);
+    super::assert_wire_image(&images[0], PNG);
     assert_eq!(
         images[1]["source"],
         serde_json::json!({"type": "base64", "media_type": "image/gif", "data": GIF})
@@ -1212,15 +1214,21 @@ pub fn assert_no_cli_command(wire: &[mock::Recorded]) {
     }
 }
 
-/// The host's text of a message sent while a tool ran, when the CLI folds it into the result it
-/// hands the model: inside the `tool_result`, in the CLI's frame, after the output.
+/// The host's text of a message sent while a tool ran, when the CLI hands it to the model with the
+/// result: in the CLI's frame, inside the `tool_result` after the output (some models) or as a block
+/// after the result in the same message (the 5.x models).
 fn queued_texts(request: &mock::Recorded) -> Vec<String> {
-    super::last_user(request)
+    let blocks = super::last_user(request);
+    let nested = blocks
         .iter()
         .filter(|block| block["type"] == "tool_result")
         .flat_map(|block| block["content"].as_array().into_iter().flatten())
-        .filter_map(super::continuity::framed_user_input)
-        .collect()
+        .filter_map(super::continuity::framed_user_input);
+    let beside = blocks
+        .iter()
+        .filter(|block| block["type"] != "tool_result")
+        .filter_map(super::continuity::framed_user_input);
+    nested.chain(beside).collect()
 }
 
 const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
@@ -1228,13 +1236,14 @@ const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
 /// The inputs that bring a run to the pressure at which an enabled CLI compacts on its own (the
 /// raw probe sends the same ones: `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`),
 /// in repeats of a 25-byte sentence, and the tokens the first request after them is measured at.
-pub const PRESSURE_REPEATS: [usize; 4] = [8_000, 8_000, 8_000, 3_000];
+pub const PRESSURE_REPEATS: [usize; 8] = [8_000, 8_000, 8_000, 8_000, 8_000, 8_000, 8_000, 2_500];
 /// What the product's instructions and tool catalog add to its first request over the probe's.
 pub const PROBE_PADDING_REPEATS: usize = 990;
 
-/// The enabled CLI attempted a compaction at 173,000 tokens of this probe and not at 165,600 (measured
-/// with 3,600 and 2,400 repeats in the last input), so a run past this is where only it would act.
-pub const PRESSURE_FLOOR_TOKENS: usize = 170_000;
+/// The enabled CLI (2.1.355, `claude-sonnet-5-5`) attempted a compaction at 366,184 tokens of this
+/// probe and not at 365,790 (measured with 1,500 and 1,437 repeats in the last input, the other
+/// seven at 8,000), so a run past this is where only it would act.
+pub const PRESSURE_FLOOR_TOKENS: usize = 366_000;
 
 /// The tokens the mock counted in `request`'s prompt (what it reports as usage).
 pub fn pressure_tokens(request: &mock::Recorded) -> usize {
