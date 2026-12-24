@@ -485,6 +485,34 @@ This approval satisfies "Adding a case requires user approval" in AGENTS.md **fo
 
 The verbatim copy of the AGENTS.md bullet under "Moved from AGENTS.md" above is the text as of 2026-12-18 and is kept as a record. From this date, AGENTS.md's enumeration and this subsection apply.
 
+### Added case (5): a finished root run continued by a new input (2026-12-24)
+
+**Approval.** The user approved adding this case in the lane brief of main thread `dbedaa58-5df4-45be-9d6a-8db9cd74261c`, as required by "Adding a case requires user approval" in AGENTS.md. Its scope was narrowed by lead decision `qgroup-5602bef4f59d88714a1ad16f85b2bce0` (a root run's human message only) and by user decision `question-54b536ae5e3db3ed0a9c7cdb03e77e29-0` (Continue as the grant when stop evidence is missing). It is implemented in PR #2052 (squash commit `a1f25af5`). The "Last resort" subsection above applies to it: the old session's stop is confirmed before the new session starts, and at most one recovery of a run is under way at a time within one core. The copy checks do not apply, because no transcript copy is resumed.
+
+**Rule.** AGENTS.md's case (5). A thread's root run that had finished (Done, Error including budget and turn failures, or Stopped) after the SDK backend answered it, and whose SDK session record ended with it, continues in place (same run ID) in a new SDK session from one host-summary boundary. It continues when its user sends a message, or when Continue (empty composer) on the root confirms the stop that refused such a message. Only a human message enters; lane deliveries, parent sends, child runs and questions do not.
+
+**Stop confirmation.** The stage judges the stop of the run's last recorded launch by its `launch.json` (`stop.rs`, `LAUNCH_FILE`). Terminal reclaim keeps `launch.json` only as a regular file; a run directory that is itself a symlink has only the link removed (`store.rs`, `reclaim`). A run without stop evidence is refused with guidance to press Continue on the root. The Continue grant (`grant_continue`, `stop/hold.rs`) delivers the refused message once: it holds only while the refusal number is the same, the grant is not spent, and `launch.json` and `binding.json` are the same records the refusal was made on (the identity rule of item 3 above). No confirmation is automatic.
+
+**Durable mark (the boundary record).** The boundary record is the `finished` mark in the run's `intent.json` (`FinishedMark`, `FinishedStage::Pending` then `Staged`, `intent.rs`). `Pending` is written durably after every refusal that can be decided before the write, and before the host records the message. `Staged` replaces it before launch. The mark is removed when the new session takes the run over (`finished_took_over`). Every other reader fails closed on the mark (`finished_refusal`). Observers are read-only and check the requested run ID. Known gap: an old build's `stage_candidate` (summary = None) does not read the intent, so it does not see the mark.
+
+**Continue correlation.** The accepted input is recorded in the mark as the host's prompt ID, its position (messages before it, System excluded) and the digest of its text (`AcceptedInput`, `finished.rs`). The continuation checks the prompt ID, position and digest against the host's record (`chat_restore/finished.rs`, `sdk_finished.rs`). The grant result is the refusal number returned by `grant_continue`; a refused or unconfirmed grant starts nothing.
+
+**Summary and carried input.** The summary covers the history up to the last point the host can prove a turn complete (the saved `completed_turn_end`; "Done" alone is not proof). Every user input since then is quoted in order and marked as possibly already handled, except the input after the last assistant reply, which is sent unchanged as the current input. Calls since then are recorded with their result kind and offset (`CallRecord`, `compaction/sdk_projection.rs`). A run whose carried input does not fit one summary is refused, and nothing is truncated (`sdk_finished.rs`).
+
+**Unknown last request.** When the host cannot prove that the run's last request was settled, the finding is `last_request_unknown` (`client.rs`; `sdk_finished::last_request_unknown`). The new session's input and the boundary record then mark the input as a possible duplicate. Nothing is re-sent or re-dispatched automatically.
+
+**Refusals.** Each refusal is per run, with a reason, and nothing is sent: lane deliveries (including retained ones), parent sends, child runs, questions, a resume that was not confirmed, a new run that inherits the history, a run whose first SDK request got no answer, and a run whose first SDK answer is not in its saved history.
+
+**Record.** The transition reasons are `finished` and `compaction`, joined as `finished+compaction` (`sdk_boundary.rs`, `BoundaryFact::Finished`, `FinishedFact`). The finding `last_request_unknown` is added when the host could not prove the last request settled. The reasons and the finding are shown to the lead and the user in a diagnostic notice that never becomes model input.
+
+**Cache.** One history-replacement boundary (`finished+compaction`). System, tools and the catalog are unchanged. Later turns reuse the prefix of the new session.
+
+**Tests.**
+- `crates/runtime/tests/claude_agent_sdk_summary/finished_continuation.rs`: E2E with the pinned SDK and the input-derived mock cache. Stopped, Done and Error roots continue with the full cache gate on every continuation. A refused message is delivered once after Continue. A Staged mark refuses every entry and stays as it was. A Pending mark is taken up by the next message. A second Continue changes nothing.
+- `crates/runtime/tests/claude_agent_sdk_restart/finished_commit.rs`, `a_committed_checkpoint_that_never_reached_its_session_keeps_the_run_closed_to_every_entry`: a committed checkpoint whose session never started keeps the run closed to every entry.
+- `crates/runtime/tests/claude_agent_sdk_recovery_gate/finished.rs`, `racing_stages_of_a_finished_run_launch_exactly_one`: racing stages of a finished run launch exactly one session.
+- Unit tests: `crates/providers/src/provider/claude_agent_sdk/intent/tests.rs`, `crates/providers/src/provider/claude_agent_sdk/finished/tests.rs` and `crates/runtime/src/sdk_finished/tests.rs`.
+
 ## Pin update and bounded live check (2026-12-24, PR #2023)
 
 PR #2023 updated the pin to Claude Agent SDK **0.3.355** / Claude Code **2.1.355** and was squash-merged as `ee453cf17002dfbd4d56e7e2f170fb5d8fdd0a2f`.
