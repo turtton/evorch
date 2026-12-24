@@ -19,6 +19,10 @@ fn diagnostic_event_carries_budget_and_provider_codes() {
             event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE,
             "ProviderUnavailable",
         ),
+        (
+            event_bus::event::diagnostic_codes::PROVIDER_STOP_UNCONFIRMED,
+            "ProviderStopUnconfirmed",
+        ),
     ] {
         let diagnostic = DiagnosticEvent {
             source: "supervisor".into(),

@@ -4128,3 +4128,384 @@ async fn a_run_with_history_and_no_usable_session_record_is_refused_and_the_next
     assert!(reply_text(&fresh).starts_with("Mock reply"), "{fresh:?}");
     assert_eq!(rig.mock.requests().len(), sent_before + 1);
 }
+
+/// The record of the run's last launch (`launch.json`) as the product client keeps it, and the
+/// judgement built on it, against the live launch and the credential check of a changed
+/// credential.
+///
+/// Linux only, like the live-rig suites around it: the tests read the recorded tree in `/proc`
+/// and count the starts of Claude Code from the Linux helpers (L6: the macOS judgement is covered
+/// by the unit tests of `stop`).
+#[cfg(target_os = "linux")]
+mod stop_evidence {
+    use providers::provider::claude_agent_sdk as sdk;
+
+    use super::*;
+
+    fn user(text: &str) -> providers::Message {
+        live_rig::LiveRig::text(providers::Role::User, text)
+    }
+
+    fn launch_bytes(run: &str) -> Option<Vec<u8>> {
+        std::fs::read(sdk::run_copy_dir(run).unwrap().join("launch.json")).ok()
+    }
+
+    fn launch_json(run: &str) -> Value {
+        serde_json::from_slice(&launch_bytes(run).expect("a launch record")).unwrap()
+    }
+
+    fn judged(run: &str) -> Result<(), sdk::StopCause> {
+        sdk::confirm_stopped(run)
+            .map(|_| ())
+            .map_err(|refusal| refusal.cause())
+    }
+
+    /// Waits until every process of a recorded tree (`{pid, start}` pairs, as the record keeps
+    /// them) is gone or a zombie.
+    ///
+    /// The one place these tests poll (test-policy's documented exception): the recorded members
+    /// are not children of this process (they are re-parented once their parent dies) and nothing
+    /// announces their exit, so a condition on `/proc` is the only thing to wait on. Success is the
+    /// condition alone; the bound only fails the test and is never part of what passes it.
+    async fn wait_tree_gone(tree: &Value) {
+        fn procs(tree: &Value) -> Vec<(u64, u64)> {
+            let mut found = Vec::new();
+            let mut visit = |value: &Value| {
+                if let (Some(pid), Some(start)) = (value["pid"].as_u64(), value["start"].as_u64()) {
+                    found.push((pid, start));
+                }
+            };
+            visit(&tree["root"]);
+            visit(&tree["init"]);
+            tree["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .for_each(visit);
+            found
+        }
+        fn running(pid: u64, start: u64) -> bool {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                return false;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            fields.first() != Some(&"Z")
+                && fields.get(19).and_then(|s| s.parse().ok()) == Some(start)
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let all = procs(tree);
+        assert!(!all.is_empty(), "the record names a tree: {tree}");
+        while all.iter().any(|(pid, start)| running(*pid, *start)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the recorded tree is still running: {tree}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A rig whose first request of `run` was served: its record and the tree it names.
+    async fn served_once(
+        run: &str,
+    ) -> (live_rig::LiveRig, Vec<providers::Message>, Vec<u8>, Value) {
+        let rig = live_rig::LiveRig::new().await;
+        let first = rig.send(run, &[user("one")]).await.unwrap();
+        let record = launch_bytes(run).expect("the launch recorded");
+        let tree = launch_json(run)["tree"].clone();
+        assert_eq!(launch_json(run)["state"], "recorded");
+        assert_eq!(judged(run), Err(sdk::StopCause::StillRunning));
+        let conversation = vec![user("one"), first.message, user("two")];
+        (rig, conversation, record, tree)
+    }
+
+    // Given: a live launch whose credential changes under it at every start (the Claude Code
+    //        stand-in replaces the credential file), so that the second attempt fails
+    // When: the run is asked
+    // Then: the request is refused after two starts of Claude Code, and the record says
+    //       `launching` (the first attempt's tree was retired, nothing proves what the run's last
+    //       tree is), never evidence
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_attempt_that_fails_leaves_the_launch_marker() {
+        const RUN: &str = "stop-evidence-p1";
+        let stub = private_dir();
+        let _ = stand_in_bundle(stub.path(), Entry::Tee, Cli::ReplaceCredential);
+        let rig = live_rig::LiveRig::with(live_rig::RigSpec {
+            bundle: Some(stub.path().to_owned()),
+            ..Default::default()
+        })
+        .await;
+        rig.send(RUN, &[user("hello")])
+            .await
+            .expect_err("a credential that changes at both starts is refused");
+        let config = sdk::run_copy_dir(RUN).unwrap().join("config");
+        assert_eq!(cli_starts(&config).len(), 2, "both attempts started");
+        assert_eq!(launch_json(RUN)["state"], "launching");
+        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+    }
+
+    // Given: a live launch whose bridge dies right after it started (the handshake fails)
+    // When: the run is asked
+    // Then: the request is refused and the record says `launching`
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_that_fails_its_handshake_leaves_the_launch_marker() {
+        const RUN: &str = "stop-evidence-p2";
+        let stub = private_dir();
+        let _ = stand_in_bundle(
+            stub.path(),
+            Entry::NoisyAndGone("a stand-in that goes"),
+            Cli::PassThrough,
+        );
+        let rig = live_rig::LiveRig::with(live_rig::RigSpec {
+            bundle: Some(stub.path().to_owned()),
+            ..Default::default()
+        })
+        .await;
+        rig.send(RUN, &[user("hello")])
+            .await
+            .expect_err("a bridge that goes at once is refused");
+        assert_eq!(launch_json(RUN)["state"], "launching");
+        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+    }
+
+    // Given: a served run whose credential is rotated, and the service holding the lookup of the
+    //        credential check, so that the check's tree is alive
+    // When: the check is held, and then let go
+    // Then: while it is held the record is the check's own marker (`launching`, another ID);
+    //       afterwards it is the run's own record again (the same ID and the same tree), and the
+    //       session is `still_running`
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_that_passes_writes_the_runs_own_record_back() {
+        const RUN: &str = "stop-evidence-p3";
+        let (rig, conversation, before, _) = served_once(RUN).await;
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        rig.mock.oauth_hold_profile();
+        let served = rig.send(RUN, &conversation);
+        let while_held = async {
+            rig.mock.wait_profile_received(2).await;
+            let marker = launch_json(RUN);
+            assert_eq!(marker["state"], "launching");
+            assert_ne!(marker["launch"], launch_json_of(&before)["launch"]);
+            assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+            rig.mock.oauth_release_profile();
+        };
+        let (served, ()) = tokio::join!(served, while_held);
+        served.expect("the rotated credential is accepted");
+        assert_eq!(launch_bytes(RUN).as_deref(), Some(before.as_slice()));
+        assert_eq!(judged(RUN), Err(sdk::StopCause::StillRunning));
+    }
+
+    fn launch_json_of(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    // Given: a served run whose credential check is held with its tree alive
+    // When: the request is cancelled there
+    // Then: nothing is written back: the record keeps the check's marker, and it is not evidence
+    //       even after the session's tree is gone
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_check_writes_nothing_back() {
+        const RUN: &str = "stop-evidence-p4";
+        let (rig, conversation, before, tree) = served_once(RUN).await;
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        rig.mock.oauth_hold_profile();
+        tokio::select! {
+            sent = rig.send(RUN, &conversation) => panic!("the check ended before its lookup: {sent:?}"),
+            () = rig.mock.wait_profile_received(2) => {}
+        }
+        rig.mock.oauth_release_profile();
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        let after = launch_json(RUN);
+        assert_eq!(after["state"], "launching");
+        assert_ne!(after["launch"], launch_json_of(&before)["launch"]);
+        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+    }
+
+    // Given: a served run whose credential is rotated, and a check whose own start sees the
+    //        credential change again (the service holds the lookup, and the file is rotated once
+    //        more while it waits)
+    // When: the check is let go
+    // Then: the check is refused for the second change, its tree was never retired by its own
+    //       end, and nothing is written back: the record keeps the check's marker, and it is not
+    //       evidence once the session's tree is gone
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_whose_credential_changes_while_it_starts_writes_nothing_back() {
+        const RUN: &str = "stop-evidence-p3b-minus";
+        let (rig, conversation, before, tree) = served_once(RUN).await;
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        rig.mock.oauth_hold_profile();
+        let served = rig.send(RUN, &conversation);
+        let while_held = async {
+            rig.mock.wait_profile_received(2).await;
+            assert_eq!(launch_json(RUN)["state"], "launching");
+            rotate_like_another_run(&rig.mock, &rig.profile);
+            rig.mock.oauth_release_profile();
+        };
+        let (served, ()) = tokio::join!(served, while_held);
+        let refused = served.expect_err("a credential that changes while it is checked is refused");
+        assert!(
+            refused.to_string().contains("credential changed"),
+            "{refused}"
+        );
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        let after = launch_json(RUN);
+        assert_eq!(after["state"], "launching");
+        assert_ne!(after["launch"], launch_json_of(&before)["launch"]);
+        assert_eq!(judged(RUN), Err(sdk::StopCause::LaunchUnconfirmed));
+    }
+
+    // Given: a served run whose credential is rotated, and a check held right after its marker
+    //        (before its tree starts)
+    // When: the credential is rotated once more, and the check is let go
+    // Then: the check's own start sees the newest credential, passes and ends with its tree
+    //       retired, but the credential it proved is not the one that made it necessary: the
+    //       request is refused, and the run's own record is written back byte for byte (the
+    //       check's tree is confirmed gone), and it is evidence once the session's tree is gone
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_refused_for_a_credential_changed_before_it_started_writes_the_session_back() {
+        const RUN: &str = "stop-evidence-p3b-plus";
+        let (rig, conversation, before, tree) = served_once(RUN).await;
+        let hold = sdk::hold_credential_checks_for_tests(true).unwrap();
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        let served = rig.send(RUN, &conversation);
+        let while_held = async {
+            hold.reached().await;
+            let marker = launch_json(RUN);
+            assert_eq!(marker["state"], "launching");
+            assert_ne!(marker["launch"], launch_json_of(&before)["launch"]);
+            rotate_like_another_run(&rig.mock, &rig.profile);
+            hold.release();
+        };
+        let (served, ()) = tokio::join!(served, while_held);
+        sdk::hold_credential_checks_for_tests(false);
+        let refused = served.expect_err("the credential that was proven is not the detected one");
+        assert!(
+            refused.to_string().contains("credential changed"),
+            "{refused}"
+        );
+        assert_eq!(launch_bytes(RUN).as_deref(), Some(before.as_slice()));
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        assert!(judged(RUN).is_ok(), "{:?}", judged(RUN));
+    }
+
+    // Given: a run whose first launch could not take its tree whole (`capture_failed`), whose
+    //        credential is then rotated
+    // When: the check passes
+    // Then: the record is `capture_failed` of the same launch again: the check never replaces the
+    //       launch's own snapshot with a tree taken later
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_whose_capture_failed_stays_capture_failed_after_a_recheck() {
+        const RUN: &str = "stop-evidence-p5";
+        let rig = live_rig::LiveRig::new().await;
+        sdk::fail_tree_capture_for_tests(RUN);
+        let first = rig.send(RUN, &[user("one")]).await.unwrap();
+        let before = launch_bytes(RUN).expect("the launch recorded");
+        assert_eq!(launch_json_of(&before)["state"], "capture_failed");
+        rotate_like_another_run(&rig.mock, &rig.profile);
+        rig.mock.oauth_hold_profile();
+        let conversation = [user("one"), first.message, user("two")];
+        let served = rig.send(RUN, &conversation);
+        let while_held = async {
+            rig.mock.wait_profile_received(2).await;
+            rig.mock.oauth_release_profile();
+        };
+        let (served, ()) = tokio::join!(served, while_held);
+        served.expect("the rotated credential is accepted");
+        assert_eq!(launch_bytes(RUN).as_deref(), Some(before.as_slice()));
+        assert_eq!(judged(RUN), Err(sdk::StopCause::CaptureFailed));
+    }
+
+    // Given: a served run whose credential is rotated, and a check whose launch record can be
+    //        neither marked nor removed: once because the record can be neither written nor
+    //        removed, and once because it cannot be read and then cannot be removed
+    // When: the next input is handed over
+    // Then: no check is started (no process, no lookup), the request is refused as an unverifiable
+    //       credential and the session is stopped; the record is byte for byte what it was, and it
+    //       is evidence once the session's tree is gone
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recheck_whose_launch_record_can_be_neither_marked_nor_removed_spawns_no_check_and_stops_the_session()
+     {
+        for (name, unreadable) in [("p6a", false), ("p6b", true)] {
+            let run = format!("stop-evidence-{name}");
+            let (rig, conversation, before, tree) = served_once(&run).await;
+            rotate_like_another_run(&rig.mock, &rig.profile);
+            let spawned = rig.ledger.child_stats().registered;
+            let lookups = rig.mock.profile_bearers().len();
+            if unreadable {
+                sdk::fail_next_record_read_for_tests(&run);
+                sdk::script_launch_record_faults_for_tests(&run, vec![sdk::RecordFault::Io]);
+            } else {
+                sdk::script_launch_record_faults_for_tests(
+                    &run,
+                    vec![sdk::RecordFault::Io, sdk::RecordFault::Io],
+                );
+            }
+            let refused = rig
+                .send(&run, &conversation)
+                .await
+                .expect_err("a check with no record to keep is refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("cannot be checked against the one the account was shown for"),
+                "{name}: {refused}"
+            );
+            assert_eq!(
+                rig.ledger.child_stats().registered,
+                spawned,
+                "{name}: no check"
+            );
+            assert_eq!(
+                rig.mock.profile_bearers().len(),
+                lookups,
+                "{name}: no lookup"
+            );
+            assert_eq!(
+                launch_bytes(&run).as_deref(),
+                Some(before.as_slice()),
+                "{name}: the record"
+            );
+            sdk::wait_retired().await;
+            wait_tree_gone(&tree).await;
+            assert!(judged(&run).is_ok(), "{name}: {:?}", judged(&run));
+            sdk::forget_run(&run);
+            sdk::wait_retired().await;
+        }
+    }
+
+    // Given: a served run whose credential is rotated to another account, and a record that
+    //        cannot be read when the check marks it
+    // When: the next input is handed over
+    // Then: the record is removed for good before the check starts; the check starts, finds
+    //       another account and refuses; nothing is written back, so the record is gone and
+    //       stays so after the session's tree is gone (it is never evidence)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_that_cannot_read_the_launch_record_removes_it_for_good() {
+        const RUN: &str = "stop-evidence-p7";
+        let (rig, conversation, _, tree) = served_once(RUN).await;
+        let spawned = rig.ledger.child_stats().registered;
+        rotate_to_another_organisation(&rig.mock, &rig.profile);
+        sdk::fail_next_record_read_for_tests(RUN);
+        rig.send(RUN, &conversation)
+            .await
+            .expect_err("another account is refused");
+        assert!(
+            rig.ledger.child_stats().registered > spawned,
+            "the check was started"
+        );
+        assert_eq!(
+            rig.mock.profile_bearers().len(),
+            2,
+            "the start and the check"
+        );
+        assert_eq!(launch_bytes(RUN), None, "removed for good");
+        sdk::wait_retired().await;
+        wait_tree_gone(&tree).await;
+        assert_eq!(judged(RUN), Err(sdk::StopCause::NotRecorded));
+    }
+}

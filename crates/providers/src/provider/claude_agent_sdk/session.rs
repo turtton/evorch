@@ -48,6 +48,7 @@ use super::{
         input_frames, tool_result_frames,
     },
     resident::ResidentPermit,
+    stop,
 };
 
 /// The Claude Code default (`Im=1e8` in the pinned CLI), written out so that no
@@ -588,6 +589,9 @@ pub struct BridgeSession {
     boundary: Option<(super::protocol::BoundaryFrame, probes::BoundaryProbes)>,
     /// What the `start` or `login` frame names the child's directories.
     paths: ChildPaths,
+    /// The launch the product client recorded for this session (see [`super::stop`]), which the
+    /// check of a changed credential marks its record for. `None` for every other launch.
+    launched: Option<stop::Launched>,
 }
 
 impl BridgeSession {
@@ -916,6 +920,7 @@ impl BridgeSession {
             unconfirmed: false,
             boundary,
             paths,
+            launched: None,
         };
         let identity = store.as_ref().map(|store| store.identity());
         match session
@@ -1178,7 +1183,7 @@ impl BridgeSession {
         let store = Arc::clone(&guard.store);
         // Not marked refused yet: a hand-over that is cancelled while the check runs has
         // written nothing and checks again when it is made again.
-        let proven = Self::prove_again(&again, store, detected).await;
+        let proven = Self::prove_again(&again, store, detected, self.launched.clone()).await;
         let Some(guard) = self.guard.as_mut() else {
             return Ok(());
         };
@@ -1212,10 +1217,16 @@ impl BridgeSession {
     /// it, and they write below the area. A tree that is not confirmed gone leaves the area (a
     /// refusal as unverifiable, with the fixed reason); an area that cannot be removed is named
     /// in a warning and in the refusal, and a check that passed stays passed.
+    ///
+    /// When the session has a launch record (`launched`), the check marks it before its tree is
+    /// started and writes the session's own record back once the check's tree is confirmed gone
+    /// (see [`stop::mark_check`]); a record that cannot be written or removed refuses the check
+    /// before anything is spawned.
     async fn prove_again(
         config: &BridgeConfig,
         store: Arc<PreparedStore>,
         detected: Generation,
+        launched: Option<stop::Launched>,
     ) -> Result<(), BridgeError> {
         let mut config = config.clone();
         config.launch = match config.launch {
@@ -1240,23 +1251,52 @@ impl BridgeSession {
         // the limit on resident sessions: a full table cannot refuse the check of a run that holds
         // a place, and the check never takes the place of the next session.
         let slot = ResidentPermit::check().await;
-        let ended = match Self::start_over(config, Some(store), slot).await {
-            Ok(mut check) => {
-                let proven = check.guard.as_ref().map(|guard| guard.generation);
-                match check.retire_recorded(&run_id, true).await {
-                    Ok(_) if proven == Some(detected) => Ok(Ok(())),
-                    Ok(_) if proven.is_some() => Ok(Err(AuthRefusal::CredentialGenerationChanged)),
-                    Ok(_) => Ok(Err(AuthRefusal::CredentialGenerationUnverifiable)),
-                    Err(retire) => {
-                        check.stop_after_refusal().await;
-                        Err(BridgeError::CheckNotRetired {
-                            error: Box::new(AuthRefusal::CredentialGenerationUnverifiable.into()),
-                            why: NotRetired::of(&retire),
-                        })
+        // The record is marked or removed before the check's tree can exist, or the check is not
+        // started. Its claim is held to the end of this function: a check that does not finish
+        // (an error, a cancellation) writes nothing back.
+        let mark = launched.as_ref().map(stop::mark_check).transpose();
+        #[cfg(feature = "live-test-endpoints")]
+        if mark.is_ok() {
+            super::wait_at_credential_check_for_tests().await;
+        }
+        let ended = match mark {
+            Err(stop::RecordRefused) => {
+                drop(slot);
+                Err(BridgeError::Spawn(std::io::Error::other(
+                    stop::RECORD_REFUSED,
+                )))
+            }
+            Ok(mark) => match Self::start_over(config, Some(store), slot).await {
+                Ok(mut check) => {
+                    let proven = check.guard.as_ref().map(|guard| guard.generation);
+                    match check.retire_recorded(&run_id, true).await {
+                        Ok(_) => {
+                            // The check's tree is confirmed gone, whatever the credential's
+                            // result: the session's own record is written back.
+                            if let (Some(mark), Some(launched)) = (mark, &launched) {
+                                stop::finish_check(mark, launched);
+                            }
+                            if proven == Some(detected) {
+                                Ok(Ok(()))
+                            } else if proven.is_some() {
+                                Ok(Err(AuthRefusal::CredentialGenerationChanged))
+                            } else {
+                                Ok(Err(AuthRefusal::CredentialGenerationUnverifiable))
+                            }
+                        }
+                        Err(retire) => {
+                            check.stop_after_refusal().await;
+                            Err(BridgeError::CheckNotRetired {
+                                error: Box::new(
+                                    AuthRefusal::CredentialGenerationUnverifiable.into(),
+                                ),
+                                why: NotRetired::of(&retire),
+                            })
+                        }
                     }
                 }
-            }
-            Err(error) => Err(error),
+                Err(error) => Err(error),
+            },
         };
         conclude(&area, profile.as_deref(), ended, notes)
     }
@@ -1361,6 +1401,12 @@ impl BridgeSession {
             self.pending.insert(call_id.clone());
         }
         Ok(frame)
+    }
+
+    /// Gives the session the record of the launch that started it, so that the check of a
+    /// changed credential keeps it right (see [`stop`]).
+    pub(super) fn set_launched(&mut self, launched: stop::Launched) {
+        self.launched = Some(launched);
     }
 
     /// Takes the tree while the bridge runs, right after it is ready: its processes and the
@@ -2356,6 +2402,40 @@ mod tests {
         assert_eq!(
             left.launch_failure(),
             super::super::hub::LaunchFailure::CredentialCheck
+        );
+    }
+
+    // Given: a check that was refused before anything was spawned, because the run's launch record
+    //        could be neither written nor removed, with no area of the check yet, and with a note
+    //        of an earlier area that could not be removed
+    // When: the check ends
+    // Then: it is the refusal of a credential that cannot be verified, which stops the session: the
+    //       typed refusal alone, or with the note of what was left
+    #[test]
+    fn a_check_refused_for_its_launch_record_is_the_unverifiable_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = || BridgeError::Spawn(std::io::Error::other(stop::RECORD_REFUSED));
+        let absent = dir.path().join("v");
+        let error = conclude(&absent, None, Err(refused()), Vec::new()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BridgeError::Auth(AuthRefusal::CredentialGenerationUnverifiable)
+            ),
+            "{error:?}"
+        );
+        let left = conclude(
+            &absent,
+            None,
+            Err(refused()),
+            vec!["an old area".to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&left, BridgeError::LeftBehind { error, left }
+                if matches!(**error, BridgeError::Auth(AuthRefusal::CredentialGenerationUnverifiable))
+                    && left.contains("an old area")),
+            "{left:?}"
         );
     }
 

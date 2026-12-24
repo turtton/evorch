@@ -457,6 +457,10 @@ pub mod diagnostic_codes {
     /// The Claude Agent SDK backend continued a run's session across a boundary (a restart that
     /// changed the tool catalog): which boundary, and what changed. Record-only; the run goes on.
     pub const PROVIDER_SESSION_BOUNDARY: &str = "ProviderSessionBoundary";
+    /// The Claude Agent SDK backend cannot confirm that the old session of a run stopped (no record
+    /// of its last launch, or its processes still run or cannot be observed), so no new session is
+    /// started for it.
+    pub const PROVIDER_STOP_UNCONFIRMED: &str = "ProviderStopUnconfirmed";
     /// A provider sent a model on wire settings other than requested: the role's
     /// reasoning effort was not applied, or the model's route was guessed because
     /// the account catalog did not provide it.
@@ -631,6 +635,7 @@ pub mod diagnostic_codes {
         DELEGATION_RETRACTED,
         PROVIDER_UNAVAILABLE,
         PROVIDER_SESSION_BOUNDARY,
+        PROVIDER_STOP_UNCONFIRMED,
         PROVIDER_MODEL_ROUTE,
         CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,

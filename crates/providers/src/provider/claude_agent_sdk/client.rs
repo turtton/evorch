@@ -34,7 +34,7 @@ use super::{
     session::{
         BridgeConfig, BridgeError, BridgeSession, HostProc, LoopbackUpstream, ProcSource, Retired,
     },
-    signals,
+    signals, stop,
     store::{self, RunDir},
 };
 use crate::{
@@ -3887,6 +3887,14 @@ async fn launch_session(
     );
     config.config_dir = Some(run_dir.config_dir());
     config.run_id = step.run_id.clone();
+    // Before anything of the launch is spawned: the run's launch record is marked (or removed). A
+    // record that can be neither refuses the launch, and nothing is spawned for it.
+    let ticket = stop::mark(&own_dir, &step.run_id).map_err(|refused| {
+        local(format!(
+            "{} cannot start a session: {refused}. Nothing was started",
+            step.run_id
+        ))
+    })?;
     let registered_before = ledger.child_stats().registered;
     let started = BridgeSession::start_admitted(config, permit).await;
 
@@ -3897,12 +3905,21 @@ async fn launch_session(
             .registered
             .saturating_sub(registered_before),
     );
-    let bridge = started.map_err(|error| {
+    let mut bridge = started.map_err(|error| {
         hub::note_launch_failure(&step.run_id, error.launch_failure());
         bridge_error(error)
     })?;
     hub::end_launch(&step.run_id);
     discard.started();
+    // The one snapshot the run's records are written from: taken right now, before anything has
+    // looked at the tree again.
+    let pin = stop::launch_pin(&step.run_id, bridge.tree_taken());
+    bridge.set_launched(stop::Launched::new(
+        &own_dir,
+        &step.run_id,
+        &ticket,
+        pin.clone(),
+    ));
     let mut session = RunSession::new(
         bridge,
         work,
@@ -3922,6 +3939,11 @@ async fn launch_session(
     // A session this process starts from nothing (a fresh run, or a candidate at a boundary) has an
     // empty copy until its first request; a resumed one has whatever its copy holds.
     session.started_empty = matches!(launch, Launch::Fresh | Launch::Candidate(..));
+    #[cfg(feature = "live-test-endpoints")]
+    stop::wait_before_final_write_for_tests().await;
+    stop::finish(ticket, pin.as_ref());
+    #[cfg(feature = "live-test-endpoints")]
+    stop::wait_after_final_write_for_tests().await;
     Ok(Box::new(match launch {
         Launch::Candidate(..) => session.staged_for(own_dir),
         Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
