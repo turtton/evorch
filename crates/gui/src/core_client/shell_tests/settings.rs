@@ -75,6 +75,7 @@ fn provider(
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
         management_credential: None,
+        supports_fast: false,
     }
 }
 
@@ -772,6 +773,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         show_quota,
         max_concurrent_requests,
         management_credential,
+        supports_fast: _,
     } = input
     else {
         panic!("a gateway is saved as an API-key provider");
@@ -802,6 +804,7 @@ fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput
         stop_at_quota_used_percent: *stop_at_quota_used_percent,
         stop_below_balance_usd: *stop_below_balance_usd,
         management_credential: management_credential.clone(),
+        supports_fast: false,
     }
 }
 

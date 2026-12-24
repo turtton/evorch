@@ -77,6 +77,7 @@ impl RoutedModel {
         if invocation.review_basis.is_some() {
             return self.admit_review_candidates(invocation, role).await;
         }
+        let mut chain = None;
         let selected = match &invocation.model_preference {
             Some(preference) => {
                 let provider = self.providers.get(&preference.profile).ok_or_else(|| {
@@ -100,11 +101,22 @@ impl RoutedModel {
             }
             None => {
                 let (_, choice) = self.resolve_admission_binding(invocation, role)?;
-                choice.chain.member(choice.position).target.clone()
+                let selected = choice.chain.member(choice.position).target.clone();
+                chain = Some((choice.chain, choice.position));
+                selected
             }
         };
-        // Before anything else, so that a member that is not set up never reaches a fallback.
-        self.ensure_set_up(&selected.profile, invocation)?;
+        // Before anything else, so that a member that is not set up never reaches a fallback of
+        // an explicit selection or a review. A role chain with another member that can serve here
+        // passes the member by at its send instead (the run is refused only when none can).
+        if let Some(error) = self.setup_required(&selected.profile, invocation) {
+            if self.another_member_can_serve(chain.as_ref(), invocation) {
+                self.verify_candidates().await;
+                self.report_unverified_routes(&selected, invocation);
+                return Ok(());
+            }
+            return Err(self.report_setup_required(error, invocation));
+        }
         self.verify_candidates().await;
         if let Some(failure) = self.route_failure(&selected) {
             // A new run whose head is stopped by its quota rule may be placed on another member,
@@ -211,6 +223,91 @@ impl RoutedModel {
         let backend =
             Self::backend_in(affinity, &invocation.run_id, invocation.purpose, provider).ok()?;
         Self::setup_problem(profile, backend, provider.client_for(backend))
+    }
+
+    /// Whether a role-chain run (`chain` is the chain and the selected position) whose selected
+    /// member is not set up has another member that can serve here. Judged on a copy of the
+    /// affinity and from what the clients already know, so nothing is pinned or looked up.
+    fn another_member_can_serve(
+        &self,
+        chain: Option<&(routing::Chain, usize)>,
+        invocation: &crate::AgentInvocationContext,
+    ) -> bool {
+        let Some((chain, selected)) = chain else {
+            return false;
+        };
+        if invocation.model_preference.is_some()
+            || invocation.purpose == event_bus::RequestPurpose::EscalationReview
+        {
+            return false;
+        }
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        chain
+            .members()
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| position != selected)
+            .any(|(_, member)| {
+                self.local_unavailable_in(&mut scratch, &member.target.profile, invocation)
+                    .is_none()
+            })
+    }
+
+    /// Why the run cannot be served on `profile` here and now, from what its client already
+    /// knows: it is not set up, or it is a stand-in for one that could not be built. `None` when
+    /// it can. Reads no credential, starts nothing and sends nothing.
+    pub(super) fn local_unavailable(
+        &self,
+        profile: &str,
+        invocation: &crate::AgentInvocationContext,
+    ) -> Option<crate::RuntimeError> {
+        let provider = self.providers.get(profile)?;
+        // A backend that cannot be looked at is judged by the request that meets it.
+        let (backend, client) = self
+            .run_client(&invocation.run_id, invocation.purpose, provider)
+            .ok()?;
+        Self::local_problem(profile, backend, client)
+    }
+
+    /// [`Self::local_unavailable`] on the given affinity, which the backend choice is pinned into:
+    /// a scratch copy for a look that must change nothing the run's requests decide from.
+    pub(super) fn local_unavailable_in(
+        &self,
+        affinity: &mut routing::SessionAffinity,
+        profile: &str,
+        invocation: &crate::AgentInvocationContext,
+    ) -> Option<crate::RuntimeError> {
+        let provider = self.providers.get(profile)?;
+        let backend =
+            Self::backend_in(affinity, &invocation.run_id, invocation.purpose, provider).ok()?;
+        Self::local_problem(profile, backend, provider.client_for(backend))
+    }
+
+    /// The one judgement of whether the client resolved for a request cannot serve it: the
+    /// backend's own setup first, then a stand-in client's reason. Touches no affinity.
+    pub(super) fn local_problem(
+        profile: &str,
+        backend: Option<config::SubscriptionBackend>,
+        client: &std::sync::Arc<dyn providers::ProviderClient>,
+    ) -> Option<crate::RuntimeError> {
+        Self::setup_problem(profile, backend, client).or_else(|| {
+            client
+                .unavailable_reason()
+                .map(|reason| crate::RuntimeError::Model { reason })
+        })
+    }
+
+    /// The text of a [`Self::local_problem`], without the wrapper of its error.
+    pub(super) fn local_reason(problem: &crate::RuntimeError) -> String {
+        match problem {
+            crate::RuntimeError::SetupRequired { reason, .. }
+            | crate::RuntimeError::Model { reason } => reason.clone(),
+            other => other.to_string(),
+        }
     }
 
     fn setup_problem(
@@ -641,7 +738,7 @@ impl RoutedModel {
         crate::RuntimeError::Model { reason: detail }
     }
 
-    fn scrub(&self, profile: &str, detail: &str) -> String {
+    pub(super) fn scrub(&self, profile: &str, detail: &str) -> String {
         match self.providers.get(profile) {
             Some(provider) if !provider.auth.api_key.is_empty() => {
                 detail.replace(&provider.auth.api_key, "***")
@@ -650,7 +747,7 @@ impl RoutedModel {
         }
     }
 
-    fn emit_unavailable(
+    pub(super) fn emit_unavailable(
         &self,
         severity: event_bus::DiagnosticSeverity,
         detail: String,

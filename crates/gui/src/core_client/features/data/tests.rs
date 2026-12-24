@@ -172,6 +172,32 @@ fn stale_blob_completion_is_dropped_and_artifact_bytes_are_bounded() {
     assert_eq!(inbox.usage().1, 0);
 }
 #[test]
+fn artifact_bytes_go_to_the_artifacts_and_the_browser_feature_only() {
+    let artifact = ArtifactRef {
+        project: ProjectId::new("p").unwrap(),
+        thread: ThreadId::new("t").unwrap(),
+        artifact_id: "artifact-".to_owned() + &"a".repeat(32),
+        digest: "a".repeat(64),
+    };
+    let mut inbox = DataInbox::default();
+    for owner in [FeatureId::Artifacts, FeatureId::Browser] {
+        let request = action(&inbox, owner, 1);
+        assert!(
+            inbox
+                .claim(&request, DataSource::Artifact(artifact.clone()))
+                .is_ok()
+        );
+    }
+    let lanes = action(&inbox, FeatureId::Lanes, 1);
+    assert!(
+        inbox
+            .claim(&lanes, DataSource::Artifact(artifact.clone()))
+            .is_err()
+    );
+    let artifacts = action(&inbox, FeatureId::Artifacts, 2);
+    assert!(inbox.claim(&artifacts, source()).is_err());
+}
+#[test]
 fn artifact_preview_route_only_passes_a_reference_to_the_browser_queue() {
     use std::sync::{Arc, Mutex};
     struct Browser(Arc<Mutex<Vec<ArtifactRef>>>);

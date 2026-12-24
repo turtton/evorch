@@ -822,13 +822,14 @@ async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
     // The run ended with the step's failure: what stays is the record that B had started and
     // nothing else (no copy, no scratch directory), so that continuing the run cannot send B again.
     let [kept] = rig.copy_dirs().try_into().expect("only the record stays");
-    let names: Vec<String> = std::fs::read_dir(&kept)
+    let mut names: Vec<String> = std::fs::read_dir(&kept)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    names.sort();
     assert_eq!(
         names,
-        ["binding.json"],
+        ["binding.json", "launch.json"],
         "no session was started in its place"
     );
     assert_eq!(binding_of(&kept)["awaiting"]["sent"], true);
@@ -884,11 +885,16 @@ async fn a_stopped_run_whose_b_outcome_is_unknown_is_not_sent_b_again_when_it_is
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.mock.release();
     sdk::wait_retired().await;
-    let kept: Vec<String> = std::fs::read_dir(&copy)
+    let mut kept: Vec<String> = std::fs::read_dir(&copy)
         .expect("the record outlived the end of the run")
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(kept, ["binding.json"], "nothing but the record stays");
+    kept.sort();
+    assert_eq!(
+        kept,
+        ["binding.json", "launch.json"],
+        "nothing but the record and the launch record stays"
+    );
     assert_eq!(binding_of(&copy)["awaiting"]["sent"], true);
 
     let (earlier, lag) = audit.drain_pending_snapshot_counting_lag();
@@ -2353,8 +2359,8 @@ impl Ready {
         names.sort();
         assert_eq!(
             names,
-            ["binding.json", "intent.json"],
-            "the two records only"
+            ["binding.json", "intent.json", "launch.json"],
+            "the two records and the launch record only"
         );
         assert_eq!(binding_of(&self.copy)["session_id"], self.old_session);
         assert_eq!(
@@ -2553,11 +2559,16 @@ async fn a_run_continued_after_the_commit_is_not_sent_b_again_when_stopped_while
     until_phase(&mut s.events, s.run, AgentRunPhase::Stopped).await;
     s.rig.mock.release();
     sdk::wait_retired().await;
-    let kept: Vec<String> = std::fs::read_dir(&s.copy)
+    let mut kept: Vec<String> = std::fs::read_dir(&s.copy)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(kept, ["binding.json"], "nothing but the record stays");
+    kept.sort();
+    assert_eq!(
+        kept,
+        ["binding.json", "launch.json"],
+        "nothing but the record and the launch record stays"
+    );
     assert_eq!(binding_of(&s.copy)["awaiting"]["sent"], true);
 
     s.continue_run();
@@ -4756,7 +4767,7 @@ async fn a_run_restored_before_b_was_sent_builds_the_same_b_with_the_batch_drawn
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["binding.json", "intent.json"]);
+    assert_eq!(names, ["binding.json", "intent.json", "launch.json"]);
     assert_eq!(binding_of(&copy)["session_id"], first_session);
 
     // The user's Continue: B is built again from the saved history.

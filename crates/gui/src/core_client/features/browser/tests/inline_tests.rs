@@ -580,9 +580,7 @@ fn a_frame_is_taken_in_once_and_the_pane_lists_no_tab_for_the_page() {
             rig.harness.query_by_label_contains("Close ").is_none(),
             "no tab to close"
         );
-        rig.harness.get_by_label(
-            "No preview is open. A preview appears here when you open one from Artifacts.",
-        );
+        rig.harness.get_by_label("Nothing is open");
     }
 }
 

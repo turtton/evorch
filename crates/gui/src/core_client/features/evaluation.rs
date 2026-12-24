@@ -31,6 +31,7 @@ use crate::panes::evaluation_widgets::{
 use crate::panes::markdown_render::render_markdown;
 use crate::theme::text::{h3, h4, muted};
 use crate::theme::tokens::{SP_2, palette};
+use crate::theme::widgets::ghost;
 use egui::{FocusDirection, Key, Modifiers};
 use layout::{Arrangement, Content, LIST_WIDTH, ListColumn, NARROW_BELOW, RAIL_WIDTH, arrange};
 use list::DetailFacts;
@@ -574,6 +575,23 @@ impl EvaluationFeature {
         self.open_run.take()
     }
 
+    /// Shows `member` of `group` on `tab`, for a link from another pane (the Subagents band). It
+    /// goes through [`Self::show`] like every other change of the selection, so a different
+    /// thread drops what was read and asked for the old one, and asking for the member already
+    /// shown reads nothing. The page opens with no trial beside it, and the groups are left
+    /// alone: a person who was sent here has chosen already.
+    pub(crate) fn open_member(
+        &mut self,
+        group: EvaluationGroupId,
+        member: EvaluationMemberId,
+        tab: MemberTab,
+    ) {
+        self.auto_select = false;
+        self.show(Some(group), Some(member));
+        self.close_trial();
+        self.member_tab = tab;
+    }
+
     fn go(&mut self, go: Go) {
         self.auto_select = false;
         match go {
@@ -1088,6 +1106,7 @@ impl EvaluationFeature {
             shown: self.shown_member(),
             report: self.report.as_ref(),
             id_prefix: "core-evaluation-report",
+            trials_link: false,
         };
         member_head(ui, &view, self.live_member_shown());
         let tab = self.member_tabs(ui, view.shown);
@@ -1099,7 +1118,7 @@ impl EvaluationFeature {
             }
             MemberTab::Trials => {
                 let open = self.trial_list(ui);
-                member_replay(ui, view.shown, false);
+                member_replay(ui, view.shown);
                 open
             }
         };
@@ -1152,14 +1171,21 @@ pub(crate) struct MemberView<'a> {
     pub report: Option<&'a EvaluationReportText>,
     /// What starts the id of the report's text, so that two views of one report do not share it.
     pub id_prefix: &'a str,
+    /// Offers a link to the member's trials, for a view that has no cards of its own.
+    pub trials_link: bool,
 }
 
-/// A member's page: its progress, its report as it stands, and its replay. While its group
-/// is read again the summary is gone for a moment: the page keeps its place under the member id.
-pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
+/// A member's page as another pane shows it: its progress and its report as it stands, and
+/// the link to its trials when `trials_link` is set; returns the tab the link asks for. While
+/// its group is read again the summary is gone for a moment: the page keeps its place under the
+/// member id.
+pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) -> Option<MemberTab> {
     member_head(ui, view, false);
+    // Under the progress, where it is seen before a long report is scrolled past.
+    let link = (view.trials_link && ui.add(ghost("View trials \u{2197}")).clicked())
+        .then_some(MemberTab::Trials);
     member_report(ui, view);
-    member_replay(ui, view.shown, true);
+    link
 }
 
 /// The member's heading: its name and phase, what Unverified means, how far it is and why it failed.
@@ -1199,6 +1225,7 @@ fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
         shown,
         report,
         id_prefix,
+        ..
     } = *view;
     ui.add_space(SP_2);
     ui.label(h4("Report"));
@@ -1230,15 +1257,10 @@ fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
     }
 }
 
-/// The member's replay, which the trial cards stand in for on the page that has them: `hint`
-/// says that it is available and where to open it.
-fn member_replay(ui: &mut egui::Ui, shown: Option<&EvaluationMemberSummary>, hint: bool) {
+/// The member's replay, which the trial cards stand in for: only a replay that cannot be used
+/// is said.
+fn member_replay(ui: &mut egui::Ui, shown: Option<&EvaluationMemberSummary>) {
     match shown.map(|member| member.replay.presence) {
-        Some(ArtifactPresence::Present) if hint => {
-            ui.label(muted(
-                "Replay: available (opening it needs the core client's replay view)",
-            ));
-        }
         Some(ArtifactPresence::Problem) => {
             ui.label(muted("Replay: unusable"));
         }

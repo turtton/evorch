@@ -8,7 +8,11 @@ mod force;
 mod input_selection;
 #[path = "model_switch_cache/model_presets.rs"]
 mod model_presets;
+#[path = "model_switch_cache/permissions.rs"]
+mod permissions;
 mod support;
+#[path = "model_switch_cache/unavailable_member.rs"]
+mod unavailable_member;
 use std::sync::Arc;
 
 use config::{Config, LoadOptions};
@@ -17,7 +21,7 @@ use event_bus::{
     ProviderEvent,
 };
 use mock_openai::cache_contract::{
-    CacheProtocol, assert_append_only, assert_compaction_transition,
+    CacheProtocol, assert_append_only, assert_compaction_transition, assert_new_checkpoint,
 };
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use routing::MapEnv;
@@ -290,7 +294,8 @@ summary_idle_timeout_secs = 60
     .runtime
     .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap())
     .with_compaction(config.compaction.clone());
-    // The unchanged allowed section stays in protected System across the boundary.
+    // The new member is still told the allowed directory in System, never by a restatement.
+    // That the switch keeps the permission itself is proved by execution in `permissions.rs`.
     let root = directory.path().canonicalize().unwrap();
     let shared = root.join("shared");
     std::fs::create_dir(&shared).unwrap();
@@ -345,6 +350,10 @@ summary_idle_timeout_secs = 60
         }
     };
     through(AgentRunPhase::Waiting).await;
+    let record_before = runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context before the switch");
     if presets == Presets::Entry {
         std::fs::write(
             preset_dir.join("entry-a.md"),
@@ -565,11 +574,11 @@ summary_idle_timeout_secs = 60
     for pair in before.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }
-    // The original scenarios change only model and output ceiling. The new
-    // scenarios independently substitute the two allowed System sections.
-    let mut last_primary = before.last().unwrap().clone();
-    last_primary["model"] = json!(small_model);
-    last_primary["max_tokens"] = json!(16_384);
+    // The primary and the fallback serve different models, so the first request to the
+    // fallback may be rebuilt (AGENTS.md "Role-chain model switch") and is not compared with
+    // the primary's last one. The new member's frozen preset is the one fixed at run start.
+    let last_primary = before.last().unwrap();
+    let new_system = after[0]["messages"][0]["content"].as_str().unwrap();
     if presets != Presets::None {
         let (old, new) = match presets {
             Presets::Entry => (
@@ -589,27 +598,67 @@ summary_idle_timeout_secs = 60
         };
         let old_system = last_primary["messages"][0]["content"].as_str().unwrap();
         assert_eq!(old_system.matches(&old).count(), 1);
-        last_primary["messages"][0]["content"] = json!(old_system.replacen(&old, new, 1));
-        assert!(
-            !after[0]["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains(&old)
-        );
-        assert_eq!(after[0]["messages"][0], last_primary["messages"][0]);
+        assert!(!new_system.contains(&old));
+        if !new.is_empty() {
+            assert_eq!(new_system.matches(new.trim()).count(), 1);
+        }
     }
     if compacts {
+        // The switch's re-summary is the one new checkpoint the new member gets.
         let (reason, checkpoint_id) = &checkpoints[0];
         assert_eq!(*reason, CompactionReason::ModelSwitch);
-        assert_compaction_transition(
+        assert_new_checkpoint(
             CacheProtocol::OpenAi,
-            &last_primary,
+            last_primary,
             &after[0],
             checkpoint_id,
         )
         .unwrap();
-    } else {
-        assert_append_only(CacheProtocol::OpenAi, &last_primary, &after[0]).unwrap();
+    }
+    // What the switch keeps: no call is dispatched again, the run's own record keeps the calls
+    // completed before it as they were, and the new member's prefix is reused (wire and mock
+    // cache).
+    support::assert_no_tool_call_redispatched(&events);
+    let record = runtime
+        .run_context_view(run)
+        .unwrap()
+        .expect("the run's persisted context");
+    support::assert_host_record_keeps_calls(
+        &record_before.messages,
+        &record.messages,
+        &["note", "call-0"],
+    );
+    // The whole conversation stored before the switch, the user's and the assistant's words
+    // included, stays the unchanged start of the record whether or not the switch compacted:
+    // a re-summary only changes what the new member is sent.
+    let conversation = |messages: &[providers::Message]| -> Vec<providers::Message> {
+        messages
+            .iter()
+            .filter(|message| message.role != providers::Role::System)
+            .cloned()
+            .collect()
+    };
+    let (kept, now) = (
+        conversation(&record_before.messages),
+        conversation(&record.messages),
+    );
+    let says = |role: providers::Role, wanted: &str| {
+        kept.iter().any(|message| {
+            message.role == role
+                && message.content.iter().any(|block| {
+                    matches!(block, providers::ContentBlock::Text { text } if text.contains(wanted))
+                })
+        })
+    };
+    assert!(says(providers::Role::User, "Preserve this original goal"));
+    assert!(says(providers::Role::Assistant, &old_reply));
+    if let Some(at) = (0..kept.len()).find(|&i| now.get(i) != Some(&kept[i])) {
+        panic!(
+            "stored message {at} of {} changed or was lost at the switch: {:?} became {:?}",
+            kept.len(),
+            kept[at].role,
+            now.get(at).map(|message| message.role)
+        );
     }
     assert_append_only(CacheProtocol::OpenAi, &after[0], &after[1]).unwrap();
     let note_blocks = |request: &Value| {
@@ -650,13 +699,13 @@ summary_idle_timeout_secs = 60
             .to_string()
             .contains(&listed)
     );
-    if presets == Presets::None {
-        for request in &after {
-            assert_eq!(
-                request["messages"][0], before[0]["messages"][0],
-                "System retained byte-for-byte"
-            );
-        }
+    for request in &after {
+        assert!(
+            request["messages"][0]["content"]
+                .to_string()
+                .contains(&listed),
+            "the new member's System still lists the allowed directory"
+        );
     }
     assert_eq!(restatements(before.last().unwrap()), 0);
     assert_eq!(restatements(&after[0]), 0);

@@ -95,10 +95,17 @@ pub(crate) fn daybreak_to_saved(
 }
 
 /// What a profile's adapter can carry, as the core judges it for its configuration check and
-/// its pre-send check.
-pub(crate) fn reach(protocol: config::ApiProtocolConfig) -> wire::AttributeReach {
+/// its pre-send check. `custom` is a Custom (`openai-compatible`) profile: its Fast is offered only
+/// when `supports_fast` is on (a saved Fast is kept either way, and reported as not enabled).
+pub(crate) fn reach(
+    protocol: config::ApiProtocolConfig,
+    custom: bool,
+    supports_fast: bool,
+) -> wire::AttributeReach {
+    let fast = protocol.sends_service_tier();
     wire::AttributeReach {
-        fast: protocol.sends_service_tier(),
+        fast,
         catalog: protocol.sends_codex_attributes(),
+        fast_not_enabled: fast && custom && !supports_fast,
     }
 }

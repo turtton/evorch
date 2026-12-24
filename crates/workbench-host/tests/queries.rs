@@ -70,6 +70,7 @@ impl runtime::AgentModel for MetadataModel {
                 vec!["low".into(), "custom".into()],
             )]),
             api_protocol: model::ApiProtocol::OpenAiCodexResponses,
+            supports_fast: false,
         }]
     }
     fn route_pins(&self, _: &str) -> Vec<runtime::RoutePinRecord> {
@@ -134,6 +135,7 @@ fn model_choices_come_from_the_applied_project_model_and_are_credential_free() {
             workbench_protocol::model_attributes::AttributeReach {
                 fast: true,
                 catalog: true,
+                fast_not_enabled: false,
             }
         );
         let wire = serde_json::to_value(catalog).unwrap();

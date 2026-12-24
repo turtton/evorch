@@ -535,7 +535,8 @@ fn sample(rig: &Rig) -> Value {
 }
 
 /// The page area is the window's width less the page margin and its scroll bar; a window of
-/// this width gives a 1280-point area (a 720p frame at 16:9).
+/// this width gives a 1280-point wide area (a 720p frame is 1280 wide; its height is what the pane
+/// leaves).
 const W720: f32 = 1280.0 + 34.0;
 
 // ---- open and scroll a small artifact ------------------------------------------------------
@@ -622,7 +623,7 @@ fn open_and_scroll_small_artifact() {
                     rig.until(|r| {
                         r.wins[0]
                             .harness
-                            .query_by_label_contains("No preview is open")
+                            .query_by_label_contains("Nothing is open")
                             .is_some()
                     })
                     .await;

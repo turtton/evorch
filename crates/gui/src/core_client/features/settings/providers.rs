@@ -726,6 +726,7 @@ impl SettingsFeature {
             || matches!(state.form, FormState::Written);
         let limit_reason = saving.then_some("Saving…");
         ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui, limit_reason));
+        ui.add_enabled_ui(!busy, |ui| form.draw_fast_offer(ui));
         ui.add_enabled_ui(!busy, |ui| {
             form.draw_stop_rules(ui, &balance, usage_unavailable)
         });

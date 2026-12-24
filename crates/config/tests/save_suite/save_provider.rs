@@ -1491,3 +1491,103 @@ fn a_management_credential_defined_in_an_included_file_is_not_changed_or_removed
     }
     assert_eq!(management_of(tmp.path(), "local"), env);
 }
+
+fn fast_of(dir: &Path, name: &str) -> bool {
+    load(dir).providers[name].supports_fast
+}
+
+// Given: a profile that has a hand-written `supports_fast`
+// When: a plain save replaces it, it is renamed, and then the context sets and clears it
+// Then: the plain save and the rename keep it; the context writes `true` and removes the key for
+//       `false`, never writing a `false`
+#[test]
+fn supports_fast_is_kept_by_a_plain_save_and_set_by_the_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    assert!(!fast_of(tmp.path(), "local"));
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("supports_fast")
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nsupports_fast = true",
+        ),
+    )
+    .unwrap();
+    assert!(fast_of(tmp.path(), "local"));
+
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    assert!(fast_of(tmp.path(), "local"));
+    let mut renamed = input();
+    renamed.name = "renamed".into();
+    config::save::save_openai_compatible_provider_edit(&path, &renamed, Some("local")).unwrap();
+    assert!(fast_of(tmp.path(), "renamed"));
+
+    let options = layered_options(tmp.path());
+    let off = config::LayeredSaveContext::new(&options).with_supports_fast(false);
+    off.save_openai_compatible_provider_edit(&path, &renamed, Some("renamed"))
+        .unwrap();
+    assert!(!fast_of(tmp.path(), "renamed"));
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("supports_fast")
+    );
+
+    let on = config::LayeredSaveContext::new(&options).with_supports_fast(true);
+    on.save_openai_compatible_provider_edit(&path, &renamed, Some("renamed"))
+        .unwrap();
+    assert!(fast_of(tmp.path(), "renamed"));
+    assert_eq!(
+        load(tmp.path()).providers["renamed"].default_model,
+        "model-a"
+    );
+}
+
+// Given: a profile whose `supports_fast` an included file defines
+// When: the settings screen turns it off, or renames the profile with it
+// Then: both are refused, naming the key and the included file, and the file is untouched; a save
+//       that does not set the key still succeeds
+#[test]
+fn supports_fast_set_in_an_included_file_is_refused_when_edited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let work = || {
+        let mut work = input();
+        work.name = "work".into();
+        work
+    };
+    save_openai_compatible_provider(&path, &work()).unwrap();
+    write_drop_in(tmp.path(), "[providers.work]\nsupports_fast = true\n");
+    assert!(fast_of(tmp.path(), "work"));
+
+    let options = layered_options(tmp.path());
+    let before = std::fs::read(&path).unwrap();
+    for name in ["work", "renamed"] {
+        let mut edited = work();
+        edited.name = name.into();
+        let error = config::LayeredSaveContext::new(&options)
+            .with_supports_fast(false)
+            .save_openai_compatible_provider_edit(&path, &edited, Some("work"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("providers.work.supports_fast") && error.contains("limit.toml"),
+            "{name}: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
+    }
+
+    config::LayeredSaveContext::new(&options)
+        .save_openai_compatible_provider_edit(&path, &work(), Some("work"))
+        .unwrap();
+    assert!(fast_of(tmp.path(), "work"));
+}

@@ -127,6 +127,7 @@ async fn rejected_candidate_snapshot_rolls_back_then_reprepares_safely() {
     }
     let exchanges = exchanges(bodies.clone(), run, &events);
     assert_cache_chain(&exchanges, &[2]);
+    crate::support::assert_no_tool_call_redispatched(&events);
     let candidates = compaction_requests(&bodies);
     assert_eq!(candidates.len(), 2);
     for candidate in &candidates {

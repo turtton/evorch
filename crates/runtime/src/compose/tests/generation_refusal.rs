@@ -19,7 +19,7 @@ const REFUSAL: &str = "a temperature cannot be honoured";
 type Refuses = Box<dyn Fn(&ChatRequest) -> Option<String> + Send + Sync>;
 
 /// A client that says what it refuses before a send, and records everything it is asked.
-struct RefusingClient {
+pub(super) struct RefusingClient {
     refuses: Refuses,
     replies: Mutex<VecDeque<Result<ChatResponse, ProviderError>>>,
     sent: Mutex<Vec<ChatRequest>>,
@@ -164,7 +164,7 @@ impl providers::SummaryBoundaryHost for RefusingClient {
     }
 }
 
-fn install(model: &mut RoutedModel, profile: &str, client: &Arc<RefusingClient>) {
+pub(super) fn install(model: &mut RoutedModel, profile: &str, client: &Arc<RefusingClient>) {
     let provider = model.providers.get_mut(profile).unwrap();
     let client: Arc<dyn ProviderClient> = client.clone();
     if let Some(subscription) = provider.subscription.as_mut() {
@@ -173,7 +173,7 @@ fn install(model: &mut RoutedModel, profile: &str, client: &Arc<RefusingClient>)
     provider.client = client;
 }
 
-fn pin(position: usize) -> crate::RoutePinRecord {
+pub(super) fn pin(position: usize) -> crate::RoutePinRecord {
     crate::RoutePinRecord {
         chain: "worker".into(),
         position,
@@ -183,7 +183,7 @@ fn pin(position: usize) -> crate::RoutePinRecord {
     }
 }
 
-fn switch_to(index: usize, last_failure: Option<&str>) -> RuntimeError {
+pub(super) fn switch_to(index: usize, last_failure: Option<&str>) -> RuntimeError {
     RuntimeError::ModelSwitch {
         member: Some(Box::new(routing::member_key(
             &format!("profile-{index}"),
@@ -196,13 +196,13 @@ fn switch_to(index: usize, last_failure: Option<&str>) -> RuntimeError {
     }
 }
 
-async fn send(model: &RoutedModel, run: &str) -> Result<ChatResponse, RuntimeError> {
+pub(super) async fn send(model: &RoutedModel, run: &str) -> Result<ChatResponse, RuntimeError> {
     model
         .complete(&invocation(run), Role::Worker, &work(), &[])
         .await
 }
 
-fn reason_of(result: Result<ChatResponse, RuntimeError>) -> String {
+pub(super) fn reason_of(result: Result<ChatResponse, RuntimeError>) -> String {
     match result {
         Err(RuntimeError::Model { reason }) => reason,
         other => panic!("a model error was expected: {other:?}"),
@@ -211,13 +211,13 @@ fn reason_of(result: Result<ChatResponse, RuntimeError>) -> String {
 
 /// What the run's events say of the fallbacks and the diagnostics.
 #[derive(Default)]
-struct Observed {
-    fallbacks: Vec<(String, String, ProviderFailureKind, Option<String>)>,
-    fallback_events: Vec<EventKind>,
-    diagnostics: Vec<event_bus::DiagnosticEvent>,
+pub(super) struct Observed {
+    pub(super) fallbacks: Vec<(String, String, ProviderFailureKind, Option<String>)>,
+    pub(super) fallback_events: Vec<EventKind>,
+    pub(super) diagnostics: Vec<event_bus::DiagnosticEvent>,
 }
 
-fn observe(rx: &mut event_bus::EventReceiver) -> Observed {
+pub(super) fn observe(rx: &mut event_bus::EventReceiver) -> Observed {
     let mut seen = Observed::default();
     for event in rx.drain_pending_snapshot() {
         match &event.kind {
@@ -245,7 +245,7 @@ fn observe(rx: &mut event_bus::EventReceiver) -> Observed {
     seen
 }
 
-fn watch(model: &mut RoutedModel) -> event_bus::EventReceiver {
+pub(super) fn watch(model: &mut RoutedModel) -> event_bus::EventReceiver {
     let bus = Arc::new(EventBus::new(64));
     let rx = bus.subscribe();
     model.event_bus = Some(bus);
@@ -253,7 +253,7 @@ fn watch(model: &mut RoutedModel) -> event_bus::EventReceiver {
 }
 
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Logs {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -273,7 +273,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
 }
 
 impl Logs {
-    fn lines_with(&self, needle: &str) -> Vec<String> {
+    pub(super) fn lines_with(&self, needle: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|line| line.contains(needle))
@@ -282,7 +282,7 @@ impl Logs {
     }
 }
 
-fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
     let logs = Logs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -294,7 +294,7 @@ fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
 
 const SETTINGS_LOG: &str = "refused the request's settings";
 
-fn row_text(kind: &EventKind) -> String {
+pub(super) fn row_text(kind: &EventKind) -> String {
     storage::history::rows::committed(kind, false, None)
         .expect("a fallback is a transcript row")
         .parts
@@ -568,7 +568,7 @@ async fn a_failure_after_the_send_is_not_a_refusal() {
     }
 }
 
-// Given: an SDK member that is not set up and also refuses the settings
+// Given: an SDK member that is not set up and also refuses the settings, chosen by name
 // When: the run asks for a completion
 // Then: the user is asked to set it up; it is neither a refusal nor a fallback
 #[tokio::test]
@@ -582,8 +582,12 @@ async fn setup_required_wins_over_a_refusal() {
     );
     install(&mut fx.model, "profile-0", &a);
     let mut rx = watch(&mut fx.model);
+    let named = AgentInvocationContext {
+        model_preference: super::setup_required::preference("profile-0"),
+        ..invocation("run")
+    };
 
-    let result = send(&fx.model, "run").await;
+    let result = fx.model.complete(&named, Role::Worker, &work(), &[]).await;
 
     assert!(
         matches!(&result, Err(RuntimeError::SetupRequired { profile, .. }) if profile == "profile-0"),

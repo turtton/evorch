@@ -301,6 +301,7 @@ async fn harness_with_limit(
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         },
     );
     config.providers.get_mut("claude").unwrap().models[0].effort_levels = effort_levels;

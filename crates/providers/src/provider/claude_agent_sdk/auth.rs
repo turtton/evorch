@@ -132,13 +132,14 @@ fn plan_label_kind(report: &AccountReport) -> PlanLabelKind {
 
 /// Records why a launch was refused as not being a plan login, with the fixed kind of the plan
 /// label only. Other refusals are not recorded here.
-fn record_plan_refusal(refusal: AuthRefusal, report: &AccountReport) {
+fn record_plan_refusal(refusal: AuthRefusal, report: &AccountReport, run_id: &str) {
     let plan_label = plan_label_kind(report).as_str();
     match refusal {
         AuthRefusal::NotPlanLogin(auth_kind) => tracing::warn!(
             target: super::AUTH_REFUSAL_LOG_TARGET,
             auth_kind = ?auth_kind,
             plan_label,
+            run_id,
             "the Claude Agent SDK sign-in is not a plan login"
         ),
         AuthRefusal::AccountNotReported => tracing::warn!(
@@ -345,9 +346,10 @@ impl LiveProfile {
         &self,
         report: &AccountReport,
         proof: Option<&AccountProof>,
+        run_id: &str,
     ) -> Result<AccountId, AuthRefusal> {
         if let Err(refusal) = classify(report) {
-            record_plan_refusal(refusal, report);
+            record_plan_refusal(refusal, report, run_id);
             return Err(refusal);
         }
         let proof = proof.ok_or(AuthRefusal::AccountNotProven)?;
@@ -557,29 +559,30 @@ mod tests {
         let live = LiveProfile::new(PathBuf::from("/nonexistent"), bound.clone());
         let ultra = report(Some("Claude Ultra"));
         assert_eq!(
-            live.verify(&ultra, Some(&proof("a1", "o1", Some(false)))),
+            live.verify(&ultra, Some(&proof("a1", "o1", Some(false))), RUN_ID),
             Ok(bound)
         );
         assert_eq!(
-            live.verify(&ultra, None),
+            live.verify(&ultra, None, RUN_ID),
             Err(AuthRefusal::AccountNotProven)
         );
         assert_eq!(
-            live.verify(&ultra, Some(&proof("a2", "o1", Some(false)))),
+            live.verify(&ultra, Some(&proof("a2", "o1", Some(false))), RUN_ID),
             Err(AuthRefusal::AccountMismatch)
         );
         assert_eq!(
-            live.verify(&ultra, Some(&proof("a1", "o1", Some(true)))),
+            live.verify(&ultra, Some(&proof("a1", "o1", Some(true))), RUN_ID),
             Err(AuthRefusal::ExtraUsageNotExcluded)
         );
         assert_eq!(
-            live.verify(&ultra, Some(&proof("a1", "o1", None))),
+            live.verify(&ultra, Some(&proof("a1", "o1", None)), RUN_ID),
             Err(AuthRefusal::ExtraUsageNotExcluded)
         );
         assert_eq!(
             live.verify(
                 &report(Some("Claude API")),
-                Some(&proof("a1", "o1", Some(false)))
+                Some(&proof("a1", "o1", Some(false))),
+                RUN_ID
             ),
             Err(AuthRefusal::NotPlanLogin(AuthKind::UnknownPlan))
         );
@@ -618,6 +621,7 @@ mod tests {
 
     const NOT_PLAN_LOGIN: &str = "the Claude Agent SDK sign-in is not a plan login";
     const NO_PLAN: &str = "the Claude Agent SDK sign-in reported no plan";
+    const RUN_ID: &str = "run-under-test";
 
     /// Runs the real `verify` with a log recorder installed and returns what it recorded.
     fn verify_recording(
@@ -631,7 +635,7 @@ mod tests {
         tracing::subscriber::with_default(
             tracing_subscriber::registry().with(captured.clone()),
             || {
-                let _ = live.verify(report, proof);
+                let _ = live.verify(report, proof, RUN_ID);
             },
         );
         captured.0.lock().unwrap().clone()
@@ -745,6 +749,10 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
             expected.insert("message".into(), message.to_owned());
+            if message == NOT_PLAN_LOGIN {
+                // The run the refusal belongs to, so it can be matched with its release line.
+                expected.insert("run_id".into(), format!("{RUN_ID:?}"));
+            }
             assert_eq!(recorded, &expected);
             let whole = format!("{records:?}");
             for text in forbidden {
@@ -773,31 +781,51 @@ mod tests {
         let live = LiveProfile::new(PathBuf::from("/nonexistent"), expected.clone());
         let plan = report(Some("Claude Max"));
         assert_eq!(
-            live.verify(&plan, Some(&proof("Account-1 ", "ORG-1", Some(false)))),
+            live.verify(
+                &plan,
+                Some(&proof("Account-1 ", "ORG-1", Some(false))),
+                RUN_ID
+            ),
             Ok(expected)
         );
-        assert_eq!(live.verify(&plan, None), Err(AuthRefusal::AccountNotProven));
         assert_eq!(
-            live.verify(&plan, Some(&proof("account-2", "org-1", Some(false)))),
+            live.verify(&plan, None, RUN_ID),
+            Err(AuthRefusal::AccountNotProven)
+        );
+        assert_eq!(
+            live.verify(
+                &plan,
+                Some(&proof("account-2", "org-1", Some(false))),
+                RUN_ID
+            ),
             Err(AuthRefusal::AccountMismatch)
         );
         assert_eq!(
-            live.verify(&plan, Some(&proof("account-1", "org-2", Some(false)))),
+            live.verify(
+                &plan,
+                Some(&proof("account-1", "org-2", Some(false))),
+                RUN_ID
+            ),
             Err(AuthRefusal::AccountMismatch)
         );
         assert_eq!(
-            live.verify(&plan, Some(&proof("account-1", "org-1", Some(true)))),
+            live.verify(
+                &plan,
+                Some(&proof("account-1", "org-1", Some(true))),
+                RUN_ID
+            ),
             Err(AuthRefusal::ExtraUsageNotExcluded)
         );
         assert_eq!(
-            live.verify(&plan, Some(&proof("account-1", "org-1", None))),
+            live.verify(&plan, Some(&proof("account-1", "org-1", None)), RUN_ID),
             Err(AuthRefusal::ExtraUsageNotExcluded)
         );
         // A proof does not make a non-plan sign-in a plan login.
         assert_eq!(
             live.verify(
                 &report(None),
-                Some(&proof("account-1", "org-1", Some(false)))
+                Some(&proof("account-1", "org-1", Some(false))),
+                RUN_ID
             ),
             Err(AuthRefusal::AccountNotReported)
         );

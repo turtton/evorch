@@ -30,6 +30,7 @@ fn model(urls: &[(&str, String)], bus: Arc<EventBus>) -> Arc<RoutedModel> {
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         };
         config.providers.insert((*name).into(), profile);
     }
@@ -315,6 +316,7 @@ fn codex_model_with_bus_and_cache(
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         },
     );
     compose_routed_model(

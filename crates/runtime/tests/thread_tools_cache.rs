@@ -437,6 +437,7 @@ async fn indexed_search_preserves_http_wire_prefix_and_input_derived_cache() {
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         )]),
         routing: config::RoutingConfig {

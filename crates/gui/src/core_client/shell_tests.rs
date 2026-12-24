@@ -3915,6 +3915,8 @@ mod side_commands;
 mod skills;
 mod thread_search;
 mod usage_cost;
+#[cfg(target_os = "linux")]
+mod view_pane;
 mod web_shell;
 
 // Given: the lane thr-4 asked its lead thr-1 a question the lead has not passed on

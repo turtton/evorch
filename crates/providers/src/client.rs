@@ -15,7 +15,8 @@ pub struct ModelDisplayName {
 
 /// Why a client cannot serve a run until the user sets it up. A run that would use such a client
 /// is refused before it starts, and the refusal is not a transient failure: nothing will change
-/// until the user acts, so it is never retried and never moved to another member.
+/// until the user acts, so it is never retried and never moved to another member (a role chain
+/// alone passes by such a member before anything is sent to it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupProblem {
     /// What the user is told, with what to do.
@@ -306,6 +307,15 @@ pub trait ProviderClient: Send + Sync {
     /// The user has to set the client up first.
     fn setup_readiness(&self) -> Result<(), SetupProblem> {
         Ok(())
+    }
+
+    /// Why this client, which failed to be built for its profile (a stand-in for one that could
+    /// not start), refuses every request, or `None` when it is real or only needs the user to set
+    /// it up (that is [`Self::setup_readiness`]). Judged before anything is sent so that a role
+    /// chain can pass by the member; reads no credential and starts nothing. The text is the
+    /// client's own, never upstream content.
+    fn unavailable_reason(&self) -> Option<String> {
+        None
     }
 
     /// Native authenticated discovery. `None` uses the legacy catalog adapter.

@@ -126,6 +126,7 @@ fn harness_with_model(
         sdk_live: None,
         sdk_fallback: None,
         max_concurrent_requests: None,
+        supports_fast: false,
     };
     let mut config = Config {
         providers: BTreeMap::from([("local".into(), profile)]),
@@ -241,6 +242,7 @@ pub(super) fn harness_fallback(base_url: &str, timeout: Duration) -> Harness {
                         sdk_live: None,
                         sdk_fallback: None,
                         max_concurrent_requests: None,
+                        supports_fast: false,
                     },
                 )
             })

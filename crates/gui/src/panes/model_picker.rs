@@ -779,6 +779,7 @@ mod tests {
                     attributes: AttributeReach {
                         fast: true,
                         catalog: true,
+                        fast_not_enabled: false,
                     },
                     details: [
                         caps("two", [Supported, Unsupported, Supported, Unsupported]),

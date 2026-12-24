@@ -24,7 +24,7 @@ use workbench_protocol::namespaces::settings::{
     BindingModel, BindingProvider, BindingSettingsView, BindingValue, CategoryBinding, ChainEntry,
     ChainWhenUnavailable, CreateRoleProfile, DeleteRoleProfile, DeleteRoute, GenerationOverrides,
     MAX_DOCUMENT_BYTES, MAX_MODELS, ModelKind, RoleBinding, RouteCandidate, RouteCandidateView,
-    RouteView, SaveRoleBinding, SaveRouting, SettingsProblem,
+    RouteView, SaveRoleBinding, SaveRouting, SettingsProblem, SettingsSnapshot,
 };
 
 /// The most the serialized view may weigh, so it fits a frame with room to spare.
@@ -129,6 +129,9 @@ fn kind_of(kind: config::ModelKind) -> ModelKind {
 pub(super) struct SavedBindings {
     revision: SettingsRevision,
     config: Result<Arc<Config>, SettingsProblem>,
+    /// The providers whose layered `supports_fast` is on, from the snapshot of the same read (the
+    /// value the provider screen shows). The only part of the view that is not the file alone.
+    fast_enabled: BTreeSet<String>,
 }
 
 impl SavedBindings {
@@ -139,9 +142,23 @@ impl SavedBindings {
     }
 
     /// The view's source from a file read once by [`ConfigStore::saved_text`], the read the
-    /// snapshot of the same moment is made from.
-    pub(super) fn of(saved: &(SettingsRevision, Result<String, SettingsProblem>)) -> Self {
+    /// snapshot of the same moment is made from. A snapshot that has a problem names no provider as
+    /// having Fast enabled, so Fast is held back rather than offered.
+    pub(super) fn of(
+        saved: &(SettingsRevision, Result<String, SettingsProblem>),
+        snapshot: &SettingsSnapshot,
+    ) -> Self {
         let (revision, text) = saved;
+        let fast_enabled = if snapshot.problem.is_some() {
+            BTreeSet::new()
+        } else {
+            snapshot
+                .providers
+                .iter()
+                .filter(|provider| provider.supports_fast)
+                .map(|provider| provider.name.clone())
+                .collect()
+        };
         let config = match text {
             Ok(text) => Config::load_standalone_text(text)
                 .map(Arc::new)
@@ -151,6 +168,7 @@ impl SavedBindings {
         Self {
             revision: revision.clone(),
             config,
+            fast_enabled,
         }
     }
 }
@@ -290,7 +308,7 @@ fn category_value(binding: &CategoryBindingConfig) -> BindingValue {
 
 /// The provider list a candidate picks from: the subscription kinds first, then the keyed
 /// ones, each by name.
-fn providers_view(config: &Config) -> Vec<BindingProvider> {
+fn providers_view(config: &Config, fast_enabled: &BTreeSet<String>) -> Vec<BindingProvider> {
     let mut profiles: Vec<_> = config.providers.iter().collect();
     profiles.sort_by_key(|(name, profile)| {
         let group = match profile.provider_type {
@@ -325,7 +343,11 @@ fn providers_view(config: &Config) -> Vec<BindingProvider> {
                     kind: kind_of(model.effective_kind()),
                 })
                 .collect(),
-            attributes: crate::model_attributes::reach(profile.api_protocol),
+            attributes: crate::model_attributes::reach(
+                profile.api_protocol,
+                profile.provider_type == ProviderTypeConfig::OpenAiCompatible,
+                fast_enabled.contains(name),
+            ),
         })
         .collect()
 }
@@ -335,6 +357,7 @@ fn view_of(
     config: &Config,
     profile_name: &str,
     profile: &RoleProfileConfig,
+    fast_enabled: &BTreeSet<String>,
 ) -> BindingSettingsView {
     let routes = profile
         .routing
@@ -405,7 +428,7 @@ fn view_of(
         revision,
         profile: profile_name.to_owned(),
         profiles: config.role_profile_names(),
-        providers: providers_view(config),
+        providers: providers_view(config, fast_enabled),
         routes,
         roles,
         problem: None,
@@ -442,7 +465,13 @@ impl SettingsArea {
                 RetryAdvice::Never,
             ));
         };
-        let view = view_of(saved.revision.clone(), &config, name, &selected);
+        let view = view_of(
+            saved.revision.clone(),
+            &config,
+            name,
+            &selected,
+            &saved.fast_enabled,
+        );
         let fits = view.validate().is_ok()
             && serde_json::to_vec(&view).is_ok_and(|bytes| bytes.len() <= MAX_VIEW_BYTES);
         Ok(if fits {

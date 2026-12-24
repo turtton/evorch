@@ -5,7 +5,7 @@ use workbench_protocol::namespaces::browser::observation::{
 };
 
 use super::{ObservationFeature, Runs, Shown, pixels::one_line};
-use crate::theme::text::{medium, muted};
+use crate::theme::text::muted;
 use crate::theme::tokens::palette;
 use crate::theme::widgets::reason_label;
 
@@ -71,8 +71,8 @@ impl ObservationFeature {
 
     pub(super) fn draw(&self, ui: &mut egui::Ui) -> Option<Click> {
         let mut click = None;
-        ui.label(medium("Agent browser"));
         let selected = self.target.as_ref().map(|t| &t.run);
+        let mut nothing_open = false;
         match &self.runs {
             Runs::Unknown | Runs::Loading => {
                 ui.label(muted("Looking for agent pages..."));
@@ -84,25 +84,25 @@ impl ObservationFeature {
                 }
             }
             Runs::Loaded(scopes) => {
-                if scopes.is_empty() && self.stopped.is_empty() {
-                    ui.label(muted(
-                        "No agent page is open in this conversation. A page appears here when an agent uses the browser tools.",
-                    ));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for scope in scopes {
-                        self.run_label(ui, scope, selected, false, &mut click);
-                    }
-                    for stopped in &self.stopped {
-                        let here = self
-                            .lead
-                            .as_ref()
-                            .is_none_or(|lead| *lead == stopped.scope.thread);
-                        if here && !scopes.iter().any(|s| s.run == stopped.scope.run) {
-                            self.run_label(ui, &stopped.scope, selected, true, &mut click);
+                nothing_open = scopes.is_empty() && self.stopped.is_empty();
+                // No empty row of runs: the words for nothing open are centered in all that
+                // is left of the pane.
+                if !nothing_open {
+                    ui.horizontal_wrapped(|ui| {
+                        for scope in scopes {
+                            self.run_label(ui, scope, selected, false, &mut click);
                         }
-                    }
-                });
+                        for stopped in &self.stopped {
+                            let here = self
+                                .lead
+                                .as_ref()
+                                .is_none_or(|lead| *lead == stopped.scope.thread);
+                            if here && !scopes.iter().any(|s| s.run == stopped.scope.run) {
+                                self.run_label(ui, &stopped.scope, selected, true, &mut click);
+                            }
+                        }
+                    });
+                }
             }
         }
         // A period read that failed leaves the runs found before on screen.
@@ -125,8 +125,21 @@ impl ObservationFeature {
         }
         if let Some(current) = current {
             self.draw_current(ui, &current);
+        } else if nothing_open {
+            super::super::mode::empty_state(ui, "No agent page is open");
         }
         click
+    }
+
+    /// Whether an agent has a page open in this conversation, as far as the list of runs says:
+    /// none until it has been read, and none when it could not be.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::core_client::features) fn agent_pages(&self) -> Option<bool> {
+        match &self.runs {
+            Runs::Loaded(scopes) => Some(!scopes.is_empty()),
+            Runs::Failed(_) => Some(false),
+            Runs::Unknown | Runs::Loading => None,
+        }
     }
 
     fn run_label(

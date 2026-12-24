@@ -155,9 +155,14 @@ impl ProtocolVersion {
     /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
     /// Version 65 adds `EvaluationGroupSummary::member_counts` and `EvaluationGroupSummary::trial_counts`, which an
     /// earlier peer cannot decode (it denies unknown fields).
-    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes). Version 70 adds `LaneReportView::artifact_refs`
-    /// (`LaneReportRefView`) and `QuestionGroupContextView::unreadable_reports`. An earlier peer cannot decode either (it
-    /// denies unknown fields).
+    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it denies
+    /// unknown fields).
+    /// Version 67 adds `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
+    /// `ProviderInput::OpenaiCompatible::supports_fast` (Custom providers offer Fast only when it is
+    /// turned on), which an earlier peer cannot decode (it denies unknown fields).
+    /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
+    /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
+    /// fields).
     pub const CURRENT: Self = Self(70);
 }
 

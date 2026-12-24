@@ -143,6 +143,7 @@ async fn claude(
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         },
     );
     for role in ["worker", "orchestrator", "planner", "reviewer"] {

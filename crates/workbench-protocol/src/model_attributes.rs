@@ -52,14 +52,47 @@ pub struct AttributeReach {
     /// model list decides, per model, which of `fast`, `ultrafast`, Blue and Red it offers.
     #[serde(default, skip_serializing_if = "is_false")]
     pub catalog: bool,
+    /// `fast` is reachable, but this Custom (OpenAI-compatible) provider has not turned on
+    /// `supports_fast`: Fast is not offered, and a saved Fast is kept and shown as not enabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fast_not_enabled: bool,
 }
 
 impl AttributeReach {
     pub const fn is_none(&self) -> bool {
-        !self.fast && !self.catalog
+        !self.fast && !self.catalog && !self.fast_not_enabled
     }
 }
 
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Given: an adapter reach with and without `fast_not_enabled`
+    // When: serialized and read back
+    // Then: the default writes no key (an older peer's bytes are unchanged), and a set flag
+    //       survives and counts as a reach
+    #[test]
+    fn fast_not_enabled_is_absent_on_the_wire_unless_set() {
+        let default = AttributeReach::default();
+        assert!(default.is_none());
+        assert_eq!(serde_json::to_string(&default).unwrap(), "{}");
+
+        let reach = AttributeReach {
+            fast: true,
+            fast_not_enabled: true,
+            ..AttributeReach::default()
+        };
+        assert!(!reach.is_none());
+        let json = serde_json::to_string(&reach).unwrap();
+        assert!(json.contains("\"fast_not_enabled\":true"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<AttributeReach>(&json).unwrap(),
+            reach
+        );
+    }
 }

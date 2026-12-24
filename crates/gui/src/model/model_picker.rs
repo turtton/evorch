@@ -934,6 +934,7 @@ mod tests {
             summary.attributes = AttributeReach {
                 fast: true,
                 catalog: true,
+                fast_not_enabled: false,
             };
             summary.details = details.into_iter().collect();
             [summary]
@@ -1030,6 +1031,7 @@ mod tests {
                 summary.attributes = AttributeReach {
                     fast: true,
                     catalog: false,
+                    fast_not_enabled: false,
                 };
                 summary.details = [
                     caps("plain", [Unsupported; 4]),
@@ -1081,6 +1083,57 @@ mod tests {
                     "{kind:?}"
                 );
             }
+        }
+
+        // Given: a Custom profile, with Fast turned on in its settings or not
+        // Then: the chat picker offers Fast only when it is turned on, as Routing does; a saved Fast
+        //       stays among the choices marked as not enabled, and is kept on the same model
+        #[test]
+        fn custom_fast_follows_the_provider_setting() {
+            let custom = |not_enabled: bool| {
+                let mut summary = profile("local", ProviderKind::OpenaiCompatible, &["m"], &[]);
+                summary.attributes = AttributeReach {
+                    fast: true,
+                    catalog: false,
+                    fast_not_enabled: not_enabled,
+                };
+                [summary]
+            };
+            let speeds = |profiles: &[ProfileSummary], saved: ModelSpeed| {
+                let preference = ModelPreference {
+                    speed: saved,
+                    ..preference("local", "m")
+                };
+                option_choices(&preference, profiles).speeds
+            };
+            let on = custom(false);
+            assert_eq!(
+                speeds(&on, ModelSpeed::Standard),
+                vec![
+                    (ModelSpeed::Standard, Some(Offer::Offered)),
+                    (ModelSpeed::Fast, Some(Offer::Offered))
+                ]
+            );
+            let off = custom(true);
+            assert_eq!(
+                speeds(&off, ModelSpeed::Standard),
+                vec![(ModelSpeed::Standard, Some(Offer::Offered))]
+            );
+            assert_eq!(
+                speeds(&off, ModelSpeed::Fast),
+                vec![
+                    (ModelSpeed::Standard, Some(Offer::Offered)),
+                    (ModelSpeed::Fast, Some(Offer::NotEnabled))
+                ]
+            );
+            let saved = ModelPreference {
+                speed: ModelSpeed::Fast,
+                ..preference("local", "m")
+            };
+            assert_eq!(
+                switch_model(Some(&saved), preference("local", "m"), &off).speed,
+                ModelSpeed::Fast
+            );
         }
 
         // Given: a saved Fast the model list does not confirm

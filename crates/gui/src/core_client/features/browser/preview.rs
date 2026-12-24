@@ -171,9 +171,19 @@ pub(super) struct Preview {
     pub notices: Option<Notices>,
     pub inspection: Option<Inspection>,
     pub status: Option<String>,
+    /// The height the results under the page took when last drawn, which the page leaves them.
+    pub trailing: f32,
 }
 
 impl Preview {
+    /// Whether anything of Capture, Notices or Inspect is to be shown under the page.
+    pub fn has_results(&self) -> bool {
+        !matches!(self.capture, Capture::Idle)
+            || self.capture_picture.texture().is_some()
+            || self.notices.is_some()
+            || self.inspection.is_some()
+    }
+
     pub fn new(id: PreviewId, artifact: ArtifactRef) -> Self {
         let title = artifact.artifact_id.clone();
         Self {
@@ -203,6 +213,7 @@ impl Preview {
             notices: None,
             inspection: None,
             status: None,
+            trailing: 0.0,
         }
     }
 

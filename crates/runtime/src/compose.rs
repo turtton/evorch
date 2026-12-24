@@ -393,6 +393,10 @@ impl RoutedModel {
                     .then(|| provider.profile.default_model.clone()),
                 effort_levels: self.effort_levels.get(name).cloned().unwrap_or_default(),
                 api_protocol: provider.profile.api_protocol,
+                supports_fast: self
+                    .provider_configs
+                    .get(name)
+                    .is_some_and(|config| config.supports_fast),
             })
             .collect()
     }
@@ -1471,6 +1475,10 @@ impl RoutedModel {
         let mut failures = Vec::new();
         // Only a summary safe to show in an end reason; `failures` keeps the upstream text.
         let mut last_failure: Option<String> = None;
+        // The first setup refusal of a member passed by, and how many were: when they are all the
+        // run's failures, the run ends as that refusal.
+        let mut skipped_setup: Option<RuntimeError> = None;
+        let mut skipped_setup_count = 0_usize;
         let mut attempts = 0_usize;
         loop {
             let first_pass = attempts == 0;
@@ -1525,10 +1533,15 @@ impl RoutedModel {
                     reason: crate::sdk_rejection::CONTINUATION_REFUSED.to_owned(),
                 });
             }
-            // An escalation review the SDK serves: whatever goes wrong with it refuses the review
-            // (no other member of a chain, no prompt-only request).
+            // An escalation review, user simulation or judging the SDK serves: whatever goes wrong
+            // with it refuses the request (no other member of a chain, no prompt-only request).
             let sdk_review = backend == Some(config::SubscriptionBackend::AgentSdk)
-                && invocation.purpose == event_bus::RequestPurpose::EscalationReview
+                && matches!(
+                    invocation.purpose,
+                    event_bus::RequestPurpose::EscalationReview
+                        | event_bus::RequestPurpose::UserSimulation
+                        | event_bus::RequestPurpose::Judging
+                )
                 && output_schema.is_some();
             if sdk_review && !client.supports_structured_output() {
                 // Known before anything is sent: only the profile the configuration names may
@@ -1574,16 +1587,22 @@ impl RoutedModel {
                     ),
                 });
             }
-            // A backend that is not set up refuses the run with its reason: the user has to act,
-            // so this is neither a failed candidate nor a reason to move to the next member.
-            if backend == Some(config::SubscriptionBackend::AgentSdk)
-                && let Err(problem) = client.setup_readiness()
-            {
-                return Err(RuntimeError::SetupRequired {
-                    profile: route.profile.clone(),
-                    reason: problem.reason,
-                });
+            // A member of a role chain whose client cannot serve here (its backend is not set up,
+            // or it stands in for one that could not be built) is passed by before anything is
+            // offered, recorded or sent to it: nothing was sent, so this is not a resend. The
+            // judgement reads the client this attempt already resolved and touches no affinity.
+            // Anything else a backend that is not set up refuses the run with its reason: the
+            // user has to act, so this is neither a failed candidate nor a reason to move on.
+            let skippable = chain.is_some()
+                && invocation.review_basis.is_none()
+                && invocation.purpose != event_bus::RequestPurpose::EscalationReview
+                && first.is_none()
+                && release.is_none();
+            let local = Self::local_problem(&route.profile, backend, client);
+            if !skippable && let Some(error @ RuntimeError::SetupRequired { .. }) = local.clone() {
+                return Err(error);
             }
+            let local = local.filter(|_| skippable);
             let service_tier = benchmark.map_or_else(
                 || replay_service_tier(route.attributes.speed),
                 |settings| settings.service_tier,
@@ -1596,7 +1615,9 @@ impl RoutedModel {
             // limit it is judged with is the one the request is sent with.
             let mut refused_settings = false;
             let mut judged_limit = None;
-            let unavailable = if self.verify_candidates().await.contains(&route.profile) {
+            let unavailable = if let Some(problem) = &local {
+                Some(Self::local_reason(problem))
+            } else if self.verify_candidates().await.contains(&route.profile) {
                 let mut refusal = self
                     .attribute_refusal(provider, &route, service_tier)
                     .await?;
@@ -1673,10 +1694,12 @@ impl RoutedModel {
                         ),
                     });
                 }
-                // Shown with the fallback and in the log: the member's own refusal of the run's
-                // settings, for an agent request only.
-                let shown = (refused_settings
-                    && invocation.purpose == event_bus::RequestPurpose::Agent)
+                // Shown with the fallback and in the log: why the member cannot serve here (any
+                // purpose), or the member's own refusal of the run's settings (an agent request
+                // only).
+                let shown = (local.is_some()
+                    || (refused_settings
+                        && invocation.purpose == event_bus::RequestPurpose::Agent))
                     .then(|| {
                         scrub_secret(&failure, &provider.auth.api_key)
                             .chars()
@@ -1684,9 +1707,15 @@ impl RoutedModel {
                             .collect::<String>()
                     });
                 if let Some(shown) = &shown {
-                    tracing::warn!(run_id = %invocation.run_id, profile = %route.profile,
-                        model = %route.model_id, reason = %shown,
-                        "role-chain member refused the request's settings before sending");
+                    if local.is_some() {
+                        tracing::warn!(run_id = %invocation.run_id, profile = %route.profile,
+                            model = %route.model_id, reason = %shown,
+                            "role-chain member cannot serve here and was passed by before sending");
+                    } else {
+                        tracing::warn!(run_id = %invocation.run_id, profile = %route.profile,
+                            model = %route.model_id, reason = %shown,
+                            "role-chain member refused the request's settings before sending");
+                    }
                 }
                 let next = match (chain.as_ref(), position) {
                     (Some(chain), Some(failed)) => {
@@ -1723,7 +1752,18 @@ impl RoutedModel {
                     route.profile, route.model_id
                 ));
                 failures.push(detail);
+                if let Some(error @ RuntimeError::SetupRequired { .. }) = local {
+                    skipped_setup.get_or_insert(error);
+                    skipped_setup_count += 1;
+                }
                 let (Some(chain), Some(next)) = (chain.as_ref(), next) else {
+                    // Every member was passed by because it is not set up: the user has to act,
+                    // so the run ends as the first one's setup refusal. Mixed reasons are listed.
+                    if let Some(error) = skipped_setup
+                        && skipped_setup_count == failures.len()
+                    {
+                        return Err(error);
+                    }
                     return Err(RuntimeError::Model {
                         reason: failures.join("; fell back to "),
                     });
@@ -2159,8 +2199,27 @@ impl RoutedModel {
                 routing::FallbackStep::Exhausted => return None,
             }
         };
-        let member = chain.member(next);
-        let from = step.from;
+        self.emit_fallback_triggered(
+            step.from,
+            chain.member(next),
+            step.failure,
+            step.detail,
+            invocation,
+            bus,
+        );
+        Some(next)
+    }
+
+    /// Shows that the run moves from `from` to `member`: the log line and the event.
+    fn emit_fallback_triggered(
+        &self,
+        from: &routing::ResolvedRoute,
+        member: &routing::ChainMember,
+        failure: routing::FailureKind,
+        detail: Option<String>,
+        invocation: &AgentInvocationContext,
+        bus: Option<&EventBus>,
+    ) {
         tracing::warn!(run_id = %invocation.run_id, from_provider = %from.profile,
         from_model = %from.model_id, to_provider = %member.target.profile,
         to_model = %member.target.model_id, "provider fallback triggered");
@@ -2175,13 +2234,12 @@ impl RoutedModel {
                     to_attributes: attributes_label(member.target.attributes),
                     logical_model: member.route.clone(),
                     session_id: invocation.run_id.clone(),
-                    failure: step.failure.into(),
+                    failure: failure.into(),
                     request_id: None,
-                    detail: step.detail,
+                    detail,
                 },
             ));
         }
-        Some(next)
     }
 }
 
@@ -3433,6 +3491,9 @@ pub struct ProfileSummary {
     pub effort_levels: BTreeMap<String, Vec<String>>,
     /// The protocol the profile's adapter speaks, which decides the attributes it can send.
     pub api_protocol: model::ApiProtocol,
+    /// The `supports_fast` of the profile's applied configuration; it only matters for a Custom
+    /// (`openai-compatible`) profile, whose Fast is offered only when this is on.
+    pub supports_fast: bool,
 }
 
 /// Route and request settings resolved for one invocation.

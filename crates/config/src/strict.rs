@@ -66,6 +66,7 @@ const PROVIDER_KEYS: &[&str] = &[
     "stop_at_quota_used_percent",
     "stop_below_balance_usd",
     "management_credential",
+    "supports_fast",
 ];
 const KEYRING_KEYS: &[&str] = &["type", "service", "account"];
 const MODEL_ENTRY_KEYS: &[&str] = &[

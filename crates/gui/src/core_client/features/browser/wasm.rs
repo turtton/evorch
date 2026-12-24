@@ -6,6 +6,9 @@
 mod clock;
 #[allow(dead_code)]
 mod frame;
+// The observation's empty state; the modes themselves are the desktop pane's.
+#[allow(dead_code)]
+mod mode;
 pub mod observation;
 
 /// No page is drawn in this build, so none holds the keyboard.

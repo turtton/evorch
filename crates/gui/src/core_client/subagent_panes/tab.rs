@@ -17,10 +17,12 @@ use super::column::{self, Column, Info, Outcome};
 use super::layout::{self, Below, Metrics};
 use super::scope::Scope;
 use crate::core_client::conversation::{self, RunBody};
+use crate::core_client::features::FeatureId;
 use crate::core_client::features::diagnostics::read::phase_label;
 use crate::core_client::features::evaluation::related::{EvalKey, Related};
-use crate::core_client::features::evaluation::{MemberView, member_view};
-use crate::core_client::shell::Viewer;
+use crate::core_client::features::evaluation::{MemberTab, MemberView, member_view};
+use crate::core_client::shell::{CoreTab, Effect, Viewer};
+use crate::core_client::web_shell;
 use crate::panes::tab_attention::run_phase;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::{SP_1, SP_2};
@@ -320,16 +322,23 @@ fn open_content(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, opened: &Opened, metri
 
 /// The page of the evaluation member `key` under the band, with a button to close it: its
 /// progress and report as the Evaluations tab shows them, what the reading of the thread's
-/// evaluations did and did not confirm, and where to find the rest.
+/// evaluations did and did not confirm, and two links that open the member in the Evaluations
+/// tab, on its Report or on its Trials (neither is offered where the Web does not have that
+/// tab).
 fn open_eval(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, key: &EvalKey, metrics: Metrics) {
     let rect = ui.max_rect().shrink2(vec2(SP_2, SP_1));
     let head = Rect::from_min_size(rect.min, vec2(rect.width(), metrics.heading(false)));
     let text = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
+    let linked = evaluations_offered(ui);
     let mut close = false;
+    let mut link = None;
     column::fixed(ui, head, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = ui.add(ghost("Close")).clicked();
+                if linked && ui.add(ghost("Open in Evaluations \u{2197}")).clicked() {
+                    link = Some(MemberTab::Report);
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let label = format!(
                         "Evaluation {} · {}",
@@ -360,22 +369,37 @@ fn open_eval(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, key: &EvalKey, metrics: M
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(related) = viewer.pass.related_evaluations() {
-                            eval_page(ui, related, key);
+                            link = eval_page(ui, related, key, linked).or(link);
                         }
                     });
             },
         );
     });
+    if let Some(tab) = link
+        && let Some(evaluation) = viewer.pass.evaluation_mut()
+    {
+        evaluation.open_member(key.group.clone(), key.member.clone(), tab);
+        viewer
+            .effects
+            .push(Effect::Open(CoreTab::Feature(FeatureId::Evaluation)));
+    }
     if close {
         viewer.subagents.close();
         viewer.pass.related_select(None);
     }
 }
 
-fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
+/// Whether the Evaluations tab can be opened from here: always on the desktop, and on the Web
+/// only if the Web offers it.
+fn evaluations_offered(ui: &Ui) -> bool {
+    !web_shell::is_web(ui.ctx()) || web_shell::allow::feature_allowed(FeatureId::Evaluation)
+}
+
+/// The member's page; returns the tab of the Evaluations tab that a link in it asked for.
+fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey, linked: bool) -> Option<MemberTab> {
     let own = related.selected() == Some(key);
     let shown = related.member(key);
-    member_view(
+    let link = member_view(
         ui,
         &MemberView {
             group: &key.group,
@@ -383,6 +407,7 @@ fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
             shown,
             report: related.report().filter(|_| own),
             id_prefix: "subagent-band-evaluation-report",
+            trials_link: linked,
         },
     );
     if own {
@@ -395,9 +420,7 @@ fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
     }
     ui.separator();
     ui.label(muted(related.note()));
-    ui.label(muted(
-        "Every evaluation, of any thread, is in the Evaluations tab.",
-    ));
+    link
 }
 
 /// The text of the finished subagent `run` under the band, with a button to close it.

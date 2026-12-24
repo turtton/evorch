@@ -16,7 +16,7 @@ const DATA_MISMATCH: &str = "data source or control epoch mismatch";
 const DATA_DISCONNECTED: &str = "disconnected";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Problem {
+pub(in crate::core_client::features) enum Problem {
     /// The core is busy or restarting. Asked again only when the user asks.
     Busy(Option<RetryAdvice>),
     /// This connection may not read artifact content.
@@ -35,7 +35,7 @@ pub(super) enum Problem {
 }
 
 impl Problem {
-    pub(super) fn from_error(error: &FeatureError) -> Self {
+    pub(in crate::core_client::features) fn from_error(error: &FeatureError) -> Self {
         if error.outcome_unknown {
             return Self::Disconnected;
         }
@@ -53,7 +53,7 @@ impl Problem {
     }
 
     /// A button that asks again is offered, never an automatic retry.
-    pub(super) fn can_retry(&self) -> bool {
+    pub(in crate::core_client::features) fn can_retry(&self) -> bool {
         match self {
             Self::Busy(advice) => *advice != Some(RetryAdvice::Never),
             Self::Disconnected | Self::Other(_) => true,
@@ -61,7 +61,7 @@ impl Problem {
         }
     }
 
-    pub(super) fn line(&self) -> String {
+    pub(in crate::core_client::features) fn line(&self) -> String {
         match self {
             Self::Busy(_) => "The core is busy. Press Retry in a moment.".to_owned(),
             Self::Denied => "This connection is not allowed to read artifact content.".to_owned(),

@@ -1070,7 +1070,7 @@ fn ctrl_f_is_left_to_a_preview_page_that_has_the_keyboard() {
     screen.browser_online(true);
     let mut renderer = english_panes::Renderer::default();
     let mut inputs = Vec::new();
-    screen.harness.get_by_label("Open preview").click();
+    screen.harness.get_by_label("Open in View").click();
     serve_page(&mut screen, &mut renderer, &mut inputs);
 
     let toolbar = screen.harness.get_by_label("Capture").rect();

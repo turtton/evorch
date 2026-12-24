@@ -1437,6 +1437,11 @@ async fn host_role_chain_member_summary_passes_over_a_member_that_cannot_take_th
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_member_summary_passes_over_a_member_that_is_not_set_up() {
+    boundary_member_summary::product_member_summary_passes_over_a_member_that_is_not_set_up().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn host_role_chain_member_summary_is_refused_when_the_copys_confirmed_part_was_changed() {
     boundary_member_summary::product_member_summary_refused_for_a_copy_the_refusal_does_not_explain(
         boundary_member_summary::Tamper::ConfirmedPart,

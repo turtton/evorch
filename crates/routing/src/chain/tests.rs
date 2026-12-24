@@ -29,6 +29,7 @@ fn profile(name: &str) -> ProviderProfile {
         sdk_live: None,
         sdk_fallback: None,
         max_concurrent_requests: None,
+        supports_fast: false,
     };
     ProviderProfile::try_from((name, &config)).expect("profile")
 }

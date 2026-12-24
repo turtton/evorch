@@ -284,6 +284,10 @@ impl ProviderClient for PlacedClient {
         self.raw.setup_readiness()
     }
 
+    fn unavailable_reason(&self) -> Option<String> {
+        self.raw.unavailable_reason()
+    }
+
     async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
         self.raw.list_models(auth).await
     }

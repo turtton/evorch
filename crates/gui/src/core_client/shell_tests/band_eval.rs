@@ -11,8 +11,8 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::diagnostics::ReadOutcome,
     namespaces::evaluation::{
-        EvaluationGroupDetail, EvaluationGroupSummary, EvaluationList, EvaluationQuery,
-        EvaluationReply, EvaluationReportText,
+        EvaluationGroupDetail, EvaluationGroupSummary, EvaluationList, EvaluationMemberTrials,
+        EvaluationQuery, EvaluationReply, EvaluationReportText,
     },
     operation::{OperationState, OperationView},
     views::Page,
@@ -21,6 +21,9 @@ use workbench_protocol::{
 
 const KIDS: [(&str, &str); 2] = [("run-1-a", "running"), ("run-1-d", "done")];
 const FINISHED_AND_EVALS: &str = "Finished: 1, 1 unread; Evaluations: 1";
+const OPEN_IN: &str = "Open in Evaluations \u{2197}";
+const VIEW_TRIALS: &str = "View trials \u{2197}";
+const NO_TRIALS: &str = "No trials are planned or recorded yet.";
 
 /// A scripted core of the evaluation area: its groups newest first, each with its members as
 /// (member, thread), and the groups it cannot read.
@@ -28,6 +31,8 @@ const FINISHED_AND_EVALS: &str = "Finished: 1, 1 unread; Evaluations: 1";
 struct Evals {
     groups: Vec<(&'static str, Vec<(&'static str, &'static str)>)>,
     unreadable: Vec<&'static str>,
+    /// What the members' replay is: "missing" unless set.
+    replay: Option<&'static str>,
     asked: Vec<FeatureRequest>,
 }
 
@@ -81,27 +86,10 @@ impl Evals {
                 if self.unreadable.contains(&group) {
                     return FeatureReply::Query(Err(FeatureError::new("the group is gone")));
                 }
-                let members = &self
-                    .groups
+                let members: Vec<_> = self
+                    .members_of(group)
                     .iter()
-                    .find(|(name, _)| *name == group)
-                    .expect("the feature asked for a group the core listed")
-                    .1;
-                let members: Vec<_> = members
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (member, thread))| {
-                        json!({
-                            "member": member, "index": index, "thread_id": thread,
-                            "phase": "finished",
-                            "trials": {"planned": 2, "queued": 0, "running": 0, "finished": 2,
-                                "failed": 0, "interrupted": 0, "unavailable": 0, "unverified": 0},
-                            "report": artifact(group, member, "report"),
-                            "replay": {"group": group, "member": member, "kind": "replay",
-                                "presence": "missing"},
-                            "problems": 0,
-                        })
-                    })
+                    .map(|(member, _)| self.member_json(group, member))
                     .collect();
                 EvaluationReply::Group(Box::new(ReadOutcome {
                     operation: ready(&get.operation_id),
@@ -126,9 +114,48 @@ impl Evals {
                     }))),
                 }))
             }
+            EvaluationQuery::ListEvaluationTrials(list) => {
+                EvaluationReply::Trials(Box::new(ReadOutcome {
+                    operation: ready(&list.operation_id),
+                    data: Some(view::<EvaluationMemberTrials>(json!({
+                        "member": self.member_json(list.group.as_str(), list.member.as_str()),
+                        "trials": [], "trials_omitted": 0, "trials_unlisted": 0,
+                    }))),
+                }))
+            }
             other => panic!("the evaluation feature asked {other:?}"),
         };
         FeatureReply::Query(Ok(QueryReply::Evaluation(reply)))
+    }
+
+    fn members_of(&self, group: &str) -> &[(&'static str, &'static str)] {
+        &self
+            .groups
+            .iter()
+            .find(|(name, _)| *name == group)
+            .expect("the feature asked for a group the core listed")
+            .1
+    }
+
+    /// The member as the core's group lists it: finished, with its report, and its replay as
+    /// the script says.
+    fn member_json(&self, group: &str, member: &str) -> serde_json::Value {
+        let (index, thread) = self
+            .members_of(group)
+            .iter()
+            .enumerate()
+            .find_map(|(index, (name, thread))| (*name == member).then_some((index, *thread)))
+            .expect("the feature asked for a member the core listed");
+        json!({
+            "member": member, "index": index, "thread_id": thread,
+            "phase": "finished",
+            "trials": {"planned": 2, "queued": 0, "running": 0, "finished": 2,
+                "failed": 0, "interrupted": 0, "unavailable": 0, "unverified": 0},
+            "report": artifact(group, member, "report"),
+            "replay": {"group": group, "member": member, "kind": "replay",
+                "presence": self.replay.unwrap_or("missing")},
+            "problems": 0,
+        })
     }
 
     fn lists(&self) -> usize {
@@ -259,9 +286,8 @@ fn a_picked_evaluation_opens_under_the_band_with_its_report_and_what_was_looked_
     screen.harness.get_by_label("Evaluation g-1 · m-1");
     screen.harness.get_by_label("2 of 2 trials finished");
     screen.harness.get_by_label("Checked 2 groups.");
-    screen
-        .harness
-        .get_by_label("Every evaluation, of any thread, is in the Evaluations tab.");
+    screen.harness.get_by_label(OPEN_IN);
+    screen.harness.get_by_label(VIEW_TRIALS);
     assert!(
         screen
             .harness
@@ -274,14 +300,153 @@ fn a_picked_evaluation_opens_under_the_band_with_its_report_and_what_was_looked_
 
     screen.harness.get_by_label("Close").click();
     screen.serve_evals(&mut core);
+    assert!(screen.harness.query_by_label(OPEN_IN).is_none());
+    assert!(screen.harness.query_by_label(VIEW_TRIALS).is_none());
+    screen.harness.get_by_label(FINISHED_AND_EVALS);
+    assert_eq!(core.reports().len(), 1);
+}
+
+/// The band with the evaluation `g-1` · `m-1` of thr-1 picked, its page open under it, and
+/// every answer the core owes served.
+fn picked(mut core: Evals) -> (Screen, Evals) {
+    let mut screen = bare_window(vec2(1440.0, 900.0), 256, &KIDS);
+    screen.serve_evals(&mut core);
+    screen.harness.get_by_label(FINISHED_AND_EVALS).click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Evaluation g-1 · m-1, Finished")
+        .click();
+    screen.serve_evals(&mut core);
+    (screen, core)
+}
+
+/// The groups the core was asked for after `since` asks, in the order asked.
+fn groups_read_since(core: &Evals, since: usize) -> Vec<String> {
+    Evals {
+        asked: core.asked[since..].to_vec(),
+        ..Evals::default()
+    }
+    .groups_read()
+}
+
+// Given: the page of the evaluation g-1 · m-1 open under the band, the Evaluations tab behind
+// When: "Open in Evaluations" is pressed
+// Then: the Evaluations tab is in front on that member's Report, and the screen read g-1 (once)
+//       and the member's report and trials for it
+#[test]
+fn open_in_evaluations_brings_the_member_s_report_to_the_front() {
+    let (mut screen, mut core) = picked(two_groups());
+    assert!(screen.harness.query_by_label("Trials 2").is_none());
+    let before = core.asked.len();
+
+    screen.harness.get_by_label(OPEN_IN).click();
+    screen.serve_evals(&mut core);
+    screen.harness.get_by_label("Trials 2");
+    assert!(screen.harness.query_by_label(NO_TRIALS).is_none());
+    assert_eq!(groups_read_since(&core, before), ["g-1"]);
+    assert_eq!(core.reports(), ["g-1/m-1", "g-1/m-1"]);
+    assert!(
+        core.asked[before..].iter().any(|request| matches!(
+            request,
+            FeatureRequest::Query(Query::Evaluation(EvaluationQuery::ListEvaluationTrials(list)))
+                if list.group.as_str() == "g-1" && list.member.as_str() == "m-1"
+        )),
+        "the member's trials are read"
+    );
+}
+
+// Given: the same
+// When: "View trials" is pressed
+// Then: the Evaluations tab is in front on that member's Trials, with no trial open
+#[test]
+fn view_trials_brings_the_member_s_trials_to_the_front() {
+    let (mut screen, mut core) = picked(two_groups());
+
+    screen.harness.get_by_label(VIEW_TRIALS).click();
+    screen.serve_evals(&mut core);
+    screen.harness.get_by_label(NO_TRIALS);
+    assert!(screen.harness.query_by_label("Close trial").is_none());
+}
+
+// Given: members whose replay is there
+// When: the evaluation is opened under the band
+// Then: neither the replay nor a note about where to find the rest is said; what the reading
+//       checked and the button to read again are
+#[test]
+fn a_replay_that_is_there_is_not_said_under_the_band() {
+    let (mut screen, _) = picked(Evals {
+        replay: Some("present"),
+        ..two_groups()
+    });
+    assert!(screen.harness.query_by_label_contains("Replay").is_none());
     assert!(
         screen
             .harness
-            .query_by_label("Every evaluation, of any thread, is in the Evaluations tab.")
+            .query_by_label_contains("Every evaluation")
             .is_none()
     );
-    screen.harness.get_by_label(FINISHED_AND_EVALS);
-    assert_eq!(core.reports().len(), 1);
+    screen.harness.get_by_label("Checked 2 groups.");
+    screen.harness.get_by_label(FINISHED_AND_EVALS).click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Check evaluations again");
+}
+
+/// [`bare_window`] as the Web draws it: the same thread, with the Web's shell around the panes.
+fn web_window(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
+    let (tx, actions) = tokio::sync::mpsc::channel(256);
+    HELD_LANE_QUERIES.with_borrow_mut(Vec::clear);
+    let mut populated = populated();
+    for (id, phase) in kids {
+        populated
+            .cache
+            .runs
+            .insert((*id).into(), super::band::summary(id, phase));
+    }
+    let shared = Arc::new(Mutex::new(populated));
+    let screen = CoreClientScreen::new(
+        shared.clone(),
+        tx,
+        Some(ProjectId::new("proj-1").unwrap()),
+        Some(ThreadId::new("thr-1").unwrap()),
+    )
+    .with_local_panes(super::super::local::LocalPanes::new(
+        Arc::new(crate::diff::FixtureDiffSource::empty()),
+        None,
+    ))
+    .with_web_shell(crate::core_client::web_shell::WebShell::default());
+    let harness = Harness::builder()
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .with_size(size)
+        .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+    crate::theme::style::install_preset(&harness.ctx, crate::theme::style::ThemePreset::Graphite);
+    Screen {
+        harness,
+        shared,
+        actions,
+    }
+}
+
+// Given: the Web's dock, which has no Evaluations tab, with the band's evaluation picked
+// When: its page is open under the band
+// Then: the page is there, and neither link to the Evaluations tab is
+#[test]
+fn the_web_does_not_offer_the_links_to_a_tab_it_does_not_have() {
+    let mut screen = web_window(vec2(1440.0, 900.0), &KIDS);
+    let mut core = two_groups();
+    screen.serve_evals(&mut core);
+    screen.harness.get_by_label(FINISHED_AND_EVALS).click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Evaluation g-1 · m-1, Finished")
+        .click();
+    screen.serve_evals(&mut core);
+    screen.harness.get_by_label("Evaluation g-1 · m-1");
+    screen.harness.get_by_label("2 of 2 trials finished");
+    assert!(screen.harness.query_by_label(OPEN_IN).is_none());
+    assert!(screen.harness.query_by_label(VIEW_TRIALS).is_none());
 }
 
 // Given: a group the core cannot read, and no member of thr-1 in the one it can

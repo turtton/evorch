@@ -1006,6 +1006,10 @@ impl ProviderClient for CapacityClient {
         self.inner.setup_readiness()
     }
 
+    fn unavailable_reason(&self) -> Option<String> {
+        self.inner.unavailable_reason()
+    }
+
     async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
         self.inner.list_models(auth).await
     }

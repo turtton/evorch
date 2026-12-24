@@ -217,7 +217,11 @@ impl RoutedModel {
         let first = position;
         let members = chain.members();
         let head = &members[first].target.profile;
+        // A head that cannot serve here is never the run's choice, whatever its slot or quota
+        // says: judged once, and it also decides whether the run is told it was passed by.
+        let head_problem = self.local_unavailable(head, invocation);
         if !head_held
+            && head_problem.is_none()
             && self.capacity.quota_stop(head).is_none()
             && let Some(slot) = self.capacity.try_acquire(head)
         {
@@ -237,6 +241,7 @@ impl RoutedModel {
                     &router,
                     &members[position].target,
                     position != first,
+                    (position == first).then_some(head_problem.is_some()),
                 )
                 .await;
             let candidate = stage_candidate(&binding.models, members, position, state);
@@ -249,34 +254,87 @@ impl RoutedModel {
         match result.unwrap_or_else(|| scan.finish()) {
             ScanResult::Take(at) => {
                 self.pin_initial(invocation, &chain, at);
+                self.report_head_passed_by(invocation, &chain, first, at, head_problem.as_ref());
                 Ok(Some(InitialProviderSelection {
                     reservation: taken.map(ProviderReservation::new),
                 }))
             }
             ScanResult::WaitOn(at) => {
                 self.pin_initial(invocation, &chain, at);
+                self.report_head_passed_by(invocation, &chain, first, at, head_problem.as_ref());
                 Ok(Some(InitialProviderSelection { reservation: None }))
             }
             ScanResult::NoChoice => Ok(None),
         }
     }
 
+    /// Tells the run's reader that its head was passed by before anything was sent to it: the
+    /// fallback, a warning and the log line, once. Only when the head cannot serve here and the
+    /// run was placed on another member (`at`).
+    fn report_head_passed_by(
+        &self,
+        invocation: &AgentInvocationContext,
+        chain: &routing::Chain,
+        first: usize,
+        at: usize,
+        problem: Option<&RuntimeError>,
+    ) {
+        let Some(problem) = problem.filter(|_| at != first) else {
+            return;
+        };
+        let from = &chain.member(first).target;
+        let reason: String = self
+            .scrub(&from.profile, &Self::local_reason(problem))
+            .chars()
+            .take(500)
+            .collect();
+        tracing::warn!(run_id = %invocation.run_id, profile = %from.profile,
+            model = %from.model_id, reason = %reason,
+            "role-chain head cannot serve here and was passed by before sending");
+        self.emit_fallback_triggered(
+            from,
+            chain.member(at),
+            routing::FailureKind::Other,
+            Some(reason.clone()),
+            invocation,
+            None,
+        );
+        let detail: String = format!(
+            "profile={} model={}{}: {reason}",
+            from.profile,
+            from.model_id,
+            attributes_label(from.attributes)
+                .map_or_else(String::new, |label| format!(" attributes={label}"))
+        )
+        .chars()
+        .take(500)
+        .collect();
+        self.emit_unavailable(event_bus::DiagnosticSeverity::Warning, detail, invocation);
+    }
+
     /// How the member `target` stands for a first request, and the slot taken when it is open.
     /// A member after the first must also be available to the router; the first is the
-    /// resolver's own choice and already is.
+    /// resolver's own choice and already is. `known_local` is the judgement of whether the member
+    /// cannot serve here when the caller already made it.
     async fn initial_member_state(
         &self,
         invocation: &AgentInvocationContext,
         router: &routing::Router,
         target: &routing::ResolvedRoute,
         check_router: bool,
+        known_local: Option<bool>,
     ) -> (MemberState, Option<provider_capacity::CapacityGuard>) {
         if check_router && !router.is_member_available(target) {
             return (MemberState::Ineligible, None);
         }
-        // A member passed by is only a candidate, so one that is not set up is skipped like an
-        // unverified one. The first member is the run's own: its request refuses with the reason.
-        if check_router && self.setup_required(&target.profile, invocation).is_some() {
+        // A member that cannot serve here (not set up, or a stand-in for a client that could not
+        // be built) is skipped like an unverified one, in any position: it must not be waited on
+        // or take a slot.
+        let local = known_local.unwrap_or_else(|| {
+            self.local_unavailable(&target.profile, invocation)
+                .is_some()
+        });
+        if local {
             return (MemberState::Ineligible, None);
         }
         if !self.eligible_for_initial_selection(target).await {

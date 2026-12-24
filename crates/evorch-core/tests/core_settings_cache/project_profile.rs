@@ -762,7 +762,12 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
             role_chain(&marks[1]),
             "the switch is the first restored request: {marks:?}"
         );
-        cache::assert_usage_reuse(&usage[usage.len() - 4..], 2);
+        // The switch and the normal turn after it, cut at request boundaries: the core reports
+        // diagnostics (context checkpoints, ...) between requests in a number that is not
+        // fixed, so the count of events cannot tell where a request starts.
+        let requests = by_request(usage);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        cache::assert_usage_reuse(&requests[1..].concat(), 2);
     }
     w.finish(&[restored]).await;
 }
@@ -794,11 +799,13 @@ async fn a_restored_conversation_follows_the_saved_selection_of_the_startup_proj
 }
 
 // Given: an idle conversation of a project that continued once after the project selected `alt`
-// When: Reload Models is run explicitly, and the conversation continues, and a new run starts
-// Then: before the reload the conversation was on the first endpoint, after it its next request
-//       reaches the second one and still extends everything it sent; the new run is there too.
-//       The same holds for the startup project, whose conversation holds the model production
-//       made for it at startup.
+// When: Reload Models is run explicitly, and the conversation continues twice, and a new run
+//       starts
+// Then: before the reload the conversation was on the first endpoint; after it its next request
+//       reaches the second one, which serves another model, and the turn after that extends what
+//       that request sent and reads it from the cache; the new run is there too. The same holds
+//       for the startup project, whose conversation holds the model production made for it at
+//       startup.
 async fn explicit_reload_takes_an_old_conversation_to_the_saved_selection(project: &str) {
     let mut w = World::open().await;
     let thread = |n: u8| format!("{project}{n}");
@@ -824,7 +831,12 @@ async fn explicit_reload_takes_an_old_conversation_to_the_saved_selection(projec
         "a reload sends no request either"
     );
     w.carry_on(old, "after the reload", Side::Second).await;
-    let after = w.usage(1).await;
+    w.carry_on(old, "once more on the new member", Side::Second)
+        .await;
+    let after = w.usage(2).await;
+    // Only this conversation has reached either endpoint so far: its requests in send order.
+    let before = w.first.requests();
+    let moved = w.second.requests();
     let fresh = w
         .say(
             project,
@@ -837,20 +849,19 @@ async fn explicit_reload_takes_an_old_conversation_to_the_saved_selection(projec
         .await;
     w.usage(1).await;
 
-    let before = w.of(Side::First, "old");
     assert_eq!(before.len(), 2);
-    let moved = w.of(Side::Second, "old");
-    assert_eq!(moved.len(), 1);
-    let sequence = [before[0].clone(), before[1].clone()];
-    cache::assert_frozen(&w.first, &sequence);
+    assert_eq!(moved.len(), 2);
+    cache::assert_frozen(&w.first, &before);
     // The request after the reload is the first one on the new member, which serves another
-    // model: with only that substituted it extends what the conversation sent before, and
-    // its cache restarts on the new endpoint (the mock reported nothing read for it).
-    let mut last = before[1].clone();
-    last["model"] = serde_json::json!(SECOND_MODEL);
-    mock_openai::cache_contract::assert_append_only(w.second.protocol(), &last, &moved[0]).unwrap();
+    // model: it may be rebuilt (AGENTS.md "Role-chain model switch"), so it is not compared
+    // with what the conversation sent before, and its cache restarts on the new endpoint (the
+    // mock reported nothing read for it). The next turn preserves the new prefix, on the wire
+    // and in the input-derived mock cache.
+    assert_eq!(moved[0]["model"], SECOND_MODEL);
+    mock_openai::cache_contract::assert_append_only(w.second.protocol(), &moved[0], &moved[1])
+        .unwrap();
     cache::assert_usage_reuse(&usage, 2);
-    cache::assert_usage_reuse(&after, 1);
+    cache::assert_usage_reuse(&after, 2);
     assert_eq!(w.of(Side::Second, "fresh").len(), 1);
     w.finish(&[old, fresh]).await;
 }
