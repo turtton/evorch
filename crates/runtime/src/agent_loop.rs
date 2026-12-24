@@ -635,7 +635,11 @@ pub(crate) async fn run_agent(
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
     let restored_turn_observed = matches!(&restored, Some(state) if state.idle_turn_observed);
-    let sdk_finished = restored.as_ref().and_then(|state| state.sdk_finished);
+    // Not a closure: the lint baseline keys the sites of this function by the order of its closures.
+    let sdk_finished = match &restored {
+        Some(state) => state.sdk_finished,
+        None => None,
+    };
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     let restored_host_inputs = restored

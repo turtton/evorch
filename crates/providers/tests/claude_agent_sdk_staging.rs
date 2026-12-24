@@ -429,9 +429,16 @@ async fn the_end_of_a_run_collects_its_staged_candidate_with_the_run() {
     drop(staged);
     wait_retired().await;
 
+    let left: Vec<_> = std::fs::read_dir(&run_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
     assert!(
-        !run_dir.exists(),
-        "the run's directory and the candidate's are gone"
+        left.iter().all(|name| name == "launch.json"),
+        "nothing of the run and the candidate stays but the run's launch record: {left:?}"
     );
     assert!(
         members.iter().all(|pid| !tree::alive(*pid)),
