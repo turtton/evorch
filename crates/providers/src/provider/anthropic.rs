@@ -11,7 +11,10 @@ mod transport;
 pub(super) mod web_search;
 use transport::PreparedRequest;
 
-use super::claude::{ClaudeReasoningControls, ClaudeWireProfile};
+use super::claude::{
+    ApiKeyInput, ApiKeyResolution, CapabilityMap, ClaudeReasoningControls, fetch_failure,
+    models_api_error, resolve_api_key,
+};
 use crate::auth::ProviderAuth;
 use crate::client::{ModelDisplayName, ProviderClient};
 use crate::error::ProviderError;
@@ -21,6 +24,7 @@ use crate::http::stream::{
 use crate::http::{UsageEmitter, build_http_client_without_redirects};
 use crate::message::{ChatRequest, ChatResponse, Message, ProviderCapabilities};
 use crate::observe::AttemptObserver;
+use crate::reasoning_pin::{ReasoningPin, ReasoningPinCell};
 use crate::sse::SseFrame;
 use crate::stream::DeltaStream;
 use crate::wire::anthropic::{
@@ -63,19 +67,10 @@ pub struct AnthropicClient {
     timeout: Duration,
     event_bus: Option<Arc<EventBus>>,
     profile: Option<String>,
-}
-
-const DEFAULT_TEMPERATURE_ONLY: &str =
-    "Claude thinking and this model require the default temperature";
-
-/// Thinking needs the default temperature, and so does a model whose thinking is always on even
-/// when no effort is selected. The one judgement shared by the send and
-/// [`ProviderClient::generation_refusal`]; it logs nothing.
-fn requires_default_temperature(model: &str, max_tokens: u64, effort: Option<&str>) -> bool {
-    ClaudeWireProfile
-        .reasoning(model, max_tokens, effort)
-        .is_ok_and(|controls| controls.is_enabled())
-        || ClaudeWireProfile.always_thinks(model)
+    /// What the Models API says each model supports, kept for the life of the composition.
+    /// Set by the first successful listing (the composition's verification, or a request that
+    /// needs it); a failed fetch is never kept. Clones of the client share it.
+    capabilities: Arc<tokio::sync::OnceCell<Arc<CapabilityMap>>>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +90,12 @@ impl MessagesRequest {
     }
 }
 
+/// A request decided for sending, with the pin to record once it is sent.
+struct Prepared {
+    request: MessagesRequest,
+    pin: Option<(ReasoningPinCell, ReasoningPin)>,
+}
+
 impl AnthropicClient {
     /// 設定から Anthropic クライアントを構築する。
     ///
@@ -107,6 +108,7 @@ impl AnthropicClient {
             timeout: config.timeout,
             event_bus: config.event_bus,
             profile: None,
+            capabilities: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -116,40 +118,115 @@ impl AnthropicClient {
         self
     }
 
-    fn wire_request(
+    /// The request as it is sent, and what the run's pin records once it is sent.
+    async fn wire_request(
         &self,
+        auth: &ProviderAuth,
         request: &ChatRequest,
         stream: bool,
-    ) -> Result<MessagesRequest, ProviderError> {
+    ) -> Result<Prepared, ProviderError> {
         let mut wire = to_wire_request(request, stream);
-        let reasoning = self.reasoning_controls(
-            &request.model,
-            wire.max_tokens,
-            request.reasoning_effort.as_deref(),
-        );
-        if requires_default_temperature(
-            &request.model,
-            wire.max_tokens,
-            request.reasoning_effort.as_deref(),
-        ) {
-            if wire.temperature.is_some_and(|value| value != 1.0) {
-                return Err(ProviderError::Request(DEFAULT_TEMPERATURE_ONLY.into()));
-            }
+        let cell = request
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.reasoning_pin.clone());
+        let resolved = self
+            .resolution(
+                auth,
+                &request.model,
+                wire.max_tokens,
+                request.reasoning_effort.as_deref(),
+                wire.temperature,
+                cell.as_ref(),
+            )
+            .await?;
+        if resolved.default_temperature {
             wire.temperature = None;
         }
         discard_unbound_thinking(&mut wire);
-        Ok(MessagesRequest { wire, reasoning })
+        let reasoning = Some(resolved.controls)
+            .filter(|controls| *controls != ClaudeReasoningControls::default());
+        Ok(Prepared {
+            request: MessagesRequest { wire, reasoning },
+            pin: cell.zip(resolved.pin),
+        })
     }
 
-    /// Requests carry controls only for a supported explicit effort.
-    fn reasoning_controls(
+    /// The listing's capabilities, fetched once: a failure is returned and kept by nobody.
+    async fn capability_map(
+        &self,
+        auth: &ProviderAuth,
+    ) -> Result<Arc<CapabilityMap>, ProviderError> {
+        self.capabilities
+            .get_or_try_init(|| async {
+                let (_, capabilities) = self.fetch_models(auth).await.map_err(models_api_error)?;
+                Ok(Arc::new(capabilities))
+            })
+            .await
+            .cloned()
+    }
+
+    /// What a request carries, fetching the capabilities only when its effort or temperature
+    /// needs them. A refusal is a [`ProviderError::Request`] with the reason.
+    async fn resolution(
+        &self,
+        auth: &ProviderAuth,
+        model: &str,
+        max_tokens: u64,
+        effort: Option<&str>,
+        temperature: Option<f64>,
+        cell: Option<&ReasoningPinCell>,
+    ) -> Result<ApiKeyResolution, ProviderError> {
+        let capabilities = if effort.is_some() || temperature.is_some() {
+            Some(self.capability_map(auth).await)
+        } else {
+            None
+        };
+        self.decide(
+            model,
+            max_tokens,
+            effort,
+            temperature,
+            cell,
+            capabilities.as_ref(),
+        )
+        .map_err(ProviderError::Request)
+    }
+
+    /// The one judgement the send and [`ProviderClient::generation_refusal`] share: it reads the
+    /// pin and the capabilities already fetched, does no I/O, and logs nothing. A refusal that
+    /// comes from a saved record that cannot be read blocks the key in the run's pin, so that it
+    /// stays refused also after a restart.
+    fn decide(
         &self,
         model: &str,
         max_tokens: u64,
         effort: Option<&str>,
-    ) -> Option<ClaudeReasoningControls> {
-        Some(ClaudeWireProfile.api_key_reasoning(model, max_tokens, effort))
-            .filter(|controls| *controls != ClaudeReasoningControls::default())
+        temperature: Option<f64>,
+        cell: Option<&ReasoningPinCell>,
+        capabilities: Option<&Result<Arc<CapabilityMap>, ProviderError>>,
+    ) -> Result<ApiKeyResolution, String> {
+        let pin = cell.map(ReasoningPinCell::state).unwrap_or_default();
+        let capabilities = match capabilities {
+            Some(Ok(map)) => map.lookup(model),
+            Some(Err(error)) => Err(fetch_failure(error)),
+            None => Err("not looked up".to_owned()),
+        };
+        resolve_api_key(&ApiKeyInput {
+            profile: self.profile.as_deref().unwrap_or_default(),
+            model,
+            max_tokens,
+            effort,
+            temperature,
+            capabilities,
+            pin: &pin,
+        })
+        .map_err(|refusal| {
+            if let (Some(key), Some(cell)) = (refusal.block, cell) {
+                cell.block(key);
+            }
+            refusal.text
+        })
     }
 
     fn authenticated_request(
@@ -199,11 +276,23 @@ impl AnthropicClient {
         PROVIDER_LABEL
     }
 
+    /// The listing as the verification and the model pickers read it. Its failure is reduced to
+    /// its kind: nothing the upstream said reaches a refusal, a diagnostic or a log.
     async fn fetch_model_display_names(
         &self,
         auth: &ProviderAuth,
     ) -> Result<Vec<ModelDisplayName>, ProviderError> {
+        let (models, capabilities) = self.fetch_models(auth).await.map_err(models_api_error)?;
+        let _ = self.capabilities.set(Arc::new(capabilities));
+        Ok(models)
+    }
+
+    async fn fetch_models(
+        &self,
+        auth: &ProviderAuth,
+    ) -> Result<(Vec<ModelDisplayName>, CapabilityMap), ProviderError> {
         let mut models = Vec::new();
+        let mut capabilities = CapabilityMap::default();
         let mut after_id: Option<String> = None;
         let mut seen_pages = std::collections::HashSet::new();
         loop {
@@ -236,6 +325,7 @@ impl AnthropicClient {
                     .ok_or_else(|| ProviderError::InvalidJson {
                         detail: "Anthropic model id missing".into(),
                     })?;
+                capabilities.insert(id, claude_model_alias(id), entry);
                 models.push(ModelDisplayName {
                     id: id.to_owned(),
                     display_name: entry["display_name"]
@@ -269,7 +359,7 @@ impl AnthropicClient {
         }
         models.sort_by(|left, right| left.id.cmp(&right.id));
         models.dedup_by(|left, right| left.id == right.id);
-        Ok(models)
+        Ok((models, capabilities))
     }
 }
 
@@ -311,13 +401,26 @@ impl ProviderClient for AnthropicClient {
         let max_tokens = request
             .max_tokens
             .unwrap_or(crate::wire::anthropic::DEFAULT_MAX_TOKENS);
-        (request.temperature.is_some_and(|value| value != 1.0)
-            && requires_default_temperature(
-                &request.model,
-                max_tokens,
-                request.reasoning_effort.as_deref(),
-            ))
-        .then(|| DEFAULT_TEMPERATURE_ONLY.to_owned())
+        let effort = request.reasoning_effort.as_deref();
+        // Judged from what is already known: a model whose capabilities are not fetched yet is
+        // judged by the send, which fetches them.
+        let capabilities = self.capabilities.get().map(|map| Ok(Arc::clone(map)));
+        if (effort.is_some() || request.temperature.is_some()) && capabilities.is_none() {
+            return None;
+        }
+        let cell = request
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.reasoning_pin.as_ref());
+        self.decide(
+            &request.model,
+            max_tokens,
+            effort,
+            request.temperature,
+            cell,
+            capabilities.as_ref(),
+        )
+        .err()
     }
 
     async fn send(
@@ -326,7 +429,10 @@ impl ProviderClient for AnthropicClient {
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
         crate::message::video::check_unsupported(request)?;
-        let wire_request = self.wire_request(request, false)?;
+        let Prepared {
+            request: wire_request,
+            pin,
+        } = self.wire_request(auth, request, false).await?;
         let response_prefix = prefix_hash(&wire_request.wire, wire_request.wire.messages.len());
         let mut observer = AttemptObserver::new(
             self.event_bus.clone(),
@@ -341,6 +447,10 @@ impl ProviderClient for AnthropicClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let http_request = self.authenticated_request(auth, &wire_request, Some(self.timeout))?;
+        // Recorded just before the request leaves, so a run that sent nothing pinned nothing.
+        if let Some((cell, pin)) = pin {
+            cell.set(pin);
+        }
         observer.emit_started();
         let response = http_request.execute().await.inspect_err(|error| {
             observer.emit_failed(error);
@@ -370,7 +480,10 @@ impl ProviderClient for AnthropicClient {
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
         crate::message::video::check_unsupported(request)?;
-        let wire_request = self.wire_request(request, true)?;
+        let Prepared {
+            request: wire_request,
+            pin,
+        } = self.wire_request(auth, request, true).await?;
         let response_prefix = prefix_hash(&wire_request.wire, wire_request.wire.messages.len());
         let mut observer = AttemptObserver::new(
             self.event_bus.clone(),
@@ -385,6 +498,10 @@ impl ProviderClient for AnthropicClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let http_request = self.authenticated_request(auth, &wire_request, None)?;
+        // Recorded just before the request leaves, so a run that sent nothing pinned nothing.
+        if let Some((cell, pin)) = pin {
+            cell.set(pin);
+        }
         observer.emit_started();
         let response = http_request.execute().await.inspect_err(|error| {
             observer.emit_failed(error);

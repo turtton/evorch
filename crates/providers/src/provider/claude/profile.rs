@@ -1,12 +1,18 @@
-//! Claude reasoning profile shared by the API-key client and the Agent SDK: model-validated
-//! reasoning controls and effort levels.
+//! The wire form of Claude reasoning controls, and the interim model table of effort levels the
+//! Claude Agent SDK still uses. The API-key backend does not read the table: it decides from the
+//! Models API (see `capabilities.rs` and `api_key.rs`).
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
+#[cfg(test)]
 use crate::ProviderError;
+#[cfg(test)]
+use serde_json::json;
 
-/// Updating this pinned profile is a release decision, never a mid-run mutation.
+/// Updating this pinned profile is a release decision, never a mid-run mutation. Only the table
+/// tests of the interim effort table use it: the API-key backend decides from the Models API.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ClaudeWireProfile;
 
@@ -20,6 +26,7 @@ pub(crate) struct ClaudeReasoningControls {
     pub context_management: Option<Value>,
 }
 
+#[cfg(test)]
 impl ClaudeReasoningControls {
     pub fn is_enabled(&self) -> bool {
         self.thinking
@@ -29,42 +36,8 @@ impl ClaudeReasoningControls {
     }
 }
 
+#[cfg(test)]
 impl ClaudeWireProfile {
-    /// Whether the model thinks on every request, so only the default temperature is valid
-    /// whatever effort is (or is not) selected.
-    pub fn always_thinks(&self, model: &str) -> bool {
-        model_mode(model).is_some_and(ModelMode::requires_thinking)
-    }
-
-    /// Reasoning controls for the plain Anthropic API (`x-api-key`) transport.
-    ///
-    /// It maps `effort` exactly like [`Self::reasoning`] (`thinking` and
-    /// `output_config.effort`) but never fails a request: an unspecified effort, a model
-    /// that is unknown or does not support the effort, or a `max_tokens` too small for
-    /// extended thinking all yield no controls, so nothing is sent and the model's own
-    /// defaults apply. `context_management` is omitted because it is a Claude Code beta
-    /// that needs its own `anthropic-beta` header, which this transport does not send.
-    pub fn api_key_reasoning(
-        &self,
-        model: &str,
-        max_tokens: u64,
-        effort: Option<&str>,
-    ) -> ClaudeReasoningControls {
-        let Some(effort) = effort else {
-            return ClaudeReasoningControls::default();
-        };
-        match self.reasoning(model, max_tokens, Some(effort)) {
-            Ok(controls) => ClaudeReasoningControls {
-                context_management: None,
-                ..controls
-            },
-            Err(error) => {
-                tracing::warn!(model, effort, %error, "reasoning effort is not sent to the Anthropic API");
-                ClaudeReasoningControls::default()
-            }
-        }
-    }
-
     /// `None` preserves an unspecified configuration; `Some("none")` disables thinking.
     /// Effort/budget changes are explicit cache boundaries and must stay stable per run.
     pub fn reasoning(
@@ -149,6 +122,7 @@ impl ModelMode {
         }
     }
 
+    #[cfg(test)]
     fn is_adaptive(self) -> bool {
         matches!(
             self,
@@ -159,6 +133,7 @@ impl ModelMode {
         )
     }
 
+    #[cfg(test)]
     fn requires_thinking(self) -> bool {
         matches!(self, Self::AdaptiveRequired | Self::AdaptiveRequiredXhigh)
     }
