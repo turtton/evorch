@@ -285,7 +285,7 @@ fn build_agent_sdk(
     }
     let _ = (setup, event_bus);
     Err(RoutingError::InvalidProfile {
-        reason: "the agent-sdk backend needs Linux".into(),
+        reason: "the agent-sdk backend needs Linux or macOS on Apple silicon".into(),
     })
 }
 

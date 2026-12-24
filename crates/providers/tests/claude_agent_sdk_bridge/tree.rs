@@ -64,10 +64,13 @@ fn all() -> BTreeMap<u32, Proc> {
 /// Every process `ps` lists, with its parent, state, resident size and command name.
 #[cfg(target_os = "macos")]
 fn listed() -> Vec<(Proc, String)> {
-    let output = std::process::Command::new("/bin/ps")
+    let child = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,stat=,rss=,comm="])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("ps runs");
+    let observer = child.id();
+    let output = child.wait_with_output().expect("ps runs");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
@@ -78,6 +81,10 @@ fn listed() -> Vec<(Proc, String)> {
             let rss_kib = fields.next()?.parse().ok()?;
             let command = fields.collect::<Vec<_>>().join(" ");
             let comm = command.rsplit('/').next().unwrap_or_default().to_owned();
+            // The `ps` of this observation lists itself; it is not a process under test.
+            if pid == observer {
+                return None;
+            }
             Some((
                 Proc {
                     pid,

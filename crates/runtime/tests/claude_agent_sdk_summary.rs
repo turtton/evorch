@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! 1B-b2 S2-A: a manual compaction of a run served by the resident Claude Agent SDK backend
 //! replaces the run's history once with a host checkpoint and its session with a new one. The
 //! real routing factory, runtime and agent loop run against the pinned bundle in the product
@@ -1895,6 +1895,78 @@ async fn a_request_moved_to_a_provider_that_is_not_the_sdk_closes_the_boundary_r
         .stop(moved.run, runtime::StopScope::SelfOnly)
         .unwrap();
     until_phase(&mut moved.events, moved.run, AgentRunPhase::Stopped).await;
+}
+
+// Given: a chat on the worker chain (the SDK member, then a member that is not the SDK backend)
+//        with a tool call in its history, whose manual compaction committed its checkpoint and
+//        whose first request on the new session (B) was answered and saved
+// When: the user switches the run to the other member and sends the next input
+// Then: the host's snapshot acknowledged B (the record awaits nothing), so the boundary record is
+//       not refused as unknown: the other member answers the input and the run waits again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_answer_to_b_lets_the_run_switch_to_a_provider_that_is_not_the_sdk() {
+    let other = another_member();
+    let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other, None))
+        .await
+        .with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-switch-after-b");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let copy = rig.copy_of(run).unwrap();
+    let sent_before = rig.mock.requests().len();
+    rig.runtime.compact(run).unwrap();
+    turn(&rig, &mut events, run, "third question").await;
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent_before + 1,
+        "B was sent once"
+    );
+    assert!(
+        binding_of(&copy).get("awaiting").is_none(),
+        "the host's snapshot acknowledged B"
+    );
+
+    rig.runtime
+        .set_model_preference(
+            run,
+            Some(runtime::ModelPreference {
+                profile: "other".into(),
+                model: Some(OTHER_MODEL.into()),
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }),
+        )
+        .unwrap();
+    turn(&rig, &mut events, run, "after the switch").await;
+
+    let elsewhere: Vec<_> = other
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .collect();
+    assert_eq!(elsewhere.len(), 1, "the other member answered the input");
+    let last = elsewhere[0].body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(last["role"], "user", "{last}");
+    assert!(last.to_string().contains("after the switch"), "{last}");
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent_before + 1,
+        "nothing more reached the SDK"
+    );
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
 }
 
 // Given: the same, with a working note the run wrote (the checkpoint carries it) and the other
