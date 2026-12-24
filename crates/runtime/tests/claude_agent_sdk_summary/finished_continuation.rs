@@ -196,7 +196,7 @@ fn goal_config() -> runtime::RunConfig {
 /// run, so that dir is the only one. `whole_dir` removes the dir itself (a root that has no SDK
 /// run dir at all, as the roots of an earlier build), else just the record in it.
 fn lose_the_old_sessions_records(rig: &Rig, run: RunId, whole_dir: bool) {
-    let [dir] = rig.copy_dirs().try_into().expect("one run dir");
+    let [dir] = rig.run_dirs().try_into().expect("one run dir");
     let launch = dir.join("launch.json");
     assert!(
         launch.is_file(),
@@ -322,7 +322,7 @@ async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_
         "the run's first SDK answer is pinned: {pins}"
     );
     lose_the_old_sessions_records(&rig, run, true);
-    assert!(rig.copy_dirs().is_empty(), "no SDK run dir is left");
+    assert!(rig.run_dirs().is_empty(), "no SDK run dir is left");
     let mut events = rig.bus.subscribe();
     let before = rig.mock.requests().len();
     let checkpoints = stored_checkpoints(&rig, run).len();

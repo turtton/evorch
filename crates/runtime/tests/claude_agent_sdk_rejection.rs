@@ -375,15 +375,21 @@ fn continue_run_on(
     )
 }
 
-/// The reason a stopped chat's session, which ended with the run (#1761), is refused for.
-fn finished_refusal(outcome: Result<RunId, runtime::RuntimeError>) -> String {
-    match outcome {
-        Err(runtime::RuntimeError::RunRestoreFailed {
-            reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
-            ..
-        }) if reason.contains("has finished") => reason,
-        other => panic!("expected the refusal of a finished SDK run, got {other:?}"),
-    }
+/// The user's message continues a finished SDK root in place: one host summary starts its new
+/// session. Returns the host's text of that one request.
+async fn continued_by_a_summary(rig: &Rig, run: RunId) -> String {
+    let before = rig.mock.requests().len();
+    let mut events = rig.bus.subscribe();
+    continue_run(rig, run, "again")
+        .expect("a finished SDK root is continued by its user's message");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        before + 1,
+        "one request starts the new session"
+    );
+    serde_json::to_string(&requests[before].body["messages"]).unwrap()
 }
 
 /// Whether `outcome` is the refusal of a thread that stopped while a rejection was continued.
@@ -650,8 +656,8 @@ async fn a_stop_between_two_waves_of_the_answer_to_the_release_leaves_the_pair_u
 // Given: the answer to the release is text and the checkpoint save that ends its round fails
 // When: the run ends in an error
 // Then: the terminal save commits the answer, the pair is no longer the end of the history, and a
-// new input is judged as it is for a stopped chat that never had a rejection: both are refused
-// for the ended SDK session (#1761), not for the rejection.
+// new input is judged as it is for a stopped chat that never had a rejection: both are continued
+// in place by one host summary of the ended SDK session, not refused for the rejection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committed_answer_to_the_release_ends_the_window_even_when_its_round_save_fails() {
     let rig = Rig::start().await.with_storage();
@@ -664,8 +670,12 @@ async fn a_committed_answer_to_the_release_ends_the_window_even_when_its_round_s
         .unwrap();
     until_phase(&mut events, plain, AgentRunPhase::Stopped).await;
     rig.settle().await;
-    let control =
-        finished_refusal(continue_run(&rig, plain, "again")).replace(&plain.to_string(), "RUN");
+    let control = continued_by_a_summary(&rig, plain).await;
+    let mut after_control = rig.bus.subscribe();
+    rig.runtime
+        .stop(plain, runtime::StopScope::SelfOnly)
+        .unwrap();
+    until_phase(&mut after_control, plain, AgentRunPhase::Stopped).await;
     let requests = rig.mock.requests().len();
 
     let run = rig.chat("sdk-rejection-6b", "first question");
@@ -684,9 +694,11 @@ async fn a_committed_answer_to_the_release_ends_the_window_even_when_its_round_s
             .is_some_and(|message| message["role"] == "assistant"),
         "the answer is the end of the history: {history:?}"
     );
-    let reason =
-        finished_refusal(continue_run(&rig, run, "again")).replace(&run.to_string(), "RUN");
-    assert_eq!(reason, control, "continued as a chat that had no rejection");
+    let continued = continued_by_a_summary(&rig, run).await;
+    for text in [&control, &continued] {
+        assert!(text.contains("[COMPACTION CHECKPOINT "), "{text}");
+        assert!(text.contains("again"), "{text}");
+    }
 }
 
 // Given: a chat whose first turn makes the model call a tool the session does not have

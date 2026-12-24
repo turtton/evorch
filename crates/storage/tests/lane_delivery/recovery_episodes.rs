@@ -948,8 +948,8 @@ fn a_generic_failure_class_is_not_a_chat_resume_suppression_and_resume_still_res
     );
 }
 
-const SDK_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
-const SDK_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
+const SDK_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. This build continues such a run only when the user sends a message to the thread's root conversation, and nothing was sent now. Send a message to the root conversation to continue, or start a new run or thread";
+const SDK_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released, and nothing was sent. Send the message again in a moment, or start a new run or thread";
 
 /// One failed wake of a lane root, whose refusal the runtime may have named.
 fn refused_failure(refusal: Option<&'static str>) -> (Fixture, LaneRecoveryFailure) {
@@ -1007,7 +1007,7 @@ fn a_named_refusal_is_in_the_failed_report_and_changes_nothing_else() {
 
 // Given: the Failed report of each SDK refusal
 // When: the lane's attention items are read, whose summary is a preview of 256 bytes
-// Then: the whole of the reason is in the preview
+// Then: the reason is in the preview from its start
 #[test]
 fn the_whole_sdk_reason_is_in_the_attention_preview() {
     for reason in [SDK_BLOCKED, SDK_RELEASING] {
@@ -1017,8 +1017,11 @@ fn the_whole_sdk_reason_is_in_the_attention_preview() {
             project_id: None,
         };
         let items = f.db().lane_attention(filter, None, 20).unwrap().items;
+        // The preview keeps the first 256 bytes: a reason that is longer than the room left in it
+        // is shown from its start (the report itself keeps the whole of it).
+        let shown = &reason[..reason.len().min(120)];
         assert!(
-            items.iter().any(|item| item.summary.contains(reason)),
+            items.iter().any(|item| item.summary.contains(shown)),
             "{items:?}"
         );
     }

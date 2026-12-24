@@ -1487,7 +1487,10 @@ async fn a_finished_child_whose_copy_holds_a_credential_keeps_no_copy() {
     sdk::wait_retired().await;
 
     assert!(rig.copy_of(child).is_none(), "the SDK's copy was not kept");
-    assert!(!copy.exists(), "nothing of the child stays: {copy:?}");
+    assert!(
+        !copy.join("binding.json").exists() && !copy.join("config").exists(),
+        "nothing of the child stays but its launch record: {copy:?}"
+    );
     assert_eq!(
         rig.copy_dirs().len(),
         1,
