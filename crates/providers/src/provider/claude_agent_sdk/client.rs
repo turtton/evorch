@@ -472,11 +472,23 @@ impl ClaudeAgentSdkClient {
             .collect();
         let launchable = preflight(&step)?;
         let (guard, place) = launch.unzip();
-        let (reservation, taken) = match &guard {
-            Some(guard) => hub::take_prepared(guard).await,
-            None => hub::take(&step.run_id).await,
-        }
-        .map_err(unavailable)?;
+        // A restart summary is a recovery: it goes through the gate, which refuses a run that is
+        // not recovered now and lets one recovery of the run be under way at a time. Its mark is
+        // kept by the candidate that is returned.
+        let (recovery, reservation, taken) = if facts.restart.is_some() {
+            let (recovery, reservation, taken) =
+                hub::take_for_recovery(&step.run_id, guard.as_ref())
+                    .await
+                    .map_err(|refusal| gate_error(&step, refusal))?;
+            (Some(recovery), reservation, taken)
+        } else {
+            let (reservation, taken) = match &guard {
+                Some(guard) => hub::take_prepared(guard).await,
+                None => hub::take(&step.run_id).await,
+            }
+            .map_err(unavailable)?;
+            (None, reservation, taken)
+        };
         drop(guard);
         *step
             .place
@@ -497,7 +509,11 @@ impl ClaudeAgentSdkClient {
             evidence: facts.evidence,
             provenance: facts.provenance,
         };
-        stage(&step, launchable, reservation, taken, Some(summary), proc).await
+        let candidate = stage(&step, launchable, reservation, taken, Some(summary), proc).await?;
+        Ok(match recovery {
+            Some(recovery) => candidate.with_recovery(recovery),
+            None => candidate,
+        })
     }
 }
 
@@ -559,8 +575,11 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             .filter(|message| message.role != Role::System)
             .collect();
         // The run's slot is held while its record is read, so that no request of the run changes
-        // it meanwhile; a live session is no restart's record and is left alone.
-        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
+        // it meanwhile (and no other recovery of the run starts, see the gate); a live session is
+        // no restart's record and is left alone. The recovery mark is let go of last.
+        let (_recovery, reservation, taken) = hub::take_for_recovery(&step.run_id, None)
+            .await
+            .map_err(|refusal| gate_error(&step, refusal))?;
         if let Taken::Session(session) = taken {
             reservation.put(session);
             return Ok(None);
@@ -2881,6 +2900,25 @@ struct Summary<'a> {
     evidence: Option<&'a str>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
+}
+
+/// A run that the gate at the entry of a recovery does not let in is refused by name: logged, shown
+/// as a diagnostic, and returned as the error of this entry. Nothing was started or sent.
+fn gate_error(step: &Step, refusal: hub::GateRefusal) -> ProviderError {
+    let detail = refusal.message(&step.run_id);
+    tracing::warn!(run = %step.run_id, reason = refusal.word(), "a Claude Agent SDK recovery was refused at its entry");
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+            detail: detail.clone(),
+            run_id: Some(step.run_id.clone()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
+    unavailable(detail)
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
