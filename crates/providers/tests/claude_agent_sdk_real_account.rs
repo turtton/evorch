@@ -18,6 +18,7 @@ use std::{
 
 use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
+    ToolSpec,
     provider::claude_agent_sdk::{
         AccountId, BridgeBundle, ClaudeAgentSdkClient, HostProc, ManagedProfile, ProcSource,
         SdkLaunch, SdkSettings, SignInAttempt, SignInConfig, install_host_services, managed_root,
@@ -170,7 +171,13 @@ fn turn(model: &str) -> ChatRequest {
             text(Role::System, "Answer with the single word OK."),
             text(Role::User, "OK?"),
         ],
-        tools: Vec::new(),
+        tools: vec![ToolSpec {
+            name: "read".into(),
+            description: "Reads a file. Not needed for this answer.".into(),
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            input_schema: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+        }],
         temperature: None,
         max_tokens: Some(16),
         reasoning_effort: None,
