@@ -630,7 +630,86 @@ async fn an_unreadable_record_refuses_an_explicit_effort_and_blocks_its_key() {
         .await
         .unwrap();
     assert_eq!(models::received(&server, "POST").await.len(), 1);
-    assert!(matches!(cell.state(), PinState::Blocked(_)));
+    // Clearing the effort is a new key: the blocked key and the record behind it are gone, and
+    // the same effort selected again is derived afresh.
+    let PinState::Pinned(cleared) = cell.state() else {
+        panic!("clearing the effort records a new key: {:?}", cell.state());
+    };
+    assert_eq!(cleared.effort, None);
+    api.send(
+        &auth,
+        &agent_request("claude-sonnet-4-6", Some("high"), &cell),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        models::posted(&server).await[1]["output_config"],
+        json!({"effort": "high"})
+    );
+}
+
+// Given: a run pinned to enabled thinking with effort high (budget 16384)
+// When: the effort is cleared and sent, and high is selected again - with less room, or after a
+//       reload that describes the model as adaptive
+// Then: the clearing is recorded as a new key, so the old pin never returns: high is derived afresh
+//       from the room it has now, or from the model as it is described now
+#[tokio::test]
+async fn clearing_the_effort_then_selecting_it_again_derives_afresh() {
+    let auth = ProviderAuth::new("sk-ant-test");
+    let enabled = server_with(&[models::manual_effort("claude-opus-4-5")]).await;
+    let before = client(&enabled);
+    let cell = ReasoningPinCell::default();
+    let mut high = agent_request("claude-opus-4-5", Some("high"), &cell);
+    high.max_tokens = Some(32_768);
+    before.send(&auth, &high).await.unwrap();
+    let pinned = cell.state();
+    assert!(matches!(&pinned, PinState::Pinned(pin) if pin.effort.as_deref() == Some("high")));
+
+    // The composition is replaced and verifies its listing: the model is adaptive now, and the
+    // pinned enabled budget is refused as no longer supported.
+    let adaptive = server_with(&[models::adaptive_xhigh("claude-opus-4-5")]).await;
+    let after = client(&adaptive);
+    after.list_models(&auth).await.unwrap();
+    assert!(refusal(after.send(&auth, &high).await.map(|_| ())).contains("is no longer supported"));
+    assert_eq!(cell.state(), pinned);
+
+    // Clearing the effort is sent without controls and records the new key.
+    let cleared = agent_request("claude-opus-4-5", None, &cell);
+    after.send(&auth, &cleared).await.unwrap();
+    let posts = models::posted(&adaptive).await;
+    assert!(posts[0].get("thinking").is_none(), "{}", posts[0]);
+    assert!(matches!(&cell.state(), PinState::Pinned(pin) if pin.effort.is_none()));
+
+    // Selecting high again is a new derivation: adaptive, not the old enabled budget.
+    after.send(&auth, &high).await.unwrap();
+    let posts = models::posted(&adaptive).await;
+    assert_eq!(
+        posts[1]["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert_eq!(posts[1]["output_config"], json!({"effort": "high"}));
+
+    // Without a reload the pin does not come back either: the budget follows the room of the
+    // request that selects high again, which the old pin (16384) could not fit.
+    let cell = ReasoningPinCell::default();
+    let still = client(&enabled);
+    let mut roomy = agent_request("claude-opus-4-5", Some("high"), &cell);
+    roomy.max_tokens = Some(32_768);
+    still.send(&auth, &roomy).await.unwrap();
+    assert!(matches!(&cell.state(), PinState::Pinned(pin)
+        if pin.thinking.as_ref().is_some_and(|t| t["budget_tokens"] == 16384)));
+    still
+        .send(&auth, &agent_request("claude-opus-4-5", None, &cell))
+        .await
+        .unwrap();
+    let mut tight = agent_request("claude-opus-4-5", Some("high"), &cell);
+    tight.max_tokens = Some(8192);
+    still.send(&auth, &tight).await.unwrap();
+    let posts = models::posted(&enabled).await;
+    assert_eq!(
+        posts.last().unwrap()["thinking"],
+        json!({"type": "enabled", "budget_tokens": 8191})
+    );
 }
 
 // Given: a hosted web search on the API-key backend / When: its effort is unsupported or the

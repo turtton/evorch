@@ -180,7 +180,10 @@ impl AnthropicClient {
         let capabilities = if effort.is_some() || temperature.is_some() {
             Some(self.capability_map(auth).await)
         } else {
-            None
+            // Nothing is fetched for a request that asks for nothing, but a snapshot that is
+            // already there is used: clearing the effort is then recorded in the run's pin as
+            // a new key, so that selecting the old effort again is derived afresh.
+            self.capabilities.get().map(|map| Ok(Arc::clone(map)))
         };
         self.decide(
             model,

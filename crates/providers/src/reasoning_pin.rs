@@ -45,12 +45,31 @@ impl ReasoningPin {
         }
     }
 
+    /// Whether `thinking` is an enabled budget a derivation gives `level`: only `low`, `medium`
+    /// and `high` have one, and the budget is theirs (1024, 4096, 16384) cut to the room of a
+    /// request, which always leaves at least 1024.
+    fn is_derivable_budget(level: &str, thinking: &Value) -> bool {
+        let cap = match level {
+            "low" => 1024,
+            "medium" => 4096,
+            "high" => 16384,
+            _ => return false,
+        };
+        thinking["type"] == "enabled"
+            && thinking.as_object().is_some_and(|map| map.len() == 2)
+            && thinking["budget_tokens"]
+                .as_u64()
+                .is_some_and(|budget| (1024..=cap).contains(&budget))
+    }
+
     /// Whether the controls are what a derivation can produce for the effort.
     fn is_consistent(&self) -> bool {
         match self.effort.as_deref() {
             None => self.thinking.is_none() && self.output_config.is_none(),
             Some("none") => {
-                self.thinking == Some(json!({"type": "disabled"})) && self.output_config.is_none()
+                self.thinking == Some(json!({"type": "disabled"}))
+                    && self.output_config.is_none()
+                    && !self.default_temperature
             }
             Some(level) => {
                 EFFORTS.contains(&level)
@@ -58,10 +77,10 @@ impl ReasoningPin {
                     && match &self.thinking {
                         None => true,
                         Some(thinking) => {
-                            thinking == &json!({"type": "adaptive", "display": "summarized"})
-                                || (thinking["type"] == "enabled"
-                                    && thinking.as_object().is_some_and(|map| map.len() == 2)
-                                    && thinking["budget_tokens"].as_u64().is_some_and(|b| b > 0))
+                            self.default_temperature
+                                && (thinking
+                                    == &json!({"type": "adaptive", "display": "summarized"})
+                                    || Self::is_derivable_budget(level, thinking))
                         }
                     }
             }
@@ -269,7 +288,10 @@ mod tests {
         let enabled = |budget: Value| json!({"type": "enabled", "budget_tokens": budget});
         for good in [
             pin(None, None, None),
-            pin(Some("none"), Some(json!({"type": "disabled"})), None),
+            ReasoningPin {
+                default_temperature: false,
+                ..pin(Some("none"), Some(json!({"type": "disabled"})), None)
+            },
             pin(Some("max"), None, Some(json!({"effort": "max"}))),
             pin(
                 Some("low"),
@@ -299,8 +321,48 @@ mod tests {
                 Some(json!({"type": "adaptive"})),
                 Some(json!({"effort": "low"})),
             ),
+            // A budget outside the level's range, and a level that has no budget.
+            pin(
+                Some("low"),
+                Some(enabled(json!(16384))),
+                Some(json!({"effort": "low"})),
+            ),
+            pin(
+                Some("high"),
+                Some(enabled(json!(1))),
+                Some(json!({"effort": "high"})),
+            ),
+            pin(
+                Some("xhigh"),
+                Some(enabled(json!(4096))),
+                Some(json!({"effort": "xhigh"})),
+            ),
+            pin(
+                Some("max"),
+                Some(enabled(json!(4096))),
+                Some(json!({"effort": "max"})),
+            ),
+            // Thinking that is sent restricts the temperature; disabled thinking does not.
+            ReasoningPin {
+                default_temperature: false,
+                ..adaptive_high()
+            },
+            pin(Some("none"), Some(json!({"type": "disabled"})), None),
         ] {
             assert!(!bad.is_consistent(), "{bad:?}");
+        }
+        for good in [
+            pin(
+                Some("high"),
+                Some(enabled(json!(8191))),
+                Some(json!({"effort": "high"})),
+            ),
+            ReasoningPin {
+                default_temperature: false,
+                ..pin(Some("none"), Some(json!({"type": "disabled"})), None)
+            },
+        ] {
+            assert!(good.is_consistent(), "{good:?}");
         }
     }
 
