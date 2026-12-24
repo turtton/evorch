@@ -30,7 +30,7 @@ use providers::{
         script_launch_record_faults_for_tests, set_max_resident_sessions, stop_hold_for_tests,
         suspend_all_confirmed_for_tests, wait_retired,
     },
-    sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary},
+    sdk_boundary::{BoundaryFact, CopyFault, Finding, RestartFact, RestoredFact, SdkBoundary},
 };
 use sandbox::SpawnLedger;
 use serde_json::json;
@@ -1681,5 +1681,204 @@ async fn a_hold_keeps_the_records_through_the_end_of_a_live_session() {
     wait_retired().await;
     assert!(!dir.exists(), "the deletion removes everything");
     assert_eq!(current_refusal("s10-run"), None);
+    rig.settle().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A restart's summary of a copy that cannot be trusted (recovery PR D): the question and the stage
+// name the one finding for a lone planned or cold restart, only while the host holds exactly one
+// unsent user input after the position the record confirmed.
+// ---------------------------------------------------------------------------------------------
+
+/// One valid pixel, as a user's image block carries it.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// The run's transcript copy with the text of its first assistant message changed: the same IDs,
+/// lines and blocks, other content.
+fn alter_the_copy(restored: &Restored) {
+    fn transcript(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = transcript(&path) {
+                    return Some(found);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let path = transcript(&restored.run_dir.join("config").join("projects"))
+        .expect("the copy holds a transcript");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let (index, mut entry) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(index, line)| {
+            let entry = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            (entry["type"] == "assistant" && entry["message"]["content"][0]["type"] == "text")
+                .then_some((index, entry))
+        })
+        .expect("the copy holds an assistant text");
+    let altered = format!(
+        "{} (altered)",
+        entry["message"]["content"][0]["text"].as_str().unwrap()
+    );
+    entry["message"]["content"][0]["text"] = json!(altered);
+    lines[index] = serde_json::to_string(&entry).unwrap();
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+/// The run's inputs with the host history after the two confirmed messages changed to `after`.
+fn with_unsent(restored: &Restored, after: Vec<Message>) -> Restored {
+    let mut owned = clone_of(restored);
+    owned.before.truncate(2);
+    owned.before.extend(after);
+    owned
+}
+
+fn boundary_of(run: &str, facts: Vec<BoundaryFact>) -> SdkBoundary {
+    SdkBoundary::new("boundary-1", run, facts).unwrap()
+}
+
+/// E1 over the boundary the facts make: what the restart's question finds.
+async fn found_over(
+    client: &ClaudeAgentSdkClient,
+    restored: &Restored,
+    facts: Vec<BoundaryFact>,
+) -> Option<Finding> {
+    client
+        .restart_summary_finding(
+            &unchanged_after_checkpoint(&restored.run),
+            &restored.before,
+            &boundary_of(&restored.run, facts),
+        )
+        .await
+        .expect("the question is not refused")
+}
+
+fn cold_fact() -> BoundaryFact {
+    BoundaryFact::Cold(RestartFact {
+        old_build: Some("predecessor-build".into()),
+        new_build: Some("this-build".into()),
+        ..RestartFact::default()
+    })
+}
+
+fn planned_fact() -> BoundaryFact {
+    BoundaryFact::Planned(RestartFact {
+        old_build: Some("predecessor-build".into()),
+        new_build: Some("this-build".into()),
+        ..RestartFact::default()
+    })
+}
+
+// Given: restored runs whose copy of the transcript was altered, with the host history after the
+//        confirmed position holding no unsent input, one of text, one of text and an image, and
+//        two; and the restart facts of the question in each form
+// When: the question (`restart_summary_finding`) and the stage of a cold restart's summary ask
+// Then: for a lone planned or cold restart with one unsent input the question finds the altered
+//       content and the stage returns the one candidate; with none or two the question finds
+//       nothing and the stage is refused for the copy (no candidate, nothing sent, the record,
+//       launch record and names the same bytes); a restore, an unactivated restore, a restart
+//       with a seal and a request with no restart are not asked for it
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_copy_is_summarized_only_for_one_unsent_input_of_a_lone_restart() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["g12-one", "g12-image", "g12-none", "g12-two"]).await;
+    for run in &runs {
+        alter_the_copy(run);
+    }
+    let altered = Some(Finding::CopyDiverged(CopyFault::ContentAltered));
+    let with_image = Message {
+        role: Role::User,
+        content: vec![
+            ContentBlock::Text {
+                text: LATEST.into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: PNG.into(),
+            },
+        ],
+    };
+    let one = &runs[0];
+
+    // The facts of the question: only a lone planned or cold restart is asked for the copy.
+    assert_eq!(
+        found_over(&rig.client, one, vec![planned_fact()]).await,
+        altered
+    );
+    assert_eq!(
+        found_over(&rig.client, one, vec![cold_fact()]).await,
+        altered
+    );
+    let restored_fact = BoundaryFact::Restored(RestoredFact {
+        restart: RestartFact::default(),
+        evidence: "token".into(),
+    });
+    let unactivated = BoundaryFact::Unactivated {
+        restart: RestartFact::default(),
+        evidence: None,
+    };
+    let compaction = BoundaryFact::Compaction {
+        checkpoint: "ckpt-1".into(),
+    };
+    let seal = BoundaryFact::Seal {
+        calls: vec!["toolu_x".into()],
+    };
+    for (what, facts) in [
+        ("no restart", vec![compaction]),
+        ("a restore", vec![restored_fact]),
+        ("an unactivated restore", vec![unactivated]),
+        ("a cold restart with a seal", vec![cold_fact(), seal]),
+    ] {
+        assert_eq!(found_over(&rig.client, one, facts).await, None, "{what}");
+    }
+
+    // The unsent input after the confirmed position, in each form, through both entries.
+    let variants = [
+        (&runs[0], vec![message(Role::User, LATEST)], true),
+        (&runs[1], vec![with_image], true),
+        (&runs[2], Vec::new(), false),
+        (
+            &runs[3],
+            vec![message(Role::User, LATEST), message(Role::User, "one more")],
+            false,
+        ),
+    ];
+    for (run, after, summarized) in variants {
+        let owned = with_unsent(run, after);
+        let before = rig.snapshot(run);
+        assert_eq!(
+            found_over(&rig.client, &owned, vec![cold_fact()]).await,
+            summarized.then_some(Finding::CopyDiverged(CopyFault::ContentAltered)),
+            "{}",
+            run.run
+        );
+        let staged = stage_cold(&rig.client, &owned).await;
+        assert_not_refused(&staged);
+        if summarized {
+            assert!(staged.candidate.is_some(), "{:?}", staged.text);
+            drop(staged);
+            rig.settle().await;
+        } else {
+            let text = staged.text.expect("the stage is refused");
+            assert!(text.contains("cannot be resumed"), "{text}");
+            assert!(staged.candidate.is_none());
+            assert_eq!(
+                rig.snapshot(run),
+                before,
+                "{}: nothing sent, the records the same bytes",
+                run.run
+            );
+        }
+    }
+    for run in &runs {
+        release_run(&run.run);
+    }
     rig.settle().await;
 }

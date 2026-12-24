@@ -575,6 +575,13 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             .iter()
             .filter(|message| message.role != Role::System)
             .collect();
+        // Only the restart's own boundary (a lone planned or cold restart) may replace a record
+        // whose copy cannot be trusted; a restore, a seal, a batch or a request with no restart
+        // is judged by its own request as before.
+        let copy_entry = matches!(
+            boundary.facts(),
+            [BoundaryFact::Planned(_) | BoundaryFact::Cold(_)]
+        );
         // The run's slot is held while its record is read, so that no request of the run changes
         // it meanwhile (and no other recovery of the run starts, see the gate); a live session is
         // no restart's record and is left alone. The recovery mark is let go of last.
@@ -593,6 +600,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             restart,
             completed,
             unactivated,
+            copy_entry,
         )
     }
 
@@ -796,9 +804,9 @@ struct SummaryFacts<'a> {
     /// The calls of the tool batch a restarted run stopped after, finished on the host and never
     /// returned to the SDK session (U3), and the safe point it stopped at.
     completed: Option<(&'a [String], crate::sdk_boundary::StopPoint)>,
-    /// A restart with no seal and no batch: the run's record is judged for a missing copy or
-    /// another writer's version (the only things beside a sealed wait or a completed batch a
-    /// restart's summary replaces).
+    /// A restart with no seal and no batch: the run's record is judged for a missing copy,
+    /// another writer's version or a copy that cannot be trusted (the only things beside a sealed
+    /// wait or a completed batch a restart's summary replaces).
     restart_copy: bool,
     restart: Option<&'a crate::sdk_boundary::RestartFact>,
     /// The restored run had no restart activation and its saved session was started with another
@@ -3445,7 +3453,8 @@ enum Replaces<'a> {
     SealedWait(&'a [String]),
     /// The stopped session of a tool batch that finished on the host, with these calls.
     CompletedBatch(&'a [String]),
-    /// A restart's record whose transcript copy is missing or was written by another version.
+    /// A restart's record whose transcript copy is missing, cannot be trusted or was written by
+    /// another version.
     UnreadableCopy,
     /// The record of a run restored without an activation, whose session was started with
     /// another tool catalog than the request's and which differs in nothing else.
@@ -3505,6 +3514,7 @@ fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
         Finding::CopyMissing => "copy_missing".to_owned(),
         Finding::CompletedBatch => "completed_batch".to_owned(),
         Finding::CatalogChanged => "catalog_changed".to_owned(),
+        Finding::CopyDiverged(fault) => format!("copy_{}", fault.as_str()),
         Finding::VersionDifference(fields) => format!(
             "version_difference:{}",
             fields
@@ -3535,7 +3545,8 @@ type Verified = (
 /// With a sealed wait the record is instead the one judgement that says: the stopped session's
 /// calls are unanswered in the SDK, they are those of the wait, and the host holds every result
 /// of that batch in order. With an unreadable copy it is the judgement that says the copy is
-/// truly absent or was written by another SDK, Claude Code or Node, and nothing else differs.
+/// truly absent, was written by another SDK, Claude Code or Node, or cannot be trusted for one
+/// of the reasons [`restart_copy_finding`] names, and nothing else differs.
 /// Anything else the judgement found (another catalog, profile, account or setting, an altered
 /// or unreadable copy) is a refusal with it. A changed catalog alone is replaced only when the
 /// record names it as a well-formed digest, and only with a record to compare: a run with no
@@ -3600,19 +3611,8 @@ fn verify_record(
             &[]
         }
         (Replaces::UnreadableCopy, Err(refusal)) => {
-            let proven =
-                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
             finding = Some(
-                refusal
-                    .restart_finding(known)
-                    .or_else(|| {
-                        if proven {
-                            None
-                        } else {
-                            refusal.catalog_finding(known)
-                        }
-                    })
+                restart_copy_finding(&refusal, &binding, before, restart, catalog_digest, true)
                     .ok_or_else(|| refused(step, refusal))?,
             );
             &[]
@@ -3696,10 +3696,12 @@ fn verify_record(
 }
 
 /// What a restarted run's saved record is, for the host to decide before anything is staged:
-/// `Some` only for the findings a restart's summary replaces (the copy is truly missing, another
-/// SDK, Claude Code or Node wrote it, or, when the host names the calls of the tool batch it
-/// stopped after (`completed`), that batch never reached the session). Every other judgement,
+/// `Some` only for the findings a restart's summary replaces (the copy is truly missing or cannot
+/// be trusted, another SDK, Claude Code or Node wrote it, or, when the host names the calls of the
+/// tool batch it stopped after (`completed`), that batch never reached the session; `copy_entry`
+/// is whether the boundary is a lone planned or cold restart). Every other judgement,
 /// resumable or refused, is `None` and is delivered by the request itself as before.
+#[allow(clippy::too_many_arguments)]
 fn restart_finding(
     step: &Step,
     before: &[&crate::Message],
@@ -3708,6 +3710,7 @@ fn restart_finding(
     restart: Option<&crate::sdk_boundary::RestartFact>,
     completed: Option<&[String]>,
     unactivated: bool,
+    copy_entry: bool,
 ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -3732,23 +3735,72 @@ fn restart_finding(
         None,
         None,
     )?;
-    let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-    let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+    let known = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some()
+        || convert::is_catalog_digest(&binding.catalog_digest);
     Ok(judged.err().and_then(|refusal| {
         if unactivated {
             return refusal.catalog_finding(known);
         }
         match completed {
             Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, known),
-            None => refusal.restart_finding(known).or_else(|| {
-                if proven {
-                    None
-                } else {
-                    refusal.catalog_finding(known)
-                }
-            }),
+            None => restart_copy_finding(
+                &refusal,
+                &binding,
+                before,
+                restart,
+                catalog_digest,
+                copy_entry,
+            ),
         }
     }))
+}
+
+/// The finding a restart's summary replaces a refused record for, the one rule the restart's
+/// query ([`restart_finding`]) and the stage ([`verify_record`]) both apply: the copy is truly
+/// absent, another SDK, Claude Code or Node wrote it, or only the tool catalog differs (each as
+/// before), or, when `copy_entry` says this is a restart's own summary (a lone planned or cold
+/// restart for the query, the restart's copy for the stage), only the transcript copy cannot be
+/// trusted. That last finding also needs a record with nothing unfinished, a confirmed position
+/// of the form a copy is written from, and exactly one unsent user input after it.
+fn restart_copy_finding(
+    refusal: &store::Refusal,
+    binding: &store::Binding,
+    before: &[&crate::Message],
+    restart: Option<&crate::sdk_boundary::RestartFact>,
+    current_catalog: &str,
+    copy_entry: bool,
+) -> Option<crate::sdk_boundary::Finding> {
+    let proven = proven_catalogs(restart, &binding.catalog_digest, current_catalog).is_some();
+    let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+    refusal
+        .restart_finding(known)
+        .or_else(|| {
+            if proven {
+                None
+            } else {
+                refusal.catalog_finding(known)
+            }
+        })
+        .or_else(|| {
+            (copy_entry
+                && binding.holds_nothing_unfinished()
+                && binding.sdk_position_well_formed()
+                && one_unsent_input(before, binding.host.messages))
+            .then(|| refusal.copy_finding(convert::is_catalog_digest(&binding.catalog_digest)))
+            .flatten()
+        })
+}
+
+/// Whether the host history holds exactly one message after the `held` ones the record confirmed,
+/// and it is user input the conversion carries: a summary of one unsent input loses nothing,
+/// because the one input is the one the summary keeps. `held` is read from disk, so it is never
+/// added to or used as a bare index.
+fn one_unsent_input(before: &[&crate::Message], held: usize) -> bool {
+    if !matches!(before.get(held..), Some([message]) if message.role == Role::User) {
+        return false;
+    }
+    let shapes: Vec<String> = before[..held].iter().map(|m| convert::shape(m)).collect();
+    convert::plan(before, &shapes, &[]).is_ok()
 }
 
 /// The restart's consumed evidence, when it proves why the tool catalog differs: the record's
@@ -6026,6 +6078,366 @@ mod tests {
             Replaces::of(None, Some(calls.as_slice()), true, false),
             Replaces::CompletedBatch(_)
         ));
+    }
+
+    fn user_text(text: &str) -> crate::Message {
+        crate::Message {
+            role: crate::Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn assistant_text(text: &str) -> crate::Message {
+        crate::Message {
+            role: crate::Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    /// A record of one settled turn (two host messages) whose confirmed position and catalog have
+    /// the form a real one is saved with; `edit` changes the JSON before it is read.
+    fn copy_record(edit: impl FnOnce(&mut serde_json::Value)) -> store::Binding {
+        let digest = |part: &str| convert::digest(&[part]);
+        let mut value = json!({
+            "format": store::BINDING_FORMAT,
+            "run_id": "run-1",
+            "profile": "sdk",
+            "account": "acct",
+            "session_id": "s",
+            "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+            "model": "m",
+            "system_digest": "sys",
+            "catalog_digest": digest("catalog"),
+            "max_output_tokens": null,
+            "effort": null,
+            "host": {"messages": 2, "fingerprint": "f"},
+            "sdk": {
+                "assistant_messages": 1,
+                "last_assistant_id": "msg_1",
+                "fingerprint": digest("fingerprint"),
+                "entries": 2,
+                "last_blocks": 1,
+                "opaque": digest("opaque"),
+            },
+            "pending": [],
+            "turns": 1,
+            "holder": 0,
+        });
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn refusal_of(cause: store::Cause) -> store::Refusal {
+        store::Refusal {
+            reason: "reason".into(),
+            recovery: "recovery",
+            cause,
+        }
+    }
+
+    // Given: the refusals of a copy that cannot be trusted, alone and beside a differing tool
+    // catalog (proven by the restart, identifiable, or not identifiable), the other findings a
+    // restart replaces a record for, and a history with the unsent input of the request
+    // When: the restart's query and the stage ask for the finding through the one rule
+    // Then: the four copy findings come out with the strings they record, only for a restart's own
+    // summary and a record that holds nothing unfinished and a position of the form a copy is
+    // written from; the findings of before are unchanged
+    #[test]
+    fn the_query_and_the_stage_name_one_finding_for_an_untrusted_copy() {
+        use crate::sdk_boundary::{CopyFault, Finding, VersionField};
+        let history = [user_text("hi"), assistant_text("hello"), user_text("next")];
+        let before: Vec<&crate::Message> = history.iter().collect();
+        let record = copy_record(|_| {});
+        let current = convert::digest(&["current"]);
+        let proven = RestartFact {
+            old_build: Some("old".into()),
+            new_build: Some("new".into()),
+            old_catalog: Some("fp-old".into()),
+            new_catalog: Some("fp-new".into()),
+            old_effective: Some(record.catalog_digest.clone()),
+            new_effective: Some(current.clone()),
+        };
+        let find = |cause: store::Cause,
+                    binding: &store::Binding,
+                    before: &[&crate::Message],
+                    restart: Option<&RestartFact>,
+                    catalog: &str,
+                    entry: bool| {
+            restart_copy_finding(&refusal_of(cause), binding, before, restart, catalog, entry)
+        };
+        let faults = [
+            (
+                store::Cause::CopyUnreadable,
+                CopyFault::Unreadable,
+                "copy_unreadable",
+            ),
+            (
+                store::Cause::TailMissing,
+                CopyFault::TailMissing,
+                "copy_tail_missing",
+            ),
+            (
+                store::Cause::ContentAltered,
+                CopyFault::ContentAltered,
+                "copy_content_altered",
+            ),
+            (
+                store::Cause::OpaqueMismatch,
+                CopyFault::OpaqueMismatch,
+                "copy_opaque_mismatch",
+            ),
+        ];
+        for (cause, fault, recorded) in faults {
+            let expected = Some(Finding::CopyDiverged(fault));
+            assert_eq!(describe_finding(&Finding::CopyDiverged(fault)), recorded);
+            // The same catalog, as the stage and the query both see it.
+            assert_eq!(
+                find(
+                    cause.clone(),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    true
+                ),
+                expected
+            );
+            assert_eq!(
+                find(
+                    cause.clone(),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    false
+                ),
+                None,
+                "not a restart's own summary"
+            );
+            let beside = |catalog_cause: store::Cause| {
+                store::Cause::Composite(vec![catalog_cause, cause.clone()])
+            };
+            // A differing catalog the restart proves, one the record identifies, and one it does
+            // not (the stored digest cannot be told from any catalog).
+            let composite = beside(store::Cause::CatalogChanged);
+            assert_eq!(
+                find(
+                    composite.clone(),
+                    &record,
+                    &before,
+                    Some(&proven),
+                    &current,
+                    true
+                ),
+                expected,
+                "proven"
+            );
+            assert_eq!(
+                find(composite.clone(), &record, &before, None, &current, true),
+                expected,
+                "identifiable"
+            );
+            let unidentifiable = copy_record(|v| v["catalog_digest"] = json!("not-a-digest"));
+            assert_eq!(
+                find(
+                    composite.clone(),
+                    &unidentifiable,
+                    &before,
+                    None,
+                    &current,
+                    true
+                ),
+                None
+            );
+            // A proof does not make a malformed saved digest well formed.
+            let proof_of_malformed = RestartFact {
+                old_build: Some("old".into()),
+                new_build: Some("new".into()),
+                old_catalog: Some("fp-old".into()),
+                new_catalog: Some("fp-new".into()),
+                old_effective: Some("not-a-digest".into()),
+                new_effective: Some(current.clone()),
+            };
+            assert_eq!(
+                find(
+                    composite,
+                    &unidentifiable,
+                    &before,
+                    Some(&proof_of_malformed),
+                    &current,
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                find(
+                    store::Cause::Composite(vec![store::Cause::AccountChanged, cause.clone()]),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    true
+                ),
+                None
+            );
+        }
+        // The findings of before are the same through the one rule.
+        let candidate = |reason: store::Reason, catalog_changed| {
+            store::Cause::Candidate(store::Candidate {
+                reason,
+                catalog_changed,
+            })
+        };
+        let same = &record.catalog_digest;
+        for entry in [false, true] {
+            assert_eq!(
+                find(
+                    candidate(store::Reason::CopyMissing, false),
+                    &record,
+                    &before,
+                    None,
+                    same,
+                    entry
+                ),
+                Some(Finding::CopyMissing)
+            );
+            let fields = vec![VersionField::Sdk];
+            assert_eq!(
+                find(
+                    candidate(store::Reason::VersionDifference(fields.clone()), false),
+                    &record,
+                    &before,
+                    None,
+                    same,
+                    entry
+                ),
+                Some(Finding::VersionDifference(fields))
+            );
+            assert_eq!(
+                find(
+                    store::Cause::CatalogChanged,
+                    &record,
+                    &before,
+                    None,
+                    &current,
+                    entry
+                ),
+                Some(Finding::CatalogChanged)
+            );
+            assert_eq!(
+                find(
+                    store::Cause::CatalogChanged,
+                    &record,
+                    &before,
+                    Some(&proven),
+                    &current,
+                    entry
+                ),
+                None,
+                "a proven change resumes the same session"
+            );
+            // A copy that is longer than the confirmed position, and another writer's version
+            // beside any copy difference, stay refusals.
+            for cause in [
+                store::Cause::TailAppended,
+                store::Cause::Composite(vec![
+                    candidate(store::Reason::VersionDifference(Vec::new()), false),
+                    store::Cause::ContentAltered,
+                ]),
+            ] {
+                assert_eq!(find(cause, &record, &before, None, same, entry), None);
+            }
+        }
+        for (what, edit) in [
+            (
+                "fingerprint",
+                json!({"sdk": {"fingerprint": "not-a-digest"}}),
+            ),
+            ("opaque", json!({"sdk": {"opaque": "not-a-digest"}})),
+            ("last id", json!({"sdk": {"last_assistant_id": ""}})),
+            (
+                "assistant messages",
+                json!({"sdk": {"assistant_messages": 0}}),
+            ),
+            ("entries", json!({"sdk": {"entries": 0}})),
+            ("no position", json!({"sdk": null})),
+            ("in flight", json!({"in_flight": {"turn": 1}})),
+            ("unanswered call", json!({"pending": ["toolu_1"]})),
+        ] {
+            let broken = copy_record(|v| {
+                for (key, patch) in edit.as_object().unwrap() {
+                    match patch.as_object() {
+                        Some(fields) if !v[key].is_null() => {
+                            for (field, value) in fields {
+                                v[key][field] = value.clone();
+                            }
+                        }
+                        _ => v[key] = patch.clone(),
+                    }
+                }
+            });
+            assert_eq!(
+                find(
+                    store::Cause::ContentAltered,
+                    &broken,
+                    &before,
+                    None,
+                    &broken.catalog_digest,
+                    true
+                ),
+                None,
+                "{what}"
+            );
+        }
+    }
+
+    // Given: a history of the two messages the record holds and the unsent input after them in
+    // each form (none, one of text, one of text and an image, two, one that is not user input,
+    // one the conversion refuses), and positions of the record that no history has
+    // When: the unsent input is asked for
+    // Then: exactly one user message the conversion carries is accepted; any other count, role or
+    // a position past the history (up to the largest) is refused without a panic
+    #[test]
+    fn exactly_one_unsent_user_input_after_the_confirmed_position_is_what_a_copy_summary_carries() {
+        let held = [user_text("hi"), assistant_text("hello")];
+        let with =
+            |after: Vec<crate::Message>| held.iter().cloned().chain(after).collect::<Vec<_>>();
+        let image = crate::Message {
+            role: crate::Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "look".into(),
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into(),
+                },
+            ],
+        };
+        let result_only = crate::Message {
+            role: crate::Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "toolu_unknown".into(),
+                content: vec![crate::ToolResultContent::Text { text: "x".into() }],
+                is_error: false,
+            }],
+        };
+        let ask = |history: Vec<crate::Message>, held: usize| {
+            let before: Vec<&crate::Message> = history.iter().collect();
+            one_unsent_input(&before, held)
+        };
+        assert!(ask(with(vec![user_text("next")]), 2));
+        assert!(ask(with(vec![image]), 2));
+        assert!(!ask(with(Vec::new()), 2), "no unsent input");
+        assert!(!ask(with(vec![user_text("a"), user_text("b")]), 2));
+        assert!(
+            !ask(with(vec![assistant_text("again")]), 2),
+            "not user input"
+        );
+        assert!(!ask(with(vec![result_only]), 2), "no call to answer");
+        for held in [4, 100, usize::MAX - 1, usize::MAX] {
+            assert!(!ask(with(vec![user_text("next")]), held), "{held}");
+        }
     }
 
     #[tokio::test]

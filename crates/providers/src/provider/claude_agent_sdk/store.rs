@@ -194,6 +194,37 @@ impl Binding {
         super::convert::digest(&["binding-token-v1", &super::convert::canonical(&value)])
     }
 
+    /// The record holds no turn that may have reached the model, no first request still owed or
+    /// not yet answered on the host, and no unanswered call, and it confirms an SDK position.
+    /// `judge` already refuses most of these before it reads the transcript; a copy-only host
+    /// summary asks for them itself, so that it never depends on the order of that judgement.
+    pub(super) fn holds_nothing_unfinished(&self) -> bool {
+        self.in_flight.is_none()
+            && self.awaiting.is_none()
+            && self.pending.is_empty()
+            && self.sdk.is_some()
+    }
+
+    /// The confirmed SDK position is one a transcript copy was written from: digests of the
+    /// shape every position is saved with (the catalog's included), a last assistant ID that is
+    /// named and not empty, and at least one assistant message among the entries. `judge` only
+    /// looks that the digests are not blank, so a copy-only host summary holds the position to the
+    /// form itself before it trusts the comparison of the copy against it.
+    pub(super) fn sdk_position_well_formed(&self) -> bool {
+        use super::convert::is_catalog_digest;
+        self.sdk.as_ref().is_some_and(|sdk| {
+            is_catalog_digest(&sdk.fingerprint)
+                && is_catalog_digest(&sdk.opaque)
+                && is_catalog_digest(&self.catalog_digest)
+                && sdk
+                    .last_assistant_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+                && sdk.assistant_messages > 0
+                && sdk.entries >= sdk.assistant_messages
+        })
+    }
+
     /// The change of catalog a runtime's restored fact proves for this record: the fact's token
     /// is the token of this very record, and the old catalog it names is the one this record's
     /// session was sent. Anything else (another session, position, holder or evidence, or another
@@ -429,6 +460,20 @@ impl Cause {
         matches!(self, Self::Candidate(_))
     }
 
+    /// How the copy cannot be trusted, for the causes a restart's host summary replaces a record
+    /// for. A copy that holds entries after the confirmed position ([`Self::TailAppended`]) is
+    /// not one of them: the host does not know that output.
+    const fn copy_fault(&self) -> Option<crate::sdk_boundary::CopyFault> {
+        use crate::sdk_boundary::CopyFault;
+        match self {
+            Self::CopyUnreadable => Some(CopyFault::Unreadable),
+            Self::TailMissing => Some(CopyFault::TailMissing),
+            Self::ContentAltered => Some(CopyFault::ContentAltered),
+            Self::OpaqueMismatch => Some(CopyFault::OpaqueMismatch),
+            _ => None,
+        }
+    }
+
     /// A difference that says nothing about the copy, so the copy is still held to the position:
     /// a catalog change, or another writer's version (whose copy a summary does not trust unread).
     fn is_copy_neutral(&self) -> bool {
@@ -488,6 +533,30 @@ impl Refusal {
             Reason::VersionDifference(fields) => Some(Finding::VersionDifference(fields.clone())),
             Reason::CompletedBatch => None,
         }
+    }
+}
+
+impl Refusal {
+    /// The finding a restart's host summary replaces a record for when only the transcript copy
+    /// cannot be trusted (unreadable, a lost tail, other content or other opaque blocks): exactly
+    /// that cause, or that cause beside a differing tool catalog whose saved side can be
+    /// identified (`catalog_known`, see [`Self::restart_finding`]). Another writer's version, any
+    /// other difference and a copy that is longer than the confirmed position stay refusals. The
+    /// caller holds the rest of the record to the conditions of a summary (see
+    /// [`Binding::holds_nothing_unfinished`] and [`Binding::sdk_position_well_formed`]).
+    pub(super) fn copy_finding(&self, catalog_known: bool) -> Option<crate::sdk_boundary::Finding> {
+        let fault = match &self.cause {
+            Cause::Composite(causes) => match causes.as_slice() {
+                [Cause::CatalogChanged, other] | [other, Cause::CatalogChanged]
+                    if catalog_known =>
+                {
+                    other.copy_fault()
+                }
+                _ => None,
+            },
+            cause => cause.copy_fault(),
+        }?;
+        Some(crate::sdk_boundary::Finding::CopyDiverged(fault))
     }
 }
 
@@ -3167,6 +3236,374 @@ mod tests {
             judge_copy(&[USER_1, ASSISTANT_1, redacted, answer]),
             Cause::OpaqueMismatch
         );
+    }
+
+    // Given: a refusal for each cause of a copy that cannot be trusted, alone and beside other
+    // causes, and refusals that are none of them
+    // When: the finding a restart's host summary replaces a record for is read from each
+    // Then: only one such cause alone, or beside a differing tool catalog whose saved side can be
+    // identified, is a finding; a copy longer than the confirmed position, another writer's
+    // version, any other difference and every other cause are not
+    #[test]
+    fn only_one_untrusted_copy_alone_or_beside_a_known_catalog_is_a_copy_finding() {
+        use crate::sdk_boundary::{CopyFault, Finding, VersionField};
+        let refusal = |cause| refuse(cause, "reason", RECOVER_NEW_RUN);
+        let faults = [
+            (Cause::CopyUnreadable, CopyFault::Unreadable),
+            (Cause::TailMissing, CopyFault::TailMissing),
+            (Cause::ContentAltered, CopyFault::ContentAltered),
+            (Cause::OpaqueMismatch, CopyFault::OpaqueMismatch),
+        ];
+        for (cause, fault) in faults {
+            let expected = Some(Finding::CopyDiverged(fault));
+            for known in [false, true] {
+                assert_eq!(refusal(cause.clone()).copy_finding(known), expected);
+            }
+            let beside = |other: &Cause| {
+                [
+                    Cause::Composite(vec![other.clone(), cause.clone()]),
+                    Cause::Composite(vec![cause.clone(), other.clone()]),
+                ]
+            };
+            for composite in beside(&Cause::CatalogChanged) {
+                assert_eq!(refusal(composite.clone()).copy_finding(true), expected);
+                assert_eq!(refusal(composite).copy_finding(false), None);
+            }
+            for other in [
+                candidate_of(Reason::VersionDifference(vec![VersionField::Sdk])),
+                candidate_of(Reason::CopyMissing),
+                Cause::AccountChanged,
+                Cause::SettingsChanged,
+                Cause::UntrustedTail,
+                Cause::TailAppended,
+            ] {
+                for composite in beside(&other) {
+                    for known in [false, true] {
+                        assert_eq!(refusal(composite.clone()).copy_finding(known), None);
+                    }
+                }
+            }
+            let three = Cause::Composite(vec![
+                Cause::CatalogChanged,
+                cause.clone(),
+                Cause::UntrustedTail,
+            ]);
+            assert_eq!(refusal(three).copy_finding(true), None);
+        }
+        for cause in [
+            Cause::TailAppended,
+            Cause::Composite(vec![Cause::CatalogChanged, Cause::TailAppended]),
+            candidate_of(Reason::CopyMissing),
+            candidate_of(Reason::VersionDifference(vec![VersionField::Node])),
+            candidate_of(Reason::CompletedBatch),
+            Cause::CatalogChanged,
+            Cause::SealedWait {
+                results_confirmed: true,
+            },
+            Cause::OutcomeUnknown,
+            Cause::RequestUnknown,
+            Cause::FirstRequestUnknown,
+            Cause::AwaitingFirstRequest,
+            Cause::HostHistoryChanged,
+            Cause::HostBehindRecord,
+            Cause::NoRecord,
+        ] {
+            for known in [false, true] {
+                assert_eq!(
+                    refusal(cause.clone()).copy_finding(known),
+                    None,
+                    "{cause:?}"
+                );
+            }
+        }
+    }
+
+    // Given: a record with a confirmed position taken from a real transcript, and copies of that
+    // transcript cut, altered, with other opaque blocks, unreadable and extended
+    // When: each is judged in full, alone and with one more thing wrong or unfinished
+    // Then: the four untrusted copies are a copy finding and the extended one is not; with another
+    // account, profile, setting, writer's version, session, home, holder, turn in flight, awaited
+    // request or unanswered call none is, and the transcript is not read when the judgement
+    // already says no; a position that is not of the form a copy is written from is never
+    // well formed, whatever the judgement found
+    #[test]
+    fn a_copy_finding_follows_only_the_full_judgement_of_a_record_with_nothing_unfinished() {
+        use crate::provider::claude_agent_sdk::intent::{Awaiting, IntentKey, TreeRecord};
+        use crate::sdk_boundary::{CopyFault, Finding};
+        let thinking = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","role":"assistant","content":[{"type":"thinking","thinking":"mm"}]}}"#;
+        let answer = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
+        let appended = r#"{"type":"user","uuid":"u9","message":{"role":"user","content":"x"}}"#;
+        let position = |lines: &[&str]| position_of(&transcript(lines)).unwrap();
+        let intact = position(&[USER_1, ASSISTANT_1, thinking, answer]);
+        let catalog = super::super::convert::digest(&["catalog"]);
+        let record = Binding {
+            catalog_digest: catalog.clone(),
+            sdk: Some(intact.clone()),
+            ..settled()
+        };
+        assert!(record.holds_nothing_unfinished() && record.sdk_position_well_formed());
+        let untrusted = |lines: &[&str]| Transcript::Found(position(lines));
+        let edited = answer.replace("answer", "ANSWER");
+        let other_thinking = thinking.replace("mm", "nn");
+        let copies = [
+            (
+                untrusted(&[USER_1, ASSISTANT_1, thinking, &edited]),
+                Some(CopyFault::ContentAltered),
+            ),
+            (
+                untrusted(&[USER_1, ASSISTANT_1, thinking]),
+                Some(CopyFault::TailMissing),
+            ),
+            (
+                untrusted(&[USER_1, ASSISTANT_1, &other_thinking, answer]),
+                Some(CopyFault::OpaqueMismatch),
+            ),
+            (
+                Transcript::Unreadable("EACCES".into()),
+                Some(CopyFault::Unreadable),
+            ),
+            (
+                untrusted(&[USER_1, ASSISTANT_1, thinking, answer, appended]),
+                None,
+            ),
+        ];
+        let conversation = history()[..2].to_vec();
+        let refs: Vec<&Message> = conversation.iter().collect();
+        let v = versions();
+        let other_version = Versions {
+            sdk: "9".into(),
+            ..versions()
+        };
+        let alive = |_: u32| false;
+        let live = |_: u32| true;
+        let base_now = || Current {
+            catalog_digest: &catalog,
+            ..now(&v, &alive)
+        };
+        let base = base_now();
+        let reads = std::cell::Cell::new(0_u32);
+        let judge = |b: &Binding, current: &Current<'_>, found: &Transcript| {
+            reads.set(0);
+            let refusal = b
+                .judge(
+                    current,
+                    &Evidence {
+                        conversation: &refs,
+                        seal: None,
+                        catalog_change: None,
+                        member_switch: false,
+                    },
+                    || {
+                        reads.set(reads.get() + 1);
+                        found.clone()
+                    },
+                )
+                .unwrap_err();
+            (refusal, reads.get())
+        };
+        for (found, fault) in &copies {
+            let (refusal, read) = judge(&record, &base, found);
+            assert_eq!(read, 1);
+            assert_eq!(
+                refusal.copy_finding(true),
+                fault.map(Finding::CopyDiverged),
+                "{found:?}"
+            );
+        }
+        let awaiting = |sent: bool| Awaiting {
+            key: IntentKey::of("ckpt", &[], &[]),
+            tree: TreeRecord::of(None),
+            sent,
+        };
+        let awaited = |sent: bool| Binding {
+            awaiting: Some(awaiting(sent)),
+            host: HostPosition {
+                messages: 0,
+                fingerprint: fingerprint_of(&[]),
+            },
+            ..record.clone()
+        };
+        let variants: Vec<(&str, Binding, Current<'_>, u32)> = vec![
+            (
+                "account",
+                record.clone(),
+                Current {
+                    account: "acct-b",
+                    ..now(&v, &alive)
+                },
+                0,
+            ),
+            (
+                "profile",
+                record.clone(),
+                Current {
+                    profile: "other",
+                    ..now(&v, &alive)
+                },
+                0,
+            ),
+            (
+                "model",
+                record.clone(),
+                Current {
+                    model: "other",
+                    ..now(&v, &alive)
+                },
+                0,
+            ),
+            (
+                "version",
+                record.clone(),
+                Current {
+                    versions: &other_version,
+                    ..now(&v, &alive)
+                },
+                1,
+            ),
+            (
+                "session",
+                Binding {
+                    session_id: String::new(),
+                    ..record.clone()
+                },
+                base_now(),
+                0,
+            ),
+            (
+                "home",
+                Binding {
+                    home: Some("another".into()),
+                    ..record.clone()
+                },
+                base_now(),
+                0,
+            ),
+            (
+                "holder",
+                Binding {
+                    holder: 7,
+                    ..record.clone()
+                },
+                Current {
+                    holder_alive: &live,
+                    ..base_now()
+                },
+                0,
+            ),
+            (
+                "in flight",
+                Binding {
+                    in_flight: Some(InFlight { turn: 1 }),
+                    ..record.clone()
+                },
+                base_now(),
+                0,
+            ),
+            ("awaited, not sent", awaited(false), base_now(), 0),
+            ("awaited, sent", awaited(true), base_now(), 0),
+            (
+                "unanswered call",
+                Binding {
+                    pending: vec!["call-1".into()],
+                    ..record.clone()
+                },
+                base_now(),
+                0,
+            ),
+        ];
+        for (name, binding, current, expected_reads) in &variants {
+            for (found, fault) in &copies[..4] {
+                let (refusal, read) = judge(binding, current, found);
+                assert_eq!(read, *expected_reads, "{name}: transcript reads");
+                if *name == "version" {
+                    // Another writer's version stays a refusal beside any copy difference.
+                    assert!(matches!(refusal.cause, Cause::Composite(_)), "{name}");
+                }
+                assert_eq!(
+                    refusal.copy_finding(true),
+                    None,
+                    "{name}: {fault:?} beside another difference"
+                );
+            }
+        }
+        // The position is held to the form a copy is written from, whatever the judgement says.
+        type Breaker<'a> = (&'a str, &'a dyn Fn(&mut Binding));
+        let breakers: [Breaker<'_>; 7] = [
+            ("fingerprint", &|b| {
+                b.sdk.as_mut().unwrap().fingerprint = "not-a-digest".into();
+            }),
+            ("opaque", &|b| {
+                b.sdk.as_mut().unwrap().opaque = "not-a-digest".into();
+            }),
+            ("catalog", &|b| b.catalog_digest = "not-a-digest".into()),
+            ("no last id", &|b| {
+                b.sdk.as_mut().unwrap().last_assistant_id = None;
+            }),
+            ("empty last id", &|b| {
+                b.sdk.as_mut().unwrap().last_assistant_id = Some(String::new());
+            }),
+            ("no assistant message", &|b| {
+                b.sdk.as_mut().unwrap().assistant_messages = 0;
+            }),
+            ("fewer entries than assistant messages", &|b| {
+                b.sdk.as_mut().unwrap().entries = 1;
+            }),
+        ];
+        for (name, break_it) in breakers {
+            let mut broken = record.clone();
+            break_it(&mut broken);
+            let current = Current {
+                catalog_digest: &broken.catalog_digest,
+                ..now(&v, &alive)
+            };
+            let (refusal, _) = judge(&broken, &current, &copies[0].0);
+            assert!(
+                !broken.sdk_position_well_formed(),
+                "{name}: {:?}",
+                refusal.cause
+            );
+        }
+    }
+
+    // Given: every way a record can hold something unfinished, and one that holds nothing
+    // When: it is asked whether it holds nothing unfinished
+    // Then: a turn in flight, an awaited first request (started or not, answered or not), an
+    // unanswered call and a missing SDK position each make it false
+    #[test]
+    fn holds_nothing_unfinished_refuses_every_open_record() {
+        use crate::provider::claude_agent_sdk::intent::{Awaiting, IntentKey, TreeRecord};
+        assert!(settled().holds_nothing_unfinished());
+        let awaiting = |sent: bool| Awaiting {
+            key: IntentKey::of("ckpt", &[], &[]),
+            tree: TreeRecord::of(None),
+            sent,
+        };
+        for open in [
+            Binding {
+                in_flight: Some(InFlight { turn: 1 }),
+                ..settled()
+            },
+            Binding {
+                awaiting: Some(awaiting(false)),
+                ..settled()
+            },
+            // The host holds the answer to a started first request, which `judge` lets through.
+            Binding {
+                awaiting: Some(awaiting(true)),
+                ..settled()
+            },
+            Binding {
+                pending: vec!["call-1".into()],
+                ..settled()
+            },
+            Binding {
+                sdk: None,
+                ..settled()
+            },
+            open(),
+        ] {
+            assert!(!open.holds_nothing_unfinished(), "{open:?}");
+        }
     }
 
     // Given: a record with neither an unanswered call nor a confirmed SDK position

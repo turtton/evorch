@@ -276,7 +276,9 @@ pub(crate) async fn compact_sealed_restart(
 
 /// The summary of a restarted run whose saved SDK record cannot be resumed in place for the
 /// reasons a restart's host summary replaces (ADR 0048 b2 3b, 5c-U): its transcript copy is truly
-/// missing, another SDK, Claude Code or Node wrote it, or (when `restart` also names the tool
+/// missing, another SDK, Claude Code or Node wrote it, it cannot be trusted (unreadable, a lost
+/// tail, other content or other opaque blocks, for a record with nothing unfinished and one unsent
+/// input; an extended copy stays refused), or (when `restart` also names the tool
 /// batch the run stopped after) that finished batch never reached the session. The provider names
 /// the finding before anything is prepared; every other judgement (a record that resumes, a
 /// refusal, a record it cannot read) is left to the run's own request. The same one-shot summary as

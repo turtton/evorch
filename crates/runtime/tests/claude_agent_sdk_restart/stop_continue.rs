@@ -192,7 +192,32 @@ async fn an_unconfirmed_stop_refuses_the_summary_and_continue_recovers_it() {
 
     assert_eq!(continue_after_observing(&restarted), Some(refusal));
     until_waiting_after_continue(&mut restarted, sent_before).await;
-    assert_b_after_summary(restarted, "copy_missing", false, sent_before).await;
+    assert_b_after_summary(restarted, "copy_missing", false, sent_before, None).await;
+}
+
+// Given: a cold boot of a chat whose transcript copy was altered and whose launch record is gone,
+//        so that the old session's stop cannot be confirmed
+// When: the run gets its next input, and the user then continues it explicitly
+// Then: the input ends the run with the same refusal (nothing sent, the records the same bytes);
+//       the explicit continue lets the one summary through, and the run goes on as after any
+//       restart summary (see `assert_b_after_summary`), the finding naming the altered content
+#[tokio::test(flavor = "multi_thread")]
+async fn an_altered_copy_refused_for_its_stop_is_summarized_after_continue() {
+    let mut restarted = cold_boot_edited(&|copy| {
+        alter_the_copy(copy);
+        drop_the_launch_record(copy);
+    })
+    .await;
+    let (run, sent_before) = (restarted.run, restarted.rig.mock.requests().len());
+    assert_eq!(sent_before, 3);
+
+    let (reason, _) = refused_input(&mut restarted, INPUT, sent_before).await;
+    assert!(reason.contains(STOP_UNCONFIRMED_TAG), "{reason}");
+    let refusal = current_refusal(&run.to_string()).expect("the refusal is held");
+
+    assert_eq!(continue_after_observing(&restarted), Some(refusal));
+    until_waiting_after_continue(&mut restarted, sent_before).await;
+    assert_b_after_summary(restarted, "copy_content_altered", false, sent_before, None).await;
 }
 
 // Given: a refusal, and a grant side that cannot read the run's session record when the user's
@@ -220,7 +245,7 @@ async fn a_transient_failure_at_the_confirmation_costs_one_more_refusal_not_the_
 
     assert_eq!(continue_after_observing(&restarted), Some(second.refusal));
     until_waiting_after_continue(&mut restarted, sent_before).await;
-    assert_b_after_summary(restarted, "copy_missing", false, sent_before).await;
+    assert_b_after_summary(restarted, "copy_missing", false, sent_before, None).await;
 }
 
 // Given: a refusal whose grant-side read of the session record failed when it was made, so that
@@ -254,7 +279,7 @@ async fn a_failed_read_when_the_refusal_is_made_keeps_the_facts_for_the_next_one
 
     assert_eq!(continue_after_observing(&restarted), Some(second.refusal));
     until_waiting_after_continue(&mut restarted, sent_before).await;
-    assert_b_after_summary(restarted, "copy_missing", false, sent_before).await;
+    assert_b_after_summary(restarted, "copy_missing", false, sent_before, None).await;
 }
 
 // Given: a refused restart summary

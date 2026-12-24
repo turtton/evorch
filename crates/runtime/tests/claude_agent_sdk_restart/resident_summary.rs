@@ -647,7 +647,7 @@ async fn a_restart_summary_of_a_lost_copy_waits_for_a_full_table_and_resumes_whe
     let mut restarted = cold_boot_of(rig, run, original, session_before, cold, || {}).await;
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     let permit = held.take().expect("the place is held");
-    assert_summarized_restart_with(restarted, "copy_missing", false, Some(permit)).await;
+    assert_summarized_restart_with(restarted, "copy_missing", false, Some(permit), None).await;
 }
 
 // Given: the restart summary of a lost copy (3b) that waits for a place that someone else holds,

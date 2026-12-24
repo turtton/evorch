@@ -271,12 +271,13 @@ impl LoopState {
     }
 
     /// A run restarted idle (no tool wait) whose saved SDK record cannot be resumed in place
-    /// because its transcript copy is truly missing or another SDK, Claude Code or Node wrote it,
-    /// or because it stopped at a safe point after a tool batch that finished on the host and was
-    /// never returned to the SDK session (5c-U): the history is replaced once by a host checkpoint
-    /// and a new session takes the run over before its next request (ADR 0048 b2 3b). Nothing is
-    /// sent here and no call is dispatched. Any other judgement is left to the request, exactly as
-    /// without this step.
+    /// because its transcript copy is truly missing, another SDK, Claude Code or Node wrote it, or
+    /// the copy cannot be trusted (unreadable, a lost tail, other content or other opaque blocks;
+    /// an extended copy stays refused), or because it stopped at a safe point after a tool batch
+    /// that finished on the host and was never returned to the SDK session (5c-U): the history is
+    /// replaced once by a host checkpoint and a new session takes the run over before its next
+    /// request (ADR 0048 b2 3b). Nothing is sent here and no call is dispatched. Any other
+    /// judgement is left to the request, exactly as without this step.
     ///
     /// A restored run that no restart activated and nothing else declared for (no restored
     /// catalog evidence, no compaction mark) takes the same summary when its saved session was

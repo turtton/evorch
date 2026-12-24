@@ -3996,7 +3996,17 @@ fn assert_notice_not_wire(
 /// next request reuses all of B, nothing stored is dispatched again, and a second stop leaves
 /// the record whole and the same session resumes.
 async fn assert_summarized_restart(restarted: Restarted, finding: &str, deleted: bool) {
-    assert_summarized_restart_with(restarted, finding, deleted, None).await;
+    assert_summarized_restart_with(restarted, finding, deleted, None, None).await;
+}
+
+/// [`assert_summarized_restart`] for a copy the test damaged so that the old session's directory
+/// cannot be removed: `restore` puts it right again before the run ends.
+async fn assert_summarized_restart_restoring(
+    restarted: Restarted,
+    finding: &str,
+    restore: &dyn Fn(&std::path::Path),
+) {
+    assert_summarized_restart_with(restarted, finding, false, None, Some(restore)).await;
 }
 
 /// [`assert_summarized_restart`] for a table whose only place `permit` holds: the summary of the
@@ -4006,6 +4016,7 @@ async fn assert_summarized_restart_with(
     finding: &str,
     deleted: bool,
     permit: Option<sdk::ResidentPermit>,
+    restore: Option<&dyn Fn(&std::path::Path)>,
 ) {
     let run = restarted.run;
     let session_before = restarted.session_before.clone();
@@ -4040,16 +4051,18 @@ async fn assert_summarized_restart_with(
         drop(permit);
     }
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
-    assert_b_after_summary(restarted, finding, deleted, sent_before).await;
+    assert_b_after_summary(restarted, finding, deleted, sent_before, restore).await;
 }
 
 /// What a restart summary leaves, once the run is waiting again after its first request (B) made
 /// it: `sent_before` requests had reached the model before B. See [`assert_summarized_restart`].
+/// `restore` puts a copy the test made unremovable right again before the run's end.
 async fn assert_b_after_summary(
     mut restarted: Restarted,
     finding: &str,
     deleted: bool,
     sent_before: usize,
+    restore: Option<&dyn Fn(&std::path::Path)>,
 ) {
     let run = restarted.run;
     let session_before = restarted.session_before.clone();
@@ -4064,13 +4077,24 @@ async fn assert_b_after_summary(
     assert_eq!(transition["method"], "host_summary");
     assert_eq!(transition["replaced"], session_before);
     assert_eq!(transition["checkpoint"], checkpoint);
-    assert_eq!(transition["reasons"], json!(["cold", "compaction"]));
-    assert_eq!(transition["finding"], finding);
-    assert_eq!(transition["old_build"], "predecessor-build");
     assert_eq!(
-        transition["new_build"],
-        core_instance::handoff::running_elf_identity().unwrap()
+        transition["reasons"],
+        json!([restarted.reason, "compaction"])
     );
+    assert_eq!(transition["finding"], finding);
+    // A cold restart records the build the predecessor is known as and the running one; a planned
+    // one the two builds of its handoff.
+    if restarted.reason == "cold" {
+        assert_eq!(transition["old_build"], "predecessor-build");
+        assert_eq!(
+            transition["new_build"],
+            core_instance::handoff::running_elf_identity().unwrap()
+        );
+    } else {
+        assert_eq!(transition["old_build"], restarted.old_build);
+        assert_eq!(transition["new_build"], restarted.new_build);
+    }
+    let reasons = format!("{}+compaction", restarted.reason);
     let boundary_id = transition["boundary_id"].as_str().unwrap().to_owned();
     let requests = restarted.rig.mock.requests();
     let b = requests[sent_before].clone();
@@ -4214,7 +4238,7 @@ async fn assert_b_after_summary(
     let mut internal = vec![
         boundary_id.as_str(),
         "host_summary",
-        "cold+compaction",
+        reasons.as_str(),
         finding,
     ];
     if changed && !proven {
@@ -4228,7 +4252,7 @@ async fn assert_b_after_summary(
             session_before.as_str().unwrap(),
             new_session.as_str(),
             checkpoint.as_str(),
-            "cold+compaction",
+            reasons.as_str(),
             finding,
         ],
         &internal,
@@ -4382,6 +4406,9 @@ async fn assert_b_after_summary(
     )));
 
     // The run's end leaves no copy, directory or process: the old copy went with the boundary.
+    if let Some(restore) = restore {
+        restore(&copy);
+    }
     let Restarted {
         rig, process, run, ..
     } = restarted;
@@ -4543,67 +4570,238 @@ async fn assert_refused_restart_on(
 
 fn no_restore(_: &std::path::Path) {}
 
+/// The copy with one entry altered under the same IDs.
+fn alter_the_copy(copy: &std::path::Path) {
+    let path = transcript_of(copy);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Mock"));
+    std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
+}
+
+/// The copy with its last assistant line, and everything after it, lost.
+fn lose_the_tail(copy: &std::path::Path) {
+    let path = transcript_of(copy);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let last = lines
+        .iter()
+        .rposition(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|entry| entry["type"] == "assistant")
+        })
+        .expect("the copy holds an assistant line");
+    lines.truncate(last);
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+/// The copy with its last assistant line written once more under another message ID: an entry
+/// after the confirmed position, which the host never saw.
+fn extend_the_copy(copy: &std::path::Path) {
+    let path = transcript_of(copy);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let last = text
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let entry = serde_json::from_str::<Value>(line).ok()?;
+            (entry["type"] == "assistant").then_some(entry)
+        })
+        .expect("the copy holds an assistant line");
+    let mut extra = last;
+    extra["uuid"] = json!("uuid-appended");
+    extra["message"]["id"] = json!("msg_appended");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines.push(serde_json::to_string(&extra).unwrap());
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+/// The copy with a thinking block where its last assistant text was: the same IDs, lines and
+/// blocks, other opaque provider content.
+fn put_thinking_in_place_of_text(copy: &std::path::Path) {
+    let path = transcript_of(copy);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let (index, mut entry) = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, line)| {
+            let entry = serde_json::from_str::<Value>(line).ok()?;
+            (entry["type"] == "assistant" && entry["message"]["content"][0]["type"] == "text")
+                .then_some((index, entry))
+        })
+        .expect("the copy holds an assistant text");
+    entry["message"]["content"][0] = json!({"type": "thinking", "thinking": "altered"});
+    lines[index] = serde_json::to_string(&entry).unwrap();
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+/// `edit` applied after the copy was altered.
+fn after_altering(
+    edit: impl Fn(&std::path::Path) + 'static,
+) -> impl Fn(&std::path::Path) + 'static {
+    move |copy| {
+        alter_the_copy(copy);
+        edit(copy);
+    }
+}
+
 // Given: cold boots over a copy that cannot be read for a reason other than being absent: no
 //        permission to read the transcript, no permission to list its directory, a transcript
 //        that does not parse
 // When: each run receives its next input
-// Then: it is refused with the copy's own reason, not summarized: only an absent copy is
-//       a finding a restart replaces
+// Then: each is summarized once (see `assert_summarized_restart`) with the finding that names
+//       the unreadable copy: nothing of it reaches the new session
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_copy_is_refused_and_never_summarized() {
+async fn an_unreadable_copy_is_summarized_by_a_restart() {
     use std::os::unix::fs::PermissionsExt;
-    let transcript = |copy: &std::path::Path| transcript_of(copy);
     let mode = |path: std::path::PathBuf, bits: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     };
     let projects = |copy: &std::path::Path| copy.join("config").join("projects");
-    assert_refused_restart(
-        &|copy| mode(transcript(copy), 0o000),
-        &["Recovery:", "cannot be resumed"],
-        &|copy| {
-            if let Some(path) = find_transcript(copy) {
-                mode(path, 0o600);
-            }
-        },
+    let restarted =
+        restart_over_edited_copy(&|copy| mode(transcript_of(copy), 0o000), None, false, true).await;
+    assert_summarized_restart_restoring(restarted, "copy_unreadable", &|copy| {
+        if let Some(path) = find_transcript(copy) {
+            mode(path, 0o600);
+        }
+    })
+    .await;
+    let restarted =
+        restart_over_edited_copy(&|copy| mode(projects(copy), 0o000), None, false, true).await;
+    assert_summarized_restart_restoring(restarted, "copy_unreadable", &|copy| {
+        if projects(copy).exists() {
+            mode(projects(copy), 0o700);
+        }
+    })
+    .await;
+    let restarted = restart_over_edited_copy(
+        &|copy| std::fs::write(transcript_of(copy), "{not json\n").unwrap(),
+        None,
+        false,
+        true,
     )
     .await;
+    assert_summarized_restart(restarted, "copy_unreadable", false).await;
+}
+
+// Given: a cold boot over a copy with an entry altered under the same IDs
+// When: the run receives its next input
+// Then: it is summarized once (see `assert_summarized_restart`), the finding naming the altered
+//       content
+#[tokio::test(flavor = "multi_thread")]
+async fn an_altered_copy_is_summarized_by_a_restart() {
+    let restarted = restart_over_edited_copy(&alter_the_copy, None, false, true).await;
+    assert_summarized_restart(restarted, "copy_content_altered", false).await;
+}
+
+// Given: a cold boot over a copy whose last assistant message was lost
+// When: the run receives its next input
+// Then: it is summarized once (see `assert_summarized_restart`), the finding naming the lost tail
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_tail_is_summarized_by_a_restart() {
+    let restarted = restart_over_edited_copy(&lose_the_tail, None, false, true).await;
+    assert_summarized_restart(restarted, "copy_tail_missing", false).await;
+}
+
+// Given: a planned restart over a copy whose last assistant text is a thinking block instead (the
+//        same IDs, lines and blocks, other opaque content)
+// When: the run receives its next input
+// Then: it is summarized once as a planned restart (see `assert_b_after_summary`: the reasons,
+//       the builds of the handoff, the host's input, the old and new MCP catalogs, the pairing and
+//       the reuse of B), the finding naming the opaque blocks
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_restart_over_other_opaque_blocks_is_summarized() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut restarted = planned_handoff_on(rig, false, Ack::Seen).await;
+    let run = restarted.run;
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    assert_eq!(restarted.reason, "planned");
+    restarted.old_lists = mcp_lists(&copy);
+    put_thinking_in_place_of_text(&copy);
+    let sent_before = restarted.rig.mock.requests().len();
+    assert_eq!(sent_before, 3);
+    restarted
+        .process
+        .runtime
+        .send_message(run, "after the loss".into())
+        .unwrap();
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    assert_b_after_summary(restarted, "copy_opaque_mismatch", false, sent_before, None).await;
+}
+
+// Given: cold boots over a copy that is longer than the confirmed position: an assistant message
+//        the host never saw
+// When: each run receives its next input
+// Then: it is refused and not summarized, nothing sent: the host does not know that output
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extended_copy_is_still_refused_after_a_restart() {
     assert_refused_restart(
-        &|copy| mode(projects(copy), 0o000),
-        &["Recovery:", "cannot be resumed"],
-        &|copy| {
-            if projects(copy).exists() {
-                mode(projects(copy), 0o700);
-            }
-        },
-    )
-    .await;
-    assert_refused_restart(
-        &|copy| std::fs::write(transcript(copy), "{not json\n").unwrap(),
+        &extend_the_copy,
         &["Recovery:", "cannot be resumed"],
         &no_restore,
     )
     .await;
 }
 
-// Given: a cold boot over a copy with an entry altered under the same IDs, one over a record
-//        of another account that is also of another version, and one whose record cannot be
-//        parsed
+// Given: cold boots over an altered copy beside another account, another profile or another
+//        model of the record, and over an intact copy beside a confirmed position that is not of
+//        the form a copy is written from (a digest that is none, no last message ID, more
+//        assistant messages than entries)
 // When: each run receives its next input
-// Then: each is refused and none summarized: a version difference never covers a tampered copy,
-//       another account, or a record nobody can read
+// Then: each is refused and none summarized, nothing sent: only the copy may differ, and the
+//       record's own position has to be of the form it was written in
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tampered_copy_another_account_and_a_broken_record_are_refused() {
+async fn an_untrusted_copy_beside_another_account_profile_or_setting_is_refused() {
+    for (pointer, value, needle) in [
+        ("/account", json!("another-account"), "account"),
+        ("/profile", json!("another-profile"), "profile"),
+        ("/model", json!("another-model"), "Recovery:"),
+    ] {
+        let edit = after_altering(version_edit(move |binding| {
+            *binding.pointer_mut(pointer).unwrap() = value.clone();
+        }));
+        assert_refused_restart(&edit, &["Recovery:", needle], &no_restore).await;
+    }
+    for (pointer, value) in [
+        ("/sdk/fingerprint", json!("not-a-digest")),
+        ("/sdk/opaque", json!("not-a-digest")),
+        ("/sdk/last_assistant_id", json!("")),
+        ("/sdk/assistant_messages", json!(99)),
+    ] {
+        let position = version_edit(move |binding| {
+            *binding.pointer_mut(pointer).unwrap() = value.clone();
+        });
+        assert_refused_restart(&position, &["Recovery:"], &no_restore).await;
+    }
+}
+
+// Given: cold boots over an altered copy beside a turn that may have reached the model and beside
+//        an unanswered call
+// When: each run receives its next input
+// Then: each is refused and none summarized, nothing sent: the input would be sent again, or a
+//       call run again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_unfinished_work_beside_an_untrusted_copy_is_never_summarized() {
+    let in_flight = after_altering(version_edit(|binding| {
+        binding["in_flight"] = json!({"turn": 1});
+    }));
     assert_refused_restart(
-        &|copy| {
-            let path = transcript_of(copy);
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(text.contains("Mock"));
-            std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
-        },
-        &["Recovery:", "cannot be resumed"],
+        &in_flight,
+        &["Recovery:", "nothing says whether the model received it"],
         &no_restore,
     )
     .await;
+    let pending = after_altering(version_edit(|binding| {
+        binding["pending"] = json!(["toolu_x"]);
+    }));
+    assert_refused_restart(&pending, &["Recovery:"], &no_restore).await;
+}
+
+// Given: a cold boot over a record of another account that is also of another version
+// When: the run receives its next input
+// Then: it is refused and not summarized: a version difference never covers another account
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_of_another_version_is_refused() {
     assert_refused_restart(
         &version_edit(|binding| {
             binding["account"] = json!("another-account");
@@ -4756,20 +4954,21 @@ async fn another_account_beside_a_version_difference_is_refused() {
     .await;
 }
 
-// Given: a restart onto another `read` schema without the consumed evidence, over a copy whose
-//        entry was altered under the same IDs
-// When: the run receives its next input
-// Then: it is refused and not summarized: an unproven catalog change never covers a copy that is
-//       not held to the confirmed position
+// Given: restarts onto another `read` schema over a copy whose entry was altered under the same
+//        IDs, once without the consumed evidence (nothing proves the catalog change) and once
+//        with it
+// When: each run receives its next input
+// Then: each is summarized once on a new session with the current catalog (see
+//       `assert_summarized_restart`): unproven, the finding names the catalog change beside the
+//       altered content and the record names the two digests; proven, the finding is the copy's
+//       alone and the record names the fingerprints
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unproven_catalog_change_beside_an_altered_copy_is_refused() {
-    let altered = |copy: &std::path::Path| {
-        let path = transcript_of(copy);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("Mock"));
-        std::fs::write(path, text.replacen("Mock", "Mocx", 1)).unwrap();
-    };
-    assert_refused_restart_on(&altered, &["Recovery:"], &no_restore, true, false).await;
+async fn an_unproven_catalog_change_beside_an_altered_copy_is_summarized_with_the_current_catalog()
+{
+    let restarted = restart_over_edited_copy(&alter_the_copy, None, true, false).await;
+    assert_summarized_restart(restarted, "copy_content_altered+catalog_changed", false).await;
+    let restarted = restart_over_edited_copy(&alter_the_copy, None, true, true).await;
+    assert_summarized_restart(restarted, "copy_content_altered", false).await;
 }
 
 // Given: a record whose saved catalog digest is not a well-formed digest, beside a lost copy
