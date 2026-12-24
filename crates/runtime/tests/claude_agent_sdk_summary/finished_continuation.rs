@@ -259,6 +259,19 @@ async fn assert_continued(
     texts
 }
 
+/// Keeps the unknown-outcome case under the shared boundary, MCP-catalog and follow-up cache gate.
+pub(super) async fn continue_after_unknown(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    input: &str,
+) -> Vec<String> {
+    let start = Start::of(rig, run);
+    continue_with(rig, run, input).expect("the explicit input continues");
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    assert_continued(rig, &rig.runtime, events, run, &start, true).await
+}
+
 // Given: a root chat the SDK answered, that was stopped and whose old session is gone
 // When: its user sends it a message
 // Then: the run continues in place: one host summary starts a new session whose first request

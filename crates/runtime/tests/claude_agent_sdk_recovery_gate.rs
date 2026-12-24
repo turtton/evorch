@@ -22,9 +22,9 @@ use providers::{
     ProviderAuth, ProviderClient, ProviderError, ResidentLaunchHost, Role, SummaryBoundaryHost,
     ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, IdentityRecord, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, RecordFault,
-        RunEnd, STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, SdkLaunch, SdkSettings, StagedCandidate,
-        begin_restart_stop, current_refusal, fail_next_identity_read_for_tests,
+        ClaudeAgentSdkClient, IdentityRecord, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat,
+        RecordFault, RunEnd, STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, SdkLaunch, SdkSettings,
+        StagedCandidate, begin_restart_stop, current_refusal, fail_next_identity_read_for_tests,
         fail_the_spawn_for_tests, forget_run, grant_continue, hold_run_end_for_tests,
         hold_spawns_for_tests, install_host_services, live_sessions, max_resident_sessions,
         refuse_stop_for_tests, release_run, release_runs_confirmed, resident_trees,
@@ -32,9 +32,7 @@ use providers::{
         script_launch_record_faults_for_tests, set_max_resident_sessions, stop_hold_for_tests,
         suspend_all_confirmed_for_tests, wait_retired,
     },
-    sdk_boundary::{
-        BoundaryFact, CopyFault, Finding, RestartFact, RestoredFact, SdkBoundary,
-    },
+    sdk_boundary::{BoundaryFact, CopyFault, Finding, RestartFact, RestoredFact, SdkBoundary},
 };
 use sandbox::SpawnLedger;
 use serde_json::json;
