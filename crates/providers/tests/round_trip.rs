@@ -9,6 +9,10 @@ mod message {
     pub use providers::message::*;
 }
 
+mod reasoning_replay {
+    pub use providers::reasoning_replay::{legacy, sends};
+}
+
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -97,6 +101,7 @@ fn representative_request() -> ChatRequest {
                 content: vec![
                     ContentBlock::Reasoning {
                         text: "天気ツールを使う。".to_string(),
+                        replay: None,
                     },
                     ContentBlock::Text {
                         text: "確認します。".to_string(),

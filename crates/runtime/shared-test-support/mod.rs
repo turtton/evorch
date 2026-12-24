@@ -243,6 +243,7 @@ pub fn reasoning_response(
         vec![
             ContentBlock::Reasoning {
                 text: reasoning.into(),
+                replay: None,
             },
             ContentBlock::Text { text: text.into() },
         ],

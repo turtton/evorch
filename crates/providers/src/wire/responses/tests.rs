@@ -859,10 +859,11 @@ fn b3_review_m1_existing_text_debug_shape_is_unchanged() {
         format!(
             "{:?}",
             crate::ContentBlock::Reasoning {
-                text: "plain thinking".into()
+                text: "plain thinking".into(),
+                replay: None,
             }
         ),
-        r#"Reasoning { text: "plain thinking" }"#
+        r#"Reasoning { text: "plain thinking", replay: None }"#
     );
 }
 

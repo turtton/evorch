@@ -74,7 +74,8 @@ async fn codex_streaming_preserves_reasoning_text_and_first_token() {
         response.message.content,
         vec![
             ContentBlock::Reasoning {
-                text: "thinking".into()
+                text: "thinking".into(),
+                replay: None,
             },
             ContentBlock::Text {
                 text: "Hello world".into()

@@ -1554,6 +1554,7 @@ mod continuation {
             let result_text = |t: &str| ToolResultContent::Text { text: t.into() };
             let thought = |label: &str| ContentBlock::Reasoning {
                 text: format!("mock thought {label}"),
+                replay: None,
             };
             let mut batch = vec![
                 thought("batch"),

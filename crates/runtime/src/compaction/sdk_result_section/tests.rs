@@ -39,6 +39,7 @@ fn message(role: Role, content: Vec<ContentBlock>) -> Message {
 fn history(specs: &[Spec]) -> Vec<Message> {
     let mut calls = vec![ContentBlock::Reasoning {
         text: "thinking".into(),
+        replay: None,
     }];
     calls.extend(specs.iter().map(|s| ContentBlock::ToolUse {
         id: s.id.into(),

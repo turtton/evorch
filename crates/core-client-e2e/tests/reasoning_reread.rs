@@ -44,6 +44,7 @@ impl runtime::AgentModel for StreamingModel {
                 content: vec![
                     providers::ContentBlock::Reasoning {
                         text: THOUGHT.into(),
+                        replay: None,
                     },
                     providers::ContentBlock::Text {
                         text: ANSWER.into(),

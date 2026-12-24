@@ -145,6 +145,7 @@ impl StreamAccumulator {
         if !self.reasoning.is_empty() {
             content.push(ContentBlock::Reasoning {
                 text: self.reasoning,
+                replay: None,
             });
         }
         if !self.text.is_empty() {
@@ -345,7 +346,8 @@ mod tests {
             response.message.content,
             vec![
                 ContentBlock::Reasoning {
-                    text: "考え中".to_string()
+                    text: "考え中".to_string(),
+                    replay: None,
                 },
                 ContentBlock::Text {
                     text: "答え".to_string()

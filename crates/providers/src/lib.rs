@@ -13,6 +13,7 @@ pub mod message;
 mod models;
 pub(crate) mod observe;
 pub mod provider;
+pub mod reasoning_replay;
 pub mod responses_replay;
 pub mod retry;
 mod retry_after;
@@ -49,6 +50,7 @@ pub use models::{
     default_codex_catalog_cache, list_codex_models, list_codex_models_with_cache, list_models,
     verify_connectivity,
 };
+pub use reasoning_replay::ReplayMarker;
 pub use responses_replay::{
     CompactionOrigin, ResolvedResponsesScope, ResponsesAccount, ResponsesDialect,
     ResponsesOutputPosition, ResponsesReplayContext, ResponsesReplayOrigin, ResponsesSpeed,
