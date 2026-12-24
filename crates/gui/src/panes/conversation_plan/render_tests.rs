@@ -128,6 +128,7 @@ mod panel {
             status: Some(PlanTaskStatus::Pending),
             child_count: 0,
             progress_ppm: PlanStatusValues::default(),
+            link: None,
         }
     }
 
@@ -193,6 +194,7 @@ mod panel {
                         revision: Revision(revision),
                         progress,
                         updated_at_unix_ms: None,
+                        lane_leaves: 0,
                     })),
                     ReadKind::Tree => {
                         ExecutionReply::ConversationPlanTree(Box::new(PlanTreePage {

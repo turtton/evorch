@@ -1,6 +1,12 @@
 //! Projection-backed reads. Invalidation events carry no replaceable plan state.
 use super::*;
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
+use crate::queries::{ReadSkips, SkipKind};
 use serde::{Serialize, de::DeserializeOwned};
+use storage::conversation_plan::{CurrentPlanLink, PlanNodeLinkRead};
+use workbench_protocol::lane_attention::LaneId;
 use workbench_protocol::namespaces::execution::plan::*;
 
 fn wire<T: DeserializeOwned>(value: impl Serialize) -> Result<T, WorkbenchError> {
@@ -31,32 +37,129 @@ fn plan_error(e: storage::StorageError) -> WorkbenchError {
         other => storage_error(other),
     }
 }
+/// How many unreadable plan links each thread's plan had when the host last told the user, so
+/// that a view re-read on every plan, lane and question event announces a damaged link once
+/// when it appears or when more of them appear, not on every pass.
+#[derive(Default)]
+pub(super) struct PlanLinkSkips {
+    told: Mutex<BTreeMap<String, ReadSkips>>,
+}
+
+impl PlanLinkSkips {
+    /// Records that the plan of `thread` has `unreadable` links the read could not use, and
+    /// emits the diagnostic that is owed, if any. The lock covers the comparison only; the
+    /// diagnostics go out after it is released.
+    fn tell(&self, runtime: &AgentRuntime, thread: &str, unreadable: u32) {
+        let mut now = ReadSkips::default();
+        now.add(SkipKind::PlanLink, Some(thread), unreadable);
+        let owed = {
+            let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+            let owed = now.announcements_after(&told.get(thread).cloned().unwrap_or_default());
+            if unreadable == 0 {
+                told.remove(thread);
+            } else {
+                told.insert(thread.to_owned(), now);
+            }
+            owed
+        };
+        for diagnostic in owed {
+            runtime.event_bus().emit(event_bus::Event::new(diagnostic));
+        }
+    }
+}
+
+/// The links of a read as the wire names them. A link whose identifier does not fit the wire
+/// is left out and counted in `unreadable`; the identifier is never logged.
+struct WireLinks {
+    by_task: HashMap<String, PlanNodeLink>,
+    unreadable: u32,
+}
+
+impl WireLinks {
+    fn new(links: Vec<PlanNodeLinkRead>) -> Self {
+        let mut by_task = HashMap::new();
+        let mut unreadable = 0_u32;
+        for link in links {
+            let converted = match link.link {
+                CurrentPlanLink::Delegate { run_id } => {
+                    RunId::new(run_id).map(|run| PlanNodeLink::Run { run })
+                }
+                CurrentPlanLink::Lane { lane_id } => {
+                    LaneId::new(lane_id).map(|lane| PlanNodeLink::Lane { lane })
+                }
+            };
+            match converted {
+                Ok(wire) => {
+                    by_task.insert(link.task_id, wire);
+                }
+                Err(_) => {
+                    unreadable = unreadable.saturating_add(1);
+                    tracing::warn!("a plan link identifier does not fit the wire");
+                }
+            }
+        }
+        Self {
+            by_task,
+            unreadable,
+        }
+    }
+
+    fn lane_leaves(&self) -> u32 {
+        let lanes = self
+            .by_task
+            .values()
+            .filter(|link| matches!(link, PlanNodeLink::Lane { .. }))
+            .count();
+        u32::try_from(lanes).unwrap_or(u32::MAX)
+    }
+}
+
 pub(super) fn query(
     runtime: &AgentRuntime,
+    skips: &PlanLinkSkips,
     q: &ExecutionQuery,
 ) -> Result<Option<ExecutionReply>, WorkbenchError> {
     let reply = match q {
         ExecutionQuery::GetConversationPlan(q) => {
             let p = runtime
-                .conversation_plan_summary(q.thread.as_str())
+                .conversation_plan_summary_with_links(q.thread.as_str())
                 .map_err(plan_error)?;
+            let links = WireLinks::new(p.links.value);
+            skips.tell(
+                runtime,
+                q.thread.as_str(),
+                p.links.skipped.saturating_add(links.unreadable),
+            );
+            let p = p.summary;
             ExecutionReply::ConversationPlan(Box::new(PlanSummary {
                 thread: q.thread.clone(),
                 plan_id: p.plan_id,
                 revision: Revision(p.revision),
                 progress: wire(p.progress)?,
                 updated_at_unix_ms: p.updated_at_unix_ms,
+                lane_leaves: links.lane_leaves(),
             }))
         }
         ExecutionQuery::ReadConversationPlanTree(q) => {
             let p = runtime
-                .conversation_plan_tree(q.thread.as_str(), q.cursor.as_deref(), q.limit)
+                .conversation_plan_tree_with_links(q.thread.as_str(), q.cursor.as_deref(), q.limit)
                 .map_err(plan_error)?;
+            let links = WireLinks::new(p.links.value);
+            skips.tell(
+                runtime,
+                q.thread.as_str(),
+                p.links.skipped.saturating_add(links.unreadable),
+            );
+            let p = p.page;
+            let mut nodes: Vec<PlanNodeView> = wire(p.nodes)?;
+            for node in &mut nodes {
+                node.link = links.by_task.get(&node.task_id).cloned();
+            }
             ExecutionReply::ConversationPlanTree(Box::new(PlanTreePage {
                 plan_id: p.plan_id,
                 revision: Revision(p.revision),
                 progress: wire(p.progress)?,
-                nodes: wire(p.nodes)?,
+                nodes,
                 next_cursor: p.next_cursor,
             }))
         }

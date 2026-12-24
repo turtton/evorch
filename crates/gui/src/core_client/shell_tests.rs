@@ -1081,6 +1081,7 @@ mod progress_band {
             } else {
                 PlanStatusValues::default()
             },
+            link: None,
         };
         vec![
             node("task-0", 0, 0, "Fix the login redirect", None),
@@ -1139,6 +1140,7 @@ mod progress_band {
                     revision: Revision(3),
                     progress: progress(),
                     updated_at_unix_ms: None,
+                    lane_leaves: 0,
                 }))
             }
             ExecutionQuery::ReadConversationPlanTree(_) => {

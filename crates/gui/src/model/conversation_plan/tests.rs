@@ -32,6 +32,7 @@ fn summary(id: &str, revision: u64, completed_ppm: u32) -> ExecutionReply {
         revision: Revision(revision),
         progress: progress(2, completed_ppm),
         updated_at_unix_ms: None,
+        lane_leaves: 0,
     }))
 }
 
@@ -46,6 +47,7 @@ fn node(task_id: &str) -> PlanNodeView {
         status: Some(PlanTaskStatus::Pending),
         child_count: 0,
         progress_ppm: PlanStatusValues::default(),
+        link: None,
     }
 }
 
