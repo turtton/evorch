@@ -373,9 +373,10 @@ Messages request, so they cause no resend. Recorded as a macOS CLI difference, n
 stage-2 fixture asserts the exact sequence of requests in arrival order (method, host and path, the
 query split off), and the two requests are accepted only on macOS, only at the known places of
 that sequence (after a CLI process's credential lookups, before its first Messages request), and
-each at most once there. The expired-credential start, whose first CLI looks up, refreshes and
-looks up again before the one restart, has two such places; a single send has one and nothing
-after its Messages request. Resembling requests, late or repeated ones, extra ones spread over the
+each at most once there. The expired-credential start has two such places: its first CLI
+refreshes first and then looks up twice (the first place, before the one restart), and the
+restarted CLI looks up once more (the second, before the Messages requests); a single send has one
+and nothing after its Messages request. Resembling requests, late or repeated ones, extra ones spread over the
 two places of a restart and requests after a failed send are refused by fixtures of their own.
 
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
@@ -601,7 +602,28 @@ Decided by the owner on 2026-12-22, from the recommendations in this ADR:
 
 - **Real-account check on macOS** before managed profiles are offered there: one user-approved
   sign-in, two turns and one observed refresh, recorded without identifiers (plan step 6).
-  *Recommended: yes.* The owner will answer it before enablement.
+  *Recommended: yes.* The owner approved it on 2026-12-24, narrowed to one short turn to spend as
+  little usage as possible.
+
+### Real-account check (step 6)
+
+*What runs.* `crates/providers/tests/claude_agent_sdk_real_account.rs`, an ignored test run by hand
+on an Apple Silicon Mac outside any other sandbox, with the locally built aarch64-darwin bundle of
+the pin (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and an exchange directory
+(`EVORCH_REAL_ACCOUNT_DIR`). In a fresh configuration directory below `/private/tmp` it signs in
+through the product path (the pinned CLI's `auth login` in the product profile behind the relay):
+it writes the authorize URL to the exchange directory and waits up to 30 minutes for the owner to
+put the code there, reads and deletes it, exchanges it, checks the account and saves the managed
+profile. It then marks the stored access token expired, sends one short turn (`max_tokens` 16)
+through the live client, so that the start refreshes first, and checks that the token changed and
+expires in the future. Last, it releases the run and checks that no process of any launch is left
+and that the run left nothing in the child area, then removes the configuration directory. It
+prints only step names, the number of offered models, booleans and token counts; no token,
+account identifier or code is printed, written or committed.
+
+*Result.* Pending. Two waits for the code (2026-12-24) ended without one, so nothing reached the
+account; each left no process and no file behind. Until a run passes, the platform switch and the
+`verified` pin of this step stay unmerged.
 
 ## Consequences
 

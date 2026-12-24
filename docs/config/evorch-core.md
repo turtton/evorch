@@ -178,13 +178,34 @@ Gaps against the Linux sandbox:
 9. **Deprecated, undocumented interface.** Each macOS release is supported only after the macOS CI
    suite passes on it.
 10. **No CPU limit** (`cpu_limit` uses systemd and cgroups).
-11. **Fewer features.** The Claude Agent SDK child, the Planner's own scratch, evaluation and
-    benchmarks are unavailable on macOS.
+11. **Fewer features.** The Planner's own scratch, evaluation and benchmarks are unavailable on
+    macOS. The Claude Agent SDK child runs on Apple Silicon only, with its own gaps (below).
 12. **`run_js` has its own, narrower sandbox.** The JavaScript worker sees only its own file, its
     libraries and a fresh temporary directory removed when it ends; it gets no project, no network,
     no environment beyond `TMPDIR`, no Mach services and no System V IPC. Without the Linux process,
     host-name and IPC namespaces it instead cannot start child processes or other programs, can
     signal and inspect only itself, and cannot read the host name.
+
+### The Claude subscription on macOS
+
+A Claude subscription provider (`anthropic-subscription`) runs the pinned Claude Code through the
+Claude Agent SDK in a child process ([ADR 0048](../adr/0048-claude-subscription-agent-sdk.md)). On
+macOS this child runs under its own Seatbelt profile, at the same weaker guarantee level as the tool
+sandbox above ([ADR 0053](../adr/0053-claude-agent-sdk-child-on-macos.md)); the provider's Account
+card says so.
+
+- **Apple Silicon and the Nix build only.** Intel Macs and builds without the bundled Claude Code
+  refuse the provider before anything starts.
+- **Credentials** stay in the provider's own sign-in directory below the configuration directory.
+  The child never uses a keychain, and evorch never reads or writes your own Claude Code login.
+- **Network**: the child reaches the Claude hosts only through the core's relay, on the one
+  loopback port the core opened for it. The sign-in may also listen on loopback for the browser's
+  callback.
+- **Processes**: the child may start only the programs of its own bundle. When evorch waits for it
+  to be gone, it waits for every process that stayed in the child's process group; a descendant that
+  left the group (gap 2) is not waited for.
+- **Requests**: the macOS Claude Code may ask the Claude API host for its policy limits and
+  settings when it starts, which the Linux build does not.
 
 ## CPU limit for the sandbox shell
 
