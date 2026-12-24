@@ -1,5 +1,5 @@
-//! What the worker does with a page: a private file, the checked descriptor of it, and the
-//! portal call that hands the descriptor to the system.
+//! What the worker does with a verified page or image: a private file, the checked descriptor
+//! of it, and the portal call that hands the descriptor to the system.
 use std::{
     fs::File,
     future::Future,
@@ -22,21 +22,22 @@ const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.OpenURI";
 
-/// Writes `html` to a new private file in `dir` and returns a read-only descriptor of it that
-/// was checked to be that file.
-pub(super) fn prepare(dir: &Path, html: &[u8]) -> io::Result<OwnedFd> {
-    let (written, path) = write_page(dir, html)?;
+/// Writes `bytes` to a new private file in `dir`, named with `suffix` (the extension the
+/// system picks the program by), and returns a read-only descriptor of it that was checked to
+/// be that file.
+pub(super) fn prepare(dir: &Path, bytes: &[u8], suffix: &str) -> io::Result<OwnedFd> {
+    let (written, path) = write_page(dir, bytes, suffix)?;
     reopen_verified(&written, &path)
 }
 
-/// A new file (made exclusively, readable and writable by the owner alone) holding `html`. It is
-/// kept: the program that opens it may read it later.
-pub(super) fn write_page(dir: &Path, html: &[u8]) -> io::Result<(File, PathBuf)> {
+/// A new file (made exclusively, readable and writable by the owner alone) holding `bytes`. It
+/// is kept: the program that opens it may read it later.
+pub(super) fn write_page(dir: &Path, bytes: &[u8], suffix: &str) -> io::Result<(File, PathBuf)> {
     let mut file = tempfile::Builder::new()
         .prefix("evorch-")
-        .suffix(".html")
+        .suffix(suffix)
         .tempfile_in(dir)?;
-    file.write_all(html)?;
+    file.write_all(bytes)?;
     file.flush()?;
     file.keep().map_err(|error| error.error)
 }
@@ -52,11 +53,11 @@ pub(super) fn reopen_verified(written: &File, path: &Path) -> io::Result<OwnedFd
     )?;
     let opened = fstat(&fd)?;
     if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
-        return Err(io::Error::other("the page's file was replaced"));
+        return Err(io::Error::other("the temporary file was replaced"));
     }
     let original = fstat(written)?;
     if (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino) {
-        return Err(io::Error::other("the page's file was replaced"));
+        return Err(io::Error::other("the temporary file was replaced"));
     }
     // NONBLOCK only kept the open from waiting; the system reads the file as any other.
     fcntl_setfl(&fd, fcntl_getfl(&fd)? - OFlags::NONBLOCK)?;
