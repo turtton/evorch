@@ -32,7 +32,7 @@ fn summarizes_restart(waits: &[DurableWait]) -> bool {
 
 /// What the user can do about a restart summary that was refused because the old session's stop
 /// is not confirmed (the provider tags that refusal). A root conversation can confirm the stop
-/// with `/continue` once its processes are gone, but only in this core and only for the refusal
+/// with Continue (ContinueChat, pressed with an empty composer) once its processes are gone, but only in this core and only for the refusal
 /// just shown; a refusal made while a record could not be read cannot be confirmed that way, and
 /// says so itself. A child is continued from its parent.
 fn stop_refusal_guidance(error: &str, root: bool) -> &'static str {
@@ -47,7 +47,7 @@ fn stop_refusal_guidance(error: &str, root: bool) -> &'static str {
     if error.contains(STOP_UNREADABLE_TAG) {
         ""
     } else if error.contains(STOP_UNCONFIRMED_TAG) {
-        " If they have, use /continue on this conversation to confirm it; the confirmation is used once, for this refusal. It is valid only inside this core: after a core restart the confirmation and this recovery point are lost, and a later /continue may be refused for the ordinary reason; the history stays in the host record."
+        " If they have, press Continue (with an empty composer) on this conversation to confirm it; the confirmation is used once, for this refusal. It is valid only inside this core: after a core restart the confirmation and this recovery point are lost, and a later Continue may be refused for the ordinary reason; the history stays in the host record."
     } else {
         ""
     }

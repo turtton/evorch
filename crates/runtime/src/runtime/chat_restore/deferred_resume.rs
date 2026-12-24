@@ -24,7 +24,7 @@ impl ChatResumeObservation {
     pub fn graceful_stop_requested(&self) -> bool {
         self.graceful_stop
     }
-    /// Marks this observation as an explicit `/continue`, which the user made to confirm the
+    /// Marks this observation as an explicit Continue (ContinueChat), which the user made to confirm the
     /// stop of the refusal observed with it. A wake, a lane's resume, an activation and a plain
     /// message are never marked.
     #[must_use]

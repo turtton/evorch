@@ -99,7 +99,7 @@ impl CommandService {
         }
     }
 
-    /// The observation of a user's explicit `/continue`: marked as the confirmation of the stop
+    /// The observation of a user's explicit Continue (ContinueChat): marked as the confirmation of the stop
     /// refusal the user saw (the number is the one observed with it). A wake, and a plain
     /// message, never take this path.
     pub(super) fn explicit_continue_observation(

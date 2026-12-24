@@ -929,7 +929,7 @@ fn drop_the_launch_record(restored: &Restored) {
     std::fs::remove_file(restored.run_dir.join("launch.json")).unwrap();
 }
 
-/// What the user's `/continue` does for the refusal they observed: the runtime grants the number
+/// What the user's Continue (ContinueChat) does for the refusal they observed: the runtime grants the number
 /// it observed with the explicit action.
 fn confirm_what_was_shown(run: &str) -> Option<u64> {
     grant_continue(run, current_refusal(run))
@@ -1488,7 +1488,7 @@ async fn an_unreadable_record_is_refused_without_a_grant_and_kept() {
     );
     let text = stage(&rig.client, run).await.text.unwrap();
     assert!(
-        text.contains("/continue cannot confirm this stop while the run's launch or session record cannot be read"),
+        text.contains("Continue (with an empty composer) cannot confirm this stop while the run's launch or session record cannot be read"),
         "{text}"
     );
     let first = current_refusal(&run.run).unwrap();

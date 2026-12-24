@@ -2588,7 +2588,7 @@ enum Wake {
     /// A message from the user to the waiting run.
     UserInput,
     /// [`Wake::UserInput`] whose first attempt is refused for the old session's stop (nothing
-    /// confirms it) and then confirmed by the user's explicit `/continue`.
+    /// confirms it) and then confirmed by the user's explicit Continue (ContinueChat).
     RefusedUserInput,
     /// The request of a child that was queued for a place when the core stopped, restored with it.
     Restored,
@@ -2750,7 +2750,7 @@ async fn assert_wait_summarized_of(
         Wake::UserInput | Wake::RefusedUserInput => {
             if wake == Wake::RefusedUserInput {
                 // The summary of the sealed wait is refused for the old session's stop; the
-                // user's explicit `/continue` of that refusal lets it through.
+                // user's explicit Continue (ContinueChat) of that refusal lets it through.
                 let (reason, events) =
                     stop_continue::refused_input(&mut restarted, USER_TEXT, sent_before).await;
                 refused_events = events;
@@ -3018,7 +3018,7 @@ async fn assert_wait_summarized_after(
     let user_text: Vec<&str> = match wake {
         Wake::Child | Wake::Restored => vec![],
         Wake::UserInput => vec![USER_TEXT],
-        // The message that was refused was not recorded; the `/continue` that recovered the run is
+        // The message that was refused was not recorded; the Continue (ContinueChat) that recovered the run is
         // the wake.
         Wake::RefusedUserInput => vec![],
     };

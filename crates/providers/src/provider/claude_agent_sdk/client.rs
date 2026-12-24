@@ -2944,7 +2944,7 @@ fn gate_error(step: &Step, refusal: hub::GateRefusal) -> ProviderError {
 /// A restart summary whose old session is not confirmed stopped is refused by name: logged, shown
 /// as the stop diagnostic, and returned as the error of this entry. Nothing was started or sent,
 /// and the run's records are kept. A refusal made while a record could not be read carries its own
-/// tag, because `/continue` cannot lift it.
+/// tag, because Continue (ContinueChat) cannot lift it.
 fn stop_error(step: &Step, refused: &stop::hold::Refused) -> ProviderError {
     let word = refused.refusal.cause().word();
     tracing::warn!(
@@ -2964,7 +2964,7 @@ fn stop_error(step: &Step, refused: &stop::hold::Refused) -> ProviderError {
     );
     if refused.unreadable {
         unavailable(format!(
-            "{} {word}] {said} /continue cannot confirm this stop while the run's launch or session record cannot be read; once it can be read, the next attempt checks again.",
+            "{} {word}] {said} Continue (with an empty composer) cannot confirm this stop while the run's launch or session record cannot be read; once it can be read, the next attempt checks again.",
             stop::STOP_UNREADABLE_TAG
         ))
     } else {

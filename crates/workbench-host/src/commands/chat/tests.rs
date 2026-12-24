@@ -280,7 +280,7 @@ async fn stopped_with_a_refusal(fixture: &ChatFixture) -> u64 {
 }
 
 // Given: a stopped root whose restart summary was refused for its old session's stop
-// When: the user's /continue is submitted
+// When: the user presses Continue (ContinueChat) with an empty composer
 // Then: it reaches the runtime as the confirmation of the refusal the host observed with it
 #[tokio::test]
 async fn explicit_continue_marks_the_resume_as_a_stop_confirmation() {

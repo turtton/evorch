@@ -1,5 +1,5 @@
 //! The user's confirmation of an unconfirmed old session stop reaches the provider only from an
-//! explicit `/continue` of a confirmed root, and only for the refusal that was observed with it.
+//! explicit Continue (ContinueChat) of a confirmed root, and only for the refusal that was observed with it.
 
 use super::resume::wait_for_waiting;
 use super::*;

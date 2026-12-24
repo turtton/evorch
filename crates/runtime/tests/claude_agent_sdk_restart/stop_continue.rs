@@ -1,5 +1,5 @@
 //! The restart summary of a run whose old session's stop cannot be confirmed is refused with the
-//! run's records kept, and the user's explicit `/continue` confirms that refusal once: the run
+//! run's records kept, and the user's explicit Continue (ContinueChat) confirms that refusal once: the run
 //! then takes the summary and goes on as after any restart summary. Assertions on the wire are on
 //! the bytes the loopback mock received.
 use super::*;
@@ -145,7 +145,7 @@ pub(super) async fn refused_input(
     expect_refusal(restarted, &before, sent_before).await
 }
 
-/// The user's `/continue` for the refusal they observed: the observation is taken after the
+/// The user's Continue (ContinueChat) for the refusal they observed: the observation is taken after the
 /// refusal and marked as the explicit action. Returns the refusal that was observed.
 pub(super) fn continue_after_observing(restarted: &Restarted) -> Option<u64> {
     let runtime = &restarted.process.runtime;
@@ -157,7 +157,7 @@ pub(super) fn continue_after_observing(restarted: &Restarted) -> Option<u64> {
     observed
 }
 
-/// The run waits after a `/continue` with the summary made for the input it kept; input is sent
+/// The run waits after a Continue (ContinueChat) with the summary made for the input it kept; input is sent
 /// only when nothing reached the model yet.
 async fn until_waiting_after_continue(restarted: &mut Restarted, sent_before: usize) {
     let run = restarted.run;
@@ -175,8 +175,8 @@ fn held(run: RunId) -> sdk::StopHoldView {
 // Given: a cold boot of a chat whose transcript copy was lost and whose launch record is gone, so
 //        that the old session's stop cannot be confirmed
 // When: the run gets its next input, and the user then continues it explicitly
-// Then: the input ends the run with a refusal that names `/continue` and nothing is sent or
-//       written; the explicit `/continue` observed after that refusal lets the one summary
+// Then: the input ends the run with a refusal that names Continue and nothing is sent or
+//       written; the explicit Continue (ContinueChat) observed after that refusal lets the one summary
 //       through, and the run goes on as after any restart summary (see `assert_b_after_summary`)
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unconfirmed_stop_refuses_the_summary_and_continue_recovers_it() {
@@ -186,7 +186,7 @@ async fn an_unconfirmed_stop_refuses_the_summary_and_continue_recovers_it() {
 
     let (reason, _) = refused_input(&mut restarted, INPUT, sent_before).await;
     assert!(reason.contains(STOP_UNCONFIRMED_TAG), "{reason}");
-    assert!(reason.contains("/continue"), "{reason}");
+    assert!(reason.contains("press Continue"), "{reason}");
     assert!(reason.contains("only inside this core"), "{reason}");
     let refusal = current_refusal(&run.to_string()).expect("the refusal is held");
 
@@ -196,9 +196,9 @@ async fn an_unconfirmed_stop_refuses_the_summary_and_continue_recovers_it() {
 }
 
 // Given: a refusal, and a grant side that cannot read the run's session record when the user's
-//        `/continue` is made (a transient failure)
+//        Continue (ContinueChat) is made (a transient failure)
 // When: the user continues, the run re-enters and is refused again, and the user continues again
-// Then: the first `/continue` grants nothing (its refusal is spent, and the facts the refusal kept
+// Then: the first Continue (ContinueChat) grants nothing (its refusal is spent, and the facts the refusal kept
 //       are the ones the verified record held, so the run re-enters with them); the second
 //       refusal has a new number, and its confirmation recovers the run on the old session's
 //       replacement as in the plain case
@@ -238,7 +238,7 @@ async fn a_failed_read_when_the_refusal_is_made_keeps_the_facts_for_the_next_one
     let (reason, _) = refused_input(&mut restarted, INPUT, sent_before).await;
     assert!(reason.contains(STOP_UNREADABLE_TAG), "{reason}");
     assert!(
-        !reason.contains("use /continue"),
+        !reason.contains("press Continue"),
         "no confirmation is offered: {reason}"
     );
     let first = held(run);
@@ -258,11 +258,11 @@ async fn a_failed_read_when_the_refusal_is_made_keeps_the_facts_for_the_next_one
 }
 
 // Given: a refused restart summary
-// When: a plain message (not a `/continue`) is sent to the run, and the user then continues it
+// When: a plain message (not a Continue) is sent to the run, and the user then continues it
 //       explicitly
 // Then: the message is no confirmation: the run is refused again with a new number and nothing
 //       granted (a diagnostic more, nothing sent), the message kept in the history; the explicit
-//       `/continue` then recovers it with one summary, which carries the message
+//       Continue (ContinueChat) then recovers it with one summary, which carries the message
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_message_is_no_confirmation() {
     const PLAIN: &str = "a plain follow-up";
@@ -519,7 +519,7 @@ pub(super) fn new_core_over(restarted: &Restarted, changed_read: bool) -> NewCor
 }
 
 impl NewCore {
-    /// The user's `/continue` of the run, which the new core restores from its saved record.
+    /// The user's Continue (ContinueChat) of the run, which the new core restores from its saved record.
     /// Returns the refusal the observation carried.
     pub(super) fn continue_run(&self, run: RunId) -> Option<u64> {
         let runtime = &self.process.runtime;
@@ -600,7 +600,7 @@ async fn after_a_core_restart_a_refused_run_has_no_grant_and_no_restart_entry() 
 // When: the user continues it in the new core, whose own `read` is the changed one, and it gets
 //       its next input
 // Then: the entry that remains is the run's own probe: it is refused with a number of the new
-//       core (no grant carried over), and the explicit `/continue` of that refusal lets the
+//       core (no grant carried over), and the explicit Continue (ContinueChat) of that refusal lets the
 //       summary through, on a new session that replaces the old one with the current catalog
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_core_restart_an_unproven_catalog_is_refused_and_confirmed_afresh() {

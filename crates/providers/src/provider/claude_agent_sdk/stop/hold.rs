@@ -9,7 +9,7 @@
 //! the records a retry needs are still there; the hold goes with the run's deletion, with a
 //! spawn that succeeded, or with the core.
 //!
-//! An explicit `/continue` that the user made after reading the refusal may *grant* the number it
+//! An explicit Continue (ContinueChat) that the user made after reading the refusal may *grant* the number it
 //! observed. A grant lifts the refusal once, and only while both records are still byte for byte
 //! what the refusal was made on (an `Absent` record equals an `Absent` one; one that cannot be
 //! read is never equal to anything, itself included). Every launch entry (`mark`, `mark_check`)
@@ -39,9 +39,9 @@ use crate::{
     sdk_boundary::BoundaryFact,
 };
 
-/// The tag of a refusal the user can lift with `/continue` once the processes are gone.
+/// The tag of a refusal the user can lift with Continue (ContinueChat) once the processes are gone.
 pub const STOP_UNCONFIRMED_TAG: &str = "[stop_unconfirmed:";
-/// The tag of a refusal made while a record could not be read: `/continue` cannot lift it.
+/// The tag of a refusal made while a record could not be read: Continue (ContinueChat) cannot lift it.
 pub const STOP_UNREADABLE_TAG: &str = "[stop_unconfirmed_unreadable:";
 
 /// A SHA-256 digest.
@@ -224,7 +224,7 @@ pub(in crate::provider::claude_agent_sdk) enum Verdict {
     Refuse(Refused),
 }
 
-/// A refusal: why, and whether a record could not be read (then `/continue` cannot lift it).
+/// A refusal: why, and whether a record could not be read (then Continue (ContinueChat) cannot lift it).
 pub(in crate::provider::claude_agent_sdk) struct Refused {
     pub refusal: StopRefusal,
     pub unreadable: bool,
@@ -289,7 +289,7 @@ pub(in crate::provider::claude_agent_sdk) fn decide(
     })
 }
 
-/// The confirmation of an explicit `/continue`: grants the refusal number the user observed, if
+/// The confirmation of an explicit Continue (ContinueChat): grants the refusal number the user observed, if
 /// it is still the hold's, unspent and not granted yet, and both records are still what it was
 /// made on. Returns the number granted. A number that is not the hold's current one grants
 /// nothing and touches nothing; a record that changed or cannot be read voids the number.
