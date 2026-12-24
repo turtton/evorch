@@ -4,6 +4,7 @@ use crate::{CorruptContextError, RunRestoreFailure};
 pub(crate) use reservation::SnapshotReservation;
 
 mod deferred_resume;
+mod finished;
 mod lane_wait;
 pub use deferred_resume::ChatResumeObservation;
 pub(super) use deferred_resume::ResumeFence;
@@ -526,8 +527,21 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
-        if prompt.is_some() {
-            Self::refuse_input_over_stopped_sdk_boundary(&record)?;
+        // The pending mark of this very run's own accepted continuation (its message was refused
+        // before it reached a session, or the core stopped meanwhile) is taken up again by this
+        // message when the run is continued as a finished one; every other record refuses.
+        let mut stopped_refusal = None;
+        if prompt.is_some()
+            && let Err(refusal) = Self::refuse_input_over_stopped_sdk_boundary(&record)
+        {
+            if matches!(
+                providers::provider::claude_agent_sdk::pending_of(&run_id.to_string()),
+                Ok(Some(_))
+            ) {
+                stopped_refusal = Some(refusal);
+            } else {
+                return Err(refusal);
+            }
         }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
@@ -722,6 +736,8 @@ impl AgentRuntime {
         }
         // Before anything is written: the continuation is judged with the role, category, model
         // choice and project the send below will use (the input's own choice, else the saved one).
+        // A finished SDK root that its user continues is judged here too, and on what basis.
+        let finished_basis: Option<crate::sdk_finished::Basis>;
         {
             let preference = update
                 .selection()
@@ -734,17 +750,29 @@ impl AgentRuntime {
                     .clone()
                     .or_else(|| authority.project_root.clone())
             };
-            self.refuse_finished_sdk_run(
-                &record,
-                &descriptor,
-                &super::child_renewal::SdkRoute {
-                    category: authority.category.as_deref(),
-                    preference: preference.as_ref(),
-                    review_basis: authority.review_basis.as_ref(),
-                    project_root: project_root.as_deref(),
-                },
-                super::child_renewal::SdkContinuation::InPlace,
-            )?;
+            let route = super::child_renewal::SdkRoute {
+                category: authority.category.as_deref(),
+                preference: preference.as_ref(),
+                review_basis: authority.review_basis.as_ref(),
+                project_root: project_root.as_deref(),
+            };
+            let entry = match &continuation {
+                ChatContinuation::Followup(..) => super::child_renewal::FinishedEntry::Input,
+                ChatContinuation::Resume => {
+                    super::child_renewal::FinishedEntry::Resume(confirmed_refusal)
+                }
+                _ => super::child_renewal::FinishedEntry::Delivery,
+            };
+            finished_basis =
+                self.finished_root_basis(&record, &descriptor, &route, entry, stopped_refusal)?;
+            if finished_basis.is_none() {
+                self.refuse_unproven_first_sdk_request(
+                    &record,
+                    &descriptor,
+                    &route,
+                    super::child_renewal::SdkContinuation::InPlace,
+                )?;
+            }
         }
         let mut restored = if archived {
             RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
@@ -862,6 +890,16 @@ impl AgentRuntime {
             return Err(fail(RunRestoreFailure::UnsupportedConfig(
                 "handoff requires orchestrator role".into(),
             )));
+        }
+        // A finished SDK root: what its continuation needs is proved from the saved record, and
+        // the accepted input is recorded durably, before the host writes anything for the input.
+        if let Some(basis) = finished_basis {
+            let accepted = prompt_id
+                .as_deref()
+                .zip(sent)
+                .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
+            restored.sdk_finished =
+                Some(self.finished_plan(basis, &record, &descriptor, &restored, accepted)?);
         }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
             let after_wait = archived && !descriptor.recovery_waits.is_empty();
@@ -1444,19 +1482,22 @@ impl AgentRuntime {
                         self.refuse_stopped_sdk_boundary(&record, &name)?;
                         // A new run ID holds no SDK session: its history cannot start one. Judged
                         // before any evidence is written or an ID is registered.
-                        self.refuse_finished_sdk_run(
+                        let route = super::child_renewal::SdkRoute {
+                            category: config.category.as_deref(),
+                            preference: config.model_preference.as_ref(),
+                            review_basis: config.review_basis.as_ref(),
+                            project_root: descriptor
+                                .project_root
+                                .as_deref()
+                                .or(config.project_root.as_deref()),
+                        };
+                        let new_run = super::child_renewal::SdkContinuation::NewRun;
+                        self.refuse_finished_sdk_run(&record, &descriptor, &route, new_run)?;
+                        self.refuse_unproven_first_sdk_request(
                             &record,
                             &descriptor,
-                            &super::child_renewal::SdkRoute {
-                                category: config.category.as_deref(),
-                                preference: config.model_preference.as_ref(),
-                                review_basis: config.review_basis.as_ref(),
-                                project_root: descriptor
-                                    .project_root
-                                    .as_deref()
-                                    .or(config.project_root.as_deref()),
-                            },
-                            super::child_renewal::SdkContinuation::NewRun,
+                            &route,
+                            new_run,
                         )?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
