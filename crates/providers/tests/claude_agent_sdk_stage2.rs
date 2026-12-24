@@ -597,6 +597,39 @@ async fn rehearse_with(
     )
     .run()
     .await;
+    if report.ending == Ending::Stopped(StopReason::Unjudgeable)
+        && let [a, b, ..] = rig.mock.requests().as_slice()
+    {
+        let mut paths = Vec::new();
+        mock::paths_that_differ("", &a.body, &b.body, &mut paths);
+        eprintln!("A1/B1 differing paths: {paths:?}");
+        // Sizes only, never dump request contents or profile data.
+        let lengths = |blocks: &Value| {
+            blocks
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| serde_json::to_vec(v).unwrap().len())
+                .collect::<Vec<_>>()
+        };
+        for (side, request) in [("A1", a), ("B1", b)] {
+            eprintln!("{side} prompt_bytes={}", request.prompt_bytes);
+            for key in ["system", "tools", "messages"] {
+                eprintln!("{side} {key}: {:?}", lengths(&request.body[key]));
+            }
+            for (i, message) in request.body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                eprintln!(
+                    "{side} messages[{i}].content: {:?}",
+                    lengths(&message["content"])
+                );
+            }
+        }
+    }
     (report, sheets)
 }
 

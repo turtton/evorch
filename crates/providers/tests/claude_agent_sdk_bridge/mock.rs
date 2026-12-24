@@ -1376,6 +1376,28 @@ fn canonical_text_form(message: &mut Value) {
     }
 }
 
+pub fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
+                paths_that_differ(
+                    &format!("{path}.{key}"),
+                    x.get(key).unwrap_or(&Value::Null),
+                    y.get(key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (index, (p, q)) in x.iter().zip(y).enumerate() {
+                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
+            }
+        }
+        _ if a == b => {}
+        _ => out.push(path.to_owned()),
+    }
+}
+
 /// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
 /// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
 /// and the messages, with the SDK's cache breakpoints removed (see [`without_breakpoints`]).

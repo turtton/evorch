@@ -679,10 +679,40 @@ struct McpObserved {
 }
 
 impl McpObserved {
-    fn read(run: &str) -> Self {
-        let dir = run_copy_dir(run)
+    fn dir(run: &str) -> std::path::PathBuf {
+        run_copy_dir(run)
             .expect("the run has a copy")
-            .join("config/evorch-observer");
+            .join("config/evorch-observer")
+    }
+
+    /// Watch the directory (already created by tools/list) before checking the first
+    /// complete call record, so an append before or during registration isn't missed.
+    async fn wait_for_first_call(run: &str) {
+        let dir = Self::dir(run);
+        tokio::task::spawn_blocking(move || {
+            use rustix::fs::inotify;
+
+            let fd = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+            inotify::add_watch(&fd, &dir, inotify::WatchFlags::MODIFY).unwrap();
+            let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut changes = inotify::Reader::new(fd, &mut buffer);
+            let calls = dir.join("mcp-calls.jsonl");
+            loop {
+                match std::fs::read(&calls) {
+                    Ok(bytes) if bytes.contains(&b'\n') => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("reading {calls:?}: {e}"),
+                }
+                changes.next().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn read(run: &str) -> Self {
+        let dir = Self::dir(run);
         let lines = |file: &str| -> Vec<serde_json::Value> {
             std::fs::read_to_string(dir.join(file))
                 .unwrap_or_default()
@@ -1037,6 +1067,9 @@ async fn refused_queued_image(run: &str, media_type: &str, data: &str, reason: &
     let mut t = Ingress::start_observing().await;
     let (mut conversation, id) =
         waiting_on_a_call(&mut t, run, "G1: product host queued invalid image input").await;
+    // The assistant's completed frame does not imply MCP receipt. Refusing the
+    // image ends this session, so first establish that there is a call to hold.
+    McpObserved::wait_for_first_call(run).await;
     let call = conversation.messages.last().unwrap().clone();
     conversation.messages.extend([
         answer(&id, RESULT, false),
