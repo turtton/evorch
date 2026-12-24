@@ -375,7 +375,7 @@ fn wakeup(n: usize) -> Event {
 async fn refresh_wakeups_coalesce_a_ready_burst_but_leave_a_bounded_suffix() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 8, Default::default());
     let bus = EventBus::new(MAX_REFRESH_WAKEUPS * 2);
-    let mut events = bus.subscribe();
+    let mut events = BusInput::new(bus.subscribe());
     for n in 0..=MAX_REFRESH_WAKEUPS {
         bus.emit(wakeup(n));
     }
@@ -526,7 +526,7 @@ async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch()
     use event_bus::MessageEvent;
     let (p, _) = make(&tokio::runtime::Handle::current(), 8, Default::default());
     let bus = EventBus::new(8);
-    let mut events = bus.subscribe();
+    let mut events = BusInput::new(bus.subscribe());
     let fragments = [
         MessageEvent::MessageDelta {
             run_id: None,
@@ -3314,7 +3314,7 @@ fn composing_admission_waits_for_run_resolution_and_bus_loss_requires_a_new_boun
     );
 
     let bus = EventBus::new(1);
-    let mut events = bus.subscribe();
+    let mut events = BusInput::new(bus.subscribe());
     bus.emit(Event::new(model_boundary("run")));
     bus.emit(Event::new(model_boundary("run"))); // survive Lagged, but from before invalidation
     rt.block_on(async {
@@ -3348,7 +3348,7 @@ fn assistant_commit_cuts_off_older_bus_deltas_without_closing_the_current_model_
     for position in ["before drain", "after next boundary", "mid-next call"] {
         let (rt, _dir, store, p, _clock, _bus) = activity_fixture();
         let bus = EventBus::new(8);
-        let mut events = bus.subscribe();
+        let mut events = BusInput::new(bus.subscribe());
         let now = Instant::now();
         let tick = shell_jobs::OUTPUT_INTERVAL;
         let boundary = activity_at(model_boundary("run"), 1900);
@@ -4470,3 +4470,504 @@ mod system_stats;
 
 #[path = "projection/refresh_sequence_tests.rs"]
 mod refresh_sequence;
+
+/// Blocks the next model refresh after its storage read, so the model task awaits
+/// its job. The returned receiver fires once the refresh is blocked; sending on
+/// the sender (or dropping it) lets the refresh finish.
+fn hold_next_refresh(
+    p: &Projection,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+    p.state.lock().unwrap().refresh_hook = Some(Arc::new(move || {
+        if let Some(entered) = entered_tx.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+    }));
+    (entered_rx, release_tx)
+}
+
+fn reminder_event(thread: &str, revision: u64) -> Event {
+    Event::new(EventKind::ReminderChanged {
+        thread_id: thread.into(),
+        reminder_id: format!("reminder-{revision}"),
+        revision,
+    })
+}
+
+/// The revisions of the reminder notices the projection has published, in order.
+fn replayed_reminders(p: &Projection) -> Vec<u64> {
+    p.state
+        .lock()
+        .unwrap()
+        .replay
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            UiEvent::Conversation(ConversationEvent::ReminderChanged { revision, .. }) => {
+                Some(revision.0)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Measurement, not a regression test: what a refresh that is blocked on its job
+/// costs the event bus at its production capacity. Run it with
+/// `cargo test --release -p workbench-host --lib -- --ignored --exact
+/// projection::tests::measure_bus_lag_under_blocked_refresh --nocapture`.
+/// The numbers are printed; nothing about time is asserted.
+///
+/// The sender is paced: `MT_BATCH` events (default 100), then `MT_PAUSE_US` microseconds
+/// (default 1000) of sleep on its blocking thread, which is load pacing and not
+/// synchronization. About 50-90k events/s is far above what a real core emits, yet below
+/// what the receiver can take: unpaced (millions of events/s) the receiver lags even with
+/// no refresh held, so such a burst would measure receive throughput, not the stall.
+///
+/// `MT_STALL=0` is the control: the same burst with no refresh held. It needs
+/// `MT_DELTAS_ONLY=1` (every event a body delta) to be a clean control: the activity and
+/// shell output events of the full mix lag the bus even with no refresh held, before and
+/// after the read-ahead (by the model loop's guards, most likely because it stops reading
+/// once 64 of them are pending during the 500 ms refresh cooldown), which the read-ahead
+/// does not cover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn measure_bus_lag_under_blocked_refresh() {
+    const CYCLES: usize = 5;
+    const BURST: usize = 12_000;
+    const BUS_CAPACITY: usize = 4096;
+    const RUNS: [&str; 4] = ["lane-run-0", "lane-run-1", "lane-run-2", "lane-run-3"];
+    let knob = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let stall = knob("MT_STALL", 1) != 0;
+    let deltas_only = knob("MT_DELTAS_ONLY", 0) != 0;
+    let batch = knob("MT_BATCH", 100) as usize;
+    let pause = std::time::Duration::from_micros(knob("MT_PAUSE_US", 1000));
+    log_capture::install();
+    let bus = Arc::new(EventBus::new(BUS_CAPACITY));
+    let executor = Arc::new(tools::ToolExecutor::new(bus.clone()));
+    let (dir, store, runtime) = stored_with_executor(&bus, executor);
+    seed_run_models(
+        &store,
+        dir.path(),
+        [
+            ("lane-0", RUNS[0]),
+            ("lane-1", RUNS[1]),
+            ("lane-2", RUNS[2]),
+            ("lane-3", RUNS[3]),
+        ],
+    );
+    let p = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure_projects(
+        vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let mut drained = p.model_event_batches.subscribe();
+    let first_epoch = p.instance_epoch().get();
+    let (mut lagged_epochs, mut dropped_total, mut previews_seen) = (0, 0, 0);
+    let mut refreshes = p.model_refreshes.subscribe();
+    println!(
+        "mode={} cycles={CYCLES} burst={BURST} bus_capacity={BUS_CAPACITY} batch={batch} pause_us={}",
+        if stall { "stall" } else { "control" },
+        pause.as_micros(),
+    );
+    for cycle in 0..CYCLES {
+        let epoch_before = p.instance_epoch().get();
+        let release = if stall {
+            let (entered, release) = hold_next_refresh(&p);
+            bus.emit(wakeup(cycle));
+            entered.await.unwrap();
+            Some(release)
+        } else {
+            // The same wakeup, but its refresh is not held: wait until it is done, so
+            // the burst meets an idle model task.
+            let before = *refreshes.borrow_and_update();
+            bus.emit(wakeup(cycle));
+            refreshes.wait_for(|count| *count > before).await.unwrap();
+            None
+        };
+        for run in RUNS {
+            bus.emit(Event::new(model_boundary(run)));
+        }
+        // A different body in every cycle, so a preview of an earlier cycle (or the
+        // notice that clears one) cannot pass for this cycle's.
+        let body = char::from(b'a' + cycle as u8).to_string().repeat(40);
+        // Emitted from a plain thread: a task that wakes the model task from a worker
+        // leaves it in that worker's LIFO slot, which no other worker steals, so it
+        // would not run until the producer yields. Real producers are not that tight.
+        let producer = tokio::task::spawn_blocking({
+            let (bus, body) = (bus.clone(), body.clone());
+            move || {
+                for n in 0..BURST {
+                    let event = match n % 100 {
+                        0..=93 => Event::new(body_delta(RUNS[n % 4], &body)),
+                        _ if deltas_only => Event::new(body_delta(RUNS[n % 4], &body)),
+                        94 | 95 => {
+                            activity_start(&format!("c{cycle}-{n}"), "shell", serde_json::json!({}))
+                        }
+                        96 | 97 => activity_done(&format!("c{cycle}-{}", n - 2), 1500, false),
+                        _ => shell_output_event(n as u64, &"x".repeat(512), "running"),
+                    };
+                    bus.emit(event);
+                    // Spreads the load; it is not a synchronization point.
+                    if n % batch == batch - 1 {
+                        #[cfg_attr(
+                            dylint_lib = "evorch_lints",
+                            allow(
+                                evorch_std_thread_sleep,
+                                reason = "measurement load pacing on the sender's own thread, not a wait for completion"
+                            )
+                        )]
+                        std::thread::sleep(pause);
+                    }
+                }
+            }
+        });
+        let sent_at = std::time::Instant::now();
+        producer.await.unwrap();
+        let rate = BURST as f64 / sent_at.elapsed().as_secs_f64();
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
+        let sentinel = cycle as u64 + 1;
+        bus.emit(reminder_event("lane-0", sentinel));
+        // The last event is processed once its notice is published.
+        loop {
+            drained.borrow_and_update();
+            if replayed_reminders(&p).contains(&sentinel) {
+                break;
+            }
+            drained.changed().await.unwrap();
+        }
+        p.flush_composing(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600 * (cycle as u64 + 1)),
+        );
+        let previewed = composing_replay(&p)
+            .iter()
+            .any(|(_, text)| text.as_deref().is_some_and(|text| text.contains(&body)));
+        let mut reasons = Vec::new();
+        let mut dropped = 0;
+        for epoch in epoch_before..p.instance_epoch().get() {
+            for line in log_capture::epoch_changes(epoch) {
+                reasons.push(line.text("reason").to_owned());
+                dropped += line.number("dropped");
+            }
+        }
+        lagged_epochs += reasons.iter().filter(|r| *r == "BusLagged").count();
+        dropped_total += dropped;
+        previews_seen += usize::from(previewed);
+        println!(
+            "cycle={cycle} sent_per_s={rate:.0} epoch_changes={} reasons={reasons:?} dropped={dropped} sentinel=processed preview_of_this_cycle={}",
+            reasons.len(),
+            if previewed { "yes" } else { "no" },
+        );
+    }
+    println!(
+        "total: epoch_diff={} bus_lagged_epoch_changes={lagged_epochs} sum_dropped={dropped_total} cycles_with_preview={previews_seen}/{CYCLES}",
+        p.instance_epoch().get() - first_epoch,
+    );
+}
+
+fn filler_delta() -> Event {
+    Event::new(event_bus::MessageEvent::ReasoningDelta {
+        run_id: None,
+        delta: "thinking".into(),
+    })
+}
+
+#[test]
+fn refresh_reads_the_bus_ahead_but_keeps_its_boundary_order() {
+    let (rt, dir, store, p, _clock, bus) = activity_fixture();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    // The run exists in storage only: the refresh in flight reads it, the
+    // compaction below belongs to it, and it is published after the refresh.
+    seed_run_models(&store, dir.path(), [("new-thread", "new-run")]);
+    let epoch = p.instance_epoch().get();
+    let mut read_ahead = p.read_ahead.subscribe();
+    let (entered, release) = hold_next_refresh(&p);
+    rt.block_on(async {
+        bus.emit(activity_start("A", "shell", serde_json::json!({})));
+        entered.await.unwrap();
+        // More than the ring (128) holds, in chunks the batch limit would take whole.
+        let mut read = 0;
+        let mut emit = |events: Vec<Event>| {
+            read += events.len();
+            for event in events {
+                bus.emit(event);
+            }
+            read
+        };
+        let chunks = [
+            vec![
+                reminder_event("thread", 1),
+                Event::new(LifecycleEvent::RunProgress {
+                    run_id: "new-run".into(),
+                    activity: event_bus::RunActivity::Compaction,
+                    compaction_operation_id: Some("op".into()),
+                    context: None,
+                }),
+            ],
+            (0..64).map(|_| filler_delta()).collect(),
+            (0..64).map(|_| filler_delta()).collect(),
+            (0..64).map(|_| filler_delta()).collect(),
+            (0..64).map(|_| filler_delta()).collect(),
+            vec![reminder_event("thread", 2)],
+        ];
+        for chunk in chunks {
+            let total = emit(chunk);
+            read_ahead.wait_for(|count| *count >= total).await.unwrap();
+        }
+    });
+    assert_eq!(p.instance_epoch().get(), epoch, "reading ahead is no lag");
+    assert_eq!(*p.model_refreshes.borrow(), 0, "the refresh is still held");
+
+    release.send(()).unwrap();
+    let seen = rt.block_on(async {
+        let mut seen = Vec::new();
+        loop {
+            match sub.recv().await.expect("open subscription").event {
+                UiEvent::Execution(ExecutionEvent::ToolStarted { .. }) => {
+                    seen.push("ToolStarted".to_owned());
+                }
+                UiEvent::Conversation(ConversationEvent::ReminderChanged { revision, .. }) => {
+                    seen.push(format!("ReminderChanged({})", revision.0));
+                    if revision.0 == 2 {
+                        break;
+                    }
+                }
+                UiEvent::Conversation(ConversationEvent::CompactionChanged(change)) => {
+                    seen.push(format!("CompactionChanged({})", change.run.as_str()));
+                }
+                UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                    panic!("unexpected resync: {reason:?}")
+                }
+                _ => {}
+            }
+        }
+        seen
+    });
+    assert_eq!(
+        seen,
+        [
+            "ToolStarted",
+            "ReminderChanged(1)",
+            "CompactionChanged(new-run)",
+            "ReminderChanged(2)",
+        ]
+    );
+    assert_eq!(p.instance_epoch().get(), epoch);
+}
+
+#[test]
+fn a_full_read_ahead_keeps_what_it_read_and_leaves_loss_to_the_bus() {
+    log_capture::install();
+    let (rt, _dir, _store, p, _clock, bus) = activity_fixture();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    p.read_ahead_limit.store(16, Ordering::Relaxed);
+    let replay_before = p.state.lock().unwrap().replay.len();
+    let before = p.instance_epoch().get();
+    let mut read_ahead = p.read_ahead.subscribe();
+    let mut drained = p.model_event_batches.subscribe();
+    let (entered, release) = hold_next_refresh(&p);
+    let terminal = rt.block_on(async {
+        bus.emit(activity_start("pre", "shell", serde_json::json!({})));
+        entered.await.unwrap();
+        for revision in 0..16 {
+            bus.emit(reminder_event("thread", revision));
+        }
+        read_ahead.wait_for(|count| *count >= 16).await.unwrap();
+        // The read-ahead is full: these stay in the ring (128), which overflows.
+        for _ in 0..199 {
+            bus.emit(filler_delta());
+        }
+        bus.emit(reminder_event("thread", 100));
+        release.send(()).unwrap();
+        let terminal = resync_terminal(&mut sub).await;
+        loop {
+            drained.borrow_and_update();
+            if replayed_reminders(&p).contains(&100) {
+                break;
+            }
+            drained.changed().await.unwrap();
+        }
+        terminal
+    });
+    assert_eq!(
+        terminal.event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::EpochChanged
+        })
+    );
+
+    // The first change is the bus's own loss: everything read ahead was
+    // processed before it, and nothing was lost on this side.
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "BusLagged");
+    // ToolStarted(pre) from the refresh, then the sixteen reminders read ahead.
+    assert_eq!(line.number("replay_events"), replay_before as u64 + 17);
+    assert_eq!(line.number("dropped"), 200 - 128);
+    // A fault the bus re-emits after a lag may cost a further, smaller change.
+    for epoch in before + 1..p.instance_epoch().get() {
+        for line in log_capture::epoch_changes(epoch) {
+            assert_eq!(line.text("reason"), "BusLagged");
+            assert!(line.number("dropped") >= 1, "{line:?}");
+        }
+    }
+    let state = p.state.lock().unwrap();
+    assert!(state.activities.is_empty(), "the lag clears the activity");
+}
+
+fn bus_input_limits(events: usize, bytes: usize) -> AheadLimits {
+    AheadLimits { events, bytes }
+}
+
+#[tokio::test]
+async fn bus_input_serves_what_it_holds_before_the_receiver_in_bus_order() {
+    let bus = EventBus::new(16);
+    let mut input = BusInput::new(bus.subscribe());
+    let limits = bus_input_limits(16, usize::MAX);
+    for n in 0..3 {
+        bus.emit(wakeup(n));
+    }
+    for _ in 0..2 {
+        let result = input.receiver.recv().await;
+        input.hold(result, limits);
+    }
+    bus.emit(wakeup(3));
+    for n in 0..4 {
+        assert_eq!(input.recv().await.unwrap().kind, wakeup(n).kind);
+    }
+}
+
+#[tokio::test]
+async fn bus_input_never_holds_more_than_the_count_limit() {
+    let bus = EventBus::new(32);
+    let mut input = BusInput::new(bus.subscribe());
+    let limits = bus_input_limits(3, usize::MAX);
+    for n in 0..10 {
+        bus.emit(wakeup(n));
+    }
+    let mut keeps_reading = true;
+    while input.has_room(limits) {
+        let result = input.receiver.recv().await;
+        keeps_reading = input.hold(result, limits);
+    }
+    assert!(!keeps_reading);
+    assert_eq!(input.ahead.len(), 3);
+    // What it did not read waits in the receiver, in order.
+    for n in 0..10 {
+        assert_eq!(input.recv().await.unwrap().kind, wakeup(n).kind);
+    }
+}
+
+#[tokio::test]
+async fn bus_input_keeps_a_lag_or_a_close_in_place_and_stops_reading() {
+    let bus = EventBus::new(2);
+    let mut input = BusInput::new(bus.subscribe());
+    let limits = bus_input_limits(16, usize::MAX);
+    for n in 0..5 {
+        bus.emit(wakeup(n));
+    }
+    let lagged = input.receiver.recv().await;
+    assert_eq!(lagged, Err(RecvError::Lagged(3)));
+    assert!(!input.hold(lagged, limits), "no reading past a lag");
+    assert!(!input.hold(Err(RecvError::Closed), limits));
+    assert_eq!(input.ahead.len(), 2, "an error counts toward the limit");
+    assert_eq!(input.recv().await, Err(RecvError::Lagged(3)));
+    assert_eq!(input.recv().await, Err(RecvError::Closed));
+    assert!(input.ahead.is_empty(), "both came from the held queue");
+}
+
+#[tokio::test]
+async fn bus_input_goes_past_the_byte_budget_by_exactly_the_event_that_crossed_it() {
+    let bus = EventBus::new(16);
+    let mut input = BusInput::new(bus.subscribe());
+    let size = ahead_size(&Ok(wakeup(0)));
+    // Room for two whole events and a part of the third.
+    let limits = bus_input_limits(usize::MAX, 2 * size + 1);
+    for n in 0..5 {
+        bus.emit(wakeup(n));
+    }
+    let mut reads = 0;
+    while input.has_room(limits) {
+        let result = input.receiver.recv().await;
+        input.hold(result, limits);
+        reads += 1;
+    }
+    assert_eq!(reads, 3);
+    assert_eq!(input.ahead_bytes, 3 * size);
+}
+
+#[test]
+fn ahead_size_counts_large_text_and_json_bodies() {
+    use event_bus::{MessageEvent, ToolEvent};
+    const BODY: usize = 32 * 1024;
+    let text = "x".repeat(BODY);
+    let held = |event: Event| ahead_size(&Ok(event));
+    let delta = held(Event::new(MessageEvent::MessageDelta {
+        run_id: Some("run".into()),
+        delta: text.clone(),
+    }));
+    assert!(delta >= BODY, "{delta}");
+    let output = held(shell_output_event(0, &text, "running"));
+    assert!(output >= BODY, "{output}");
+    let call_delta = held(Event::new(MessageEvent::ToolCallDelta {
+        run_id: Some("run".into()),
+        index: 0,
+        call_id: None,
+        tool_name: None,
+        arguments_delta: text.clone(),
+    }));
+    assert!(call_delta >= BODY, "{call_delta}");
+    // Kinds without a summed field count their serialized length, twice.
+    let completed = held(Event::new(MessageEvent::MessageCompleted {
+        run_id: "run".into(),
+        text: text.clone(),
+    }));
+    assert!(completed >= 2 * BODY, "{completed}");
+    let nested = serde_json::json!({ "a": { "b": [text.clone(), { "c": text }] } });
+    let started = Event::new(ToolEvent::ToolStarted {
+        run_id: Some("run".into()),
+        call_id: "call".into(),
+        parent_call_id: None,
+        tool_name: "shell".into(),
+        input: Some(nested),
+    });
+    let serialized = serde_json::to_vec(&started.kind).unwrap().len();
+    assert!(held(started) >= 2 * serialized);
+    assert!(ahead_size(&Err(RecvError::Closed)) > 0);
+}
+
+#[tokio::test]
+async fn bus_input_returns_its_capacity_once_it_is_empty_again() {
+    let bus = EventBus::new(8192);
+    let mut input = BusInput::new(bus.subscribe());
+    let limits = bus_input_limits(usize::MAX, usize::MAX);
+    for n in 0..5000 {
+        bus.emit(wakeup(n));
+    }
+    for _ in 0..5000 {
+        let result = input.receiver.recv().await;
+        input.hold(result, limits);
+    }
+    assert!(input.ahead.capacity() >= 5000);
+    for _ in 0..5000 {
+        input.recv().await.unwrap();
+    }
+    assert!(input.ahead.capacity() <= AHEAD_KEEP_CAPACITY);
+    assert_eq!(input.ahead_bytes, 0);
+}
