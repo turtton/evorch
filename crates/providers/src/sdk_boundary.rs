@@ -201,6 +201,33 @@ impl VersionField {
     }
 }
 
+/// How the confirmed transcript copy cannot be trusted (and the record holds nothing unfinished),
+/// for a restart's host summary. A copy that is longer than the confirmed position is not one of
+/// these: it stays refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFault {
+    /// The copy exists but cannot be read (an I/O error or a damaged file).
+    Unreadable,
+    /// The copy ends before the confirmed position: a lost tail.
+    TailMissing,
+    /// The copy has the confirmed shape with other content.
+    ContentAltered,
+    /// The copy's opaque provider blocks (thinking) are not the confirmed ones.
+    OpaqueMismatch,
+}
+
+impl CopyFault {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::TailMissing => "tail_missing",
+            Self::ContentAltered => "content_altered",
+            Self::OpaqueMismatch => "opaque_mismatch",
+        }
+    }
+}
+
 /// What a refused resume found, in the terms of the boundary's restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
@@ -215,6 +242,10 @@ pub enum Finding {
     /// The saved session was started with another tool catalog than the request's, and nothing
     /// proves why; nothing else differs.
     CatalogChanged,
+    /// The transcript copy cannot be trusted: it is unreadable, ends before the confirmed
+    /// position, or differs from it in content or opaque blocks. The record holds no turn,
+    /// first request or call that is unfinished.
+    CopyDiverged(CopyFault),
 }
 
 /// A finding tied to the boundary (and so the restart) it was made for.
@@ -246,6 +277,9 @@ impl fmt::Display for BoundaryDiagnosis {
             }
             Finding::CatalogChanged => {
                 f.write_str("the saved session was started with another tool catalog")
+            }
+            Finding::CopyDiverged(fault) => {
+                write!(f, "the session copy cannot be trusted ({})", fault.as_str())
             }
             Finding::VersionDifference(fields) => write!(
                 f,
@@ -1003,6 +1037,33 @@ mod tests {
             first.to_string(),
             "boundary b-1 of run-1 (cold+seal): the session copy is missing"
         );
+    }
+
+    // Given: a boundary of a planned restart, diagnosed with each way a copy cannot be trusted
+    // When: the diagnosis is shown
+    // Then: it names the fault, in the words its recorded string uses
+    #[test]
+    fn an_untrusted_copy_is_shown_with_its_fault() {
+        for (fault, shown) in [
+            (CopyFault::Unreadable, "unreadable"),
+            (CopyFault::TailMissing, "tail_missing"),
+            (CopyFault::ContentAltered, "content_altered"),
+            (CopyFault::OpaqueMismatch, "opaque_mismatch"),
+        ] {
+            let b = boundary(vec![BoundaryFact::Planned(RestartFact::default())]);
+            let claimed = b
+                .offer("run-1", "m", true)
+                .unwrap()
+                .claim("run-1", Some("m"))
+                .unwrap();
+            let diagnosis = claimed.diagnose(Finding::CopyDiverged(fault));
+            assert_eq!(
+                diagnosis.to_string(),
+                format!(
+                    "boundary b-1 of run-1 (planned): the session copy cannot be trusted ({shown})"
+                )
+            );
+        }
     }
 
     fn restored_of(old: &str, new: &str) -> RestoredFact {
