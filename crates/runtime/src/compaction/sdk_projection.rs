@@ -1037,9 +1037,23 @@ pub(super) fn finished_carried_blocks(
             out.extend(blocks.map(|(_, block)| block.clone()));
             continue;
         }
+        // The heading names the place of the message's first quoted text, also when an image
+        // comes before it.
+        let first_text = message.content.iter().enumerate().find_map(|(at, block)| {
+            matches!(block, ContentBlock::Text { text }
+                if safe_block(text).is_some_and(|safe| !safe.trim().is_empty()))
+            .then_some(at)
+        });
+        let head = match first_text {
+            Some(at) => format!(
+                "{EARLIER_INPUT_HEADING} 原本=history_read(source=self, offset={})\n",
+                offsets[index][at]
+            ),
+            None => format!("{EARLIER_INPUT_HEADING}\n"),
+        };
         let mut heading = String::new();
         let mut headed = false;
-        for (block_index, block) in blocks {
+        for (_, block) in blocks {
             match block {
                 ContentBlock::Text { text } => {
                     let safe = safe_block(text).ok_or(ProjectionError::UnsafeInput(index))?;
@@ -1048,10 +1062,7 @@ pub(super) fn finished_carried_blocks(
                     }
                     if !headed {
                         headed = true;
-                        heading = format!(
-                            "{EARLIER_INPUT_HEADING} 原本=history_read(source=self, offset={})\n",
-                            offsets[index][block_index]
-                        );
+                        heading.clone_from(&head);
                     }
                     out.push(ContentBlock::Text {
                         text: format!(
@@ -1064,7 +1075,7 @@ pub(super) fn finished_carried_blocks(
                 other => {
                     if !headed {
                         headed = true;
-                        heading = format!("{EARLIER_INPUT_HEADING}\n");
+                        heading.clone_from(&head);
                     }
                     if !heading.is_empty() {
                         out.push(ContentBlock::Text {
@@ -1119,6 +1130,7 @@ pub(super) fn calls_recorded(
     (start, end): (usize, usize),
     data: &SdkProjection,
 ) -> Result<(), CallsRecord> {
+    let offsets = evidence_offsets(messages);
     for index in start..end.min(messages.len()) {
         let message = &messages[index];
         if message.role != Role::Assistant
@@ -1129,9 +1141,9 @@ pub(super) fn calls_recorded(
         {
             continue;
         }
-        if match_batch(messages, index).is_err() {
+        let Ok(matched) = match_batch(messages, index) else {
             return Err(CallsRecord::Mismatched);
-        }
+        };
         if data.results_batch == Some(index) {
             continue;
         }
@@ -1139,11 +1151,20 @@ pub(super) fn calls_recorded(
             let ContentBlock::ToolUse { id, .. } = block else {
                 continue;
             };
-            let id = displayed(id);
+            // A call is told apart by the place of its result record, never by the ID as the
+            // summary shows it: two IDs can show as the same redacted text.
+            let found = matched
+                .iter()
+                .find(|call| call.call.id == id)
+                .ok_or(CallsRecord::Mismatched)?;
+            let offset = result_offset(&offsets, messages, found.message, id);
             let kept = data.progress.iter().any(|field| {
                 field.kind == ProgressKind::Call
                     && field.source == index
-                    && field.call.as_ref().is_some_and(|call| call.id == id)
+                    && field
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.evidence_offset == offset)
             });
             if !kept {
                 return Err(CallsRecord::Omitted);

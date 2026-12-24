@@ -948,7 +948,7 @@ fn a_generic_failure_class_is_not_a_chat_resume_suppression_and_resume_still_res
     );
 }
 
-const SDK_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. This build continues such a run only when the user sends a message to the thread's root conversation, and nothing was sent now. Send a message to the root conversation to continue, or start a new run or thread";
+const SDK_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
 const SDK_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released, and nothing was sent. Send the message again in a moment, or start a new run or thread";
 
 /// One failed wake of a lane root, whose refusal the runtime may have named.
@@ -1017,11 +1017,10 @@ fn the_whole_sdk_reason_is_in_the_attention_preview() {
             project_id: None,
         };
         let items = f.db().lane_attention(filter, None, 20).unwrap().items;
-        // The preview keeps the first 256 bytes: a reason that is longer than the room left in it
-        // is shown from its start (the report itself keeps the whole of it).
-        let shown = &reason[..reason.len().min(120)];
+        // The preview keeps the first 256 bytes: each of these reasons, the way on included, is
+        // whole in it.
         assert!(
-            items.iter().any(|item| item.summary.contains(shown)),
+            items.iter().any(|item| item.summary.contains(reason)),
             "{items:?}"
         );
     }

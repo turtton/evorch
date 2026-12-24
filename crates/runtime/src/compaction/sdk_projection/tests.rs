@@ -1142,6 +1142,45 @@ fn an_answered_input_is_carried_as_a_record_and_the_current_one_as_it_is() {
     );
 }
 
+// Given: an answered input that starts with an image and has its text after it
+// When: the carried blocks of the range are built
+// Then: the record's heading names the place of the text, the text is quoted under it and the
+//       image rides along
+#[test]
+fn an_answered_input_that_starts_with_an_image_still_names_the_place_of_its_text() {
+    let mut first = text(Role::User, "");
+    first.content = vec![
+        image("CCCC"),
+        ContentBlock::Text {
+            text: "words after the image".into(),
+        },
+    ];
+    let messages = vec![
+        text(Role::System, "system"),
+        text(Role::User, "goal"),
+        first,
+        text(Role::Assistant, "answered"),
+        text(Role::User, "current input"),
+    ];
+    let blocks = finished_carried_blocks(&messages, (2, 5)).unwrap();
+    let texts = texts_of(&blocks);
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[0].starts_with(EARLIER_INPUT_HEADING), "{}", texts[0]);
+    assert!(
+        texts[0].contains("原本=history_read(source=self, offset=1)"),
+        "the text is the second one of the history, the image is not counted: {}",
+        texts[0]
+    );
+    assert_eq!(texts[1], "> words after the image\n");
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count(),
+        1
+    );
+}
+
 // Given: the last assistant reply is a tool call, and the results that follow it carry text and
 //        an image, after a plain input that came between the reply and its results
 // When: the carried blocks of the range are built

@@ -206,7 +206,7 @@ const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend an
 
 /// Why a finished run is not continued by a delivery that is no message of its user (a lane's
 /// wake, a retained wait, a parent's send): its SDK session ended with it.
-pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. This build continues such a run only when the user sends a message to the thread's root conversation, and nothing was sent now. Send a message to the root conversation to continue, or start a new run or thread";
+pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
 
 /// The same, while the end of the run's session is still being carried out.
 pub(crate) const RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released, and nothing was sent. Send the message again in a moment, or start a new run or thread";
