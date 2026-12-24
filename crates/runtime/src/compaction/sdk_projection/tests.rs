@@ -1070,3 +1070,152 @@ fn the_omitted_count_is_kept_when_the_whole_record_does_not_fit() {
     assert_eq!(built.data.omitted_calls, 3);
     assert!(built.body.len() <= smallest + note.len());
 }
+
+fn image(data: &str) -> ContentBlock {
+    ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: data.into(),
+    }
+}
+
+fn texts_of(blocks: &[ContentBlock]) -> Vec<&str> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a finished run's history with inputs before its last assistant reply (a plain one, and
+//        text and an image that came with a result) and one after it
+// When: the carried blocks of the range are built
+// Then: the inputs a reply followed are records (heading, place, quote; the image as it is; the
+//       result itself left out), and the input after the last reply is handed on as it is
+#[test]
+fn an_answered_input_is_carried_as_a_record_and_the_current_one_as_it_is() {
+    let mut with_result = batch("t1", "result body")[1].clone();
+    with_result.content.push(ContentBlock::Text {
+        text: "note beside the result".into(),
+    });
+    with_result.content.push(image("AAAA"));
+    let messages = vec![
+        text(Role::System, "system"),
+        text(Role::User, "goal"),
+        text(Role::User, "first input"),
+        batch("t1", "")[0].clone(),
+        with_result,
+        text(Role::Assistant, "answered"),
+        text(Role::User, "current input"),
+    ];
+    let blocks = finished_carried_blocks(&messages, (2, 7)).unwrap();
+    let texts = texts_of(&blocks);
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[0].starts_with(EARLIER_INPUT_HEADING), "{}", texts[0]);
+    assert!(texts[0].contains("原本=history_read(source=self, offset="));
+    assert!(texts[0].ends_with("> first input\n"), "{}", texts[0]);
+    assert!(texts[1].starts_with(EARLIER_INPUT_HEADING), "{}", texts[1]);
+    assert!(
+        texts[1].ends_with("> note beside the result\n"),
+        "{}",
+        texts[1]
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count(),
+        1,
+        "the image rides along with its record"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("result body")),
+        "the result itself is not carried"
+    );
+    assert_eq!(
+        blocks.last(),
+        Some(&ContentBlock::Text {
+            text: "current input".into()
+        }),
+        "the input after the last reply is neither quoted nor labelled"
+    );
+}
+
+// Given: the last assistant reply is a tool call, and the results that follow it carry text and
+//        an image, after a plain input that came between the reply and its results
+// When: the carried blocks of the range are built
+// Then: none of it is a record: the input, the text and the image are handed on as they are, in
+//       order, and the result is left out
+#[test]
+fn input_after_the_last_reply_keeps_its_order_and_its_images_without_the_result() {
+    let mut with_result = batch("t1", "result body")[1].clone();
+    with_result.content.push(ContentBlock::Text {
+        text: "note beside the result".into(),
+    });
+    with_result.content.push(image("BBBB"));
+    let messages = vec![
+        text(Role::System, "system"),
+        text(Role::User, "goal"),
+        batch("t1", "")[0].clone(),
+        text(Role::User, "input between the reply and its result"),
+        with_result,
+    ];
+    let blocks = finished_carried_blocks(&messages, (2, 5)).unwrap();
+    assert_eq!(
+        blocks,
+        vec![
+            ContentBlock::Text {
+                text: "input between the reply and its result".into()
+            },
+            ContentBlock::Text {
+                text: "note beside the result".into()
+            },
+            image("BBBB"),
+        ]
+    );
+}
+
+// Given: carried blocks of text and an image
+// When: the bytes the checkpoint budget counts are taken
+// Then: the text and the image data are counted, nothing else
+#[test]
+fn the_budget_counts_the_text_and_the_image_data_of_added_blocks() {
+    let blocks = vec![
+        ContentBlock::Text { text: "abc".into() },
+        image("DDDDD"),
+        ContentBlock::Reasoning { text: "x".into() },
+    ];
+    assert_eq!(blocks_bytes(&blocks), 3 + 5);
+    assert_eq!(blocks_bytes(&[]), 0);
+}
+
+// Given: a history of three completed batches built into a checkpoint
+// When: the calls of the range are checked against the checkpoint's own record
+// Then: they are recorded (the latest in the results column, the earlier ones among the earlier
+//       calls); a record that lost a call or a result that does not match its call is told apart
+#[test]
+fn every_call_of_the_range_is_recorded_once_or_the_reason_is_named() {
+    let mut messages = silent_steps(2);
+    messages.extend(batch("last", "latest result"));
+    let built = run(&inputs(&messages, None, 16_384)).unwrap();
+    let range = (2, messages.len());
+    assert_eq!(calls_in(&messages, range), 3);
+    assert!(calls_recorded(&messages, range, &built.data).is_ok());
+
+    let mut lost = built.data.clone();
+    lost.progress.pop();
+    assert!(matches!(
+        calls_recorded(&messages, range, &lost),
+        Err(CallsRecord::Omitted)
+    ));
+
+    let mut mismatched = messages.clone();
+    if let ContentBlock::ToolResult { tool_call_id, .. } = &mut mismatched[3].content[0] {
+        *tool_call_id = "another".into();
+    }
+    assert!(matches!(
+        calls_recorded(&mismatched, range, &built.data),
+        Err(CallsRecord::Mismatched)
+    ));
+}
