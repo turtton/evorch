@@ -563,9 +563,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 68 added the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
 // `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which a version 67 peer cannot encode or decode, so a
 // version 68 client refuses a version 67 core at the handshake.
+// Version 72 added `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LaneDetail::attention_unreadable` and
+// `LaneSummary::latest_report_seq` and `latest_report_preview`, which a version 71 or earlier peer cannot decode, so a
+// version 72 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(68));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(72));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -635,6 +638,10 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(65),
         ProtocolVersion(66),
         ProtocolVersion(67),
+        ProtocolVersion(68),
+        ProtocolVersion(69),
+        ProtocolVersion(70),
+        ProtocolVersion(71),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

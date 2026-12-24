@@ -163,7 +163,10 @@ impl ProtocolVersion {
     /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
     /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and variants).
-    pub const CURRENT: Self = Self(68);
+    /// Version 72 adds `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LeadAttentionPage`,
+    /// `LaneDetail::attention_unreadable` and `LaneSummary::{latest_report_seq, latest_report_preview}`, which an
+    /// earlier peer cannot decode (it denies unknown fields and variants).
+    pub const CURRENT: Self = Self(72);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
