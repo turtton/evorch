@@ -135,3 +135,40 @@ fn a_leftover_fast_suffix_is_an_ordinary_model_id() {
     assert_eq!(candidate.model.as_deref(), Some("gpt-6-astra+fast"));
     assert_eq!(candidate.speed, ModelSpeed::Standard);
 }
+
+// Given: a Custom (openai-compatible) route that uses Fast, with `supports_fast` off or on
+// When: loaded strictly
+// Then: it loads either way and the route keeps Fast; the switch reads back as written
+#[test]
+fn a_custom_fast_route_loads_whether_or_not_fast_is_enabled() {
+    for (switch, expected) in [
+        ("", false),
+        ("supports_fast = false\n", false),
+        ("supports_fast = true\n", true),
+    ] {
+        let document = format!(
+            r#"
+version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:11434/v1"
+api_key_env = "LOCAL_API_KEY"
+models = ["m"]
+default_model = "m"
+{switch}
+[routing.routes]
+main = [{{ profile = "local", model = "m", speed = "fast" }}]
+"#
+        );
+        let config = load_strict(&document).unwrap_or_else(|error| panic!("{switch:?}: {error}"));
+        assert_eq!(
+            config.providers["local"].supports_fast, expected,
+            "{switch:?}"
+        );
+        assert_eq!(
+            config.routing.routes["main"][0].speed,
+            ModelSpeed::Fast,
+            "{switch:?}"
+        );
+    }
+}

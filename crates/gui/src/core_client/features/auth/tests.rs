@@ -155,6 +155,7 @@ fn provider(name: &str, kind: ProviderKind, credential: CredentialRef) -> Provid
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
         management_credential: None,
+        supports_fast: false,
     }
 }
 

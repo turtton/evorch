@@ -2369,6 +2369,10 @@
           "format": "uint32",
           "minimum": 0
         },
+        "supports_fast": {
+          "description": "Whether this `openai-compatible` endpoint accepts the `service_tier` that `speed = \"fast\"` sends.\nWhen false the settings screen does not offer Fast; a saved `speed = \"fast\"` still loads and is still\nsent. Other types ignore it.",
+          "type": "boolean"
+        },
         "type": {
           "description": "Alias of `provider_type`.",
           "$ref": "#/$defs/ProviderTypeConfig"

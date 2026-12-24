@@ -557,9 +557,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 65 client refuses a version 64 core at the handshake.
 // Version 66 added `LanePage::unreadable_lanes` (ListLanes), which a version 65 peer cannot decode, so a version 66
 // client refuses a version 65 core at the handshake.
+// Version 67 added `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
+// `ProviderInput::OpenaiCompatible::supports_fast`, which a version 66 peer cannot decode, so a version 67
+// client refuses a version 66 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(66));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(67));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -627,6 +630,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(63),
         ProtocolVersion(64),
         ProtocolVersion(65),
+        ProtocolVersion(66),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

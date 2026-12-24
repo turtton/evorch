@@ -6,7 +6,8 @@
 //!   offer choices (provider names, models with their kind, what a route can be used for,
 //!   the effort levels a route accepts). It is read from the file alone (the built-in layer
 //!   and `config.toml`): included files and the environment are not part of it, and the core
-//!   checks every save in its layered configuration.
+//!   checks every save in its layered configuration, except `providers[].attributes.fast_not_enabled`,
+//!   which follows the layered `supports_fast` of the same read (the value the provider screen shows).
 //! * A command changes **one item** of one profile: a route, a role with its categories, or a
 //!   whole profile (create, delete). Every command quotes the revision the view was read at
 //!   and ends as a settings operation, like the other saves; none of them applies anything

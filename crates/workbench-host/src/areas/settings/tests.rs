@@ -182,7 +182,7 @@ fn the_snapshot_and_the_binding_view_are_made_from_one_read() {
     let read = store.saved_text();
     std::fs::write(&file, B).unwrap();
     let (snapshot, _) = store.snapshot_of(&read, None);
-    let bindings = bindings::SavedBindings::of(&read);
+    let bindings = bindings::SavedBindings::of(&read, &snapshot);
     assert_eq!(snapshot.revision, revision_of(A.as_bytes()));
     assert_eq!(snapshot.document, A);
     assert_eq!(bindings.revision(), &snapshot.revision);

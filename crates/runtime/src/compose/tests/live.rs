@@ -102,6 +102,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         )]),
         routing: RoutingConfig {

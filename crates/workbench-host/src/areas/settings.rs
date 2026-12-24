@@ -444,7 +444,7 @@ impl SettingsArea {
         let applied = store.revision().unwrap_or_else(|_| revision_of(&[]));
         let saved = store.saved_text();
         let (snapshot, diagnostic_routes) = store.snapshot_of(&saved, Some(&applied));
-        let bindings = bindings::SavedBindings::of(&saved);
+        let bindings = bindings::SavedBindings::of(&saved, &snapshot);
         let profiles = store.profile_names();
         let features = feature_options::SavedFeatures::read(&store);
         Self {
@@ -1133,11 +1133,9 @@ impl Inner {
         // revision a client quotes from either is the one of the same bytes.
         let ((mut fresh, routes), saved_bindings, profiles) = Self::blocking(move || {
             let saved = store.saved_text();
-            (
-                store.snapshot_of(&saved, applied.as_ref()),
-                bindings::SavedBindings::of(&saved),
-                store.profile_names(),
-            )
+            let (snapshot, routes) = store.snapshot_of(&saved, applied.as_ref());
+            let bindings = bindings::SavedBindings::of(&saved, &snapshot);
+            ((snapshot, routes), bindings, store.profile_names())
         })
         .await?;
         let saved_features = {

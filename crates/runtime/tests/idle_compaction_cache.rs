@@ -316,6 +316,7 @@ fn base_config(server_uri: &str) -> Config {
             sdk_live: None,
             sdk_fallback: None,
             max_concurrent_requests: None,
+            supports_fast: false,
         },
     );
     config.routing.routes.insert(

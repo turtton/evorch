@@ -253,6 +253,7 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
                         stop_at_quota_used_percent: None,
                         stop_below_balance_usd: None,
                         management_credential: None,
+                        supports_fast: false,
                     },
                     management_key: None,
                 },

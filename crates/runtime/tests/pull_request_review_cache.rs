@@ -793,6 +793,7 @@ async fn merge_run(project: &std::path::Path, viewed: &str) -> MergeRun {
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         )]),
         compaction: config::CompactionConfig {

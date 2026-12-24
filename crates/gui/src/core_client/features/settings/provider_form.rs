@@ -396,6 +396,9 @@ pub(super) struct ProviderForm {
     pub default_model: String,
     /// Whether the footer shows the quota of the provider (only a kind with a quota has the switch).
     pub show_quota: bool,
+    /// Custom (OpenAI format) only: whether the endpoint accepts the `service_tier` Fast sends, so
+    /// Routing and the model picker offer Fast.
+    pub supports_fast: bool,
     /// The cap on inference requests in flight at once, as typed: empty for no limit.
     pub max_concurrent: String,
     /// The quota used (in percent) that stops new runs, as typed: empty for none.
@@ -430,9 +433,10 @@ pub(super) struct ProviderForm {
 }
 
 /// What the form writes beside the connection and the models: the quota switch, the cap on
-/// requests, the stop rules and the Management key reference.
+/// requests, the stop rules, the Management key reference and the Fast switch.
 #[derive(Debug, Clone, Default)]
 struct Written {
+    supports_fast: bool,
     show_quota: Option<bool>,
     max_concurrent_requests: Option<u32>,
     stop_at_quota_used_percent: Option<u8>,
@@ -501,6 +505,7 @@ impl ProviderForm {
             new_excluded: String::new(),
             default_model: defaults.default_model,
             show_quota: true,
+            supports_fast: false,
             max_concurrent: String::new(),
             stop_percent: String::new(),
             stop_balance: String::new(),
@@ -538,6 +543,7 @@ impl ProviderForm {
                 self.api_format,
                 &self.api_key,
                 (&self.management_key, &self.management_credential),
+                self.supports_fast,
                 // A sign-in the core keeps for the form is something the person made.
                 self.signed_in.is_some(),
             ),
@@ -560,6 +566,7 @@ impl ProviderForm {
                 source.api_format,
                 &source.api_key,
                 (&source.management_key, &source.management_credential),
+                source.supports_fast,
                 source.signed_in.is_some(),
             ),
         )
@@ -1250,6 +1257,7 @@ impl ProviderForm {
             form.api_format = ApiFormat::Anthropic;
         }
         form.show_quota = view.show_quota;
+        form.supports_fast = view.supports_fast;
         form.management_credential
             .clone_from(&view.management_credential);
         form.source_quota_fetched = Some(view.quota_supported);
@@ -1311,6 +1319,31 @@ impl ProviderForm {
         (self.kind.quota_supported() && !self.show_quota).then_some(false)
     }
 
+    /// Whether the form turns Fast on: only a Custom provider that speaks the OpenAI format has
+    /// the switch, so no other form ever sends it.
+    fn fast_input(&self) -> bool {
+        self.kind == FormKind::Custom && self.api_format == ApiFormat::OpenAi && self.supports_fast
+    }
+
+    /// The Fast switch of a Custom provider that speaks the OpenAI format: what Routing and the
+    /// model picker offer for its models. A route that already uses Fast keeps it either way.
+    pub(super) fn draw_fast_offer(&mut self, ui: &mut egui::Ui) {
+        if self.kind != FormKind::Custom || self.api_format != ApiFormat::OpenAi {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label("Offer Fast speed");
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                switch(ui, &mut self.supports_fast, "Offer Fast speed");
+            });
+        });
+        ui.label(muted(
+            "Turn on only if this endpoint accepts `service_tier` (Fast sends `service_tier = \"priority\"`). Routes that already use Fast keep it either way.",
+        ));
+    }
+
     /// The cap the field holds: none for an empty field, else a positive whole number. A reason
     /// is returned for anything else, so the save is refused before it is sent.
     fn max_concurrent_input(&self) -> Result<Option<u32>, String> {
@@ -1330,6 +1363,7 @@ impl ProviderForm {
         written: Written,
     ) -> ProviderInput {
         let Written {
+            supports_fast,
             show_quota,
             max_concurrent_requests,
             stop_at_quota_used_percent,
@@ -1385,6 +1419,7 @@ impl ProviderForm {
                 stop_at_quota_used_percent,
                 stop_below_balance_usd,
                 management_credential,
+                supports_fast,
             },
         }
     }
@@ -1417,6 +1452,7 @@ impl ProviderForm {
         let show_quota = self.quota_input();
         let max_concurrent_requests = self.max_concurrent_input()?;
         let written = Written {
+            supports_fast: self.fast_input(),
             show_quota,
             max_concurrent_requests,
             stop_at_quota_used_percent: self.stop_percent_input()?,
@@ -1845,6 +1881,7 @@ mod tests {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
+                supports_fast: false,
             };
             let form = ProviderForm::from_view(&view).expect("an editable provider");
             let ProviderInput::OpenaiCompatible {
@@ -1953,6 +1990,7 @@ mod tests {
                 stop_at_quota_used_percent: None,
                 stop_below_balance_usd: None,
                 management_credential: None,
+                supports_fast: false,
             })
             .expect("a gateway is editable in the form");
             assert_eq!(reopened.kind, kind);
@@ -1989,6 +2027,7 @@ mod tests {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         };
         for credential in [
             CredentialRef::Env {
@@ -2137,6 +2176,7 @@ mod tests {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         };
         let opened = ProviderForm::from_view(&view).unwrap();
         assert_eq!(opened.max_concurrent, "6");
@@ -2152,5 +2192,59 @@ mod tests {
         })
         .unwrap();
         assert_eq!(without.max_concurrent, "");
+    }
+
+    // Given: a Custom provider that has Fast on, and the other kinds of form
+    // When: it is opened, turned off, and each form is saved with the switch set
+    // Then: the switch round-trips and counts as an edit; only a Custom provider that speaks the
+    //       OpenAI format sends it
+    #[test]
+    fn custom_fast_switch_round_trips_and_only_custom_sends_it() {
+        let view = ProviderView {
+            name: "p".into(),
+            kind: ProviderKind::OpenaiCompatible,
+            base_url: "https://x.test".into(),
+            credential: CredentialRef::Env { var: "KEY".into() },
+            models: Vec::new(),
+            excluded_models: Vec::new(),
+            default_model: "m".into(),
+            show_quota: false,
+            quota_supported: false,
+            max_concurrent_requests: None,
+            stop_at_quota_used_percent: None,
+            stop_below_balance_usd: None,
+            management_credential: None,
+            supports_fast: true,
+        };
+        let opened = ProviderForm::from_view(&view).unwrap();
+        assert!(opened.supports_fast);
+        assert_eq!(opened.to_input().unwrap().supports_fast(), Some(true));
+        let mut turned_off = opened.clone();
+        assert!(!turned_off.edited_from(&opened));
+        turned_off.supports_fast = false;
+        assert!(turned_off.edited_from(&opened), "turning it off is an edit");
+        assert_eq!(turned_off.to_input().unwrap().supports_fast(), Some(false));
+
+        let mut anthropic = opened.clone();
+        anthropic.api_format = ApiFormat::Anthropic;
+        assert_eq!(anthropic.to_input().unwrap().supports_fast(), None);
+
+        for kind in [
+            FormKind::Kimi,
+            FormKind::Openrouter,
+            FormKind::OpencodeGo,
+            FormKind::Neuralwatt,
+        ] {
+            let mut other = form(kind);
+            other.supports_fast = true;
+            assert_eq!(
+                other.to_input().unwrap().supports_fast(),
+                Some(false),
+                "{kind:?}"
+            );
+        }
+        let mut openai = form(FormKind::Openai);
+        openai.supports_fast = true;
+        assert_eq!(openai.to_input().unwrap().supports_fast(), None);
     }
 }

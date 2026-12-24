@@ -122,6 +122,7 @@ fn custom(name: &str, base_url: &str) -> ProviderInput {
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
         management_credential: None,
+        supports_fast: false,
     }
 }
 
@@ -614,6 +615,7 @@ async fn an_unusable_key_or_an_explicit_account_is_refused_with_no_effect() {
         stop_at_quota_used_percent: None,
         stop_below_balance_usd: None,
         management_credential: None,
+        supports_fast: false,
     };
     let cases = [
         save_with_key(

@@ -470,6 +470,7 @@ async fn watched_run_keeps_the_prefix(wire: Wire) {
                 sdk_live: None,
                 sdk_fallback: None,
                 max_concurrent_requests: None,
+                supports_fast: false,
             },
         )]),
         routing: config::RoutingConfig {

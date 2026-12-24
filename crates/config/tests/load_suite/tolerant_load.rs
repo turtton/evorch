@@ -209,3 +209,22 @@ models = [{ route = "unknown-model" }]
     assert!(!config.agents.reviewer.categories.contains_key("quick"));
     assert!(!config.agents.reviewer.categories.contains_key("unknown"));
 }
+
+// Given: a provider with `supports_fast` (a key an older document does not have)
+// When: loaded strictly and tolerantly
+// Then: both read it, and a document without it reads as off
+#[test]
+fn supports_fast_is_a_known_provider_key() {
+    let with = "[providers.local]\ntype = \"openai-compatible\"\nsupports_fast = true\n";
+    for strict in [true, false] {
+        assert!(
+            load(with, strict).unwrap().providers["local"].supports_fast,
+            "strict={strict}"
+        );
+        let without = "[providers.local]\ntype = \"openai-compatible\"\n";
+        assert!(
+            !load(without, strict).unwrap().providers["local"].supports_fast,
+            "strict={strict}"
+        );
+    }
+}

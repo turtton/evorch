@@ -695,6 +695,11 @@ pub struct ProviderProfileConfig {
     /// `{base_url}/key` with the normal key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management_credential: Option<CredentialRefConfig>,
+    /// Whether this `openai-compatible` endpoint accepts the `service_tier` that `speed = "fast"` sends.
+    /// When false the settings screen does not offer Fast; a saved `speed = "fast"` still loads and is still
+    /// sent. Other types ignore it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
 }
 
 impl ProviderProfileConfig {
@@ -926,6 +931,7 @@ impl Default for ProviderProfileConfig {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         }
     }
 }
@@ -954,6 +960,7 @@ struct ProviderProfileDe {
     stop_at_quota_used_percent: Option<u8>,
     stop_below_balance_usd: Option<u32>,
     management_credential: Option<CredentialRefConfig>,
+    supports_fast: bool,
 }
 
 // 省略フィールドは公開構造体の既定値で補完する (コンテナ serde(default) の契約)。
@@ -979,6 +986,7 @@ impl Default for ProviderProfileDe {
             stop_at_quota_used_percent: None,
             stop_below_balance_usd: None,
             management_credential: None,
+            supports_fast: false,
         }
     }
 }
@@ -1161,6 +1169,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             stop_at_quota_used_percent: value.stop_at_quota_used_percent,
             stop_below_balance_usd: value.stop_below_balance_usd,
             management_credential: value.management_credential,
+            supports_fast: value.supports_fast,
         })
     }
 }
@@ -1604,6 +1613,25 @@ default_model = "model-a"
         assert_eq!(profile.enabled_model_ids(), [OPENROUTER_DEFAULT_MODEL]);
         assert_eq!(profile.management_credential, None);
         assert!(profile.quota_supported() && profile.show_quota_enabled());
+    }
+
+    // Given: an openai-compatible profile with `supports_fast` omitted, or true / When: parsed and serialized
+    // Then: omitted is false and writes no key; true reads back
+    #[test]
+    fn supports_fast_is_off_unless_written() {
+        let omitted: ProviderProfileConfig =
+            toml::from_str(r#"type = "openai-compatible""#).expect("最小構成を解析できる");
+        assert!(!omitted.supports_fast);
+        let written = toml::to_string(&omitted).expect("直列化できる");
+        assert!(!written.contains("supports_fast"), "{written}");
+
+        let on: ProviderProfileConfig =
+            toml::from_str("type = \"openai-compatible\"\nsupports_fast = true\n")
+                .expect("true を解析できる");
+        assert!(on.supports_fast);
+        let written = toml::to_string(&on).expect("直列化できる");
+        let again: ProviderProfileConfig = toml::from_str(&written).expect("読み戻せる");
+        assert!(again.supports_fast, "{written}");
     }
 
     // Given: management_credential の指定 / When: パースする
