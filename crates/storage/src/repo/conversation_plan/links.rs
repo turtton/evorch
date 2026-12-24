@@ -11,11 +11,12 @@ use super::{
     plan_row, reject, stage_revision, to_i64, unchanged,
 };
 use crate::conversation_plan::{
-    PlanApplied, PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection, PlanLinkTarget,
-    PlanLinkView, PlanOperation, PlanRejection, PlanTree, ProjectionGuard, TaskRef,
-    plan_id_for_thread,
+    CurrentPlanLink, PlanApplied, PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection,
+    PlanLinkTarget, PlanLinkView, PlanNodeLinkRead, PlanOperation, PlanRejection, PlanTree,
+    ProjectionGuard, TaskRef, plan_id_for_thread,
 };
 use crate::entity::SecretGuard;
+use crate::lenient::{Lenient, Skipped};
 use crate::repo::event::EventAccounting;
 use crate::{HardLimits, StorageError};
 
@@ -554,10 +555,14 @@ fn project_in(
     if !link.active {
         return Ok(nothing(PlanLinkOutcome::Released));
     }
-    if ensure_live_thread(&tx, &link.owner_thread_id).is_err() {
-        release_source(&tx, notice.kind, &notice.source_id)?;
-        tx.commit()?;
-        return Ok(nothing(PlanLinkOutcome::Released));
+    match ensure_live_thread(&tx, &link.owner_thread_id) {
+        Ok(()) => {}
+        Err(StorageError::Tombstoned { .. }) => {
+            release_source(&tx, notice.kind, &notice.source_id)?;
+            tx.commit()?;
+            return Ok(nothing(PlanLinkOutcome::Released));
+        }
+        Err(error) => return Err(error),
     }
     if notice.generation.is_some_and(|g| g != link.generation) || notice.stamp < link.stamp {
         return Ok(nothing(PlanLinkOutcome::Stale));
@@ -658,21 +663,20 @@ pub(super) fn sync_lane(
     if !link.active {
         return Ok(nothing(PlanLinkOutcome::Released));
     }
-    let lane = match crate::conversation_plan::lane_of_link_source(source_id) {
-        Some(lane_id) if ensure_live_thread(&tx, &link.owner_thread_id).is_ok() => {
-            crate::repo::lanes::get(&tx, lane_id)?
-        }
-        _ => None,
+    let relation = lane_relation(&tx, &link.owner_thread_id, source_id, link.generation)?;
+    let lane = match (
+        relation,
+        crate::conversation_plan::lane_of_link_source(source_id),
+    ) {
+        (LaneRelation::Gone, _) | (_, None) => None,
+        (_, Some(lane_id)) => crate::repo::lanes::get(&tx, lane_id)?,
     };
     let Some(lane) = lane else {
         release_source(&tx, PlanLinkKind::Lane, source_id)?;
         tx.commit()?;
         return Ok(nothing(PlanLinkOutcome::Released));
     };
-    let relation = crate::repo::lanes::relation_epoch(&tx, &lane.lane_id)?;
-    let ended = !lane.policy.is_managed()
-        || lane.lead_thread_id.as_deref() != Some(link.owner_thread_id.as_str())
-        || relation != link.generation;
+    let ended = relation == LaneRelation::Ended;
     let (status, guard) = if ended {
         (PlanTaskStatus::Interrupted, ProjectionGuard::End)
     } else {
@@ -699,6 +703,139 @@ pub(super) fn sync_lane(
         source_run_id: lane.root_run_id.clone(),
     };
     project_in(tx, notice, limits, accounting)
+}
+
+/// How a lane link stands against the lane's ledger, for the sync and for a plan read alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneRelation {
+    /// The source does not name a lane, the owner's thread is deleted, or the lane is gone.
+    Gone,
+    /// The lane is not managed by the owner under the relation the link was made for.
+    Ended,
+    /// The owner manages the lane under that relation.
+    Current,
+}
+
+pub(super) fn lane_relation_sql() -> String {
+    format!(
+        "SELECT policy, lead_thread_id FROM lanes WHERE lane_id = ?1 AND {}",
+        crate::repo::lanes::LIVE
+    )
+}
+
+/// Decides [`LaneRelation`] of the link of `source_id` owned by `owner`. Only a source that
+/// names no lane, a deleted owner and a missing lane are `Gone`; a lane row or a receipt that
+/// cannot be read is a decode error, and every other failure propagates, so neither ever
+/// reads as a reason to release a link.
+fn lane_relation(
+    conn: &Connection,
+    owner: &str,
+    source_id: &str,
+    generation: u64,
+) -> Result<LaneRelation, StorageError> {
+    let Some(lane_id) = crate::conversation_plan::lane_of_link_source(source_id) else {
+        return Ok(LaneRelation::Gone);
+    };
+    match ensure_live_thread(conn, owner) {
+        Ok(()) => {}
+        Err(StorageError::Tombstoned { .. }) => return Ok(LaneRelation::Gone),
+        Err(error) => return Err(error),
+    }
+    let row = conn
+        .prepare_cached(&lane_relation_sql())?
+        .query_row([lane_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    let Some((policy, lead)) = row else {
+        return Ok(LaneRelation::Gone);
+    };
+    let policy = event_bus::lane::LanePolicy::parse(&policy)
+        .ok_or_else(|| StorageError::Serialization("unknown lane policy".into()))?;
+    if !policy.is_managed() || lead.as_deref() != Some(owner) {
+        return Ok(LaneRelation::Ended);
+    }
+    Ok(
+        if crate::repo::lanes::relation_epoch(conn, lane_id)? == generation {
+            LaneRelation::Current
+        } else {
+            LaneRelation::Ended
+        },
+    )
+}
+
+/// The columns [`current_link_row`] reads.
+pub(super) const CURRENT_LINKS_SQL: &str = "SELECT l.source_kind, l.source_id, l.task_id, l.generation \
+     FROM conversation_plan_links AS l INDEXED BY idx_conversation_plan_links_leaf \
+     JOIN conversation_plan_nodes AS n ON n.plan_id = l.plan_id AND n.task_id = l.task_id \
+     WHERE l.plan_id = ?1 AND l.state = 'active' AND l.owner_thread_id = ?2 \
+     AND n.child_count = 0";
+
+struct CurrentLinkRow {
+    kind: PlanLinkKind,
+    source_id: String,
+    task_id: String,
+    generation: u64,
+}
+
+/// Decodes exactly the four columns of [`CURRENT_LINKS_SQL`] (not [`link_row`], which reads
+/// nine).
+fn current_link_row(row: &rusqlite::Row<'_>) -> Result<CurrentLinkRow, StorageError> {
+    let kind: String = row.get(0)?;
+    let kind = PlanLinkKind::parse(&kind)
+        .ok_or_else(|| StorageError::Serialization("unknown plan link kind".into()))?;
+    let generation: i64 = row.get(3)?;
+    Ok(CurrentLinkRow {
+        kind,
+        source_id: row.get(1)?,
+        task_id: row.get(2)?,
+        generation: u64::try_from(generation)
+            .map_err(|_| StorageError::OutOfRange("plan link generation"))?,
+    })
+}
+
+/// The leaves of the plan of `owner` that an active link of `owner` follows now, in the
+/// transaction `conn` is in. A link whose row, lane or receipts cannot be read is left out
+/// and counted; a link that has ended or is gone is left out without being counted. Any
+/// other failure (SQL, busy, a wrong column index) fails the read.
+pub(super) fn current_links_in(
+    conn: &Connection,
+    owner: &str,
+    plan_id: &str,
+) -> Result<Lenient<Vec<PlanNodeLinkRead>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut statement = conn.prepare_cached(CURRENT_LINKS_SQL)?;
+    let mut rows = statement.query(params![plan_id, owner])?;
+    let mut links = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Some(link) = skipped.row(current_link_row(row))? else {
+            continue;
+        };
+        let current = match link.kind {
+            PlanLinkKind::Delegate => Some(CurrentPlanLink::Delegate {
+                run_id: link.source_id,
+            }),
+            PlanLinkKind::Lane => {
+                match skipped.row(lane_relation(conn, owner, &link.source_id, link.generation))? {
+                    Some(LaneRelation::Current) => {
+                        crate::conversation_plan::lane_of_link_source(&link.source_id).map(|lane| {
+                            CurrentPlanLink::Lane {
+                                lane_id: lane.to_owned(),
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(link_read) = current {
+            links.push(PlanNodeLinkRead {
+                task_id: link.task_id,
+                link: link_read,
+            });
+        }
+    }
+    Ok(skipped.finish(links))
 }
 
 /// The links of the plan owned by `thread_id`, in creation order.
