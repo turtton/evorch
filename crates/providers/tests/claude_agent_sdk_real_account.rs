@@ -154,6 +154,15 @@ async fn wait_for_code(exchange: &Path) -> String {
     }
 }
 
+/// Removes the authorize URL from the exchange directory when the check ends, passed or not.
+struct UrlFile(PathBuf);
+
+impl Drop for UrlFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn step(text: &str) {
     println!("STEP {text}");
 }
@@ -220,7 +229,8 @@ async fn the_real_account_signs_in_runs_a_turn_and_refreshes_inside_the_sandbox(
     let mut attempt = SignInAttempt::begin(config)
         .await
         .expect("the login shows its page");
-    std::fs::write(exchange.join("url"), attempt.url()).unwrap();
+    let url_file = UrlFile(exchange.join("url"));
+    std::fs::write(&url_file.0, attempt.url()).unwrap();
     step("url written; waiting for the code");
     let code = wait_for_code(&exchange).await;
     attempt
@@ -299,8 +309,15 @@ async fn the_real_account_signs_in_runs_a_turn_and_refreshes_inside_the_sandbox(
         left.len()
     ));
 
-    drop(root);
-    step("managed profile removed");
+    root.close()
+        .expect("the temporary profile (credential and binding) is removed");
+    step("temporary profile removed");
+    drop(url_file);
+    assert!(
+        !exchange.join("url").exists(),
+        "the authorize URL is removed"
+    );
+    step("authorize URL removed");
     assert!(answered);
     assert!(after != before && expires > now_ms());
     assert!(left.is_empty(), "{left:?}");
