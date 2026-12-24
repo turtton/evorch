@@ -1523,23 +1523,26 @@ impl RunDir {
             Ok(None) => false,
             Err(refusal) => return Err(std::io::Error::other(refusal.to_string())),
         };
-        if !(boundary_record || unfinished) {
-            return self.remove();
-        }
+        // With neither record the run has no boundary to settle, and only the launch record stays
+        // (a finished run is continued in place on the evidence of its last tree's stop, and that
+        // is all of it that is read): the binding and the boundary record are never there to keep.
+        let boundaries = boundary_record || unfinished;
         let entries = match std::fs::read_dir(&self.0) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
+        let mut launch_kept = false;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             // The launch record is kept as a regular file only: a directory or a link of that name
             // is not one (a link is removed, not followed).
-            if name == BINDING_FILE
-                || name == super::intent::INTENT_FILE
-                || (name == super::stop::LAUNCH_FILE && entry.file_type()?.is_file())
-            {
+            if name == super::stop::LAUNCH_FILE && entry.file_type()?.is_file() {
+                launch_kept = true;
+                continue;
+            }
+            if boundaries && (name == BINDING_FILE || name == super::intent::INTENT_FILE) {
                 continue;
             }
             let path = entry.path();
@@ -1549,7 +1552,11 @@ impl RunDir {
                 std::fs::remove_file(&path)?;
             }
         }
-        Ok(())
+        if boundaries || launch_kept {
+            return Ok(());
+        }
+        // No launch record to keep either: the directory goes with the rest.
+        self.remove()
     }
 
     /// Removes the copy and the record. A missing directory is already done.
@@ -4203,7 +4210,8 @@ mod tests {
     // When: the run ends as a terminal run
     // Then: only a regular `launch.json` stays, byte for byte, beside the boundary record; a
     //       directory of that name goes with its content, a link goes and its target is not
-    //       touched, a tmp file goes; a run with no boundary leaves nothing whatever the file is
+    //       touched, a tmp file goes; a run with no boundary keeps a regular `launch.json` alone and
+    //       nothing else, and a deleted run leaves nothing whatever the file is
     #[test]
     fn a_terminal_run_keeps_its_launch_record_as_a_regular_file_only() {
         use std::os::unix::fs::symlink;
@@ -4259,12 +4267,31 @@ mod tests {
             dir.reclaim(End::Terminal).unwrap();
             assert_eq!(names(&dir), wanted, "{kind}: ending again changes nothing");
 
-            let (_temp, dir, _) = make(kind, false);
+            // No boundary record: a finished run is continued in place on the evidence of its
+            // last tree's stop, so a regular launch record alone stays and nothing else does.
+            let (_temp, dir, outside) = make(kind, false);
             dir.reclaim(End::Terminal).unwrap();
-            assert!(
-                !dir.0.exists(),
-                "{kind}: without a boundary nothing is left"
+            if kind == "file" {
+                assert_eq!(
+                    names(&dir),
+                    [launch.to_owned()],
+                    "{kind}: only the launch record"
+                );
+                assert_eq!(std::fs::read(dir.0.join(launch)).unwrap(), LAUNCH);
+            } else {
+                assert!(
+                    !dir.0.exists(),
+                    "{kind}: without a boundary or a regular launch record nothing is left"
+                );
+            }
+            assert_eq!(
+                std::fs::read(&outside).unwrap(),
+                LAUNCH,
+                "{kind}: a link's target"
             );
+            let (_temp, dir, _) = make(kind, false);
+            dir.reclaim(End::Deleted).unwrap();
+            assert!(!dir.0.exists(), "{kind}: a deleted run leaves nothing");
         }
     }
 

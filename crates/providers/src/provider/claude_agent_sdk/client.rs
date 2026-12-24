@@ -455,9 +455,9 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("the boundary belongs to another run"));
         }
         let facts = SummaryFacts::of(boundary)?;
-        if launch.is_some() && facts.restart.is_none() {
+        if launch.is_some() && facts.restart.is_none() && facts.finished.is_none() {
             return Err(unavailable(
-                "a granted place is for the summary of a restart only; nothing was staged",
+                "a granted place is for the summary of a restart or of a finished run only; nothing was staged",
             ));
         }
         let step = self.step_of(request, run_id, generation, None)?;
@@ -475,8 +475,9 @@ impl ClaudeAgentSdkClient {
         let (guard, place) = launch.unzip();
         // A restart summary is a recovery: it goes through the gate, which refuses a run that is
         // not recovered now and lets one recovery of the run be under way at a time. Its mark is
-        // kept by the candidate that is returned.
-        let (recovery, reservation, taken) = if facts.restart.is_some() {
+        // kept by the candidate that is returned. So is the continuation of a finished run.
+        let (recovery, reservation, taken) = if facts.restart.is_some() || facts.finished.is_some()
+        {
             let (recovery, reservation, taken) =
                 hub::take_for_recovery(&step.run_id, guard.as_ref())
                     .await
@@ -508,6 +509,7 @@ impl ClaudeAgentSdkClient {
             restart: facts.restart,
             catalog_only: facts.catalog_only,
             evidence: facts.evidence,
+            finished: facts.finished,
             held: facts.held,
             provenance: facts.provenance,
         };
@@ -815,6 +817,8 @@ struct SummaryFacts<'a> {
     /// nothing), and the token of the record the fact's old build was read from is `evidence`.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The boundary continues a run that had finished, in place: the run holds no session.
+    finished: Option<crate::sdk_boundary::FinishedFact>,
     /// The facts a refusal of an unconfirmed stop keeps (see [`Summary::held`]).
     held: Vec<BoundaryFact>,
     provenance: hub::Provenance,
@@ -825,9 +829,11 @@ impl<'a> SummaryFacts<'a> {
         let (mut checkpoint, mut seal, mut restart, mut member, mut completed) =
             (None, None, None, None, None);
         let mut unactivated = None;
+        let mut finished = None;
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
+                BoundaryFact::Finished(fact) => finished = Some(*fact),
                 BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
                 BoundaryFact::CompletedBatch { calls, stopped_at } => {
                     completed = Some((calls.as_slice(), *stopped_at));
@@ -871,6 +877,17 @@ impl<'a> SummaryFacts<'a> {
                 "a role-chain member switch is summarized only with its compaction, not with a restart in this build",
             ));
         }
+        if finished.is_some()
+            && (member.is_some()
+                || restart.is_some()
+                || seal.is_some()
+                || completed.is_some()
+                || unactivated.is_some())
+        {
+            return Err(unavailable(
+                "the continuation of a finished run is summarized only with its compaction, never with a restart or a member switch",
+            ));
+        }
         Ok(Self {
             checkpoint,
             member,
@@ -880,6 +897,7 @@ impl<'a> SummaryFacts<'a> {
             restart,
             catalog_only: unactivated.is_some(),
             evidence: unactivated.flatten(),
+            finished,
             held: boundary
                 .facts()
                 .iter()
@@ -906,7 +924,13 @@ impl<'a> SummaryFacts<'a> {
                     .filter(|_| unactivated.is_none())
                     .and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
-                finding: completed.map(|(_, stop)| format!("completed_batch:{}", stop.as_str())),
+                finding: completed
+                    .map(|(_, stop)| format!("completed_batch:{}", stop.as_str()))
+                    .or_else(|| {
+                        finished
+                            .is_some_and(|fact| fact.last_request_unknown)
+                            .then(|| "last_request_unknown".to_owned())
+                    }),
                 old_catalog: None,
                 new_catalog: None,
             },
@@ -2440,6 +2464,7 @@ async fn open_session(
     // request: this request is that first request, and the boundary is completed for it.
     let settled = intent::settle(
         &run_dir,
+        &step.run_id,
         record.as_ref(),
         &HostProc,
         &intent::Purpose::Request {
@@ -2985,6 +3010,9 @@ struct Summary<'a> {
     /// token of the record the restart fact's old build was read from.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The boundary continues a run that had finished: the run holds no session, and the mark of
+    /// the accepted input (`intent.json`) goes from pending to staged here.
+    finished: Option<crate::sdk_boundary::FinishedFact>,
     /// The facts a refusal of an unconfirmed stop keeps for the run: the restart, the seal and the
     /// completed batch of this boundary (an unactivated restore is never one).
     held: Vec<BoundaryFact>,
@@ -3043,6 +3071,16 @@ fn stop_error(step: &Step, refused: &stop::hold::Refused) -> ProviderError {
             stop::STOP_UNCONFIRMED_TAG
         ))
     }
+}
+
+/// A candidate with no boundary goes on only if the run holds no mark of a finished run's
+/// continuation (pending or staged): such a run is started by that boundary and no other way.
+fn refuse_finished_mark(step: &Step) -> Result<(), ProviderError> {
+    let Some(host) = hub::host_services() else {
+        return Ok(());
+    };
+    intent::refuse_finished(&host.run_dir(&step.run_id))
+        .map_err(|refusal| intent_error(step, &refusal))
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
@@ -3111,8 +3149,25 @@ async fn stage(
     let mut guard: Option<intent::IntentGuard> = None;
     let mut restaged = false;
     let active;
+    // A candidate with no boundary (`stage_candidate`) never goes on over the mark of a finished
+    // run's continuation: it is looked at whether or not the run holds a session.
+    let unmarked = summary.is_none();
     let stopped = match taken {
         Taken::Session(mut old) => {
+            if unmarked && let Err(error) = refuse_finished_mark(step) {
+                reservation.put(old);
+                return Err(error);
+            }
+            if let Some(summary) = &summary
+                && summary.finished.is_some()
+            {
+                // The run of a finished boundary holds no session: a live one is not that run's.
+                reservation.put(old);
+                return Err(unavailable(format!(
+                    "{} has a live session, so the continuation of a finished run is not summarized; nothing was stopped",
+                    step.run_id
+                )));
+            }
             if summary
                 .as_ref()
                 .is_some_and(|summary| summary.member.is_some())
@@ -3216,7 +3271,61 @@ async fn stage(
                 _ => ActiveHome::Unknown,
             };
             let mut held = None;
-            if let (Some(summary), Some(run_dir)) = (&summary, &run_dir) {
+            if unmarked {
+                refuse_finished_mark(step)?;
+            }
+            if let Some(summary) = summary
+                .as_ref()
+                .filter(|summary| summary.finished.is_some())
+            {
+                // The continuation of a finished run: the accepted input's pending mark is read,
+                // the run's record is verified to hold nothing, and the stop of its last launch
+                // is judged, all in the gate and the slot this stage holds. Only then does the mark
+                // become the boundary's and the candidate start.
+                let run_dir = run_dir.as_ref().ok_or_else(|| {
+                    unavailable(
+                        "the core has not installed its process ledger and session directory",
+                    )
+                })?;
+                let before = before.unwrap_or_default();
+                let pending = intent::owned_pending(run_dir, &step.run_id)
+                    .map_err(|refusal| intent_error(step, &refusal))?;
+                let (_, verified) = verify_record(
+                    step,
+                    before,
+                    &system_digest,
+                    &catalog_digest,
+                    Replaces::FinishedRun,
+                    None,
+                    None,
+                    None,
+                )?;
+                let judged = stop::judge(run_dir, &step.run_id, proc);
+                if let stop::hold::Verdict::Refuse(refused) =
+                    stop::hold::decide(run_dir, &step.run_id, judged, &[], verified)
+                {
+                    // The refusal's number is what a Continue that confirms it names.
+                    let number = stop::hold::current_refusal(&step.run_id);
+                    let refused_mark = pending.with_refusal(number);
+                    if let Err(refusal) = run_dir.write_intent(&refused_mark) {
+                        tracing::warn!(run = %step.run_id, %refusal, "the refusal number of a finished run's pending mark could not be saved");
+                    }
+                    return Err(stop_error(step, &refused));
+                }
+                let staged = key
+                    .clone()
+                    .and_then(|key| pending.finished_staged(summary.boundary_id, key))
+                    .ok_or_else(|| {
+                        unavailable("the boundary of a finished run names no projection")
+                    })?;
+                run_dir
+                    .write_intent(&staged)
+                    .map_err(|refusal| intent_error(step, &refusal))?;
+                held = Some(intent::IntentGuard::new(run_dir.clone(), staged, true));
+            }
+            if let (Some(summary), Some(run_dir)) = (&summary, &run_dir)
+                && summary.finished.is_none()
+            {
                 let binding = match &record {
                     Some(Ok(binding)) => binding.as_ref(),
                     _ => None,
@@ -3226,7 +3335,7 @@ async fn stage(
                     before: summary.before,
                     after: summary.after,
                 };
-                match intent::settle(run_dir, binding, proc, &purpose) {
+                match intent::settle(run_dir, &step.run_id, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
                         if seal.is_some() || completed.is_some() || restart_copy {
@@ -3521,6 +3630,9 @@ enum Replaces<'a> {
     /// The record of a run restored without an activation, whose session was started with
     /// another tool catalog than the request's and which differs in nothing else.
     ChangedCatalog,
+    /// A run that had finished and holds no session record: there is nothing to replace, and a
+    /// record that is there is not the run's to summarize over.
+    FinishedRun,
 }
 
 impl<'a> Replaces<'a> {
@@ -3639,6 +3751,19 @@ fn verify_record(
         store::Seen::Absent | store::Seen::Unreadable => None,
     };
     let record = record.map_err(|refusal| refused(step, refusal))?;
+    if matches!(replaces, Replaces::FinishedRun) {
+        // The run's session ended with it: the continuation is staged only over no record.
+        return match record {
+            None => Ok(((None, None, None, false, None), verified)),
+            Some(_) => Err(refused(
+                step,
+                store::stale_record(
+                    &step.run_id,
+                    "the finished run holds a session record, which a continuation does not replace",
+                ),
+            )),
+        };
+    }
     let Some(binding) = record else {
         let has_history = before
             .iter()
@@ -3653,7 +3778,8 @@ fn verify_record(
         Replaces::Resumable
         | Replaces::UnreadableCopy
         | Replaces::CompletedBatch(_)
-        | Replaces::ChangedCatalog => None,
+        | Replaces::ChangedCatalog
+        | Replaces::FinishedRun => None,
     };
     let judged = judge_with_seal(
         step,
@@ -3733,6 +3859,12 @@ fn verify_record(
         (Replaces::SealedWait(_), Ok(_)) => {
             return Err(unavailable(format!(
                 "{} holds no sealed tool wait in its session record, so a restart's summary has nothing to replace",
+                step.run_id
+            )));
+        }
+        (Replaces::FinishedRun, _) => {
+            return Err(unavailable(format!(
+                "{} holds a session record, which the continuation of a finished run does not replace",
                 step.run_id
             )));
         }

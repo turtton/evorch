@@ -1934,12 +1934,17 @@ impl StagedCandidate {
         session: Box<RunSession>,
         mut slot: Reservation,
         replaced: Replaced,
-        intent: Option<super::intent::IntentGuard>,
+        mut intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
         provenance: Provenance,
         restaged: bool,
     ) -> Self {
         slot.mark_candidate();
+        // The candidate is handed on from here: whatever becomes of it, a staged mark of a
+        // finished run's continuation stays (see `IntentGuard::arm`).
+        if let Some(guard) = intent.as_mut() {
+            guard.arm();
+        }
         Self {
             session,
             slot,
@@ -3778,10 +3783,11 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let record = intent::pending_unsent(&run_dir).map_err(|error| UnsentError::Unreadable {
-        run_id: run_id.to_owned(),
-        source: Box::new(error),
-    })?;
+    let record =
+        intent::pending_unsent(&run_dir, run_id).map_err(|error| UnsentError::Unreadable {
+            run_id: run_id.to_owned(),
+            source: Box::new(error),
+        })?;
     if let Some(intent) = record {
         return Ok(Some(UnsentBoundary {
             boundary_id: intent.boundary_id,
@@ -3836,7 +3842,7 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let stopped = intent::stopped(&run_dir).map_err(|error| UnsentError::Unreadable {
+    let stopped = intent::stopped(&run_dir, run_id).map_err(|error| UnsentError::Unreadable {
         run_id: run_id.to_owned(),
         source: Box::new(error),
     })?;
