@@ -182,9 +182,9 @@ async fn effective_target_selects_the_supplement_second_other() {
     effective_target_selects_the_supplement(DEEPSEEK, OTHER, 0).await;
 }
 
-/// Chain fallback in both directions: the supplement is part of the model-dependent
-/// System slot, so only that slot changes at the switch boundary and the new prefix is
-/// reused on the following turn.
+/// Chain fallback in both directions: the supplement follows the member that serves the
+/// request, the switch keeps the run's affinity and never dispatches a completed call again,
+/// and the new prefix is reused on the following turn.
 async fn fallback_switches_the_supplement(
     primary: &str,
     fallback: &str,
@@ -259,9 +259,10 @@ async fn fallback_switches_the_supplement(
             authority(),
         )
         .unwrap();
-    let mut usage = through_turn(&mut events, run).await;
+    let mut seen = Vec::new();
+    let mut usage = through_turn(&mut events, run, &mut seen).await;
     runtime.send_message(run, "second turn".into()).unwrap();
-    usage.extend(through_turn(&mut events, run).await);
+    usage.extend(through_turn(&mut events, run, &mut seen).await);
     assert_eq!(
         responses_requests(&mock)[2]["instructions"]
             .as_str()
@@ -283,9 +284,9 @@ async fn fallback_switches_the_supplement(
     runtime
         .send_message(run, "third turn falls back".into())
         .unwrap();
-    usage.extend(through_turn(&mut events, run).await);
+    usage.extend(through_turn(&mut events, run, &mut seen).await);
     runtime.send_message(run, "fourth turn".into()).unwrap();
-    usage.extend(through_turn(&mut events, run).await);
+    usage.extend(through_turn(&mut events, run, &mut seen).await);
     runtime.cancel(run).unwrap();
     runtime.wait(run).await.unwrap();
 
@@ -306,34 +307,25 @@ async fn fallback_switches_the_supplement(
     for pair in wire[..3].windows(2) {
         assert_append_only(CacheProtocol::Codex, &pair[0], &pair[1]).unwrap();
     }
-    let mut expected = wire[2].clone();
-    expected["model"] = json!(fallback);
+    // The fallback serves another model, so its first request may be rebuilt (AGENTS.md
+    // "Role-chain model switch") and is not compared with the primary's last one.
     let old = wire[2]["instructions"].as_str().unwrap();
-    let supplement = format!(
-        "\n\n{}",
-        config::PresetStore::resolve(SUPPLEMENT_PRESET, None)
-            .unwrap()
-            .trim_end()
-    );
-    let new = if expected_supplement {
-        old.replacen(&supplement, "", 1)
-    } else {
-        format!("{old}{supplement}")
-    };
-    if expected_supplement {
-        assert_eq!(old.matches(SUPPLEMENT_HEAD).count(), 1);
-        assert_eq!(new.matches(SUPPLEMENT_HEAD).count(), 0);
-    } else {
-        assert_eq!(old.matches(SUPPLEMENT_HEAD).count(), 0);
-        assert_eq!(new.matches(SUPPLEMENT_HEAD).count(), 1);
-    }
-    expected["instructions"] = json!(new);
-    assert_append_only(CacheProtocol::Codex, &expected, &wire[6]).unwrap();
-    assert_append_only(CacheProtocol::Codex, &wire[6], &wire[7]).unwrap();
+    let new = wire[6]["instructions"].as_str().unwrap();
     assert_eq!(
-        wire[2]["tools"], wire[6]["tools"],
-        "tools are unchanged at the switch"
+        old.matches(SUPPLEMENT_HEAD).count(),
+        usize::from(expected_supplement)
     );
+    assert_eq!(
+        new.matches(SUPPLEMENT_HEAD).count(),
+        usize::from(!expected_supplement)
+    );
+    assert!(wire[6]["prompt_cache_key"].is_string(), "{}", wire[6]);
+    assert_eq!(
+        wire[6]["prompt_cache_key"], wire[2]["prompt_cache_key"],
+        "the switch keeps the run's affinity"
+    );
+    support::assert_no_tool_call_redispatched(&seen);
+    assert_append_only(CacheProtocol::Codex, &wire[6], &wire[7]).unwrap();
     // usage: [primary turn1 req1, req2, turn2 req3, fallback req4, req5]
     assert_eq!(usage.len(), 5, "{usage:?}");
     assert!(
@@ -349,10 +341,12 @@ async fn fallback_switches_the_supplement(
 async fn through_turn(
     events: &mut event_bus::EventReceiver,
     run: runtime::RunId,
+    seen: &mut Vec<event_bus::Event>,
 ) -> Vec<(u64, u64)> {
     let mut usage = Vec::new();
     loop {
         let event = events.recv().await.unwrap();
+        seen.push(event.clone());
         match &event.kind {
             EventKind::Provider(ProviderEvent::RequestCompleted {
                 input_tokens,
@@ -559,21 +553,14 @@ async fn frozen_supplement_survives_body_edits_and_chain_reloads() {
         assert_eq!(text.matches("SUPPLEMENT V1").count(), 1, "request {index}");
         assert!(!text.contains("SUPPLEMENT V2"));
     }
+    // Both reloads move the run to another model, whose first request may be rebuilt
+    // (AGENTS.md "Role-chain model switch"); only the frozen supplement is checked there.
     let switched = system(&wire[2]);
     assert!(!switched.contains("SUPPLEMENT V1"));
     assert!(!switched.contains("SUPPLEMENT V2"));
-    let mut expected = wire[1].clone();
-    expected["model"] = json!(OTHER);
-    expected["messages"][0]["content"] = json!(switched);
-    assert_append_only(CacheProtocol::OpenAi, &expected, &wire[2]).unwrap();
     let back = system(&wire[3]);
     assert_eq!(back.matches("SUPPLEMENT V1").count(), 1);
     assert!(!back.contains("SUPPLEMENT V2"));
-    let mut expected = wire[2].clone();
-    expected["model"] = json!(DEEPSEEK);
-    expected["messages"][0]["content"] = json!(back);
-    assert_append_only(CacheProtocol::OpenAi, &expected, &wire[3]).unwrap();
-    assert_eq!(wire[3]["tools"], wire[0]["tools"]);
     assert_eq!(system(&wire[4]).matches("SUPPLEMENT V2").count(), 1);
     assert!(!system(&wire[4]).contains("SUPPLEMENT V1"));
     assert_eq!(mock.remaining_scripts(), 0);
@@ -674,7 +661,8 @@ async fn reload_making_the_confirmed_model_eligible_does_not_add_the_supplement(
     for request in &wire {
         assert!(!system(request).contains(SUPPLEMENT_HEAD));
     }
+    // The reload moves the run to another model, whose first request may be rebuilt (AGENTS.md
+    // "Role-chain model switch"); what is checked there is that no supplement was added.
     assert_eq!(wire[2]["model"], DEEPSEEK);
-    assert_eq!(system(&wire[2]), system(&wire[1]));
     assert_eq!(mock.remaining_scripts(), 0);
 }

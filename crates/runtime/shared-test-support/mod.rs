@@ -548,6 +548,71 @@ pub fn assert_no_unexpected_input(events: &[Event]) {
     }
 }
 
+/// What a role-chain switch to another provider or resolved model still keeps (AGENTS.md cache
+/// gate): the first request to the new member may be rebuilt, but no tool call is started twice,
+/// so a call completed before the switch is never dispatched again.
+pub fn assert_no_tool_call_redispatched(events: &[Event]) {
+    let mut started: HashMap<(Option<&str>, &str), usize> = HashMap::new();
+    for event in events {
+        if let EventKind::Tool(ToolEvent::ToolStarted {
+            call_id, run_id, ..
+        }) = &event.kind
+        {
+            *started
+                .entry((run_id.as_deref(), call_id.as_str()))
+                .or_default() += 1;
+        }
+    }
+    assert!(!started.is_empty(), "no tool call was started");
+    for ((run, call), count) in started {
+        assert_eq!(
+            count, 1,
+            "tool call {call} of run {run:?} started {count} times"
+        );
+    }
+}
+
+/// The run's canonical host record (its persisted context) keeps the calls it held before a
+/// role-chain switch exactly as they were, whatever the provider request after the switch shows
+/// of them: `after` starts its calls and results with those of `before`, each call with its
+/// input and each result with its body. `calls` names calls that `before` must hold as
+/// completed, so the comparison is never vacuous.
+pub fn assert_host_record_keeps_calls(before: &[Message], after: &[Message], calls: &[&str]) {
+    let tool_blocks = |messages: &[Message]| -> Vec<ContentBlock> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    let kept = tool_blocks(before);
+    for call in calls {
+        assert!(
+            kept.iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == call)),
+            "the record before the switch has no call {call}"
+        );
+        assert!(
+            kept.iter().any(|block| matches!(
+                block,
+                ContentBlock::ToolResult { tool_call_id, is_error: false, .. } if tool_call_id == call
+            )),
+            "the record before the switch has no completed result of {call}"
+        );
+    }
+    let now = tool_blocks(after);
+    assert!(
+        now.len() >= kept.len() && now[..kept.len()] == kept[..],
+        "the host record changed or lost calls completed before the switch:\nbefore: {kept:?}\nafter: {now:?}"
+    );
+}
+
 /// The input diagnosis of every Agent request in `events`, in send order. An Agent request
 /// without a diagnosis (no observation handle) is `None`.
 pub fn agent_diagnoses(events: &[Event]) -> Vec<Option<event_bus::CacheInputDiagnosis>> {

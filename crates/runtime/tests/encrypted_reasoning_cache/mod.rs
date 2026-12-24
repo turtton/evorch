@@ -20,7 +20,7 @@ use event_bus::{
     RequestPurpose,
 };
 use mock_openai::cache_contract::{
-    CacheProtocol, assert_append_only, assert_compaction_transition,
+    CacheProtocol, assert_append_only, assert_compaction_transition, assert_new_checkpoint,
 };
 use mock_openai::{ReasoningItem, ScriptedResponse, StreamingMockOpenAi};
 use routing::MapEnv;
@@ -359,14 +359,18 @@ fn assert_compaction_settings(ordinary: &Value, compaction: &Value) {
 /// `boundaries` lists ordinary-request positions (0-based, official compaction
 /// requests and declared failures not counted) that start a new replay scope: a
 /// model, profile or account switch. There no reasoning item sent before the boundary
-/// may return, and the rest of the history is either kept (append-only over the
-/// previous request without its reasoning, with the new model) or replaced at one
-/// verified ModelSwitch compaction. Every other request must be append-only and the
-/// mock cache must report at least the previous request's whole input as cached,
-/// except at a verified compaction boundary, which must actually replace history
-/// (less cached than the previous input). Official compaction requests are their own
-/// contract (the ordinary `include`, the same developer instructions and tools) and are
-/// not prefix steps; a declared failed attempt must extend the previous request.
+/// may return. When the model stays the same, the rest of the history is either kept
+/// (append-only over the previous request without its reasoning) or replaced at one
+/// verified ModelSwitch compaction. A boundary to another model may rebuild its request
+/// (AGENTS.md "Role-chain model switch"), so it is not compared with the previous one
+/// beyond its `prompt_cache_key` and, at a compaction, its one new checkpoint; the request
+/// after it must still reuse its prefix. Every other request must be
+/// append-only and the mock cache must report at least the previous request's whole
+/// input as cached, except at a verified compaction boundary, which must actually
+/// replace history (less cached than the previous input). Official compaction requests
+/// are their own contract (the ordinary `include`, the same developer instructions and
+/// tools) and are not prefix steps; a declared failed attempt must extend the previous
+/// request.
 fn assert_cache_chain(exchanges: &[Exchange], boundaries: &[usize]) {
     let mut previous: Option<&Exchange> = None;
     let mut ordinary = 0;
@@ -404,6 +408,19 @@ fn assert_cache_chain(exchanges: &[Exchange], boundaries: &[usize]) {
         };
         let (previous_input, _) = before.usage.expect("previous request completed");
         let boundary = boundaries.contains(&ordinary);
+        let other_model = boundary && before.body["model"] != exchange.body["model"];
+        if other_model {
+            // The rebuilt request still carries the run's logical cache affinity.
+            assert!(
+                before.body["prompt_cache_key"].is_string(),
+                "request {ordinary}: {}",
+                before.body
+            );
+            assert_eq!(
+                exchange.body["prompt_cache_key"], before.body["prompt_cache_key"],
+                "request {ordinary}: the switch to another model keeps the affinity key"
+            );
+        }
         let mut baseline = before.body.clone();
         if boundary {
             let new = reasoning_ids(&exchange.body);
@@ -412,7 +429,6 @@ fn assert_cache_chain(exchanges: &[Exchange], boundaries: &[usize]) {
                 "request {ordinary} revived reasoning sent before the boundary: {new:?}"
             );
             baseline = without_reasoning(&baseline);
-            baseline["model"] = exchange.body["model"].clone();
         }
         match &exchange.checkpoint {
             Some((reason, checkpoint)) => {
@@ -420,32 +436,33 @@ fn assert_cache_chain(exchanges: &[Exchange], boundaries: &[usize]) {
                     !boundary || *reason == CompactionReason::ModelSwitch,
                     "{reason:?}"
                 );
-                assert_compaction_transition(
-                    CacheProtocol::Codex,
-                    &baseline,
-                    &exchange.body,
-                    checkpoint,
-                )
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "request {ordinary} boundary: {error}; {}",
-                        root_diff(&baseline, &exchange.body)
-                    )
-                });
+                let transition = if other_model {
+                    assert_new_checkpoint
+                } else {
+                    assert_compaction_transition
+                };
+                transition(CacheProtocol::Codex, &baseline, &exchange.body, checkpoint)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "request {ordinary} boundary: {error}; {}",
+                            root_diff(&baseline, &exchange.body)
+                        )
+                    });
                 assert!(
                     cached < previous_input,
                     "request {ordinary}: a replacement must invalidate part of the old prefix"
                 );
             }
             None => {
-                assert_append_only(CacheProtocol::Codex, &baseline, &exchange.body).unwrap_or_else(
-                    |error| {
-                        panic!(
-                            "request {ordinary}: {error}; {}",
-                            root_diff(&baseline, &exchange.body)
-                        )
-                    },
-                );
+                if !other_model {
+                    assert_append_only(CacheProtocol::Codex, &baseline, &exchange.body)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "request {ordinary}: {error}; {}",
+                                root_diff(&baseline, &exchange.body)
+                            )
+                        });
+                }
                 assert!(
                     boundary || cached >= previous_input,
                     "request {ordinary}: cached={cached}, previous input={previous_input}"

@@ -9,7 +9,7 @@ use providers::message::video::READ_CALL;
 use providers::message::{ContentBlock, Message, Role as MessageRole, ToolResultContent};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 
-use super::switching::opening;
+use super::switching::{assert_same_affinity, opening};
 use super::*;
 
 fn started_tools(world: &World) -> usize {
@@ -285,22 +285,26 @@ fn old_ordinary_call() -> Vec<Message> {
     ]
 }
 
-/// Two requests that differ in the model and in what is appended, and in nothing else.
-fn assert_same_but_model(before: &Value, after: &Value) {
-    let stripped = |request: &Value| {
-        let mut rest = request.clone();
-        rest["model"] = Value::Null;
-        rest["input"] = Value::Null;
-        rest
-    };
-    assert_eq!(stripped(before), stripped(after));
-    assert_eq!(input(after)[..input(before).len()], input(before)[..]);
+/// B between the two members, which serve different models: the boundary request may be rebuilt
+/// (AGENTS.md "Role-chain model switch"), but it keeps the run's cache affinity key and sends the
+/// older call as the ordinary call it was, not as a projected native item.
+fn assert_old_call_crosses_unprojected(before: &Value, after: &Value) {
+    assert_ne!(before["model"], after["model"]);
+    assert_same_affinity(before, after);
+    for kind in ["function_call", "function_call_output"] {
+        assert!(
+            input(after)
+                .iter()
+                .any(|item| item["type"] == kind && item["call_id"] == "old-call"),
+            "the older call's {kind} is sent as it was: {after}"
+        );
+    }
 }
 
 /// E11 and T5: an older ordinary call under a reserved name means video reading is not offered
 /// to the run, from the first request after the update on. Neither a restart nor a switch of
-/// the member changes what is sent: no declaration, no projection, one saved log line for the
-/// one incarnation that restored the run.
+/// the member offers it: no declaration, no projection, one saved log line for the one
+/// incarnation that restored the run.
 #[tokio::test]
 async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_reading() {
     if skipped() {
@@ -357,11 +361,11 @@ async fn a_history_with_an_older_ordinary_reserved_call_never_offers_video_readi
         sent.contains(READ_CALL) && sent.contains("old-call"),
         "the older call goes out as the ordinary call it was: {sent}"
     );
-    // N after the restore, B to astra, N, B back: only the model moves at a boundary.
+    // N after the restore, B to astra, N, B back.
     assert_append_only(PROTOCOL, &plain[0], &plain[1]).unwrap();
-    assert_same_but_model(&plain[1], &astra[0]);
+    assert_old_call_crosses_unprojected(&plain[1], &astra[0]);
     assert_append_only(PROTOCOL, &astra[0], &astra[1]).unwrap();
-    assert_same_but_model(&astra[1], &plain[2]);
+    assert_old_call_crosses_unprojected(&astra[1], &plain[2]);
     // The ordinary turn after the last boundary appends to what that boundary sent.
     assert_append_only(PROTOCOL, &plain[2], &plain[3]).unwrap();
     let usage = world.usage();

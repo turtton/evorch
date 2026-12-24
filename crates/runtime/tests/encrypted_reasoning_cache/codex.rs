@@ -481,6 +481,7 @@ async fn model_round_trip_never_revives_old_reasoning_even_for_official_compacti
     let exchanges = exchanges(live.requests(), run, &events);
     assert_eq!(exchanges.len(), 9);
     assert_cache_chain(&exchanges, &[2, 4]);
+    crate::support::assert_no_tool_call_redispatched(&events);
     for exchange in &exchanges {
         assert_sealed(&exchange.body, &known);
     }
@@ -681,6 +682,7 @@ summarizer = "structural"
     let failed: Vec<_> = (2..before.len()).collect();
     let exchanges = super::exchanges_with_failures(bodies, run, &events, &failed);
     assert_cache_chain(&exchanges, &[2]);
+    crate::support::assert_no_tool_call_redispatched(&events);
     assert_eq!(compaction_blob(&after[0]), Some("blob-on-b"));
     assert_eq!(reasoning_ids(&before[1]), ["rs_1"]);
     assert!(reasoning_ids(&after[0]).is_empty());

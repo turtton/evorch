@@ -2,15 +2,15 @@
 //!
 //! A switch to a member that cannot read video is a boundary (B): the declaration goes, native
 //! items become text, the video reference becomes a note. The wire assertions below do not call
-//! the runtime's projection: they state the allowed change themselves, item by item, and
-//! compare it with the request the mock received.
+//! the runtime's projection: they state the video items' projection themselves, item by item,
+//! and look for it in the request the mock received. The members serve different models, so the
+//! rest of the boundary request may be rebuilt (AGENTS.md "Role-chain model switch") and is not
+//! compared; it keeps the run's `prompt_cache_key`, and the next request reuses its prefix (P).
 
 use event_bus::AgentRunPhase;
 use serde_json::Value;
 
 use super::*;
-
-const DECLARATION: &str = "video_read";
 
 fn wire_text(role: &str, kind: &str, text: String) -> Value {
     json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
@@ -81,41 +81,60 @@ pub(super) fn forward(items: &[Value], clip: &str) -> Vec<Value> {
     out
 }
 
-pub(super) fn without_input_and_tools(request: &Value) -> Value {
-    let mut rest = request.clone();
-    rest["input"] = Value::Null;
-    rest["tools"] = Value::Null;
-    rest["model"] = Value::Null;
-    rest
+/// Whether [`forward`] changes or drops `item`: a native video item, the clip's `read` result
+/// that attaches it, or the message that carries the video reference.
+fn is_video_item(item: &Value) -> bool {
+    item["type"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("video_"))
+        || (item["type"] == "function_call_output"
+            && item["call_id"] == "call-read"
+            && item["output"]
+                .as_str()
+                .is_some_and(|output| output.contains("attached in the next user message")))
+        || item["content"].as_array().is_some_and(|content| {
+            content
+                .iter()
+                .any(|part| part["type"] == "input_video_reference")
+        })
 }
 
-pub(super) fn tools_without_declaration(request: &Value) -> Vec<Value> {
-    request["tools"]
-        .as_array()
-        .unwrap()
+/// B, video items only: every video item `astra` sends reaches `plain` as its projection, in the
+/// same order.
+fn assert_video_items_projected(astra: &Value, plain: &Value, clip: &str) {
+    let video: Vec<Value> = input(astra)
         .iter()
-        .filter(|tool| tool["type"] != DECLARATION)
+        .filter(|item| is_video_item(item))
         .cloned()
-        .collect()
+        .collect();
+    let projected = forward(&video, clip);
+    assert!(!projected.is_empty(), "astra sent no video item");
+    let mut rest = input(plain).iter();
+    for item in &projected {
+        assert!(
+            rest.any(|sent| sent == item),
+            "the projection of a video item is missing or out of order: {item}"
+        );
+    }
 }
 
-/// B, astra to a member that cannot read video: nothing but the five changes the contract allows.
+/// The same logical cache affinity on both sides of a boundary.
+pub(super) fn assert_same_affinity(before: &Value, after: &Value) {
+    assert!(before["prompt_cache_key"].is_string(), "{before}");
+    assert_eq!(
+        before["prompt_cache_key"], after["prompt_cache_key"],
+        "the boundary keeps the run's cache affinity key"
+    );
+}
+
+/// B, astra to a member that cannot read video: the declaration goes and the video items are
+/// projected; the rest of the request may be rebuilt for the other model.
 pub(super) fn assert_switch_projection(astra: &Value, plain: &Value, clip: &str) {
     assert!(declares_video(astra) && !declares_video(plain));
     assert_eq!(astra["model"], ASTRA);
     assert_eq!(plain["model"], PLAIN);
-    assert_eq!(
-        without_input_and_tools(astra),
-        without_input_and_tools(plain),
-        "instructions, settings and the cache affinity key stay as they were"
-    );
-    assert_eq!(
-        tools_without_declaration(astra),
-        plain["tools"].as_array().unwrap().clone()
-    );
-    let projected = forward(input(astra), clip);
-    assert!(input(plain).len() >= projected.len());
-    assert_eq!(projected[..], input(plain)[..projected.len()]);
+    assert_same_affinity(astra, plain);
+    assert_video_items_projected(astra, plain, clip);
     let serialized = serde_json::to_string(plain).unwrap();
     for reserved in ["openai.video", "input_video_reference"] {
         assert!(
@@ -132,21 +151,12 @@ pub(super) fn assert_switch_projection(astra: &Value, plain: &Value, clip: &str)
     );
 }
 
-/// B, a member that cannot read video back to astra: what plain was sent is the projection of
-/// what astra now gets, and the declaration is back.
+/// B, a member that cannot read video back to astra: the video items plain was sent are the
+/// projection of the native items astra now gets back, and the declaration is back.
 pub(super) fn assert_restored(plain: &Value, astra: &Value, clip: &str) {
     assert!(!declares_video(plain) && declares_video(astra));
-    assert_eq!(
-        without_input_and_tools(plain),
-        without_input_and_tools(astra),
-        "instructions, settings and the cache affinity key stay as they were"
-    );
-    assert_eq!(
-        tools_without_declaration(astra),
-        plain["tools"].as_array().unwrap().clone()
-    );
-    let projected = forward(input(astra), clip);
-    assert_eq!(projected[..input(plain).len()], input(plain)[..]);
+    assert_same_affinity(plain, astra);
+    assert_video_items_projected(astra, plain, clip);
     assert!(
         item_types(astra)
             .iter()
