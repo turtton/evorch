@@ -33,6 +33,7 @@ mod output_limit_refresh;
 mod output_limits;
 mod preference;
 mod quota_stop;
+mod reasoning_continuation;
 mod resident_wait;
 mod responses_replay;
 mod run_backend;

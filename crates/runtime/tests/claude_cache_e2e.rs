@@ -262,10 +262,18 @@ async fn harness_with_limit(
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .and(header(auth_header, &auth_value))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"data":[{"id":"claude-sonnet-4-6"}],"has_more":false})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{
+                    "id":"claude-sonnet-4-6",
+                    "display_name":"Claude Sonnet 4.6",
+                    "capabilities":{
+                        "effort":{"supported":true,
+                            "low":{"supported":true}, "medium":{"supported":true},
+                            "high":{"supported":true}, "max":{"supported":true}},
+                        "thinking":{"supported":true,"types":{
+                            "adaptive":{"supported":true}, "enabled":{"supported":false},
+                            "disabled":{"supported":true}}}
+                    }
+                }],"has_more":false})))
         .expect(1)
         .mount(&server)
         .await;
