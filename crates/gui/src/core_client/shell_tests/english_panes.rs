@@ -226,7 +226,7 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
     for label in [
         "Reload artifacts",
         "Loading…",
-        "Open preview",
+        "Open in View",
         "Showing the HTML source; it is not run here.",
         "login-before.png  (image/png, 245760 B)",
     ] {
@@ -376,7 +376,7 @@ fn the_browser_tab_previews_a_report_in_english() {
     open_the_report(&mut screen);
     screen.browser_online(true);
     let mut renderer = Renderer::default();
-    screen.harness.get_by_label("Open preview").click();
+    screen.harness.get_by_label("Open in View").click();
     screen.run_preview(&mut renderer);
     screen.harness.get_by_label("Notices").click();
     screen.run_preview(&mut renderer);
@@ -416,7 +416,7 @@ fn a_report_without_a_renderer_shows_its_reason_and_source_in_english() {
     open_the_report(&mut screen);
     screen.browser_online(false);
     let mut renderer = Renderer::default();
-    screen.harness.get_by_label("Open preview").click();
+    screen.harness.get_by_label("Open in View").click();
     screen.run_preview(&mut renderer);
     for label in [
         "Offline preview unavailable: this window has no renderer",

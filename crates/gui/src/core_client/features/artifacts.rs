@@ -30,9 +30,9 @@
 //!   detected here, too large, unsupported, disconnected.
 //!
 //! Nothing is retried or reconnected by the feature: a button asks again.
-mod image;
-mod preview;
-mod problem;
+pub(super) mod image;
+pub(super) mod preview;
+pub(super) mod problem;
 mod text;
 
 use super::data::{DataNotice, DataPayload, DataSource};
@@ -42,6 +42,7 @@ use super::layout::{
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Visibility,
 };
+use crate::core_client::transcript::artifacts::OpenArtifact;
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::palette;
@@ -143,7 +144,8 @@ pub struct ArtifactsFeature {
 
 enum Click {
     Retry,
-    Preview,
+    /// "Open in View": a page as a preview, an image as a tab of the View pane.
+    OpenInView,
 }
 
 impl ArtifactsFeature {
@@ -624,17 +626,25 @@ impl ArtifactsFeature {
                 let (reference, title) = (open.reference.clone(), open.title.clone());
                 self.open_artifact(ctx, reference, title);
             }
-            Click::Preview => {
+            Click::OpenInView => {
                 // Only a reference the core confirmed for this thread leaves.
-                let confirmed = open
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.reference == open.reference);
+                let confirmed = open.meta.as_ref().filter(|m| m.reference == open.reference);
                 let ours = self.scope.as_ref().is_some_and(|(p, t)| {
                     &open.reference.project == p && &open.reference.thread == t
                 });
-                if confirmed && ours && open.reference.validate().is_ok() {
-                    ctx.open_preview(open.reference.clone());
+                if let Some(meta) = confirmed
+                    && ours
+                    && open.reference.validate().is_ok()
+                {
+                    if meta.media_type == "text/html" {
+                        ctx.open_preview(open.reference.clone());
+                    } else {
+                        ctx.open_image(OpenArtifact {
+                            reference: open.reference.clone(),
+                            title: meta.title.clone(),
+                            media_type: meta.media_type.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -653,6 +663,13 @@ fn draw_body(ui: &mut egui::Ui, open: &Open) -> Option<Click> {
         .meta
         .as_ref()
         .is_some_and(|m| m.media_type == "text/html");
+    // The Web has no View to open an image in, as it has no preview to open a page in.
+    if matches!(open.body, Body::Image(_))
+        && !crate::core_client::web_shell::is_web(ui.ctx())
+        && open_in_view_button(ui).clicked()
+    {
+        click = Some(Click::OpenInView);
+    }
     match &open.body {
         Body::Waiting => loading(ui, "Checking…"),
         Body::Failed(problem) => {
@@ -667,9 +684,9 @@ fn draw_body(ui: &mut egui::Ui, open: &Open) -> Option<Click> {
                     ui.label(muted("Showing the HTML source; it is not run here."));
                     // The Web has no preview to open.
                     if !crate::core_client::web_shell::is_web(ui.ctx())
-                        && ghost_icon_button(ui, icons::ARROW_SQUARE_OUT, "Open preview").clicked()
+                        && open_in_view_button(ui).clicked()
                     {
-                        click = Some(Click::Preview);
+                        click = Some(Click::OpenInView);
                     }
                 });
             }
@@ -707,6 +724,14 @@ fn draw_body(ui: &mut egui::Ui, open: &Open) -> Option<Click> {
     click
 }
 
+fn open_in_view_button(ui: &mut egui::Ui) -> egui::Response {
+    ghost_icon_button(
+        ui,
+        crate::core_client::shell::feature_icon(FeatureId::Browser),
+        "Open in View",
+    )
+}
+
 fn loading(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
         spinner(ui);
@@ -722,7 +747,7 @@ fn media_icon(media_type: &str) -> &'static str {
     }
 }
 
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * KIB;
     match bytes {
@@ -756,7 +781,7 @@ fn body_for(meta: &ArtifactMetadata) -> Body {
 
 /// The compressed bytes of what arrived for the image asked for: they must be a
 /// blob of that artifact (digest, size, type) or nothing is decoded.
-fn accept_blob(
+pub(super) fn accept_blob(
     payload: DataPayload,
     reference: &ArtifactRef,
     meta: Option<&ArtifactMetadata>,

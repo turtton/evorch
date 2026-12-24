@@ -93,6 +93,7 @@ struct Sent {
     started: Vec<(u64, DataSource)>,
     cancelled: Vec<u64>,
     previews: Vec<ArtifactRef>,
+    images: Vec<crate::core_client::transcript::artifacts::OpenArtifact>,
 }
 
 struct Rig {
@@ -201,6 +202,7 @@ impl Rig {
             }
         }
         sent.previews = std::mem::take(&mut self.frame.previews);
+        sent.images = std::mem::take(&mut self.frame.images);
         sent
     }
 
@@ -949,7 +951,7 @@ fn html_is_shown_as_source_and_its_preview_is_a_reference_for_the_browser_featur
     let sent = frames(&mut harness);
     assert!(sent.queries.is_empty() && sent.started.is_empty() && sent.previews.is_empty());
     assert_eq!(harness.state().text().line(0).0, source);
-    harness.get_by_label("Open preview").click();
+    harness.get_by_label("Open in View").click();
     let sent = frames(&mut harness);
     assert_eq!(sent.previews, [page]);
     assert!(sent.queries.is_empty() && sent.started.is_empty());
@@ -959,7 +961,7 @@ fn html_is_shown_as_source_and_its_preview_is_a_reference_for_the_browser_featur
     let sent = open_row_after_click(&mut harness, &meta(&note, "note.txt", "text/plain", 5));
     assert!(sent.previews.is_empty());
     harness.run_steps(2);
-    assert!(harness.query_by_label("Open preview").is_none());
+    assert!(harness.query_by_label("Open in View").is_none());
 }
 
 /// The `Get` of a row that was just clicked, answered.
@@ -1857,7 +1859,7 @@ fn the_panel_reads_in_english() {
         .feature
         .reply(read, content(&page, 0, "<p>hello</p>", true));
     harness.run_steps(2);
-    assert!(harness.query_by_label("Open preview").is_some());
+    assert!(harness.query_by_label("Open in View").is_some());
     assert!(
         harness
             .query_by_label("Showing the HTML source; it is not run here.")
@@ -2307,4 +2309,53 @@ fn reducing_a_translucent_picture_does_not_darken_it() {
             assert!(got.abs_diff(want) <= 1, "{pixel:?} against {expected:?}");
         }
     }
+}
+
+// Given: an image opened in the Artifacts pane, whatever stage its picture is at
+// When: "Open in View" is pressed
+// Then: one request for the View pane leaves, naming the artifact with the title and type the
+//       core confirmed; nothing is queried, read or previewed, and the pane keeps its picture
+#[test]
+fn an_image_of_the_detail_is_opened_in_view_by_its_reference() {
+    let picture = reference("t1", 1);
+    let bytes = png(4, 3);
+    let len = bytes.len() as u64;
+    let mut harness = harness(Rig::new("t1"));
+    let sent = frames(&mut harness);
+    let (tag, _) = only_query(&sent);
+    harness.state_mut().feature.reply(
+        tag,
+        list(vec![meta(&picture, "shot.png", "image/png", len)], None),
+    );
+    let sent = open_row(
+        &mut harness,
+        "shot.png",
+        &meta(&picture, "shot.png", "image/png", len),
+    );
+    let data_tag = sent.started[0].0;
+    harness
+        .state_mut()
+        .publish_blob(data_tag, digest(1), len, bytes);
+    harness.step();
+    let egui_ctx = harness.ctx.clone();
+    harness.state_mut().finish_decode(&egui_ctx);
+    assert!(matches!(
+        harness.state().body(),
+        Body::Image(ImageView::Shown { .. })
+    ));
+    harness.get_by_label("Open in View").click();
+    let sent = frames(&mut harness);
+    let [open] = sent.images.as_slice() else {
+        panic!("{:?}", sent.images);
+    };
+    assert_eq!(open.reference, picture);
+    assert_eq!(
+        (open.title.as_str(), open.media_type.as_str()),
+        ("shot.png", "image/png")
+    );
+    assert!(sent.queries.is_empty() && sent.started.is_empty() && sent.previews.is_empty());
+    assert!(matches!(
+        harness.state().body(),
+        Body::Image(ImageView::Shown { .. })
+    ));
 }

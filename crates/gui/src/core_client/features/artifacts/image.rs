@@ -27,7 +27,7 @@ pub(super) const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_ALLOC: u64 = 2 * MAX_DECODED_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ImageProblem {
+pub(in crate::core_client::features) enum ImageProblem {
     /// The header or the decoder's budget says more than the limits allow.
     TooLarge(String),
     Decode(String),
@@ -193,7 +193,10 @@ fn frame_chunk(
 }
 
 /// Decode `bytes` as `media`: the first frame of an animation, as RGBA.
-pub(super) fn decode(bytes: &[u8], media: MediaType) -> Result<egui::ColorImage, ImageProblem> {
+pub(in crate::core_client::features) fn decode(
+    bytes: &[u8],
+    media: MediaType,
+) -> Result<egui::ColorImage, ImageProblem> {
     decode_within(bytes, media, MAX_ALLOC)
 }
 
@@ -240,7 +243,7 @@ pub(super) fn decode_within(
 }
 
 /// A decode running on its own thread.
-pub(super) struct Job {
+pub(in crate::core_client::features) struct Job {
     /// The artifact view the image was asked for; a result for another is dropped.
     pub(super) serial: u64,
     /// Gone once the job is abandoned: the thread then drops its own result.
@@ -255,7 +258,7 @@ impl Job {
     }
 
     /// The same with the work given (tests hold a decode back with it).
-    pub(super) fn spawn_with(
+    pub(in crate::core_client::features) fn spawn_with(
         serial: u64,
         ctx: egui::Context,
         work: impl FnOnce() -> Result<egui::ColorImage, ImageProblem> + Send + 'static,
@@ -289,13 +292,15 @@ impl Job {
     /// decode cannot be), but it frees its result itself instead of leaving it
     /// in the channel, and the job stays until the thread is done so that a new
     /// decode never runs beside it.
-    pub(super) fn abandon(&mut self) {
+    pub(in crate::core_client::features) fn abandon(&mut self) {
         self.receiver = None;
     }
 
     /// The result if the thread is done and someone waits for it. A thread that
     /// died without one is a failure.
-    pub(super) fn poll(&self) -> Option<Result<egui::ColorImage, ImageProblem>> {
+    pub(in crate::core_client::features) fn poll(
+        &self,
+    ) -> Option<Result<egui::ColorImage, ImageProblem>> {
         match self.receiver.as_ref()?.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -305,18 +310,18 @@ impl Job {
         }
     }
 
-    pub(super) fn abandoned(&self) -> bool {
+    pub(in crate::core_client::features) fn abandoned(&self) -> bool {
         self.receiver.is_none()
     }
 
     /// The thread has ended (or never started).
-    pub(super) fn finished(&self) -> bool {
+    pub(in crate::core_client::features) fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Wait for the result (tests wait on the thread itself, never on a clock).
     #[cfg(test)]
-    pub(super) fn wait(self) -> Result<egui::ColorImage, ImageProblem> {
+    pub(in crate::core_client::features) fn wait(self) -> Result<egui::ColorImage, ImageProblem> {
         self.receiver
             .expect("not abandoned")
             .recv()
@@ -325,7 +330,7 @@ impl Job {
 
     /// Wait for the thread to end (tests).
     #[cfg(test)]
-    pub(super) fn join(&mut self) {
+    pub(in crate::core_client::features) fn join(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.join().expect("the decoder thread does not panic");
         }

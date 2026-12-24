@@ -64,7 +64,8 @@
 //! PR A owns only artifacts.rs/artifacts/; PR B owns only browser.rs/browser/.
 //! The shared actor owns connect/bind/read/cancel/join. Use start_data/cancel_data
 //! and take_data, not another connection. A uses DataSource::Artifact, B uses
-//! Frames/Capture. Tags identify the feature's selection: do not reuse a tag for
+//! Frames/Capture and, for the images it shows as View tabs, DataSource::Artifact too
+//! (its own slots and tags). Tags identify the feature's selection: do not reuse a tag for
 //! a different selection until cancellation/replacement. Reset invalidates all
 //! old requests and payloads; mutation-receipt correlation above is unchanged.
 //! DataNotice carries only a state signal, never bytes. Ready means inspect the
@@ -301,6 +302,8 @@ pub struct FeatureFrame {
     pub navigation: Vec<Navigation>,
     pub data: Vec<DataAction>,
     pub previews: Vec<ArtifactRef>,
+    /// Images the Artifacts pane asked to open in the View pane.
+    pub images: Vec<super::transcript::artifacts::OpenArtifact>,
     /// The verified HTML read the Browser pane asked for or gave up.
     pub html: Vec<HtmlAction>,
     pub observations: Vec<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
@@ -399,6 +402,14 @@ impl FeatureContext<'_> {
     pub fn open_preview(&mut self, artifact: ArtifactRef) {
         if self.feature == FeatureId::Artifacts {
             self.frame.previews.push(artifact);
+        }
+    }
+
+    /// The Artifacts pane's "Open in View" for an image: only the confirmed reference leaves,
+    /// and the View pane reads it itself.
+    pub fn open_image(&mut self, open: super::transcript::artifacts::OpenArtifact) {
+        if self.feature == FeatureId::Artifacts {
+            self.frame.images.push(open);
         }
     }
 
@@ -910,6 +921,26 @@ impl Features {
             f.open_preview(artifact);
             self.reveal(FeatureId::Browser);
         }
+    }
+
+    /// "Open in View" for what a card or the Artifacts pane names: a page opens as a preview
+    /// and an image as a tab of the View pane (the desktop's; the browser build has none).
+    /// Another kind of artifact does nothing.
+    pub fn open_in_view(&mut self, open: super::transcript::artifacts::OpenArtifact) {
+        if open.is_page() {
+            self.open_preview(open.reference);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if workbench_protocol::namespaces::browser::data::MediaType::from_mime(&open.media_type)
+            .is_some()
+            && let Some(browser) = self.browser_mut()
+        {
+            browser.open_image(open);
+            self.reveal(FeatureId::Browser);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = open;
     }
 
     /// Open the section of `feature` and move it to the top of the column at the next pass.
@@ -2150,6 +2181,7 @@ impl FeatureFrame {
         self.navigation.extend(other.navigation);
         self.data.extend(other.data);
         self.previews.extend(other.previews);
+        self.images.extend(other.images);
         self.html.extend(other.html);
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);
