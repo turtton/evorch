@@ -1684,18 +1684,16 @@ async fn the_wire_carries_the_hosts_input_and_catalog_and_a_tool_result_keeps_it
 async fn both_parallel_requests_reach_the_service_before_either_is_answered() {
     let rig = LiveRig::new().await;
     rig.mock.hold_response(5);
-    let control = async {
-        let reached = tokio::time::timeout(Duration::from_secs(60), rig.mock.wait_requests(6))
-            .await
-            .is_ok();
-        rig.mock.release();
-        reached
-    };
-    let ((report, sheets), reached) = tokio::join!(rehearse(&rig), control);
-    assert!(
-        reached,
-        "the sixth request did not arrive while the fifth one's answer was held"
-    );
+    let rehearsal = rehearse(&rig);
+    tokio::pin!(rehearsal);
+    tokio::select! {
+        () = rig.mock.wait_requests(6) => rig.mock.release(),
+        (report, _) = &mut rehearsal => panic!(
+            "rehearsal ended before the sixth arrival while holding the fifth reply ({} arrivals): {report:?}",
+            rig.mock.requests().len()
+        ),
+    }
+    let (report, sheets) = rehearsal.await;
     assert_eq!(report.ending, Ending::Completed, "{report:?}");
     let parallel = report.parallel.as_ref().expect("the pair was sent");
     assert!(parallel.completed && parallel.not_crossed, "{parallel:?}");
