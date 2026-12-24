@@ -925,7 +925,8 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
 #[tokio::test(flavor = "multi_thread")]
 async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
     let rig = LiveRig::new().await;
-    let first = first_turn("hello there");
+    let prompt = "hello there";
+    let first = first_turn(prompt);
     let answer = rig.send("run-prefix", &first).await.unwrap();
     let mut history = first;
     history.push(answer.message);
@@ -945,10 +946,23 @@ async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
             || previous["tools"].as_array().unwrap().len() < 2
     );
     assert!(mutate(&|b| b["tools"][0]["description"] = "another description".into()).is_some());
-    assert!(
-        mutate(&|b| b["messages"][0]["content"][0]["text"] = "a first message that changed".into())
-            .is_some()
-    );
+    // The earlier turn can be a string or blocks with an SDK reminder before the prompt.
+    // Rewrite only the host text, preserving the wire form and any reminder.
+    let rewrite_prompt = |b: &mut Value| {
+        let text = match &mut b["messages"][0]["content"] {
+            Value::Array(blocks) => {
+                let block = blocks
+                    .iter_mut()
+                    .find(|block| block["type"] == "text" && block["text"] == prompt)
+                    .expect("first user prompt");
+                &mut block["text"]
+            }
+            content => content,
+        };
+        assert_eq!(text.as_str(), Some(prompt));
+        *text = "a first message that changed".into();
+    };
+    assert!(mutate(&rewrite_prompt).is_some());
     assert!(mutate(&|b| b["messages"] = Value::Array(Vec::new())).is_some());
 }
 
