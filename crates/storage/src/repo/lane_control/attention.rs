@@ -145,8 +145,17 @@ pub(crate) enum QuestionRead {
 /// A stored item with the caller's form of it.
 type Candidate<T> = (LaneAttentionItem, T);
 
+/// Logs an unreadable source. A lane id that may not be named (the lane may be damaged, and
+/// its id is untrusted text) is left out of the line.
 fn unreadable_source(lane_id: &str, source: LaneAttentionSource) {
-    tracing::warn!(%lane_id, ?source, "attention source unreadable");
+    if crate::lanes::lane_id_is_nameable(lane_id) {
+        tracing::warn!(%lane_id, ?source, "attention source unreadable");
+    } else {
+        tracing::warn!(
+            ?source,
+            "attention source unreadable; the lane id is withheld"
+        );
+    }
 }
 
 /// Isolates one source of a lane: with `isolate`, a stored value that cannot be decoded names
@@ -642,12 +651,14 @@ fn stall_items<T>(
     Ok(found)
 }
 
-/// Reads one lane's group. Everything below runs in the caller's snapshot.
+/// Reads one lane's group. Everything below runs in the caller's snapshot. `None` for a lane
+/// whose record cannot be read and whose id may not be named: it has no group, and the
+/// caller counts it.
 fn group_of<T>(
     conn: &Connection,
     lane_id: &str,
     convert: &dyn Fn(&LaneAttentionItem) -> Option<T>,
-) -> Result<LaneAttentionGroup<T>, StorageError> {
+) -> Result<Option<LaneAttentionGroup<T>>, StorageError> {
     let l = match crate::repo::lanes::get(conn, lane_id) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -657,6 +668,9 @@ fn group_of<T>(
         }
         Err(e) if e.is_data_decode_error() => {
             unreadable_source(lane_id, LaneAttentionSource::Lane);
+            if !crate::lanes::lane_id_is_nameable(lane_id) {
+                return Ok(None);
+            }
             let management_revision = match conn
                 .query_row(MANAGEMENT_REVISION_SQL, [lane_id], |r| r.get::<_, u64>(0))
                 .map_err(StorageError::from)
@@ -665,7 +679,7 @@ fn group_of<T>(
                 Err(e) if e.is_data_decode_error() => None,
                 Err(e) => return Err(e),
             };
-            return Ok(LaneAttentionGroup {
+            return Ok(Some(LaneAttentionGroup {
                 lane_id: lane_id.into(),
                 management_revision,
                 items: Vec::new(),
@@ -673,7 +687,7 @@ fn group_of<T>(
                 unreadable: BTreeSet::from([LaneAttentionSource::Lane]),
                 readiness: None,
                 stop_pending: None,
-            });
+            }));
         }
         Err(e) => return Err(e),
     };
@@ -706,7 +720,7 @@ fn group_of<T>(
         _ => None,
     });
     let more = candidates.len() > LANE_ATTENTION_GROUP_ITEMS;
-    Ok(LaneAttentionGroup {
+    Ok(Some(LaneAttentionGroup {
         lane_id: l.lane_id.clone(),
         management_revision: Some(l.management_revision),
         items: candidates
@@ -718,7 +732,7 @@ fn group_of<T>(
         unreadable,
         readiness,
         stop_pending,
-    })
+    }))
 }
 
 /// One page of a lead's lanes in one read snapshot (it joins the caller's).
@@ -731,33 +745,58 @@ pub(crate) fn lead_groups<T>(
     id(lead)?;
     crate::repo::run_messages::read_snapshot(conn, || {
         let mut statement = conn.prepare(ELIGIBLE_PAGE)?;
-        let ids = statement
-            .query_map(
-                params![
-                    lead,
-                    after.unwrap_or(""),
-                    i64::try_from(LEAD_ATTENTION_PAGE_LANES + 1).unwrap_or(i64::MAX)
-                ],
-                |r| r.get::<_, String>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let batch = i64::try_from(LEAD_ATTENTION_PAGE_LANES).unwrap_or(i64::MAX);
+        // Where the next batch of ids starts: only ever an id of this walk, never returned.
+        let mut position = after.unwrap_or("").to_owned();
         let mut groups = Vec::new();
         let mut listed = 0;
-        for lane_id in ids.iter().take(LEAD_ATTENTION_PAGE_LANES) {
-            let group = group_of(conn, lane_id, convert)?;
-            listed += group.items.len();
-            groups.push(group);
-            if listed >= LEAD_ATTENTION_PAGE_ITEM_TARGET {
+        let mut unlisted = 0_usize;
+        // Lanes without a group since the last group: counted once a later lane gets a group
+        // or the lanes end. A page never ends on one, so its cursor, which is a lane id, only
+        // ever names a lane that has a group.
+        let mut withheld = 0_usize;
+        let mut more = false;
+        'walk: loop {
+            let ids = statement
+                .query_map(params![lead, position, batch], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let fetched = ids.len();
+            for lane_id in ids {
+                // The next lane is only an id: it is never derived. A page that has no group
+                // yet goes on: there is no cursor that could skip the lanes it examined.
+                let examined = groups.len() + unlisted + withheld;
+                if !groups.is_empty()
+                    && (examined >= LEAD_ATTENTION_PAGE_LANES
+                        || listed >= LEAD_ATTENTION_PAGE_ITEM_TARGET)
+                {
+                    more = true;
+                    break 'walk;
+                }
+                match group_of(conn, &lane_id, convert)? {
+                    Some(group) => {
+                        unlisted += std::mem::take(&mut withheld);
+                        listed += group.items.len();
+                        groups.push(group);
+                    }
+                    None => withheld += 1,
+                }
+                position = lane_id;
+            }
+            if fetched < LEAD_ATTENTION_PAGE_LANES {
                 break;
             }
         }
-        // The lane after the page is only an id: it is never derived.
-        let next_after = if groups.len() < ids.len() {
-            groups.last().map(|group| group.lane_id.clone())
-        } else {
-            None
-        };
-        Ok(LeadAttentionRead { groups, next_after })
+        if !more {
+            unlisted += withheld;
+        }
+        let next_after = more
+            .then(|| groups.last().map(|group| group.lane_id.clone()))
+            .flatten();
+        Ok(LeadAttentionRead {
+            groups,
+            unlisted: u32::try_from(unlisted).unwrap_or(u32::MAX),
+            next_after,
+        })
     })
 }
 
@@ -777,7 +816,7 @@ pub(crate) fn lane_group<T>(
         if !eligible {
             return Ok(None);
         }
-        group_of(conn, lane_id, convert).map(Some)
+        group_of(conn, lane_id, convert)
     })
 }
 pub(crate) fn attention(

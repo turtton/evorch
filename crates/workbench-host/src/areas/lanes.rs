@@ -730,7 +730,7 @@ fn lead_attention(
         })
         .map_err(storage_error)?
         .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
-    let mut unlisted = 0u32;
+    let mut unlisted = read.unlisted;
     let mut groups = Vec::with_capacity(read.groups.len());
     for group in read.groups {
         match wire_group(group) {
@@ -738,6 +738,10 @@ fn lead_attention(
             None => unlisted = unlisted.saturating_add(1),
         }
     }
+    // A run of damaged lanes longer than a page counts more lanes than the wire carries: the
+    // count is cut to what the page can hold.
+    let room = MAX_LEAD_ATTENTION_LANES.saturating_sub(groups.len());
+    unlisted = unlisted.min(u32::try_from(room).unwrap_or(u32::MAX));
     let next_after = read
         .next_after
         .as_deref()

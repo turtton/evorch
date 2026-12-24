@@ -149,7 +149,12 @@ pub struct LaneAttentionGroup<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadAttentionRead<T> {
     pub groups: Vec<LaneAttentionGroup<T>>,
-    /// The raw id of the last lane examined, when more lanes follow it.
+    /// Examined lanes that have no group: their record cannot be read and their id may not be
+    /// named. Counted in the page, never listed; a walk over damaged lanes may count more
+    /// than [`LEAD_ATTENTION_PAGE_LANES`].
+    pub unlisted: u32,
+    /// The raw id of the last lane with a group, when more lanes follow the page. A lane
+    /// without a group is never named here.
     pub next_after: Option<String>,
 }
 

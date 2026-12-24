@@ -341,19 +341,25 @@ impl UnreadableLanes {
     /// within [`LANE_ID_MAX_BYTES`] and the secret check passes; otherwise it is counted.
     pub(crate) fn note(&mut self, lane_id: Option<&str>) {
         let name = lane_id.filter(|id| {
-            self.lane_ids.len() < LANE_UNREADABLE_NAMED_MAX
-                && !id.trim().is_empty()
-                && id.len() <= LANE_ID_MAX_BYTES
-                && !id.chars().any(char::is_control)
-                && crate::entity::SecretGuard::from_env()
-                    .check_text("lane_list", "unreadable_lane_id", id)
-                    .is_ok()
+            self.lane_ids.len() < LANE_UNREADABLE_NAMED_MAX && lane_id_is_nameable(id)
         });
         match name {
             Some(id) => self.lane_ids.push(id.to_owned()),
             None => self.omitted = self.omitted.saturating_add(1),
         }
     }
+}
+
+/// Whether the id of a lane that cannot be read may be named in a log line, a reply or a
+/// cursor: a plain line within [`LANE_ID_MAX_BYTES`] that passes the secret check. An id of
+/// a damaged lane is untrusted text, so anything that fails is only counted.
+pub(crate) fn lane_id_is_nameable(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.len() <= LANE_ID_MAX_BYTES
+        && !id.chars().any(char::is_control)
+        && crate::entity::SecretGuard::from_env()
+            .check_text("lane_list", "unreadable_lane_id", id)
+            .is_ok()
 }
 
 impl crate::Database {

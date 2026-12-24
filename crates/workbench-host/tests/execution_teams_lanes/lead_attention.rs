@@ -432,6 +432,69 @@ async fn a_lane_the_wire_cannot_name_is_counted_and_the_walk_goes_on() {
     f.stop().await;
 }
 
+// Given: lanes `a-lane` and `z-lane`, each with 16 questions, a damaged lane with a plain id between
+//   them, and a damaged lane whose id looks like a secret, then `zz-lane`
+// When: the lead is walked, page by page
+// Then: the plain damaged lane is a group that names the lane record; the secret-shaped one has no
+//   group and is only counted in `unlisted`; no page, cursor or log line carries its id, and every
+//   healthy lane is reached once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_lane_with_a_secret_shaped_id_is_counted_and_never_named() {
+    let (logs, _guard) = capture_logs();
+    let secret = secret_shaped();
+    let f = Fixture::new(0).await;
+    let first = f.ledger_lane("a-lane", 0);
+    f.ledger_lane("b-damaged", 1);
+    f.ledger_lane(&secret, 2);
+    let second = f.ledger_lane("z-lane", 3);
+    f.ledger_lane("zz-lane", 4);
+    for q in 0..16 {
+        f.ask(&first, &format!("a{q:02}"));
+        f.ask(&second, &format!("z{q:02}"));
+    }
+    for lane in ["b-damaged", secret.as_str()] {
+        f.sql()
+            .execute(
+                "UPDATE lanes SET brief_json='not json' WHERE lane_id=?1",
+                [lane],
+            )
+            .unwrap();
+    }
+
+    let mut pages = vec![f.lead_page("lead", None).unwrap()];
+    while let Some(cursor) = pages.last().unwrap().next_after.clone() {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(cursor.as_str().strip_prefix("la1.").unwrap())
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(&secret),
+            "the cursor names the damaged lane"
+        );
+        pages.push(f.lead_page("lead", Some(&cursor)).unwrap());
+    }
+    let lanes: Vec<Vec<&str>> = pages
+        .iter()
+        .map(|page| page.groups.iter().map(|g| g.lane.as_str()).collect())
+        .collect();
+    assert_eq!(
+        lanes,
+        [vec!["a-lane"], vec!["b-damaged", "z-lane"], vec!["zz-lane"]]
+    );
+    assert_eq!(
+        pages.iter().map(|p| p.unlisted).collect::<Vec<_>>(),
+        [0, 1, 0]
+    );
+    assert_eq!(group_of(&pages[1], "b-damaged").unreadable, [Source::Lane]);
+    assert!(group_of(&pages[1], "b-damaged").items.is_empty());
+    for page in &pages {
+        page.validate().unwrap();
+        assert!(!serde_json::to_string(page).unwrap().contains(&secret));
+    }
+    let logged = logs.text();
+    assert!(!logged.contains(&secret), "{logged}");
+    f.stop().await;
+}
+
 // Given: a lane with a healthy question, a damaged stall payload and an unreadable report
 // When: the lead's attention and the lane's detail are read
 // Then: the question is listed and both damaged sources are named, in both

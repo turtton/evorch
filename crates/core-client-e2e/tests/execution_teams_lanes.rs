@@ -35,6 +35,9 @@ struct HeldModel(
     std::sync::atomic::AtomicUsize,
     /// A script for the learning passes, when a test wants them to go all the way through.
     Mutex<Option<Arc<LearningScript>>>,
+    /// A script for a lane's question and its lead's answer, when a test wants the model's
+    /// tool calls and not a call into the runtime.
+    Mutex<Option<Arc<QuestionScript>>>,
 );
 
 #[async_trait]
@@ -51,6 +54,12 @@ impl runtime::AgentModel for HeldModel {
             && let Some(response) = script
                 .respond(invocation.category.as_deref(), messages)
                 .await
+        {
+            return Ok(response);
+        }
+        let script = self.4.lock().unwrap().clone();
+        if let Some(script) = script
+            && let Some(response) = script.respond(&invocation.run_id, messages).await
         {
             return Ok(response);
         }
@@ -200,6 +209,88 @@ impl LearningScript {
     }
 }
 
+/// One lane asking its lead a question through `ask_user`, and the lead handing it to the user
+/// through `lane_questions` and `lane_answer(route_to_user)`, as a model would. Every other
+/// turn of every run is idle. The lead acts once the question exists and `lead_gate` is open,
+/// so a test reads the question while the lead still holds it.
+struct QuestionScript {
+    asker: String,
+    lead: String,
+    lead_gate: tokio::sync::watch::Sender<bool>,
+    asked: tokio::sync::Notify,
+    asked_flag: std::sync::atomic::AtomicBool,
+    routed: tokio::sync::Notify,
+}
+
+impl QuestionScript {
+    fn new(asker: runtime::RunId, lead: runtime::RunId) -> Self {
+        Self {
+            asker: asker.to_string(),
+            lead: lead.to_string(),
+            lead_gate: tokio::sync::watch::channel(false).0,
+            asked: tokio::sync::Notify::new(),
+            asked_flag: std::sync::atomic::AtomicBool::new(false),
+            routed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Whether the run's context holds the result of its tool call `id`, whatever the result.
+    fn has_result(messages: &[providers::Message], id: &str) -> bool {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| {
+                matches!(block, providers::ContentBlock::ToolResult { tool_call_id, .. } if tool_call_id == id)
+            })
+    }
+
+    async fn respond(
+        &self,
+        run: &str,
+        messages: &[providers::Message],
+    ) -> Option<providers::ChatResponse> {
+        if run == self.asker {
+            if !Self::has_result(messages, "ask") {
+                return Some(LearningScript::call(
+                    "ask",
+                    "ask_user",
+                    serde_json::json!({"title":"Which scope?","questions":[
+                        {"heading":"Scope","body":"which scope?","blocking":false}]}),
+                ));
+            }
+            // The result is in the context: the question is stored.
+            self.asked_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.asked.notify_one();
+        } else if run == self.lead && self.asked_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.lead_gate.subscribe().wait_for(|open| *open).await;
+            let Some(listed) = LearningScript::result(messages, "list") else {
+                return Some(LearningScript::call(
+                    "list",
+                    "lane_questions",
+                    serde_json::json!({}),
+                ));
+            };
+            if !Self::has_result(messages, "route") {
+                let question = &listed["questions"][0];
+                return Some(LearningScript::call(
+                    "route",
+                    "lane_answer",
+                    serde_json::json!({
+                        "group_id": question["group_id"],
+                        "management_revision": question["management_revision"],
+                        "routing_revision": question["routing_revision"],
+                        "operation_id": "e2e-route",
+                        "action": {"kind": "route_to_user", "note": "needs the user"}
+                    }),
+                ));
+            }
+            self.routed.notify_one();
+        }
+        None
+    }
+}
+
 /// The runs' sandbox is not what is under test, and bwrap is not available everywhere.
 struct Unisolated;
 
@@ -316,6 +407,29 @@ impl World {
             .unwrap();
         match reply.result {
             ReplyResult::Success(ReplyPayload::Query(reply)) => reply,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A command sent as the Web client sends it.
+    async fn web_command(&self, id: &str, command: Command) -> ReplyPayload {
+        let reply: ReplyEnvelope = self
+            .http
+            .post(format!("{}/api/v1/request", self.root))
+            .header("Origin", &self.root)
+            .json(&RequestEnvelope {
+                request_id: RequestId::new(id).unwrap(),
+                session_id: SessionId::new("web").unwrap(),
+                body: RequestBody::Command(command),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        match reply.result {
+            ReplyResult::Success(payload) => payload,
             other => panic!("{other:?}"),
         }
     }
@@ -492,6 +606,7 @@ async fn start_with_config(config: Option<&str>) -> World {
         tokio::sync::Notify::new(),
         tokio::sync::watch::channel(true).0,
         std::sync::atomic::AtomicUsize::new(0),
+        Mutex::new(None),
         Mutex::new(None),
     ));
     let boot = BootstrappedHost::open_with_test_seams(
@@ -3098,18 +3213,69 @@ async fn a_stop_that_names_a_root_or_scope_the_core_does_not_hold_changes_nothin
     let _ = world.boot.runtime.cancel(tree.other);
 }
 
-// Given: a lead with a lane whose root asked a question through the runtime, and a quiet lane
-// When: the Web client and the core's own backend read the lead's attention
-// Then: both get the same page: the question is the lead's to decide (answer or hand on), the
-//   quiet lane has an empty group, and the lead's lanes are listed in lane order
+/// The lead's attention as the Web client and as a native connection read it just now: the two
+/// are the same page, which is returned.
+async fn lead_attention_now(
+    world: &World,
+    native: &workbench_client::WorkbenchClient,
+    id: &str,
+) -> workbench_protocol::lane_attention::LeadAttentionPage {
+    use workbench_protocol::namespaces::lanes::ListLeadAttention;
+
+    let query = Query::Lanes(LanesQuery::ListLeadAttention(ListLeadAttention {
+        lead_thread: ThreadId::new(LEAD).unwrap(),
+        after: None,
+    }));
+    let web = world.web(&format!("web-{id}"), query.clone()).await;
+    let native = native.query(query).await.unwrap();
+    assert_eq!(
+        web, native,
+        "{id}: the Web client and the native connection differ"
+    );
+    let QueryReply::Lanes(LanesReply::LeadAttention(page)) = web else {
+        panic!("lead attention expected");
+    };
+    page.validate().unwrap();
+    assert!(page.next_after.is_none() && page.unlisted == 0, "{id}");
+    *page
+}
+
+/// The one item the lane lists, which must be a pending question.
+fn lane_question<'a>(
+    page: &'a workbench_protocol::lane_attention::LeadAttentionPage,
+    lane: &str,
+) -> &'a workbench_protocol::lane_attention::LaneAttentionItem {
+    let group = page
+        .groups
+        .iter()
+        .find(|group| group.lane.as_str() == lane)
+        .expect("the lane is listed");
+    let [item] = group.items.as_slice() else {
+        panic!("one item expected: {:?}", group.items);
+    };
+    item
+}
+
+// Given: a Bound host, a lead with a lane whose root asks the lead a question through `ask_user`,
+//   and a quiet lane
+// When: the lead routes the question to the user through `lane_answer(route_to_user)`, and the
+//   Web client answers it
+// Then: at each stage a fresh read from the Web client and one from a native connection are the
+//   same page: the question is the lead's to decide (answer or hand on), then the user's to answer
+//   (inspect only), then gone; the quiet lane is an empty group throughout
 #[tokio::test(flavor = "multi_thread")]
-async fn a_web_client_and_the_core_backend_read_the_same_lead_attention() {
+async fn the_web_client_and_a_native_connection_read_the_same_attention_through_a_question_to_its_answer()
+ {
     use workbench_protocol::lane_attention::{
         LaneAttentionAction, LaneAttentionKind, LaneQuestionResponder,
     };
-    use workbench_protocol::namespaces::lanes::ListLeadAttention;
+    use workbench_protocol::namespaces::{QuestionsQuery, QuestionsReply};
 
     let world = start().await;
+    assert_eq!(
+        world.boot.runtime.lane_delivery_binding(),
+        event_bus::lane::LaneDeliveryBinding::Bound
+    );
     let asking = world
         .boot
         .runtime
@@ -3122,59 +3288,133 @@ async fn a_web_client_and_the_core_backend_read_the_same_lead_attention() {
         .open_lane(world.lead, "e2e-quiet", brief_of("a quiet lane"))
         .unwrap();
     waiting(&world.boot.runtime, quiet.root_run_id).await;
-    world
-        .boot
-        .runtime
-        .request_user_question(asking.root_run_id, "which scope?".into(), vec![], true)
-        .unwrap();
+    let native = workbench_client::WorkbenchClient::connect(
+        workbench_client::UnixTransport::connect(&world.socket)
+            .await
+            .unwrap(),
+        workbench_client::ClientConfig::new(
+            ClientId::new("native-attention").unwrap(),
+            workbench_protocol::handshake::BuildInfo {
+                name: "test".into(),
+                version: "1".into(),
+                revision: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
 
-    let query = Query::Lanes(LanesQuery::ListLeadAttention(ListLeadAttention {
-        lead_thread: ThreadId::new(LEAD).unwrap(),
-        after: None,
-    }));
-    let web = world.web("web-attention", query.clone()).await;
-    let ReplyPayload::Query(native) = request(
-        &world.backend,
-        "native-attention",
-        RequestBody::Query(query),
-    ) else {
-        panic!("a query reply was expected");
-    };
-    assert_eq!(web, native);
-    let QueryReply::Lanes(LanesReply::LeadAttention(page)) = web else {
-        panic!("lead attention expected");
-    };
-    page.validate().unwrap();
-    assert!(page.next_after.is_none() && page.unlisted == 0);
+    // Stage 0: the lead's lanes, both quiet, in lane order.
     let mut lanes = [asking.lane_id.clone(), quiet.lane_id.clone()];
     lanes.sort();
+    let page = lead_attention_now(&world, &native, "quiet").await;
     let listed: Vec<_> = page
         .groups
         .iter()
         .map(|g| g.lane.as_str().to_owned())
         .collect();
     assert_eq!(listed, lanes);
-    for group in &page.groups {
-        if group.lane.as_str() == quiet.lane_id {
-            assert!(group.items.is_empty() && group.unreadable.is_empty());
-            continue;
-        }
-        let [item] = group.items.as_slice() else {
-            panic!("one item expected: {:?}", group.items);
-        };
-        assert!(matches!(
-            &item.kind,
-            LaneAttentionKind::QuestionPending {
-                responder: LaneQuestionResponder::Lead { lead_thread },
-                ..
-            } if lead_thread.as_str() == LEAD
-        ));
-        assert_eq!(
-            item.available_actions,
-            [
-                LaneAttentionAction::Answer,
-                LaneAttentionAction::RouteToUser
-            ]
-        );
-    }
+    assert!(
+        page.groups
+            .iter()
+            .all(|g| g.items.is_empty() && g.unreadable.is_empty())
+    );
+
+    // Stage 1: the lane's model asks; the lead's model is held before it acts.
+    let script = Arc::new(QuestionScript::new(asking.root_run_id, world.lead));
+    *world.model.4.lock().unwrap() = Some(script.clone());
+    world
+        .boot
+        .runtime
+        .send_message(asking.root_run_id, "ask the managing lead".into())
+        .unwrap();
+    script.asked.notified().await;
+    let page = lead_attention_now(&world, &native, "asked").await;
+    let asked = lane_question(&page, &asking.lane_id);
+    let LaneAttentionKind::QuestionPending {
+        question: question_id,
+        responder: LaneQuestionResponder::Lead { lead_thread },
+        ..
+    } = &asked.kind
+    else {
+        panic!("a question for the lead expected: {asked:?}");
+    };
+    assert_eq!(lead_thread.as_str(), LEAD);
+    assert_eq!(
+        asked.available_actions,
+        [
+            LaneAttentionAction::Answer,
+            LaneAttentionAction::RouteToUser
+        ]
+    );
+    let question_id = question_id.clone();
+    let quiet_group = page
+        .groups
+        .iter()
+        .find(|g| g.lane.as_str() == quiet.lane_id)
+        .unwrap();
+    assert!(quiet_group.items.is_empty() && quiet_group.unreadable.is_empty());
+
+    // Stage 2: the lead's model lists the question and hands it to the user.
+    script.lead_gate.send_replace(true);
+    script.routed.notified().await;
+    let page = lead_attention_now(&world, &native, "routed").await;
+    let routed = lane_question(&page, &asking.lane_id);
+    assert!(matches!(
+        &routed.kind,
+        LaneAttentionKind::QuestionPending {
+            question: id,
+            responder: LaneQuestionResponder::User,
+            ..
+        } if *id == question_id
+    ));
+    assert_eq!(routed.available_actions, [LaneAttentionAction::Inspect]);
+
+    // Stage 3: the user answers on the Web client.
+    let QueryReply::Questions(QuestionsReply::Questions(pending)) = world
+        .web(
+            "web-questions",
+            Query::Questions(QuestionsQuery::ListQuestions(
+                workbench_protocol::queries::PendingQuery {
+                    thread: None,
+                    pending_only: true,
+                    page: Default::default(),
+                },
+            )),
+        )
+        .await
+    else {
+        panic!("questions expected");
+    };
+    let [view] = pending.items.as_slice() else {
+        panic!("one pending question expected: {:?}", pending.items);
+    };
+    assert_eq!(view.id.as_str(), question_id.as_str());
+    assert!(view.routed_by_lead);
+    let reply = world
+        .web_command(
+            "web-answer",
+            workbench_protocol::commands::Command::Questions(
+                workbench_protocol::namespaces::QuestionsCommand::AnswerUserQuestionGroup(
+                    workbench_protocol::commands::AnswerUserQuestionGroup {
+                        thread: view.requester.thread.clone(),
+                        group_id: view.group.id.clone(),
+                        answers: vec![workbench_protocol::commands::QuestionGroupAnswer {
+                            question_id: view.id.clone(),
+                            question_revision: view.revision,
+                            answer: "the narrow scope".into(),
+                        }],
+                    },
+                ),
+            ),
+        )
+        .await;
+    assert!(matches!(reply, ReplyPayload::Command(_)), "{reply:?}");
+    let page = lead_attention_now(&world, &native, "answered").await;
+    assert!(
+        page.groups
+            .iter()
+            .all(|g| g.items.is_empty() && g.unreadable.is_empty()),
+        "an answered question is no longer attention: {page:?}"
+    );
 }
