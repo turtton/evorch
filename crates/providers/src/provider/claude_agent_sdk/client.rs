@@ -36,6 +36,7 @@ use super::{
     },
     signals, stop,
     store::{self, RunDir},
+    unknown_outcome::{self, Unknown},
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, LaunchAdmission, LaunchTicket, PreparedLaunch,
@@ -1353,9 +1354,15 @@ fn bridge_rejection(output_seen: bool) -> Option<Rejection> {
 
 /// A step that did not complete. `rejection` is set only for a confirmed refusal; `keep` hands
 /// back a session that nothing was written to, so that the run's slot is not left without it.
+/// `api_refused` is an ordinary request's refusal by the API before any output (a 400 to 403),
+/// which leaves nothing unknown. `unknown` is set where a failure after the first write leaves
+/// the request's outcome unknown: `drive`, after the observer was told the error as it was,
+/// turns it into the error routing never moves on from (see [`unknown_outcome::convert`]).
 struct StepFailure {
     error: ProviderError,
     rejection: Option<Rejection>,
+    api_refused: bool,
+    unknown: Option<Unknown>,
     keep: Option<Box<RunSession>>,
 }
 
@@ -1364,8 +1371,52 @@ impl From<ProviderError> for StepFailure {
         Self {
             error,
             rejection: None,
+            api_refused: false,
+            unknown: None,
             keep: None,
         }
+    }
+}
+
+const fn unknown_of(input: InputKind) -> Unknown {
+    match input {
+        InputKind::Turn => Unknown::Turn,
+        InputKind::Results => Unknown::Results,
+        InputKind::Release => Unknown::Release,
+    }
+}
+
+/// The failure of the write of an ordinary request's input (a turn or an input queued with
+/// results). The first request of a boundary (`unsent`) is unknown whatever failed; any other
+/// request only when the pipe itself failed after the credential check passed. A refusal before
+/// anything was written (the check, a stream over a limit, a retired session) stays as it is.
+fn write_failure(
+    unsent: Option<&intent::IntentKey>,
+    kind: InputKind,
+    error: BridgeError,
+) -> StepFailure {
+    let pipe_failed = matches!(error, BridgeError::Protocol(protocol::ProtocolError::Io(_)));
+    let unknown = match unsent {
+        Some(key) => Some(Unknown::FirstRequest {
+            checkpoint: key.checkpoint.clone(),
+        }),
+        None => pipe_failed.then(|| unknown_of(kind)),
+    };
+    StepFailure {
+        unknown,
+        ..StepFailure::from(bridge_error(error))
+    }
+}
+
+/// A failure of a request that was written to, after its pump: unless it is a confirmed refusal
+/// (a rejection, or the API's own refusal of an ordinary request), its outcome is unknown.
+fn mark_unknown(failure: StepFailure, input: InputKind) -> StepFailure {
+    if failure.unknown.is_some() || failure.rejection.is_some() || failure.api_refused {
+        return failure;
+    }
+    StepFailure {
+        unknown: Some(unknown_of(input)),
+        ..failure
     }
 }
 
@@ -1478,9 +1529,20 @@ async fn drive(
             let _ = tx.send(Ok(StreamEvent::Completed { response })).await;
         }
         Err(failure) => {
-            let StepFailure { error, keep, .. } = failure;
+            let StepFailure {
+                error,
+                keep,
+                unknown,
+                ..
+            } = failure;
             report_boundary_finding(&step);
+            // The observer is told what happened; only what is delivered to routing is made the
+            // error that is never sent again or moved to another member.
             observer.emit_failed(&error);
+            let error = match unknown {
+                Some(unknown) => unknown_outcome::convert(error, &unknown),
+                None => error,
+            };
             // A session that nothing was written to goes back to its slot: it still holds the
             // run (a boundary's first request is not lost to a failure before it was sent).
             match keep {
@@ -1786,7 +1848,10 @@ async fn run_step(
                 .bridge()
                 .release_batch(&message_id)
                 .await
-                .map_err(|_| unavailable(REJECTION_UNKNOWN))?;
+                .map_err(|error| StepFailure {
+                    unknown: Some(Unknown::Release),
+                    ..StepFailure::from(bridge_error(error))
+                })?;
         }
         Input::Turn { content, sent } => {
             session.turns += 1;
@@ -1795,7 +1860,7 @@ async fn run_step(
                 .bridge()
                 .send_turn_blocks(&turn_id, &content)
                 .await
-                .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
+                .map_err(|error| write_failure(unsent.as_ref(), InputKind::Turn, error))?;
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
@@ -1806,7 +1871,7 @@ async fn run_step(
                     .bridge()
                     .queue_input_blocks(&input_id, &content)
                     .await
-                    .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
+                    .map_err(|error| write_failure(unsent.as_ref(), InputKind::Results, error))?;
                 images.expect(&input_id, &sent);
                 awaiting_input = Some(input_id);
             }
@@ -1815,6 +1880,7 @@ async fn run_step(
     }
     session.pending.clear();
     let session_id = session.identity.session_id.clone();
+    let input = facts.input;
     let done = match pump(
         session.bridge(),
         PumpFor {
@@ -1841,19 +1907,20 @@ async fn run_step(
             // Whatever ended the request after the release was written, its outcome is unknown:
             // not a refusal that may be answered by another member, and never sent again.
             let StepFailure { error, .. } = failure;
-            let error = match error {
-                ProviderError::Transport { .. } | ProviderError::RateLimited { .. } => {
-                    unavailable(REJECTION_UNKNOWN)
-                }
-                other => other,
-            };
             return Err(StepFailure {
                 error,
                 rejection: None,
+                api_refused: false,
+                unknown: Some(Unknown::Release),
                 keep: None,
             });
         }
-        Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
+        Err(failure) => {
+            return Err(mark_unknown(
+                after_refusal(step, session, unsent, ground, failure).await,
+                input,
+            ));
+        }
     };
     // The answer is in: the save that follows (`drive`) is what clears the record of the turn.
     session.in_flight = None;
@@ -1898,8 +1965,6 @@ fn record_turn(session: &mut RunSession) -> std::io::Result<()> {
 }
 
 const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
-const REJECTION_UNKNOWN: &str =
-    "after an SDK rejection has an unknown outcome; it is not sent again";
 
 /// Whether the request is exactly the release of `calls`: the assistant message that ended the
 /// previous step is unchanged (`last_digest`), and the only new input is the results of the CLI's
@@ -1973,16 +2038,6 @@ fn verify_release(
     Ok(held)
 }
 
-fn first_request_error(key: Option<&intent::IntentKey>, error: ProviderError) -> ProviderError {
-    match key {
-        Some(key) => unavailable(format!(
-            "the first request after checkpoint {} has an unknown outcome; it is not sent again: {error}",
-            key.checkpoint
-        )),
-        None => error,
-    }
-}
-
 fn has_tool_result(message: &crate::Message) -> bool {
     message
         .content
@@ -1998,6 +2053,8 @@ fn untouched(error: ProviderError, session: Box<RunSession>) -> StepFailure {
     StepFailure {
         error,
         rejection: None,
+        api_refused: false,
+        unknown: None,
         keep: session.unsent.is_some().then_some(session),
     }
 }
@@ -2173,8 +2230,13 @@ async fn after_refusal(
     failure: StepFailure,
 ) -> StepFailure {
     let Some(key) = reclaimable(unsent.clone(), failure.rejection) else {
-        if unsent.is_some() {
-            return first_request_error(unsent.as_ref(), failure.error).into();
+        if let Some(key) = unsent.as_ref() {
+            return StepFailure {
+                unknown: Some(Unknown::FirstRequest {
+                    checkpoint: key.checkpoint.clone(),
+                }),
+                ..failure
+            };
         }
         // An ordinary request refused for certain: its session ends here, kill-first and with its
         // tree seen gone, so that nothing of it can answer once routing moves the run to
@@ -4841,15 +4903,27 @@ async fn pump(
                 if is_error {
                     // A 429 is the API's refusal of the request itself: with nothing of an
                     // answer seen, the model did no work and the request can be made again.
-                    // Any other failure leaves the outcome unknown.
+                    // Any other failure leaves the outcome unknown (an ordinary request the API
+                    // itself refused with a 400 to 403 before any output is not one), and the
+                    // CLI's own text is kept only where the request is known not to have been
+                    // processed.
+                    let ordinary = foreign.facts.origin != Origin::Boundary
+                        && foreign.facts.input != InputKind::Release;
                     return Err(StepFailure {
                         error: convert::turn_error(
                             api_error_status,
-                            error_text.as_deref(),
+                            unknown_outcome::shown_error_text(
+                                ordinary,
+                                api_error_status,
+                                output_seen,
+                                error_text.as_deref(),
+                            ),
                             window,
                             SystemTime::now(),
                         ),
                         rejection: turn_rejection(api_error_status, output_seen),
+                        api_refused: unknown_outcome::api_refused(api_error_status, output_seen),
+                        unknown: None,
                         keep: None,
                     });
                 }
@@ -4915,6 +4989,8 @@ async fn pump(
                 return Err(StepFailure {
                     error: unavailable(format!("the bridge refused the turn: {reason}")),
                     rejection: bridge_rejection(output_seen),
+                    api_refused: false,
+                    unknown: None,
                     keep: None,
                 });
             }
@@ -6727,6 +6803,9 @@ mod tests {
     #[test]
     fn the_provider_message_keeps_reason_and_a_name_within_its_budget() {
         let key = intent::IntentKey::of(&"c".repeat(40), &[], &[]);
+        let boundary = Unknown::FirstRequest {
+            checkpoint: key.checkpoint.clone(),
+        };
         let all = [
             HoldBlock::UnverifiedBuild,
             HoldBlock::CatalogChange,
@@ -6764,12 +6843,16 @@ mod tests {
                     assert!(tail.contains(" more)"), "{message}");
                 }
                 // Through the first request of a boundary: the unknown-outcome wrapper.
-                let wrapped = first_request_error(Some(&key), error).to_string();
+                let wrapped = unknown_outcome::convert(error, &boundary).to_string();
                 assert!(wrapped.chars().count() <= 366, "{wrapped}");
+                assert!(
+                    wrapped.contains("[sdk_outcome_unknown: first_request]"),
+                    "{wrapped}"
+                );
                 let whole = composed(
                     50,
                     51,
-                    &first_request_error(Some(&key), outside_catalog_error(&[block], &calls)),
+                    &unknown_outcome::convert(outside_catalog_error(&[block], &calls), &boundary),
                 );
                 assert!(
                     whole.chars().count() <= 500,
@@ -6779,6 +6862,26 @@ mod tests {
                 assert!(
                     whole.contains(block.code()) && whole.contains(&first),
                     "{whole}"
+                );
+                // An ordinary request of unknown outcome keeps the same reason and name.
+                let results = composed(
+                    116,
+                    116,
+                    &unknown_outcome::convert(
+                        outside_catalog_error(&[block], &calls),
+                        &Unknown::Results,
+                    ),
+                );
+                assert!(
+                    results.chars().count() <= 500,
+                    "{} {results}",
+                    results.chars().count()
+                );
+                assert!(
+                    results.contains(block.code())
+                        && results.contains(&first)
+                        && results.contains("[sdk_outcome_unknown: results]"),
+                    "{results}"
                 );
                 let plain = composed(116, 116, &outside_catalog_error(&[block], &calls));
                 assert!(
@@ -6792,5 +6895,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn io_failure() -> BridgeError {
+        BridgeError::Protocol(protocol::ProtocolError::Io(std::io::Error::other("pipe")))
+    }
+
+    // Given: the failures of the write of an ordinary request's input
+    // When: they are classified
+    // Then: only a failure of the pipe is of unknown outcome; a refusal before anything was
+    // written stays as it is; the first request of a boundary is unknown whatever failed
+    #[test]
+    fn only_a_write_io_failure_leaves_an_ordinary_write_unknown() {
+        for (kind, unknown) in [
+            (InputKind::Turn, Unknown::Turn),
+            (InputKind::Results, Unknown::Results),
+        ] {
+            let failure = write_failure(None, kind, io_failure());
+            assert_eq!(failure.unknown, Some(unknown));
+            assert!(failure.rejection.is_none() && !failure.api_refused);
+            let refusals = || {
+                [
+                    BridgeError::Protocol(protocol::ProtocolError::StreamTooLarge {
+                        bytes: 1,
+                        blocks: 1,
+                    }),
+                    BridgeError::Protocol(protocol::ProtocolError::InvalidStream("x".to_owned())),
+                    BridgeError::Auth(
+                        crate::provider::claude_agent_sdk::AuthRefusal::CredentialGenerationChanged,
+                    ),
+                    BridgeError::Retired,
+                ]
+            };
+            for (refused, as_today) in refusals().into_iter().zip(refusals()) {
+                let failure = write_failure(None, kind, refused);
+                assert_eq!(failure.unknown, None);
+                assert_eq!(failure.error, bridge_error(as_today));
+            }
+        }
+        let key = intent::IntentKey::of("ckpt", &[], &[]);
+        for refused in [BridgeError::Retired, io_failure()] {
+            let failure = write_failure(Some(&key), InputKind::Turn, refused);
+            assert_eq!(
+                failure.unknown,
+                Some(Unknown::FirstRequest {
+                    checkpoint: "ckpt".to_owned()
+                })
+            );
+        }
+    }
+
+    // Given: failed steps with and without a confirmed refusal
+    // When: the failure of a written request is marked
+    // Then: a confirmed refusal (a rejection, the API's own refusal) is never marked, anything
+    // else is, and the first request of a boundary keeps its checkpoint
+    #[test]
+    fn confirmed_refusals_are_never_marked_unknown() {
+        let failure = |rejection, api_refused, unknown| StepFailure {
+            error: unavailable("x"),
+            rejection,
+            api_refused,
+            unknown,
+            keep: None,
+        };
+        for refused in [
+            failure(Some(Rejection::RateLimited), false, None),
+            failure(Some(Rejection::BeforeSend), false, None),
+            failure(None, true, None),
+        ] {
+            assert_eq!(mark_unknown(refused, InputKind::Turn).unknown, None);
+        }
+        assert_eq!(
+            mark_unknown(failure(None, false, None), InputKind::Results).unknown,
+            Some(Unknown::Results)
+        );
+        let boundary = Unknown::FirstRequest {
+            checkpoint: "ckpt".to_owned(),
+        };
+        assert_eq!(
+            mark_unknown(
+                failure(None, false, Some(boundary.clone())),
+                InputKind::Turn
+            )
+            .unknown,
+            Some(boundary)
+        );
     }
 }

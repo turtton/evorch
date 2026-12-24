@@ -30,6 +30,7 @@ mod sign_in;
 mod signals;
 mod stop;
 mod store;
+mod unknown_outcome;
 mod web_search;
 
 /// Stable filter key for the non-secret plan-login refusal diagnostic.
@@ -300,6 +301,97 @@ async fn wait_at_turn_write_for_tests() {
         hold.reached.notify_one();
         let _ = go.wait_for(|go| *go).await;
     }
+}
+
+/// One write of a run's session, held between its two halves. Tests only: a failure of the pipe
+/// after part of a request was written is something a test can set up with the tree's death
+/// between the halves, and read back from here.
+#[cfg(feature = "live-test-endpoints")]
+pub struct WriteSplit {
+    reached: tokio::sync::Notify,
+    go: tokio::sync::watch::Sender<bool>,
+    wrote_result: std::sync::Mutex<Option<bool>>,
+    rest_failed: std::sync::Mutex<Option<bool>>,
+}
+
+#[cfg(feature = "live-test-endpoints")]
+impl WriteSplit {
+    /// Resolves once the first half of the write is out and the second is held.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the second half be written.
+    pub fn release(&self) {
+        self.go.send_replace(true);
+    }
+
+    /// Whether the second half failed (`None` until it was written or failed).
+    pub fn rest_failed(&self) -> Option<bool> {
+        *self
+            .rest_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the write carried the result of a tool call (`None` until it was reached).
+    pub fn wrote_result(&self) -> Option<bool> {
+        *self
+            .wrote_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn first_half_out(&self, result: bool) {
+        *self
+            .wrote_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        self.reached.notify_one();
+    }
+
+    async fn wait_for_release(&self) {
+        let mut go = self.go.subscribe();
+        let _ = go.wait_for(|go| *go).await;
+    }
+
+    fn rest_done(&self, failed: bool) {
+        *self
+            .rest_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failed);
+    }
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static WRITE_SPLITS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<WriteSplit>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Splits the next write of `run_id`'s session (a turn, an input queued with results, a result or
+/// a release) once: its first half is written, then the write waits for [`WriteSplit::release`].
+/// Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn split_next_write_for_tests(run_id: &str) -> std::sync::Arc<WriteSplit> {
+    let split = std::sync::Arc::new(WriteSplit {
+        reached: tokio::sync::Notify::new(),
+        go: tokio::sync::watch::channel(false).0,
+        wrote_result: std::sync::Mutex::new(None),
+        rest_failed: std::sync::Mutex::new(None),
+    });
+    WRITE_SPLITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(run_id.to_owned(), split.clone());
+    split
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn take_write_split(run_id: &str) -> Option<std::sync::Arc<WriteSplit>> {
+    WRITE_SPLITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id)
 }
 
 /// Whether this pinned SDK gives an escalation review its answer as a validated structured
