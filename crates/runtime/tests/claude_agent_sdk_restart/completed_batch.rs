@@ -1832,6 +1832,27 @@ async fn a_completed_batch_refused_for_its_stop_returns_to_the_batch_summary() {
         .expect("the wire holds B's one call and its result");
     assert_eq!(wire_result, "contents of a.txt");
     assert_ne!(made, call, "a call of the new session");
+    // B→N, held against B by its content as well as by the bytes the mock cache reports: the
+    // host's own instructions (the system text B was sent with), the ordered tool catalog and
+    // every earlier message are unchanged.
+    let instructions = vec![
+        host_b
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    assert_eq!(
+        host_continuity_broken_with(&b, &continued, &instructions),
+        None
+    );
     assert!(
         reuses_previous_input(&b, &continued),
         "N reused {} of {} bytes",
@@ -1884,8 +1905,8 @@ async fn after_a_core_restart_a_refused_completed_batch_has_no_grant_and_no_rest
 
     let mut core = stop_continue::new_core_over(&restarted, false);
     assert_eq!(core.continue_run(run), None, "no refusal to confirm");
-    let reason = core.refusal(&restarted).await;
-    stop_continue::assert_an_existing_refusal(&reason, &restarted, sent_before);
+    let (reason, seen) = core.refusal(&restarted).await;
+    stop_continue::assert_an_existing_refusal(&reason, &seen, &restarted, sent_before);
     assert_eq!(restarted.rig.executed.count(), 1, "{call} ran once");
     restarted.rig.settle().await;
 }

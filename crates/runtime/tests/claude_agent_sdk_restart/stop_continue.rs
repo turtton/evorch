@@ -429,8 +429,10 @@ async fn changed_binding_is_never_given_held_facts(change: Change) {
     };
     match change {
         Change::AnotherVerifiedBinding => {
+            // The stale-record refusal of facts that were verified over another record.
             assert!(
-                !reason.contains("cannot be read") && !reason.contains("cannot be parsed"),
+                reason.contains("older than the host's conversation")
+                    && reason.contains("not the one the refused recovery verified"),
                 "{reason}"
             );
         }
@@ -531,8 +533,12 @@ impl NewCore {
         observed
     }
 
-    /// The run ends in the error phase; returns the reason it is refused for.
-    pub(super) async fn refusal(&mut self, restarted: &Restarted) -> String {
+    /// The run ends in the error phase; returns the reason it is refused for and every event the
+    /// new core published up to that refusal.
+    pub(super) async fn refusal(
+        &mut self,
+        restarted: &Restarted,
+    ) -> (String, Vec<event_bus::Event>) {
         let run = restarted.run;
         error_of(&mut self.events, run).await;
         sdk::wait_retired().await;
@@ -543,17 +549,31 @@ impl NewCore {
         let [reason] = reasons.as_slice() else {
             panic!("one ending: {reasons:?}");
         };
-        reason.clone()
+        (reason.clone(), seen)
     }
 }
 
 /// What the new core's refusal of a run it restored without any activation must be: an existing
-/// reason of the record, with no stop judgement, no summary and nothing sent.
-pub(super) fn assert_an_existing_refusal(reason: &str, restarted: &Restarted, sent_before: usize) {
+/// reason of the record, with no stop judgement (`seen`: every event up to the refusal), no
+/// summary, no boundary notice and nothing sent.
+pub(super) fn assert_an_existing_refusal(
+    reason: &str,
+    seen: &[event_bus::Event],
+    restarted: &Restarted,
+    sent_before: usize,
+) {
     assert!(
         !reason.contains(STOP_UNCONFIRMED_TAG) && !reason.contains(STOP_UNREADABLE_TAG),
         "{reason}"
     );
+    assert_eq!(stop_diagnostics(seen), 0, "no stop was judged");
+    assert!(!seen.iter().any(|event| match &event.kind {
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => true,
+        event_bus::EventKind::Diagnostic(diagnostic) => {
+            diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
+        }
+        _ => false,
+    }));
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
     assert_eq!(stop_hold_for_tests(&restarted.run.to_string()), None);
     assert!(restarted.rig.children().is_empty());
@@ -576,18 +596,8 @@ async fn after_a_core_restart_a_refused_run_has_no_grant_and_no_restart_entry() 
 
     let mut core = new_core_over(&restarted, false);
     assert_eq!(core.continue_run(run), None, "no refusal to confirm");
-    let reason = core.refusal(&restarted).await;
-    assert_an_existing_refusal(&reason, &restarted, sent_before);
-    let (later, lag) = core.audit.drain_pending_snapshot_counting_lag();
-    assert_eq!(lag, 0);
-    assert_eq!(stop_diagnostics(&later), 0);
-    assert!(!later.iter().any(|event| match &event.kind {
-        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. }) => true,
-        event_bus::EventKind::Diagnostic(diagnostic) => {
-            diagnostic.code == event_bus::event::diagnostic_codes::PROVIDER_SESSION_BOUNDARY
-        }
-        _ => false,
-    }));
+    let (reason, seen) = core.refusal(&restarted).await;
+    assert_an_existing_refusal(&reason, &seen, &restarted, sent_before);
     if let Ok(after) = std::fs::read(copy.join("binding.json")) {
         assert_eq!(after, before, "the session record was not changed");
     }
@@ -611,8 +621,16 @@ async fn after_a_core_restart_an_unproven_catalog_is_refused_and_confirmed_afres
 
     let mut core = new_core_over(&restarted, true);
     assert_eq!(core.continue_run(run), None, "no refusal to confirm");
-    let reason = core.refusal(&restarted).await;
+    let (reason, seen) = core.refusal(&restarted).await;
     assert!(reason.contains(STOP_UNCONFIRMED_TAG), "{reason}");
+    assert_eq!(stop_diagnostics(&seen), 1, "one diagnostic");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+        )),
+        "nothing was compacted by the refusal"
+    );
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
     let refusal = current_refusal(&run.to_string()).expect("the new core holds the refusal");
     assert_eq!(held(run).granted, None);
@@ -636,9 +654,188 @@ async fn after_a_core_restart_an_unproven_catalog_is_refused_and_confirmed_afres
         })
         .count();
     assert_eq!(compacted, 1, "one summary");
+    assert_the_confirmed_summary_keeps_the_cache_contract(&mut core, &restarted, sent_before).await;
     core.process.runtime.cancel(run).unwrap();
     core.process.runtime.wait(run).await.unwrap();
     restarted.rig.settle().await;
+}
+
+/// What the new core's confirmed summary of an unproven catalog change must leave on the pinned
+/// SDK, with the input-derived mock cache: B is the goal, the checkpoint over the one stored call
+/// and the kept input; N pairs B's own call with its result, on the wire and in the host's input,
+/// and the old call is not dispatched again; the new session's MCP server lists the current
+/// catalog only and the wire carries the old order with only the changed schema; and each of the
+/// next two requests holds the one before it as a prefix, by content and by the cached bytes.
+async fn assert_the_confirmed_summary_keeps_the_cache_contract(
+    core: &mut NewCore,
+    restarted: &Restarted,
+    sent_before: usize,
+) {
+    let run = restarted.run;
+    let copy = restarted.rig.copy_of(run).unwrap();
+    let new_session = binding_of(&copy)["session_id"].as_str().unwrap().to_owned();
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 2, "B, then N");
+    let (b, n) = (
+        requests[sent_before].clone(),
+        requests[sent_before + 1].clone(),
+    );
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+    assert!(pairing(&b).is_empty(), "B holds no call of the old session");
+
+    // B, written out from the host's own stored records.
+    let raw = stored_messages(restarted.rig.dir.path(), run);
+    let non_system: Vec<&Value> = raw.iter().filter(|m| m["role"] != "system").collect();
+    let (position, call) = non_system
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            message["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool_result")
+                .map(|block| (index, block["tool_call_id"].as_str().unwrap().to_owned()))
+        })
+        .expect("the history holds the read result");
+    assert_eq!(
+        original_calls(&restarted.original),
+        std::slice::from_ref(&call)
+    );
+    let checkpoint = format!("ckpt-{run}-0");
+    let goal = r#"go [call-tool:read:{"path":"a.txt"}]"#;
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n"
+    );
+    assert_eq!(
+        host_first_input_texts(&b),
+        [format!("{goal}\n\n{checkpoint_message}\n\n{INPUT}")]
+    );
+
+    // N: one pair on the wire, and the host's own input holds the same pair.
+    let [(made, wire_result)]: [(String, String); 1] = pairing(&n)
+        .try_into()
+        .expect("the wire holds B's one call and its result");
+    assert_eq!(wire_result, "contents of a.txt");
+    assert_ne!(made, call, "a call of the new session");
+    let host_n = host_input(&core.process, run);
+    let conversation: Vec<&providers::Message> = host_n
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        conversation,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: goal.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![
+                    providers::ContentBlock::Text {
+                        text: checkpoint_message
+                    },
+                    providers::ContentBlock::Text { text: INPUT.into() },
+                ],
+            },
+            &providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::ToolUse {
+                    id: made.clone(),
+                    name: "read".into(),
+                    input: json!({"path": "a.txt"}),
+                }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::ToolResult {
+                    tool_call_id: made,
+                    content: vec![providers::ToolResultContent::Text {
+                        text: "contents of a.txt".into()
+                    }],
+                    is_error: false,
+                }],
+            },
+        ]
+    );
+
+    // The catalog: the old session listed the old tools, the new session lists the current ones
+    // only, and the wire keeps the old order with only the changed schema.
+    assert_ne!(restarted.old_tools, restarted.new_tools);
+    assert_eq!(host_n.request.tools, restarted.new_tools);
+    assert_eq!(
+        restarted.old_lists.last(),
+        Some(&mcp_tools(&restarted.old_tools))
+    );
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(!new_lists.is_empty(), "the new session listed the tools");
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
+    let mut expected_wire = wire_tools(&restarted.original);
+    let read = expected_wire
+        .iter_mut()
+        .find(|tool| tool["name"] == READ)
+        .expect("read is on the wire");
+    assert_eq!(read["inputSchema"], host_tool_schema());
+    read["inputSchema"] = changed_read_schema();
+    assert_eq!(wire_tools(&b), expected_wire, "the host's tools, in order");
+    assert_eq!(wire_tools(&n), expected_wire);
+
+    // B→N, and N→the next normal turn: each holds the one before it as a prefix.
+    let instructions = vec![
+        host_n
+            .request
+            .messages
+            .iter()
+            .filter(|message| message.role == providers::Role::System)
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                providers::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("a system message holds only text: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    ];
+    assert_eq!(host_continuity_broken_with(&b, &n, &instructions), None);
+    assert!(
+        reuses_previous_input(&b, &n),
+        "N reused {} of {} bytes",
+        n.cached_bytes,
+        b.prompt_bytes
+    );
+    turn(&core.process, &mut core.events, run, "the next normal turn").await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 3);
+    let next = requests.last().unwrap();
+    assert_eq!(host_continuity_broken_with(&n, next, &instructions), None);
+    assert!(
+        reuses_previous_input(&n, next),
+        "the next normal turn reused {} of {} bytes",
+        next.cached_bytes,
+        n.prompt_bytes
+    );
+
+    // Nothing stored was dispatched again, and nothing was summarized after the first summary.
+    let (later, lag) = core.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(
+        !started_calls(&later).contains(&call),
+        "{call} was dispatched again"
+    );
+    assert_eq!(
+        restarted.rig.executed.count(),
+        2,
+        "the old call and B's own"
+    );
+    assert!(!later.iter().any(|event| matches!(
+        &event.kind,
+        event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+    )));
 }
 
 // Given: an Orchestrator held in a sealed `wait` whose summary was refused for its old session's
@@ -662,8 +859,8 @@ async fn after_a_core_restart_a_refused_sealed_wait_has_no_grant_and_no_restart_
 
     let mut core = new_core_over(&restarted, false);
     assert_eq!(core.continue_run(parent), None, "no refusal to confirm");
-    let reason = core.refusal(&restarted).await;
-    assert_an_existing_refusal(&reason, &restarted, sent_before);
+    let (reason, seen) = core.refusal(&restarted).await;
+    assert_an_existing_refusal(&reason, &seen, &restarted, sent_before);
     core.process.runtime.cancel(child).ok();
     restarted.rig.settle().await;
 }

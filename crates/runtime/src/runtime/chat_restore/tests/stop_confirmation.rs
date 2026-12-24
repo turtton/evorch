@@ -9,7 +9,9 @@ use providers::provider::claude_agent_sdk::{
 use std::sync::OnceLock;
 
 /// The services of the SDK backend, installed once: its holds are per process, and installing
-/// again would drop the holds of a test running beside this one.
+/// again would drop the holds of a test running beside this one. Another test that installs them
+/// again (`compose::tests::run_backend`) is kept apart only by the runner's one process per test
+/// (nextest), not by this cell.
 fn host_services() {
     static INSTALLED: OnceLock<tempfile::TempDir> = OnceLock::new();
     INSTALLED.get_or_init(|| {
@@ -53,11 +55,23 @@ fn granted(run: RunId) -> Option<u64> {
     stop_hold_for_tests(&run.to_string()).and_then(|hold| hold.granted)
 }
 
-fn corrupt_identity(result: &Result<RunId, RuntimeError>) -> bool {
+/// What kind of corrupt context a failed restore reports, if it is one.
+fn corrupt_kind(result: &Result<RunId, RuntimeError>) -> Option<crate::CorruptContextKind> {
+    match result {
+        Err(RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::CorruptContext(error),
+            ..
+        }) => Some(error.kind()),
+        _ => None,
+    }
+}
+
+/// Whether a failed restore is the saved descriptor that cannot be decoded.
+fn undecodable_descriptor(result: &Result<RunId, RuntimeError>) -> bool {
     matches!(
         result,
         Err(RuntimeError::RunRestoreFailed {
-            reason: RunRestoreFailure::CorruptContext(_),
+            reason: RunRestoreFailure::DescriptorFormatMismatch(_),
             ..
         })
     )
@@ -118,7 +132,8 @@ async fn a_plain_resume_and_a_followup_never_grant() {
 //        record names a parent) or whose parent cannot be confirmed (its configuration cannot be
 //        decoded)
 // When: the user continues it explicitly, with a refusal observed
-// Then: the resume is refused as a corrupt identity before any confirmation is handed over
+// Then: the resume is refused before any confirmation is handed over: as a corrupt goal identity
+//       when a parent is named, as an undecodable descriptor when it cannot be decoded
 #[tokio::test]
 async fn a_same_named_child_picked_at_cold_resume_is_refused_before_any_grant() {
     for damage in ["descriptor parent", "record parent", "both", "undecodable"] {
@@ -150,10 +165,15 @@ async fn a_same_named_child_picked_at_cold_resume_is_refused_before_any_grant() 
 
         let observation = runtime.observe_chat_resume(run).confirming_stop();
         let result = runtime.resume_chat_observed(run, RunConfig::default(), observation);
-        assert!(
-            corrupt_identity(&result) || result.is_err(),
-            "{damage}: {result:?}"
-        );
+        if damage == "undecodable" {
+            assert!(undecodable_descriptor(&result), "{damage}: {result:?}");
+        } else {
+            assert_eq!(
+                corrupt_kind(&result),
+                Some(crate::CorruptContextKind::GoalIdentity),
+                "{damage}: {result:?}"
+            );
+        }
         assert!(
             stop_confirmation_observer::seen(run).is_empty(),
             "{damage}: nothing handed over"
@@ -240,9 +260,7 @@ async fn a_deferred_resume_during_graceful_stop_grants_nothing_for_a_later_refus
             )
             .unwrap();
         wait_for_waiting(runtime, run).await;
-        if earlier {
-            refuse(run);
-        }
+        let observed = earlier.then(|| refuse(run));
         // No await between Stop and the Continue: this executor cannot finish the run between.
         runtime.stop(run, StopScope::SelfOnly).unwrap();
         let observation = runtime.observe_chat_resume(run).confirming_stop();
@@ -252,13 +270,21 @@ async fn a_deferred_resume_during_graceful_stop_grants_nothing_for_a_later_refus
         let later = refuse(run);
 
         runtime.wait(run).await.unwrap();
-        loop {
+        // The first Waiting is the run's own, before the Stop; the second is the deferred
+        // resume's, the one this test is about.
+        let mut waiting = 0;
+        while waiting < 2 {
             if matches!(events.recv().await.unwrap().kind,
                 event_bus::EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to: AgentRunPhase::Waiting, .. }) if run_id == run.to_string())
             {
-                break;
+                waiting += 1;
             }
         }
+        assert_eq!(
+            stop_confirmation_observer::seen(run),
+            observed.into_iter().collect::<Vec<_>>(),
+            "the deferred resume handed over what the user observed, and only that"
+        );
         assert_eq!(
             stop_hold_for_tests(&run.to_string()).unwrap().refusal,
             later

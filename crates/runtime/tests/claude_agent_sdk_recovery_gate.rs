@@ -1414,7 +1414,6 @@ async fn a_retry_that_cannot_launch_keeps_the_records_for_the_next_continue() {
             Some(faults) => script_launch_record_faults_for_tests(&run.run, faults.clone()),
             None => fail_the_spawn_for_tests(true),
         }
-        let base = rig.registered();
         let failed_launch = stage(&rig.client, run).await;
         fail_the_spawn_for_tests(false);
         assert!(
@@ -1422,6 +1421,21 @@ async fn a_retry_that_cannot_launch_keeps_the_records_for_the_next_continue() {
             "{name}: {:?}",
             failed_launch.text
         );
+        // The failure is the injected one (the record that could be neither marked nor removed,
+        // or the spawn), not a refusal of the stop, and the number it was confirmed with is spent.
+        let text = failed_launch.text.as_deref().unwrap_or_default();
+        let cause = match &faults {
+            Some(_) => "Nothing was started",
+            None => "the spawn failed, as a test made it",
+        };
+        assert!(
+            text.contains(cause),
+            "{name}: not the injected failure: {text}"
+        );
+        assert!(!text.contains(STOP_UNCONFIRMED_TAG), "{name}: {text}");
+        let spent = stop_hold_for_tests(&run.run).expect("the refusal is still held");
+        assert_eq!(spent.refusal, first, "{name}: no new refusal was made");
+        assert!(spent.spent, "{name}: the number is spent: {spent:?}");
         let after_failure = rig.snapshot(run);
         assert!(after_failure.record.is_some(), "{name}: the binding stays");
         release_run(&run.run);
@@ -1452,7 +1466,6 @@ async fn a_retry_that_cannot_launch_keeps_the_records_for_the_next_continue() {
         assert_not_refused(&staged);
         let candidate = staged.candidate.expect("the confirmed retry goes through");
         assert_eq!(rig.registered() - base_again, one, "{name}: one candidate");
-        let _ = base;
         drop(candidate);
         release_run(&run.run);
         rig.settle().await;
