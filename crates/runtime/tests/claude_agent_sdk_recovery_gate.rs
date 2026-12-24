@@ -20,12 +20,15 @@ use providers::{
     ProviderAuth, ProviderClient, ProviderError, ResidentLaunchHost, Role, SummaryBoundaryHost,
     ToolSpec,
     provider::claude_agent_sdk::{
-        ClaudeAgentSdkClient, OFFLINE_ACCOUNT_ID, RunEnd, SdkLaunch, SdkSettings, StagedCandidate,
-        begin_restart_stop, forget_run, hold_run_end_for_tests, hold_spawns_for_tests,
-        install_host_services, live_sessions, max_resident_sessions, release_run,
-        release_runs_confirmed, resident_trees, resident_waiting,
-        retire_with_proc_source_for_tests, run_copy_dir, set_max_resident_sessions, suspend_all,
-        wait_retired,
+        ClaudeAgentSdkClient, IdentityRecord, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat,
+        RecordFault, RunEnd, STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, SdkLaunch, SdkSettings,
+        StagedCandidate, begin_restart_stop, current_refusal, fail_next_identity_read_for_tests,
+        fail_the_spawn_for_tests, forget_run, grant_continue, hold_run_end_for_tests,
+        hold_spawns_for_tests, install_host_services, live_sessions, max_resident_sessions,
+        refuse_stop_for_tests, release_run, release_runs_confirmed, resident_trees,
+        resident_waiting, retire_with_proc_source_for_tests, run_copy_dir,
+        script_launch_record_faults_for_tests, set_max_resident_sessions, stop_hold_for_tests,
+        suspend_all_confirmed_for_tests, wait_retired,
     },
     sdk_boundary::{BoundaryFact, RestartFact, SdkBoundary},
 };
@@ -251,7 +254,9 @@ async fn restore(rig: &Rig, runs: &[&str]) -> Vec<Restored> {
             changed: after_checkpoint_changed(run),
         });
     }
-    suspend_all().await;
+    // Confirmed: a restart summary is judged against the process table at its stage, and the last
+    // processes of a stopped tree are still being reaped when `suspend_all` returns.
+    suspend_all_confirmed_for_tests().await;
     rig.settle().await;
     assert_eq!(live_sessions(), 0, "the core stopped");
     restored
@@ -851,5 +856,830 @@ async fn no_recovery_mark_outlives_a_failed_adoption() {
 
     assert_not_refused(&query(&rig.client, run).await);
     release_run(&run.run);
+    rig.settle().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The stop judgement at the stage of a restart summary (recovery PR C): a restart summary whose
+// old session's tree is not confirmed stopped is refused, keeps the run's records, and can be
+// lifted once by the user's explicit confirmation of the very refusal they saw.
+// ---------------------------------------------------------------------------------------------
+
+/// The facts of a run restored by a cold start whose copy is gone: the restart that found it and
+/// the compaction the summary commits. Unlike [`restart_boundary`] its restart is explicit, so
+/// that a refusal keeps it for the run's next entry.
+fn cold_boundary(run: &str) -> SdkBoundary {
+    SdkBoundary::new(
+        "boundary-1",
+        run,
+        vec![
+            BoundaryFact::Cold(RestartFact {
+                old_build: Some("predecessor-build".into()),
+                new_build: Some("this-build".into()),
+                ..RestartFact::default()
+            }),
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt-1".into(),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+/// The request after the checkpoint with the catalog the run's session was started with.
+fn unchanged_after_checkpoint(run: &str) -> ChatRequest {
+    request(
+        run,
+        vec![
+            message(Role::System, SYSTEM),
+            message(Role::User, CHECKPOINT_TEXT),
+            message(Role::User, LATEST),
+        ],
+        false,
+    )
+}
+
+/// The stage of a cold restart's summary of a run whose copy was lost (see [`lose_the_copy`]).
+async fn stage_cold(client: &ClaudeAgentSdkClient, restored: &Restored) -> Entered {
+    match client
+        .stage_summary_boundary(
+            &unchanged_after_checkpoint(&restored.run),
+            &restored.before,
+            &cold_boundary(&restored.run),
+        )
+        .await
+    {
+        Ok(candidate) => Entered {
+            word: None,
+            text: None,
+            candidate: Some(candidate),
+            live: false,
+        },
+        Err(error) => failed(&error),
+    }
+}
+
+/// The copy of the run's transcript is gone, as after a cold start over a lost copy.
+fn lose_the_copy(restored: &Restored) {
+    std::fs::remove_dir_all(restored.run_dir.join("config")).unwrap();
+}
+
+/// The run's launch record is gone: its old tree is not recorded, so its stop cannot be confirmed.
+fn drop_the_launch_record(restored: &Restored) {
+    std::fs::remove_file(restored.run_dir.join("launch.json")).unwrap();
+}
+
+/// What the user's Continue (ContinueChat) does for the refusal they observed: the runtime grants the number
+/// it observed with the explicit action.
+fn confirm_what_was_shown(run: &str) -> Option<u64> {
+    grant_continue(run, current_refusal(run))
+}
+
+fn assert_stop_refused(entered: &Entered, word: &str, tag: &str) {
+    assert_eq!(entered.word, None, "not a refusal of the gate");
+    let text = entered.text.as_deref().expect("the entry was refused");
+    assert!(text.contains(&format!("{tag} {word}]")), "{text}");
+    assert!(
+        text.contains("Nothing was started or sent, and the run's records are kept."),
+        "{text}"
+    );
+}
+
+/// The stop diagnostics shown, by run.
+fn stop_diagnostics(events: &mut event_bus::EventReceiver) -> Vec<(String, String)> {
+    let (seen, lag) = events.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    seen.iter()
+        .filter_map(|event| match &event.kind {
+            event_bus::EventKind::Diagnostic(diagnostic)
+                if diagnostic.code
+                    == event_bus::event::diagnostic_codes::PROVIDER_STOP_UNCONFIRMED =>
+            {
+                assert_eq!(diagnostic.severity, event_bus::DiagnosticSeverity::Warning);
+                Some((
+                    diagnostic.run_id.clone().unwrap_or_default(),
+                    diagnostic.detail.clone(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn binding_json(restored: &Restored) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(restored.run_dir.join("binding.json")).unwrap()).unwrap()
+}
+
+/// A process table that lists exactly the processes the run's launch record names, all running.
+struct Alive(Vec<(u32, u64)>);
+
+impl Alive {
+    fn of(restored: &Restored) -> Self {
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(restored.run_dir.join("launch.json")).unwrap())
+                .unwrap();
+        let tree = &record["tree"];
+        let proc = |value: &serde_json::Value| {
+            (
+                u32::try_from(value["pid"].as_u64().unwrap()).unwrap(),
+                value["start"].as_u64().unwrap(),
+            )
+        };
+        let mut procs = vec![proc(&tree["root"])];
+        procs.extend(tree["init"].as_object().map(|_| proc(&tree["init"])));
+        procs.extend(tree["members"].as_array().unwrap().iter().map(proc));
+        Self(procs)
+    }
+}
+
+impl ProcSource for Alive {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        // This very process is listed, or the table would prove nothing.
+        Ok(std::iter::once(std::process::id())
+            .chain(self.0.iter().map(|(pid, _)| *pid))
+            .collect())
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        // `stat_recorded` is this: the recorded start time and a process that is alive.
+        Ok(self
+            .0
+            .iter()
+            .find(|(recorded, _)| *recorded == pid)
+            .map(|(_, start)| ProcStat {
+                state: 'S',
+                ppid: 1,
+                pgid: 1,
+                sid: 1,
+                start: *start,
+            }))
+    }
+
+    fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+        Ok(None)
+    }
+}
+
+/// A process table that cannot be read.
+struct Unreadable;
+
+impl ProcSource for Unreadable {
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        Err("the process table cannot be read".into())
+    }
+
+    fn stat(&self, _: u32) -> Result<Option<ProcStat>, String> {
+        Err("the process table cannot be read".into())
+    }
+
+    fn ns_pids(&self, _: u32) -> Result<Option<Vec<u32>>, String> {
+        Err("the process table cannot be read".into())
+    }
+}
+
+// Given: a restored run whose launch record is gone (its old tree is not recorded)
+// When: its restart summary is staged
+// Then: the stage is refused after the gate, the record's verification and the settlement, with
+//       the stop's own word and tag; nothing was started or sent, the records are byte for byte as
+//       they were, one diagnostic names the run, and the run's directory survives the end of its
+//       terminal phase (an unconfirmed stop keeps what a retry needs)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_stop_is_refused_after_the_gate_and_sends_nothing() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s1-run"]).await;
+    let run = &runs[0];
+    drop_the_launch_record(run);
+    let mut events = rig.bus.subscribe();
+    let before = rig.snapshot(run);
+
+    let entered = stage(&rig.client, run).await;
+    assert_stop_refused(&entered, "not_recorded", STOP_UNCONFIRMED_TAG);
+    assert_eq!(rig.snapshot(run), before, "the refusal changed nothing");
+    let shown = stop_diagnostics(&mut events);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].0, run.run);
+    assert!(shown[0].1.contains("cause=not_recorded"), "{shown:?}");
+    let hold = stop_hold_for_tests(&run.run).expect("the refusal is held");
+    assert!(hold.granted.is_none() && !hold.spent, "{hold:?}");
+    assert_eq!(current_refusal(&run.run), Some(hold.refusal));
+
+    release_run(&run.run);
+    wait_retired().await;
+    assert_eq!(
+        rig.snapshot(run),
+        before,
+        "the end of the terminal phase removed nothing of a held run"
+    );
+    assert_eq!(rig.mock.requests().len(), 1, "only the first turn was sent");
+    forget_run(&run.run);
+    wait_retired().await;
+    assert!(!run.run_dir.exists(), "the deletion removes everything");
+    assert_eq!(current_refusal(&run.run), None);
+    rig.settle().await;
+}
+
+// Given: a refused restart summary of a run (its launch record is gone) and a control run whose
+//        summary is staged alone
+// When: the user's confirmation of the refusal they saw is granted, and the run's summary is
+//       staged again
+// Then: it goes through once: its children are the control's (one candidate), the hold is gone
+//       with the session that was started, and the confirmation is spent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_lets_one_restart_summary_through_and_is_spent() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s2-run", "s2-control"]).await;
+    let (run, control) = (&runs[0], &runs[1]);
+    let one = children_of_one_candidate(&rig, control).await;
+    drop_the_launch_record(run);
+
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let shown = current_refusal(&run.run).expect("held");
+    let before = rig.snapshot(run);
+    assert_eq!(confirm_what_was_shown(&run.run), Some(shown));
+    assert_eq!(
+        rig.snapshot(run),
+        before,
+        "a grant writes and starts nothing"
+    );
+
+    let base = rig.registered();
+    let staged = stage(&rig.client, run).await;
+    assert_not_refused(&staged);
+    assert_eq!(staged.text, None, "{:?}", staged.text);
+    let candidate = staged
+        .candidate
+        .expect("the confirmed summary went through");
+    assert_eq!(rig.registered() - base, one, "one candidate");
+    assert_eq!(stop_hold_for_tests(&run.run), None, "the hold is over");
+    assert_eq!(
+        grant_continue(&run.run, Some(shown)),
+        None,
+        "a spent number is not granted again"
+    );
+
+    drop(candidate);
+    release_run(&run.run);
+    release_run(&control.run);
+    rig.settle().await;
+}
+
+// Given: a refused restart summary with its confirmation granted
+// When: eight stages of the run are released together, one hundred ... of them by the gate
+// Then: exactly one is let in (its candidate is kept until the others returned) and the seven
+//       others are refused as `recovering`; the confirmation is spent once and one candidate's
+//       children were registered
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_restart_summaries_spend_a_grant_once() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s3-run", "s3-control"]).await;
+    let (run, control) = (&runs[0], &runs[1]);
+    let one = children_of_one_candidate(&rig, control).await;
+    drop_the_launch_record(run);
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    assert!(confirm_what_was_shown(&run.run).is_some());
+
+    let base = rig.registered();
+    let owned = Arc::new(clone_of(run));
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let attempts: Vec<_> = (0..8)
+        .map(|_| {
+            let (client, owned, barrier) = (rig.client.clone(), owned.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                stage(&client, &owned).await
+            })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for attempt in attempts {
+        results.push(attempt.await.unwrap());
+    }
+    let through = results
+        .iter()
+        .filter(|entered| entered.candidate.is_some())
+        .count();
+    assert_eq!(through, 1, "one summary is let in");
+    for entered in results.iter().filter(|entered| entered.candidate.is_none()) {
+        assert_refused(entered, "recovering");
+    }
+    assert_eq!(rig.registered() - base, one, "one candidate");
+    drop(results);
+    rig.settle().await;
+    release_run(&run.run);
+    release_run(&control.run);
+    rig.settle().await;
+}
+
+// Given: runs the gate or the record's verification refuses: a request in flight (`busy`) and a
+//        record of another account, both with their launch record gone
+// When: their restart summaries are staged
+// Then: the refusals are the gate's and the record's own, no stop diagnostic is shown and no hold
+//       is made: the stop is judged only for a summary that is otherwise allowed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_or_record_refusal_makes_no_hold() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let mut events = rig.bus.subscribe();
+    let runs = restore(&rig, &["s4-account"]).await;
+    let account = &runs[0];
+    drop_the_launch_record(account);
+    let mut record = binding_json(account);
+    record["account"] = json!("another-account");
+    std::fs::write(
+        account.run_dir.join("binding.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    let entered = stage(&rig.client, account).await;
+    let text = entered.text.as_deref().expect("refused");
+    assert!(
+        text.contains("cannot be resumed") && !text.contains("stop_unconfirmed"),
+        "{text}"
+    );
+    assert_eq!(stop_hold_for_tests(&account.run), None);
+
+    let busy = Restored {
+        run: "s4-busy".into(),
+        run_dir: std::path::PathBuf::new(),
+        before: vec![message(Role::User, "hello"), message(Role::User, LATEST)],
+        changed: after_checkpoint_changed("s4-busy"),
+    };
+    let next = rig.mock.requests().len() + 1;
+    rig.mock.hold_response(next);
+    let mut in_flight = tokio::spawn({
+        let (client, auth) = (rig.client.clone(), rig.auth.clone());
+        async move { client.send(&auth, &first_request("s4-busy")).await }
+    });
+    tokio::select! {
+        () = rig.mock.wait_requests(next) => {}
+        ended = &mut in_flight => panic!("the request ended before it was held: {ended:?}"),
+    }
+    assert_refused(&stage(&rig.client, &busy).await, "busy");
+    assert_eq!(stop_hold_for_tests(&busy.run), None);
+    assert!(stop_diagnostics(&mut events).is_empty());
+
+    rig.mock.release();
+    in_flight.await.unwrap().unwrap();
+    release_run("s4-busy");
+    release_run(&account.run);
+    rig.settle().await;
+}
+
+// Given: a refusal that was granted, and then a normal request of the run that resumes its
+//        session while its launch record is written, removed and not written again (the marker
+//        and the final write fail)
+// When: the session is stopped (confirmed) and the restart summary is staged again
+// Then: the granted number was voided by the launch (nothing is consumed on a record the launch
+//       changed): the stage is refused again with a new number, and nothing is granted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_launch_whose_marker_is_absent_voids_the_grant() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s5-run"]).await;
+    let run = &runs[0];
+    drop_the_launch_record(run);
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let first = current_refusal(&run.run).unwrap();
+    assert_eq!(confirm_what_was_shown(&run.run), Some(first));
+
+    script_launch_record_faults_for_tests(
+        &run.run,
+        vec![RecordFault::Io, RecordFault::None, RecordFault::Io],
+    );
+    let resume = request(
+        &run.run,
+        std::iter::once(message(Role::System, SYSTEM))
+            .chain(run.before.iter().cloned())
+            .collect(),
+        false,
+    );
+    let answered = rig
+        .client
+        .send(&rig.auth, &resume)
+        .await
+        .expect("the run's own session resumes on the catalog it holds");
+    let latest = Restored {
+        run: run.run.clone(),
+        run_dir: run.run_dir.clone(),
+        before: run
+            .before
+            .iter()
+            .cloned()
+            .chain([answered.message, message(Role::User, LATEST)])
+            .collect(),
+        changed: after_checkpoint_changed(&run.run),
+    };
+    assert!(
+        !run.run_dir.join("launch.json").exists(),
+        "the marker was replaced by a removal and the final write failed"
+    );
+    suspend_all_confirmed_for_tests().await;
+    rig.settle().await;
+
+    // The session is now this core's own, on the catalog it was started with: the latest history
+    // is summarized over a lost copy, as after a cold start.
+    lose_the_copy(run);
+    let base = rig.registered();
+    let entered = stage_cold(&rig.client, &latest).await;
+    assert_stop_refused(&entered, "not_recorded", STOP_UNCONFIRMED_TAG);
+    let hold = stop_hold_for_tests(&run.run).expect("refused again");
+    assert!(hold.refusal > first, "a new number: {hold:?}");
+    assert_eq!(hold.granted, None);
+    assert_eq!(grant_continue(&run.run, Some(first)), None);
+    assert_eq!(rig.registered(), base, "nothing was started");
+    release_run(&run.run);
+    rig.settle().await;
+}
+
+// Given: a run whose launch record names a tree, a table that cannot be read, and a table that
+//        shows the tree running
+// When: the summary is staged on the unreadable table (refused, then confirmed by the user), and
+//       then on the table that shows the tree running, and finally on the real one
+// Then: the unreadable table refuses as `unobservable`; the confirmation does not let a tree
+//       that is seen running through (`still_running`, with a new number and no grant, nothing
+//       started or sent); on the real table, where the tree is gone, the evidence passes
+#[tokio::test(flavor = "multi_thread")]
+async fn still_running_refuses_a_granted_summary_at_the_real_stage() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s6-run", "s6-control"]).await;
+    let (run, control) = (&runs[0], &runs[1]);
+    let one = children_of_one_candidate(&rig, control).await;
+
+    let boundary = restart_boundary(&run.run, true);
+    let boundary = &boundary;
+    let observing = |source: &'static dyn ProcSource| {
+        let (client, run) = (rig.client.clone(), run);
+        async move {
+            match client
+                .stage_summary_boundary_observing(&run.changed, &run.before, boundary, source)
+                .await
+            {
+                Ok(candidate) => Entered {
+                    word: None,
+                    text: None,
+                    candidate: Some(candidate),
+                    live: false,
+                },
+                Err(error) => failed(&error),
+            }
+        }
+    };
+    let alive: &'static Alive = Box::leak(Box::new(Alive::of(run)));
+    let unreadable: &'static Unreadable = &Unreadable;
+
+    assert_stop_refused(
+        &observing(unreadable).await,
+        "unobservable",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let first = current_refusal(&run.run).unwrap();
+    assert_eq!(confirm_what_was_shown(&run.run), Some(first));
+    let (base, sent) = (rig.registered(), rig.mock.requests().len());
+    let before = rig.snapshot(run);
+
+    assert_stop_refused(
+        &observing(alive).await,
+        "still_running",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let hold = stop_hold_for_tests(&run.run).unwrap();
+    assert!(hold.refusal > first && hold.granted.is_none(), "{hold:?}");
+    assert_eq!(rig.registered(), base, "nothing was started");
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_eq!(rig.snapshot(run), before);
+
+    let staged = stage(&rig.client, run).await;
+    assert_not_refused(&staged);
+    let candidate = staged.candidate.expect("the tree is gone: evidence");
+    assert_eq!(rig.registered() - base, one, "one candidate");
+    drop(candidate);
+    release_run(&run.run);
+    release_run(&control.run);
+    rig.settle().await;
+}
+
+// Given: a restored run whose launch record is gone, and failures in what follows the stop's
+//        judgement: the marker cannot be written or removed ([Io, Io], [Io, DirSync],
+//        [DirSync, DirSync]) and the spawn fails
+// When: the refusal is confirmed and the summary is staged, it fails to launch, the run's terminal
+//       phase ends, and the user confirms again
+// Then: after each failure the run's records are all still there, a new refusal has a new number
+//       (the spent one is never reused), and the confirmed retry starts one candidate (the control's
+//       children)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_that_cannot_launch_keeps_the_records_for_the_next_continue() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s7-a", "s7-b", "s7-c", "s7-d", "s7-control"]).await;
+    let one = children_of_one_candidate(&rig, &runs[4]).await;
+    let cases: [(&str, Option<Vec<RecordFault>>); 4] = [
+        ("[Io, Io]", Some(vec![RecordFault::Io, RecordFault::Io])),
+        (
+            "[Io, DirSync]",
+            Some(vec![RecordFault::Io, RecordFault::DirSync]),
+        ),
+        (
+            "[DirSync, DirSync]",
+            Some(vec![RecordFault::DirSync, RecordFault::DirSync]),
+        ),
+        ("the spawn fails", None),
+    ];
+    for (run, (name, faults)) in runs.iter().zip(cases) {
+        drop_the_launch_record(run);
+        assert_stop_refused(
+            &stage(&rig.client, run).await,
+            "not_recorded",
+            STOP_UNCONFIRMED_TAG,
+        );
+        let first = current_refusal(&run.run).unwrap();
+        assert_eq!(confirm_what_was_shown(&run.run), Some(first), "{name}");
+
+        match &faults {
+            Some(faults) => script_launch_record_faults_for_tests(&run.run, faults.clone()),
+            None => fail_the_spawn_for_tests(true),
+        }
+        let failed_launch = stage(&rig.client, run).await;
+        fail_the_spawn_for_tests(false);
+        assert!(
+            failed_launch.candidate.is_none() && failed_launch.text.is_some(),
+            "{name}: {:?}",
+            failed_launch.text
+        );
+        // The failure is the injected one (the record that could be neither marked nor removed,
+        // or the spawn), not a refusal of the stop, and the number it was confirmed with is spent.
+        let text = failed_launch.text.as_deref().unwrap_or_default();
+        let cause = match &faults {
+            Some(_) => "Nothing was started",
+            None => "the spawn failed, as a test made it",
+        };
+        assert!(
+            text.contains(cause),
+            "{name}: not the injected failure: {text}"
+        );
+        assert!(!text.contains(STOP_UNCONFIRMED_TAG), "{name}: {text}");
+        let spent = stop_hold_for_tests(&run.run).expect("the refusal is still held");
+        assert_eq!(spent.refusal, first, "{name}: no new refusal was made");
+        assert!(spent.spent, "{name}: the number is spent: {spent:?}");
+        let after_failure = rig.snapshot(run);
+        assert!(after_failure.record.is_some(), "{name}: the binding stays");
+        release_run(&run.run);
+        wait_retired().await;
+        let kept = rig.snapshot(run);
+        assert_eq!(
+            (kept.record, kept.launch, kept.names),
+            (
+                after_failure.record,
+                after_failure.launch,
+                after_failure.names
+            ),
+            "{name}: the end of the terminal phase removed nothing"
+        );
+        assert!(current_refusal(&run.run).is_some(), "{name}: still held");
+
+        let again = stage(&rig.client, run).await;
+        let text = again.text.as_deref().unwrap_or_default();
+        assert!(
+            text.contains(STOP_UNCONFIRMED_TAG),
+            "{name}: refused again, the spent number is not used: {text}"
+        );
+        let second = current_refusal(&run.run).unwrap();
+        assert!(second > first, "{name}");
+        assert_eq!(confirm_what_was_shown(&run.run), Some(second), "{name}");
+        let base_again = rig.registered();
+        let staged = stage(&rig.client, run).await;
+        assert_not_refused(&staged);
+        let candidate = staged.candidate.expect("the confirmed retry goes through");
+        assert_eq!(rig.registered() - base_again, one, "{name}: one candidate");
+        drop(candidate);
+        release_run(&run.run);
+        rig.settle().await;
+    }
+    release_run(&runs[4].run);
+    rig.settle().await;
+}
+
+// Given: runs whose records the judgement cannot read: a launch record that is a directory, a
+//        binding that cannot be read once at the refusal (the verified binding stays), and a
+//        verified binding that cannot be read once at the grant
+// When: the summary is staged and refused, the record is read again, and the summary is retried
+//       with the facts the refusal kept
+// Then: an unreadable record refuses with its own tag and no grant is possible on it; the next
+//       attempt on a readable record is refused again with a new number and the ordinary tag; the
+//       confirmation of that number lets the retry through, and the session it replaces is the
+//       run's own original one
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_record_is_refused_without_a_grant_and_kept() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s8-launch", "s8-binding", "s8-grant", "s8-control"]).await;
+    let one = children_of_one_candidate(&rig, &runs[3]).await;
+
+    // A launch record that is a directory.
+    let run = &runs[0];
+    std::fs::remove_file(run.run_dir.join("launch.json")).unwrap();
+    std::fs::create_dir(run.run_dir.join("launch.json")).unwrap();
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "record_invalid",
+        STOP_UNREADABLE_TAG,
+    );
+    let text = stage(&rig.client, run).await.text.unwrap();
+    assert!(
+        text.contains("Continue (with an empty composer) cannot confirm this stop while the run's launch or session record cannot be read"),
+        "{text}"
+    );
+    let first = current_refusal(&run.run).unwrap();
+    assert_eq!(
+        confirm_what_was_shown(&run.run),
+        None,
+        "nothing to grant on it"
+    );
+    release_run(&run.run);
+    wait_retired().await;
+    assert!(
+        run.run_dir.join("binding.json").exists(),
+        "the records stay"
+    );
+    std::fs::remove_dir(run.run_dir.join("launch.json")).unwrap();
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let second = current_refusal(&run.run).unwrap();
+    assert!(second > first);
+    assert_eq!(confirm_what_was_shown(&run.run), Some(second));
+    let base = rig.registered();
+    let staged = stage(&rig.client, run).await;
+    assert_not_refused(&staged);
+    assert_eq!(rig.registered() - base, one);
+    drop(staged);
+    release_run(&run.run);
+    rig.settle().await;
+
+    // The binding's identity cannot be read at the refusal: the facts' reference is not lost.
+    let run = &runs[1];
+    lose_the_copy(run);
+    drop_the_launch_record(run);
+    let original = binding_json(run)["session_id"].clone();
+    fail_next_identity_read_for_tests(&run.run, IdentityRecord::Binding);
+    assert_stop_refused(
+        &stage_cold(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNREADABLE_TAG,
+    );
+    let hold = stop_hold_for_tests(&run.run).unwrap();
+    assert!(
+        hold.binding_unconfirmable && !hold.launch_unconfirmable,
+        "{hold:?}"
+    );
+    assert!(
+        hold.verified && hold.verified_is_current && hold.facts == 1,
+        "{hold:?}"
+    );
+    assert_eq!(confirm_what_was_shown(&run.run), None);
+    let base = rig.registered();
+    let entered = stage_cold(&rig.client, run).await;
+    assert_stop_refused(&entered, "not_recorded", STOP_UNCONFIRMED_TAG);
+    assert!(current_refusal(&run.run).unwrap() > hold.refusal);
+    assert_eq!(rig.registered(), base, "nothing was started");
+    assert!(confirm_what_was_shown(&run.run).is_some());
+    let staged = stage_cold(&rig.client, run).await;
+    assert_not_refused(&staged);
+    assert_eq!(rig.registered() - base, one);
+    staged
+        .candidate
+        .unwrap()
+        .adopt("boundary-1", "ckpt-1")
+        .unwrap();
+    assert_eq!(
+        binding_json(run)["transition"]["replaced"],
+        original,
+        "the session it replaced is the run's own"
+    );
+    release_run(&run.run);
+    rig.settle().await;
+
+    // The verified binding cannot be read once at the grant.
+    let run = &runs[2];
+    lose_the_copy(run);
+    drop_the_launch_record(run);
+    let original = binding_json(run)["session_id"].clone();
+    assert_stop_refused(
+        &stage_cold(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let refused = current_refusal(&run.run).unwrap();
+    fail_next_identity_read_for_tests(&run.run, IdentityRecord::Binding);
+    assert_eq!(grant_continue(&run.run, Some(refused)), None);
+    let hold = stop_hold_for_tests(&run.run).unwrap();
+    assert!(
+        hold.spent && hold.verified && hold.verified_is_current,
+        "{hold:?}"
+    );
+    assert_stop_refused(
+        &stage_cold(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    assert!(current_refusal(&run.run).unwrap() > refused);
+    assert!(confirm_what_was_shown(&run.run).is_some());
+    let base = rig.registered();
+    let staged = stage_cold(&rig.client, run).await;
+    assert_not_refused(&staged);
+    assert_eq!(rig.registered() - base, one);
+    staged
+        .candidate
+        .unwrap()
+        .adopt("boundary-1", "ckpt-1")
+        .unwrap();
+    assert_eq!(binding_json(run)["transition"]["replaced"], original);
+    release_run(&run.run);
+    release_run(&runs[3].run);
+    rig.settle().await;
+}
+
+// Given: a refusal that was confirmed
+// When: the core's services are installed again (a new core in the process), and the summary is
+//       staged
+// Then: the new core holds none of the old one's hold or confirmation: the stage is refused again
+//       with a hold of its own and no grant, and the old number grants nothing; the records on
+//       disk were not touched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_core_drops_the_hold_and_its_grant() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = restore(&rig, &["s9-run"]).await;
+    let run = &runs[0];
+    drop_the_launch_record(run);
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let first = current_refusal(&run.run).unwrap();
+    assert_eq!(confirm_what_was_shown(&run.run), Some(first));
+    let before = rig.snapshot(run);
+
+    install_host_services(rig.ledger.clone(), &rig._dir.sockets().join("sdk")).unwrap();
+    assert_eq!(current_refusal(&run.run), None);
+    assert_eq!(stop_hold_for_tests(&run.run), None);
+    assert_eq!(grant_continue(&run.run, Some(first)), None);
+    assert_eq!(rig.snapshot(run), before, "the records were not touched");
+
+    assert_stop_refused(
+        &stage(&rig.client, run).await,
+        "not_recorded",
+        STOP_UNCONFIRMED_TAG,
+    );
+    let hold = stop_hold_for_tests(&run.run).unwrap();
+    assert!(hold.refusal > first && hold.granted.is_none(), "{hold:?}");
+    release_run(&run.run);
+    rig.settle().await;
+}
+
+// Given: a run with a live session and a refusal held for it (the run's record is as a refused
+//        summary leaves it)
+// When: the live session ends with the run's terminal phase, and the run's thread is then deleted
+// Then: the end of the live session removed nothing of the run's directory (the end that a live
+//       session's drop carries out is the same one as for an idle run); the deletion removes it all
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_keeps_the_records_through_the_end_of_a_live_session() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    rig.client
+        .send(&rig.auth, &first_request("s10-run"))
+        .await
+        .unwrap();
+    let dir = run_copy_dir("s10-run").unwrap();
+    let hold = refuse_stop_for_tests("s10-run");
+    assert_eq!(current_refusal("s10-run"), Some(hold));
+    release_run("s10-run");
+    wait_retired().await;
+    rig.settle().await;
+    assert!(dir.join("binding.json").exists(), "{:?}", names_in(&dir));
+    assert!(dir.join("config").exists(), "{:?}", names_in(&dir));
+
+    forget_run("s10-run");
+    wait_retired().await;
+    assert!(!dir.exists(), "the deletion removes everything");
+    assert_eq!(current_refusal("s10-run"), None);
     rig.settle().await;
 }

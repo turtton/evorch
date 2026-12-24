@@ -29,6 +29,8 @@ mod module_fix_delegate_fixture;
 mod resident_summary;
 #[path = "claude_agent_sdk_restart/restored_catalog.rs"]
 mod restored_catalog;
+#[path = "claude_agent_sdk_restart/stop_continue.rs"]
+mod stop_continue;
 mod support;
 
 use std::collections::BTreeMap;
@@ -340,7 +342,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
     );
 
     // The old process is gone: its SDK children end with it, the copy and binding stay.
-    sdk::suspend_all().await;
+    sdk::suspend_all_confirmed_for_tests().await;
     rig.settle().await;
     assert!(rig.children().is_empty(), "{:?}", rig.children());
     assert_eq!(binding_of(&copy)["holder"], 0);
@@ -2585,6 +2587,9 @@ enum Wake {
     Child,
     /// A message from the user to the waiting run.
     UserInput,
+    /// [`Wake::UserInput`] whose first attempt is refused for the old session's stop (nothing
+    /// confirms it) and then confirmed by the user's explicit Continue (ContinueChat).
+    RefusedUserInput,
     /// The request of a child that was queued for a place when the core stopped, restored with it.
     Restored,
 }
@@ -2700,6 +2705,7 @@ async fn assert_wait_summarized_of(
         );
         drop(process);
     }
+    let mut refused_events = Vec::new();
     // Give the child new work to complete the sealed wait (or wake the run itself); the
     // checkpoint then makes the mock wait again.
     let child_request = match wake {
@@ -2741,12 +2747,26 @@ async fn assert_wait_summarized_of(
             }
             Some(child_request)
         }
-        Wake::UserInput => {
-            restarted
-                .process
-                .runtime
-                .send_message(parent, USER_TEXT.into())
-                .unwrap();
+        Wake::UserInput | Wake::RefusedUserInput => {
+            if wake == Wake::RefusedUserInput {
+                // The summary of the sealed wait is refused for the old session's stop; the
+                // user's explicit Continue (ContinueChat) of that refusal lets it through.
+                let (reason, events) =
+                    stop_continue::refused_input(&mut restarted, USER_TEXT, sent_before).await;
+                refused_events = events;
+                assert!(reason.contains(sdk::STOP_UNCONFIRMED_TAG), "{reason}");
+                let refusal = sdk::current_refusal(&parent.to_string()).expect("a refusal is held");
+                assert_eq!(
+                    stop_continue::continue_after_observing(&restarted),
+                    Some(refusal)
+                );
+            } else {
+                restarted
+                    .process
+                    .runtime
+                    .send_message(parent, USER_TEXT.into())
+                    .unwrap();
+            }
             until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
             assert_eq!(
                 restarted.rig.mock.requests().len(),
@@ -2779,7 +2799,7 @@ async fn assert_wait_summarized_of(
             old_responses,
             child_request,
             summary_of: "seal",
-            earlier: Vec::new(),
+            earlier: refused_events,
             completed_here: 1,
             finding: (catalog == Catalog::Unproven).then_some("catalog_changed"),
         },
@@ -2989,7 +3009,7 @@ async fn assert_wait_summarized_after(
     }
     let values = match wake {
         Wake::Child | Wake::Restored => wait_values(&result_text),
-        Wake::UserInput => {
+        Wake::UserInput | Wake::RefusedUserInput => {
             assert_eq!(recorded["completed_run_ids"], json!([]), "{recorded}");
             assert_eq!(recorded["user_input_ready"], true, "{recorded}");
             String::new()
@@ -2998,6 +3018,9 @@ async fn assert_wait_summarized_after(
     let user_text: Vec<&str> = match wake {
         Wake::Child | Wake::Restored => vec![],
         Wake::UserInput => vec![USER_TEXT],
+        // The message that was refused was not recorded; the Continue (ContinueChat) that recovered the run is
+        // the wake.
+        Wake::RefusedUserInput => vec![],
     };
     let (drained, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
     let seen: Vec<event_bus::Event> = earlier.into_iter().chain(drained).collect();
@@ -3986,7 +4009,6 @@ async fn assert_summarized_restart_with(
 ) {
     let run = restarted.run;
     let session_before = restarted.session_before.clone();
-    let old_lists = restarted.old_lists.clone();
     let sent_before = restarted.rig.mock.requests().len();
     assert_eq!(sent_before, 3, "the chat's three requests before the stop");
     let copy = restarted.rig.copy_of(run).expect("the run has a copy");
@@ -3995,7 +4017,6 @@ async fn assert_summarized_restart_with(
     // old session's. The summary is made when the run gets its next input, before B.
     assert_eq!(restarted.rig.mock.requests().len(), sent_before);
     assert_eq!(binding_of(&copy)["session_id"], session_before);
-    let checkpoint = format!("ckpt-{run}-0");
 
     // B: written out from the fixture's own records, not from the wire.
     restarted
@@ -4019,6 +4040,22 @@ async fn assert_summarized_restart_with(
         drop(permit);
     }
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    assert_b_after_summary(restarted, finding, deleted, sent_before).await;
+}
+
+/// What a restart summary leaves, once the run is waiting again after its first request (B) made
+/// it: `sent_before` requests had reached the model before B. See [`assert_summarized_restart`].
+async fn assert_b_after_summary(
+    mut restarted: Restarted,
+    finding: &str,
+    deleted: bool,
+    sent_before: usize,
+) {
+    let run = restarted.run;
+    let session_before = restarted.session_before.clone();
+    let old_lists = restarted.old_lists.clone();
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let checkpoint = format!("ckpt-{run}-0");
     let binding = binding_of(&copy);
     let new_session = binding["session_id"].as_str().unwrap().to_owned();
     assert_ne!(binding["session_id"], session_before, "a new ID");
@@ -5110,7 +5147,7 @@ async fn planned_of_full(
             "the record the successor of the same PID finds is the one the stop left"
         );
     } else {
-        sdk::suspend_all().await;
+        sdk::suspend_all_confirmed_for_tests().await;
         rig.settle().await;
     }
     assert!(rig.children().is_empty(), "{:?}", rig.children());

@@ -93,12 +93,24 @@ impl CommandService {
             }
             self.runtime.wake_chat(run_id, authority).map(Some)
         } else {
-            let observation =
-                observation.unwrap_or_else(|| self.runtime.observe_chat_resume(run_id));
+            let observation = self.explicit_continue_observation(run_id, observation);
             self.runtime
                 .resume_chat_observed(run_id, authority, observation)
                 .map(Some)
         }
+    }
+
+    /// The observation of a user's explicit Continue (ContinueChat): marked as the confirmation of the stop
+    /// refusal the user saw (the number is the one observed with it). A wake, and a plain
+    /// message, never take this path.
+    pub(super) fn explicit_continue_observation(
+        &self,
+        run_id: RunId,
+        observation: Option<runtime::ChatResumeObservation>,
+    ) -> runtime::ChatResumeObservation {
+        observation
+            .unwrap_or_else(|| self.runtime.observe_chat_resume(run_id))
+            .confirming_stop()
     }
 
     pub(super) fn submit_chat(

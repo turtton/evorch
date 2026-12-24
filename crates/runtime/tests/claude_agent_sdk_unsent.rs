@@ -1270,7 +1270,7 @@ async fn first_turn(rig: &Rig) -> (std::path::PathBuf, Vec<Message>) {
 
 /// The core stops: every session ends, the run's copy and record stay.
 async fn stop_the_core(rig: &Rig) {
-    providers::provider::claude_agent_sdk::suspend_all().await;
+    providers::provider::claude_agent_sdk::suspend_all_confirmed_for_tests().await;
     rig.settle().await;
     assert_eq!(live_sessions(), 0, "the core stopped");
 }

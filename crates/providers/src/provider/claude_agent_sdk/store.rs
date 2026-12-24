@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 
 use super::protocol::PROTOCOL_VERSION;
 use crate::Message;
@@ -22,7 +23,18 @@ use crate::Message;
 /// Raised whenever the file changes. A record of another format is refused, not
 /// migrated (pre-v1 compatibility policy).
 pub(super) const BINDING_FORMAT: u32 = 2;
-const BINDING_FILE: &str = "binding.json";
+pub(super) const BINDING_FILE: &str = "binding.json";
+
+/// What one read of the session record's file saw, apart from whether the bytes parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// No such file.
+    Absent,
+    /// The digest of the bytes that were read.
+    Bytes([u8; 32]),
+    /// The file is there and could not be read.
+    Unreadable,
+}
 
 /// Who wrote the session: a resume under any other SDK, Claude Code or Node version could
 /// change what the SDK reads back, so it is refused. `protocol` is the frame format
@@ -1339,22 +1351,34 @@ impl RunDir {
     /// Reads the record. `Ok(None)` is "no record"; a record that cannot be read or
     /// parsed is a refusal for this run alone.
     pub(super) fn read(&self) -> Result<Option<Binding>, Refusal> {
+        self.read_verified().1
+    }
+
+    /// [`Self::read`], and what the read saw of the file apart from whether it parses: the digest
+    /// of the very bytes that were parsed (so a record that is judged is the one that is digested).
+    pub(super) fn read_verified(&self) -> (Seen, Result<Option<Binding>, Refusal>) {
         let path = self.0.join(BINDING_FILE);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Seen::Absent, Ok(None));
+            }
             Err(error) => {
-                return Err(refuse(
-                    Cause::RecordUnreadable,
-                    format!(
-                        "The session record {} cannot be read: {error}.",
-                        path.display()
-                    ),
-                    RECOVER_NEW_RUN,
-                ));
+                return (
+                    Seen::Unreadable,
+                    Err(refuse(
+                        Cause::RecordUnreadable,
+                        format!(
+                            "The session record {} cannot be read: {error}.",
+                            path.display()
+                        ),
+                        RECOVER_NEW_RUN,
+                    )),
+                );
             }
         };
-        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+        let seen = Seen::Bytes(sha2::Sha256::digest(&bytes).into());
+        let parsed = serde_json::from_slice(&bytes).map(Some).map_err(|error| {
             refuse(
                 Cause::RecordUnparsable,
                 format!(
@@ -1363,7 +1387,18 @@ impl RunDir {
                 ),
                 RECOVER_NEW_RUN,
             )
-        })
+        });
+        (seen, parsed)
+    }
+
+    /// What the record's file is right now, without parsing it: absent, the digest of its bytes,
+    /// or unreadable.
+    pub(super) fn seen(&self) -> Seen {
+        match std::fs::read(self.0.join(BINDING_FILE)) {
+            Ok(bytes) => Seen::Bytes(sha2::Sha256::digest(&bytes).into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Seen::Absent,
+            Err(_) => Seen::Unreadable,
+        }
     }
 
     /// Replaces the record atomically: a reader sees the old record or the new one.
@@ -2034,6 +2069,56 @@ mod tests {
             last_blocks: 1,
             opaque: "opaque-fp".into(),
         }
+    }
+
+    // Given: a run directory with no record, a record, a record that does not parse, one that
+    //        cannot be read (a directory in its place), and one rewritten with other bytes
+    // When: the record is read with its digest
+    // Then: the digest is of the very bytes that were parsed, whether or not they parse; absence
+    //       and an unreadable file are told apart from bytes; `read` is the same read as before
+    #[test]
+    fn read_verified_digests_the_bytes_it_parsed() {
+        use sha2::Digest as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = RunDir(temp.path().to_path_buf());
+        let (seen, record) = dir.read_verified();
+        assert_eq!(seen, Seen::Absent);
+        assert!(matches!(record, Ok(None)));
+        assert_eq!(dir.seen(), Seen::Absent);
+
+        dir.write(&settled()).unwrap();
+        let bytes = std::fs::read(dir.0.join(BINDING_FILE)).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        let (seen, record) = dir.read_verified();
+        assert_eq!(seen, Seen::Bytes(digest));
+        assert_eq!(record.unwrap(), Some(settled()));
+        assert_eq!(
+            dir.seen(),
+            Seen::Bytes(digest),
+            "the same bytes, the same digest"
+        );
+        assert_eq!(dir.read().unwrap(), Some(settled()));
+
+        let mut other = settled();
+        other.model = "another".into();
+        dir.write(&other).unwrap();
+        assert_ne!(dir.seen(), Seen::Bytes(digest), "other bytes, other digest");
+
+        std::fs::write(dir.0.join(BINDING_FILE), b"{ not a record").unwrap();
+        let (seen, record) = dir.read_verified();
+        assert_eq!(
+            seen,
+            Seen::Bytes(sha2::Sha256::digest(b"{ not a record").into()),
+            "bytes that do not parse still have a digest"
+        );
+        assert!(record.is_err());
+
+        std::fs::remove_file(dir.0.join(BINDING_FILE)).unwrap();
+        std::fs::create_dir(dir.0.join(BINDING_FILE)).unwrap();
+        let (seen, record) = dir.read_verified();
+        assert_eq!(seen, Seen::Unreadable);
+        assert!(record.is_err());
+        assert_eq!(dir.seen(), Seen::Unreadable);
     }
 
     fn text(role: Role, text: &str) -> Message {

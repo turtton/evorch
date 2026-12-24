@@ -564,6 +564,15 @@ impl AgentRuntime {
                 CorruptContextError::goal_identity(),
             )));
         }
+        // The user's confirmation of an unconfirmed stop: only an explicit Continue marked as one,
+        // for the refusal it observed, and only once the run is confirmed to be a root. A wake, a
+        // lane's resume, an activation and a Followup are never one.
+        let confirmed_refusal = match &continuation {
+            ChatContinuation::Resume => {
+                after_stop.as_ref().and_then(ResumeFence::confirmed_refusal)
+            }
+            _ => None,
+        };
         let named_thread = descriptor.name.as_deref().and_then(|name| {
             let (saved_role, thread) = name.strip_prefix("chat:")?.split_once(':')?;
             (Role::from_name(saved_role) == Ok(role)).then(|| thread.to_owned())
@@ -1195,6 +1204,11 @@ impl AgentRuntime {
                     })?;
             }
         }
+        // Before the loop that restarts the run can reach its stop judgement, so that the
+        // confirmation is there when it asks. A resume that fails after this does not take it back.
+        if let Some(refusal) = confirmed_refusal {
+            self.grant_stop_confirmation(run_id, refusal);
+        }
         let admission = self.try_spawn_run_preadmitted(
             run_id,
             None,
@@ -1216,6 +1230,17 @@ impl AgentRuntime {
             self.commit_chat_resume(run_id, &admission.execution)?;
         }
         Ok(Some(admission.run))
+    }
+
+    /// Hands the user's confirmation of the refusal numbered `refusal` to the provider, which
+    /// grants it only while that is still the run's refusal and its records are unchanged.
+    fn grant_stop_confirmation(&self, run_id: RunId, refusal: u64) {
+        #[cfg(test)]
+        stop_confirmation_observer::record(run_id, refusal);
+        let _ = providers::provider::claude_agent_sdk::grant_continue(
+            &run_id.to_string(),
+            Some(refusal),
+        );
     }
 
     /// Resolve a thread's latest saved chat root without starting a new run.
@@ -1905,5 +1930,30 @@ impl AgentRuntime {
         }
         restored.retain_lifecycle_receipts(receipts);
         Ok(restored)
+    }
+}
+
+/// What the tests see of the confirmations handed to the provider: one entry per hand-over, by
+/// run (run IDs are unique, so tests running side by side never see each other's).
+#[cfg(test)]
+pub(crate) mod stop_confirmation_observer {
+    use std::sync::{Mutex, PoisonError};
+
+    static SEEN: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(run: crate::RunId, refusal: u64) {
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((run.to_string(), refusal));
+    }
+
+    pub(crate) fn seen(run: crate::RunId) -> Vec<u64> {
+        let run = run.to_string();
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(seen, _)| *seen == run)
+            .map(|(_, refusal)| *refusal)
+            .collect()
     }
 }
