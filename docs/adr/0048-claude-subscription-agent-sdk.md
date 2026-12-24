@@ -454,3 +454,15 @@ User-approved interpretation: question-b7d2c1bf956a358069153792e7e3bfa8-0 (optio
 - **Copy.** The old transcript copy is discarded and is never resumed across profiles or accounts. The copy checks above apply unchanged.
 - **Unchanged.** Ordinary resume across a profile or account change stays refused (`ProfileChanged` and `AccountChanged` are unchanged). All other checks above (ownership, confirmed position, copy, catalog and versions) stay as written.
 - **Conversation.** The host summary is built from the canonical host record, so the conversation is sent to the target account's model. This is the same as the configured role-chain fallback.
+
+## Pin update and bounded live check (2026-12-24, PR #2023)
+
+PR #2023 updated the pin to Claude Agent SDK **0.3.355** / Claude Code **2.1.355** and was squash-merged as `ee453cf17002dfbd4d56e7e2f170fb5d8fdd0a2f`.
+
+User-approved measurement changes: output cap **128 → 1024** and fixture `sdk-stage2-fixture-2` (`question-88defa8aebaff208643b538f3e430011-2`); live model `claude-sonnet-5-6` (`question-a758de0d3d315aa8336c2067f4602335-0`). Since 2.1.355 ships bytecode only, the user approved behavioral substitution for the static G1 re-read (`question-0150caf5227416e79d2d82774face70b-0`). The live check added third-turn A3/B3 criteria: `reaches_previous_line` and `reads_past_first_entry`.
+
+**Authorized live result** (`question-7db7e84cf8bd976ff51698d57d380293-2`):
+
+1. Attempt 1: `Stopped(QuotaWarning)` after A1; seven-day utilization **0.83**.
+2. Attempt 2 (`quota_warning=record`, `question-d85a335d948dfae49ff8635a199d85d4-0`): `Stopped(Unjudgeable)`; A1 read **3036** from the prior attempt's cache, against total input **3038**.
+3. Attempt 3 after **≥2h** (`question-91273450b2e26c0f847ff2ed102abef6-0`): `Completed/pass`. T1/T2 totals were **3038/3071** in both sessions; A2/B2 read **3036 ≥ 3006**; A3/B3 read **3067**, with `reaches_previous_line=true`, `reads_past_first_entry=true`, and `short_by_previous=0`. Outputs were **≤57/1024**. Two quota warnings were recorded at seven-day utilization **0.88**.
