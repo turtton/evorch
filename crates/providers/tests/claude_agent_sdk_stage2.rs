@@ -575,11 +575,28 @@ fn wire_shapes(requests: &[mock::Recorded]) -> String {
                 .as_array()
                 .map(|messages| messages.iter().map(size).collect())
                 .unwrap_or_default();
+            let heads: Vec<String> = request.body["messages"][0]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .map(|block| {
+                            let text = block["text"].as_str().unwrap_or_default();
+                            format!(
+                                "{}:{}",
+                                text.len(),
+                                text.chars().take(80).collect::<String>().replace('\n', "|")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             format!(
-                "[tools {:?} system {} messages {:?} rest {}]",
+                "[tools {:?} system {} messages {:?} first {:?} rest {}]",
                 request.tools,
                 size(&request.body["system"]),
                 messages,
+                heads,
                 request
                     .body
                     .as_object()
@@ -630,6 +647,15 @@ async fn rehearse_with(
     )
     .run()
     .await;
+    if matches!(
+        report.ending,
+        Ending::Stopped(StopReason::Unjudgeable | StopReason::UnjudgeableTwice)
+    ) {
+        eprintln!(
+            "unjudgeable rehearsal; requests: {}",
+            wire_shapes(&rig.mock.requests())
+        );
+    }
     (report, sheets)
 }
 
