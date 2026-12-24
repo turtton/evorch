@@ -98,7 +98,8 @@ fn a_second_input_takes_up_the_pending_mark_and_keeps_its_proof() {
 #[test]
 fn an_input_is_accepted_only_over_no_record_or_the_runs_own_pending_mark() {
     let _base = install();
-    let cases: [(&str, Box<dyn Fn(&RunDir)>); 4] = [
+    type Make = Box<dyn Fn(&RunDir)>;
+    let cases: [(&str, Make); 4] = [
         (
             "staged",
             Box::new(|run| run.write_intent(&staged_for("run-c")).unwrap()),

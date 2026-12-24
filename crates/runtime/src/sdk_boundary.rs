@@ -235,8 +235,12 @@ impl PendingBoundary {
     /// not a fact.
     pub(crate) fn declare(&mut self, fact: BoundaryFact) {
         // An unactivated restore is only asked about and staged with its compaction; it is
-        // never a declaration of the run.
-        if matches!(fact, BoundaryFact::Unactivated { .. }) {
+        // never a declaration of the run. Neither is a finished run's continuation: it is staged
+        // with its compaction, and the request that follows is an ordinary one.
+        if matches!(
+            fact,
+            BoundaryFact::Unactivated { .. } | BoundaryFact::Finished(_)
+        ) {
             return;
         }
         // A restored run's evidence stands alone: it is declared only while nothing else is, and
@@ -259,7 +263,9 @@ impl PendingBoundary {
         }
         self.restored = None;
         let slot = match &fact {
-            BoundaryFact::Restored(_) | BoundaryFact::Unactivated { .. } => {
+            BoundaryFact::Restored(_)
+            | BoundaryFact::Unactivated { .. }
+            | BoundaryFact::Finished(_) => {
                 unreachable!("declared above")
             }
             BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => &mut self.restart,
