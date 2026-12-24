@@ -132,6 +132,7 @@ mod tests {
             loaded_skills: Vec::new(),
             host_inputs: Vec::new(),
             cache_observation: None,
+            reasoning_pin: None,
         };
         assert_eq!(restored_floor(&restored).unwrap(), Some(1000));
     }

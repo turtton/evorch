@@ -60,6 +60,7 @@ fn request_with_context(model: &str, run_id: &str) -> ChatRequest {
         run_id: run_id.to_string(),
         purpose: Default::default(),
         cache_observation: None,
+        reasoning_pin: None,
     });
     request
 }

@@ -1053,6 +1053,15 @@ pub trait AgentModel: Send + Sync {
     /// Adopts the state of the model this one replaces; unsupported models ignore it.
     fn restore_output_limit_catalogs(&self, _shared: &crate::compose::OutputLimitCatalogs) {}
 
+    /// The store of the runs' reasoning pins, handed to a replacement model like the
+    /// output-limit state above; models that pin nothing have none.
+    fn reasoning_pins(&self) -> Option<crate::compose::ReasoningPins> {
+        None
+    }
+
+    /// Adopts the pin store of the model this one replaces; unsupported models ignore it.
+    fn adopt_reasoning_pins(&self, _shared: &crate::compose::ReasoningPins) {}
+
     /// Every run's chain pins, carried over when a reconfigured model replaces this one.
     fn route_pins_by_run(&self) -> std::collections::BTreeMap<String, Vec<RoutePinRecord>> {
         std::collections::BTreeMap::new()

@@ -32,6 +32,9 @@ impl SwitchableModel {
             if let Some(shared) = target.output_limit_catalogs() {
                 model.restore_output_limit_catalogs(&shared);
             }
+            if let Some(shared) = target.reasoning_pins() {
+                model.adopt_reasoning_pins(&shared);
+            }
             std::mem::replace(&mut *target, model)
         };
         drop(previous);
@@ -650,6 +653,14 @@ impl AgentModel for SwitchableModel {
 
     fn restore_output_limit_catalogs(&self, shared: &super::OutputLimitCatalogs) {
         self.current().restore_output_limit_catalogs(shared);
+    }
+
+    fn reasoning_pins(&self) -> Option<super::ReasoningPins> {
+        self.current().reasoning_pins()
+    }
+
+    fn adopt_reasoning_pins(&self, shared: &super::ReasoningPins) {
+        self.current().adopt_reasoning_pins(shared);
     }
 }
 

@@ -640,6 +640,10 @@ pub(crate) async fn run_agent(
     let cache_snapshot = restored
         .as_ref()
         .and_then(|restored| restored.cache_observation.clone());
+    // `Some` for a restored run (whose record may be absent), `None` for a new one.
+    let saved_reasoning_pin = restored
+        .as_ref()
+        .map(|restored| restored.reasoning_pin.clone());
     let context = if let Some(checkpoint) = &benchmark {
         AgentContext::from_restored(
             task.run_id,
@@ -713,6 +717,15 @@ pub(crate) async fn run_agent(
             state.task.run_id.to_string(),
             runtime.shared.boot_id.clone(),
             handoff,
+        );
+    }
+    if let Some(saved) = &saved_reasoning_pin
+        && let Some(pins) = state.shared.model.reasoning_pins()
+    {
+        pins.seed(
+            &state.task.run_id.to_string(),
+            saved.as_ref(),
+            Some(&state.shared.bus),
         );
     }
     if let Some(input) = &state.last_provider_input {

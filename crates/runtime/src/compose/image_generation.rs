@@ -56,6 +56,7 @@ impl RoutedModel {
             turn: invocation.turn.clone(),
             purpose: event_bus::RequestPurpose::ImageGeneration,
             cache_observation: None,
+            reasoning_pin: None,
         });
         loop {
             let route = &chain.member(position).target;

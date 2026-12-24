@@ -1314,6 +1314,7 @@ async fn the_first_request_of_a_restaged_boundary_never_moves_its_session() {
         cache_observation: Some(
             providers::cache_observation::AgentCacheObservation::new(run, "boot").for_member("m"),
         ),
+        reasoning_pin: None,
     });
     b.sdk_boundary = boundary_of(run, "boundary-2", "ckpt-1").offer(run, "m", true);
     assert!(b.sdk_boundary.is_some());

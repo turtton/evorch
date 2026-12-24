@@ -29,6 +29,8 @@ mod image_generation;
 mod images;
 mod initial_selection;
 mod output_limits;
+mod reason_display;
+mod reasoning_pins;
 pub mod video;
 pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
@@ -357,6 +359,8 @@ pub struct RoutedModel {
     cached_metadata_catalog: tokio::sync::OnceCell<Option<Arc<catalog::ModelCatalog>>>,
     /// Catalog generations for output limits, pinned per run and shared across reconfiguration.
     output_limits: std::sync::RwLock<OutputLimitCatalogs>,
+    /// Per run, the reasoning controls it was first sent with, shared across reconfiguration.
+    pins: std::sync::RwLock<ReasoningPins>,
     /// models.dev cache directory; `None` uses [`catalog::default_cache_dir`].
     metadata_catalog_dir: Option<PathBuf>,
     model_presets: BTreeMap<String, config::ModelPresetConfig>,
@@ -372,6 +376,14 @@ pub struct RoutedModel {
 }
 
 impl RoutedModel {
+    /// The pin store of the runs this model serves.
+    fn pins(&self) -> ReasoningPins {
+        self.pins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Returns credential-free profiles in name order. Image models are left out: a
     /// picker selects a conversation model, and image models only serve the
     /// image generator (ADR 0038).
@@ -432,6 +444,7 @@ impl RoutedModel {
             metadata_catalog: tokio::sync::OnceCell::new(),
             cached_metadata_catalog: tokio::sync::OnceCell::new(),
             output_limits: std::sync::RwLock::new(OutputLimitCatalogs::new()),
+            pins: std::sync::RwLock::new(ReasoningPins::new()),
             metadata_catalog_dir: None,
             model_presets: BTreeMap::new(),
             edit_tools_by_run: Mutex::new(BTreeMap::new()),
@@ -896,6 +909,7 @@ impl RoutedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 cache_observation: None,
+                reasoning_pin: None,
             }),
         };
         let first = crate::SdkFirstRequest::of(route, edit_tool, &chat);
@@ -1613,6 +1627,11 @@ impl RoutedModel {
             // A verified candidate whose client cannot carry the run's model or generation
             // settings is judged next, in the same place: it receives nothing either. The output
             // limit it is judged with is the one the request is sent with.
+            // The run's reasoning pin: only an Agent request of an API-key backend carries it.
+            let reasoning_pin = (invocation.purpose == event_bus::RequestPurpose::Agent
+                && benchmark.is_none()
+                && backend != Some(config::SubscriptionBackend::AgentSdk))
+            .then(|| self.pins().cell(&invocation.run_id));
             let mut refused_settings = false;
             let mut judged_limit = None;
             let unavailable = if let Some(problem) = &local {
@@ -1634,6 +1653,7 @@ impl RoutedModel {
                         generation.temperature,
                         limit,
                         reasoning_effort.clone(),
+                        reasoning_pin.clone(),
                     ));
                 }
                 refusal.map(|reason| {
@@ -1922,6 +1942,7 @@ impl RoutedModel {
                             handle
                                 .for_member(crate::cache_boot::member_identity(&route.member_key()))
                         }),
+                    reasoning_pin: reasoning_pin.clone(),
                 }),
             };
             if let Some(prepared) = first {
@@ -2269,6 +2290,7 @@ fn generation_probe(
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     reasoning_effort: Option<String>,
+    reasoning_pin: Option<providers::reasoning_pin::ReasoningPinCell>,
 ) -> ChatRequest {
     ChatRequest {
         sdk_boundary: None,
@@ -2283,7 +2305,10 @@ fn generation_probe(
         reasoning_effort,
         service_tier: None,
         access_program: None,
-        observation: None,
+        observation: reasoning_pin.map(|reasoning_pin| ObservationContext {
+            reasoning_pin: Some(reasoning_pin),
+            ..Default::default()
+        }),
     }
 }
 
@@ -2706,6 +2731,17 @@ impl AgentModel for RoutedModel {
         self.adopt_output_limit_state(shared);
     }
 
+    fn reasoning_pins(&self) -> Option<ReasoningPins> {
+        Some(self.pins())
+    }
+
+    fn adopt_reasoning_pins(&self, shared: &ReasoningPins) {
+        *self
+            .pins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = shared.clone();
+    }
+
     async fn sdk_summary_destination(
         &self,
         invocation: &AgentInvocationContext,
@@ -3035,6 +3071,7 @@ impl AgentModel for RoutedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Compaction,
                 cache_observation: None,
+                reasoning_pin: None,
             }),
         };
         let scope = provider
@@ -3670,6 +3707,7 @@ mod structured;
 mod verification;
 pub use live::{SwitchableModel, UnconfiguredModel};
 pub use output_limits::OutputLimitCatalogs;
+pub use reasoning_pins::ReasoningPins;
 
 /// Windows fixed by configuration: `[compaction.model_overrides]`, then each model's
 /// manual or preset window. The catalog, provider listings and Cursor's docs table fill

@@ -103,6 +103,7 @@ impl Fixture {
             loaded_skills: Vec::new(),
             host_inputs: Vec::new(),
             cache_observation: None,
+            reasoning_pin: None,
         };
         let trigger = AgentMessage {
             message_id: "history-only".into(),

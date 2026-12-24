@@ -72,6 +72,7 @@ fn conversation_with_effort(model: &str, effort: &str) -> Vec<ChatRequest> {
         run_id: "stable-cache-prefix-conversation".into(),
         purpose: Default::default(),
         cache_observation: None,
+        reasoning_pin: None,
     });
     let mut turns = vec![request.clone()];
 

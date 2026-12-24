@@ -91,6 +91,7 @@ impl AgentModel for ProviderCorrelatedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: Default::default(),
                 cache_observation: None,
+                reasoning_pin: None,
             }),
             access_program: None,
         };
