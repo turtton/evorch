@@ -1076,6 +1076,11 @@ fn write_snapshot_gated(
         runtime.execution_hook(crate::runtime::HookPoint::SnapshotCommitted, &execution);
     }
     let reference = crate::checkpoint::SnapshotReference::RunContext { receipt };
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    runtime
+        .shared
+        .quiesce
+        .snapshot_committed(state.task.run_id, context.checkpoints().len());
     // A committed terminal snapshot ends the restart boundary this run inherited with its
     // restore. A checkpoint the loop recorded itself stays: the restart that asked for it
     // judges the run as before.

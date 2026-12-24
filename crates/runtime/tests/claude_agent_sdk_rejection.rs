@@ -389,7 +389,15 @@ async fn continued_by_a_summary(rig: &Rig, run: RunId) -> String {
         before + 1,
         "one request starts the new session"
     );
-    serde_json::to_string(&requests[before].body["messages"]).unwrap()
+    let first = serde_json::to_string(&requests[before].body["messages"]).unwrap();
+    rig.runtime
+        .send_message(run, "the next normal turn".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), before + 2, "one request for the next turn");
+    continuity::assert_next_turn_reuses(&requests[before], &requests[before + 1]);
+    first
 }
 
 /// Whether `outcome` is the refusal of a thread that stopped while a rejection was continued.

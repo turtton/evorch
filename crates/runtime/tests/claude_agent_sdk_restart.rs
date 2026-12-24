@@ -21,6 +21,8 @@ mod evaluator_report_fixture;
 #[macro_use]
 #[path = "claude_agent_sdk_restart/in_flight.rs"]
 mod in_flight;
+#[path = "claude_agent_sdk_restart/finished_commit.rs"]
+mod finished_commit;
 #[path = "claude_agent_sdk_restart/module_fix_delegate.rs"]
 mod module_fix_delegate;
 #[path = "module_fix_delegate_fixture/mod.rs"]
@@ -7932,6 +7934,17 @@ async fn assert_continued_in_place(
         rig.mock.requests().len(),
         sent_before + 1,
         "one host summary request starts the new session"
+    );
+    turn(process, events, run, "the next normal turn").await;
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        sent_before + 2,
+        "one request for the next turn"
+    );
+    claude_agent_sdk_support::continuity::assert_next_turn_reuses(
+        &requests[sent_before],
+        &requests[sent_before + 1],
     );
     process.runtime.cancel(run).unwrap();
     process.runtime.wait(run).await.unwrap();

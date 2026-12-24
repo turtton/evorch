@@ -14,7 +14,7 @@ fn continue_with(rig: &Rig, run: RunId, text: &str) -> Result<RunId, RuntimeErro
 
 /// The root chat run, answered once with a tool call, then stopped and fully released.
 async fn stopped_chat() -> (Rig, event_bus::EventReceiver, RunId) {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let run = rig.chat("sdk-finished", GOAL);
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
@@ -49,18 +49,158 @@ fn chat_with_two_calls(rig: &Rig) -> RunId {
         .expect("the chat starts")
 }
 
-/// The first request of the continued run's new session (B) and what is checked of it by every
-/// test of a continuation: one user input and nothing else, no tool call or result of the
-/// history on the wire, the tool catalog the host has now, one more checkpoint, one boundary of
-/// the finished kind, no mark left of the continuation, and the next normal turn reusing B's
-/// input. Returns B's host texts.
-async fn assert_continued(
-    rig: &Rig,
-    events: &mut event_bus::EventReceiver,
-    run: RunId,
+/// A call the fixture's history holds, with what it got back and where the host's records put
+/// the result (`history_read` counts the text, call and result blocks of the messages but the
+/// System one). Read from the host's own stored history, which names a call by the ID the old
+/// session's wire gave it, not from the checkpoint under test.
+struct WireCall {
+    id: String,
+    name: String,
+    /// The first line of the result the host stored for the call.
+    result: Option<String>,
+    position: Option<usize>,
+}
+
+/// What a continuation starts from: the requests the model has had, the checkpoints saved and
+/// the calls the fixture's history holds. Taken before the message is sent.
+struct Start {
     before: usize,
     checkpoints: usize,
+    calls: Vec<WireCall>,
+}
+
+impl Start {
+    fn of(rig: &Rig, run: RunId) -> Self {
+        let requests = rig.mock.requests();
+        let raw = stored_messages(rig, run);
+        let mut calls: Vec<WireCall> = Vec::new();
+        let mut offset = 0;
+        let mut results: Vec<(String, String, usize)> = Vec::new();
+        for message in raw.iter().filter(|message| message["role"] != "system") {
+            for block in message["content"].as_array().into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("tool_use") => calls.push(WireCall {
+                        id: block["id"].as_str().unwrap().to_owned(),
+                        name: block["name"].as_str().unwrap().to_owned(),
+                        result: None,
+                        position: None,
+                    }),
+                    Some("tool_result") => {
+                        let text = match &block["content"] {
+                            Value::String(text) => text.clone(),
+                            parts => parts
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|part| part["text"].as_str())
+                                .collect(),
+                        };
+                        let first = text.lines().next().unwrap_or_default().to_owned();
+                        results.push((
+                            block["tool_call_id"].as_str().unwrap().to_owned(),
+                            first,
+                            offset,
+                        ));
+                    }
+                    _ => {}
+                }
+                offset += usize::from(matches!(
+                    block["type"].as_str(),
+                    Some("text" | "tool_use" | "tool_result")
+                ));
+            }
+        }
+        for call in &mut calls {
+            if let Some((_, text, at)) = results.iter().find(|(id, ..)| *id == call.id) {
+                call.result = Some(text.clone());
+                call.position = Some(*at);
+            }
+        }
+        // The wire's own call IDs are the host's: every call a request carried is in the history
+        // under the same ID.
+        for request in &requests {
+            for id in tool_use_ids(request) {
+                assert!(
+                    calls.iter().any(|call| call.id == id),
+                    "{id} is a call of the history"
+                );
+            }
+        }
+        Self {
+            before: requests.len(),
+            checkpoints: stored_checkpoints(rig, run).len(),
+            calls,
+        }
+    }
+}
+
+/// The checkpoint text shows each call the fixture made once, by the ID the old session's wire
+/// gave it, with the result's class and the original position of the result and the
+/// result's own text; a fixture that made no call leaves no record of one.
+fn assert_calls_recorded(text: &str, calls: &[WireCall]) {
+    assert_eq!(
+        text.matches("呼出し=\"").count(),
+        calls.len(),
+        "one record for each call of the fixture: {text}"
+    );
+    for call in calls {
+        let key = format!("呼出し=\"{}\"", call.id);
+        assert_eq!(text.matches(&key).count(), 1, "{key} once: {text}");
+        let row = text.lines().find(|line| line.contains(&key)).unwrap();
+        assert!(row.contains(&format!("名前=\"{}\"", call.name)), "{row}");
+        if let (Some(result), Some(position)) = (&call.result, call.position) {
+            assert!(row.contains("結果=completed"), "{row}");
+            assert!(
+                row.contains(&format!(
+                    "原本=history_read(source=self, offset={position})"
+                )),
+                "{row}"
+            );
+            if row.starts_with("### ") {
+                assert!(text.contains(&format!("> {result}")), "{text}");
+            }
+        }
+    }
+    if let Some(latest) = calls.iter().rev().find(|call| call.result.is_some()) {
+        let key = format!("呼出し=\"{}\"", latest.id);
+        let row = text.lines().find(|line| line.contains(&key)).unwrap();
+        assert!(
+            row.starts_with("### "),
+            "the latest batch is drawn with its result: {row}"
+        );
+    }
+}
+
+/// The host's tool specs of the run's last request, as the runtime holds them.
+fn host_tools_in(runtime: &runtime::AgentRuntime, run: RunId) -> Vec<providers::ToolSpec> {
+    runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .and_then(|intent| intent.provider_input)
+        .expect("the run's last provider input is held")
+        .request
+        .tools
+}
+
+/// The first request of the continued run's new session (B) and what is checked of it by every
+/// test of a continuation: one user input and nothing else, no tool call or result of the
+/// history on the wire, each of the fixture's calls recorded once with its ID, result and
+/// position, the tool catalog the host has now (the real MCP listing of the new session and
+/// the wire, each against the host's specs), one more checkpoint, one boundary of the finished
+/// kind with the finding `unknown` says (and none otherwise), no mark left of the
+/// continuation, and the next normal turn keeping what the host owns and reusing B's input.
+/// Returns B's host texts.
+async fn assert_continued(
+    rig: &Rig,
+    runtime: &runtime::AgentRuntime,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    start: &Start,
+    unknown: bool,
 ) -> Vec<String> {
+    let before = start.before;
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), before + 1, "B is the only request");
     let b = &requests[before];
@@ -75,8 +215,9 @@ async fn assert_continued(
         wire_catalog(b),
         "the CLI sends the host's catalog on both sides of the boundary"
     );
-    assert_eq!(stored_checkpoints(rig, run).len(), checkpoints + 1);
+    assert_eq!(stored_checkpoints(rig, run).len(), start.checkpoints + 1);
     let texts = host_texts(b);
+    assert_calls_recorded(&texts.join("\n"), &start.calls);
     let copy = rig.copy_of(run).unwrap();
     let binding = binding_of(&copy);
     assert_eq!(binding["transition"]["method"], "host_summary");
@@ -84,12 +225,27 @@ async fn assert_continued(
         binding["transition"]["reasons"],
         json!(["finished", "compaction"])
     );
+    assert_eq!(
+        binding["transition"]["finding"],
+        if unknown {
+            json!("last_request_unknown")
+        } else {
+            Value::Null
+        },
+        "the finding says whether the last request is unknown"
+    );
     assert_eq!(binding["pending"], json!([]));
     assert!(
         !copy.join("intent.json").exists(),
         "no mark of the continuation is left once the new session took the run over"
     );
-    turn(rig, events, run, "the next normal turn").await;
+    let listed = mcp_tools(&host_tools_in(runtime, run));
+    assert!(listed.len() > 4, "the host tools and the runtime's own");
+    assert_session_catalog(&copy, binding["session_id"].as_str().unwrap(), &listed, b);
+    runtime
+        .send_message(run, "the next normal turn".into())
+        .unwrap();
+    until_phase(events, run, AgentRunPhase::Waiting).await;
     let requests = rig.mock.requests();
     let (b, n) = (&requests[before], &requests[before + 1]);
     assert_eq!(host_continuity_broken(b, n), None);
@@ -99,6 +255,7 @@ async fn assert_continued(
         n.cached_bytes,
         b.prompt_bytes
     );
+    assert_wire_carries(n, &listed);
     texts
 }
 
@@ -111,13 +268,12 @@ async fn assert_continued(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_sdk_root_continues_in_a_new_session_from_one_host_summary() {
     let (rig, mut events, run) = stopped_chat().await;
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, run).len();
+    let start = Start::of(&rig, run);
 
     continue_with(&rig, run, "carry on").unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
 
-    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
     let [text] = texts.as_slice() else {
         panic!("one host text expected: {texts:?}");
     };
@@ -137,18 +293,17 @@ async fn a_stopped_sdk_root_continues_in_a_new_session_from_one_host_summary() {
 //       the input carries no notice of a possible duplicate
 #[tokio::test(flavor = "multi_thread")]
 async fn a_done_sdk_root_continues_from_one_host_summary() {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let done = rig.spawn(GOAL);
     rig.finish(done).await;
     rig.settle().await;
     let mut events = rig.bus.subscribe();
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, done).len();
+    let start = Start::of(&rig, done);
     rig.runtime
         .continue_goal(done, "after done".into(), goal_config())
         .unwrap();
     until_phase(&mut events, done, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &mut events, done, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, done, &start, false).await;
     assert_eq!(texts.len(), 1);
     assert!(texts[0].ends_with("after done"), "{}", texts[0]);
     assert!(!texts[0].contains("結果不明"), "Done proved its turn");
@@ -160,7 +315,7 @@ async fn a_done_sdk_root_continues_from_one_host_summary() {
 //       as records and marks the new input as a possible duplicate
 #[tokio::test(flavor = "multi_thread")]
 async fn an_errored_sdk_root_continues_and_marks_its_input_as_a_possible_duplicate() {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let errored = chat_with_two_calls(&rig);
     until_phase(&mut events, errored, AgentRunPhase::Waiting).await;
@@ -171,11 +326,10 @@ async fn an_errored_sdk_root_continues_and_marks_its_input_as_a_possible_duplica
         .expect("accepted");
     until_phase(&mut events, errored, AgentRunPhase::Error).await;
     rig.settle().await;
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, errored).len();
+    let start = Start::of(&rig, errored);
     continue_with(&rig, errored, "after the error").unwrap();
     until_phase(&mut events, errored, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &mut events, errored, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, errored, &start, true).await;
     let text = texts.join("\n");
     assert!(text.contains("結果不明"), "{text}");
     assert!(text.contains("以前の入力"), "{text}");
@@ -237,9 +391,13 @@ async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> Stri
 /// The user's Continue with an empty composer on the root (ContinueChat) after the refusal they
 /// saw: the observation is taken after the refusal and marked as the explicit action.
 fn press_continue(rig: &Rig, run: RunId) -> Option<u64> {
-    let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
+    press_continue_on(&rig.runtime, run)
+}
+
+fn press_continue_on(runtime: &runtime::AgentRuntime, run: RunId) -> Option<u64> {
+    let observation = runtime.observe_chat_resume(run).confirming_stop();
     let observed = observation.observed_refusal();
-    rig.runtime
+    runtime
         .resume_chat_observed(run, run_config(), observation)
         .unwrap();
     observed
@@ -275,8 +433,7 @@ async fn a_refused_message_to_a_stopped_root_is_delivered_once_after_continue() 
     let (rig, _, run) = stopped_chat().await;
     lose_the_old_sessions_records(&rig, run, false);
     let mut events = rig.bus.subscribe();
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, run).len();
+    let start = Start::of(&rig, run);
 
     continue_with(&rig, run, "carry on").unwrap();
     let reason = error_reason(&mut events, run).await;
@@ -284,7 +441,7 @@ async fn a_refused_message_to_a_stopped_root_is_delivered_once_after_continue() 
     rig.settle().await;
     assert_eq!(
         rig.mock.requests().len(),
-        before,
+        start.before,
         "nothing reached the model"
     );
     assert!(
@@ -295,7 +452,7 @@ async fn a_refused_message_to_a_stopped_root_is_delivered_once_after_continue() 
 
     assert_eq!(press_continue(&rig, run), Some(refusal));
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
     assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
 }
 
@@ -307,7 +464,7 @@ async fn a_refused_message_to_a_stopped_root_is_delivered_once_after_continue() 
 //       delivers each of them to the new session once, under the full cache gate
 #[tokio::test(flavor = "multi_thread")]
 async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_continue() {
-    let rig = Rig::start().await.with_storage();
+    let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let run = chat_with_two_calls(&rig);
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
@@ -324,8 +481,7 @@ async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_
     lose_the_old_sessions_records(&rig, run, true);
     assert!(rig.run_dirs().is_empty(), "no SDK run dir is left");
     let mut events = rig.bus.subscribe();
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, run).len();
+    let start = Start::of(&rig, run);
 
     continue_with(&rig, run, "first message").unwrap();
     assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
@@ -337,13 +493,13 @@ async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_
     rig.settle().await;
     assert_eq!(
         rig.mock.requests().len(),
-        before,
+        start.before,
         "nothing reached the model"
     );
 
     assert_eq!(press_continue(&rig, run), Some(second));
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
     assert_eq!(occurrences(&texts, "first message"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "second message"), 1, "{texts:?}");
 }
@@ -413,8 +569,7 @@ async fn a_pending_mark_from_an_earlier_core_is_taken_up_again_by_the_next_messa
     let (rig, _, run) = stopped_chat().await;
     sdk::write_finished_mark_for_tests(&run.to_string(), None, marked_input()).unwrap();
     let mut events = rig.bus.subscribe();
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, run).len();
+    let start = Start::of(&rig, run);
 
     let pressed = rig.runtime.resume_chat_observed(
         run,
@@ -425,11 +580,11 @@ async fn a_pending_mark_from_an_earlier_core_is_taken_up_again_by_the_next_messa
         pressed.is_err(),
         "Continue has nothing to deliver: {pressed:?}"
     );
-    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
 
     continue_with(&rig, run, "a new message").unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
     assert_eq!(occurrences(&texts, "a new message"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "carry on"), 0, "{texts:?}");
 }
@@ -442,14 +597,13 @@ async fn a_second_continue_changes_nothing() {
     let (rig, _, run) = stopped_chat().await;
     lose_the_old_sessions_records(&rig, run, false);
     let mut events = rig.bus.subscribe();
-    let before = rig.mock.requests().len();
-    let checkpoints = stored_checkpoints(&rig, run).len();
+    let start = Start::of(&rig, run);
     continue_with(&rig, run, "carry on").unwrap();
     assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
     rig.settle().await;
     press_continue(&rig, run);
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    assert_continued(&rig, &rig.runtime, &mut events, run, &start, false).await;
 
     let sent = rig.mock.requests().len();
     let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
@@ -457,5 +611,82 @@ async fn a_second_continue_changes_nothing() {
         .runtime
         .resume_chat_observed(run, run_config(), observation);
     assert_eq!(rig.mock.requests().len(), sent, "no request was added");
-    assert_eq!(stored_checkpoints(&rig, run).len(), checkpoints + 1);
+    assert_eq!(stored_checkpoints(&rig, run).len(), start.checkpoints + 1);
+}
+
+// Given: a stopped SDK root whose old session's stop cannot be confirmed (no launch record), and
+//        whose first turn the host proved complete
+// When: its user sends X (refused, but accepted and saved), the core restarts, the user sends Y
+//       directly (refused again, the stop is still unconfirmed), and then presses Continue
+// Then: the proof of completion the first attempt took is the one the second holds; the new
+//       session's first request carries X and then Y once each as the current input, with no
+//       earlier input to quote and no mark of a possible duplicate; the full cache gate holds
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_refused_before_a_core_restart_and_the_next_one_are_each_delivered_once() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+
+    continue_with(&rig, run, "message X").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    let first = sdk::pending_of(&run.to_string())
+        .unwrap()
+        .expect("the accepted input is marked");
+    assert!(
+        first.completed.is_some(),
+        "the host proved the first turn complete"
+    );
+    assert!(!first.unknown);
+    let saved = serde_json::to_string(&stored_messages(&rig, run)).unwrap();
+    assert_eq!(saved.matches("message X").count(), 1, "X is saved");
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+
+    // The core restarts: its holds and grants are gone, the mark and the saved history stay.
+    rig.restart_sdk_host();
+    assert_eq!(sdk::current_refusal(&run.to_string()), None);
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    process
+        .runtime
+        .continue_goal(run, "message Y".into(), run_config())
+        .unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    let second = sdk::pending_of(&run.to_string())
+        .unwrap()
+        .expect("the new input is marked");
+    assert_eq!(
+        second.completed, first.completed,
+        "the proof of completion is the first attempt's"
+    );
+    assert_ne!(second.input.prompt_id, first.input.prompt_id);
+    assert!(!second.unknown);
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the new refusal is held");
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+
+    assert_eq!(press_continue_on(&process.runtime, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &process.runtime, &mut events, run, &start, false).await;
+    let text = texts.join("\n");
+    assert_eq!(occurrences(&texts, "message X"), 1, "{text}");
+    assert_eq!(occurrences(&texts, "message Y"), 1, "{text}");
+    assert!(
+        text.find("message X").unwrap() < text.find("message Y").unwrap(),
+        "X comes before Y: {text}"
+    );
+    let (x_end, y_start) = (
+        text.find("message X").unwrap() + "message X".len(),
+        text.find("message Y").unwrap(),
+    );
+    assert!(
+        text[x_end..y_start].trim().is_empty() && text[y_start..].trim_end() == "message Y",
+        "both are the current input, in the order the history had them: {text}"
+    );
+    assert!(
+        !text.contains("以前の入力"),
+        "the proof kept the answered inputs out of the carried part: {text}"
+    );
+    assert!(!text.contains("結果不明"), "{text}");
 }

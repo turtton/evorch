@@ -113,4 +113,12 @@ async fn a_follow_up_to_an_sdk_chat_is_refused_while_its_session_is_released_and
         sent + 1,
         "one host summary request starts the new session"
     );
+
+    rig.runtime
+        .send_message(run, "the next normal turn".into())
+        .unwrap();
+    until_phase(&mut later, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent + 2, "one request for the next turn");
+    continuity::assert_next_turn_reuses(&requests[sent], &requests[sent + 1]);
 }
