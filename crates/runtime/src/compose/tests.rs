@@ -44,6 +44,7 @@ mod speed;
 mod structured;
 mod switch;
 mod tool_input_secret;
+mod unavailable_member;
 
 #[derive(Clone)]
 struct StubClient {
