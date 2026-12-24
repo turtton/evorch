@@ -99,6 +99,7 @@ impl HostedWebSearch for CodexClient {
                 HostedWebSearchError::Provider(error) => observer.emit_failed(error),
                 HostedWebSearchError::Unsupported => observer
                     .emit_failed(&invalid("Codex backend does not support hosted web_search")),
+                HostedWebSearchError::Refused(_) => {}
             }
         }
         result

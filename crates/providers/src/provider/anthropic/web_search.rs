@@ -123,6 +123,7 @@ impl HostedWebSearch for AnthropicClient {
                                 "Anthropic backend does not support hosted web_search".into(),
                             ))
                         }
+                        HostedWebSearchError::Refused(_) => {}
                     }
                     return Err(error);
                 }

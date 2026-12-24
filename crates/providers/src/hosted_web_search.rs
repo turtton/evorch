@@ -45,6 +45,10 @@ pub struct HostedWebSearchResponse {
 pub enum HostedWebSearchError {
     #[error("hosted web_search is unsupported")]
     Unsupported,
+    /// The request was refused before anything was sent, for a reason the user can act on. It
+    /// is never a provider failure and never permits search-provider fallback.
+    #[error("{0}")]
+    Refused(String),
     #[error(transparent)]
     Provider(#[from] ProviderError),
 }

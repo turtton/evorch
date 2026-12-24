@@ -567,6 +567,11 @@ pub mod diagnostic_codes {
     /// Cold startup left one or more graphs or runs for operator review.
     pub const RESTART_COLD_NEEDS_ATTENTION: &str = "restart.cold_needs_attention";
 
+    /// The saved reasoning settings of a restored run (its pinned effort and thinking controls)
+    /// cannot be read: the run keeps going, but an explicit effort is refused until it is
+    /// changed. The detail names the run and the kind of damage, never a value.
+    pub const REASONING_PIN_UNREADABLE: &str = "ReasoningPinUnreadable";
+
     /// A committed lane stall observation changed; re-query the ledger.
     pub const LANE_STALL_CHANGED: &str = "lane_stall_changed";
     /// A nudge input receipt committed; re-query the lane state.
@@ -679,6 +684,7 @@ pub mod diagnostic_codes {
         CONVERSATION_PLAN_RECONCILE_FAILED,
         CONVERSATION_PLAN_LINK_FAILED,
         RESTART_COLD_NEEDS_ATTENTION,
+        REASONING_PIN_UNREADABLE,
     ];
 }
 

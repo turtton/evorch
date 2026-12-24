@@ -258,6 +258,7 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             Err(HostedWebSearchError::Unsupported) => observer.emit_failed(&invalid(
                 "search was not confirmed or the tool is unsupported",
             )),
+            Err(HostedWebSearchError::Refused(_)) => {}
         }
         result
     }
