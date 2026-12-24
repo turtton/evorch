@@ -63,6 +63,31 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
             allowed_hosts_count: 0,
             allowed_origins_count: 0,
         },
+        run_js: workbench_protocol::namespaces::settings::RunJsFeature {
+            enabled: false,
+            scopes: Some(vec!["worker:wide".into(), "worker:focused".into()]),
+            scopes_count: 2,
+        },
+    }
+}
+
+/// What the core offers run_js to: the Worker's categories and the Reviewer's.
+pub(super) fn run_js_options(
+    available: bool,
+) -> workbench_protocol::namespaces::settings::RunJsOptions {
+    use workbench_protocol::namespaces::settings::{RunJsOptions, RunJsRoleOption};
+    RunJsOptions {
+        available,
+        roles: vec![
+            RunJsRoleOption {
+                role: "worker".into(),
+                categories: vec!["quick".into(), "wide".into(), "focused".into()],
+            },
+            RunJsRoleOption {
+                role: "reviewer".into(),
+                categories: vec!["plan-review".into()],
+            },
+        ],
     }
 }
 
@@ -84,6 +109,7 @@ pub(super) fn view(
         idle_defaults: vec![],
         problem: None,
         web_access: None,
+        run_js: run_js_options(true),
     }
 }
 
@@ -219,11 +245,11 @@ impl Screen {
 
 // Given: a core whose browser is saved on but runs off (a restart is waiting)
 // When: ⚙ → Features
-// Then: the seven cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
-//       names the browser and offers the way to the Restart screen, the web tools and PR view
+// Then: the eight cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
+//       names the browser and offers the way to the Restart screen, the web tools, run_js and PR view
 //       say they apply now, and nothing is sent before Save
 #[test]
-fn the_features_modal_shows_seven_cards_and_the_restart_band() {
+fn the_features_modal_shows_eight_cards_and_the_restart_band() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let core = Core {
         current: view('a', values(true), &[FeatureSection::Browser]).into(),
@@ -237,6 +263,7 @@ fn the_features_modal_shows_seven_cards_and_the_restart_band() {
         "Sandbox review",
         "Pull request view",
         "Agent web tools",
+        "run_js (experimental)",
         "Agent browser",
         "Thread cleanup",
         "Idle compaction",
@@ -245,7 +272,7 @@ fn the_features_modal_shows_seven_cards_and_the_restart_band() {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
         harness.get_by_label(&format!("About {title}"));
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 5);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 6);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")

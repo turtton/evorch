@@ -160,6 +160,9 @@ impl ProtocolVersion {
     /// Version 67 adds `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
     /// `ProviderInput::OpenaiCompatible::supports_fast` (Custom providers offer Fast only when it is
     /// turned on), which an earlier peer cannot decode (it denies unknown fields).
+    /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
+    /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
+    /// encode or decode (it denies unknown fields and variants).
     /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
     /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
     /// fields).

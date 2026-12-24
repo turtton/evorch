@@ -3,6 +3,7 @@
 use super::{SettingsProblem, SettingsRevision};
 use crate::{
     ids::OperationId,
+    limits::MAX_NAME_BYTES,
     namespaces::improvement::submission::ReportingMode,
     validation::{ValidationError, check_count, check_line},
 };
@@ -16,7 +17,12 @@ pub const MAX_RETENTION_DAYS: u32 = 36_500;
 /// Most browser tabs a client may ask for.
 pub const MAX_BROWSER_TABS: u32 = 1024;
 /// Sections a Features view can list.
-pub const MAX_FEATURE_SECTIONS: usize = 9;
+pub const MAX_FEATURE_SECTIONS: usize = 10;
+/// Most `[tools.run_js] scopes` a patch or a saved view may carry.
+pub const MAX_RUN_JS_SCOPES: usize = 1024;
+/// Most roles, and most categories of one role, a run_js options list may name.
+pub const MAX_RUN_JS_ROLES: usize = 16;
+const MAX_RUN_JS_CATEGORIES: usize = 64;
 /// Most allowed host names a Web access patch or a saved view may carry.
 pub const MAX_WEB_HOSTS: usize = 1024;
 /// Most bytes the allowed host names of a Web access patch or a saved view may total.
@@ -263,6 +269,72 @@ pub fn web_hosts_fit(hosts: &[String]) -> bool {
     check_web_hosts(hosts).is_ok()
 }
 
+/// `[tools.run_js]` as a screen shows it (ADR 0039). The limits stay in the Config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunJsFeature {
+    pub enabled: bool,
+    /// `saved`: the scopes in file order, including ones no screen lists; `None` when over
+    /// [`MAX_RUN_JS_SCOPES`] or [`MAX_NAME_BYTES`] each (a client then sends no `scopes`, and a
+    /// save keeps the list as it is). `running`: always `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    pub scopes_count: u32,
+}
+
+/// What a save changes of `[tools.run_js]`: a `None` key keeps its value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunJsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl RunJsPatch {
+    /// Names no key to change.
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.scopes.is_none()
+    }
+}
+
+/// The categories one role may be offered `run_js` for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunJsRoleOption {
+    pub role: String,
+    /// The listed categories; internal ones are left out.
+    pub categories: Vec<String>,
+}
+
+/// What a screen may offer `run_js` to on this core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunJsOptions {
+    /// `false`: this core's platform never runs `run_js` (Windows).
+    pub available: bool,
+    /// Roles with the capability, in list order.
+    pub roles: Vec<RunJsRoleOption>,
+}
+
+/// Whether a list of `run_js` scopes is within the wire bounds.
+///
+/// # Errors
+/// Too many scopes, or a scope that is too long or has a control character.
+pub fn check_run_js_scopes(scopes: &[String]) -> Result<(), ValidationError> {
+    check_count("run_js.scopes", scopes.len(), MAX_RUN_JS_SCOPES)?;
+    for scope in scopes {
+        check_line("run_js.scopes", scope, MAX_NAME_BYTES, true)?;
+    }
+    Ok(())
+}
+
+/// Whether the scopes fit the wire bounds, i.e. whether a view or a patch may carry them.
+pub fn run_js_scopes_fit(scopes: &[String]) -> bool {
+    check_run_js_scopes(scopes).is_ok()
+}
+
 /// All sections, as saved or as the running core has them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -277,6 +349,7 @@ pub struct FeatureValues {
     /// `[issue_submission] mode`. Read for every report, so a change needs no restart.
     pub issue_reporting: ReportingMode,
     pub web_access: WebAccessFeature,
+    pub run_js: RunJsFeature,
 }
 
 /// One of the feature settings sections.
@@ -292,6 +365,7 @@ pub enum FeatureSection {
     SelfImprovement,
     IssueReporting,
     WebAccess,
+    RunJs,
 }
 
 /// The sections a save replaces; `None` leaves a section as it is.
@@ -318,6 +392,8 @@ pub struct FeatureSettingsPatch {
     pub issue_reporting: Option<ReportingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_access: Option<WebAccessPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_js: Option<RunJsPatch>,
 }
 
 impl FeatureSettingsPatch {
@@ -339,6 +415,7 @@ impl FeatureSettingsPatch {
                 .web_access
                 .as_ref()
                 .is_none_or(WebAccessPatch::is_empty)
+            && self.run_js.as_ref().is_none_or(RunJsPatch::is_empty)
     }
 
     /// The sections the patch replaces.
@@ -377,6 +454,9 @@ impl FeatureSettingsPatch {
             .is_some_and(|patch| !patch.is_empty())
         {
             sections.push(FeatureSection::WebAccess);
+        }
+        if self.run_js.as_ref().is_some_and(|patch| !patch.is_empty()) {
+            sections.push(FeatureSection::RunJs);
         }
         sections
     }
@@ -435,6 +515,13 @@ impl FeatureSettingsPatch {
             .and_then(|patch| patch.allowed_hosts.as_deref())
         {
             check_web_hosts(hosts)?;
+        }
+        if let Some(scopes) = self
+            .run_js
+            .as_ref()
+            .and_then(|patch| patch.scopes.as_deref())
+        {
+            check_run_js_scopes(scopes)?;
         }
         if let Some(idle) = &self.idle_compaction {
             if idle.delays.len() > MAX_IDLE_DELAY_CHANGES {
@@ -513,9 +600,38 @@ pub struct FeatureSettingsView {
     /// The state of the Web access listener; `None` when this core cannot report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_access: Option<WebAccessStatus>,
+    /// What a screen may offer `run_js` to on this core.
+    pub run_js: RunJsOptions,
 }
 
 impl FeatureSettingsView {
+    /// The `run_js` part of a view: the saved scopes, when carried, are within the bounds, the
+    /// running ones are never carried (only counted), and the options are small.
+    ///
+    /// # Errors
+    /// A list over the bounds, a running list, or an options list over its bounds.
+    pub fn validate_run_js(&self) -> Result<(), ValidationError> {
+        if let Some(scopes) = &self.saved.run_js.scopes {
+            check_run_js_scopes(scopes)?;
+        }
+        if self.running.run_js.scopes.is_some() {
+            return Err(invalid("run_js", "the running scopes are only counted"));
+        }
+        check_count("run_js.roles", self.run_js.roles.len(), MAX_RUN_JS_ROLES)?;
+        for role in &self.run_js.roles {
+            check_line("run_js.role", &role.role, MAX_NAME_BYTES, false)?;
+            check_count(
+                "run_js.categories",
+                role.categories.len(),
+                MAX_RUN_JS_CATEGORIES,
+            )?;
+            for category in &role.categories {
+                check_line("run_js.category", category, MAX_NAME_BYTES, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The Web access part of a view: the saved hosts, when carried, are within the bounds, and
     /// the running ones are never carried (only counted).
     ///
@@ -687,6 +803,70 @@ mod tests {
             ..Default::default()
         };
         assert!(enabled_only.validate().is_ok());
+    }
+
+    fn run_js_patch(patch: RunJsPatch) -> FeatureSettingsPatch {
+        FeatureSettingsPatch {
+            run_js: Some(patch),
+            ..Default::default()
+        }
+    }
+
+    fn scopes(count: usize) -> Vec<String> {
+        vec!["worker:wide".to_owned(); count]
+    }
+
+    #[test]
+    fn a_run_js_patch_names_changed_keys_only_and_is_bounded() {
+        let switch_only = run_js_patch(RunJsPatch {
+            enabled: Some(true),
+            scopes: None,
+        });
+        assert!(switch_only.validate().is_ok());
+        assert_eq!(switch_only.sections(), [FeatureSection::RunJs]);
+        let wire = serde_json::to_value(&switch_only).unwrap();
+        assert_eq!(wire, serde_json::json!({"run_js": {"enabled": true}}));
+        assert_eq!(
+            serde_json::from_value::<FeatureSettingsPatch>(wire).unwrap(),
+            switch_only
+        );
+
+        let empty = run_js_patch(RunJsPatch::default());
+        assert!(empty.is_empty() && empty.sections().is_empty());
+        assert!(empty.validate().is_err());
+
+        let with_scopes = |scopes| {
+            run_js_patch(RunJsPatch {
+                enabled: None,
+                scopes: Some(scopes),
+            })
+        };
+        assert!(with_scopes(scopes(MAX_RUN_JS_SCOPES)).validate().is_ok());
+        assert!(
+            with_scopes(scopes(MAX_RUN_JS_SCOPES + 1))
+                .validate()
+                .is_err()
+        );
+        assert!(with_scopes(vec!["bad\nscope".into()]).validate().is_err());
+        assert!(
+            with_scopes(vec!["a".repeat(MAX_NAME_BYTES + 1)])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<FeatureSettingsPatch>(
+                serde_json::json!({"run_js": {"timeout": 5}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_scopes_fit_check_matches_the_patch_bound() {
+        assert!(run_js_scopes_fit(&scopes(MAX_RUN_JS_SCOPES)));
+        assert!(!run_js_scopes_fit(&scopes(MAX_RUN_JS_SCOPES + 1)));
+        assert!(!run_js_scopes_fit(&["tab\t".to_owned()]));
+        assert!(run_js_scopes_fit(&[String::new()]));
     }
 
     #[test]

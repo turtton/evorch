@@ -14,6 +14,9 @@
 //!   running values are the startup ones. A saved value that differs from the running
 //!   one waits for a core restart, and goes back to not waiting when the value is put
 //!   back. Neither depends on `reload_models`.
+//! * `run_js` follows the effective configuration at once as well, but only its switch and
+//!   scopes, and only when the file still holds what the save verified; its limits wait for a
+//!   core restart. A core whose platform never runs it (Windows) never reports it as waiting.
 //! * `applied_revision` is about the models. A save of these keys cannot change what the
 //!   models use, so when nothing was waiting for a reload before the save, the new
 //!   revision is applied as well; when something was, it stays waiting.
@@ -22,7 +25,7 @@ use super::*;
 use config::{
     BrowserToolsConfig, Config, EscalationApproval, FeatureSettingsEdit, IdleCompactionConfig,
     IdleCompactionEdit, IdleDelay, IdleDelayEdit, IssueSubmissionMode, PullRequestsConfig,
-    ThreadRetentionConfig, WebEdit, edit_feature_settings_text,
+    RunJsEdit, ThreadRetentionConfig, WebEdit, edit_feature_settings_text,
 };
 use std::num::NonZeroU32;
 use workbench_protocol::namespaces::{
@@ -30,9 +33,10 @@ use workbench_protocol::namespaces::{
     settings::{
         BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
         IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault,
-        IdleProviderDelay, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
-        SaveFeatureSettings, SelfImprovementFeature, SettingsProblem, ThreadCleanupFeature,
-        WebAccessFeature, WebAccessPatch, WebAccessStatus, web_hosts_fit,
+        IdleProviderDelay, PullRequestFeature, RunJsFeature, RunJsOptions, RunJsRoleOption,
+        SandboxEscalationFeature, SandboxEscalationMode, SaveFeatureSettings,
+        SelfImprovementFeature, SettingsProblem, ThreadCleanupFeature, WebAccessFeature,
+        WebAccessPatch, WebAccessStatus, run_js_scopes_fit, web_hosts_fit,
     },
 };
 
@@ -66,6 +70,13 @@ pub trait FeatureRuntime: Send + Sync {
     fn resident_session_limit(&self) -> Option<u32> {
         None
     }
+    /// The `run_js` switch and scopes the running core follows.
+    fn run_js(&self) -> Option<(bool, Vec<String>)> {
+        None
+    }
+    /// Follows the switch and scopes at once: new runs see them, a run that has sent a request
+    /// keeps its tool list. The limits stay as the core started with them.
+    fn set_run_js(&self, _enabled: bool, _scopes: Vec<String>) {}
 }
 
 impl FeatureRuntime for runtime::AgentRuntime {
@@ -120,6 +131,15 @@ impl FeatureRuntime for runtime::AgentRuntime {
         }
         None
     }
+
+    fn run_js(&self) -> Option<(bool, Vec<String>)> {
+        let settings = self.run_js_settings();
+        Some((settings.enabled, settings.scopes))
+    }
+
+    fn set_run_js(&self, enabled: bool, scopes: Vec<String>) {
+        self.set_run_js_switch(enabled, scopes);
+    }
 }
 
 /// A core with nothing running behind the settings area (the unwired form).
@@ -156,6 +176,9 @@ pub(super) struct SavedFeatures {
     values: Result<FeatureValues, SettingsProblem>,
     /// The whole `[web]` of the files (the view carries only a bounded part of it).
     web: config::types::WebConfig,
+    /// The whole switch and scopes of `[tools.run_js]` (the view carries the scopes only within
+    /// the wire bounds).
+    run_js: (bool, Vec<String>),
     /// What a profile that names no delay inherits, from the configuration the values were
     /// read from.
     defaults: Vec<IdleProfileDefault>,
@@ -168,6 +191,7 @@ impl SavedFeatures {
                 revision,
                 values: Ok(values_of(&config)),
                 web: config.web.clone(),
+                run_js: run_js_of(&config),
                 defaults: defaults_of(&config),
             },
             Err(error) => Self {
@@ -178,6 +202,7 @@ impl SavedFeatures {
                 }),
                 defaults: defaults_of(store.startup()),
                 web: store.startup().web.clone(),
+                run_js: run_js_of(store.startup()),
             },
         }
     }
@@ -266,6 +291,65 @@ fn escalation_mode(mode: SandboxEscalationMode) -> EscalationApproval {
         SandboxEscalationMode::Off => EscalationApproval::Off,
         SandboxEscalationMode::Yolo => EscalationApproval::Yolo,
     }
+}
+
+fn run_js_of(config: &Config) -> (bool, Vec<String>) {
+    (
+        config.tools.run_js.enabled,
+        config.tools.run_js.scopes.clone(),
+    )
+}
+
+/// `[tools.run_js]` as the view carries it: `scopes` only when `carry` and the list fits the
+/// wire bounds.
+fn run_js_feature_of(enabled: bool, scopes: &[String], carry: bool) -> RunJsFeature {
+    RunJsFeature {
+        enabled,
+        scopes: (carry && run_js_scopes_fit(scopes)).then(|| scopes.to_vec()),
+        scopes_count: u32::try_from(scopes.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// The roles a screen offers `run_js` to, in the order it lists them: the roles that have the
+/// capability, with their public categories (internal ones are never offered). `available` is
+/// whether this core's platform runs it at all.
+fn run_js_options(available: bool) -> RunJsOptions {
+    use runtime::Role;
+    let roles = [
+        Role::Worker,
+        Role::Reviewer,
+        Role::Explorer,
+        Role::WebResearcher,
+        Role::Planner,
+        Role::Advisor,
+        Role::Orchestrator,
+        Role::MultimodalLooker,
+        Role::Evaluator,
+    ];
+    RunJsOptions {
+        available,
+        roles: roles
+            .into_iter()
+            .filter(|role| role.capabilities().allowed_tools.contains("run_js"))
+            .map(|role| RunJsRoleOption {
+                role: role.config_key().to_owned(),
+                categories: config::agent_categories::public_categories()
+                    .filter(|category| category.role == role.config_key())
+                    .map(|category| category.id.as_str().to_owned())
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Whether the saved `run_js` waits for a core restart: it is not what the running core
+/// follows, on a platform that runs it at all.
+fn run_js_pending(
+    available: bool,
+    saved: &(bool, Vec<String>),
+    running: &(bool, Vec<String>),
+) -> bool {
+    available && saved != running
 }
 
 /// The `[web]` as the view carries it: `allowed_hosts` only when the list fits the wire bounds.
@@ -357,11 +441,17 @@ pub(super) fn values_of(config: &Config) -> FeatureValues {
             IssueSubmissionMode::Disabled => ReportingMode::Disabled,
         },
         web_access: web_feature_of(&config.web),
+        run_js: run_js_feature_of(
+            config.tools.run_js.enabled,
+            &config.tools.run_js.scopes,
+            true,
+        ),
     }
 }
 
 /// The sections that differ, except the Web access, which `web_pending` judges from the whole
-/// `[web]` and from what the core failed to do.
+/// `[web]` and from what the core failed to do, and `run_js`, which `run_js_pending` judges
+/// from the whole switch and scopes.
 fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSection> {
     let mut sections = Vec::new();
     if saved.pull_requests != running.pull_requests {
@@ -483,6 +573,14 @@ fn edit_of(
             ReportingMode::Auto => IssueSubmissionMode::Auto,
             ReportingMode::Disabled => IssueSubmissionMode::Disabled,
         }),
+        run_js: patch
+            .run_js
+            .as_ref()
+            .filter(|run_js| !run_js.is_empty())
+            .map(|run_js| RunJsEdit {
+                enabled: run_js.enabled,
+                scopes: run_js.scopes.clone(),
+            }),
     })
 }
 
@@ -498,6 +596,7 @@ impl SettingsArea {
         let saved = lock(&inner.state).features.clone();
         let web = inner.web_access.get().map(|web| web.running());
         let running = inner.running_features(web.as_ref());
+        let run_js = run_js_options(config::RUN_JS_PLATFORM_SUPPORTED);
         Ok(match saved.values {
             Ok(values) => {
                 let mut running = running;
@@ -511,6 +610,9 @@ impl SettingsArea {
                 if web_pending {
                     restart_pending.push(FeatureSection::WebAccess);
                 }
+                if run_js_pending(run_js.available, &saved.run_js, &inner.running_run_js()) {
+                    restart_pending.push(FeatureSection::RunJs);
+                }
                 FeatureSettingsView {
                     revision: saved.revision,
                     restart_pending,
@@ -519,6 +621,7 @@ impl SettingsArea {
                     idle_defaults: saved.defaults,
                     problem: None,
                     web_access: web.map(|web| web_status_of(&saved.web, &web)),
+                    run_js,
                 }
             }
             Err(problem) => FeatureSettingsView {
@@ -529,6 +632,7 @@ impl SettingsArea {
                 idle_defaults: saved.defaults,
                 problem: Some(problem),
                 web_access: web.map(|web| web_status_of(&saved.web, &web)),
+                run_js,
             },
         })
     }
@@ -557,7 +661,18 @@ impl Inner {
             let compaction_enabled = values.idle_compaction.compaction_enabled;
             values.idle_compaction = idle_feature_of(&idle, compaction_enabled);
         }
+        // The running side only counts the scopes, as it does the hosts.
+        let (enabled, scopes) = self.running_run_js();
+        values.run_js = run_js_feature_of(enabled, &scopes, false);
         values
+    }
+
+    /// The `run_js` switch and scopes the running core follows (the startup ones when it has
+    /// nothing of its own).
+    fn running_run_js(&self) -> (bool, Vec<String>) {
+        self.features
+            .run_js()
+            .unwrap_or_else(|| run_js_of(self.store.startup()))
     }
 
     pub(super) async fn save_feature_settings(
@@ -609,6 +724,7 @@ impl Inner {
             };
             // The `[web]` this save verified is the one the running core is asked to follow.
             let target = std::cell::RefCell::new(None);
+            let run_js_target = std::cell::RefCell::new(None);
             let revision = store.save_edited(
                 &quoted,
                 verified.as_ref(),
@@ -618,6 +734,7 @@ impl Inner {
                 },
                 |effective| {
                     *target.borrow_mut() = Some(effective.web.clone());
+                    *run_js_target.borrow_mut() = Some(run_js_of(effective));
                     verify(effective)
                 },
             )?;
@@ -635,7 +752,12 @@ impl Inner {
                 }
                 Ok(config)
             });
-            Ok::<_, SaveError>((revision, effective, target.into_inner()))
+            Ok::<_, SaveError>((
+                revision,
+                effective,
+                target.into_inner(),
+                run_js_target.into_inner(),
+            ))
         })
         .await?;
         if check_escalation && matches!(saved, Err(SaveError::Stale)) {
@@ -643,9 +765,14 @@ impl Inner {
             // projection before reporting the conflict, without applying anything.
             self.reread().await?;
         }
-        let (revision, effective, target) = saved.map_err(Failure::from)?;
+        let (revision, effective, target, run_js_target) = saved.map_err(Failure::from)?;
         let message = self
-            .apply_features(&sections, effective, web_patch.map(|patch| (patch, target)))
+            .apply_features(
+                &sections,
+                effective,
+                web_patch.map(|patch| (patch, target)),
+                run_js_target,
+            )
             .await;
         // Applied from the moment the new file is published, as for a save of the quota switch:
         // the same step that makes the snapshot is the one that advances what is applied.
@@ -661,18 +788,21 @@ impl Inner {
     /// that was named was applied. Otherwise the sentences that say the file is saved and
     /// the running core is not following it (or, for the Web access, what it does instead).
     ///
-    /// `web` is the patch's Web access and the `[web]` the save verified.
+    /// `web` is the patch's Web access and the `[web]` the save verified; `run_js` is the
+    /// switch and scopes the save verified.
     async fn apply_features(
         &self,
         sections: &[FeatureSection],
         effective: Result<Config, SaveError>,
         web: Option<(WebAccessPatch, Option<config::types::WebConfig>)>,
+        run_js: Option<(bool, Vec<String>)>,
     ) -> Option<String> {
         let live = [
             FeatureSection::PullRequests,
             FeatureSection::AgentWebTools,
             FeatureSection::SandboxEscalation,
             FeatureSection::IdleCompaction,
+            FeatureSection::RunJs,
         ];
         let web = web.filter(|_| self.web_access.get().is_some());
         let wants_live = sections.iter().any(|section| live.contains(section));
@@ -688,7 +818,7 @@ impl Inner {
                     "Saved, but the running core could not read the saved settings back to apply them."
                         .to_owned(),
                 ),
-                Some(config) => self.apply_live(sections, config, &mut failed),
+                Some(config) => self.apply_live(sections, config, run_js, &mut failed),
             }
         }
         if let (Some((patch, target)), Some(runtime)) = (web, self.web_access.get()) {
@@ -712,7 +842,13 @@ impl Inner {
         (!sentences.is_empty()).then(|| sentences.join(" "))
     }
 
-    fn apply_live(&self, sections: &[FeatureSection], config: &Config, failed: &mut Vec<String>) {
+    fn apply_live(
+        &self,
+        sections: &[FeatureSection],
+        config: &Config,
+        run_js: Option<(bool, Vec<String>)>,
+        failed: &mut Vec<String>,
+    ) {
         if sections.contains(&FeatureSection::PullRequests)
             && let Err(reason) = self.features.apply_pull_requests(config.pull_requests)
         {
@@ -732,6 +868,16 @@ impl Inner {
         }
         if sections.contains(&FeatureSection::IdleCompaction) {
             self.features.apply_idle_compaction(config);
+        }
+        if sections.contains(&FeatureSection::RunJs) {
+            // Only the switch and scopes the save verified are applied, and only if the file
+            // still holds them.
+            match run_js {
+                Some((enabled, scopes)) if run_js_of(config) == (enabled, scopes.clone()) => {
+                    self.features.set_run_js(enabled, scopes);
+                }
+                _ => failed.push("run_js: the settings file changed during the save".into()),
+            }
         }
     }
 }
@@ -762,5 +908,79 @@ async fn apply_web(
                 (true, _) => format!("Web access could not start: {reason}."),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_js_options_list_the_capable_roles_with_their_public_categories_only() {
+        let options = run_js_options(true);
+        let found: Vec<(&str, Vec<&str>)> = options
+            .roles
+            .iter()
+            .map(|role| {
+                (
+                    role.role.as_str(),
+                    role.categories.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "worker",
+                    vec![
+                        "quick",
+                        "wide",
+                        "focused",
+                        "module-fix",
+                        "visual",
+                        "writing",
+                        "research"
+                    ]
+                ),
+                ("reviewer", vec!["plan-review"]),
+                ("explorer", vec![]),
+                ("web_researcher", vec![]),
+                ("planner", vec![]),
+                ("advisor", vec!["requirements", "optimization"]),
+            ]
+        );
+        assert!(options.available);
+        assert!(!run_js_options(false).available);
+    }
+
+    #[test]
+    fn every_role_is_either_listed_in_the_options_order_or_without_the_capability() {
+        let ordered = [
+            "worker",
+            "reviewer",
+            "explorer",
+            "web_researcher",
+            "planner",
+            "advisor",
+        ];
+        for role in runtime::Role::ALL {
+            let capable = role.capabilities().allowed_tools.contains("run_js");
+            assert_eq!(
+                capable,
+                ordered.contains(&role.config_key()),
+                "{}",
+                role.config_key()
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_run_js_is_only_reported_where_the_platform_runs_it() {
+        let saved = (true, vec!["worker".to_owned()]);
+        let running = (false, vec!["worker".to_owned()]);
+        assert!(run_js_pending(true, &saved, &running));
+        assert!(!run_js_pending(false, &saved, &running));
+        assert!(!run_js_pending(true, &saved, &saved));
     }
 }

@@ -1864,6 +1864,7 @@ pub(in crate::core_client::features) fn feature_view(
             allowed_hosts_count: 0,
             allowed_origins_count: 0,
         },
+        run_js: run_js_saved(false, &["worker:wide", "worker:focused"]),
     };
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
@@ -1874,8 +1875,54 @@ pub(in crate::core_client::features) fn feature_view(
             idle_defaults: vec![],
             problem: None,
             web_access: None,
+            run_js: run_js_options(true),
         }),
     ))))
+}
+
+/// The saved `[tools.run_js]` as the view carries it (the scopes within the bound).
+pub(in crate::core_client::features) fn run_js_saved(
+    enabled: bool,
+    scopes: &[&str],
+) -> workbench_protocol::namespaces::settings::RunJsFeature {
+    workbench_protocol::namespaces::settings::RunJsFeature {
+        enabled,
+        scopes: Some(scopes.iter().map(|scope| (*scope).to_owned()).collect()),
+        scopes_count: u32::try_from(scopes.len()).unwrap(),
+    }
+}
+
+/// What the core offers run_js to: the capable roles with their listed categories.
+pub(in crate::core_client::features) fn run_js_options(
+    available: bool,
+) -> workbench_protocol::namespaces::settings::RunJsOptions {
+    use workbench_protocol::namespaces::settings::{RunJsOptions, RunJsRoleOption};
+    let role = |role: &str, categories: &[&str]| RunJsRoleOption {
+        role: role.into(),
+        categories: categories.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    RunJsOptions {
+        available,
+        roles: vec![
+            role(
+                "worker",
+                &[
+                    "quick",
+                    "wide",
+                    "focused",
+                    "module-fix",
+                    "visual",
+                    "writing",
+                    "research",
+                ],
+            ),
+            role("reviewer", &["plan-review"]),
+            role("explorer", &[]),
+            role("web_researcher", &[]),
+            role("planner", &[]),
+            role("advisor", &["requirements", "optimization"]),
+        ],
+    }
 }
 
 fn revision_of(c: char) -> SettingsRevision {
@@ -1970,6 +2017,375 @@ fn features_with_origins() -> Harness<'static, Screen> {
     answer(&mut screen, query.tag, reply);
     screen.run_steps(8);
     screen
+}
+
+/// A Features modal over the view `edit` changed (saved and running alike).
+fn features_with(
+    edit: impl FnOnce(&mut workbench_protocol::namespaces::settings::FeatureSettingsView),
+) -> Harness<'static, Screen> {
+    let mut screen = loaded('a');
+    screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .expect("the settings feature")
+        .open_features();
+    let asked = asked(&mut screen);
+    let query = asked
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Settings(SettingsQuery::GetFeatureSettings {})
+            )
+        })
+        .expect("the feature view is read when the modal opens");
+    let mut reply = feature_view('a', true);
+    if let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(view)))) =
+        &mut reply
+    {
+        edit(view);
+    }
+    answer(&mut screen, query.tag, reply);
+    screen.run_steps(8);
+    screen
+}
+
+const RUN_JS: &str = "run_js (experimental)";
+
+fn switch_run_js(screen: &mut Harness<'static, Screen>) {
+    let switch = screen.get_by_role_and_label(Role::CheckBox, RUN_JS);
+    switch.scroll_to_me();
+    screen.run_steps(4);
+    screen.get_by_role_and_label(Role::CheckBox, RUN_JS).click();
+    screen.run_steps(4);
+}
+
+fn open_offered_to(screen: &mut Harness<'static, Screen>) {
+    screen.get_by_label("Offered to").scroll_to_me();
+    screen.run_steps(4);
+    screen.get_by_label("Offered to").click();
+    screen.run_steps(4);
+}
+
+fn ticked(screen: &Harness<'static, Screen>, name: &str) -> bool {
+    screen
+        .get_by_role_and_label(Role::CheckBox, name)
+        .accesskit_node()
+        .toggled()
+        == Some(egui::accesskit::Toggled::True)
+}
+
+fn disabled(screen: &Harness<'static, Screen>, name: &str) -> bool {
+    screen
+        .get_by_role_and_label(Role::CheckBox, name)
+        .accesskit_node()
+        .is_disabled()
+}
+
+fn saved_feature_save(
+    screen: &mut Harness<'static, Screen>,
+) -> workbench_protocol::namespaces::settings::SaveFeatureSettings {
+    screen.get_by_label("Save").click();
+    let sent = asked(screen);
+    assert_eq!(sent.len(), 1, "one Save, one command");
+    let SettingsCommand::SaveFeatureSettings(save) = settings_command(&sent[0]).clone() else {
+        panic!("a feature save was expected");
+    };
+    save
+}
+
+// Given: the Features modal on a core that runs run_js, saved off with the default scopes
+// When: it opens
+// Then: the card sits between Agent web tools and Agent browser, "Offered to" is closed and
+//       summarises the scopes, and the list is not drawn
+#[test]
+fn the_run_js_card_sits_after_web_tools_and_starts_closed_with_a_summary() {
+    let screen = features_loaded();
+    let y = |label: &str| {
+        screen
+            .get_by_role_and_label(Role::CheckBox, label)
+            .rect()
+            .min
+            .y
+    };
+    assert!(y("Agent web tools") < y(RUN_JS) && y(RUN_JS) < y("Agent browser"));
+    screen.get_by_label("About run_js (experimental)");
+    screen.get_by_label("Offered to");
+    screen.get_by_label("Worker: wide, focused");
+    assert!(
+        screen
+            .query_by_role_and_label(Role::CheckBox, "Worker: wide")
+            .is_none()
+    );
+}
+
+// Given: run_js saved off
+// When: it is switched on, "Reviewer: plan-review" is ticked in the opened list and Save is pressed
+// Then: one command quotes revision a, names run_js only, and sends the switch and the saved
+//       scopes with the new one after them
+#[test]
+fn saving_run_js_sends_the_switch_and_the_saved_scopes_with_the_new_tick() {
+    let mut screen = features_loaded();
+    switch_run_js(&mut screen);
+    open_offered_to(&mut screen);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Reviewer: plan-review")
+        .click();
+    screen.run_steps(4);
+
+    let save = saved_feature_save(&mut screen);
+
+    assert_eq!(save.expected_revision, revision('a'));
+    assert_eq!(
+        save.changes.run_js,
+        Some(workbench_protocol::namespaces::settings::RunJsPatch {
+            enabled: Some(true),
+            scopes: Some(vec![
+                "worker:wide".into(),
+                "worker:focused".into(),
+                "reviewer:plan-review".into()
+            ]),
+        })
+    );
+    assert!(save.changes.pull_requests.is_none() && save.changes.agent_web_tools.is_none());
+    assert!(save.changes.browser.is_none() && save.changes.web_access.is_none());
+}
+
+// Given: run_js on with Worker's wide and focused saved
+// When: a whole role is ticked, then every listed tick is removed, and the list is closed again
+// Then: a ticked role covers its categories (shown on, not editable), an empty list warns even
+//       while closed, and the switch being off leaves the list read only
+#[test]
+fn a_whole_role_covers_its_categories_and_an_empty_list_warns() {
+    let mut screen = features_with(|view| {
+        view.saved.run_js.enabled = true;
+        view.running.run_js.enabled = true;
+    });
+    open_offered_to(&mut screen);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker")
+        .click();
+    screen.run_steps(4);
+    assert!(ticked(&screen, "Worker: quick") && disabled(&screen, "Worker: quick"));
+
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker")
+        .click();
+    screen.run_steps(4);
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker: wide")
+        .click();
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker: focused")
+        .click();
+    screen.run_steps(4);
+    screen.get_by_label_contains("No role is selected in this list.");
+    screen.get_by_label("Offered to").click();
+    screen.run_steps(4);
+    screen.get_by_label_contains("No role is selected in this list.");
+    screen.get_by_label("None");
+}
+
+// Given: run_js on with only a scope the screen does not list
+// When: the modal opens
+// Then: the list reads as nothing selected (the warning shows, the summary counts the entry in
+//       the Config file), and with the switch off the categories cannot be edited
+#[test]
+fn only_unlisted_scopes_warn_and_a_switched_off_list_is_read_only() {
+    let screen = features_with(|view| {
+        for values in [&mut view.saved, &mut view.running] {
+            values.run_js = run_js_saved(true, &["worker:conversation"]);
+        }
+    });
+    screen.get_by_label_contains("No role is selected in this list.");
+    screen.get_by_label("+1 in Config file");
+
+    let mut screen = features_loaded();
+    open_offered_to(&mut screen);
+    assert!(disabled(&screen, "Worker: wide"));
+    assert!(ticked(&screen, "Worker: wide"));
+}
+
+// Given: a core that never runs run_js (Windows) and the switch saved on in the file
+// When: the modal opens, the list is opened, and Open Config file is pressed
+// Then: the card says only "Not available on Windows" (badge, reason, hover and ⓘ), the switch is
+//       off and disabled, the note and the way to the Config file show, the saved scopes read as
+//       disabled ticks, nothing can be saved, and the way leads to the Config file
+#[test]
+fn run_js_on_windows_is_read_only_and_says_only_that_it_is_not_available() {
+    let mut screen = features_with(|view| {
+        view.run_js = run_js_options(false);
+        for values in [&mut view.saved, &mut view.running] {
+            values.run_js = run_js_saved(true, &["worker:wide", "worker:focused"]);
+        }
+    });
+    screen.get_by_label_contains("Unavailable on Windows");
+    screen.get_by_label("Not available on Windows");
+    assert_eq!(
+        screen
+            .get_by_label("About run_js (experimental)")
+            .accesskit_node()
+            .description(),
+        Some("Not available on Windows".to_owned())
+    );
+    let switch = screen.get_by_role_and_label(Role::CheckBox, RUN_JS);
+    assert_eq!(
+        switch.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    assert!(switch.accesskit_node().is_disabled());
+    screen.get_by_label("On in Config file, but ignored on Windows.");
+    screen.get_by_label("Worker: wide, focused");
+    assert!(screen.get_by_label("Save").accesskit_node().is_disabled());
+
+    open_offered_to(&mut screen);
+    assert!(ticked(&screen, "Worker: wide") && disabled(&screen, "Worker: wide"));
+    assert!(!ticked(&screen, "Worker: quick") && disabled(&screen, "Worker: quick"));
+    assert!(
+        screen
+            .query_by_label_contains("No role is selected")
+            .is_none()
+    );
+
+    screen.get_by_label("Open Config file").click();
+    screen.run_steps(4);
+    assert!(matches!(
+        screen.state().frame.settings.as_slice(),
+        [SettingsIntent::ConfigFile]
+    ));
+}
+
+// Given: a core that never runs run_js and the switch saved off
+// When: the modal opens
+// Then: there is no note about the Config file
+#[test]
+fn run_js_on_windows_has_no_note_when_the_file_has_it_off() {
+    let screen = features_with(|view| view.run_js = run_js_options(false));
+    screen.get_by_label("Not available on Windows");
+    assert!(
+        screen
+            .query_by_label_contains("ignored on Windows")
+            .is_none()
+    );
+}
+
+// Given: more scopes in the file than a view carries
+// When: the modal opens, the list is opened, and the switch is saved
+// Then: the count and the way to the Config file stand in for the list, and the save names the
+//       switch only
+#[test]
+fn run_js_scopes_over_the_wire_bound_are_counted_and_never_sent() {
+    let mut screen = features_with(|view| {
+        for values in [&mut view.saved, &mut view.running] {
+            values.run_js.scopes = None;
+            values.run_js.scopes_count = 1025;
+        }
+    });
+    screen.get_by_label("1025 scopes in Config file");
+    open_offered_to(&mut screen);
+    screen.get_by_label("1025 scopes in Config file");
+    screen.get_by_label("Open Config file").click();
+    screen.run_steps(4);
+    assert!(matches!(
+        screen.state().frame.settings.as_slice(),
+        [SettingsIntent::ConfigFile]
+    ));
+
+    let mut screen = features_with(|view| {
+        for values in [&mut view.saved, &mut view.running] {
+            values.run_js.scopes = None;
+            values.run_js.scopes_count = 1025;
+        }
+    });
+    switch_run_js(&mut screen);
+    let save = saved_feature_save(&mut screen);
+    assert_eq!(
+        save.changes.run_js,
+        Some(workbench_protocol::namespaces::settings::RunJsPatch {
+            enabled: Some(true),
+            scopes: None
+        })
+    );
+}
+
+fn full_run_js_view(view: &mut workbench_protocol::namespaces::settings::FeatureSettingsView) {
+    let mut scopes = vec!["worker:conversation"; 1023];
+    scopes.push("worker:wide");
+    for values in [&mut view.saved, &mut view.running] {
+        values.run_js = run_js_saved(true, &scopes);
+    }
+}
+
+// Given: 1,024 saved scopes (1,023 the screen does not list and Worker's wide), the most a view
+//        may carry
+// When: the list is opened, a tick is removed and another is added, and Save is pressed
+// Then: while full, an addition is disabled (with the reason) but the removal, the switch and
+//       the other sections are not; after the removal the addition is allowed and the save
+//       keeps every unlisted entry, stays within the bound, and passes the wire check
+#[test]
+fn a_full_list_stops_additions_only_and_a_removal_makes_room() {
+    let mut screen = features_with(full_run_js_view);
+    open_offered_to(&mut screen);
+    assert!(disabled(&screen, "Worker: focused") && disabled(&screen, "Reviewer"));
+    assert!(!disabled(&screen, "Worker: wide"));
+    assert!(
+        !screen
+            .get_by_role_and_label(Role::CheckBox, RUN_JS)
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !screen
+            .get_by_role_and_label(Role::CheckBox, "Agent web tools")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker: focused")
+        .hover();
+    screen.run_steps(6);
+    screen.get_by_label("Too many scopes in Config file. Uncheck one first.");
+
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker: wide")
+        .click();
+    screen.run_steps(4);
+    assert!(!disabled(&screen, "Worker: focused"));
+    screen
+        .get_by_role_and_label(Role::CheckBox, "Worker: focused")
+        .click();
+    screen.run_steps(4);
+
+    let save = saved_feature_save(&mut screen);
+    let scopes = save.changes.run_js.clone().unwrap().scopes.unwrap();
+    assert_eq!(scopes.len(), 1024);
+    assert_eq!(
+        scopes
+            .iter()
+            .filter(|s| *s == "worker:conversation")
+            .count(),
+        1023
+    );
+    assert_eq!(scopes.last().map(String::as_str), Some("worker:focused"));
+    assert!(save.changes.validate().is_ok());
+}
+
+// Given: the same full list
+// When: only the switch is changed and saved
+// Then: no scopes are sent, so the list the file holds is not rewritten
+#[test]
+fn a_switch_alone_on_a_full_list_sends_no_scopes() {
+    let mut screen = features_with(full_run_js_view);
+    switch_run_js(&mut screen);
+    let save = saved_feature_save(&mut screen);
+    assert_eq!(
+        save.changes.run_js,
+        Some(workbench_protocol::namespaces::settings::RunJsPatch {
+            enabled: Some(false),
+            scopes: None
+        })
+    );
 }
 
 // Given: unsaved edits in Features and the Open Config file of the Web access card pressed

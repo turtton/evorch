@@ -54,6 +54,7 @@ mod reminder_recurrence_schema;
 mod reminder_tools_schema;
 mod reminder_worker_grant;
 mod review_of_schema;
+mod run_js_settings;
 mod shell_poll_schema;
 mod team_removal;
 mod video;

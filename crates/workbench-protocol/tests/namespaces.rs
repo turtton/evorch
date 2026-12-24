@@ -560,6 +560,9 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 67 added `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
 // `ProviderInput::OpenaiCompatible::supports_fast`, which a version 66 peer cannot decode, so a version 67
 // client refuses a version 66 core at the handshake.
+// Version 68 added the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
+// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which a version 67 peer cannot encode or decode, so a
+// version 68 client refuses a version 67 core at the handshake.
 // Version 70 added `LaneReportView::artifact_refs` and `QuestionGroupContextView::unreadable_reports`, which a version 65
 // peer cannot decode, so a version 70 client refuses a version 65 core at the handshake.
 #[test]
@@ -633,6 +636,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(64),
         ProtocolVersion(65),
         ProtocolVersion(66),
+        ProtocolVersion(67),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
@@ -903,4 +907,33 @@ fn a_lane_page_without_a_warning_has_the_bytes_of_a_page_and_a_warning_is_bounde
         serde_json::from_value(with_warning(MAX_UNREADABLE_LANES + 1, json!({}))).unwrap();
     assert!(too_many.validate().is_err());
     assert!(serde_json::from_value::<LanePage>(with_warning(1, json!({"rows": 1}))).is_err());
+}
+
+#[test]
+fn a_features_view_carries_saved_run_js_scopes_within_the_bounds_and_only_counts_the_running_ones()
+{
+    use workbench_protocol::namespaces::settings::{
+        MAX_RUN_JS_SCOPES, RunJsFeature, SettingsReply,
+    };
+    let reply = |saved: RunJsFeature, running: RunJsFeature| {
+        let mut view = common::areas::settings::feature_settings();
+        view.saved.run_js = saved;
+        view.running.run_js = running;
+        SettingsReply::FeatureSettings(Box::new(view)).validate(&WireLimits::default())
+    };
+    let feature = |scopes: Option<usize>, count: u32| RunJsFeature {
+        enabled: true,
+        scopes: scopes.map(|n| vec!["worker:wide".to_owned(); n]),
+        scopes_count: count,
+    };
+    assert!(reply(feature(Some(2), 2), feature(None, 2)).is_ok());
+    assert!(reply(feature(None, 1025), feature(None, 1025)).is_ok());
+    assert!(
+        reply(
+            feature(Some(MAX_RUN_JS_SCOPES + 1), 1025),
+            feature(None, 1025)
+        )
+        .is_err()
+    );
+    assert!(reply(feature(None, 2), feature(Some(2), 2)).is_err());
 }
