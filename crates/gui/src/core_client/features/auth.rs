@@ -797,6 +797,12 @@ impl AuthFeature {
                 if let Some(note) = summary.note {
                     ui.add(egui::Label::new(muted(note)).wrap());
                 }
+                if slot.as_ref().is_some_and(|slot| slot.sdk.is_some()) {
+                    crate::core_client::features::settings::sandbox_level_note(
+                        ui,
+                        ctx.cache().tool_sandbox,
+                    );
+                }
                 outcome = self.account_actions(ui, ctx, account, slot.as_ref(), login, &shared);
                 if let Some(name) = account.profile {
                     self.login_panel(ui, ctx, LoginTarget::Profile(name));
@@ -1346,7 +1352,7 @@ fn sdk_summary(slot: &CredentialSlot, sdk: SdkSlotView) -> Summary {
             SdkProblem::UnsupportedPlatform => line(
                 Tone::Error,
                 "Claude sign-in is not available on this system",
-                Some("It needs Linux x86_64."),
+                Some("It needs Linux x86_64 or macOS on Apple silicon."),
             ),
             SdkProblem::BindingLost => line(
                 Tone::Error,

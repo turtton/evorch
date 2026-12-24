@@ -138,7 +138,7 @@ impl LoginFailure {
                 "Claude sign-in is not available in this build. Use the Nix build of evorch."
             }
             Self::ClaudeUnsupportedSystem => {
-                "Claude sign-in is not available on this system. It needs Linux x86_64."
+                "Claude sign-in is not available on this system. It needs Linux x86_64 or macOS on Apple silicon."
             }
         }
     }

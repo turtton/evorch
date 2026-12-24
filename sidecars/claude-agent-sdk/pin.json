@@ -16,7 +16,7 @@
     },
     "aarch64-darwin": {
       "package": "@anthropic-ai/claude-agent-sdk-darwin-arm64",
-      "status": "candidate",
+      "status": "verified",
       "cliSha256": "6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853"
     }
   }

@@ -563,6 +563,56 @@ use providers::provider::claude_agent_sdk::measure::{
 use serde_json::Value;
 
 /// A harness over the rig's product client, with a private sheet directory of its own.
+/// The shape of the Messages requests a failed rehearsal sent, for its failure message: per
+/// request the tool names, the size of the system part and of each message (synthetic content
+/// only; this rig has no real account).
+fn wire_shapes(requests: &[mock::Recorded]) -> String {
+    requests
+        .iter()
+        .map(|request| {
+            let size = |value: &Value| value.to_string().len();
+            let messages: Vec<usize> = request.body["messages"]
+                .as_array()
+                .map(|messages| messages.iter().map(size).collect())
+                .unwrap_or_default();
+            let heads: Vec<String> = request.body["messages"][0]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .map(|block| {
+                            let text = block["text"].as_str().unwrap_or_default();
+                            format!(
+                                "{}:{}",
+                                text.len(),
+                                text.chars().take(80).collect::<String>().replace('\n', "|")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "[tools {:?} system {} messages {:?} first {:?} rest {}]",
+                request.tools,
+                size(&request.body["system"]),
+                messages,
+                heads,
+                request
+                    .body
+                    .as_object()
+                    .map(|body| body
+                        .iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "system" | "messages" | "tools"))
+                        .map(|(key, value)| format!("{key}:{}", size(value)))
+                        .collect::<Vec<_>>()
+                        .join(","))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
     rehearse_with(rig, Default::default()).await
 }
@@ -597,6 +647,15 @@ async fn rehearse_with(
     )
     .run()
     .await;
+    if matches!(
+        report.ending,
+        Ending::Stopped(StopReason::Unjudgeable | StopReason::UnjudgeableTwice)
+    ) {
+        eprintln!(
+            "unjudgeable rehearsal; requests: {}",
+            wire_shapes(&rig.mock.requests())
+        );
+    }
     (report, sheets)
 }
 
@@ -1645,7 +1704,12 @@ async fn a_retirement_that_cannot_confirm_is_reported_though_the_session_table_i
     retire_with_proc_source_for_tests(Some(("stage2-1-B".into(), std::sync::Arc::new(Blind))));
     let (report, sheets) = rehearse(&rig).await;
     retire_with_proc_source_for_tests(None);
-    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(
+        report.ending,
+        Ending::Completed,
+        "{report:?}\nfirst requests: {}",
+        wire_shapes(&rig.mock.requests())
+    );
     assert_eq!(live_sessions(), 0, "the table is empty");
     assert!(!report.reclaimed, "an empty table is not a confirmation");
     let sheet =

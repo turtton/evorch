@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! 1B-b2 S2-F2: a summary boundary whose new session holds the run and was not sent its first
 //! request (B), met by a request for another target. The SDK client runs against the pinned
 //! (MCP-observing) bundle in the product sandbox and the offline loopback mock; nothing leaves
