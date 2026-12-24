@@ -191,7 +191,6 @@ struct LaneModel {
     step: Mutex<usize>,
     script: LaneScript,
     database: std::path::PathBuf,
-    brief_json: String,
     seen: Mutex<Vec<Value>>,
 }
 #[async_trait::async_trait]
@@ -223,16 +222,15 @@ impl runtime::AgentModel for LaneModel {
         if n == 14 {
             return Ok(text_response("done", FinishReason::Stop));
         }
-        if matches!(
-            self.script,
-            LaneScript::StorageFailures | LaneScript::StorageThenSuccess
-        ) {
+        let fail_storage = |step: usize| {
+            matches!(self.script, LaneScript::StorageFailures)
+                || (matches!(self.script, LaneScript::StorageThenSuccess) && step < 5)
+        };
+        if n.checked_sub(1).is_some_and(fail_storage) {
+            // Restore the schema before writing the next report.
             rusqlite::Connection::open(&self.database)
                 .unwrap()
-                .execute(
-                    "UPDATE lanes SET brief_json=?1 WHERE lane_id='observed-lane-0'",
-                    [&self.brief_json],
-                )
+                .execute_batch("ALTER TABLE lanes RENAME COLUMN hidden_brief TO brief_json")
                 .unwrap();
         }
         if !matches!(self.script, LaneScript::Pages) {
@@ -276,17 +274,11 @@ impl runtime::AgentModel for LaneModel {
                 )
                 .unwrap();
         }
-        if matches!(self.script, LaneScript::StorageFailures)
-            || (matches!(self.script, LaneScript::StorageThenSuccess) && n < 5)
-        {
-            // Inject a row-decoding failure, not a fake progress flag. The next
-            // request repairs the same row before deciding whether to fail again.
+        if fail_storage(n) {
+            // Fail SQL preparation: a row decode error now yields a successful partial page.
             rusqlite::Connection::open(&self.database)
                 .unwrap()
-                .execute(
-                    "UPDATE lanes SET brief_json='{invalid' WHERE lane_id='observed-lane-0'",
-                    [],
-                )
+                .execute_batch("ALTER TABLE lanes RENAME COLUMN brief_json TO hidden_brief")
                 .unwrap();
         }
         let input = match self.script {
@@ -338,8 +330,6 @@ async fn lane_script(script: LaneScript) -> (AgentRunPhase, usize, Vec<Value>) {
         step: Mutex::new(0),
         script,
         database: config.db_path.clone(),
-        brief_json: serde_json::to_string(&handle.lane("observed-lane-0").unwrap().unwrap().brief)
-            .unwrap(),
         seen: Mutex::new(vec![]),
     });
     let bus = Arc::new(EventBus::new(1024));

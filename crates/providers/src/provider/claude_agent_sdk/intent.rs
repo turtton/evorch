@@ -399,6 +399,23 @@ fn look(source: &dyn ProcSource, proc: Proc) -> Seen {
     }
 }
 
+/// Judges the launcher's process group from `group` (the kernel in production). Only macOS
+/// calls it; the tests run it everywhere.
+#[cfg(any(target_os = "macos", test))]
+fn confirm_group_gone(group: &dyn sandbox::group::Source, root: Proc) -> Result<(), IntentRefusal> {
+    match sandbox::group::judge(
+        group,
+        sandbox::group::GroupRecord {
+            leader: root.pid,
+            leader_start: root.start,
+        },
+    ) {
+        sandbox::group::Recorded::Gone => Ok(()),
+        sandbox::group::Recorded::LeaderRunning => Err(IntentRefusal::TreeStillRunning(vec![root])),
+        sandbox::group::Recorded::Unconfirmed(why) => Err(IntentRefusal::TreeUnobservable(why)),
+    }
+}
+
 /// Whether every process the record names has ended, from `/proc` alone. A table that cannot be
 /// listed, or that does not list this very process, proves nothing and is never read as
 /// "everything is gone".
@@ -414,18 +431,7 @@ fn confirm_gone(source: &dyn ProcSource, tree: &TreeRecord) -> Result<(), Intent
     // namespaces; the root is the launcher, which leads the launch's process group and exits
     // only once nothing else is in it (ADR 0053 D4), so its group is judged instead.
     #[cfg(target_os = "macos")]
-    match sandbox::group::judge_now(sandbox::group::GroupRecord {
-        leader: root.pid,
-        leader_start: root.start,
-    }) {
-        sandbox::group::Recorded::Gone => {}
-        sandbox::group::Recorded::LeaderRunning => {
-            return Err(IntentRefusal::TreeStillRunning(vec![root]));
-        }
-        sandbox::group::Recorded::Unconfirmed(why) => {
-            return Err(IntentRefusal::TreeUnobservable(why));
-        }
-    }
+    confirm_group_gone(source.group_source(), root)?;
     #[cfg(not(target_os = "macos"))]
     if tree.init.is_none() {
         let _ = root;

@@ -8,6 +8,9 @@ configuration and at run time.
 Amended by [ADR 0046](0046-development-roles-and-review-rounds.md): for the final review, the Reviewer's model
 candidates come from the opposing candidate list in the binding of the Worker under review, not from the Reviewer itself.
 
+Amended on 2026-12-23: the cache contract for a role-chain switch to another provider or model was relaxed (see
+"Amendment (2026-12-23): a switch to another model may rebuild the provider request").
+
 ## Context
 
 Routes were lists of candidates (profile, model, reasoning effort), and each role pointed to one route. In practice a
@@ -88,7 +91,8 @@ blob silently lost its context when moved to another provider.
   context and the snapshot.
 - If the history after the switch exceeds the new context window times the threshold, normal compaction runs before sending.
 - A switch loses the cache anyway, so compaction at that point adds no extra loss. The cache contract treats a switch as an
-  explicit boundary.
+  explicit boundary. (Amended 2026-12-23: a switch that keeps the provider and resolved model may keep the cache; see the
+  amendment below.)
 
 ### Thread model selection takes effect at the next user input
 
@@ -98,7 +102,8 @@ blob silently lost its context when moved to another provider.
 - If the editing interface and the replay of opaque checkpoints are compatible, only the replay reset and a required context fit
   run, and summarising the history again is not required. Incompatible edits follow the existing re-summary conditions.
 - This boundary never changes sent history, ToolResults, system, tool schemas, or the cache affinity key beyond the model switch
-  itself. Later normal requests keep the new prefix.
+  itself. Later normal requests keep the new prefix. (Amended 2026-12-23: this now holds only when the applied selection keeps
+  the provider and resolved model; a selection of another provider or model follows the amendment below.)
 - Saving the selection alone, internal wakeups, Continue, goal submission, and configuration reload are not triggers. Fallback and
   direct preference changes keep their existing rules.
 - A restart before the first send keeps the applied selection and the minimal transition evidence in the snapshot. Old provider
@@ -160,3 +165,25 @@ blob silently lost its context when moved to another provider.
 - Reasoning effort is set per role, so the same model can run at different effort for different roles.
 - Migration is per file, so the user must check it when route and agent settings are in separate layers.
 - The fallback lap and the Retry-After wait lengthen the time before an all-failed error is returned.
+
+## Amendment (2026-12-23): a switch to another model may rebuild the provider request
+
+The user approved a relaxation of the "Role-chain model switch" rule of the AGENTS.md cache gate. It covers fallback and the
+switch that applies a user's new thread model selection.
+
+- A switch is a boundary where the provider cache is not expected to survive. For the first request to the new member, the
+  runtime may rebuild the provider-facing request as that member needs: System sections, the tool catalog (tools the member
+  cannot handle may be omitted), and the projection of history (re-summary/compaction, dropping reasoning or other blocks the
+  member cannot use, rendering tool calls/results as text).
+- It still keeps the canonical host record, every completed tool outcome (a prior call is never redispatched, and a request of
+  unknown outcome is never automatically resent), permissions, and the logical run affinity. Later turns preserve the new prefix.
+- Exception: when the new member has the same provider and resolved model as the previous one (only profile, account, reasoning
+  effort or generation settings differ), the cache may survive, so the earlier stricter rule still applies to that switch. Any
+  required re-summary/compaction is the boundary's single history replacement; only the model-dependent System sections fixed at
+  run start (family baseline and model-specific preset) may be re-selected at the first request to the new member; all other
+  System content, tools (schemas/order/descriptions), sent history, ToolResults and the cache affinity key stay unchanged,
+  except that tools the new member cannot handle may be omitted and any results of those tools included in the history must
+  be sent as text. Already-sent reasoning may also be dropped from the replay at that switch (encrypted reasoning cannot be
+  replayed to another profile, account or endpoint).
+- The rule permits a rebuild; it does not require one. Runtime behaviour does not change with this amendment. The Claude Agent SDK
+  host-summary boundaries of [ADR 0048](0048-claude-subscription-agent-sdk.md) are separate and unchanged.

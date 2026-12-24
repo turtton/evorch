@@ -59,7 +59,10 @@ use workbench_protocol::{
         ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery, LanesReply,
         LanesResult,
         execution::{RunDetailsQuery, RunScope},
-        lanes::{LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries},
+        lanes::{
+            LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries,
+            UnreadableLanes,
+        },
     },
     queries::{PageRequest, Query, QueryReply},
     views::Page,
@@ -377,6 +380,10 @@ pub struct LanesFeature {
     detached_window: ListWindow,
     list_failure: Option<String>,
     detached_failure: Option<String>,
+    /// The lanes the core named as unreadable in its last reply of each list (#2002): absent
+    /// when every lane read, so a later clean reply removes the line.
+    list_unreadable: Option<UnreadableLanes>,
+    detached_unreadable: Option<UnreadableLanes>,
     /// Every lane the core listed or announced, by its thread.
     directory: BTreeMap<ThreadId, LaneSummary>,
     /// Lane threads a lookup did not find under their lead.
@@ -493,6 +500,8 @@ impl LanesFeature {
         self.detached_window.reset();
         self.list_failure = None;
         self.detached_failure = None;
+        self.list_unreadable = None;
+        self.detached_unreadable = None;
         self.more_requested = false;
         self.detached_more_requested = false;
         self.reattach = None;
@@ -1642,6 +1651,7 @@ impl LanesFeature {
                     self.lanes = page.items;
                 }
                 self.next_cursor = page.next_cursor;
+                self.list_unreadable = page.unreadable_lanes;
             }
             (
                 Pending::Detached { thread, append },
@@ -1663,6 +1673,7 @@ impl LanesFeature {
                     self.detached_pages = 1;
                 }
                 self.detached_next = page.next_cursor;
+                self.detached_unreadable = page.unreadable_lanes;
                 // Pages the user had loaded before a refresh are read again, one at a time.
                 if self.detached_pages < self.detached_target_pages && self.detached_next.is_some()
                 {
@@ -1747,6 +1758,8 @@ impl Feature for LanesFeature {
         self.detached_window.reset();
         self.list_failure = None;
         self.detached_failure = None;
+        self.list_unreadable = None;
+        self.detached_unreadable = None;
         self.more_requested = false;
         self.detached_more_requested = false;
         self.list_stale = self.thread.is_some();
@@ -1896,6 +1909,16 @@ impl Feature for LanesFeature {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        for (warning, what) in [
+            (&self.list_unreadable, "lanes"),
+            (&self.detached_unreadable, "detached lanes"),
+        ] {
+            if let Some(warning) = warning {
+                ui.label(
+                    egui::RichText::new(unreadable_line(what, warning)).color(palette().WARNING_FG),
+                );
+            }
+        }
         // A failed first read says why in the status above; the list has no end to hold the
         // button that reads it again, so it is here, and no empty-list claim is made.
         if self.lanes.is_empty() {
@@ -1904,7 +1927,7 @@ impl Feature for LanesFeature {
                     self.list_failure = None;
                     self.list_stale = true;
                 }
-            } else {
+            } else if self.list_unreadable.is_none() {
                 ui.label(muted("This thread manages no lanes."));
             }
         }
@@ -1997,6 +2020,24 @@ impl Feature for LanesFeature {
         }
         self.draw_close(ui, ctx);
         self.draw_move_dialog(ui, ctx);
+    }
+}
+
+/// The warning line of a list that left lanes out: the lanes the core named and how many more
+/// it only counted.
+fn unreadable_line(what: &str, warning: &UnreadableLanes) -> String {
+    let names = warning
+        .lane_ids
+        .iter()
+        .map(LaneId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match (names.is_empty(), warning.omitted) {
+        (false, 0) => format!("Some {what} could not be read and are not listed: {names}."),
+        (false, more) => {
+            format!("Some {what} could not be read and are not listed: {names} (and {more} more).")
+        }
+        (true, count) => format!("Some {what} could not be read and are not listed ({count})."),
     }
 }
 

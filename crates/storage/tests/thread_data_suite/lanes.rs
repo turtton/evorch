@@ -2132,6 +2132,8 @@ fn management_projection_is_pending_from_a_detach_until_a_saved_repair_acks_it()
     assert!(!f.database().management_projection_pending().unwrap());
 }
 
+mod unreadable_rows;
+
 fn path_ref(path: &str) -> LaneArtifactRef {
     LaneArtifactRef::Path { path: path.into() }
 }

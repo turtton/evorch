@@ -2,8 +2,8 @@
 //! compiled like the run_js worker's rather than from a shell mount plan.
 //!
 //! What the child gets, all by real path: read and map-execute of the runtime closure, read of
-//! the few files the launch names (a CA file), read-write of its own directories (work, HOME,
-//! TMPDIR, transcripts), read-write of the credential store's contents but not of the store
+//! the few paths the launch names (a CA file, and the shared working directory, listed but not
+//! written), read-write of its own directories (HOME, TMPDIR, transcripts), read-write of the credential store's contents but not of the store
 //! itself (so it cannot be renamed or replaced), the metadata of every ancestor as a literal,
 //! execute of exactly the allowlisted executables, and outbound connections to the one loopback
 //! port of the host's relay. A sign-in launch may also bind and accept on loopback, for the
@@ -24,7 +24,8 @@ pub struct AgentSdkBoundary {
     pub executables: Vec<PathBuf>,
     /// The runtime closure (`ro_paths` of `bundle.json`).
     pub runtime: Vec<PathBuf>,
-    /// Single files the child may read (a CA file).
+    /// Files and directories the child may read by their own path, but not write: a CA file, and
+    /// the shared working directory of every launch (ADR 0053 D3), whose entries it cannot reach.
     pub read_files: Vec<PathBuf>,
     /// The launch's own read-write directories.
     pub writable: Vec<PathBuf>,
@@ -145,8 +146,11 @@ mod tests {
                 PathBuf::from("/nix/store/b-bundle/standin/security"),
             ],
             runtime: vec![PathBuf::from("/nix/store/b-bundle")],
-            read_files: vec![PathBuf::from("/private/var/ca/trusted.pem")],
-            writable: vec![PathBuf::from("/Users/u/run/work")],
+            read_files: vec![
+                PathBuf::from("/private/var/ca/trusted.pem"),
+                PathBuf::from("/private/tmp/cw/work"),
+            ],
+            writable: vec![PathBuf::from("/Users/u/run/home")],
             store: Some(PathBuf::from("/Users/u/profile/store")),
             proxy_port: 40123,
             loopback_listener: false,
@@ -164,17 +168,19 @@ mod tests {
 
     // Given: the boundary of an inference launch
     // When: it is compiled
-    // Then: the profile denies by default, executes only the allowlist, writes only the launch's
-    //       directories and the store's contents (never the store itself), connects only to the
+    // Then: the profile denies by default, executes only the allowlist, reads the shared working
+    //       directory without writing it, writes only the launch's own directories and the store's
+    //       contents (never the store itself), connects only to the
     //       relay's loopback port, names no Unix socket or Mach service, and holds no path text
     #[test]
     fn an_inference_launch_reaches_only_its_boundary() {
         let profile = SeatbeltProfile::compile_agent_sdk(&boundary()).unwrap();
         let source = profile.source();
-        let (node, store, work) = (
+        let (node, store, home, work) = (
             param(&profile, "/nix/store/b-bundle/bin/node"),
             param(&profile, "/Users/u/profile/store"),
-            param(&profile, "/Users/u/run/work"),
+            param(&profile, "/Users/u/run/home"),
+            param(&profile, "/private/tmp/cw/work"),
         );
 
         assert!(source.starts_with("(version 1)\n(deny default)\n"));
@@ -183,8 +189,15 @@ mod tests {
         )));
         assert_eq!(source.matches("(allow process-exec ").count(), 2);
         assert!(source.contains(&format!(
-            "(allow file-read* file-write* (subpath (param \"{work}\")))"
+            "(allow file-read* file-write* (subpath (param \"{home}\")))"
         )));
+        assert!(source.contains(&format!("(allow file-read* (literal (param \"{work}\")))")));
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.contains("file-write") && line.contains(&format!("\"{work}\""))),
+            "the working directory is never writable"
+        );
         let allow_store = source
             .find(&format!(
                 "(allow file-read* file-write* (subpath (param \"{store}\")))"
@@ -228,7 +241,7 @@ mod tests {
     fn an_incomplete_boundary_is_refused() {
         for broken in [
             AgentSdkBoundary {
-                writable: vec![PathBuf::from("run/work")],
+                writable: vec![PathBuf::from("run/home")],
                 ..boundary()
             },
             AgentSdkBoundary {

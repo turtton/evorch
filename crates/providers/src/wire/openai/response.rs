@@ -37,12 +37,22 @@ pub fn from_wire_response(wire: &WireChatResponse) -> Result<ChatResponse, Provi
         .usage
         .as_ref()
         .ok_or_else(|| invalid("usage がありません"))?;
+    // Same block order as streaming: Reasoning → Text → ToolUse.
     let mut content = message
-        .content
-        .iter()
+        .reasoning_content
+        .as_ref()
+        .or(message.reasoning.as_ref())
         .filter(|text| !text.is_empty())
-        .map(|text| ContentBlock::Text { text: text.clone() })
+        .map(|text| ContentBlock::Reasoning { text: text.clone() })
+        .into_iter()
         .collect::<Vec<_>>();
+    content.extend(
+        message
+            .content
+            .iter()
+            .filter(|text| !text.is_empty())
+            .map(|text| ContentBlock::Text { text: text.clone() }),
+    );
     content.extend(
         message
             .tool_calls

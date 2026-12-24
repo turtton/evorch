@@ -17,6 +17,13 @@ fn sidebar(id: &str, archived: bool) -> SidebarThread {
         pin_revision: Some(0),
     }
 }
+/// The tests below size their families against a 64-member closure limit, not the default.
+fn limited() -> OnlineBudget {
+    OnlineBudget {
+        members: 64,
+        ..OnlineBudget::default()
+    }
+}
 fn sql(db: &Database, statements: &str) {
     db.conn.execute_batch(statements).unwrap();
 }
@@ -93,7 +100,7 @@ fn a_family_whose_lead_is_in_use_is_held_by_the_lead_whatever_its_size() {
     for extra in [100, 1_000] {
         let (db, mut req) = lane_family(extra);
         set_x(&mut req, |x| *x = sidebar("x", false));
-        let budget = OnlineBudget::default();
+        let budget = limited();
         assert_eq!(plain(&db, &req, budget), hold("ClosureMemberBudget", 1));
         assert_eq!(screened(&db, &req, budget), hold("MemberNotArchived", 0));
         assert!(db.tombstones().unwrap().is_empty());
@@ -104,7 +111,7 @@ fn a_family_whose_lead_is_in_use_is_held_by_the_lead_whatever_its_size() {
 
 #[test]
 fn the_screen_costs_the_same_for_any_family_size_and_little_beyond_the_closure() {
-    let budget = OnlineBudget::default();
+    let budget = limited();
     let measure = |extra: usize, lead_in_use: bool| {
         let (db, mut req) = lane_family(extra);
         set_x(&mut req, |x| *x = sidebar("x", !lead_in_use));
@@ -162,7 +169,7 @@ fn what_the_screen_cannot_judge_is_left_to_the_closure() {
             if name == "lead outside the sidebar" {
                 req.input.threads.retain(|t| t.thread_id != "x");
             }
-            let budget = OnlineBudget::default();
+            let budget = limited();
             let expected = plain(&db, &req, budget);
             assert_eq!(
                 screened(&db, &req, budget),
@@ -201,7 +208,7 @@ fn the_screen_climbs_the_lineage_and_stops_where_its_limits_end() {
         (db, req)
     };
     let (db, mut req) = build(100);
-    let default = OnlineBudget::default();
+    let default = limited();
     assert_eq!(plain(&db, &req, default), hold("ClosureMemberBudget", 1));
     assert_eq!(screened(&db, &req, default), hold("MemberNotArchived", 0));
     let exact = OnlineBudget {
@@ -277,7 +284,7 @@ fn an_oversized_run_id_or_no_member_allowed_is_left_to_the_closure() {
 #[test]
 fn a_due_family_is_confirmed_as_before_and_a_large_one_is_still_over_budget() {
     let (db, req) = lane_family(0);
-    let budget = OnlineBudget::default();
+    let budget = limited();
     let expected = (OnlineOutcome::Ready(req.expected.clone()), 0);
     assert_eq!(screened(&db, &req, budget), expected);
     assert_eq!(plain(&db, &req, budget), expected);

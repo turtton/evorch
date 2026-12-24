@@ -6,8 +6,12 @@
 //! as three different things; the core guesses none of them. Nothing here shows a
 //! path.
 //!
-//! The screen pages as the legacy Evaluations panel does: the groups, then one
-//! group's threads, then one thread's report, with a breadcrumb back.
+//! Where the tab is wide enough ([`layout::NARROW_BELOW`]) the groups are a column of their own
+//! and the opened group or thread is beside it. A thread's page has two tabs, its Report and its
+//! Trials; a trial opened from the cards takes a panel at the right of the page, or the whole
+//! width, and the groups shrink to a rail of dots when the room is short ([`layout::arrange`]).
+//! Narrower, the screen pages as the legacy Evaluations panel does: the groups, then one group's
+//! threads, then one thread's page, then one trial, with a link back.
 //!
 //! Apart from that screen, [`related`] reads the evaluations that name the selected thread,
 //! for the band of the Subagents tab, with a state of its own.
@@ -15,20 +19,23 @@ use std::{collections::BTreeMap, time::Duration};
 use web_time::Instant;
 
 use super::diagnostics::read::{Phase, Read, phase_label};
-use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
+use super::layout::{LIST_MAX_HEIGHT, ListWindow, following, list_area};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::core_client::cache::Cache;
 use crate::core_client::run_tabs::RunPane;
 use crate::panes::evaluation_trial_widgets::{notice_badge, notice_badge_of};
 use crate::panes::evaluation_widgets::{
-    MemberCard, MemberFilter, UNVERIFIED_HINT, crumb, group_badge, live_badge, member_badge,
-    member_card, member_is_active, problem_line, problem_word,
+    MemberFilter, MemberRow, UNVERIFIED_HINT, crumb, group_badge, live_badge, member_badge,
+    member_is_active, member_row, problem_line, problem_word,
 };
 use crate::panes::markdown_render::render_markdown;
 use crate::theme::text::{h3, h4, muted};
 use crate::theme::tokens::{SP_2, palette};
-use crate::theme::widgets::empty_state;
+use egui::{FocusDirection, Key, Modifiers};
+use layout::{Arrangement, Content, LIST_WIDTH, ListColumn, NARROW_BELOW, RAIL_WIDTH, arrange};
+use list::DetailFacts;
 use related::Related;
+use trials::Chrome;
 use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
@@ -80,6 +87,18 @@ pub struct EvaluationFeature {
     group_request: Option<GetEvaluation>,
     group: Option<EvaluationGroupDetail>,
     group_due: bool,
+    /// The first group worth showing is opened once, when the groups are first read; what the
+    /// person does ends it. Not kept anywhere.
+    auto_select: bool,
+    /// Counts the reads of the list and of the group as they are begun, so that what was read
+    /// later is told from what was read earlier whichever answer comes first. Never goes back.
+    read_order: u64,
+    list_begun: u64,
+    group_begun: u64,
+    /// The order of the read the groups on screen, and the open group's detail, came from.
+    list_order: u64,
+    detail_order: u64,
+    detail_facts: Option<DetailFacts>,
     member: Option<EvaluationMemberId>,
     report_read: Read,
     report_request: Option<GetEvaluationReport>,
@@ -94,12 +113,41 @@ pub struct EvaluationFeature {
     trials: trials::Trials,
     /// The run a notice badge was pressed for; the shell opens it.
     open_run: Option<(RunPane, Option<ProjectId>)>,
-    /// The thread's page is to bring its Report into view once: "Open the report" was pressed.
-    report_scroll: bool,
+    /// Which of the thread page's two tabs is in front. Not kept anywhere.
+    member_tab: MemberTab,
+    /// The groups, shrunk to a rail beside an opened trial, are open over the page.
+    rail_open: bool,
+    /// Whether a text field had the keyboard when the last drawing ended. Escape takes the
+    /// focus from a field before the drawing begins, so that is the only place to learn it.
+    text_focus_seen: bool,
+}
+
+/// The two tabs of a thread's page: its report, and its trials as cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MemberTab {
+    #[default]
+    Report,
+    Trials,
+}
+
+#[cfg(test)]
+impl EvaluationFeature {
+    /// A screen that opens nothing by itself, for a test that does not want the first group
+    /// opened.
+    pub(super) fn manual() -> Self {
+        Self {
+            auto_select: false,
+            ..Self::default()
+        }
+    }
 }
 
 /// How often what is on screen is read again while it runs.
 const LIVE_POLL: Duration = Duration::from_millis(2500);
+
+/// The id salt of the column an opened trial is drawn in, beside the page or over the whole
+/// width.
+const TRIAL_COLUMN: &str = "evaluation-trial-column";
 
 impl Default for EvaluationFeature {
     fn default() -> Self {
@@ -121,6 +169,13 @@ impl Default for EvaluationFeature {
             group_request: None,
             group: None,
             group_due: false,
+            auto_select: true,
+            read_order: 0,
+            list_begun: 0,
+            group_begun: 0,
+            list_order: 0,
+            detail_order: 0,
+            detail_facts: None,
             member: None,
             report_read: Read::default(),
             report_request: None,
@@ -132,7 +187,9 @@ impl Default for EvaluationFeature {
             related: Related::default(),
             trials: trials::Trials::default(),
             open_run: None,
-            report_scroll: false,
+            member_tab: MemberTab::Report,
+            rail_open: false,
+            text_focus_seen: false,
         }
     }
 }
@@ -166,10 +223,7 @@ fn progress_text(member: &EvaluationMemberSummary) -> String {
     text
 }
 
-/// The least width of a member card; the grid has as many columns as fit.
-const CARD_MIN_WIDTH: f32 = 260.0;
-
-/// A card's title: the thread's name as the client lists it, else the thread id.
+/// A row's title: the thread's name as the client lists it, else the thread id.
 fn member_display_title(member: &EvaluationMemberSummary, cache: &Cache) -> String {
     cache
         .threads
@@ -187,9 +241,13 @@ enum Go {
     GroupOnly,
     /// From a trial's summary to the Report of its thread's page.
     Report,
+    /// A tab of the thread's page was pressed.
+    Tab(MemberTab),
     /// Back from a trial's screen to its thread's page.
     MemberOnly,
     Trial(EvaluationTrialRef),
+    /// The opened trial over the whole width (true), or back in its panel (false).
+    Full(bool),
 }
 
 impl EvaluationFeature {
@@ -200,6 +258,7 @@ impl EvaluationFeature {
     }
 
     fn begin_list(&mut self, ctx: &mut FeatureContext<'_>) {
+        self.list_begun = self.next_read_order();
         self.groups.clear();
         self.window.reset();
         self.next_cursor = None;
@@ -236,7 +295,9 @@ impl EvaluationFeature {
     /// Re-reads the selected group. The open member, if any, stays: a Refresh or a
     /// reconnect on a thread's report page re-reads the report too, after this.
     fn begin_group(&mut self, ctx: &mut FeatureContext<'_>, group: EvaluationGroupId) {
+        self.group_begun = self.next_read_order();
         self.group = None;
+        self.detail_facts = None;
         let request = GetEvaluation {
             operation_id: self.group_read.begin("evaluation-group"),
             group,
@@ -315,6 +376,7 @@ impl Feature for EvaluationFeature {
         self.window.reset();
         self.next_cursor = None;
         self.group = None;
+        self.detail_facts = None;
         self.report = None;
         self.list_due = true;
         self.group_due = self.selected.is_some();
@@ -377,6 +439,7 @@ impl Feature for EvaluationFeature {
                     self.omitted = list.omitted;
                     self.scan_truncated = list.scan_truncated;
                     self.list_problem = list.problem;
+                    self.list_order = self.list_begun;
                     if append {
                         for group in list.groups.items {
                             if !self.groups.iter().any(|known| known.group == group.group) {
@@ -387,6 +450,9 @@ impl Feature for EvaluationFeature {
                         self.groups = list.groups.items;
                     }
                     self.next_cursor = list.groups.next_cursor;
+                    if !append {
+                        self.select_first_group();
+                    }
                 }
             }
             (Pending::Group { generation }, EvaluationReply::Group(outcome)) => {
@@ -394,6 +460,8 @@ impl Feature for EvaluationFeature {
                     self.group_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    self.detail_order = self.group_begun;
+                    self.detail_facts = Some(DetailFacts::of(&group));
                     self.group = Some(group);
                 }
             }
@@ -410,40 +478,27 @@ impl Feature for EvaluationFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let go = self.toolbar(ui);
-        ui.separator();
-        let go = go.or(if self.selected.is_none() {
-            self.group_list(ui)
-        } else if self.member.is_none() {
-            self.group_page(ui, ctx.cache())
-        } else {
-            self.member_page(ui)
-        });
+        let narrow = ui.available_width() < NARROW_BELOW;
+        if narrow {
+            self.rail_open = false;
+        }
+        self.keys(ui, narrow);
+        let go = match arrange(
+            ui.available_width(),
+            self.trials.open.is_some(),
+            self.trials.full,
+        ) {
+            Arrangement::Stacked => self.stacked(ui, ctx.cache()),
+            Arrangement::Split { list, content } => self.split(ui, ctx.cache(), list, content),
+        };
         if let Some(go) = go {
             self.go(go);
         }
 
         // What is due is read once the cut is replaced; the install makes it due again.
         let held = ctx.reads_held();
-        if self.live_member_shown() {
+        if self.live_member_shown() || self.live_group_shown() {
             ui.ctx().request_repaint_after(self.poll);
-        }
-        if self.live_group_shown() {
-            ui.ctx().request_repaint_after(self.poll);
-            if !held
-                && !matches!(self.group_read.phase(), Phase::Waiting | Phase::Idle)
-                && self
-                    .last_group_ask
-                    .is_none_or(|asked| asked.elapsed() >= self.poll)
-                && let Some(group) = self.selected.clone()
-            {
-                // Read again in place: the cards stay until the new answer replaces them.
-                let request = GetEvaluation {
-                    operation_id: self.group_read.begin("evaluation-group"),
-                    group,
-                };
-                self.ask_group(ctx, request);
-            }
         }
         let mut first_page = false;
         if !held && std::mem::take(&mut self.list_due) {
@@ -466,16 +521,34 @@ impl Feature for EvaluationFeature {
         {
             self.ask_list(ctx, request, Some(cursor));
         }
-        if !held
-            && std::mem::take(&mut self.group_due)
-            && let Some(group) = self.selected.clone()
-        {
-            self.begin_group(ctx, group);
-        } else if !held
-            && self.group_read.take_ask_again()
-            && let Some(request) = self.group_request.clone()
-        {
-            self.ask_group(ctx, request);
+        // The group is read for one reason in a frame, in this order: it was chosen or is read
+        // again by Refresh, the answer to the last ask is to be asked for again, or it runs and
+        // its time has come. Choosing another group drops the detail on screen at once, so the
+        // last of the three cannot also be true in that frame.
+        if !held {
+            if std::mem::take(&mut self.group_due)
+                && let Some(group) = self.selected.clone()
+            {
+                self.begin_group(ctx, group);
+            } else if self.group_read.take_ask_again()
+                && let Some(request) = self.group_request.clone()
+            {
+                self.ask_group(ctx, request);
+            } else if self.live_group_shown()
+                && !matches!(self.group_read.phase(), Phase::Waiting | Phase::Idle)
+                && self
+                    .last_group_ask
+                    .is_none_or(|asked| asked.elapsed() >= self.poll)
+                && let Some(group) = self.selected.clone()
+            {
+                // Read again in place: the rows stay until the new answer replaces them.
+                self.group_begun = self.next_read_order();
+                let request = GetEvaluation {
+                    operation_id: self.group_read.begin("evaluation-group"),
+                    group,
+                };
+                self.ask_group(ctx, request);
+            }
         }
         if !held
             && std::mem::take(&mut self.report_due)
@@ -489,6 +562,7 @@ impl Feature for EvaluationFeature {
             self.ask_report(ctx, request);
         }
         self.drive_trials(ctx);
+        self.text_focus_seen = ui.ctx().text_edit_focused();
     }
 }
 
@@ -501,32 +575,108 @@ impl EvaluationFeature {
     }
 
     fn go(&mut self, go: Go) {
+        self.auto_select = false;
         match go {
-            Go::Groups => {
-                self.selected = None;
-                self.group = None;
-                self.group_read.forget();
-                self.group_request = None;
-                self.forget_member();
-            }
-            Go::Group(group) => {
-                self.forget_member();
-                self.filter = MemberFilter::default();
-                self.selected = Some(group);
-                self.group_due = true;
-            }
-            Go::GroupOnly => self.forget_member(),
-            Go::Member(member) => {
-                self.member = Some(member);
-                self.report_due = true;
-                self.trials.list_due = true;
-            }
+            Go::Groups => self.show(None, None),
+            Go::Group(group) => self.show(Some(group), None),
+            Go::GroupOnly => self.show(self.selected.clone(), None),
+            Go::Member(member) => self.show(self.selected.clone(), Some(member)),
             Go::MemberOnly => self.close_trial(),
-            Go::Report => {
-                self.close_trial();
-                self.report_scroll = true;
-            }
+            Go::Report => self.show_tab(MemberTab::Report),
+            Go::Tab(tab) => self.show_tab(tab),
             Go::Trial(trial) => self.open_trial(trial),
+            Go::Full(full) => self.trials.full = full,
+        }
+    }
+
+    /// Brings a tab of the thread's page to the front. The Report has no trial beside it, so
+    /// the opened trial is closed.
+    fn show_tab(&mut self, tab: MemberTab) {
+        self.member_tab = tab;
+        if tab == MemberTab::Report {
+            self.close_trial();
+        }
+    }
+
+    /// What the keyboard does while the pointer is on this tab and no text field has it, now or
+    /// had it when the last drawing ended: Escape ends the innermost of the groups laid over the
+    /// page, the whole-width trial and the trial; the arrows move to the trial before or after
+    /// the open one, and the focus of no widget moves with them. A key is used up only when it
+    /// does something.
+    fn keys(&mut self, ui: &egui::Ui, narrow: bool) {
+        let ctx = ui.ctx();
+        // The tab's own scroll area moves the content's rect up with the scrolling, so only the
+        // clip, which stays where the tab is on screen, tells where the tab is.
+        let over = ctx
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| ui.clip_rect().contains(pos));
+        if !over || ctx.text_edit_focused() || self.text_focus_seen {
+            return;
+        }
+        if (self.rail_open || self.trials.open.is_some())
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if self.rail_open {
+                self.rail_open = false;
+            } else if self.trials.full && !narrow {
+                self.trials.full = false;
+            } else {
+                self.close_trial();
+            }
+        }
+        if self.trials.open.is_none() {
+            return;
+        }
+        for (key, step) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
+                ctx.memory_mut(|memory| memory.move_focus(FocusDirection::None));
+                self.step_trial(step);
+            }
+        }
+    }
+
+    /// Shows `group` and `member`: the one place the screen's selection is set. Moving to
+    /// another group or thread drops what was read of the old one and every ask still out for
+    /// it, and makes what the new one needs due; asking for what is shown already changes
+    /// nothing and reads nothing.
+    fn show(&mut self, group: Option<EvaluationGroupId>, member: Option<EvaluationMemberId>) {
+        let group_changed = self.selected != group;
+        let member_changed = group_changed || self.member != member;
+        if group_changed {
+            self.group = None;
+            self.detail_facts = None;
+            self.group_read.forget();
+            self.group_request = None;
+            self.filter = MemberFilter::default();
+            self.group_due = group.is_some();
+            self.selected = group;
+        }
+        if member_changed {
+            self.forget_member();
+            self.report_due = member.is_some();
+            self.trials.list_due = member.is_some();
+            self.member = member;
+        }
+    }
+
+    /// Opens the first group worth showing, once, when the groups are first read: the first that
+    /// runs, else the first that was read at all. Nothing is chosen for a person who chose.
+    fn select_first_group(&mut self) {
+        if !self.auto_select || self.selected.is_some() {
+            return;
+        }
+        let readable = || {
+            self.groups
+                .iter()
+                .filter(|group| group.presence == ArtifactPresence::Present)
+        };
+        let first = readable()
+            .find(|group| group.phase == Some(EvaluationGroupPhase::Running))
+            .or_else(|| readable().next())
+            .map(|group| group.group.clone());
+        if let Some(group) = first {
+            self.auto_select = false;
+            self.show(Some(group), None);
         }
     }
 
@@ -540,12 +690,13 @@ impl EvaluationFeature {
     }
 
     fn forget_member(&mut self) {
-        self.member = None;
         self.report = None;
         self.report_read.forget();
         self.report_request = None;
         self.report_due = false;
         self.trials.reset();
+        self.drop_open_trial();
+        self.member_tab = MemberTab::Report;
     }
 
     /// The member as the screen last read it: its trial list is the newer read, its group's
@@ -566,27 +717,40 @@ impl EvaluationFeature {
             })
     }
 
-    /// Refresh, the breadcrumb, and what the page in front is waiting for. A page that reads
-    /// itself again has no Refresh; every other page keeps it.
-    fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+    /// Refresh: the groups are always read again. What the screen reads again by itself (a
+    /// group or a thread that runs) is left to it; what is not is read once more.
+    fn refresh(&mut self) {
+        let live = self.live_group_shown() || self.live_member_shown();
+        self.list_due = true;
+        if !live {
+            self.group_due = self.selected.is_some();
+            self.report_due = self.member.is_some();
+            if self.member.is_some() {
+                self.trials.refresh();
+            }
+        }
+    }
+
+    /// The breadcrumb, and what the page in front is waiting for. In one column it begins with
+    /// Refresh (a page that reads itself again has none) and the link back to the groups; beside
+    /// the groups it names the open group and thread only.
+    fn crumbs(&mut self, ui: &mut egui::Ui, stacked: bool) -> Option<Go> {
         let mut go = None;
         let cards_shown = self.selected.is_some() && self.member.is_none() && self.group.is_some();
         let live = self.live_group_shown() || self.live_member_shown();
         ui.horizontal_wrapped(|ui| {
-            if !live && ui.button("Refresh").clicked() {
-                self.list_due = true;
-                self.group_due = self.selected.is_some();
-                self.report_due = self.member.is_some();
-                if self.member.is_some() {
-                    self.trials.refresh();
+            if stacked {
+                if !live && ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+                if self.selected.is_some() {
+                    if ui.link("‹ Groups").clicked() {
+                        go = Some(Go::Groups);
+                    }
+                    crumb(ui);
                 }
             }
             if let Some(group) = &self.selected {
-                crumb(ui);
-                if ui.link("Groups").clicked() {
-                    go = Some(Go::Groups);
-                }
-                crumb(ui);
                 if self.member.is_some() {
                     if ui.link(group.as_str()).clicked() {
                         go = Some(Go::GroupOnly);
@@ -622,7 +786,7 @@ impl EvaluationFeature {
             } else {
                 &self.list_read
             };
-            // A group read again in place keeps its cards, and no "Loading…" flashes over them.
+            // A group read again in place keeps its rows, and no "Loading…" flashes over them.
             if !(cards_shown && read.phase() == &Phase::Waiting) {
                 phase_label(ui, read.phase());
             }
@@ -630,105 +794,134 @@ impl EvaluationFeature {
         go
     }
 
-    fn group_list(&mut self, ui: &mut egui::Ui) -> Option<Go> {
-        if let Some(problem) = self.list_problem {
-            problem_line(ui, problem_word(problem));
-        }
-        if self.list_read.phase() == &Phase::Ready
-            && self.groups.is_empty()
-            && self.list_problem.is_none()
-        {
-            empty_state(
-                ui,
-                "No evaluations yet",
-                "Evaluations the Evaluator starts appear here with their progress and reports.",
-                None,
-            );
-            return None;
-        }
-        let mut open = None;
-        let pitch = row_pitch(ui, 1);
-        let shown = self.window.visible(self.groups.len(), pitch);
-        let ready = self.list_read.phase() == &Phase::Ready;
-        let reading = self.list_read.phase() == &Phase::Waiting
-            || self.more_requested
-            || self
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::List { .. }));
-        let tail = Tail {
-            unshown: shown < self.groups.len(),
-            more: self.next_cursor.is_some() && ready,
-            reading: reading && !self.groups.is_empty(),
-            finished: ready && !self.groups.is_empty(),
-            ..Tail::default()
-        };
-        let followed = self.omitted > 0 || self.scan_truncated;
-        let follows: &[&str] = if followed {
-            &["evaluation-groups"]
+    /// One column: each page replaces the one before.
+    fn stacked(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
+        let go = self.crumbs(ui, true);
+        ui.separator();
+        let page = if self.selected.is_none() {
+            self.group_list(ui, false)
+        } else if self.member.is_none() {
+            self.group_page(ui, cache)
         } else {
-            &[]
+            self.member_page(ui, true)
         };
-        let groups = &self.groups[..shown];
-        let mut action = TailAction::None;
-        list_area(
-            ui,
-            "evaluation-groups",
-            follows,
-            Some(&mut self.window),
-            |ui| {
-                for group in groups {
-                    ui.push_id(group.group.as_str(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let id = egui::RichText::new(group.group.as_str()).strong();
-                            if ui.add(egui::Button::new(id).frame(false)).clicked() {
-                                open = Some(group.group.clone());
-                            }
-                            match group.presence {
-                                ArtifactPresence::Present => {
-                                    if let Some(phase) = group.phase {
-                                        group_badge(ui, phase);
-                                    }
-                                    ui.label(muted(format!(
-                                        "{} · {} threads",
-                                        group.started_at.as_deref().unwrap_or("—"),
-                                        group.members_total.unwrap_or(0)
-                                    )));
-                                }
-                                ArtifactPresence::Missing => {
-                                    ui.label(muted("record missing"));
-                                }
-                                ArtifactPresence::Problem => {
-                                    problem_line(
-                                        ui,
-                                        group.problem.map_or("unusable", problem_word),
-                                    );
-                                }
-                            }
-                        });
-                    });
-                }
-                action = list_tail(ui, &tail);
-            },
-        );
-        match action {
-            TailAction::Reveal => self.window.reveal(pitch),
-            TailAction::Next => self.more_requested = true,
-            TailAction::Retry | TailAction::None => {}
+        go.or(page)
+    }
+
+    /// The groups in a column of their own, and what is opened beside it: the open group or
+    /// thread, with an opened trial in a panel at its right, or the trial over the whole width.
+    /// Each column has the height the tab has and scrolls inside it.
+    fn split(
+        &mut self,
+        ui: &mut egui::Ui,
+        cache: &Cache,
+        list: ListColumn,
+        content: Content,
+    ) -> Option<Go> {
+        let full = ui.available_rect_before_wrap();
+        let height = if full.height().is_finite() {
+            full.height()
+        } else {
+            LIST_MAX_HEIGHT
+        };
+        let list_width = match list {
+            ListColumn::Full => LIST_WIDTH,
+            ListColumn::Rail => RAIL_WIDTH,
+        };
+        let list_rect = egui::Rect::from_min_size(full.min, egui::vec2(list_width, height));
+        let rule_x = list_rect.max.x + SP_2;
+        let content_left = rule_x + SP_2;
+        let bottom = full.min.y + height;
+        let (page_rect, panel_rect) = match content {
+            Content::Page | Content::FullView => (
+                egui::Rect::from_min_max(
+                    egui::pos2(content_left, full.min.y),
+                    egui::pos2(full.max.x, bottom),
+                ),
+                None,
+            ),
+            Content::Panel { width } => {
+                let panel_left = full.max.x - width;
+                (
+                    egui::Rect::from_min_max(
+                        egui::pos2(content_left, full.min.y),
+                        egui::pos2(panel_left - 2.0 * SP_2, bottom),
+                    ),
+                    Some(egui::Rect::from_min_max(
+                        egui::pos2(panel_left, full.min.y),
+                        egui::pos2(full.max.x, bottom),
+                    )),
+                )
+            }
+        };
+        let column = |id: &'static str, rect: egui::Rect| {
+            egui::UiBuilder::new()
+                .id_salt(id)
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min))
+        };
+        let mut list_ui = ui.new_child(column("evaluation-list-column", list_rect));
+        let from_list = match list {
+            ListColumn::Full => {
+                self.rail_open = false;
+                self.list_column(&mut list_ui)
+            }
+            ListColumn::Rail => self.rail_column(&mut list_ui),
+        };
+        // The opened trial's scroll states hang from its column's id, so the panel and the
+        // whole-width view share that id: a reader above the end of a conversation stays there
+        // when the trial changes places. The two are never drawn together.
+        let content_id = if content == Content::FullView {
+            TRIAL_COLUMN
+        } else {
+            "evaluation-content-column"
+        };
+        let mut content_ui = ui.new_child(column(content_id, page_rect));
+        let from_content = if content == Content::FullView {
+            self.trial_page(&mut content_ui, Chrome::Full)
+        } else {
+            self.content_column(&mut content_ui, cache)
+        };
+        let mut used = list_ui.min_rect().union(content_ui.min_rect());
+        let mut from_panel = None;
+        let stroke = egui::Stroke::new(1.0, palette().BORDER);
+        ui.painter().vline(rule_x, full.min.y..=bottom, stroke);
+        if let Some(rect) = panel_rect {
+            let mut panel_ui = ui.new_child(column(TRIAL_COLUMN, rect));
+            from_panel = self.trial_page(&mut panel_ui, Chrome::Panel);
+            used = used.union(panel_ui.min_rect());
+            ui.painter()
+                .vline(rect.min.x - SP_2, full.min.y..=bottom, stroke);
         }
-        if followed {
-            following(ui, "evaluation-groups", |ui| {
-                if self.omitted > 0 {
-                    ui.label(muted(format!("{} older groups not listed", self.omitted)));
+        ui.advance_cursor_after_rect(used);
+        let from_overlay = if list == ListColumn::Rail && self.rail_open {
+            self.groups_overlay(ui, list_rect, height)
+        } else {
+            None
+        };
+        from_list.or(from_content).or(from_panel).or(from_overlay)
+    }
+
+    /// The open group or thread beside the groups.
+    fn content_column(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
+        egui::ScrollArea::vertical()
+            .id_salt("evaluation-content")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.selected.is_none() {
+                    ui.label(muted("Select an evaluation group to see its threads."));
+                    return None;
                 }
-                if self.scan_truncated {
-                    ui.label(muted(
-                        "The groups directory is larger than what was scanned.",
-                    ));
-                }
-            });
-        }
-        open.map(Go::Group)
+                let go = self.crumbs(ui, false);
+                ui.separator();
+                let page = if self.member.is_none() {
+                    self.group_page(ui, cache)
+                } else {
+                    self.member_page(ui, false)
+                };
+                go.or(page)
+            })
+            .inner
     }
 
     fn group_page(&mut self, ui: &mut egui::Ui, cache: &Cache) -> Option<Go> {
@@ -841,42 +1034,30 @@ impl EvaluationFeature {
             if shown.is_empty() {
                 ui.label(muted("No threads in this state."));
             }
-            let gap = SP_2;
-            let columns =
-                (((ui.available_width() + gap) / (CARD_MIN_WIDTH + gap)).floor() as usize).max(1);
-            let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
-            for row in shown.chunks(columns) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for member in row {
-                        let title = member_display_title(member, cache);
-                        let card = MemberCard {
-                            title: &title,
-                            index: member.index,
-                            phase: member.phase,
-                            trials: &member.trials,
-                            failure: member.failure.as_deref(),
-                            problems: member.problems,
-                            artifacts: format!(
-                                "Report: {} · Replay: {}",
-                                presence_word(&member.report),
-                                presence_word(&member.replay)
-                            ),
-                            ids: if member.thread_id.is_empty() {
-                                format!("member {}", member.member.as_str())
-                            } else {
-                                format!(
-                                    "thread {}\nmember {}",
-                                    member.thread_id,
-                                    member.member.as_str()
-                                )
-                            },
-                        };
-                        if member_card(ui, width, &card).clicked() {
-                            open = Some(member.member.clone());
-                        }
-                    }
-                });
+            for member in &shown {
+                let title = member_display_title(member, cache);
+                let row = MemberRow {
+                    title: &title,
+                    index: member.index,
+                    phase: member.phase,
+                    trials: &member.trials,
+                    failure: member.failure.as_deref(),
+                    problems: member.problems,
+                    report: format!("Report: {}", presence_word(&member.report)),
+                    ids: if member.thread_id.is_empty() {
+                        format!("member {}", member.member.as_str())
+                    } else {
+                        format!(
+                            "thread {}\nmember {}",
+                            member.thread_id,
+                            member.member.as_str()
+                        )
+                    },
+                };
+                let width = ui.available_width();
+                if member_row(ui, width, &row).clicked() {
+                    open = Some(member.member.clone());
+                }
             }
         });
         if omitted {
@@ -890,29 +1071,75 @@ impl EvaluationFeature {
         open.map(Go::Member)
     }
 
-    /// The member's page. While its group is re-read (Refresh, a reconnect) the
-    /// summary is gone for a moment: the page keeps its place under the member id.
-    fn member_page(&mut self, ui: &mut egui::Ui) -> Option<Go> {
+    /// The member's page: its heading, then the Report or the Trials tab. In one column (`stacked`)
+    /// an opened trial is a page of its own, in place of this one. While its group is re-read
+    /// (Refresh, a reconnect) the summary is gone for a moment: the page keeps its place under
+    /// the member id.
+    fn member_page(&mut self, ui: &mut egui::Ui, stacked: bool) -> Option<Go> {
         let (Some(group), Some(member)) = (self.selected.clone(), self.member.clone()) else {
             return None;
         };
-        if self.trials.open.is_some() {
-            return self.trial_page(ui);
+        if stacked && self.trials.open.is_some() {
+            return self.trial_page(ui, Chrome::Stacked);
         }
-        let scroll_to_report = std::mem::take(&mut self.report_scroll);
         let view = MemberView {
             group: &group,
             member: &member,
             shown: self.shown_member(),
             report: self.report.as_ref(),
             id_prefix: "core-evaluation-report",
-            scroll_to_report,
         };
         member_head(ui, &view, self.live_member_shown());
-        let open = self.trial_columns(ui);
-        member_report(ui, &view);
-        member_replay(ui, view.shown, false);
-        open.map(Go::Trial)
+        let tab = self.member_tabs(ui, view.shown);
+        ui.separator();
+        let open = match self.member_tab {
+            MemberTab::Report => {
+                member_report(ui, &view);
+                None
+            }
+            MemberTab::Trials => {
+                let open = self.trial_list(ui);
+                member_replay(ui, view.shown, false);
+                open
+            }
+        };
+        tab.map(Go::Tab).or(open.map(Go::Trial))
+    }
+
+    /// The tabs of the member's page: Report, and Trials with how many are planned and how many
+    /// run. Returns the tab pressed.
+    fn member_tabs(
+        &self,
+        ui: &mut egui::Ui,
+        shown: Option<&EvaluationMemberSummary>,
+    ) -> Option<MemberTab> {
+        let trials = shown.map_or_else(
+            || "Trials".to_owned(),
+            |member| {
+                let counts = &member.trials;
+                let mut text = format!("Trials {}", counts.planned);
+                if counts.running > 0 {
+                    text.push_str(&format!(" · {} running", counts.running));
+                }
+                text
+            },
+        );
+        let mut pressed = None;
+        ui.horizontal(|ui| {
+            for (tab, name) in [
+                (MemberTab::Report, "Report".to_owned()),
+                (MemberTab::Trials, trials),
+            ] {
+                if ui
+                    .add(egui::Button::selectable(self.member_tab == tab, name))
+                    .clicked()
+                    && self.member_tab != tab
+                {
+                    pressed = Some(tab);
+                }
+            }
+        });
+        pressed
     }
 }
 
@@ -925,8 +1152,6 @@ pub(crate) struct MemberView<'a> {
     pub report: Option<&'a EvaluationReportText>,
     /// What starts the id of the report's text, so that two views of one report do not share it.
     pub id_prefix: &'a str,
-    /// Brings the Report heading into view when it is drawn.
-    pub scroll_to_report: bool,
 }
 
 /// A member's page: its progress, its report as it stands, and its replay. While its group
@@ -974,13 +1199,9 @@ fn member_report(ui: &mut egui::Ui, view: &MemberView<'_>) {
         shown,
         report,
         id_prefix,
-        scroll_to_report,
     } = *view;
     ui.add_space(SP_2);
-    let heading = ui.label(h4("Report"));
-    if scroll_to_report {
-        heading.scroll_to_me(Some(egui::Align::TOP));
-    }
+    ui.label(h4("Report"));
     if let Some(report) = report {
         match (report.artifact.presence, &report.text) {
             (ArtifactPresence::Present, Some(text)) => {
@@ -1025,6 +1246,8 @@ fn member_replay(ui: &mut egui::Ui, shown: Option<&EvaluationMemberSummary>, hin
     }
 }
 
+mod layout;
+mod list;
 pub mod related;
 #[cfg(test)]
 mod related_tests;

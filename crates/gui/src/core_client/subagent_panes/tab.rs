@@ -383,7 +383,6 @@ fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
             shown,
             report: related.report().filter(|_| own),
             id_prefix: "subagent-band-evaluation-report",
-            scroll_to_report: false,
         },
     );
     if own {

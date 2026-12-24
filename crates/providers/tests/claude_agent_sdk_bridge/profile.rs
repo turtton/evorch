@@ -16,7 +16,11 @@ use super::mock::Mock;
 pub fn private_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("sdkp")
-        .tempdir_in(std::env::temp_dir())
+        .tempdir_in(if cfg!(target_os = "macos") {
+            PathBuf::from(super::mock::SHORT_TMP)
+        } else {
+            std::env::temp_dir()
+        })
         .unwrap()
 }
 

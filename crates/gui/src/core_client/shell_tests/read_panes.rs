@@ -369,6 +369,53 @@ fn answer_feature(query: &Query) -> QueryReply {
 }
 
 impl Screen {
+    /// The Evaluations tab alone in a leaf as wide as the window, which is wide enough for the
+    /// groups to sit beside what is opened.
+    fn evaluation_alone(&mut self) {
+        self.harness.state_mut().dock =
+            egui_dock::DockState::new(vec![CoreTab::Feature(FeatureId::Evaluation)]);
+        self.harness.run_steps(3);
+    }
+
+    /// The conversation and the Evaluations tab in leaves of their own: the conversation takes
+    /// `left` of the width and the tab the rest.
+    fn evaluation_beside_conversation(&mut self, left: f32) {
+        let mut dock = egui_dock::DockState::new(vec![CoreTab::Conversation]);
+        dock.main_surface_mut().split_right(
+            egui_dock::NodeIndex::root(),
+            left,
+            vec![CoreTab::Feature(FeatureId::Evaluation)],
+        );
+        self.harness.state_mut().dock = dock;
+        self.harness.run_steps(3);
+    }
+
+    /// What the Evaluations tab asked of the core since the last look.
+    fn evaluation_queries(&mut self) -> Vec<EvaluationQuery> {
+        let mut asked = Vec::new();
+        while let Ok(action) = self.actions.try_recv() {
+            if let Action::Feature(FeatureAction {
+                request: FeatureRequest::Query(Query::Evaluation(query)),
+                ..
+            }) = action
+            {
+                asked.push(query);
+            }
+        }
+        asked
+    }
+
+    /// Opens thr-12 of the running group, its Trials tab and its trial baseline #2.
+    fn open_running_trial(&mut self) {
+        self.settle_read(FeatureId::Evaluation);
+        self.harness.get_by_label("thr-12: Running trials").click();
+        self.settle_read(FeatureId::Evaluation);
+        self.harness.get_by_label("Trials 4 · 1 running").click();
+        self.settle_read(FeatureId::Evaluation);
+        self.harness.get_by_label("baseline #2: Running").click();
+        self.settle_read(FeatureId::Evaluation);
+    }
+
     fn read_in_front(&mut self, feature: FeatureId) {
         shell::focus(
             &mut self.harness.state_mut().dock,
@@ -482,34 +529,37 @@ fn the_improvement_tab_lists_and_opens_a_candidate_in_english() {
     screen.capture("improvement");
 }
 
-// Given: four evaluation groups, the newest running with two threads
-// When: the Evaluations tab opens the running group
-// Then: its badge, candidate configuration and threads are drawn as the legacy page
+// Given: four evaluation groups, the newest running with two threads, and a tab wide enough for
+//        the groups to sit beside what is opened
+// When: the Evaluations tab is opened
+// Then: the running group is opened by itself and drawn beside the list of the groups: its row
+//       and the others are there with its badge, candidate configuration and threads
 #[test]
-fn the_evaluations_tab_opens_a_group_in_english() {
+fn the_evaluations_tab_opens_the_running_group_beside_the_groups_in_english() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
+    screen.evaluation_alone();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("record missing");
-    screen.harness.get_by_label("Unverified");
-    screen.capture("evaluation-groups");
-    screen.harness.get_by_label("eval-20261020").click();
-    screen.settle_read(FeatureId::Evaluation);
+    for label in [
+        "eval-20261020: Running",
+        "eval-20261018: Finished",
+        "eval-20261015: Unverified",
+        "eval-20261012: record missing",
+        "Threads",
+        "Live",
+        "thr-11: Finished",
+        "thr-12: Running trials",
+    ] {
+        screen.harness.get_by_label(label);
+    }
     screen
         .harness
         .get_by_label("Candidate configuration")
         .click();
     screen.settle_read(FeatureId::Evaluation);
-    for label in [
-        "Groups",
-        "Threads",
-        "Live",
-        "thr-11: Finished",
-        "thr-12: Running trials",
-        "Running trials",
-    ] {
-        screen.harness.get_by_label(label);
-    }
+    screen
+        .harness
+        .get_by_label("model = \"candidate\"\nmax_turns = 40");
     screen.capture("evaluation");
 }
 
@@ -521,7 +571,6 @@ fn the_notified_badge_opens_the_told_run_as_a_tab() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     assert!(screen.run_tabs().is_empty());
     screen.harness.get_by_label("Notified").click();
@@ -538,7 +587,6 @@ fn the_notified_badge_selects_the_told_thread_and_opens_its_run() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     assert!(screen.run_tabs().is_empty());
     screen.harness.get_by_label("Notified").click();
@@ -559,7 +607,6 @@ fn the_notified_badge_of_an_unloaded_thread_says_it_cannot_open_it() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("Notified").click();
     screen.settle_runs();
@@ -575,14 +622,13 @@ fn a_thread_shows_its_trials_and_a_trial_its_conversation_and_summary() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.capture("evaluation-trial-group");
-    screen.harness.get_by_label("eval-20261020").click();
-    screen.settle_read(FeatureId::Evaluation);
     screen.capture("evaluation-trial-notice");
     screen
         .harness
         .get_by_label("thr-12: Running trials")
         .click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("Trials 4 · 1 running").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("baseline #2: Running");
     screen.harness.get_by_label("candidate #2: Queued");
@@ -615,9 +661,10 @@ fn finished_trial_cards_show_their_turns_and_their_verify() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("thr-11: Finished").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("Trials 4").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("candidate #1: Completed");
     assert_eq!(
@@ -647,7 +694,6 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
         Vec::new(),
     ));
     screen.read_in_front(FeatureId::Evaluation);
-    screen.harness.get_by_label("eval-20261020").click();
     screen.settle_read(FeatureId::Evaluation);
     screen.harness.get_by_label("thr-11: Finished").click();
     screen.settle_read(FeatureId::Evaluation);
@@ -662,4 +708,112 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
 
     screen.harness.get_by_label("source.rs tab");
     screen.harness.get_by_label("// line 120");
+}
+
+// Given: the Evaluations tab alone in a leaf as wide as the window (1440), and a trial opened
+// When: the tab is drawn
+// Then: the groups keep their column beside the thread's page and the trial's panel: three
+//       columns, with no rail
+#[test]
+fn an_opened_trial_has_three_columns_in_a_tab_that_is_wide_enough() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.evaluation_alone();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.open_running_trial();
+    for label in [
+        "eval-20261018: Finished",
+        "Close trial",
+        "Full view",
+        "Transcript",
+    ] {
+        screen.harness.get_by_label(label);
+    }
+    assert!(screen.harness.query_by_label("Show groups").is_none());
+    screen.capture("evaluation-trial-panel-wide");
+}
+
+// Given: the Evaluations tab in a leaf of its own beside the conversation, about 1000 wide, and
+//        a trial opened
+// When: the tab is drawn
+// Then: the groups are a rail with "Show groups", beside the thread's page and the panel
+#[test]
+fn an_opened_trial_has_a_rail_of_groups_in_a_tab_of_middle_width() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.evaluation_beside_conversation(0.3);
+    screen.harness.get_by_label("Message");
+    screen.open_running_trial();
+    for label in ["Show groups", "Close trial", "Full view", "Transcript"] {
+        screen.harness.get_by_label(label);
+    }
+    assert!(
+        screen
+            .harness
+            .query_by_label("eval-20261018: Finished")
+            .is_none()
+    );
+    screen.harness.get_by_label("Show groups").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261018: Finished");
+    screen.capture("evaluation-trial-panel-rail");
+}
+
+// Given: the conversation and an Evaluations tab 760 wide or more in leaves of their own, a
+//        trial open, the pointer on the panel and the conversation's "Message" focused
+// When: Escape is pressed
+// Then: the trial stays open: the key was for the text field
+#[test]
+fn escape_in_the_message_field_does_not_close_the_trial() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.evaluation_beside_conversation(0.3);
+    screen.open_running_trial();
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.get_by_label("Transcript").hover();
+    screen.harness.run_steps(2);
+    screen.evaluation_queries();
+    screen.harness.get_by_label("Message");
+    screen.harness.get_by_label("Close trial");
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Message");
+    screen.harness.get_by_label("Close trial");
+    assert!(screen.evaluation_queries().is_empty());
+}
+
+// Given: the same, the pointer on the panel and the "Message" focused
+// When: the down arrow is pressed
+// Then: the next trial is not opened and nothing is asked: the key was for the text field
+#[test]
+fn the_down_arrow_in_the_message_field_does_not_move_to_the_next_trial() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.evaluation_beside_conversation(0.3);
+    screen.open_running_trial();
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.get_by_label("Transcript").hover();
+    screen.harness.run_steps(2);
+    screen.evaluation_queries();
+    screen.harness.key_press(egui::Key::ArrowDown);
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Message");
+    screen.harness.get_by_label("Close trial");
+    assert!(screen.evaluation_queries().is_empty());
+}
+
+// Given: the same screen, the pointer on the panel and no text field focused
+// When: Escape is pressed
+// Then: the trial closes
+#[test]
+fn escape_over_the_panel_closes_the_trial() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.evaluation_beside_conversation(0.3);
+    screen.open_running_trial();
+    screen.harness.get_by_label("Transcript").hover();
+    screen.harness.run_steps(2);
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(3);
+    assert!(screen.harness.query_by_label("Close trial").is_none());
 }

@@ -562,7 +562,7 @@ fn earlier_calls(
 /// An ID or tool name as the summary shows it: redacted like any other text taken from the
 /// history, or a fixed stand-in when the redaction has to omit it. The call is told apart by its
 /// record offset, never by this value.
-fn displayed(value: &str) -> String {
+pub(super) fn displayed(value: &str) -> String {
     safe_block(value).unwrap_or_else(|| "[omitted]".to_owned())
 }
 

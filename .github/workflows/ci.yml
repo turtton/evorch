@@ -1611,6 +1611,11 @@ jobs:
           cargo nextest run --locked -p sandbox
           --test seatbelt_agent_sdk --run-ignored only
           --success-output immediate --no-tests fail
+      # ADR 0053 step 5b: the Seatbelt denials of the SDK steps below are measured (D3, Mach
+      # services and the rest; D4, the exec allowlist) from this point.
+      - name: Start the Seatbelt measurement of the SDK child
+        if: steps.scope.outputs.run == 'true'
+        run: echo "SDK_SEATBELT_SINCE=$(date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
       # ADR 0053 step 5: the Linux bridge suite through the production launch on macOS (the
       # product profile, the loopback relay, the launcher's group), offline against the mock. The
       # rejected-batch cases need the observing bundle, as on Linux; the others the product one.
@@ -1623,6 +1628,39 @@ jobs:
           --test claude_agent_sdk_bridge --run-ignored only
           -E 'not test(/^rejection::/)'
           --success-output immediate --no-tests fail
+      # ADR 0053 step 5b: the other provider suites on macOS, offline against the stand-in hosts:
+      # the live profile launch, the sign-in and its check, staging, the resident limit, the stop
+      # at a restart, the diagnostics and the measurement harness.
+      - name: Claude Agent SDK provider suites on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_profile --test claude_agent_sdk_sign_in
+          --test claude_agent_sdk_staging --test claude_agent_sdk_resident_limit
+          --test claude_agent_sdk_restart_stop --test claude_agent_sdk_diagnostics
+          --test claude_agent_sdk_stage2 --run-ignored all
+          --success-output immediate --no-tests fail
+      - name: Claude Agent SDK survivor test on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p providers
+          --test claude_agent_sdk_survivor --run-ignored all --test-threads 1
+          --success-output immediate --no-tests fail
+      # A measurement, not a gate: the operations Seatbelt denied to the bundle's Node and CLI
+      # during the SDK steps, grouped. The suites' own probes are among them.
+      - name: Seatbelt denials of the SDK child
+        if: always() && steps.scope.outputs.run == 'true' && env.SDK_SEATBELT_SINCE != ''
+        run: |
+          sudo log show --start "$SDK_SEATBELT_SINCE" --style compact \
+            --predicate 'sender == "Sandbox" AND (eventMessage CONTAINS " node(" OR eventMessage CONTAINS " claude(" OR eventMessage BEGINSWITH "node(" OR eventMessage BEGINSWITH "claude(")' \
+            > "$RUNNER_TEMP/seatbelt-denials.txt" || true
+          echo "denial lines: $(grep -c 'deny(' "$RUNNER_TEMP/seatbelt-denials.txt" || true)"
+          grep -oE '(node|claude)\([0-9]+\) deny\([0-9]+\) [^ ]+( [^ ]+)?' "$RUNNER_TEMP/seatbelt-denials.txt" \
+            | sed -E 's/\([0-9]+\) deny\([0-9]+\)//' | sort | uniq -c | sort -rn | head -200 || true
       - name: Build the aarch64-darwin observing bridge bundle
         id: sdk-observed
         if: steps.scope.outputs.run == 'true'

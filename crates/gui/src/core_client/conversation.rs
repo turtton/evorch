@@ -16,8 +16,8 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    GENERATION_HINT, RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint,
-    cache_notice, cache_text, context_metric, generation_rate_value, rate_value, ttft_text,
+    THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
+    context_metric, generation_rate_value, rate_value, tps_tooltip, tps_value, ttft_text,
     wall_text,
 };
 use super::features::diagnostics::{ContextTarget, WallSample, cost_hint, cost_text, total_cost};
@@ -1882,30 +1882,38 @@ fn status_metrics(
         let (label, hint) = cache_notice(notice);
         metric_detailed(ui, &label, &hint, true);
     }
-    metric_detailed(
-        ui,
-        &format!(
-            "Effective {} tok/s (avg {})",
-            rate_value(latest.tokens_per_second_x10),
-            rate_value(average.tokens_per_second_x10),
-        ),
-        &format!(
-            "{RATE_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
-        ),
-        false,
+    let latest_tps = tps_value(
+        latest.generation_tokens_per_second_x10,
+        latest.tokens_per_second_x10,
     );
-    metric_detailed(
-        ui,
-        &format!(
-            "Generation {} tok/s (avg {})",
-            generation_rate_value(latest.generation_tokens_per_second_x10),
-            generation_rate_value(average.generation_tokens_per_second_x10),
-        ),
-        &format!(
-            "{GENERATION_HINT}\nShown: latest root request; average: retained requests of the conversation's root runs."
-        ),
-        false,
+    let average_tps = tps_value(
+        average.generation_tokens_per_second_x10,
+        average.tokens_per_second_x10,
     );
+    if latest_tps.is_some() || average_tps.is_some() {
+        let hint = tps_tooltip(
+            &format!(
+                "Latest: {} tok/s; average: {} tok/s",
+                generation_rate_value(latest.generation_tokens_per_second_x10),
+                generation_rate_value(average.generation_tokens_per_second_x10),
+            ),
+            &format!(
+                "Latest: {} tok/s; average: {} tok/s",
+                rate_value(latest.tokens_per_second_x10),
+                rate_value(average.tokens_per_second_x10),
+            ),
+        );
+        metric_detailed(
+            ui,
+            &format!(
+                "TPS {} tok/s (avg {})",
+                latest_tps.as_deref().unwrap_or("—"),
+                average_tps.as_deref().unwrap_or("—"),
+            ),
+            &hint,
+            false,
+        );
+    }
     metric_detailed(
         ui,
         &format!(
@@ -2074,14 +2082,13 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("Effective — tok/s (avg 50.0)");
-        harness.get_by_label("Generation — tok/s (avg ~78.9)");
+        harness.get_by_label("TPS — tok/s (avg ~78.9)");
         harness.get_by_label("TTFT — (avg 900ms)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
         assert!(
             harness
-                .query_by_label("Generation — tok/s (avg 45.6)")
+                .query_by_label("TPS ~45.6 tok/s (avg ~78.9)")
                 .is_none()
         );
         assert!(
@@ -2089,6 +2096,106 @@ mod tests {
             "the old ttft_ms is not what the strip shows"
         );
         assert_eq!(harness.query_all_by_label("$—").count(), 1);
+    }
+
+    #[test]
+    fn status_strip_shows_generation_and_explains_both_latest_and_average_tps() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let thread = ThreadId::new("thr").unwrap();
+        let root = RunId::new("current").unwrap();
+        let cache = cache(&[("current", None, "running")]);
+        let usage = ThreadUsage {
+            wall_ms: 0,
+            running: false,
+            thread: thread.clone(),
+            total: Default::default(),
+            conversation: Default::default(),
+            current_root_latest: Some(RootTiming {
+                run: root.clone(),
+                latest: RequestTiming {
+                    tokens_per_second_x10: Some(333),
+                    generation_tokens_per_second_x10: Some(456),
+                    ..Default::default()
+                },
+            }),
+            conversation_average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                generation_tokens_per_second_x10: Some(789),
+                ..Default::default()
+            },
+            lanes: Default::default(),
+        };
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(260.0, 160.0))
+            .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                status_strip(
+                    ui,
+                    &cache,
+                    &thread,
+                    Some(&root),
+                    Activity::default(),
+                    StatusUsage {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                    },
+                );
+            });
+        harness.run();
+        harness.get_by_label("TPS ~45.6 tok/s (avg ~78.9)").hover();
+        harness.run();
+        harness.get_by_label_contains("Generation: output speed after first token");
+        harness.get_by_label_contains("Latest: ~45.6 tok/s; average: ~78.9 tok/s");
+        harness.get_by_label_contains("Effective: output tokens ÷ total request time");
+        harness.get_by_label_contains("Latest: 33.3 tok/s; average: 50.0 tok/s");
+    }
+
+    #[test]
+    fn status_strip_falls_back_to_effective_without_the_estimate_mark() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let thread = ThreadId::new("thr").unwrap();
+        let root = RunId::new("current").unwrap();
+        let cache = cache(&[("current", None, "running")]);
+        let usage = ThreadUsage {
+            wall_ms: 0,
+            running: false,
+            thread: thread.clone(),
+            total: Default::default(),
+            conversation: Default::default(),
+            current_root_latest: Some(RootTiming {
+                run: root.clone(),
+                latest: RequestTiming {
+                    tokens_per_second_x10: Some(333),
+                    ..Default::default()
+                },
+            }),
+            conversation_average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ..Default::default()
+            },
+            lanes: Default::default(),
+        };
+        let mut harness = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(260.0, 160.0))
+            .build_ui(|ui| {
+                status_strip(
+                    ui,
+                    &cache,
+                    &thread,
+                    Some(&root),
+                    Activity::default(),
+                    StatusUsage {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                    },
+                );
+            });
+        harness.run();
+        harness.get_by_label("TPS 33.3 tok/s (avg 50.0)");
     }
 
     // Given: a current root whose latest request read 150 of 200 input tokens from the cache,

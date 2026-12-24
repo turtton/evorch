@@ -968,6 +968,7 @@ pub(super) fn render_transcript(
         }
         *requested_bodies = bodies.requested;
     }
+    read_image::show_enlarged(ui.ctx(), transcript_id);
 }
 
 /// A run of one run's tool calls folds under one header once the same run's next message, the

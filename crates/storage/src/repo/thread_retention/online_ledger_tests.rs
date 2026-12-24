@@ -903,18 +903,19 @@ fn a_lane_ancestor_beyond_the_closure_is_read_up_to_the_limit_and_no_further() {
 
 #[test]
 fn the_member_limit_counts_children_known_only_to_the_ledger() {
-    let members = OnlineBudget::default().members;
+    let budget = OnlineBudget {
+        members: 64,
+        ..Default::default()
+    };
+    let members = budget.members;
     let (db, _) = fixture();
     // `a` and `ra` and the rest known only to the ledger.
     for i in 0..members - 2 {
         ledger(&db, Some(&format!("c{i:02}")), Some("ra"), 1);
     }
-    assert_eq!(
-        got(&db, "a", OnlineBudget::default()).ready().runs.len(),
-        members - 1
-    );
+    assert_eq!(got(&db, "a", budget).ready().runs.len(), members - 1);
     ledger(&db, Some("overflow"), Some("ra"), 1);
-    let over = got(&db, "a", OnlineBudget::default()).over();
+    let over = got(&db, "a", budget).over();
     assert_eq!(over.reason, "ClosureMemberBudget");
 }
 

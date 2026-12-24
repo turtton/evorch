@@ -2,13 +2,13 @@
 //! core's ingress, never sent by a client.
 use crate::{
     handshake::{Capability, WireLimits},
-    ids::{RunId, ThreadId},
+    ids::{PageCursor, RunId, ThreadId},
     lane_attention::{LaneAttentionAction, LaneId, LaneReadyState},
     lane_management::{
         CloseLane, LaneCloseRecordKind, LaneCloseResult, LaneManagementPolicy,
         LaneManagementResult, LaneManagementState, ManageLane, ManagedLanePolicy,
     },
-    limits::MAX_TITLE_BYTES,
+    limits::{MAX_PAGE_SIZE, MAX_TITLE_BYTES},
     queries::PageRequest,
     validation::{ValidationError, check_bytes, check_count},
     views::Page,
@@ -512,6 +512,55 @@ impl LanesQuery {
     }
 }
 
+/// Most lanes an [`UnreadableLanes`] names; the rest are only counted.
+pub const MAX_UNREADABLE_LANES: usize = 4;
+
+/// Lanes a listing left out because their stored row could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadableLanes {
+    /// At most [`MAX_UNREADABLE_LANES`] of them.
+    pub lane_ids: Vec<LaneId>,
+    /// Lanes left out that are not named: past the cap, or with an id that cannot be shown.
+    #[serde(default)]
+    pub omitted: u32,
+}
+
+/// One page of [`ListLanes`]: a [`Page`] of summaries, and the lanes it could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanePage {
+    pub items: Vec<LaneSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<PageCursor>,
+    pub snapshot_revision: Revision,
+    /// Absent when every lane could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_lanes: Option<UnreadableLanes>,
+}
+
+impl From<Page<LaneSummary>> for LanePage {
+    fn from(page: Page<LaneSummary>) -> Self {
+        Self {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            snapshot_revision: page.snapshot_revision,
+            unreadable_lanes: None,
+        }
+    }
+}
+
+impl LanePage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("items", self.items.len(), MAX_PAGE_SIZE as usize)?;
+        self.items.iter().try_for_each(LaneSummary::validate)?;
+        if let Some(unreadable) = &self.unreadable_lanes {
+            check_count("lane_ids", unreadable.lane_ids.len(), MAX_UNREADABLE_LANES)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -521,7 +570,7 @@ impl LanesQuery {
 )]
 pub enum LanesReply {
     LaneManagement(LaneManagementState),
-    Lanes(Page<LaneSummary>),
+    Lanes(LanePage),
     Lane(Box<LaneDetail>),
     LaneClosePreview(Box<LaneClosePreview>),
 }
@@ -530,7 +579,7 @@ impl LanesReply {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::LaneManagement(_) => Ok(()),
-            Self::Lanes(page) => page.validate_with(LaneSummary::validate),
+            Self::Lanes(page) => page.validate(),
             Self::Lane(lane) => lane.validate(),
             Self::LaneClosePreview(preview) => preview.validate(),
         }

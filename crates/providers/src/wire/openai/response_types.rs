@@ -39,6 +39,12 @@ pub struct WireResponseMessage {
     /// 平文内容。
     #[serde(default)]
     pub content: Option<String>,
+    /// Full thinking emitted by Kimi and compatible backends.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    /// Alternate full-thinking field used by compatible proxies.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     /// function tool calls。
     #[serde(default)]
     pub tool_calls: Vec<WireToolCall>,

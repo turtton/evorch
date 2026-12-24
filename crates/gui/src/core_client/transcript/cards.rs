@@ -464,7 +464,7 @@ fn body(
     if let Some(job) = shell_output::job_of_row(env.cache, message) {
         shell_output::preview(ui, env, job);
     }
-    read_image::show(ui, tool);
+    read_image::show(ui, tool, env.transcript_id);
     if let Some(detail) = &tool.detail {
         section(ui, env, "Details", detail, false, false);
     }

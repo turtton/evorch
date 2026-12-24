@@ -9,7 +9,7 @@
 //!
 //! Known limit, reported apart: Claude Code's own transcript copy may keep the text of a
 //! service's error; it is not a place the host shows, and it is listed, not excluded silently.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "claude_agent_sdk_bridge/diag.rs"]
 mod diag;
@@ -25,7 +25,9 @@ mod tree;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use diag::{Cli, Entry, contains, kill_claude_of_ledger, marker, scan_tree, stand_in_bundle};
+#[cfg(target_os = "linux")]
+use diag::kill_claude_of_ledger;
+use diag::{Cli, Entry, contains, marker, scan_tree, stand_in_bundle};
 use live_rig::{LiveRig, RigSpec};
 use mock::MessagesFailure;
 use profile::private_dir;
@@ -76,6 +78,7 @@ struct Seen {
     pipe_in: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 fn text_of(response: &ChatResponse) -> String {
     format!("{:?}", response.message)
 }
@@ -163,6 +166,8 @@ fn private_stub() -> tempfile::TempDir {
 // Then: offline, the value is found in the pipe's raw bytes (so the scan can see it); live, it
 //       is in no place: not in what is shown, the log, the answers, the requests that reached the
 //       service, any file of the run's areas, or either direction of the pipe
+// macOS: a stand-in CLI cannot run under the exec allowlist (ADR 0053 D4).
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cli_stderr_value_reaches_the_offline_pipe_and_no_place_of_a_live_run() {
     let _ = log();

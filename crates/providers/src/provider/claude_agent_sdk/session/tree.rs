@@ -93,6 +93,13 @@ pub trait ProcSource: Send + Sync {
     /// # Errors
     /// The process exists (or may exist) but the field cannot be read.
     fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String>;
+
+    /// Where a recorded process group is read from (macOS, where a record is judged by its
+    /// launcher's group). The kernel unless a test's table answers for its own synthetic PIDs,
+    /// so that they never reach the real kernel.
+    fn group_source(&self) -> &dyn sandbox::group::Source {
+        &sandbox::group::Kernel
+    }
 }
 
 /// The host's `/proc`. On a system without one every look is an error (unobservable),

@@ -93,7 +93,8 @@ pub fn samples() -> AreaSamples {
         query_replies: vec![
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lanes", "payload": {
-                "items": [summary(), unreadable_summary()], "snapshot_revision": "9"}}}),
+                "items": [summary(), unreadable_summary()], "snapshot_revision": "9",
+                "unreadable_lanes": {"lane_ids": ["lane-7"], "omitted": 1}}}}),
             ),
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lane", "payload": detail()}}),

@@ -75,6 +75,38 @@ impl ProcSource for Table {
     fn ns_pids(&self, _pid: u32) -> Result<Option<Vec<u32>>, String> {
         Ok(None)
     }
+
+    fn group_source(&self) -> &dyn sandbox::group::Source {
+        self
+    }
+}
+
+/// The table's own process groups: on macOS the synthetic PIDs never reach the real kernel,
+/// where one may belong to another user's process and be refused.
+impl sandbox::group::Source for Table {
+    fn process(&self, pid: u32) -> std::io::Result<Option<sandbox::group::Process>> {
+        if self.unreadable.contains(&pid) || self.foreign.contains(&pid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("process {pid} cannot be read: Operation not permitted"),
+            ));
+        }
+        Ok(self.procs.get(&pid).map(|stat| sandbox::group::Process {
+            start: stat.start,
+            pgid: stat.pgid,
+            ppid: stat.ppid,
+            zombie: stat.is_gone(),
+        }))
+    }
+
+    fn members(&self, pgid: u32) -> std::io::Result<Vec<u32>> {
+        Ok(self
+            .procs
+            .iter()
+            .filter(|(_, stat)| stat.pgid == pgid)
+            .map(|(&pid, _)| pid)
+            .collect())
+    }
 }
 
 const ROOT: Proc = Proc {
@@ -1719,6 +1751,51 @@ fn a_stopped_boundary_is_restaged_only_under_the_run_and_settings_its_session_wa
         identity_differences(&another_run, &held, &same()),
         ["the run of the session record"]
     );
+}
+
+// Given: the launcher's group judged from a table that scripts it (as on macOS, whatever the
+//        host kernel holds under the synthetic PID)
+// When: the leader runs, is another process now, is absent, or is refused (EPERM)
+// Then: only the table is read: running is refused as such, the rest is gone, and a refused
+//       leader stays "cannot be observed", never "gone"
+#[test]
+fn the_launchers_group_is_judged_from_the_given_source_only() {
+    let running = Table::default().running(ROOT.pid, ROOT.start);
+    assert_eq!(
+        confirm_group_gone(running.group_source(), ROOT),
+        Err(IntentRefusal::TreeStillRunning(vec![ROOT]))
+    );
+    let reused = Table::default().running(ROOT.pid, ROOT.start + 1000);
+    for table in [Table::default(), reused] {
+        assert_eq!(confirm_group_gone(table.group_source(), ROOT), Ok(()));
+    }
+    let refused = Table {
+        foreign: vec![ROOT.pid],
+        ..Table::default()
+    };
+    assert!(
+        matches!(
+            confirm_group_gone(refused.group_source(), ROOT),
+            Err(IntentRefusal::TreeUnobservable(why)) if why.contains("Operation not permitted")
+        ),
+        "{:?}",
+        confirm_group_gone(refused.group_source(), ROOT)
+    );
+}
+
+// Given: a source that does not name its own groups (the host's table)
+// When: the launcher's group is judged from it away from macOS, where the kernel cannot be read
+// Then: it is the kernel that was asked: "cannot be observed", not "gone"
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_source_without_its_own_groups_is_judged_by_the_kernel() {
+    assert!(matches!(
+        confirm_group_gone(
+            crate::provider::claude_agent_sdk::session::LinuxProc.group_source(),
+            ROOT
+        ),
+        Err(IntentRefusal::TreeUnobservable(_))
+    ));
 }
 
 // Given: on macOS, a record whose root is a running process group's leader, with no init

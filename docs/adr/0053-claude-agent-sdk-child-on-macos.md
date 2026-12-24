@@ -62,8 +62,8 @@ store; it does not prove which account a misbehaving child talks to.
 
 - **The profile's own credential.** The child must read and refresh it. A compromised CLI can send
   it to the official hosts; it cannot send it anywhere else.
-- **The launch's own areas**: its transcript copy, config directory, private HOME, TMPDIR and work
-  directory are writable by the child. A tampered transcript copy is caught only as far as the
+- **The launch's own areas**: its transcript copy, config directory, private HOME and TMPDIR are
+  writable by the child (the shared working directory is readable, not writable; D3). A tampered transcript copy is caught only as far as the
   existing resume checks reach (binding, confirmed position, versions).
 - **Descendants that leave the process group** (ADR 0052 gap 2) survive the stop and keep the
   child's access, including write access to the profile store, until they exit. See D4.
@@ -265,7 +265,8 @@ frames, so no remapping is needed):
 |---|---|---|
 | Runtime closure (`ro_paths` of `bundle.json`) | read, map-executable | Libraries outside it come from the dyld shared cache, as in step 10. |
 | System reads | read | The step 10 set: the dyld cache directory, a data read of `/`, the reviewed `sysctl` names, `/dev/null` and similar; time zone data; the system ICU data (`/usr/share/icu`), which the pinned CLI cannot answer without (measured in step 5). Not `/usr/bin`, not the user's home. |
-| Work directory, private HOME and TMPDIR | read-write | `/private/tmp/evorch-cw-<uid>/<key>/{w,h,t}`: made empty again at every launch and emptied once the launch is confirmed stopped, at the same path for every launch of one session and role (`<key>` hashes the run, the session and the role). See the child area below. The rest of `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
+| Work directory | read, not write | `/private/tmp/evorch-cw-<uid>/work`: one empty directory for every launch of this user, checked at each launch to be an empty private directory and made empty again if it is not. See the child area below. |
+| Private HOME and TMPDIR | read-write | `/private/tmp/evorch-cw-<uid>/<key>/{h,t}`: made empty again at every launch and emptied once the launch is confirmed stopped, at the same path for every launch of one session and role (`<key>` hashes the run, the session and the role). See the child area below. The rest of `/tmp`, `/private/tmp` and the user's `/private/var/folders` stay closed. |
 | Transcript directory (`CLAUDE_CONFIG_DIR`) | read-write | The run's own, as on Linux; for sign-in and the account check, their staging directories. |
 | Profile store (live launches) or staging store (sign-in, account check) | read-write on the directory's contents | Not its parent, so the child cannot rename or replace it. The bridge checks the store's device and inode against what the host checked before it starts the CLI, as on Linux (`StoreChanged`). The legacy `<store>.lock` sibling stays closed; the CLI continues without it. |
 | Ancestors of the above | metadata only, as literals | As ADR 0052 profile item 4. |
@@ -279,7 +280,12 @@ working directory in every request and shows the model paths under its temporary
 a path below the core's data directory would put the account name in the prompt; and when a
 relaunch of a session has another working directory, the CLI adds a "working directory changed"
 reminder to the conversation, which changes what the model sees and breaks the cache prefix. A
-session's stable path avoids both. The transcript directory stays below the core's data
+session's stable HOME and TMPDIR avoid both. The working directory is one for all launches (measured
+in step 5): the CLI writes it into the first block of every session's first message, so a working
+directory of each session would make two sessions differ from their first message on, and a new
+session that replays a run's history (a staged candidate, a restaged boundary, a restart) would
+lose the old session's prompt cache from there, which Linux's `/work` keeps. The child only reads
+it; it is empty and holds nothing of any session. The transcript directory stays below the core's data
 directory; the CLI names it only in the source line of an image a tool returned.
 
 Everything else, including `~/Library/Keychains`, falls to `(deny default)`. The ADR 0052 check that
@@ -356,6 +362,22 @@ the proxy variables and the fixed variables the bridge already sets. Nothing els
 The bridge sets `PATH` and `CLAUDE_CODE_TMPDIR` only for a launch that had a `boundary` frame,
 and both spawns check them.
 
+**Requests the darwin CLI may add (measured in step 5).** With the same bridge environment as on
+Linux (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` included), the pinned darwin CLI may ask the API
+host for `GET /api/claude_code/policy_limits` and `GET /api/claude_code/settings`, at most once
+each at the start of a CLI process, before its first turn; the Linux CLI of the same pin makes
+neither. Whether it does depends on the host: seen on a developer Mac and in the CI bridge suite,
+not in the CI stage-2 suite. Both go through the relay to `api.anthropic.com`, which the egress
+policy already allows, carry the session's credential like the profile lookup, and come before any
+Messages request, so they cause no resend. Recorded as a macOS CLI difference, not blocked: each
+stage-2 fixture asserts the exact sequence of requests in arrival order (method, host and path, the
+query split off), and the two requests are accepted only on macOS, only at the known places of
+that sequence (after a CLI process's credential lookups, before its first Messages request), and
+each at most once there. The expired-credential start, whose first CLI looks up, refreshes and
+looks up again before the one restart, has two such places; a single send has one and nothing
+after its Messages request. Resembling requests, late or repeated ones, extra ones spread over the
+two places of a restart and requests after a failed send are refused by fixtures of their own.
+
 **Mach services and the rest.** Start from none, as for the `run_js` worker. Any service the
 measurement shows Node or the CLI cannot run without is added by exact name with a reason and a
 test; the Security subsystem, Launch Services, the pasteboard and Apple Events are never added.
@@ -364,6 +386,19 @@ System V IPC falls to the default deny; `process-info*` and `signal` only for `s
 import, aborts when `uname` fails, and Seatbelt fails `uname` as a whole when that name is denied
 (measured in step 5). On Linux the UTS namespace hides the host name; on macOS the child can read
 it. Noted as a gap.
+
+*Measured in step 5b* (the macOS CI job's "Seatbelt denials of the SDK child" step, which groups
+what Seatbelt denied to the bundle's `node` and CLI during the SDK suites, with every session,
+turn and sign-in of those suites succeeding). No Mach service is added. Denied, and not needed:
+for the CLI `com.apple.FSEvents` (its file watcher), `com.apple.SecurityServer` and
+`com.apple.securityd.xpc` (the Security subsystem, never added), `com.apple.logd` and
+`com.apple.system.notification_center`; for both `com.apple.system.opendirectoryd.libinfo` (the
+user lookup, which falls back after the denied read of `/private/etc/passwd`). `trustd` is never
+asked for, so it is not added either. The other denials are reads outside the closure
+(`/Library`, the cryptex roots, logging and security preference files, `/dev/dtracehelper`), a
+few `sysctl` names outside the reviewed set, and the self-check's own probes (port 443 on the
+documentation addresses, the canary ports and the Unix probe socket). The step is a measurement,
+not a gate; a later pin's run shows any change.
 
 *Alternatives.* (a) A forwarder in the child on a port the host chose: needs bind and inbound rules
 for every launch and leaves a window in which another process can take the port. (b) All loopback
@@ -377,7 +412,8 @@ not relied on.
 - `process-exec` is allowed only for three literal paths: the bundle's `node`, the pinned CLI and
   the stand-in. Everything else the CLI tries on macOS (`defaults`, `open`, `osascript`,
   `launchctl`, `git`, `ps`, `/usr/bin/security` and so on) fails, and the product gate shows that
-  each launch mode still works.
+  each launch mode still works. Measured in step 5b (D3, Mach services): the only other exec the
+  pinned CLI tried during the SDK suites is `/bin/sh`, denied, with no launch mode affected.
 - **Retirement evidence on macOS.** ADR 0048 makes several steps wait until a launch's process tree
   is confirmed gone: releasing a resident place, keeping a transcript copy, the sign-in and its
   account check, the re-proof launch, the summary boundaries (including the observed-429 case,
@@ -416,22 +452,36 @@ not relied on.
   the group is gone, not that no descendant remains. This is accepted for this child by owner
   decision 2, which accepts it for every operation above. Two things narrow it: the exec
   allowlist means a descendant can only be one of the three binaries, and a regression test for
-  the pin stops each launch mode (normally, by cancellation and by owner death) and checks, against
-  a process baseline taken before the launch in a test that runs alone, that no process started by
-  the launch remains. A CLI version that leaves its group fails that test and needs a new decision.
+  the pin (`claude_agent_sdk_survivor`, run alone in the macOS job) checks, against a process
+  baseline taken before the launch, that no process started by the launch remains after its stop.
+  It covers the resident session (shut down after a turn, retired while its CLI waits for a held
+  answer, its start cancelled while the CLI's held profile lookup waits, its start dropped as soon
+  as the bridge's Node runs, and its owner killed with `SIGKILL` after a turn), a structured
+  auxiliary request, the `WebSearch` session, the `/btw` fork (each answered, then cancelled while
+  its held Messages request waits), the sign-in's login (released at its page), the account check
+  after it and the re-proof after a rotated credential (each answered, then cancelled at its held
+  profile lookup). The evidence before a stop differs by kind: an in-flight cancellation or
+  retirement waits until the held request has arrived and the CLI's process is listed while the
+  operation is still alive; an answered call has the CLI's answer; the login has its page and a
+  listed CLI; the owner is killed after a completed turn and a listed CLI. The early Node case only
+  shows that Node ran; it does not show that the CLI is absent or that `start` was not yet sent,
+  so cancellation with a running CLI rests on the held-lookup case. A CLI version that leaves its
+  group fails that test and needs a new decision.
 - A survivor also keeps its profile's permission to connect to the launch's relay port after the
   host closed that listener; if an unrelated local service later takes the same port, the survivor
   could reach it. This needs both an escape and a port reuse; noted under the same owner decision,
   not defended.
-- Private HOME, TMPDIR and work directories keep one path for every launch of a session and role
-  (D3, the child area), so a survivor of one launch keeps the profile's permission on the
+- Private HOME and TMPDIR keep one path for every launch of a session and role (D3, the child
+  area), so a survivor of one launch keeps the profile's permission on the
   directories that the session's next launch uses and can see that launch's files there. This
   needs an escape and is noted under the same owner decision, not defended; the paths are stable
   because a new path per launch changes what the model sees (D3). The directories are emptied once
   the launch is confirmed stopped and made again, empty, at the next launch, so what one launch
   wrote (an input image the CLI keeps below TMPDIR, say) does not stay on disk after it or reach
   the next launch. The transcript directory and the profile store stay at their paths (they must
-  persist); a survivor keeps access to them, which the threat model lists as not protected.
+  persist); a survivor keeps access to them, which the threat model lists as not protected. The
+  working directory is one for every launch, but no launch can write to it, so it carries nothing
+  from one launch to another.
 
 ### D5. CI: Nix in the macOS job
 

@@ -324,7 +324,7 @@ impl World {
         &self,
         id: &str,
         detached: bool,
-    ) -> workbench_protocol::views::Page<workbench_protocol::namespaces::lanes::LaneSummary> {
+    ) -> workbench_protocol::namespaces::lanes::LanePage {
         let QueryReply::Lanes(LanesReply::Lanes(page)) = self
             .web(
                 id,

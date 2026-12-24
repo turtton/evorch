@@ -671,8 +671,8 @@ fn head_rows(
     let mut head = format!(
         "### {}/{total} 呼出し={} 名前={} 結果={status}",
         index + 1,
-        json_str(found.call.id),
-        json_str(found.call.name),
+        json_str(&super::sdk_projection::displayed(found.call.id)),
+        json_str(&super::sdk_projection::displayed(found.call.name)),
     );
     if let Some(targets) = target_identifiers(found.call.input) {
         head.push_str(&format!(" 対象={}", json_value(&targets)));

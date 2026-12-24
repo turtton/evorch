@@ -272,28 +272,96 @@ fn trigger_targets_and_protection_sources_have_keyed_query_plans() {
     }
 }
 
+/// Grows the fixture family `a` to `members` members (thread `a` plus runs).
+fn grow_to(db: &Database, req: &mut OnlineRequest, members: usize) {
+    let extra = members - 2;
+    db.conn
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 WHERE ?1>=1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO thread_runs SELECT printf('extra-%05d',i),'a','ra',0 FROM n",
+            [extra as i64],
+        )
+        .unwrap();
+    req.expected
+        .runs
+        .extend((1..=extra).map(|i| format!("extra-{i:05}")));
+    req.expected.runs.sort();
+}
+
 #[test]
 fn adopted_member_limit_and_one_above_are_atomic() {
     let (db, mut req) = fixture();
-    let limit = OnlineBudget::default().members;
-    for i in 0..limit - 2 {
-        let id = format!("extra-{i:04}");
-        db.conn
-            .execute("INSERT INTO thread_runs VALUES(?1,'a','ra',0)", [&id])
-            .unwrap();
-        req.expected.runs.push(id);
-    }
-    req.expected.runs.sort();
+    let budget = OnlineBudget {
+        members: 64,
+        ..Default::default()
+    };
+    grow_to(&db, &mut req, budget.members);
     assert!(matches!(
-        db.retention_online_prepare(&req, OnlineBudget::default())
-            .unwrap(),
+        db.retention_online_prepare(&req, budget).unwrap(),
         OnlineOutcome::Ready(_)
     ));
     db.conn
         .execute("INSERT INTO thread_runs VALUES('overflow','a','ra',0)", [])
         .unwrap();
-    assert_hold(&db, &req, OnlineBudget::default(), "ClosureMemberBudget");
+    assert_hold(&db, &req, budget, "ClosureMemberBudget");
 }
+
+#[test]
+fn a_fully_archived_expired_family_of_65_members_is_deleted_under_the_default_budget() {
+    let (db, mut req) = fixture();
+    grow_to(&db, &mut req, 65);
+    assert_eq!(req.expected.threads.len() + req.expected.runs.len(), 65);
+    let fence = Fence::default();
+    let OnlineOutcome::Confirmed(confirmed) =
+        confirm(&db.conn, &req, OnlineBudget::default(), &fence).unwrap()
+    else {
+        panic!("a 65-member family must not be held under the default budget");
+    };
+    assert_eq!(confirmed.runs, req.expected.runs);
+    let tombstones = db.tombstones().unwrap();
+    assert!(tombstones.contains_thread("a"));
+    assert!(req.expected.runs.iter().all(|r| tombstones.contains_run(r)));
+    assert_eq!(fence.published.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_family_above_1024_members_is_still_held_by_the_member_budget() {
+    let (db, mut req) = fixture();
+    grow_to(&db, &mut req, 1_025);
+    assert_hold(&db, &req, OnlineBudget::default(), "ClosureMemberBudget");
+    // The other limits widened, the member limit alone decides: 1,024 is the last family that
+    // is accepted and one member more is held before anything is deleted.
+    let wide = OnlineBudget {
+        edges: u64::MAX / 4,
+        side_effect_rows: usize::MAX / 4,
+        ..Default::default()
+    };
+    assert!(matches!(
+        db.retention_online_closure("a", wide).unwrap(),
+        OnlineOutcome::Hold("ClosureMemberBudget")
+    ));
+    let (db, mut req) = fixture();
+    grow_to(&db, &mut req, 1_024);
+    assert!(matches!(
+        db.retention_online_prepare(&req, wide).unwrap(),
+        OnlineOutcome::Ready(_)
+    ));
+}
+
+#[test]
+fn a_1024_member_family_is_held_by_the_edge_budget_and_then_the_row_budget_not_the_member_budget() {
+    // One thread with 1,023 runs costs about 12 closure edges and 3 side-effect rows per run, so
+    // the default edge (2,048) and row (1,024) budgets end a family long before 1,024 members.
+    let (db, mut req) = fixture();
+    grow_to(&db, &mut req, 1_024);
+    assert_hold(&db, &req, OnlineBudget::default(), "ClosureEdgeBudget");
+    let edges_widened = OnlineBudget {
+        edges: u64::MAX / 4,
+        ..Default::default()
+    };
+    assert_hold(&db, &req, edges_widened, "SideEffectRowBudget");
+}
+
 #[test]
 fn failed_reclaim_family_does_not_starve_the_next_live_writer_page() {
     let (db, req) = fixture();

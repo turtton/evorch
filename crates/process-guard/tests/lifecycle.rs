@@ -1429,9 +1429,13 @@ fn slow_chunk_peer_cannot_extend_absolute_handshake_deadline() {
     let source = temp.path().join("clock.c");
     let library = temp.path().join("clock.so");
     // A standalone raw-helper fixture only: no product fault switch and no
-    // change to the production env_clear launch. Each consumed chunk advances
-    // a frozen monotonic clock by one second and emits an event. No sleep or
-    // real-time speed assertion. This catches resetting the deadline per frame.
+    // change to the production env_clear launch. Each fully consumed frame
+    // advances a frozen monotonic clock by one second and emits one event. The
+    // frame is counted from the bytes read, so it does not matter whether the
+    // helper reads the header and body together or separately (a per-read tick
+    // let the helper expire on a frame's header before the parent counted the
+    // frame's remaining notifications, #1996). No sleep or real-time speed
+    // assertion. This catches resetting the deadline per frame.
     std::fs::write(
         &source,
         r#"
@@ -1443,9 +1447,12 @@ fn slow_chunk_peer_cannot_extend_absolute_handshake_deadline() {
 #include <sys/socket.h>
 #include <errno.h>
 static long ticks;
+static long pending;
+static long frame_len=1;
 static int note=-1;
 __attribute__((constructor)) static void init(void) {
     const char *s=getenv("GUARD_FIXTURE_CLOCK_FD"); if(s) note=atoi(s);
+    s=getenv("GUARD_FIXTURE_FRAME_LEN"); if(s && atol(s)>0) frame_len=atol(s);
 }
 int clock_gettime(clockid_t id,struct timespec *out) {
     static int (*real)(clockid_t,struct timespec*);
@@ -1458,7 +1465,10 @@ int clock_gettime(clockid_t id,struct timespec *out) {
 static void consumed(int fd,ssize_t count) {
     int save=errno,kind=0; socklen_t len=sizeof(kind);
     if(note>=0 && count>0 && !getsockopt(fd,SOL_SOCKET,SO_TYPE,&kind,&len) && kind==SOCK_STREAM) {
-        ++ticks; if(write(note,"R",1)!=1) _exit(120);
+        pending+=count;
+        while(pending>=frame_len) {
+            pending-=frame_len; ++ticks; if(write(note,"R",1)!=1) _exit(120);
+        }
     }
     errno=save;
 }
@@ -1490,6 +1500,7 @@ ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
             .unwrap()
             .success()
     );
+    let frame_len = wire::frame(wire::Kind::LaunchChunk, b"x").unwrap().len();
     let (mut events, write_events) = UnixStream::pair().unwrap();
     let high = unsafe { libc::fcntl(write_events.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
     assert!(high >= 64);
@@ -1501,7 +1512,8 @@ ssize_t recvmsg(int fd,struct msghdr *msg,int flags) {
     let mut command = helper_command(&rt, &name, unsafe { libc::getuid() });
     command
         .env("LD_PRELOAD", &library)
-        .env("GUARD_FIXTURE_CLOCK_FD", high.to_string());
+        .env("GUARD_FIXTURE_CLOCK_FD", high.to_string())
+        .env("GUARD_FIXTURE_FRAME_LEN", frame_len.to_string());
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(high, libc::F_SETFD, 0) < 0 {

@@ -109,9 +109,9 @@ impl ChildPaths {
     }
 }
 
-/// The child's own directories of a macOS launch ([`super::child_area`]): stable for every
-/// launch of one session and role, made empty again each time, and named by paths that carry no
-/// host identity.
+/// The child's directories of a macOS launch ([`super::child_area`]): the working directory
+/// every launch shares, and HOME and TMPDIR stable for every launch of one session and role and
+/// made empty again each time; named by paths that carry no host identity.
 #[cfg(target_os = "macos")]
 fn child_area_of(config: &BridgeConfig) -> std::io::Result<super::child_area::ChildArea> {
     let role = if config.reverify {
@@ -1856,13 +1856,8 @@ async fn sandboxed_command(
             .iter()
             .map(|path| real(path))
             .collect::<Result<_, _>>()?,
-        read_files: ca_file.into_iter().collect(),
-        writable: vec![
-            dirs.work.clone(),
-            dirs.home.clone(),
-            dirs.tmp.clone(),
-            config_dir,
-        ],
+        read_files: ca_file.into_iter().chain([dirs.work.clone()]).collect(),
+        writable: vec![dirs.home.clone(), dirs.tmp.clone(), config_dir],
         store: auth_dir,
         proxy_port,
         loopback_listener: config.login,
@@ -1882,9 +1877,6 @@ async fn sandboxed_command(
     Ok((command, paths))
 }
 
-/// What is noted for the run about the retirement of a launch that ended before it was a session.
-/// The check of a changed credential notes a fixed kind only: the retirement's error can hold
-/// the lines of `/proc`, and the note reaches the caller that ends the run.
 /// The `boundary` frame of a macOS launch and the probes it names (ADR 0053 D3), bound in a
 /// private directory of the run area that the boundary does not open. `None` elsewhere.
 fn launch_boundary(
@@ -1924,6 +1916,9 @@ fn launch_boundary(
     Ok(Some((probes.frame(proxy_port, standin), probes)))
 }
 
+/// What is noted for the run about the retirement of a launch that ended before it was a session.
+/// The check of a changed credential notes a fixed kind only: the retirement's error can hold
+/// the lines of `/proc`, and the note reaches the caller that ends the run.
 fn retirement_record(error: &RetireError, reverify: bool) -> String {
     if reverify {
         NotRetired::of(error).to_string()
