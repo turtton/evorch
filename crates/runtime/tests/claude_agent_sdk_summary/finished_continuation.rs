@@ -347,3 +347,115 @@ async fn an_errored_root_without_an_sdk_run_dir_is_refused_then_continued_after_
     assert_eq!(occurrences(&texts, "first message"), 1, "{texts:?}");
     assert_eq!(occurrences(&texts, "second message"), 1, "{texts:?}");
 }
+
+fn marked_input() -> sdk::AcceptedInput {
+    sdk::AcceptedInput {
+        prompt_id: "prompt-planted".into(),
+        position: 3,
+        text_digest: sdk::AcceptedInput::digest_of("carry on"),
+    }
+}
+
+fn intent_bytes(rig: &Rig) -> Vec<u8> {
+    let [dir] = rig.run_dirs().try_into().expect("one run dir");
+    std::fs::read(dir.join("intent.json")).expect("the mark is on disk")
+}
+
+// Given: a stopped SDK root whose continuation was started (a staged mark) but whose new session
+//        never took the run over, so that nothing says whether the host committed the boundary
+// When: its user sends a message, presses Continue, or resumes it
+// Then: each is refused with a reason, nothing is sent and the mark is the bytes it was; the run
+//       is neither started afresh nor summarized again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_mark_refuses_every_entry_and_stays_as_it_was() {
+    let (rig, _, run) = stopped_chat().await;
+    let [dir] = rig.run_dirs().try_into().expect("one run dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    sdk::write_finished_mark_for_tests(
+        &run.to_string(),
+        Some(("boundary-planted", "ckpt-planted")),
+        marked_input(),
+    )
+    .unwrap();
+    let marked = intent_bytes(&rig);
+    let before = rig.mock.requests().len();
+
+    let refused = continue_with(&rig, run, "carry on");
+    let Err(runtime::RuntimeError::RunRestoreFailed {
+        reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
+        ..
+    }) = refused
+    else {
+        panic!("a message must be refused over a staged mark: {refused:?}");
+    };
+    assert!(reason.contains("was started"), "{reason}");
+    assert!(reason.contains("nothing was sent"), "{reason}");
+    let pressed = rig.runtime.resume_chat_observed(
+        run,
+        run_config(),
+        rig.runtime.observe_chat_resume(run).confirming_stop(),
+    );
+    assert!(pressed.is_err(), "Continue is refused too: {pressed:?}");
+    let resumed = rig.runtime.resume_chat(run, run_config());
+    assert!(resumed.is_err(), "a plain resume is refused: {resumed:?}");
+    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
+    assert_eq!(intent_bytes(&rig), marked, "the mark is untouched");
+}
+
+// Given: a stopped SDK root that accepted a message (a pending mark) and whose core stopped
+//        before the message reached its new session
+// When: its user presses Continue with an empty composer, then sends another message
+// Then: Continue cannot deliver it (no refusal was shown for it in this core) and is refused
+//       with the reason, nothing is sent; the next message takes the mark up again and is
+//       delivered once, as the only input
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_mark_from_an_earlier_core_is_taken_up_again_by_the_next_message() {
+    let (rig, _, run) = stopped_chat().await;
+    sdk::write_finished_mark_for_tests(&run.to_string(), None, marked_input()).unwrap();
+    let mut events = rig.bus.subscribe();
+    let before = rig.mock.requests().len();
+    let checkpoints = stored_checkpoints(&rig, run).len();
+
+    let pressed = rig.runtime.resume_chat_observed(
+        run,
+        run_config(),
+        rig.runtime.observe_chat_resume(run).confirming_stop(),
+    );
+    assert!(
+        pressed.is_err(),
+        "Continue has nothing to deliver: {pressed:?}"
+    );
+    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
+
+    continue_with(&rig, run, "a new message").unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &mut events, run, before, checkpoints).await;
+    assert_eq!(occurrences(&texts, "a new message"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "carry on"), 0, "{texts:?}");
+}
+
+// Given: a stopped SDK root continued after a refusal and Continue
+// When: its user presses Continue again right away
+// Then: nothing more is granted, started or sent
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_continue_changes_nothing() {
+    let (rig, _, run) = stopped_chat().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let before = rig.mock.requests().len();
+    let checkpoints = stored_checkpoints(&rig, run).len();
+    continue_with(&rig, run, "carry on").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    press_continue(&rig, run);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_continued(&rig, &mut events, run, before, checkpoints).await;
+
+    let sent = rig.mock.requests().len();
+    let observation = rig.runtime.observe_chat_resume(run).confirming_stop();
+    let _ = rig
+        .runtime
+        .resume_chat_observed(run, run_config(), observation);
+    assert_eq!(rig.mock.requests().len(), sent, "no request was added");
+    assert_eq!(stored_checkpoints(&rig, run).len(), checkpoints + 1);
+}
