@@ -762,7 +762,12 @@ async fn restore_after_selecting(project: &str, profile: &str, pin_kept: bool) {
             role_chain(&marks[1]),
             "the switch is the first restored request: {marks:?}"
         );
-        cache::assert_usage_reuse(&usage[usage.len() - 4..], 2);
+        // The switch and the normal turn after it, cut at request boundaries: the core reports
+        // diagnostics (context checkpoints, ...) between requests in a number that is not
+        // fixed, so the count of events cannot tell where a request starts.
+        let requests = by_request(usage);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        cache::assert_usage_reuse(&requests[1..].concat(), 2);
     }
     w.finish(&[restored]).await;
 }
