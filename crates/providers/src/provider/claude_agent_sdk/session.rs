@@ -1104,7 +1104,7 @@ impl BridgeSession {
                 // The account and the kind of sign-in are matched before the host can hand
                 // the session any input: a refusal here has sent nothing.
                 if let AuthLaunch::Live(profile) = &config.launch
-                    && let Err(refusal) = profile.verify(&account, proof.as_ref())
+                    && let Err(refusal) = profile.verify(&account, proof.as_ref(), &config.run_id)
                 {
                     return Err(refusal.into());
                 }
