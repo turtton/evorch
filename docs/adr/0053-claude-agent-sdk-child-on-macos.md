@@ -621,9 +621,14 @@ and that the run left nothing in the child area, then removes the configuration 
 prints only step names, the number of offered models, booleans and token counts; no token,
 account identifier or code is printed, written or committed.
 
-*Result.* Pending. Two waits for the code (2026-12-24) ended without one, so nothing reached the
-account; each left no process and no file behind. Until a run passes, the platform switch and the
-`verified` pin of this step stay unmerged.
+*Result.* Passed on 2026-12-24 on an Apple Silicon Mac with the 0.3.355 / 2.1.355 darwin bundle
+(the CLI hash of `pin.json`): the sign-in proved an account and was saved with no process left;
+the turn was answered (958 input and 4 output tokens); the start refreshed the expired credential
+(a new access token with an expiry in the future); after the release no process of any launch was
+left and the run left no entry in the child area; the managed profile was then removed. Earlier
+attempts the same day are not counted: three waits ended without a code, and one signed in and was
+then refused by the bridge before any request because the check sent an empty tool catalog (fixed
+in the check). This is the check that the plan required before the switch was turned on.
 
 ## Consequences
 
