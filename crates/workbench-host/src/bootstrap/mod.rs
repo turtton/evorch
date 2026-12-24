@@ -977,6 +977,7 @@ impl BootstrappedHost {
             if let Some(runtime) = settings_runtime.upgrade() {
                 runtime.reload_model_settings(&config);
                 runtime.apply_auto_review_prompt(&config);
+                runtime.apply_merge_required_checks(&config);
             }
             Ok(())
         });
@@ -1103,6 +1104,7 @@ impl BootstrappedHost {
         // The saved workspace access is declared, so the regions an agent can write are known:
         // judge the user's review guidance now, before any run starts or is restored.
         runtime.apply_auto_review_prompt(&config);
+        runtime.apply_merge_required_checks(&config);
         // Install the same live collector before any deferred automatic recovery.
         let graph_collector = if let Some(collector) = planned_collector {
             collector

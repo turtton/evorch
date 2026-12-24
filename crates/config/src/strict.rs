@@ -214,6 +214,7 @@ const SANDBOX_KEYS: &[&str] = &[
     "escalation_approval",
     "escalate_to_user_on_deny",
     "auto_review_prompt",
+    "merge_required_checks",
     "macos",
 ];
 const SANDBOX_MACOS_KEYS: &[&str] = &["homebrew"];

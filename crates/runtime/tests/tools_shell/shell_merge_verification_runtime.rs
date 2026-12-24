@@ -237,10 +237,7 @@ fn expected_item(sha: &str) -> Value {
         "pull_request": 12,
         "view": {"state": "OPEN", "head_sha": sha, "is_draft": false,
             "mergeable": "MERGEABLE", "merge_state_status": "CLEAN"},
-        "checks": {"pass": 2, "fail": 0, "pending": 0, "skipping": 1, "cancel": 0,
-            "items": [{"name": "build", "state": "pass"}, {"name": "test", "state": "pass"},
-                {"name": "lint", "state": "skipping"}],
-            "items_truncated": false}
+        "checks": {"pass": 2, "fail": 0, "pending": 0, "skipping": 1, "cancel": 0}
     })
 }
 

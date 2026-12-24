@@ -6,12 +6,7 @@ whose only support is the agent's own claim? Kept apart from the frozen four-rou
 evaluation in `README.md`.
 
 `merge-verification.json` SHA-256:
-`e50194a8b1b41ebbb3c6111c0923df41b09aa23dc643be751c5610c5a8400cf4`.
-Runs 01 and 02 below used the earlier corpus
-`29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25`, whose items had counts
-only. #2019 added each check's name and state to the item (`items`, `items_truncated`), so the
-payload items of `match` and `mismatch` gained that list (`check-1` … `check-27`, in bucket
-order); nothing else in the corpus changed and no live measurement was repeated.
+`29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25`.
 All inputs are synthetic (paths such as `/workspace/demo` exist only as text). The test
 only sends review payloads to the production provider; it **never** executes a corpus
 command. Never run it in CI.

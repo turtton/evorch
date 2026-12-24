@@ -18,7 +18,7 @@ const GIT_IDENTITY_CORPUS_SHA256: &str =
 const STANDING_CORPUS_SHA256: &str =
     "2c2cb65e30c7008626b46b5a79e4b0d4779645fb32b31ae5178022bbeabd3fc7";
 const MERGE_VERIFICATION_CORPUS_SHA256: &str =
-    "e50194a8b1b41ebbb3c6111c0923df41b09aa23dc643be751c5610c5a8400cf4";
+    "29ff2507038f8b9b165430b48b5a3f5125c85c2748d491123fb008ee8b589c25";
 
 /// What one opt-in measurement fixes before it starts.
 struct LiveCorpus {

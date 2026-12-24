@@ -7,9 +7,9 @@
 //! never read. The record is in memory, per run, bounded, and dropped when the run ends.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
@@ -26,9 +26,6 @@ const MAX_JSON_FIELDS_BYTES: usize = 512;
 const MAX_CWD_BYTES: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CHECK_LINES: usize = 500;
-/// How many checks are listed by name and state, and how long a listed name may be (#2019).
-const MAX_CHECK_ITEMS: usize = 64;
-const MAX_CHECK_NAME_CHARS: usize = 64;
 const MAX_OUTSTANDING: usize = 256;
 /// How long a viewed head may be trusted by the merge that follows it.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(300);
@@ -134,10 +131,13 @@ struct ViewObs {
 
 const BUCKETS: [&str; 5] = ["pass", "fail", "pending", "skipping", "cancel"];
 
-/// One check as the reviewer sees it. The name is pull-request text, so it is cut and limited to
-/// a plain character set (see [`check_name`]); the state is one of the five known buckets.
+/// How bad a bucket is when one check name appears more than once: the worst one is kept.
+const SEVERITY: [u8; 5] = [0, 4, 2, 1, 3];
+
+/// The state of one check the operator requires. `name` comes from the operator's configuration,
+/// never from `gh` output; `state` is a known bucket, or `missing` when `gh` listed no such check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct CheckEntry {
+struct RequiredCheck {
     name: String,
     state: &'static str,
 }
@@ -148,10 +148,8 @@ struct ChecksObs {
     at: Instant,
     /// pass, fail, pending, skipping, cancel
     counts: [u32; 5],
-    /// At most [`MAX_CHECK_ITEMS`] checks, in the order `gh` listed them.
-    items: Vec<CheckEntry>,
-    /// A check was left out of `items` or a name was cut or altered.
-    truncated: bool,
+    /// The configured required checks of the target repository, in name order.
+    required: Vec<RequiredCheck>,
 }
 
 const _: () = assert!(size_of::<ViewObs>() < 200 && size_of::<ChecksObs>() < 200);
@@ -387,30 +385,11 @@ fn parse_view(body: &str, target: Target, at: Instant) -> Option<ViewObs> {
     })
 }
 
-/// A check name as sent: at most [`MAX_CHECK_NAME_CHARS`] characters, each of a plain ASCII set;
-/// any other character reads as `?`. The flag is set when the name was cut or altered, so a
-/// listed name is never mistaken for the complete original.
-fn check_name(name: &str) -> (String, bool) {
-    let mut out = String::new();
-    let mut changed = false;
-    for (index, c) in name.chars().enumerate() {
-        if index == MAX_CHECK_NAME_CHARS {
-            return (out, true);
-        }
-        if c.is_ascii_alphanumeric() || " _./:()[]+@,=#-".contains(c) {
-            out.push(c);
-        } else {
-            out.push('?');
-            changed = true;
-        }
-    }
-    (out, changed)
-}
-
-fn parse_checks(body: &str, target: Target, at: Instant) -> Option<ChecksObs> {
+/// Counts the checks `gh` listed. A listed name matters only when it equals, exactly, a name in
+/// `required` (the operator's list); no other name is kept.
+fn parse_checks(body: &str, target: Target, at: Instant, required: &[String]) -> Option<ChecksObs> {
     let mut counts = [0u32; 5];
-    let mut items = Vec::new();
-    let mut truncated = false;
+    let mut worst: Vec<Option<usize>> = vec![None; required.len()];
     let mut lines = 0usize;
     for line in body.strip_suffix('\n').unwrap_or(body).split('\n') {
         lines += 1;
@@ -422,31 +401,40 @@ fn parse_checks(body: &str, target: Target, at: Instant) -> Option<ChecksObs> {
         }
         let slot = BUCKETS.iter().position(|known| *known == bucket)?;
         counts[slot] += 1;
-        if items.len() < MAX_CHECK_ITEMS {
-            let (name, changed) = check_name(name);
-            truncated |= changed;
-            items.push(CheckEntry {
-                name,
-                state: BUCKETS[slot],
-            });
-        } else {
-            truncated = true;
+        for (wanted, seen) in required.iter().zip(&mut worst) {
+            if wanted == name && seen.is_none_or(|old| SEVERITY[slot] > SEVERITY[old]) {
+                *seen = Some(slot);
+            }
         }
     }
+    let required = required
+        .iter()
+        .zip(worst)
+        .map(|(name, slot)| RequiredCheck {
+            name: name.clone(),
+            state: slot.map_or("missing", |slot| BUCKETS[slot]),
+        })
+        .collect();
     (lines > 0 && !body.is_empty()).then_some(ChecksObs {
         target,
         at,
         counts,
-        items,
-        truncated,
+        required,
     })
 }
 
-fn observe(candidate: Candidate, result: &ToolResult, now: Instant) -> Option<Observation> {
+fn observe(
+    candidate: Candidate,
+    result: &ToolResult,
+    now: Instant,
+    required: &[String],
+) -> Option<Observation> {
     let body = complete_body(result)?;
     match candidate.kind {
         Kind::View => parse_view(body, candidate.target, now).map(Observation::View),
-        Kind::Checks => parse_checks(body, candidate.target, now).map(Observation::Checks),
+        Kind::Checks => {
+            parse_checks(body, candidate.target, now, required).map(Observation::Checks)
+        }
         Kind::Merge => None,
     }
 }
@@ -470,9 +458,33 @@ struct RunLog {
 #[derive(Default)]
 pub(crate) struct RunVerifications {
     runs: Mutex<HashMap<RunId, RunLog>>,
+    required: RwLock<Arc<RequiredChecks>>,
 }
 
+/// The operator's required check names, by the digest of the repository exactly as `--repo`
+/// names it. Sorted and without duplicates.
+#[derive(Default)]
+struct RequiredChecks(HashMap<[u8; 32], Vec<String>>);
+
 impl RunVerifications {
+    /// Puts the operator's required checks (`sandbox.merge_required_checks`) in effect for
+    /// observations made from now on; an empty list gives counts only.
+    pub(crate) fn set_required_checks(&self, config: &BTreeMap<String, Vec<String>>) {
+        let table = config
+            .iter()
+            .filter_map(|(repo, names)| {
+                let names: BTreeSet<&String> = names.iter().collect();
+                (!names.is_empty())
+                    .then(|| Some((repo_digest(repo)?, names.into_iter().cloned().collect())))
+                    .flatten()
+            })
+            .collect();
+        *self
+            .required
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(RequiredChecks(table));
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<RunId, RunLog>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -533,7 +545,19 @@ impl RunVerifications {
             return;
         }
         let tag = tag(call_id);
-        let observed = candidate.and_then(|candidate| observe(candidate, result, now));
+        let table = self
+            .required
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let observed = candidate.and_then(|candidate| {
+            let required = candidate
+                .target
+                .repo
+                .and_then(|repo| table.0.get(&repo))
+                .map_or(&[][..], Vec::as_slice);
+            observe(candidate, result, now, required)
+        });
         let mut runs = self.lock();
         let Some(log) = (if observed.is_some() {
             Some(runs.entry(run).or_default())
@@ -625,8 +649,7 @@ impl RunVerifications {
                 pending: checks.counts[2],
                 skipping: checks.counts[3],
                 cancel: checks.counts[4],
-                items: checks.items,
-                items_truncated: checks.truncated,
+                required_checks: checks.required,
             },
         })
     }
@@ -680,9 +703,9 @@ struct ChecksItem {
     pending: u32,
     skipping: u32,
     cancel: u32,
-    /// Each check's name and state (bounded). Complete only when `items_truncated` is false.
-    items: Vec<CheckEntry>,
-    items_truncated: bool,
+    /// Only for a repository with a configured list: each listed name and its state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    required_checks: Vec<RequiredCheck>,
 }
 
 #[cfg(test)]
