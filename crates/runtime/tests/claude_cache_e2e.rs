@@ -16,6 +16,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[path = "module_fix_delegate_fixture/mod.rs"]
 mod module_fix_delegate_fixture;
+#[path = "claude_cache_e2e/restored_pins.rs"]
+mod restored_pins;
 
 struct Oracle {
     /// The `max_tokens` the run sending the next request must carry.
@@ -29,6 +31,9 @@ struct Oracle {
     searches: Vec<Value>,
     /// API-key requests must never carry subscription-only transport headers.
     api_key_header_leaks: Vec<String>,
+    /// Answer every request with text, whatever the history holds: for a real runtime, which
+    /// has no tools to run.
+    answer_only: bool,
 }
 
 impl Default for Oracle {
@@ -42,6 +47,7 @@ impl Default for Oracle {
             cached: Vec::new(),
             searches: Vec::new(),
             api_key_header_leaks: Vec::new(),
+            answer_only: false,
         }
     }
 }
@@ -85,7 +91,10 @@ impl Respond for ClaudeEndpoint {
                 "usage":{"input_tokens":31,"output_tokens":7,"server_tool_use":{"web_search_requests":1}}
             }));
         }
-        let expected_max_tokens = self.0.lock().unwrap().expected_max_tokens;
+        let (expected_max_tokens, answer_only) = {
+            let oracle = self.0.lock().unwrap();
+            (oracle.expected_max_tokens, oracle.answer_only)
+        };
         assert_eq!(body["max_tokens"], expected_max_tokens);
         // The turn of the sending run: tool calls on its first two, an answer on the third.
         let turn = model_input["messages"]
@@ -93,7 +102,8 @@ impl Respond for ClaudeEndpoint {
             .unwrap()
             .iter()
             .filter(|message| message["role"] == "assistant")
-            .count();
+            .count()
+            .max(if answer_only { 2 } else { 0 });
         let mut normalized = model_input.clone();
         // Normalize only the moving Anthropic breakpoint, not nested arguments.
         for message in normalized["messages"].as_array_mut().unwrap() {
@@ -1410,20 +1420,19 @@ async fn claude_5_6_models_are_served_by_what_the_models_api_says() {
 
 // Given: a run whose first request was sent on a model described as taking thinking budgets
 // When: the composition is reloaded with the model described as adaptive (the run's pin store is
-//       carried over), a restart restores the run from its saved record, and a later description
-//       no longer supports the pinned effort
+//       carried over), and a later description no longer supports the pinned effort
 // Then: the run keeps sending the budget it started with and reuses its whole prompt, a new run
 //       takes the new description, a pin the model no longer supports is refused before sending
 //       with its reason and left as it was, and another effort derives again and goes through
 #[tokio::test]
-async fn a_runs_pin_survives_a_reload_and_a_restart_and_is_refused_not_changed() {
+async fn a_runs_pin_survives_a_reload_and_is_refused_not_changed() {
     let model_id = "claude-opus-4-5";
     let levels: Vec<String> = ["low", "medium", "high"].map(str::to_owned).to_vec();
     let a = harness_for(
         model_id,
         manual_listing(model_id),
         Some(levels.clone()),
-        5,
+        4,
         Limit::Preset(128_000),
     )
     .await;
@@ -1448,21 +1457,6 @@ async fn a_runs_pin_survives_a_reload_and_a_restart_and_is_refused_not_changed()
         .await
         .unwrap();
 
-    // Restart: a new composition that knows the run only by its saved record.
-    let saved = a.model.reasoning_pins().unwrap().snapshot("pinned-run");
-    assert!(saved.is_some());
-    mount_listing(
-        &a.server,
-        listing_with(model_id, &["low", "medium", "high"], true),
-    )
-    .await;
-    let (c, c_bus, _c_dir, _c_catalog) =
-        compose_for(&uri, model_id, Some(levels.clone()), Limit::Preset(128_000));
-    c.reasoning_pins()
-        .unwrap()
-        .seed("pinned-run", saved.as_ref(), None);
-    run.turn(&c, &c_bus, Some("high")).await.unwrap();
-
     // A later description no longer supports the pinned effort.
     mount_listing(&a.server, listing_with(model_id, &["low"], true)).await;
     let (d, d_bus, _d_dir, _d_catalog) =
@@ -1480,15 +1474,15 @@ async fn a_runs_pin_survives_a_reload_and_a_restart_and_is_refused_not_changed()
     assert!(refused.contains("To continue,"), "{refused}");
     assert_eq!(
         a.oracle.lock().unwrap().requests.len(),
-        4,
+        3,
         "nothing was sent"
     );
     run.turn(&d, &d_bus, Some("low")).await.unwrap();
 
     let oracle = a.oracle.lock().unwrap();
-    assert_eq!(oracle.requests.len(), 5);
-    // Requests 0, 1 and 3 are the pinned run before and after the reload and the restart.
-    for index in [0, 1, 3] {
+    assert_eq!(oracle.requests.len(), 4);
+    // Requests 0 and 1 are the pinned run before and after the reload.
+    for index in [0, 1] {
         assert_eq!(oracle.requests[index]["thinking"], budget, "{index}");
         assert_eq!(
             oracle.requests[index]["output_config"],
@@ -1500,17 +1494,15 @@ async fn a_runs_pin_survives_a_reload_and_a_restart_and_is_refused_not_changed()
         adaptive_wire(),
         "a new run takes the new description"
     );
-    for (previous, next) in [(0, 1), (1, 3)] {
-        mock_openai::cache_contract::assert_append_only(
-            mock_openai::cache_contract::CacheProtocol::Anthropic,
-            &oracle.model_inputs[previous],
-            &oracle.model_inputs[next],
-        )
-        .unwrap();
-    }
-    assert_eq!(oracle.requests[4]["thinking"], adaptive_wire());
+    mock_openai::cache_contract::assert_append_only(
+        mock_openai::cache_contract::CacheProtocol::Anthropic,
+        &oracle.model_inputs[0],
+        &oracle.model_inputs[1],
+    )
+    .unwrap();
+    assert_eq!(oracle.requests[3]["thinking"], adaptive_wire());
     assert_eq!(
-        oracle.requests[4]["output_config"],
+        oracle.requests[3]["output_config"],
         json!({"effort": "low"})
     );
 }
@@ -1561,9 +1553,32 @@ async fn a_failed_model_listing_is_refused_by_kind_kept_until_reload_and_then_re
             assert!(!error.contains(leaked), "{error}");
         }
     }
-    let seen = format!("{:?}", events.drain_pending_snapshot());
+    let pending = events.drain_pending_snapshot();
+    let seen = format!("{pending:?}");
     for leaked in ["sk-ant-leak", "internal.example", "overloaded"] {
         assert!(!seen.contains(leaked), "{leaked} reached the event stream");
+    }
+    // The refusal is also a diagnostic for the run, with the failure's kind and how to recover.
+    let unavailable: Vec<_> = pending
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic) if diagnostic.code == "ProviderUnavailable" => {
+                Some(diagnostic)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !unavailable.is_empty(),
+        "the refusal is reported as a diagnostic"
+    );
+    for diagnostic in unavailable {
+        assert_eq!(diagnostic.run_id.as_deref(), Some("listing-run"));
+        assert!(
+            diagnostic.detail.contains(expected),
+            "{}",
+            diagnostic.detail
+        );
     }
     let requests = server.received_requests().await.unwrap();
     assert_eq!(

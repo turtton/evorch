@@ -61,15 +61,95 @@ impl ProviderClient for EffortRefuser {
     }
 }
 
+/// What a provider was sent, in order.
+type Sent = Arc<Mutex<Vec<ChatRequest>>>;
+
+/// [`EffortRefuser`] that also keeps the requests it is sent, so that a test can read the history
+/// the provider receives after a run is continued.
+struct Recorder(Sent);
+
+#[async_trait]
+impl ProviderClient for Recorder {
+    fn capabilities(&self) -> ProviderCapabilities {
+        EffortRefuser.capabilities()
+    }
+
+    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
+        EffortRefuser.supports_tool_choice_none(request).await
+    }
+
+    fn generation_refusal(&self, request: &ChatRequest) -> Option<String> {
+        EffortRefuser.generation_refusal(request)
+    }
+
+    async fn send(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.0.lock().unwrap().push(request.clone());
+        EffortRefuser.send(auth, request).await
+    }
+
+    async fn stream(
+        &self,
+        auth: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<DeltaStream, ProviderError> {
+        EffortRefuser.stream(auth, request).await
+    }
+}
+
 /// A routed model whose worker role carries `role_effort`, on a client that refuses `REFUSED`.
 fn model(role_effort: Option<&str>) -> RoutedModel {
+    model_recording(role_effort).0
+}
+
+/// [`model`], with what its provider is sent.
+fn model_recording(role_effort: Option<&str>) -> (RoutedModel, Sent) {
+    let sent = Sent::default();
+    (model_with(role_effort, &sent), sent)
+}
+
+/// [`model`] whose provider records into `sent`: a reload that keeps the record.
+fn model_with(role_effort: Option<&str>, sent: &Sent) -> RoutedModel {
     let (mut model, _) = fixture_with_efforts(vec![None], &[role_effort]);
-    model.providers.get_mut("profile-0").unwrap().client = Arc::new(EffortRefuser);
+    model.providers.get_mut("profile-0").unwrap().client = Arc::new(Recorder(Arc::clone(sent)));
     model.verification = tokio::sync::OnceCell::new_with(Some(BTreeMap::from([(
         "profile-0".to_owned(),
         Ok(vec!["model-0".to_owned()]),
     )])));
     model
+}
+
+/// The text of the conversation the provider was sent last: `(role, text)` per message.
+fn last_history(sent: &Sent) -> Vec<(String, String)> {
+    let sent = sent.lock().unwrap();
+    sent.last()
+        .expect("the provider was sent a request")
+        .messages
+        .iter()
+        .map(|message| {
+            let text = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            (format!("{:?}", message.role), text)
+        })
+        .collect()
+}
+
+/// Whether the history holds `texts` in this order, each in a message of its own.
+fn holds_in_order(history: &[(String, String)], texts: &[&str]) -> bool {
+    let mut rest = history.iter();
+    texts
+        .iter()
+        .all(|wanted| rest.any(|(_, text)| text.contains(wanted)))
 }
 
 fn selection(effort: &str) -> ModelPreference {
@@ -216,7 +296,8 @@ fn chat(selection: Option<ModelPreference>) -> RunConfig {
 //       after an answer, a later refused input behaves the same
 #[tokio::test]
 async fn a_root_continues_in_place_after_its_effort_is_changed() {
-    let world = world(model(None));
+    let (model, sent) = model_recording(None);
+    let world = world(model);
     let mut events = world.bus.subscribe();
     let root = world.runtime.delegate_background(
         Role::Worker,
@@ -236,6 +317,9 @@ async fn a_root_continues_in_place_after_its_effort_is_changed() {
         .unwrap();
     assert_eq!(continued, root, "the same run");
     assert_eq!(settled(&mut events, root).await, AgentRunPhase::Waiting);
+    // The provider is sent the refused turn's input together with the new one.
+    let history = last_history(&sent);
+    assert!(holds_in_order(&history, &["goal", "again"]), "{history:?}");
 
     // After an answer: the next input selects the refused effort, then a supported one again.
     world
@@ -259,6 +343,65 @@ async fn a_root_continues_in_place_after_its_effort_is_changed() {
         .unwrap();
     assert_eq!(continued, root);
     assert_eq!(settled(&mut events, root).await, AgentRunPhase::Waiting);
+    // Prior input, the answer given, the refused input and the new input are all still there.
+    let history = last_history(&sent);
+    assert!(
+        holds_in_order(&history, &["goal", "again", "done", "u2", "u3"]),
+        "{history:?}"
+    );
+}
+
+// Given: a delegated child that answered, then has its role effort set to one the provider refuses
+// When: its parent messages it (it ends in an error), the role effort is reloaded as supported and
+//       the parent messages it again
+// Then: the same run is restored from the error and the provider is sent everything: the input it
+//       had, its answer, the refused message and the new message
+#[tokio::test]
+async fn a_delegated_child_keeps_its_history_across_a_refusal() {
+    let (first, sent) = model_recording(Some("low"));
+    let world = world(first);
+    let mut events = world.bus.subscribe();
+    let parent = world.runtime.delegate_background(
+        Role::Orchestrator,
+        "parent".into(),
+        RunConfig {
+            model_preference: Some(selection("low")),
+            ..RunConfig::default()
+        },
+    );
+    world.runtime.wait(parent).await.unwrap();
+    let child = world
+        .runtime
+        .delegate_background_as_child(parent, Role::Worker, "child-goal", RunConfig::default())
+        .unwrap();
+    assert_eq!(settled(&mut events, child).await, AgentRunPhase::Done);
+
+    let message = |text: &str| {
+        world
+            .runtime
+            .send_agent_message(parent, child, event_bus::AgentMessageKind::Send, text, None)
+            .unwrap();
+    };
+    // The role's effort is now refused: the message ends the child in an error.
+    world
+        .live
+        .replace(Arc::new(model_with(Some(REFUSED), &sent)));
+    message("refused-message");
+    assert_eq!(settled(&mut events, child).await, AgentRunPhase::Error);
+
+    world
+        .live
+        .replace(Arc::new(model_with(Some("high"), &sent)));
+    message("retry-message");
+    assert_eq!(settled(&mut events, child).await, AgentRunPhase::Done);
+    let history = last_history(&sent);
+    assert!(
+        holds_in_order(
+            &history,
+            &["child-goal", "done", "refused-message", "retry-message"]
+        ),
+        "{history:?}"
+    );
 }
 
 // Given: a parent, a child whose role effort the provider refuses, and an unrelated run
