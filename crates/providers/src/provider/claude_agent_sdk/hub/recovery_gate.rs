@@ -520,7 +520,6 @@ mod tests {
         let marker = prepare_launch("u2-prepared").unwrap();
         let (recovery, slot, taken) = take_for_recovery("u2-prepared", Some(&marker))
             .await
-            .ok()
             .expect("the owner of the marker is let by");
         assert!(matches!(taken, Taken::Absent));
         assert!(
