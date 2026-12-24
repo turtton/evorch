@@ -78,8 +78,9 @@ impl CommandService {
         Ok(())
     }
 
-    /// A user `/continue` renews the automatic-wake budget; a runtime-requested
-    /// resume only delivers the reports/questions held for the root.
+    /// Pressing the Continue button with an empty composer renews the
+    /// automatic-wake budget; a runtime-requested resume only delivers the
+    /// reports/questions held for the root.
     pub(super) fn resume_chat(
         &self,
         run_id: RunId,
@@ -385,7 +386,7 @@ impl CommandService {
                 return vec![HostEvent::ChatNotice {
                     outcome: NoticeOutcome::NotApplied,
                     thread_id,
-                    text: "Run is still running or stopping; try /continue once it settles".into(),
+                    text: "Run is still running or stopping; try the Continue button with an empty composer once it settles".into(),
                 }];
             }
         }

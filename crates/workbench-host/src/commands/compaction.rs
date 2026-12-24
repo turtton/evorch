@@ -54,7 +54,7 @@ impl CommandService {
                 let event = match runtime.compact_saved_chat(run, authority).await {
                     Ok(()) => HostEvent::applied_notice(
                         thread,
-                        "Context compaction complete. Use /continue when ready to resume",
+                        "Context compaction complete. Use the Continue button with an empty composer when ready to resume",
                     ),
                     Err(error) => HostEvent::notice(
                         thread,

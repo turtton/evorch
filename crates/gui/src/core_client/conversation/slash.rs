@@ -1,30 +1,20 @@
 //! The slash commands the core client carries out, with the embedded workbench's
 //! wording. A command the core client has no way to carry (external commands) is not
 //! offered and reads as unknown.
-use workbench_protocol::commands::{Command, ComposerRole, ContinueChat, SubmitGoal, ThreadTarget};
+use workbench_protocol::commands::{Command, SubmitGoal, ThreadTarget};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 
 use crate::composer_input::slash::{ComposerInput, help_text_among, parse_input};
 
 /// The built-in commands offered here, in the embedded workbench's order.
-pub(super) const OFFERED: &[&str] = &[
-    "goal",
-    "help",
-    "new",
-    "compaction",
-    "continue",
-    "run",
-    "btw",
-];
+pub(super) const OFFERED: &[&str] = &["goal", "help", "new", "compaction", "run", "btw"];
 
 pub(super) struct Ctx<'a> {
     pub project: &'a ProjectId,
     pub thread: &'a ThreadId,
     /// The core has the thread: a goal is submitted to it rather than creating it.
     pub exists: bool,
-    /// The composer's role, which a continued conversation resumes as.
-    pub role: ComposerRole,
 }
 
 #[derive(Debug, PartialEq)]
@@ -58,16 +48,6 @@ pub(super) fn dispatch(text: &str, ctx: &Ctx<'_>) -> Outcome {
         "compaction" => Outcome::Command(Box::new(Command::Conversation(
             ConversationCommand::CompactChat(ThreadTarget {
                 thread: ctx.thread.clone(),
-            }),
-        ))),
-        "continue" if !args.is_empty() => Outcome::Usage("usage: /continue".into()),
-        "continue" if !ctx.exists => Outcome::Usage("Select or start a thread first".into()),
-        "continue" => Outcome::Command(Box::new(Command::Conversation(
-            ConversationCommand::ContinueChat(ContinueChat {
-                project: ctx.project.clone(),
-                thread: ctx.thread.clone(),
-                composer_role: ctx.role,
-                model_preference: None,
             }),
         ))),
         "btw" if args.is_empty() => Outcome::Usage("usage: /btw <question>".into()),
@@ -115,7 +95,6 @@ mod tests {
                 project: &ProjectId::new("p").unwrap(),
                 thread: &ThreadId::new("t").unwrap(),
                 exists,
-                role: ComposerRole::Orchestrator,
             },
         )
     }
@@ -155,16 +134,20 @@ mod tests {
             ("/btw", true, "usage: /btw <question>"),
             ("/btw why?", false, "Select or start a thread first"),
             ("/run", true, "usage: /run <text>"),
-            ("/continue now", true, "usage: /continue"),
-            ("/continue", false, "Select or start a thread first"),
             ("/foo", true, "unknown command /foo — type /help"),
+            ("/continue", true, "unknown command /continue — type /help"),
+            (
+                "/continue now",
+                true,
+                "unknown command /continue — type /help",
+            ),
         ] {
             assert_eq!(run(text, exists), Outcome::Usage(notice.into()), "{text}");
         }
     }
 
     #[test]
-    fn compaction_continue_help_new_and_chat() {
+    fn compaction_help_new_and_chat() {
         assert_eq!(
             run("/compaction", true),
             Outcome::Command(Box::new(Command::Conversation(
@@ -173,22 +156,11 @@ mod tests {
                 })
             )))
         );
-        assert_eq!(
-            run("/continue", true),
-            Outcome::Command(Box::new(Command::Conversation(
-                ConversationCommand::ContinueChat(ContinueChat {
-                    project: ProjectId::new("p").unwrap(),
-                    thread: ThreadId::new("t").unwrap(),
-                    composer_role: ComposerRole::Orchestrator,
-                    model_preference: None,
-                })
-            )))
-        );
         let Outcome::Help(help) = run("/help", true) else {
             panic!("help")
         };
         assert!(!help.contains("/team"));
-        assert!(help.contains("/continue — Resume the current conversation after a stop or error"));
+        assert!(!help.contains("/continue"));
         assert!(help.contains("/run <text> — ") && help.contains("/btw <question> — "));
         assert_eq!(run("/new", false), Outcome::NewConversation);
         assert_eq!(run("/btw  why? ", true), Outcome::Btw("why?".into()));

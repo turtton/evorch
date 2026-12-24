@@ -1715,7 +1715,7 @@ mod tests {
             "Thread status: Idle — the turn is done; send a message to continue",
             "Thread status: Needs you — a question is waiting for an answer",
             "Thread status: Done",
-            "Thread status: Stopped — send a message or /continue to resume",
+            "Thread status: Stopped — send a message or use the Continue button with an empty composer to resume",
             "Thread status: Failed",
             "Thread status: Failed, restarted automatically",
             "Thread status: Unread report",
@@ -1751,7 +1751,7 @@ mod tests {
             (RowStatus::Done, "Thread status: Done"),
             (
                 RowStatus::Stopped,
-                "Thread status: Stopped — send a message or /continue to resume",
+                "Thread status: Stopped — send a message or use the Continue button with an empty composer to resume",
             ),
             (RowStatus::Failed, "Thread status: Failed"),
         ] {
