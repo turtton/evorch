@@ -456,6 +456,10 @@ async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
     let first = rig.client.stage_candidate(&request).await.unwrap();
     let home = first.session_id().to_owned();
     first.adopt("boundary-1", "ckpt-1").unwrap();
+    // The adopted SDK can still write its config. Stop it before taking the snapshot
+    // and before breaking the binding, which suspension itself writes.
+    suspend_all().await;
+    assert!(rig.live_members().is_empty(), "the adopted tree is gone");
     let adopted = run_dir.join("stage").join(&home);
     assert!(adopted.join("config").is_dir());
     let broken = b"{ not json".to_vec();
