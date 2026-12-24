@@ -23,7 +23,7 @@ use crate::{
 const REFUSED: &str = "xhigh";
 
 /// Refuses exactly one effort before anything is sent, and answers everything else.
-struct EffortRefuser;
+pub(super) struct EffortRefuser;
 
 #[async_trait]
 impl ProviderClient for EffortRefuser {

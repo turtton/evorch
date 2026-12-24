@@ -9,13 +9,15 @@ mod support;
 
 use futures_util::StreamExt;
 use providers::provider::anthropic::{AnthropicClient, AnthropicConfig};
+use providers::reasoning_pin::{PinState, ReasoningPinCell};
 use providers::{
-    ChatRequest, ContentBlock, Message, ProviderAuth, ProviderClient, ProviderError, Role,
+    ChatRequest, ContentBlock, HostedWebSearchError, HostedWebSearchRequest, Message,
+    ObservationContext, ProviderAuth, ProviderClient, ProviderError, Role,
 };
 use serde_json::{Value, json};
 use support::{fixture, json_response, sse_response};
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn request(model: &str, effort: Option<&str>) -> ChatRequest {
     ChatRequest {
@@ -382,6 +384,7 @@ async fn a_model_nothing_is_known_of_is_sent_as_given_without_an_effort() {
 #[tokio::test]
 async fn anthropic_generation_refusal_is_exactly_the_send_refusal() {
     // (model, effort, temperature, max_tokens, refused)
+    #[allow(clippy::type_complexity)]
     let rows: [(&str, Option<&str>, Option<f64>, Option<u64>, bool); 14] = [
         (
             "claude-sonnet-4-6",
@@ -476,5 +479,190 @@ async fn anthropic_generation_refusal_is_exactly_the_send_refusal() {
             sent.unwrap_or_else(|error| panic!("{case}: {error}"));
             assert_eq!(posts, 1, "{case}");
         }
+    }
+}
+
+fn agent_request(model: &str, effort: Option<&str>, cell: &ReasoningPinCell) -> ChatRequest {
+    let mut input = request(model, effort);
+    input.observation = Some(ObservationContext {
+        run_id: "pinned-run".into(),
+        reasoning_pin: Some(cell.clone()),
+        ..Default::default()
+    });
+    input
+}
+
+// Given: a Models API that fails once, with an upstream body naming a secret and a URL
+// When: a request with an explicit effort is sent twice on one client
+// Then: the first is refused by kind only (nothing upstream is repeated, nothing is sent) and the
+//       failure is not kept; the second fetches again and sends. A concurrent pair fetches once.
+#[tokio::test]
+async fn a_failed_listing_is_not_kept_and_concurrent_sends_fetch_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_string(
+                "upstream says sk-ant-secret at https://internal.example/v1/models",
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    models::mount_models(&server, &listed()).await;
+    Mock::given(method("POST"))
+        .respond_with(json_response(200, &fixture("anthropic", "send_text.json")))
+        .mount(&server)
+        .await;
+    let api = client(&server);
+    let auth = ProviderAuth::new("sk-ant-test");
+    let input = request("claude-sonnet-4-6", Some("high"));
+    let text = refusal(api.send(&auth, &input).await.map(|_| ()));
+    assert!(
+        text.contains(
+            "no capability data for claude-sonnet-4-6 (/v1/models: HTTP 503; levels unknown)"
+        ),
+        "{text}"
+    );
+    for leaked in ["sk-ant-secret", "internal.example", "upstream says"] {
+        assert!(!text.contains(leaked), "{text}");
+    }
+    assert!(models::received(&server, "POST").await.is_empty());
+
+    let (first, second) = tokio::join!(api.send(&auth, &input), api.send(&auth, &input));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(models::received(&server, "GET").await.len(), 2);
+    assert_eq!(models::received(&server, "POST").await.len(), 2);
+}
+
+// Given: an Agent request carrying the run's pin cell
+// When: it is sent, and then the model is described differently, or the room shrinks
+// Then: the pin is written when the request is sent, the same controls are sent while the model
+//       still supports them, and a pin that is no longer supported (or whose budget no longer
+//       fits) is refused before sending and left as it was
+#[tokio::test]
+async fn the_run_pin_is_written_on_send_reused_and_never_changed_by_a_refusal() {
+    let cell = ReasoningPinCell::default();
+    let server = server_with(&[models::manual_effort("claude-opus-4-5")]).await;
+    let mut input = agent_request("claude-opus-4-5", Some("high"), &cell);
+    input.max_tokens = Some(32_768);
+    client(&server)
+        .send(&ProviderAuth::new("sk-ant-test"), &input)
+        .await
+        .unwrap();
+    let first = models::posted(&server).await[0].clone();
+    assert_eq!(
+        first["thinking"],
+        json!({"type": "enabled", "budget_tokens": 16384})
+    );
+    let pinned = cell.state();
+    assert!(matches!(pinned, PinState::Pinned(_)), "{pinned:?}");
+
+    // The model is now described as adaptive only: the pinned budget is still sent unchanged
+    // where the model supports it, and refused where it does not.
+    let still = server_with(&[models::manual_effort("claude-opus-4-5")]).await;
+    client(&still)
+        .send(&ProviderAuth::new("sk-ant-test"), &input)
+        .await
+        .unwrap();
+    assert_eq!(
+        models::posted(&still).await[0]["thinking"],
+        first["thinking"]
+    );
+
+    let changed = server_with(&[models::adaptive_xhigh("claude-opus-4-5")]).await;
+    let text = refusal(
+        client(&changed)
+            .send(&ProviderAuth::new("sk-ant-test"), &input)
+            .await
+            .map(|_| ()),
+    );
+    assert!(
+        text.contains("pinned as enabled budget 16384 is no longer supported"),
+        "{text}"
+    );
+    assert!(models::received(&changed, "POST").await.is_empty());
+
+    let mut tight = input.clone();
+    tight.max_tokens = Some(8192);
+    let text = refusal(
+        client(&still)
+            .send(&ProviderAuth::new("sk-ant-test"), &tight)
+            .await
+            .map(|_| ()),
+    );
+    assert!(
+        text.contains("pinned with budget 16384 does not fit max_tokens 8192"),
+        "{text}"
+    );
+    assert_eq!(cell.state(), pinned, "a refusal never changes the pin");
+}
+
+// Given: a run whose saved record cannot be read
+// When: an explicit effort and an unspecified effort are sent
+// Then: the explicit effort is refused before sending and its key is blocked in the run's record;
+//       an unspecified effort is sent and pins nothing
+#[tokio::test]
+async fn an_unreadable_record_refuses_an_explicit_effort_and_blocks_its_key() {
+    let cell = ReasoningPinCell::default();
+    cell.seed(PinState::Unreadable {
+        raw: json!({"v": 99}),
+        why: "unknown version 99".into(),
+    });
+    let server = server_with(&listed()).await;
+    let api = client(&server);
+    let auth = ProviderAuth::new("sk-ant-test");
+    let text = refusal(
+        api.send(
+            &auth,
+            &agent_request("claude-sonnet-4-6", Some("high"), &cell),
+        )
+        .await
+        .map(|_| ()),
+    );
+    assert!(
+        text.contains("saved run settings unreadable (unknown version 99)"),
+        "{text}"
+    );
+    assert!(matches!(cell.state(), PinState::Blocked(_)));
+    assert!(models::received(&server, "POST").await.is_empty());
+    api.send(&auth, &agent_request("claude-sonnet-4-6", None, &cell))
+        .await
+        .unwrap();
+    assert_eq!(models::received(&server, "POST").await.len(), 1);
+    assert!(matches!(cell.state(), PinState::Blocked(_)));
+}
+
+// Given: a hosted web search on the API-key backend / When: its effort is unsupported or the
+//        model is not described / Then: it is refused as such (not as a provider failure) before
+//        anything is sent
+#[tokio::test]
+async fn a_hosted_search_refuses_what_a_send_would_and_sends_nothing() {
+    for (model, effort) in [
+        ("claude-sonnet-4-6", "xhigh"),
+        ("some-gateway/claude", "high"),
+    ] {
+        let server = server_with(&listed()).await;
+        let search = HostedWebSearchRequest {
+            model: model.into(),
+            query: "latest Rust release".into(),
+            max_results: None,
+            reasoning_effort: Some(effort.into()),
+            observation: None,
+            usage_sink: None,
+        };
+        let api = client(&server);
+        let error = api
+            .hosted_web_search()
+            .expect("a hosted search")
+            .search(&ProviderAuth::new("sk-ant-test"), &search)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HostedWebSearchError::Refused(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("To continue,"), "{error}");
+        assert!(models::received(&server, "POST").await.is_empty());
     }
 }
