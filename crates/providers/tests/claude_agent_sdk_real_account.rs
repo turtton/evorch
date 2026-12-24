@@ -27,7 +27,16 @@ use providers::{
 use sandbox::SpawnLedger;
 
 const RUN: &str = "real-account-check";
-const CODE_WAIT: Duration = Duration::from_secs(30 * 60);
+const CODE_WAIT_MINUTES: u64 = 30;
+
+/// How long the owner has to give the code: `EVORCH_REAL_ACCOUNT_WAIT_MINUTES`, or 30 minutes.
+fn code_wait() -> Duration {
+    let minutes = std::env::var("EVORCH_REAL_ACCOUNT_WAIT_MINUTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(CODE_WAIT_MINUTES);
+    Duration::from_secs(minutes * 60)
+}
 
 fn bundle_dir() -> PathBuf {
     PathBuf::from(
@@ -130,7 +139,7 @@ fn now_ms() -> i64 {
 
 async fn wait_for_code(exchange: &Path) -> String {
     let file = exchange.join("code");
-    let deadline = Instant::now() + CODE_WAIT;
+    let deadline = Instant::now() + code_wait();
     loop {
         if let Ok(code) = std::fs::read_to_string(&file) {
             std::fs::remove_file(&file).unwrap();
