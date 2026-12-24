@@ -17,7 +17,7 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Allowed canonical strict descendants of the process `HOME` are mirrored at the same relative paths under `/tmp/home` with the same access (explicit permissions still apply when automatic cache sharing is disabled).
 - Every Cargo sharing the pool must be `turtton.5` or newer: older GC can mistake an active host/sandbox symlink for a dangling link and delete it (fixed in [turtton/cargo v0.103.0-9-turtton.5](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.5)).
   - After updating the flake, re-enter the host dev shell and restart evorch from that shell.
-  - Check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.5` or newer.
+  - Check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.6` or newer.
   - Once all pool users are updated, this GC race no longer requires `CARGO_BUILD_GC_ENABLED=false`, serialized builds, or a fallback to `nix develop .#upstream-cargo`. Adjust job counts for CPU/memory separately.
 - The sandbox does not inherit `RUSTC_WRAPPER` or `sccache` settings. When needed, run `RUSTC_WRAPPER= cargo ...` explicitly; `sccache` configuration and server access are not implicitly shared.
 
