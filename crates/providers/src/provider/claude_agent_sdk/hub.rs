@@ -611,10 +611,14 @@ static REFUSED: Mutex<Option<HashMap<String, Refused>>> = Mutex::new(None);
 /// What a refused attempt leaves to be checked against the session's copy: the session, and what
 /// the host itself recorded (never the copy's own account): the position the copy was confirmed at
 /// when the turn began, and the assistant messages of the turn it received since. `open_batch` is
-/// the calls whose results the request carried (empty for a new input).
+/// the calls whose results the request carried (empty for a new input). `profile` and `account`
+/// are the identity the refused session was launched under (the record it left names them): the
+/// member the run moves to may be another profile, and the old record is judged as its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Refused {
     pub session_id: String,
+    pub profile: String,
+    pub account: String,
     pub base: SdkPosition,
     /// The IDs of the assistant messages the host received in the open turn.
     pub received: Vec<String>,
@@ -2661,6 +2665,8 @@ mod tests {
     fn a_refused_attempt_is_noted_per_run_and_cleared() {
         let refused = |session: &str, batch: &[&str]| Refused {
             session_id: session.to_owned(),
+            profile: "profile".to_owned(),
+            account: "account".to_owned(),
             base: SdkPosition::default(),
             received: Vec::new(),
             open_batch: batch.iter().map(|call| (*call).to_owned()).collect(),
@@ -2688,6 +2694,8 @@ mod tests {
             run,
             Refused {
                 session_id: "s1".to_owned(),
+                profile: "profile".to_owned(),
+                account: "account".to_owned(),
                 base: SdkPosition::default(),
                 received: Vec::new(),
                 open_batch: Vec::new(),

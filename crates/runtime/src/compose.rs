@@ -799,6 +799,18 @@ impl RoutedModel {
         else {
             return Ok(None);
         };
+        // A boundary that names a role-chain member is staged (and asked about) only for that
+        // member: the request it is for must be routed to it, whatever the run's selection says
+        // now.
+        if let Some(declared) = request.boundary.member() {
+            let routed = crate::cache_boot::member_identity(&resolved.route.member_key());
+            if routed != declared {
+                return Err(model_error(format!(
+                    "the role-chain switch of run {} was declared for member {declared}, but its next request is routed to {}/{}; nothing was staged and the history was not changed",
+                    request.invocation.run_id, resolved.route.profile, resolved.route.model_id
+                )));
+            }
+        }
         let (chat, first) = self
             .sdk_chat(
                 request.invocation,
