@@ -2813,28 +2813,6 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
 
 // ---- stage 2, W0: the fixed fixture on the wire ----------------------------------------------
 
-fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
-                paths_that_differ(
-                    &format!("{path}.{key}"),
-                    x.get(key).unwrap_or(&Value::Null),
-                    y.get(key).unwrap_or(&Value::Null),
-                    out,
-                );
-            }
-        }
-        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
-            for (index, (p, q)) in x.iter().zip(y).enumerate() {
-                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
-            }
-        }
-        _ if a == b => {}
-        _ => out.push(path.to_owned()),
-    }
-}
-
 /// The request body without its `cache_control` markers.
 fn without_cache_control(value: &Value) -> Value {
     match value {
@@ -2915,7 +2893,7 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
 
     // The first requests of the two sessions.
     let mut differing = Vec::new();
-    paths_that_differ("", &a1, &b1, &mut differing);
+    mock::paths_that_differ("", &a1, &b1, &mut differing);
     let last_block = a1["messages"][0]["content"].as_array().unwrap().len() - 1;
     let marker_block = format!(".messages[0].content[{last_block}].text");
     differing.sort();
