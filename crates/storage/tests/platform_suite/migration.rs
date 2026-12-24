@@ -191,7 +191,7 @@ const EXPECTED_TABLES: [&str; 174] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 155] = [
+const EXPECTED_INDICES: [&str; 158] = [
     "federated_lanes_remote",
     "federated_lanes_lead",
     "federation_outbound_pending",
@@ -258,6 +258,7 @@ const EXPECTED_INDICES: [&str; 155] = [
     "idx_thread_pull_request_inheritance_pending",
     "idx_content_blob_refs_event_blob",
     "idx_lanes_lead_activity",
+    "idx_lanes_lead_id",
     "idx_lanes_origin",
     "idx_lanes_retention_root",
     "idx_lanes_unstarted",
@@ -345,6 +346,8 @@ const EXPECTED_INDICES: [&str; 155] = [
     "idx_sessions_status",
     "idx_tasks_session_id",
     "lane_notifications_pending",
+    "lane_notifications_lane_pending",
+    "lane_question_routes_lane",
     "lane_routes_responder",
     "lane_instruction_receipts_lane",
 ];
