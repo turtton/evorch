@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use config::{
     BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionEdit, IdleDelay, IdleDelayEdit,
-    IssueSubmissionMode, LoadOptions, PullRequestsConfig, ThreadRetentionConfig, WebEdit,
-    edit_feature_settings_text,
+    IssueSubmissionMode, LoadOptions, PullRequestsConfig, RunJsEdit, ThreadRetentionConfig,
+    WebEdit, edit_feature_settings_text,
 };
 
 fn effective(text: &str) -> Config {
@@ -470,4 +470,75 @@ fn a_closed_lane_archive_change_writes_only_its_own_key() {
         format!("{text}closed_lane_archive_after_days = 0\n")
     );
     assert_eq!(edit.differing(&effective(&edited)), Vec::<&str>::new());
+}
+
+fn scopes(list: &[&str]) -> Vec<String> {
+    list.iter().map(|scope| (*scope).to_owned()).collect()
+}
+
+#[test]
+fn run_js_enabled_alone_writes_only_the_switch_and_leaves_the_default_scopes_out() {
+    let baseline = effective("");
+    let edit = FeatureSettingsEdit {
+        run_js: Some(RunJsEdit {
+            enabled: Some(true),
+            scopes: None,
+        }),
+        ..Default::default()
+    };
+
+    let edited = edit_feature_settings_text("", &edit, &baseline).unwrap();
+
+    assert_eq!(edited, "version = 3\n\n[tools.run_js]\nenabled = true\n");
+    assert!(edit.differing(&effective(&edited)).is_empty());
+}
+
+#[test]
+fn run_js_scopes_keep_the_unlisted_entries_their_comments_and_the_other_keys() {
+    // Given: scopes with an internal category, a comment and a role without the capability.
+    let text = "version = 3\n[tools.run_js]\nenabled = true\nmax_tool_calls = 50\nscopes = [\n  \"worker:conversation\", # keep\n  \"worker:wide\",\n  \"orchestrator\",\n]\n";
+    let baseline = effective(text);
+    let wanted = scopes(&[
+        "worker:conversation",
+        "orchestrator",
+        "worker:focused",
+        "reviewer:plan-review",
+    ]);
+    let edit = FeatureSettingsEdit {
+        run_js: Some(RunJsEdit {
+            enabled: None,
+            scopes: Some(wanted.clone()),
+        }),
+        ..Default::default()
+    };
+
+    // When: wide is dropped and two scopes are added.
+    let edited = edit_feature_settings_text(text, &edit, &baseline).unwrap();
+
+    // Then: the new list is effective; the comment and the other keys stay.
+    let config = effective(&edited);
+    assert!(edit.differing(&config).is_empty(), "{edited}");
+    assert_eq!(config.tools.run_js.scopes, wanted);
+    assert_eq!(config.tools.run_js.max_tool_calls, 50);
+    assert!(config.tools.run_js.enabled);
+    assert!(
+        edited.contains("\"worker:conversation\", # keep"),
+        "{edited}"
+    );
+}
+
+#[test]
+fn an_unknown_run_js_scope_is_refused_naming_the_key() {
+    let baseline = effective("");
+    let edit = FeatureSettingsEdit {
+        run_js: Some(RunJsEdit {
+            enabled: None,
+            scopes: Some(scopes(&["worker:deep"])),
+        }),
+        ..Default::default()
+    };
+
+    let error = edit_feature_settings_text("", &edit, &baseline).unwrap_err();
+
+    assert!(error.to_string().contains("tools.run_js.scopes"), "{error}");
 }

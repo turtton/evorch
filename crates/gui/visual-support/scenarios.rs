@@ -1631,6 +1631,11 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
             allowed_hosts_count: 0,
             allowed_origins_count: 0,
         },
+        run_js: workbench_protocol::namespaces::settings::RunJsFeature {
+            enabled: false,
+            scopes: Some(vec!["worker:wide".into(), "worker:focused".into()]),
+            scopes_count: 2,
+        },
     };
     FeatureSettingsView {
         revision: SettingsRevision::new("a".repeat(64)).expect("a fixture revision"),
@@ -1640,5 +1645,37 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
         idle_defaults: Vec::new(),
         problem: None,
         web_access: None,
+        run_js: run_js_options(),
+    }
+}
+
+/// What the fixture core offers run_js to: the capable roles with their listed categories.
+fn run_js_options() -> workbench_protocol::namespaces::settings::RunJsOptions {
+    use workbench_protocol::namespaces::settings::{RunJsOptions, RunJsRoleOption};
+    let role = |role: &str, categories: &[&str]| RunJsRoleOption {
+        role: role.into(),
+        categories: categories.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    RunJsOptions {
+        available: true,
+        roles: vec![
+            role(
+                "worker",
+                &[
+                    "quick",
+                    "wide",
+                    "focused",
+                    "module-fix",
+                    "visual",
+                    "writing",
+                    "research",
+                ],
+            ),
+            role("reviewer", &["plan-review"]),
+            role("explorer", &[]),
+            role("web_researcher", &[]),
+            role("planner", &[]),
+            role("advisor", &["requirements", "optimization"]),
+        ],
     }
 }

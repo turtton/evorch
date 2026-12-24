@@ -1,11 +1,11 @@
-//! Features: the modal for the four features of the Features screen (PR view, Agent web
-//! tools, Agent browser, Thread cleanup).
+//! Features: the modal for the features of the Features screen (PR view, Agent web tools,
+//! run_js, Agent browser, Thread cleanup and the rest).
 //!
 //! The switches and numbers edit a draft. Nothing is sent until Save, and one Save sends
 //! every changed section in one `save_feature_settings`. The core writes the file, and
-//! follows the PR view and Agent web tools at once; what it cannot follow (the browser and
-//! thread cleanup) is listed by the view as waiting for a restart, which the band at the top
-//! shows with the way to the Restart screen. The screen keeps no state of its own about
+//! follows the PR view, Agent web tools and run_js at once; what it cannot follow (the
+//! browser and thread cleanup) is listed by the view as waiting for a restart, which the band
+//! at the top shows with the way to the Restart screen. The screen keeps no state of its own about
 //! that: the band is the view's `restart_pending`, so it goes away when a value is put back.
 use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
@@ -20,6 +20,9 @@ use workbench_protocol::namespaces::settings::{
     SandboxEscalationPatch, SaveFeatureSettings, ThreadCleanupFeature, WebAccessFeature,
     WebAccessPatch, WebAccessStatus,
 };
+
+mod run_js;
+use run_js::{RunJsDraft, run_js_card};
 
 /// Days a step starts with when it is turned on after being off.
 const DEFAULT_DAYS: u32 = 7;
@@ -162,6 +165,8 @@ struct Draft {
     /// The global sandbox review: the default of every thread that has no setting of its own.
     escalation: SandboxEscalationFeature,
     web: WebDraft,
+    /// `None` where the core never runs run_js: there is nothing to edit or send.
+    run_js: Option<RunJsDraft>,
 }
 
 impl Draft {
@@ -178,6 +183,7 @@ impl Draft {
             idle_enabled: saved.idle_compaction.enabled,
             escalation: saved.sandbox_escalation,
             web: WebDraft::of(&saved.web_access),
+            run_js: RunJsDraft::of(&saved.run_js, &view.run_js),
         }
     }
 
@@ -218,6 +224,10 @@ impl Draft {
             self_improvement: None,
             issue_reporting: None,
             web_access: self.web.patch(&saved.web_access),
+            run_js: self
+                .run_js
+                .as_ref()
+                .and_then(|draft| draft.patch(&saved.run_js)),
         }
     }
 
@@ -252,6 +262,10 @@ impl Draft {
         .filter(|changed| *changed)
         .count()
             + self.web.changes(&saved.web_access)
+            + self
+                .run_js
+                .as_ref()
+                .map_or(0, |draft| draft.changes(&saved.run_js))
     }
 }
 
@@ -308,6 +322,8 @@ pub(super) struct FeatureOptions {
     config_file_after_discard: bool,
     /// The PR tab is to read its threads again (what tracking is on changed).
     refresh_pull_requests: bool,
+    /// The run_js "Offered to" list is open. Closed each time the modal opens.
+    run_js_expanded: bool,
 }
 
 impl Default for FeatureOptions {
@@ -325,6 +341,7 @@ impl Default for FeatureOptions {
             confirm_close: false,
             config_file_after_discard: false,
             refresh_pull_requests: false,
+            run_js_expanded: false,
         }
     }
 }
@@ -422,6 +439,7 @@ impl SettingsFeature {
         features.config_file_after_discard = false;
         features.status.clear();
         features.draft = None;
+        features.run_js_expanded = false;
     }
 
     pub fn features_open(&self) -> bool {
@@ -638,6 +656,7 @@ fn section_name(section: FeatureSection) -> &'static str {
         FeatureSection::SelfImprovement => "Automatic collection",
         FeatureSection::IssueReporting => "GitHub reporting",
         FeatureSection::WebAccess => "Web access",
+        FeatureSection::RunJs => "run_js",
     }
 }
 
@@ -649,33 +668,73 @@ fn joined(names: &[&str]) -> String {
     }
 }
 
-fn chip(ui: &mut egui::Ui, restart: bool) {
+/// What the badge next to a card's title says about the card.
+#[derive(Clone, Copy)]
+enum Chip<'a> {
+    Applies,
+    Restart,
+    /// The card cannot be used on this core; the text says where.
+    Unavailable(&'a str),
+}
+
+fn chip(ui: &mut egui::Ui, chip: Chip<'_>) {
     let p = palette();
-    if restart {
-        badge(
+    match chip {
+        Chip::Restart => badge(
             ui,
             icons::with_icon(icons::ARROWS_CLOCKWISE, "Restart to apply"),
             p.WARNING_FG,
             p.WARNING_SURFACE,
-        );
-    } else {
-        badge(
+        ),
+        Chip::Applies => badge(
             ui,
             icons::with_icon(icons::CHECK, "Applies now"),
             p.SUCCESS,
             p.SUCCESS.gamma_multiply(0.18),
-        );
-    }
+        ),
+        Chip::Unavailable(text) => badge(
+            ui,
+            icons::with_icon(icons::PROHIBIT, text),
+            p.TEXT_MUTED,
+            p.TEXT_MUTED.gamma_multiply(0.18),
+        ),
+    };
 }
 
 /// One card: the icon, the title with its chip, the switch at the right, a one-line summary
 /// with an ⓘ that holds the rest, and what the card shows under them.
 fn card(
     ui: &mut egui::Ui,
-    (icon, title): (&str, &str),
+    head: (&str, &str),
     restart: bool,
-    (summary, about): (&str, &str),
+    text: (&str, &str),
     on: Option<&mut bool>,
+    editable: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    card_with(
+        ui,
+        head,
+        if restart {
+            Chip::Restart
+        } else {
+            Chip::Applies
+        },
+        text,
+        on.map(|on| (on, None)),
+        editable,
+        body,
+    );
+}
+
+/// [`card`] with a chip of its own and a switch that may be unavailable: with a reason, the
+/// switch is disabled and says why on hover.
+fn card_with(
+    ui: &mut egui::Ui,
+    (icon, title): (&str, &str),
+    chip_kind: Chip<'_>,
+    (summary, about): (&str, &str),
+    on: Option<(&mut bool, Option<&str>)>,
     editable: bool,
     body: impl FnOnce(&mut egui::Ui),
 ) {
@@ -691,16 +750,23 @@ fn card(
                 ui.set_max_width(ui.available_width() - SWITCH_GUTTER);
                 ui.horizontal(|ui| {
                     ui.label(medium(title).size(FONT_H4));
-                    chip(ui, restart);
+                    chip(ui, chip_kind);
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(muted(summary));
                     info_mark(ui, &format!("About {title}"), about);
                 });
             });
-            if let Some(on) = on {
+            if let Some((on, unavailable)) = on {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled_ui(editable, |ui| switch(ui, on, title));
+                    let response = ui
+                        .add_enabled_ui(editable && unavailable.is_none(), |ui| {
+                            switch(ui, on, title)
+                        })
+                        .inner;
+                    if let Some(reason) = unavailable {
+                        response.on_disabled_hover_text(reason);
+                    }
                 });
             }
         });
@@ -1429,6 +1495,13 @@ fn draw_body(
                 sandbox_review_card(ui, options, !busy, tool_sandbox);
                 pull_request_card(ui, options, pending(FeatureSection::PullRequests), !busy);
                 web_tools_card(ui, options, pending(FeatureSection::AgentWebTools), !busy);
+                run_js_card(
+                    ui,
+                    &view,
+                    options,
+                    (pending(FeatureSection::RunJs), !busy),
+                    action,
+                );
                 browser_card(ui, options, true, !busy);
                 cleanup_card(ui, options, true, !busy);
                 idle_compaction_card(ui, options, pending(FeatureSection::IdleCompaction), !busy);

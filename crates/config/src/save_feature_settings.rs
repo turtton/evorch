@@ -4,7 +4,8 @@
 //! core) holds the writer lock, compares the revision, checks the result against
 //! the effective configuration and writes it. Only the keys named by the edit are
 //! touched; every other key and comment stays, and a key that is absent and
-//! already has the wanted effective value is not touched.
+//! already has the wanted effective value is not touched. `[tools.run_js]` is written only
+//! through its `enabled` and `scopes` keys (the scopes keep the array's order and comments).
 
 use toml_edit::{DocumentMut, Item, Value};
 
@@ -29,6 +30,14 @@ pub struct FeatureSettingsEdit {
     /// `issue_submission.mode`; the other keys of the table are never written.
     pub issue_submission_mode: Option<IssueSubmissionMode>,
     pub web: Option<WebEdit>,
+    pub run_js: Option<RunJsEdit>,
+}
+
+/// The keys of `[tools.run_js]` a save changes; a `None` key is left alone (so are the limits).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunJsEdit {
+    pub enabled: Option<bool>,
+    pub scopes: Option<Vec<String>>,
 }
 
 /// The keys of `[web]` a save changes; a `None` key is left alone (so are `allowed_origins`).
@@ -355,6 +364,23 @@ pub fn edit_feature_settings_text(
             )?;
         }
     }
+    if let Some(run_js) = &edit.run_js {
+        let was = &baseline.tools.run_js;
+        if let Some(enabled) = run_js.enabled {
+            put(
+                &mut doc,
+                &["tools", "run_js"],
+                "enabled",
+                &Scalar::Bool(enabled),
+                was.enabled == enabled,
+            )?;
+        }
+        if let Some(scopes) = &run_js.scopes
+            && &was.scopes != scopes
+        {
+            crate::save_agent_features::set_scopes(&mut doc, scopes, text)?;
+        }
+    }
     Ok(doc.to_string())
 }
 
@@ -425,6 +451,22 @@ impl FeatureSettingsEdit {
                 .is_some_and(|hosts| hosts != &held.allowed_hosts)
             {
                 found.push("web.allowed_hosts");
+            }
+        }
+        if let Some(run_js) = &self.run_js {
+            let held = &config.tools.run_js;
+            if run_js
+                .enabled
+                .is_some_and(|enabled| enabled != held.enabled)
+            {
+                found.push("tools.run_js.enabled");
+            }
+            if run_js
+                .scopes
+                .as_ref()
+                .is_some_and(|scopes| scopes != &held.scopes)
+            {
+                found.push("tools.run_js.scopes");
             }
         }
         if let Some(idle) = &self.idle_compaction {

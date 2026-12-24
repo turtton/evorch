@@ -1562,7 +1562,8 @@ impl SettingsReply {
                     view.restart_pending.len(),
                     MAX_FEATURE_SECTIONS,
                 )?;
-                view.validate_web_access()
+                view.validate_web_access()?;
+                view.validate_run_js()
             }
             Self::ProviderModels(found) => found.validate(),
             Self::InitialRoutingPreview(preview) => preview.validate(),

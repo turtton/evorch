@@ -81,7 +81,8 @@ pub use save_discord::{
     DiscordBindingChange, DiscordChannelChange, DiscordGuildChange, discord_binding_text,
 };
 pub use save_feature_settings::{
-    FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, WebEdit, edit_feature_settings_text,
+    FeatureSettingsEdit, IdleCompactionEdit, IdleDelayEdit, RunJsEdit, WebEdit,
+    edit_feature_settings_text,
 };
 pub use save_role_profiles::{
     RoleProfileBindings, delete_role_profile, preview_role_profiles_bindings, role_profile_text,
@@ -114,8 +115,8 @@ pub use types::{
     SummarizerKind, WorkerBindingConfig, WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
-    BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,
-    validate_run_js_scope,
+    BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_PLATFORM_SUPPORTED, RUN_JS_SCOPE_ROLES,
+    RunJsConfig, ToolsConfig, validate_run_js_scope,
 };
 pub use types::{
     ChainPurpose, DaybreakAccess, ModelAttributes, ModelSpeed, chain_kind_problems,

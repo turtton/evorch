@@ -18,7 +18,7 @@ fn enable_run_js(runtime: &AgentRuntime) {
     });
 }
 
-struct DirectFactory;
+pub(super) struct DirectFactory;
 
 impl runtime::SandboxFactory for DirectFactory {
     fn build(

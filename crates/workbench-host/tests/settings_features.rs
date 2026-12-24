@@ -49,6 +49,10 @@ struct FakeCore {
     /// What the core follows of idle compaction, and every configuration it was told to follow.
     idle: Mutex<config::IdleCompactionConfig>,
     idle_applied: Mutex<Vec<config::IdleCompactionConfig>>,
+    /// The `run_js` switch and scopes the core follows once told (`None`: the startup ones), and
+    /// everything it was told to follow.
+    run_js: Mutex<Option<(bool, Vec<String>)>>,
+    run_js_applied: Mutex<Vec<(bool, Vec<String>)>>,
 }
 
 impl FakeCore {
@@ -63,6 +67,8 @@ impl FakeCore {
             refuse_pull_requests: AtomicBool::new(false),
             idle: Mutex::default(),
             idle_applied: Mutex::default(),
+            run_js: Mutex::default(),
+            run_js_applied: Mutex::default(),
         })
     }
 }
@@ -117,6 +123,18 @@ impl FeatureRuntime for FakeCore {
         let idle = config.compaction.idle.clone();
         self.idle_applied.lock().unwrap().push(idle.clone());
         *self.idle.lock().unwrap() = idle;
+    }
+
+    fn run_js(&self) -> Option<(bool, Vec<String>)> {
+        self.run_js.lock().unwrap().clone()
+    }
+
+    fn set_run_js(&self, enabled: bool, scopes: Vec<String>) {
+        self.run_js_applied
+            .lock()
+            .unwrap()
+            .push((enabled, scopes.clone()));
+        *self.run_js.lock().unwrap() = Some((enabled, scopes));
     }
 }
 
@@ -622,6 +640,11 @@ async fn a_file_that_does_not_load_is_a_problem_of_the_view() {
 async fn the_agent_runtime_follows_the_web_tools_switch_and_says_when_it_has_no_pr_service() {
     let runtime = common::runtime();
     runtime.set_sandbox_escalation(config::EscalationApproval::User, false);
+    // A core starts following the `[tools.run_js]` its file holds.
+    runtime.set_run_js_settings(config::RunJsConfig {
+        enabled: true,
+        ..Default::default()
+    });
     let mut f = Fixture::new(START, Arc::new(runtime.clone()));
     let revision = f.view().revision;
     assert!(runtime.web_tools_enabled());
@@ -1241,4 +1264,205 @@ async fn a_closed_lane_archive_change_alone_is_saved_and_waits_for_a_restart() {
         1
     );
     assert_eq!(view.saved.thread_cleanup.closed_lane_archive_after_days, 0);
+}
+
+fn strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|scope| (*scope).to_owned()).collect()
+}
+
+fn run_js_patch(enabled: Option<bool>, scopes: Option<Vec<String>>) -> FeatureSettingsPatch {
+    FeatureSettingsPatch {
+        run_js: Some(RunJsPatch { enabled, scopes }),
+        ..Default::default()
+    }
+}
+
+fn loaded(f: &Fixture) -> config::Config {
+    config::Config::load_strict(&config::LoadOptions {
+        user_config_dir: Some(f.dir.path().to_path_buf()),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+// Given: a running core and a file without `[tools.run_js]`
+// When: the switch and a list of scopes are saved
+// Then: the file holds them, the core is told the switch and scopes only, and nothing waits
+#[tokio::test]
+async fn run_js_follows_a_save_at_once_with_the_switch_and_scopes_only() {
+    let core = FakeCore::new();
+    let mut f = Fixture::new("version = 3\n", core.clone());
+    let before = f.view();
+    assert!(!before.saved.run_js.enabled);
+    let wanted = strings(&["worker:wide", "worker:focused", "reviewer:plan-review"]);
+
+    let done = f
+        .save_features(
+            "run-js",
+            before.revision,
+            run_js_patch(Some(true), Some(wanted.clone())),
+        )
+        .await;
+
+    assert_eq!(done.operation.state, OperationState::Ready);
+    assert_eq!(done.message, None);
+    let config = loaded(&f);
+    assert!(config.tools.run_js.enabled);
+    assert_eq!(config.tools.run_js.scopes, wanted);
+    assert_eq!(
+        *core.run_js_applied.lock().unwrap(),
+        [(true, wanted.clone())]
+    );
+    let view = f.view();
+    assert!(
+        view.restart_pending.is_empty(),
+        "{:?}",
+        view.restart_pending
+    );
+    assert!(view.saved.run_js.enabled && view.running.run_js.enabled);
+    assert_eq!(view.saved.run_js.scopes, Some(wanted));
+    assert_eq!(view.running.run_js.scopes, None);
+    assert_eq!(view.running.run_js.scopes_count, 3);
+    assert!(view.run_js.available);
+}
+
+// Given: scopes the screen does not list (an internal category, a role without the capability)
+// When: a save sends the list it rebuilt from them
+// Then: they stay in the file
+#[tokio::test]
+async fn run_js_scopes_the_screen_does_not_list_stay_in_the_file() {
+    let text = "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker:conversation\", \"orchestrator\", \"worker:wide\"]\n";
+    let mut f = Fixture::new(text, FakeCore::new());
+    let revision = f.view().revision;
+
+    f.save_features(
+        "keep",
+        revision,
+        run_js_patch(
+            None,
+            Some(strings(&[
+                "worker:conversation",
+                "orchestrator",
+                "worker:focused",
+            ])),
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        loaded(&f).tools.run_js.scopes,
+        strings(&["worker:conversation", "orchestrator", "worker:focused"])
+    );
+}
+
+// Given: a drop-in file that sets the scopes after the user file
+// When: a save changes them
+// Then: the save is refused and the file is as it was
+#[tokio::test]
+async fn run_js_scopes_another_layer_overrides_are_refused() {
+    let text = format!("{INCLUDE_ALL}{START}");
+    let core = FakeCore::new();
+    let mut f = Fixture::new(&text, core.clone());
+    let drop_ins = f.dir.path().join("config.d");
+    std::fs::create_dir_all(&drop_ins).unwrap();
+    std::fs::write(
+        drop_ins.join("10-run-js.toml"),
+        "version = 3\n[tools.run_js]\nscopes = ['orchestrator']\n",
+    )
+    .unwrap();
+    let revision = f.view().revision;
+
+    let done = f
+        .save_features(
+            "override",
+            revision,
+            run_js_patch(None, Some(strings(&["worker:wide"]))),
+        )
+        .await;
+
+    assert!(
+        matches!(done.operation.state, OperationState::Failed { .. }),
+        "{done:?}"
+    );
+    assert!(done.message.unwrap().contains("would not take effect"));
+    assert_eq!(f.file(), text);
+    assert!(core.run_js_applied.lock().unwrap().is_empty());
+}
+
+// Given: a list of scopes over the wire bound in the file
+// When: the view is read, Agent web tools are saved, and then only the switch is saved
+// Then: the view counts the scopes without carrying them, the other sections stay usable, and the
+//       list in the file is not rewritten
+#[tokio::test]
+async fn a_run_js_list_over_the_wire_bound_does_not_stop_the_features_screen() {
+    let many = vec!["\"worker:wide\""; 1025].join(", ");
+    let text = format!("version = 3\n[tools.run_js]\nscopes = [{many}]\n");
+    let mut f = Fixture::new(&text, FakeCore::new());
+    let view = f.view();
+    assert_eq!(view.saved.run_js.scopes, None);
+    assert_eq!(view.saved.run_js.scopes_count, 1025);
+    assert!(view.restart_pending.is_empty());
+    let reply = SettingsReply::FeatureSettings(Box::new(view.clone()));
+    assert!(
+        reply
+            .validate(&workbench_protocol::handshake::WireLimits::default())
+            .is_ok()
+    );
+
+    let done = f
+        .save_features(
+            "web",
+            view.revision.clone(),
+            FeatureSettingsPatch {
+                agent_web_tools: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(done.operation.state, OperationState::Ready);
+
+    let revision = f.view().revision;
+    let done = f
+        .save_features("switch", revision, run_js_patch(Some(true), None))
+        .await;
+    assert_eq!(done.operation.state, OperationState::Ready);
+    let file = f.file();
+    assert!(
+        file.contains("enabled = true"),
+        "{}",
+        &file[..80.min(file.len())]
+    );
+    assert_eq!(file.matches("\"worker:wide\"").count(), 1025);
+}
+
+// Given: a save of run_js that the file changes underneath before it is read back
+// When: the save completes
+// Then: the unverified value is not applied, the save says so, and the section waits for a restart
+#[tokio::test]
+async fn a_run_js_value_that_changed_between_the_write_and_the_read_back_is_not_applied() {
+    let text = "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker\"]\n";
+    let core = FakeCore::new();
+    let mut f = Fixture::new(text, core.clone());
+    let dir = f.dir.path().to_path_buf();
+    f.settings.after_feature_write(Box::new(move || {
+        let path = dir.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, text.replace("enabled = false", "enabled = true")).unwrap();
+    }));
+    let revision = f.view().revision;
+
+    let done = f
+        .save_features("off", revision, run_js_patch(Some(false), None))
+        .await;
+
+    assert_eq!(done.operation.state, OperationState::Ready);
+    let message = done.message.unwrap();
+    assert!(
+        message.contains("not applied") && message.contains("run_js"),
+        "{message}"
+    );
+    assert!(core.run_js_applied.lock().unwrap().is_empty());
+    let view = f.view();
+    assert!(view.saved.run_js.enabled && view.running.run_js.enabled);
 }
