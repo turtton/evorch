@@ -227,3 +227,71 @@ Version 2 files are migrated when loaded: `logical_model` becomes a
 single-entry `models` list, and a route candidate's `reasoning_effort` moves to
 the chain entries that use that route. The first saved change rewrites the file
 as version 3.
+
+## Claude API-key reasoning controls
+
+This section covers the Claude API-key backend (`type = "anthropic"`). The Claude Agent SDK backend
+keeps its own interim effort table (`claude::effort_levels`) until it moves to the same source.
+
+**Source.** What a model supports comes from the Anthropic Models API
+(`GET /v1/models`, the `capabilities.effort` and `capabilities.thinking` groups), never from a
+table in this repository. A missing key is "unsupported"; a missing group is "no data" and is named
+as such. A dated snapshot or alias supports only what all of its entries support. The list is read
+once per composition (by the composition's verification, or by the first request that needs it)
+and is neither persisted nor refreshed; only a successful read is kept, so a request that finds it
+unread retries. Two concurrent requests read it once.
+
+**Failures are reduced to their kind.** `models_api_error` removes the upstream body, URL and any
+credential before the error leaves the provider: an HTTP failure keeps its status and a fixed text,
+transport/JSON/request failures a fixed text. A failed verification is retained, as before, until
+the composition is replaced (reload or restart); the Claude API-key backend says so
+(`model list could not be fetched (…); kept until the next reload: reload to verify again`, or
+`model is not advertised by provider (absent from its fetched model list); check the model id, then
+reload`). Every other provider, the Claude Agent SDK included, keeps its former text and cut.
+
+**Derivation.** An explicit effort is sent exactly or refused before anything is sent:
+
+- `none` needs `thinking.disabled` and sends `{"type":"disabled"}`;
+- a level needs `effort.<level>`. With adaptive thinking it sends
+  `{"type":"adaptive","display":"summarized"}` and `output_config.effort`; with only manual budgets
+  it sends `{"type":"enabled","budget_tokens":min(B, max_tokens-1)}` (B is 1024 / 4096 / 16384 for
+  low / medium / high; `xhigh` and `max` need adaptive thinking; `max_tokens` must exceed 1024);
+  with neither it sends `output_config.effort` alone;
+- no effort sends no controls, whatever the model supports;
+- a temperature other than the default is refused where thinking is on or the model always
+  thinks (`disabled` unsupported). `none` keeps the caller's temperature.
+
+**Pin.** The resolved controls are pinned per run in `RunRestoreDescriptor.reasoning_pin` (written
+just before an Agent request is sent). While the profile, model and effort are unchanged the pin is
+sent unchanged or the request is refused: a reload that changes what the model is said to support
+never changes a request mid-run, and a budget that no longer fits `max_tokens` is refused, never
+cut. A different model or effort is an explicit boundary and derives again. Auxiliary requests
+(compaction, titles, hosted search) neither read nor write the pin. A reload hands the store to the
+replacing model; a fork inherits the pin.
+
+**The record.** The descriptor stores one opaque value and never interprets it:
+`{"v":1,"pin":…}` or `{"v":1,"blocked":{profile,model,effort}}`; only an absent field is "no
+record" (a run saved before pins existed derives as a new run does). A record that is `null`, of an
+unknown version, damaged or inconsistent is kept and written back unchanged (the descriptor is
+re-serialised by recovery, child renewal and fork seeding), is reported at restore
+(`ReasoningPinUnreadable`, with the run), and refuses only that run's explicit effort, once, with
+its key then blocked in the record. No other run is affected, and an unspecified effort still
+sends. Changing the effort derives again.
+
+**Refusals.** The reason (at most 440 characters) names the model, the effort and the supported
+levels (an empty set is `[]`; `none` is listed when supported), and says how to continue. It reaches the
+final error, the `PROVIDER_UNAVAILABLE` diagnostic and the parent's `failed:` relay whole: the
+profile/model labels give way (`…`), never the reason. A refused candidate gets no request and no
+cooldown, and the chain moves on.
+
+**Continuing a refused run.**
+
+| Run | How |
+|---|---|
+| root | change or remove the thread's effort and continue (same run) |
+| delegated child | change the role/category effort, reload, the parent messages the child (same run) |
+| final Reviewer (`review_of`) | its models are frozen with its basis: change the Worker's `review_models`, reload, and delegate a new Reviewer with the same `review_of`. A failure without a verdict is not a failed round |
+| child with its own `model_preference` | the saved selection outranks role configuration: delegate again with a supported effort |
+
+**Not guaranteed.** An API 400 for a level the Models API lists as supported; downgrades (an older
+build reading a newer record); live behaviour (verified with local mocks only).
