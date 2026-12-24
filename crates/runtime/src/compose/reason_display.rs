@@ -49,7 +49,10 @@ pub(super) fn bounded_detail(
         .sum::<usize>()
         + labels.len().saturating_sub(1)
         + 2;
-    let floor = LABEL_FLOOR * labels.len();
+    let floor: usize = values
+        .iter()
+        .map(|value| value.chars().count().min(LABEL_FLOOR))
+        .sum();
     let reason_room = limit.saturating_sub(fixed + floor);
     let reason: String = reason.chars().take(reason_room.max(1)).collect();
     let room = limit

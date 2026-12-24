@@ -1661,15 +1661,15 @@ impl RoutedModel {
                     format!("unsupported: {reason}")
                 })
             } else {
-                Some(
+                verification::verification_failure_text(
+                    self.provider_configs
+                        .get(&route.profile)
+                        .map(|config| &config.provider_type),
                     self.verification
                         .get()
                         .and_then(|results| results.get(&route.profile))
-                        .and_then(|result| result.as_ref().err())
-                        .map_or_else(
-                            || "profile was not verified".to_owned(),
-                            ToString::to_string,
-                        ),
+                        .filter(|result| result.is_err()),
+                    None,
                 )
             };
             if let Some(failure) = unavailable {
@@ -1682,17 +1682,43 @@ impl RoutedModel {
                 // The move to another member is a real fallback: the slot is given back
                 // before anything can wait on the next one.
                 reservation = None;
-                let detail = format!(
-                    "profile={} model={}{}: {failure}",
-                    route.profile,
-                    route.model_id,
-                    attributes_label(route.attributes)
-                        .map_or_else(String::new, |label| format!(" attributes={label}"))
-                );
-                let detail: String = scrub_secret(&detail, &provider.auth.api_key)
-                    .chars()
-                    .take(500)
-                    .collect();
+                let attributes = attributes_label(route.attributes);
+                // Only an API-key backend keeps the reason whole when the names are long; the
+                // others cut the text by position, as they always did.
+                let detail: String =
+                    if self
+                        .provider_configs
+                        .get(&route.profile)
+                        .is_some_and(|profile_config| {
+                            profile_config.provider_type == config::ProviderTypeConfig::Anthropic
+                        })
+                    {
+                        let mut labels = vec![
+                            ("profile", route.profile.as_str()),
+                            ("model", route.model_id.as_str()),
+                        ];
+                        if let Some(label) = &attributes {
+                            labels.push(("attributes", label.as_str()));
+                        }
+                        reason_display::bounded_detail(
+                            &labels,
+                            &failure,
+                            &provider.auth.api_key,
+                            500,
+                        )
+                    } else {
+                        let detail = format!(
+                            "profile={} model={}{}: {failure}",
+                            route.profile,
+                            route.model_id,
+                            attributes
+                                .map_or_else(String::new, |label| format!(" attributes={label}"))
+                        );
+                        scrub_secret(&detail, &provider.auth.api_key)
+                            .chars()
+                            .take(500)
+                            .collect()
+                    };
                 // The request is the held target's one request: whatever makes that member
                 // unavailable ends the run here, before any other member is looked at.
                 if release.is_some() {
