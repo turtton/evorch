@@ -30,6 +30,7 @@ fn router(models: &[&str]) -> Router {
             },
             models: vec![(*id).into()],
             default_model: (*id).into(),
+            reasoning_replay: Default::default(),
             edit_tool: Default::default(),
             new_run_backend: None,
             backend_explicit: false,

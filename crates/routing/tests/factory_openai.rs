@@ -37,6 +37,7 @@ fn profile(api_protocol: model::ApiProtocol, credential: CredentialRef) -> Provi
         credential,
         models: vec![MODEL.to_string()],
         default_model: MODEL.to_string(),
+        reasoning_replay: Default::default(),
         edit_tool: Default::default(),
         new_run_backend: None,
         backend_explicit: false,

@@ -21,6 +21,7 @@ fn tool_router(catalog: ModelCatalog, models: [&str; 2]) -> Router {
         },
         models: vec![model.into()],
         default_model: model.into(),
+        reasoning_replay: Default::default(),
         edit_tool: Default::default(),
         new_run_backend: None,
         backend_explicit: false,

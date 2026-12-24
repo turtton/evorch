@@ -19,6 +19,9 @@ pub struct ProviderProfile {
     pub default_model: String,
     /// 設定で明示された編集ツールの上書き。解決は [`ProviderProfile::edit_tool_for`] を使う。
     pub edit_tool: config::EditToolSelection,
+    /// 設定で明示された `reasoning_replay` の上書き (モデル ID ごと)。Chat Completions クライアントが
+    /// 自分の応答に付ける印にだけ使う。
+    pub reasoning_replay: std::collections::BTreeMap<String, config::ReasoningReplay>,
     /// 新規・空の run がこの profile で使う subscription backend (`anthropic-subscription` 以外は
     /// `None`)。既存の run は開始時に保存した選択に従う。
     pub new_run_backend: Option<config::SubscriptionBackend>,
@@ -141,6 +144,7 @@ impl TryFrom<(&str, &config::ProviderProfileConfig)> for ProviderProfile {
             models,
             default_model: config.default_model.clone(),
             edit_tool: config.edit_tool_selection(),
+            reasoning_replay: config.reasoning_replay_overrides(),
             new_run_backend: config.new_run_backend(),
             backend_explicit: config.backend_is_explicit(),
             sdk_setup: config.sdk_setup(),
@@ -320,6 +324,36 @@ mod tests {
         assert_eq!(
             profile.edit_tool_for("model-b"),
             config::EditToolConfig::Edit
+        );
+    }
+
+    // Given: model entry に reasoning_replay を書いた設定 / When: ProviderProfile に変換する
+    // Then: 重複エントリでは最初の設定済みの値を使い、未設定のモデルは含まれない
+    #[test]
+    fn provider_profile_carries_reasoning_replay_overrides() {
+        let mut config = valid_config();
+        config.models[0].reasoning_replay = Some(config::ReasoningReplay::Omit);
+        config
+            .models
+            .push(config::types::provider::ModelEntryConfig::enabled(
+                "model-a",
+            ));
+        config
+            .models
+            .push(config::types::provider::ModelEntryConfig {
+                reasoning_replay: Some(config::ReasoningReplay::Preserve),
+                ..config::types::provider::ModelEntryConfig::enabled("model-b")
+            });
+
+        let profile = ProviderProfile::try_from(("primary", &config)).expect("reasoning replay");
+
+        assert_eq!(
+            profile.reasoning_replay,
+            [
+                ("model-a".to_owned(), config::ReasoningReplay::Omit),
+                ("model-b".to_owned(), config::ReasoningReplay::Preserve),
+            ]
+            .into()
         );
     }
 
