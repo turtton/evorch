@@ -1707,3 +1707,185 @@ async fn a_restart_summary_records_the_silent_steps_before_the_interrupted_one()
     );
     finish(restarted).await;
 }
+
+// Given: a run that stopped at a safe point after a finished tool batch its SDK session never
+//        received, restarted cold with the record of the old session's processes gone, so that the
+//        stop of that session cannot be confirmed
+// When: the activation's summary is refused (the run ends in the error phase, nothing is sent and
+//       its records are the bytes they were), and the user then continues it explicitly
+// Then: the run returns to the batch summary: one checkpoint over the batch, a new session that
+//       replaces the old one, B the goal and that checkpoint, N the one call/result pair of B,
+//       reusing all of B, and the stored call is not dispatched again
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_batch_refused_for_its_stop_returns_to_the_batch_summary() {
+    let held = held().await;
+    let (call, old_session, sent_before) = (
+        held.call.clone(),
+        held.old_session.clone(),
+        held.sent_before,
+    );
+    let hold = held.rig.executed.hold_at(2);
+    let mut restarted = restart(
+        held,
+        How::Cold,
+        Catalog::Same,
+        Changes {
+            edit_copy: Some(&stop_continue::drop_the_launch_record),
+            ..Changes::default()
+        },
+    )
+    .await;
+    let run = restarted.run;
+    assert!(restarted.refusal.is_none(), "{:?}", restarted.refusal);
+    let before = stop_continue::records(&restarted.rig.copy_of(run).expect("the run has a copy"));
+    let (reason, _) = stop_continue::expect_refusal(&mut restarted, &before, sent_before).await;
+    assert!(reason.contains(sdk::STOP_UNCONFIRMED_TAG), "{reason}");
+    assert_eq!(
+        restarted.rig.executed.count(),
+        1,
+        "the stored call ran once"
+    );
+    let refusal = sdk::current_refusal(&run.to_string()).expect("a refusal is held");
+
+    assert_eq!(
+        stop_continue::continue_after_observing(&restarted),
+        Some(refusal)
+    );
+    hold.reached().await;
+    assert_eq!(
+        restarted.rig.executed.count(),
+        2,
+        "the stored call ran once, before the stop, and B's own call is the second"
+    );
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before + 1,
+        "only B was sent"
+    );
+    let host_b = host_input(&restarted.process, run);
+    hold.release();
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    let requests = restarted.rig.mock.requests();
+    assert_eq!(requests.len(), sent_before + 2, "B, then N");
+    let (b, continued) = (
+        requests[sent_before].clone(),
+        requests[sent_before + 1].clone(),
+    );
+    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
+
+    let copy = restarted.rig.copy_of(run).expect("the run has a copy");
+    let checkpoint = format!("ckpt-{run}-0");
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session, "a new ID");
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["replaced"], old_session);
+    assert_eq!(transition["checkpoint"], checkpoint);
+    assert_eq!(
+        transition["reasons"],
+        json!(["cold", "completed_batch", "compaction"])
+    );
+    assert_eq!(transition["finding"], "completed_batch:tools_applied");
+
+    let position = stored_result_position(&restarted, &call);
+    let goal = r#"go [call-tool:read:{"path":"a.txt"}]"#;
+    let checkpoint_message = format!(
+        "[COMPACTION CHECKPOINT {checkpoint}]\n{NOTICE}\n## 完了済み結果（1 件）\n\
+         ### 1/1 呼出し=\"{call}\" 名前=\"read\" 結果=completed 対象={{\"path\":\"a.txt\"}} 原本=history_read(source=self, offset={position})\n\
+         > contents of a.txt\n"
+    );
+    assert_eq!(
+        host_first_input_texts(&b),
+        [format!("{goal}\n\n{checkpoint_message}")],
+    );
+    let host_user: Vec<&providers::Message> = host_b
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != providers::Role::System)
+        .collect();
+    assert_eq!(
+        host_user,
+        [
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text { text: goal.into() }],
+            },
+            &providers::Message {
+                role: providers::Role::User,
+                content: vec![providers::ContentBlock::Text {
+                    text: checkpoint_message
+                }],
+            },
+        ],
+        "B's conversation is the goal and the checkpoint, nothing else"
+    );
+    assert_eq!(host_b.request.tools, restarted.new_tools);
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(!new_lists.is_empty(), "the new session listed the tools");
+    for list in &new_lists {
+        assert_eq!(list, &mcp_tools(&restarted.new_tools));
+    }
+    let [(made, wire_result)]: [(String, String); 1] = pairing(&continued)
+        .try_into()
+        .expect("the wire holds B's one call and its result");
+    assert_eq!(wire_result, "contents of a.txt");
+    assert_ne!(made, call, "a call of the new session");
+    assert!(
+        reuses_previous_input(&b, &continued),
+        "N reused {} of {} bytes",
+        continued.cached_bytes,
+        b.prompt_bytes
+    );
+
+    let (seen, lag) = restarted.audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event of the new process was missed");
+    assert!(
+        !started_calls(&seen).contains(&call),
+        "{call} was dispatched again"
+    );
+    let compacted = seen
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
+            )
+        })
+        .count();
+    assert_eq!(compacted, 1, "one summary");
+    finish(restarted).await;
+}
+
+// Given: a run stopped after a finished tool batch whose restart summary was refused for its old
+//        session's stop, and a core restart after that
+// When: the user continues the run in the new core
+// Then: no grant and no restart entry exist for the batch either: nothing is staged, sent,
+//       summarized or recorded as a stop judgement, the stored call is not run again, and the run
+//       is refused for an existing reason
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_core_restart_a_refused_completed_batch_has_no_grant_and_no_restart_entry() {
+    let held = held().await;
+    let (call, sent_before) = (held.call.clone(), held.sent_before);
+    let mut restarted = restart(
+        held,
+        How::Cold,
+        Catalog::Same,
+        Changes {
+            edit_copy: Some(&stop_continue::drop_the_launch_record),
+            ..Changes::default()
+        },
+    )
+    .await;
+    let run = restarted.run;
+    let before = stop_continue::records(&restarted.rig.copy_of(run).expect("the run has a copy"));
+    stop_continue::expect_refusal(&mut restarted, &before, sent_before).await;
+
+    let mut core = stop_continue::new_core_over(&restarted, false);
+    assert_eq!(core.continue_run(run), None, "no refusal to confirm");
+    let reason = core.refusal(&restarted).await;
+    stop_continue::assert_an_existing_refusal(&reason, &restarted, sent_before);
+    assert_eq!(restarted.rig.executed.count(), 1, "{call} ran once");
+    restarted.rig.settle().await;
+}

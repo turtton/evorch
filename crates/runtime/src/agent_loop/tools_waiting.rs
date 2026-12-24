@@ -30,6 +30,29 @@ fn summarizes_restart(waits: &[DurableWait]) -> bool {
         })
 }
 
+/// What the user can do about a restart summary that was refused because the old session's stop
+/// is not confirmed (the provider tags that refusal). A root conversation can confirm the stop
+/// with `/continue` once its processes are gone, but only in this core and only for the refusal
+/// just shown; a refusal made while a record could not be read cannot be confirmed that way, and
+/// says so itself. A child is continued from its parent.
+fn stop_refusal_guidance(error: &str, root: bool) -> &'static str {
+    use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG};
+    if !root {
+        return if error.contains(STOP_UNCONFIRMED_TAG) || error.contains(STOP_UNREADABLE_TAG) {
+            " This run is a child: continue it from its parent conversation once the old session's processes have stopped."
+        } else {
+            ""
+        };
+    }
+    if error.contains(STOP_UNREADABLE_TAG) {
+        ""
+    } else if error.contains(STOP_UNCONFIRMED_TAG) {
+        " If they have, use /continue on this conversation to confirm it; the confirmation is used once, for this refusal. It is valid only inside this core: after a core restart the confirmation and this recovery point are lost, and a later /continue may be refused for the ordinary reason; the history stays in the host record."
+    } else {
+        ""
+    }
+}
+
 impl LoopState {
     pub(crate) fn take_foreground_completion(
         &mut self,
@@ -262,6 +285,11 @@ impl LoopState {
     /// A summary that cannot be made leaves the history as it was and ends the run with the
     /// reason; the run is not continued on a record that cannot be resumed.
     async fn summarize_unreadable_restore(&mut self) -> bool {
+        // A run re-entered after its sealed wait's summary was refused for its old session's stop:
+        // its wait has ended and its results are on the host, so only the sealed summary is left.
+        if self.sdk_boundary.held_sealed_restart().is_some() {
+            return self.summarize_sealed_restart().await;
+        }
         let (restart, what) = if let Some(restart) = self.sdk_boundary.completed_restart() {
             (restart, "completed tool batch")
         } else if let Some(restart) = self.sdk_boundary.lone_restart() {
@@ -334,8 +362,9 @@ impl LoopState {
             self.finish_interrupted(kind);
         } else {
             self.finish_error(format!(
-                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its {what} was refused ({error}). Its history stays recorded on the host and no tool was run again.",
-                self.task.run_id
+                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its {what} was refused ({error}).{} Its history stays recorded on the host and no tool was run again.",
+                self.task.run_id,
+                stop_refusal_guidance(&error.to_string(), self.task.parent.is_none())
             ));
         }
         false
@@ -388,8 +417,9 @@ impl LoopState {
             self.finish_interrupted(kind);
         } else {
             self.finish_error(format!(
-                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary of its sealed tool wait was refused ({error}). Its tool results stay recorded on the host and no tool was run again.",
-                self.task.run_id
+                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary of its sealed tool wait was refused ({error}).{} Its tool results stay recorded on the host and no tool was run again.",
+                self.task.run_id,
+                stop_refusal_guidance(&error.to_string(), self.task.parent.is_none())
             ));
         }
         false

@@ -249,3 +249,90 @@ async fn resume_race_cancel_after_host_guard_rejects_old_continue_but_accepts_fr
         "a fresh Continue after terminal Cancel must work: {fresh_result:?}"
     );
 }
+
+/// The services of the SDK backend, installed once: its holds are per process.
+fn sdk_host_services() {
+    static INSTALLED: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let base = tempfile::tempdir().unwrap();
+        providers::provider::claude_agent_sdk::install_host_services(
+            sandbox::SpawnLedger::new(),
+            base.path(),
+        )
+        .unwrap();
+        base
+    });
+}
+
+fn confirmed_refusal(run: RunId) -> Option<u64> {
+    providers::provider::claude_agent_sdk::stop_hold_for_tests(&run.to_string())
+        .and_then(|hold| hold.granted)
+}
+
+async fn stopped_with_a_refusal(fixture: &ChatFixture) -> u64 {
+    sdk_host_services();
+    fixture
+        .runtime
+        .stop(fixture.run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    fixture.runtime.wait(fixture.run).await.unwrap();
+    providers::provider::claude_agent_sdk::refuse_stop_for_tests(&fixture.run.to_string())
+}
+
+// Given: a stopped root whose restart summary was refused for its old session's stop
+// When: the user's /continue is submitted
+// Then: it reaches the runtime as the confirmation of the refusal the host observed with it
+#[tokio::test]
+async fn explicit_continue_marks_the_resume_as_a_stop_confirmation() {
+    let mut fixture = chat_fixture().await;
+    let refusal = stopped_with_a_refusal(&fixture).await;
+    let accepted = fixture.service.submit_authorized(continuation(false));
+    assert!(
+        matches!(accepted.as_slice(), [HostEvent::ChatAccepted { .. }]),
+        "{accepted:?}"
+    );
+    assert_eq!(confirmed_refusal(fixture.run), Some(refusal));
+    waiting(&mut fixture.events, fixture.run).await;
+    fixture
+        .runtime
+        .stop(fixture.run, runtime::StopScope::Subtree)
+        .unwrap();
+    fixture.runtime.wait(fixture.run).await.unwrap();
+}
+
+// Given: a stopped root whose restart summary was refused for its old session's stop
+// When: the runtime's own wake for held reports is submitted, and a plain message to the thread
+// Then: neither confirms the stop, whatever happens to them
+#[tokio::test]
+async fn automatic_resume_and_a_plain_message_do_not() {
+    let mut fixture = chat_fixture().await;
+    stopped_with_a_refusal(&fixture).await;
+
+    let woken = fixture.service.submit_authorized(continuation(true));
+    assert_eq!(confirmed_refusal(fixture.run), None, "{woken:?}");
+
+    let message = fixture
+        .service
+        .submit_authorized(HostCommand::SendChat(ChatInput {
+            submission_id: String::new(),
+            project_root: None,
+            composer_role: ComposerRole::Orchestrator,
+            attachments: Vec::new(),
+            thread_id: "stop-pending".into(),
+            text: "hello again".into(),
+            skills: Vec::new(),
+            model_preference: runtime::ModelPreferenceUpdate::RoleDefault,
+            fork_seed: None,
+            thread_review: None,
+        }));
+    assert!(
+        matches!(message.as_slice(), [HostEvent::ChatAccepted { .. }]),
+        "the message restored the run: {message:?}"
+    );
+    assert_eq!(confirmed_refusal(fixture.run), None, "{message:?}");
+    fixture
+        .runtime
+        .stop(fixture.run, runtime::StopScope::Subtree)
+        .unwrap();
+    fixture.runtime.wait(fixture.run).await.unwrap();
+}

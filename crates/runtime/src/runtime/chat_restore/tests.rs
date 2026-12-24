@@ -17,6 +17,7 @@ mod sdk_finished;
 mod shell_handles;
 mod skill_mention_paths;
 mod skill_mentions;
+mod stop_confirmation;
 mod stop_pending;
 mod terminal_retirement;
 mod thread_deleted;

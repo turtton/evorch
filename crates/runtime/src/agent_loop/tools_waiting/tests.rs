@@ -1307,3 +1307,36 @@ async fn a_catalog_finding_takes_the_restart_summary_path() {
         "{reason}"
     );
 }
+
+// Given: a restart summary refused because the old session's stop is not confirmed, and one
+//        refused because a record could not be read, for a root conversation and for a child
+// When: the guidance appended to the run's ending reason is chosen
+// Then: a root whose stop can be confirmed is told to use /continue, with its limits (once, for
+//       this refusal, only inside this core); a root whose record cannot be read is not told it can
+//       confirm; a child is told to continue from its parent in both cases; any other refusal gets
+//       none
+#[test]
+fn the_stop_refusal_guidance_differs_for_root_and_child() {
+    use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG};
+    let unconfirmed = format!("provider stop {STOP_UNCONFIRMED_TAG} not_recorded]");
+    let unreadable = format!("provider stop {STOP_UNREADABLE_TAG} not_recorded]");
+
+    let root_unconfirmed = stop_refusal_guidance(&unconfirmed, true);
+    assert!(root_unconfirmed.contains("/continue"), "{root_unconfirmed}");
+    assert!(
+        root_unconfirmed.contains("used once, for this refusal")
+            && root_unconfirmed.contains("valid only inside this core"),
+        "{root_unconfirmed}"
+    );
+    assert_eq!(stop_refusal_guidance(&unreadable, true), "");
+
+    for error in [&unconfirmed, &unreadable] {
+        let child = stop_refusal_guidance(error, false);
+        assert!(child.contains("from its parent"), "{child}");
+        assert!(!child.contains("/continue"), "{child}");
+    }
+
+    for root in [true, false] {
+        assert_eq!(stop_refusal_guidance("another refusal", root), "");
+    }
+}

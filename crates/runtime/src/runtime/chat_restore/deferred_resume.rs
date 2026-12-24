@@ -12,11 +12,33 @@ pub struct ChatResumeObservation {
     graceful_stop: bool,
     cancelled: bool,
     cancellation_generation: Option<Arc<()>>,
+    /// The number of the refusal of an unconfirmed stop the run held when the host observed it
+    /// (see `providers::provider::claude_agent_sdk::current_refusal`). Fixed here, with the
+    /// observation, so that a refusal that comes after it is never the one a user confirmed.
+    refusal: Option<u64>,
+    /// The host marked this resume as the user's explicit confirmation of the refusal it shows.
+    confirms_stop: bool,
 }
 impl ChatResumeObservation {
     /// Whether graceful Stop was recorded when this observation was captured.
     pub fn graceful_stop_requested(&self) -> bool {
         self.graceful_stop
+    }
+    /// Marks this observation as an explicit `/continue`, which the user made to confirm the
+    /// stop of the refusal observed with it. A wake, a lane's resume, an activation and a plain
+    /// message are never marked.
+    #[must_use]
+    pub fn confirming_stop(mut self) -> Self {
+        self.confirms_stop = true;
+        self
+    }
+    /// Whether the host marked this observation as a confirmation of an unconfirmed stop.
+    pub fn confirms_stop(&self) -> bool {
+        self.confirms_stop
+    }
+    /// The refusal number observed with this observation, if any.
+    pub fn observed_refusal(&self) -> Option<u64> {
+        self.refusal
     }
     fn is_current(
         &self,
@@ -69,6 +91,15 @@ impl ResumeFence {
         matches!(self.source, ResumeFenceSource::Deferred)
     }
 
+    /// The refusal number this resume confirms: the one observed with it, and only if the host
+    /// marked it as an explicit confirmation. Deferred resumes carry both the same way.
+    pub(super) fn confirmed_refusal(&self) -> Option<u64> {
+        self.observation
+            .confirms_stop
+            .then_some(self.observation.refusal)
+            .flatten()
+    }
+
     pub(in crate::runtime) fn is_current(
         &self,
         execution: Option<&Arc<ExecutionControl>>,
@@ -82,6 +113,8 @@ impl AgentRuntime {
     /// Capture the host's decision boundary; not permission to restore. A fresh
     /// observation after terminal Cancel can authorize a new explicit action.
     pub fn observe_chat_resume(&self, run: RunId) -> ChatResumeObservation {
+        // Before any runtime lock: a leaf table of the provider that nothing is held under.
+        let refusal = providers::provider::claude_agent_sdk::current_refusal(&run.to_string());
         let intents = self
             .shared
             .spawn_intents
@@ -108,6 +141,8 @@ impl AgentRuntime {
             cancellation_generation: intents
                 .get(&run)
                 .map(|i| Arc::clone(&i.cancellation_generation)),
+            refusal,
+            confirms_stop: false,
         }
     }
 

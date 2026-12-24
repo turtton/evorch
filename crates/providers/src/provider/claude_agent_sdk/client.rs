@@ -507,6 +507,7 @@ impl ClaudeAgentSdkClient {
             restart: facts.restart,
             catalog_only: facts.catalog_only,
             evidence: facts.evidence,
+            held: facts.held,
             provenance: facts.provenance,
         };
         let candidate = stage(&step, launchable, reservation, taken, Some(summary), proc).await?;
@@ -805,6 +806,8 @@ struct SummaryFacts<'a> {
     /// nothing), and the token of the record the fact's old build was read from is `evidence`.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The facts a refusal of an unconfirmed stop keeps (see [`Summary::held`]).
+    held: Vec<BoundaryFact>,
     provenance: hub::Provenance,
 }
 
@@ -868,6 +871,20 @@ impl<'a> SummaryFacts<'a> {
             restart,
             catalog_only: unactivated.is_some(),
             evidence: unactivated.flatten(),
+            held: boundary
+                .facts()
+                .iter()
+                .filter(|fact| {
+                    matches!(
+                        fact,
+                        BoundaryFact::Planned(_)
+                            | BoundaryFact::Cold(_)
+                            | BoundaryFact::Seal { .. }
+                            | BoundaryFact::CompletedBatch { .. }
+                    )
+                })
+                .cloned()
+                .collect(),
             provenance: hub::Provenance {
                 reasons: boundary
                     .kinds()
@@ -2898,6 +2915,9 @@ struct Summary<'a> {
     /// token of the record the restart fact's old build was read from.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The facts a refusal of an unconfirmed stop keeps for the run: the restart, the seal and the
+    /// completed batch of this boundary (an unactivated restore is never one).
+    held: Vec<BoundaryFact>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
 }
@@ -2919,6 +2939,40 @@ fn gate_error(step: &Step, refusal: hub::GateRefusal) -> ProviderError {
         }));
     }
     unavailable(detail)
+}
+
+/// A restart summary whose old session is not confirmed stopped is refused by name: logged, shown
+/// as the stop diagnostic, and returned as the error of this entry. Nothing was started or sent,
+/// and the run's records are kept. A refusal made while a record could not be read carries its own
+/// tag, because `/continue` cannot lift it.
+fn stop_error(step: &Step, refused: &stop::hold::Refused) -> ProviderError {
+    let word = refused.refusal.cause().word();
+    tracing::warn!(
+        run = %step.run_id,
+        cause = word,
+        detail = refused.refusal.detail_for_log(),
+        "a Claude Agent SDK restart summary was refused: the old session is not confirmed stopped"
+    );
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(
+            refused.refusal.diagnostic(&step.run_id),
+        ));
+    }
+    let said = format!(
+        "{} cannot be recovered now: {} Nothing was started or sent, and the run's records are kept.",
+        step.run_id, refused.refusal
+    );
+    if refused.unreadable {
+        unavailable(format!(
+            "{} {word}] {said} /continue cannot confirm this stop while the run's launch or session record cannot be read; once it can be read, the next attempt checks again.",
+            stop::STOP_UNREADABLE_TAG
+        ))
+    } else {
+        unavailable(format!(
+            "{} {word}] {said} The old session's processes must be gone before this recovery can go on.",
+            stop::STOP_UNCONFIRMED_TAG
+        ))
+    }
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
@@ -2959,6 +3013,9 @@ async fn stage(
     let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
     let completed = summary.as_ref().and_then(|summary| summary.completed);
     let restart = summary.as_ref().and_then(|summary| summary.restart);
+    let held_facts = summary
+        .as_ref()
+        .map_or(&[][..], |summary| summary.held.as_slice());
     let catalog_only = summary.as_ref().is_some_and(|summary| summary.catalog_only);
     let evidence = summary.as_ref().and_then(|summary| summary.evidence);
     let mut provenance = summary
@@ -3169,15 +3226,45 @@ async fn stage(
                         old_system_digest: binding.system_digest,
                     });
                 } else {
-                    let (id, digest, finding, sealed_catalog, sent_build) = verify_record(
-                        step,
-                        before,
-                        &system_digest,
-                        &catalog_digest,
-                        Replaces::of(seal, completed, restart_copy, catalog_only),
-                        restart,
-                        evidence,
-                    )?;
+                    // A stage that carries the facts of a refusal this core still holds is a
+                    // retry of it.
+                    let retry =
+                        restart.and_then(|_| stop::hold::held_retry(&step.run_id, held_facts));
+                    let ((id, digest, finding, sealed_catalog, sent_build), verified) =
+                        verify_record(
+                            step,
+                            before,
+                            &system_digest,
+                            &catalog_digest,
+                            Replaces::of(seal, completed, restart_copy, catalog_only),
+                            restart,
+                            evidence,
+                            retry,
+                        )?;
+                    if let Some((_, held_digest)) = retry
+                        && verified != Some(held_digest)
+                    {
+                        // The facts were verified against another binding than this one, even if
+                        // this one passes: they are not carried over it.
+                        return Err(refused(
+                            step,
+                            store::stale_record(
+                                &step.run_id,
+                                "the session record is not the one the refused recovery verified",
+                            ),
+                        ));
+                    }
+                    if let (Some(_), Some(run_dir)) = (restart, &run_dir) {
+                        // The one place a restart summary is judged for its old session's stop:
+                        // after the gate, `settle` and the record's verification, before anything
+                        // is launched.
+                        let judged = stop::judge(run_dir, &step.run_id, proc);
+                        if let stop::hold::Verdict::Refuse(refused) =
+                            stop::hold::decide(run_dir, &step.run_id, judged, held_facts, verified)
+                        {
+                            return Err(stop_error(step, &refused));
+                        }
+                    }
                     replaced.session_id = id;
                     replaced.catalog_digest = digest;
                     if let Some(finding) = &finding {
@@ -3453,6 +3540,7 @@ type Verified = (
 /// or unreadable copy) is a refusal with it. A changed catalog alone is replaced only when the
 /// record names it as a well-formed digest, and only with a record to compare: a run with no
 /// record at all is never summarized for it.
+#[allow(clippy::too_many_arguments)]
 fn verify_record(
     step: &Step,
     before: &[&crate::Message],
@@ -3461,12 +3549,23 @@ fn verify_record(
     replaces: Replaces<'_>,
     restart: Option<&crate::sdk_boundary::RestartFact>,
     evidence: Option<&str>,
-) -> Result<Verified, ProviderError> {
+    retry: Option<(u64, [u8; 32])>,
+) -> Result<(Verified, Option<[u8; 32]>), ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
     })?;
     let run_dir = host.run_dir(&step.run_id);
-    let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    let (seen, record) = run_dir.read_verified();
+    // A retry of a refusal read the binding: one that is not the binding that refusal's facts were
+    // verified against voids its number, before anything below can return early.
+    if let Some((number, _)) = retry {
+        stop::hold::check_verified(&step.run_id, number, &seen);
+    }
+    let verified = match seen {
+        store::Seen::Bytes(digest) => Some(digest),
+        store::Seen::Absent | store::Seen::Unreadable => None,
+    };
+    let record = record.map_err(|refusal| refused(step, refusal))?;
     let Some(binding) = record else {
         let has_history = before
             .iter()
@@ -3474,7 +3573,7 @@ fn verify_record(
         if has_history || matches!(replaces, Replaces::ChangedCatalog) {
             return Err(refused(step, store::missing_record(&step.run_id)));
         }
-        return Ok((None, None, None, false, None));
+        return Ok(((None, None, None, false, None), verified));
     };
     let seal = match replaces {
         Replaces::SealedWait(calls) => Some(calls),
@@ -3585,11 +3684,14 @@ fn verify_record(
     .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
     let sent_build = sent_build_of(restart, evidence, &binding);
     Ok((
-        Some(binding.session_id),
-        Some(binding.catalog_digest),
-        finding,
-        sealed_catalog,
-        sent_build,
+        (
+            Some(binding.session_id),
+            Some(binding.catalog_digest),
+            finding,
+            sealed_catalog,
+            sent_build,
+        ),
+        verified,
     ))
 }
 
@@ -3958,6 +4060,8 @@ async fn launch_session(
         bridge_error(error)
     })?;
     hub::end_launch(&step.run_id);
+    // A session was started for the run: a refusal of an unconfirmed stop it held is over.
+    stop::hold::launched(&step.run_id);
     discard.started();
     // The one snapshot the run's records are written from: taken right now, before anything has
     // looked at the tree again.

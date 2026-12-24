@@ -67,7 +67,10 @@ pub use hub::{
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
 #[cfg(feature = "live-test-endpoints")]
-pub use hub::{end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests};
+pub use hub::{
+    end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests,
+    suspend_all_confirmed_for_tests,
+};
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
     SDK_ONLY_EFFORT_ROWS, effort_levels, output_upper, subscription_effort_levels,
@@ -355,10 +358,14 @@ pub use session::{BoundaryProbes, ProbeFinding};
 pub use signals::{SdkSignal, SdkSignalEvent, subscribe_signals};
 #[cfg(feature = "live-test-endpoints")]
 pub use stop::{
-    RecordFault, RecordHold, fail_next_record_read_for_tests, fail_tree_capture_for_tests,
-    hold_launch_records_for_tests, script_launch_record_faults_for_tests,
+    IdentityRecord, RecordFault, RecordHold, StopHoldView, fail_next_identity_read_for_tests,
+    fail_next_record_read_for_tests, fail_tree_capture_for_tests, hold_launch_records_for_tests,
+    refuse_stop_for_tests, script_launch_record_faults_for_tests, stop_hold_for_tests,
 };
-pub use stop::{StopCause, StopEvidence, StopRefusal, confirm_stopped};
+pub use stop::{
+    STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, StopCause, StopEvidence, StopRefusal,
+    confirm_stopped, current_refusal, grant_continue, held_restart,
+};
 
 /// The loopback stand-in of the official hosts that every live launch of this process goes to
 /// while a test has set one. Exists only under the `live-test-endpoints` feature, which no
