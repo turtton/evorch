@@ -99,12 +99,13 @@ impl Rig {
     }
 
     /// What a refusal must leave as it was: the requests the model saw, the children the ledger
-    /// registered and the run's record.
+    /// registered and the run's records (`binding.json`, `launch.json`, and the names present).
     fn snapshot(&self, restored: &Restored) -> Snapshot {
         Snapshot {
             requests: self.mock.requests().len(),
             registered: self.registered(),
             record: std::fs::read(restored.run_dir.join("binding.json")).ok(),
+            launch: std::fs::read(restored.run_dir.join("launch.json")).ok(),
             names: names_in(&restored.run_dir),
         }
     }
@@ -115,6 +116,7 @@ struct Snapshot {
     requests: usize,
     registered: u64,
     record: Option<Vec<u8>>,
+    launch: Option<Vec<u8>>,
     names: Vec<String>,
 }
 
@@ -518,11 +520,14 @@ async fn a_request_in_flight_refuses_the_restart_entries_as_busy() {
     };
     let mut events = rig.bus.subscribe();
     rig.mock.hold_response(1);
-    let in_flight = tokio::spawn({
+    let mut in_flight = tokio::spawn({
         let (client, auth) = (rig.client.clone(), rig.auth.clone());
         async move { client.send(&auth, &first_request("g3-run")).await }
     });
-    rig.mock.wait_requests(1).await;
+    tokio::select! {
+        () = rig.mock.wait_requests(1) => {}
+        ended = &mut in_flight => panic!("the request ended before it was held: {ended:?}"),
+    }
 
     assert_refused(&query(&rig.client, &run).await, "busy");
     assert_refused(&stage(&rig.client, &run).await, "busy");
@@ -596,7 +601,7 @@ async fn a_staged_candidate_refuses_the_restart_entries_as_candidate() {
     let rig = Rig::new().await;
     let run = Restored {
         run: "g5-run".into(),
-        run_dir: std::path::PathBuf::new(),
+        run_dir: run_copy_dir("g5-run").unwrap(),
         before: vec![message(Role::User, "hello"), message(Role::User, LATEST)],
         changed: after_checkpoint_changed("g5-run"),
     };
@@ -605,8 +610,10 @@ async fn a_staged_candidate_refuses_the_restart_entries_as_candidate() {
         .stage_candidate(&first_request("g5-run"))
         .await
         .expect("a candidate for a new run");
+    let before = rig.snapshot(&run);
     assert_refused(&query(&rig.client, &run).await, "candidate");
     assert_refused(&stage(&rig.client, &run).await, "candidate");
+    assert_eq!(rig.snapshot(&run), before, "the refusals changed nothing");
 
     drop(candidate);
     wait_retired().await;
@@ -619,16 +626,20 @@ async fn a_staged_candidate_refuses_the_restart_entries_as_candidate() {
 // Given: a candidate dropped while its retirement is held at its first look
 // When: both entries ask for the run, and another run is sent a request; then the retirement is
 //       let go
-// Then: the entries are refused as `retiring`, the other run is answered, and once the
-//       retirement is done the gate does not refuse and no mark is left; the retirement's
-//       outcome is as it was (`Retired`)
-#[tokio::test(flavor = "multi_thread")]
+// Then: the entries are refused as `retiring` and change nothing, the other run is answered, and
+//       once the retirement is done the gate does not refuse and no mark is left; the
+//       retirement's outcome is as it was (`Retired`)
+//
+// Two workers are named on purpose: the held retirement blocks its worker in a synchronous
+// `recv()` (see `Held`), and the other run's request needs another worker to drive it. With one
+// worker the test would wait on itself, since the release comes only after that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retiring_session_refuses_as_retiring_and_its_outcome_stays() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let rig = Rig::new().await;
     let run = Restored {
         run: "g6-run".into(),
-        run_dir: std::path::PathBuf::new(),
+        run_dir: run_copy_dir("g6-run").unwrap(),
         before: vec![message(Role::User, "hello"), message(Role::User, LATEST)],
         changed: after_checkpoint_changed("g6-run"),
     };
@@ -642,8 +653,10 @@ async fn a_retiring_session_refuses_as_retiring_and_its_outcome_stays() {
     drop(candidate);
     reached.notified().await;
 
+    let before = rig.snapshot(&run);
     assert_refused(&query(&rig.client, &run).await, "retiring");
     assert_refused(&stage(&rig.client, &run).await, "retiring");
+    assert_eq!(rig.snapshot(&run), before, "the refusals changed nothing");
     rig.client
         .send(&rig.auth, &first_request("g6-neighbour"))
         .await
@@ -718,18 +731,21 @@ async fn an_end_only_published_refuses_at_once_and_returns_the_place() {
     let rig = Rig::new().await;
     let run = Restored {
         run: "g8-run".into(),
-        run_dir: std::path::PathBuf::new(),
+        run_dir: run_copy_dir("g8-run").unwrap(),
         before: vec![message(Role::User, "hello"), message(Role::User, LATEST)],
         changed: after_checkpoint_changed("g8-run"),
     };
     let limit = max_resident_sessions();
     set_max_resident_sessions(2);
     rig.mock.hold_response(1);
-    let in_flight = tokio::spawn({
+    let mut in_flight = tokio::spawn({
         let (client, auth) = (rig.client.clone(), rig.auth.clone());
         async move { client.send(&auth, &first_request("g8-run")).await }
     });
-    rig.mock.wait_requests(1).await;
+    tokio::select! {
+        () = rig.mock.wait_requests(1) => {}
+        ended = &mut in_flight => panic!("the request ended before it was held: {ended:?}"),
+    }
     release_run("g8-run");
 
     let marker = rig
@@ -744,6 +760,7 @@ async fn an_end_only_published_refuses_at_once_and_returns_the_place() {
         panic!("the table is full");
     };
     assert!(resident_waiting("g8-waiting"));
+    let before = rig.snapshot(&run);
 
     let refused = rig
         .client
@@ -768,6 +785,7 @@ async fn an_end_only_published_refuses_at_once_and_returns_the_place() {
         .await
         .expect("the place was returned and granted");
     assert_refused(&query(&rig.client, &run).await, "ended");
+    assert_eq!(rig.snapshot(&run), before, "the refusals changed nothing");
     drop(granted);
 
     rig.mock.release();
