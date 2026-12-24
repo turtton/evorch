@@ -2,15 +2,16 @@
 
 ## Status
 
-**Proposed** (2026-12-22). Docs only; nothing is implemented. It extends
+**Accepted and implemented** (2026-12-24). Proposed on 2026-12-22; it extends
 [ADR 0048](0048-claude-subscription-agent-sdk.md), which lists platforms other than x86_64 Linux
 as out of scope, and it is step 11 of [ADR 0052](0052-macos-seatbelt-tool-sandbox.md), split out
 into its own design. The owner decided five of its six questions on 2026-12-22 (see
-[Owner decisions](#owner-decisions)); the real-account check before enablement is still open
-([Open question for the owner](#open-question-for-the-owner)). Until the gates in the
-implementation plan pass and that question is answered, a Claude subscription provider on macOS
-keeps refusing runs before anything starts, as it does today (ADR 0048, "Managed sign-in",
-item 6).
+[Owner decisions](#owner-decisions)) and approved the real-account check on 2026-12-24
+([Open question for the owner](#open-question-for-the-owner)). Steps 1 to 6 of the
+implementation plan are done: the check passed, the aarch64-darwin pin is `verified` and the
+platform switch is on for aarch64-darwin, so a Claude subscription provider runs there through
+the Nix build at the macOS guarantee level. Intel Macs and non-Nix installs keep refusing runs
+before anything starts (ADR 0048, "Managed sign-in", item 6).
 
 ## Threat model
 
@@ -83,7 +84,7 @@ non-default situations are noted where they arise and not defended.
   the bundle in `evorch` and `evorch-core` (`bundledSdkEnv`). Other systems print `none` from
   `--print-claude-agent-sdk-bundle`. `package-lock.json` already holds the
   `@anthropic-ai/claude-agent-sdk-darwin-arm64` 0.3.329 tarball, whose integrity matches the
-  registry (checked 2026-12-22). `rejection.rs` recognizes only the Linux CLI hash as a verified
+  registry (checked 2026-12-22). `rejection.rs` recognized only the Linux CLI hash as a verified
   build.
 - **The Linux boundary** (`crates/sandbox/src/inference.rs`) is bwrap with user, PID, IPC, UTS and
   network namespaces: a read-only runtime closure, an empty `/work`, private tmpfs `/tmp` and
@@ -139,7 +140,11 @@ non-default situations are noted where they arise and not defended.
   `bundledSdkCheck`) and the install checks compare it as on Linux.
 - The darwin CLI hash joins `rejection.rs`'s verified builds only after the rejected-batch
   verification of ADR 0048 ("Calls outside the catalog") is repeated on darwin. Until then darwin
-  takes the existing unverified-build refusal for such batches.
+  takes the existing unverified-build refusal for such batches. Done in step 6: the bridge's
+  rejected-batch cases and the runtime's hold, save and release of a rejected batch
+  (`crates/runtime/tests/claude_agent_sdk_rejection.rs`) pass on darwin in the macOS job, and
+  `rejection.rs` takes the darwin CLI hash on macOS and the Linux one elsewhere (each target only
+  its own; every other value must still match).
 - **x86_64-darwin stays unsupported**: it prints `none` and a managed Claude profile there is
   refused before a run starts, as on any unsupported platform. There is no CI runner for it, and
   the repository's other darwin-only input (`turtton/cargo`) targets aarch64-darwin only.
@@ -602,8 +607,8 @@ Decided by the owner on 2026-12-22, from the recommendations in this ADR:
 
 - **Real-account check on macOS** before managed profiles are offered there: one user-approved
   sign-in, two turns and one observed refresh, recorded without identifiers (plan step 6).
-  *Recommended: yes.* The owner approved it on 2026-12-24, narrowed to one short turn to spend as
-  little usage as possible.
+  *Recommended: yes.* Answered: the owner approved it on 2026-12-24, narrowed to one short turn to
+  spend as little usage as possible; it passed the same day (below).
 
 ### Real-account check (step 6)
 
@@ -617,15 +622,32 @@ put the code there, reads and deletes it, exchanges it, checks the account and s
 profile. It then marks the stored access token expired, sends one short turn (`max_tokens` 16)
 through the live client, so that the start refreshes first, and checks that the token changed and
 expires in the future. Last, it releases the run and checks that no process of any launch is left
-and that the run left nothing in the child area, then removes the configuration directory. It
-prints only step names, the number of offered models, booleans and token counts; no token,
-account identifier or code is printed, written or committed.
+and that the run left nothing in the child area, then removes the configuration directory (a
+checked removal that fails the test if it cannot finish) and the authorize URL from the exchange
+directory. It prints only step names, the number of offered models, booleans and token counts; no
+token, account identifier or code is printed or committed.
+
+*What it covers, and what it does not.* The check drives the provider's own sign-in
+(`SignInAttempt`, `ManagedProfile`) and live client (`ClaudeAgentSdkClient`) directly, with the
+host services the core installs: the real account, the pinned darwin CLI in the product profile,
+the relay, the refresh, and the process and child-area cleanup. It does not start a core: the
+bootstrap, the managed routing of a configured provider, the Settings sign-in and the runtime
+paths above the client are covered offline, against the stand-in hosts, by the host and runtime
+suites of the macOS job (`claude_sdk_setup`, `claude_sdk_sign_in`, and the runtime summary,
+rejection and unsent suites).
+
+*Temporary storage.* While it runs, the real credential and the account binding exist only in the
+temporary configuration directory, and the authorize URL in the exchange directory (it is not a
+token). Both are removed when the check ends; the recorded evidence is this section and the
+console lines above, which hold none of them.
 
 *Result.* Passed on 2026-12-24 on an Apple Silicon Mac with the 0.3.355 / 2.1.355 darwin bundle
 (the CLI hash of `pin.json`): the sign-in proved an account and was saved with no process left;
 the turn was answered (958 input and 4 output tokens); the start refreshed the expired credential
 (a new access token with an expiry in the future); after the release no process of any launch was
-left and the run left no entry in the child area; the managed profile was then removed. Earlier
+left and the run left no entry in the child area; the temporary profile was then removed (that run
+used an unchecked removal; it was confirmed afterwards that no temporary directory was
+left, and the check now verifies its removal itself). Earlier
 attempts the same day are not counted: three waits ended without a code, and one signed in and was
 then refused by the bridge before any request because the check sent an empty tool catalog (fixed
 in the check). This is the check that the plan required before the switch was turned on.
