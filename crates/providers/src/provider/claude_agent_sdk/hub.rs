@@ -25,7 +25,10 @@ use std::{
 
 use sandbox::SpawnLedger;
 
+mod recovery_gate;
 mod restart_stop;
+use recovery_gate::RetireMark;
+pub(super) use recovery_gate::{GateRefusal, RecoveryGuard, take_for_recovery};
 use restart_stop::holds_stopping_marker;
 pub use restart_stop::{RestartStop, RestartStopping, begin_restart_stop};
 
@@ -549,6 +552,14 @@ impl Drop for EndingMark {
         }
         ENDING_DONE.notify_waiters();
     }
+}
+
+/// Holds an end of `run_id`'s directory as pending until the returned value is dropped, as a
+/// stopping session's drop task does: a run whose end is under way that the test decides when to
+/// finish. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_run_end_for_tests(run_id: &str) -> impl Drop {
+    EndingMark::begin(run_id)
 }
 
 /// Takes the end published for `run_id` while a session or request of it was alive, if any, and
@@ -1255,6 +1266,9 @@ impl Drop for RunSession {
                 // Held from before the task exists, so that an end of the run that looks for
                 // stopping sessions (see `end_run_dir`) cannot miss this one.
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+                // Counted for the recovery gate from before the task exists until it has let go
+                // of everything the session held (and is removed when the task is aborted).
+                let retire_mark = RetireMark::begin(&run_id);
                 let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
                     let mut bridge = bridge;
@@ -1310,6 +1324,9 @@ impl Drop for RunSession {
                             reclaim_with_retries(&run_dir, end).await;
                         }
                     }
+                    // Before the end is marked done, so that whoever wakes on it finds the run
+                    // no longer retiring.
+                    drop(retire_mark);
                     drop(purging);
                 });
                 retiring.retain(|(_, task)| !task.is_finished());
@@ -1356,6 +1373,9 @@ fn table() -> MutexGuard<'static, Option<HashMap<String, Slot>>> {
 pub(super) struct Reservation {
     run_id: String,
     armed: bool,
+    /// The reservation is a staged candidate's (counted for the recovery gate, see
+    /// [`recovery_gate`]).
+    candidate: bool,
 }
 
 pub(super) enum Taken {
@@ -1474,13 +1494,7 @@ fn try_take(run_id: &str, owner: Option<&PrepareGuard>) -> Result<(Reservation, 
     };
     IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     slots.insert(run_id.to_owned(), Slot::Busy);
-    Ok((
-        Reservation {
-            run_id: run_id.to_owned(),
-            armed: true,
-        },
-        taken,
-    ))
+    Ok((Reservation::armed(run_id.to_owned()), taken))
 }
 
 /// The runs that a request is preparing a launch for (see [`prepare_launch`]), with the owner's
@@ -1599,6 +1613,25 @@ fn drop_handed(run_id: &str) {
 }
 
 impl Reservation {
+    /// A reservation of the slot `run_id` holds, counted for the recovery gate until it is
+    /// dropped. Made only under the table's lock, by whoever puts the slot in the table.
+    pub(super) fn armed(run_id: String) -> Self {
+        recovery_gate::reserve(&run_id);
+        Self {
+            run_id,
+            armed: true,
+            candidate: false,
+        }
+    }
+
+    /// The reservation now belongs to a staged candidate (once).
+    fn mark_candidate(&mut self) {
+        if !self.candidate {
+            self.candidate = true;
+            recovery_gate::mark_candidate(&self.run_id);
+        }
+    }
+
     /// Gives the session back. If the run ended while the request ran, the slot is
     /// gone and the session is retired instead of being kept for nobody.
     pub(super) fn put(self, session: Box<RunSession>) {
@@ -1661,6 +1694,11 @@ pub struct StagedCandidate {
     /// The boundary completes one that stopped the run's earlier session (see
     /// [`RunSession::restaged`]).
     restaged: bool,
+    /// The mark of the recovery that staged this candidate, if one did (see [`recovery_gate`]).
+    /// The last field on purpose: it is let go of after the session and the slot, so the run is
+    /// not recovered again while this candidate's session is still being let go. [`Self::adopt`]
+    /// keeps the same order.
+    recovery: Option<RecoveryGuard>,
 }
 
 /// Where a boundary came from, as the record and the notice name it: the kinds of its facts and,
@@ -1881,13 +1919,14 @@ pub(super) fn take_over(
 impl StagedCandidate {
     pub(super) fn new(
         session: Box<RunSession>,
-        slot: Reservation,
+        mut slot: Reservation,
         replaced: Replaced,
         intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
         provenance: Provenance,
         restaged: bool,
     ) -> Self {
+        slot.mark_candidate();
         Self {
             session,
             slot,
@@ -1896,7 +1935,14 @@ impl StagedCandidate {
             key,
             provenance,
             restaged,
+            recovery: None,
         }
+    }
+
+    /// The candidate holds the mark of the recovery that staged it until it is adopted or dropped.
+    pub(super) fn with_recovery(mut self, recovery: RecoveryGuard) -> Self {
+        self.recovery = Some(recovery);
+        self
     }
 
     /// Makes the candidate the session of its run once the host has committed the checkpoint
@@ -1909,7 +1955,10 @@ impl StagedCandidate {
     /// # Errors
     /// The binding could not be saved. The candidate is then dropped (its processes retired,
     /// its directory removed) and the run's earlier copy is left as it was.
-    pub fn adopt(self, boundary_id: &str, checkpoint: &str) -> Result<(), AdoptError> {
+    pub fn adopt(mut self, boundary_id: &str, checkpoint: &str) -> Result<(), AdoptError> {
+        // Bound before anything else, so that it is let go of last: after the session and the
+        // slot, however this returns (`take_over` can fail).
+        let recovery = self.recovery.take();
         let Self {
             mut session,
             slot,
@@ -1918,6 +1967,7 @@ impl StagedCandidate {
             key,
             provenance,
             restaged,
+            recovery: _,
         } = self;
         take_over(
             &mut session,
@@ -1933,6 +1983,7 @@ impl StagedCandidate {
         )?;
         session.restaged = restaged;
         slot.put(session);
+        drop(recovery);
         Ok(())
     }
 
@@ -1967,6 +2018,7 @@ impl Drop for Reservation {
                 end_run_dir(&self.run_id, end, mark);
             }
         }
+        recovery_gate::unreserve(&self.run_id, self.candidate);
     }
 }
 
@@ -2794,7 +2846,7 @@ mod tests {
 
     /// The tests that deal with the runtime a deletion on no runtime uses take turns, as that
     /// runtime is one per process.
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     // Given: a run whose staged candidate is still stopping, a runtime that has served a request
     //        of the run (through `take`), and a thread on no runtime that deletes the run's thread
@@ -2894,7 +2946,7 @@ mod tests {
     }
 
     /// Installs the host services over a temporary directory, once for the test process.
-    fn install_base() {
+    pub(super) fn install_base() {
         static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         BASE.get_or_init(|| {
             let base = tempfile::tempdir().unwrap();
@@ -2904,7 +2956,7 @@ mod tests {
     }
 
     /// Lowers the stop latch when a test that raised it ends, however it ends.
-    struct LatchReset;
+    pub(super) struct LatchReset;
 
     impl Drop for LatchReset {
         fn drop(&mut self) {
