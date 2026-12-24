@@ -1,6 +1,7 @@
 //! Read-only conversation plan views. The DB is authoritative, not event arrival order.
 use crate::{
-    ids::ThreadId,
+    ids::{RunId, ThreadId},
+    lane_attention::LaneId,
     validation::{ValidationError, check_bytes},
     wire::{Revision, Sequence},
 };
@@ -103,6 +104,20 @@ pub struct PlanNodeView {
     pub child_count: u32,
     /// The task's share by state, in parts per million.
     pub progress_ppm: PlanStatusValues,
+    /// The source this leaf currently follows: an active link of this thread's plan whose lane
+    /// relation is current. Leaves only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<PlanNodeLink>,
+}
+
+/// What a leaf follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlanNodeLink {
+    /// A run the thread delegated.
+    Run { run: RunId },
+    /// A lane the thread currently manages.
+    Lane { lane: LaneId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +169,9 @@ pub struct PlanSummary {
     /// Last committed change's Unix milliseconds; absent for an unplanned thread.
     /// Display metadata only: order changes by revision, never by wall clock.
     pub updated_at_unix_ms: Option<i64>,
+    /// Leaves of this plan that currently follow a lane. At most `progress.leaf_count`.
+    #[serde(default)]
+    pub lane_leaves: u32,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanTreePage {
@@ -191,6 +209,12 @@ pub struct PlanHistoryPage {
     pub entries: Vec<PlanHistoryEntry>,
     pub next_after_revision: Option<Revision>,
 }
+
+/// The most bytes of a tree page: the 16 KiB of a page without links, plus the most a link
+/// adds to each of its 100 nodes. A lane link of a worst-case 128-byte ID with every byte
+/// escaped (a quote or a backslash) adds 31 bytes of key, 256 bytes of ID and 2 bytes of
+/// closing, 289 in all: 16 KiB + 100 x 289 = 45,284 bytes, under this bound.
+pub const PLAN_TREE_PAGE_WIRE_MAX_BYTES: usize = 48 * 1024;
 
 pub(super) fn limit(value: Option<u32>, max: u32) -> Result<(), ValidationError> {
     if value.is_some_and(|v| v == 0 || v > max) {
@@ -260,12 +284,14 @@ impl PlanNodeView {
                 && self.depth <= 8
                 && self.child_count <= 128
                 && self.status.is_none() == (self.child_count > 0),
-        )
+        )?;
+        range("link", self.link.is_none() || self.child_count == 0)
     }
 }
 impl PlanSummary {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.progress.validate()?;
+        range("lane_leaves", self.lane_leaves <= self.progress.leaf_count)?;
         bounded(self, 16 * 1024)
     }
 }
@@ -276,7 +302,7 @@ impl PlanTreePage {
         for node in &self.nodes {
             node.validate()?;
         }
-        bounded(self, 16 * 1024)
+        bounded(self, PLAN_TREE_PAGE_WIRE_MAX_BYTES)
     }
 }
 impl PlanTaskRead {

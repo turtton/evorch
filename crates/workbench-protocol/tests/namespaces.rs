@@ -563,9 +563,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 68 added the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
 // `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which a version 67 peer cannot encode or decode, so a
 // version 68 client refuses a version 67 core at the handshake.
+// Version 71 (provisional) added `PlanNodeView::link`, `PlanSummary::lane_leaves` and a 48 KiB bound for the conversation plan
+// tree page, which a version 70 peer cannot decode or refuses (its bound is 16 KiB), so a version 71 client refuses a version
+// 70 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(68));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(71));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -635,6 +638,9 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(65),
         ProtocolVersion(66),
         ProtocolVersion(67),
+        ProtocolVersion(68),
+        ProtocolVersion(69),
+        ProtocolVersion(70),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

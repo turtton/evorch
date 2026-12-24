@@ -163,7 +163,11 @@ impl ProtocolVersion {
     /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
     /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and variants).
-    pub const CURRENT: Self = Self(68);
+    /// Version 71 adds `PlanNodeView::link` (`PlanNodeLink`) and `PlanSummary::lane_leaves` to the
+    /// conversation plan views and raises the bound of a conversation plan tree page to 48 KiB,
+    /// which an earlier peer refuses (its bound is 16 KiB). (Provisional number: the final one is
+    /// assigned when this lands.)
+    pub const CURRENT: Self = Self(71);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
