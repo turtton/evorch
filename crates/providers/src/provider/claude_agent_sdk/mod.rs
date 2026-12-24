@@ -35,12 +35,14 @@ mod web_search;
 /// Stable filter key for the non-secret plan-login refusal diagnostic.
 pub const AUTH_REFUSAL_LOG_TARGET: &str = "providers::claude_agent_sdk::auth_refusal";
 
-/// Whether this build offers the backend on its platform: the one switch of ADR 0053. Linux
-/// offers it. macOS (aarch64) is wired through the same paths but stays off until the
-/// real-account check and the promotion of its pin turn it on here (ADR 0053 step 6); until
-/// then the routing factory, the host services and the sign-in area refuse or skip it there as
-/// they do on any other platform.
-pub const PLATFORM_ENABLED: bool = cfg!(target_os = "linux");
+/// Whether this build offers the backend on its platform: the one switch of ADR 0053. Linux and
+/// macOS on Apple silicon offer it; macOS was turned on after the real-account check of ADR 0053
+/// step 6. On any other platform (x86_64 macOS included) the routing factory, the host services
+/// and the sign-in area refuse or skip it.
+pub const PLATFORM_ENABLED: bool = cfg!(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+));
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]

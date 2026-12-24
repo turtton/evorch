@@ -6,7 +6,10 @@
 //! Like the SDK E2E these need the pinned bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail,
 //! never skip, without it. They run under nextest (a process each).
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 mod common;
 
@@ -866,7 +869,9 @@ async fn a_cancel_after_the_code_was_accepted_is_not_taken() {
 }
 
 // Given: a login that waits for its code
-// When: its sign-in process ends on its own (the stream closes)
+// When: its sign-in process ends on its own (the stream closes): on Linux its leader is killed,
+//       which ends the tree; on macOS the launcher's whole process group is
+//       killed, because the CLI under the launcher holds the pipe
 // Then: the login fails, nothing is left, and a login begun right after it signs in
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_process_that_ends_while_waiting_fails_the_login_and_the_next_one_works() {
@@ -880,8 +885,13 @@ async fn a_sign_in_process_that_ends_while_waiting_fails_the_login_and_the_next_
         .collect();
     assert!(!leaders.is_empty());
     for leader in leaders {
+        let target = if cfg!(target_os = "macos") {
+            format!("-{leader}")
+        } else {
+            leader.to_string()
+        };
         let status = std::process::Command::new("kill")
-            .args(["-KILL", &leader.to_string()])
+            .args(["-KILL", "--", &target])
             .status()
             .unwrap();
         assert!(status.success());

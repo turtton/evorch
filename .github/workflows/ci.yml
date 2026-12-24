@@ -1484,9 +1484,10 @@ jobs:
   # paths, the crates the Claude Agent SDK path runs through (providers, routing,
   # workbench-host, config; ADR 0053 D5), the bridge or the build; pushes to main
   # always run it. ADR 0053 step 3 adds Nix: the job builds the aarch64-darwin
-  # bridge bundle (a `candidate` pin, embedded in no product) and runs the D2
-  # storage gate against its pinned CLI. Owner decision 5 of ADR 0053: the job
-  # must finish within the Linux critical path of the same run.
+  # bridge bundle and runs the D2 storage gate against its pinned CLI; the pin is
+  # `verified` only while every gate of this job passes on it (ADR 0053 D1).
+  # Owner decision 5 of ADR 0053: the job must finish within the Linux critical
+  # path of the same run.
   macos-seatbelt:
     runs-on: macos-26
     timeout-minutes: 45
@@ -1588,7 +1589,7 @@ jobs:
           cargo nextest run --locked -p providers --lib
           -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/) | test(/claude_agent_sdk::relay_area::/) | test(/claude_agent_sdk::child_area::/) | test(/the_macos_probe_sockets_fit/)'
           --success-output immediate --no-tests fail
-      # ADR 0053 step 4d: with the platform switch off, a profile that chose the backend is refused.
+      # ADR 0053 step 6: with the platform switch on, a profile that chose the backend is built.
       - name: Claude Agent SDK platform switch on macOS
         if: steps.scope.outputs.run == 'true'
         run: cargo nextest run --locked -p routing --test claude_backend_platform_switch --success-output immediate --no-tests fail
@@ -1641,6 +1642,17 @@ jobs:
           --test claude_agent_sdk_staging --test claude_agent_sdk_resident_limit
           --test claude_agent_sdk_restart_stop --test claude_agent_sdk_diagnostics
           --test claude_agent_sdk_stage2 --run-ignored all
+          --success-output immediate --no-tests fail
+      # ADR 0053 step 6: the host's real-core suites, offline against the stand-in hosts: the
+      # sign-in through the production command path and the Settings assistant on a managed
+      # provider.
+      - name: Claude Agent SDK host suites on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p workbench-host
+          --test claude_sdk_setup --test claude_sdk_sign_in
           --success-output immediate --no-tests fail
       - name: Claude Agent SDK survivor test on macOS
         if: steps.scope.outputs.run == 'true'
