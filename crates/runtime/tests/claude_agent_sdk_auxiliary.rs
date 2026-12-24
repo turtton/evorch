@@ -136,9 +136,18 @@ impl Aux {
     }
 
     async fn review(&self, owner: &str) -> Result<ChatResponse, runtime::RuntimeError> {
+        self.structured(owner, RequestPurpose::EscalationReview)
+            .await
+    }
+
+    async fn structured(
+        &self,
+        owner: &str,
+        purpose: RequestPurpose,
+    ) -> Result<ChatResponse, runtime::RuntimeError> {
         self.model
             .complete_structured(
-                &Self::invocation(owner, RequestPurpose::EscalationReview),
+                &Self::invocation(owner, purpose),
                 Role::Worker,
                 &[
                     text(MessageRole::System, "Judge the action."),
@@ -268,6 +277,62 @@ async fn a_review_is_answered_by_one_structured_output_on_a_disposable_session()
 }
 
 // Given: an SDK profile
+// When: an evaluation's user simulation and judging ask, each under the synthetic run id of its
+//       evaluation thread
+// Then: each is one inference on a disposable session whose only tool is the structured output (no
+//       MCP server), the answer is the validated object, and no session of the owner's remains
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_simulation_and_a_judging_are_answered_on_disposable_structured_sessions() {
+    let aux = Aux::start().await;
+    for (owner, purpose) in [
+        ("user-simulator:t1", RequestPurpose::UserSimulation),
+        ("judge:t1", RequestPurpose::Judging),
+    ] {
+        aux.mock.structured_answer(json!({"verdict": "approve"}));
+        let response = aux
+            .model
+            .complete_structured(
+                &Aux::invocation(owner, purpose),
+                Role::Worker,
+                &[
+                    text(MessageRole::System, "Decide the next step."),
+                    text(MessageRole::User, "{\"replay\":[]}"),
+                ],
+                &verdict_schema(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{purpose:?} is answered: {error}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer_text(&response)).unwrap(),
+            json!({"verdict": "approve"}),
+            "{purpose:?}"
+        );
+        assert_eq!(
+            sdk::session_record_of(owner).unwrap(),
+            sdk::SessionRecord::Absent,
+            "{purpose:?}"
+        );
+    }
+    let requests = aux.mock.requests();
+    assert_eq!(requests.len(), 2, "one inference each");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.tools == vec!["StructuredOutput".to_owned()]),
+        "{requests:?}"
+    );
+    assert!(
+        aux.mock
+            .other_paths()
+            .iter()
+            .all(|line| line.starts_with("GET ")),
+        "{:?}",
+        aux.mock.other_paths()
+    );
+    aux.assert_clean().await;
+}
+
+// Given: an SDK profile
 // When: a title and a routing question ask
 // Then: each is one plain inference with no tool at all, on a session of its own
 #[tokio::test(flavor = "multi_thread")]
@@ -327,9 +392,10 @@ async fn an_invalid_structured_output_refuses_the_review_after_one_inference() {
 }
 
 // Given: a worker route with a second member that counts what reaches it, and an SDK that fails
-//        a review each way (429, a refused credential, the connection dropped)
-// When: the review asks, and then, as a control, a title asks of the same route
-// Then: the review is refused and nothing reaches the second member; the title does move to it
+//        a request each way (429, a refused credential, the connection dropped)
+// When: a review, a user simulation and a judging ask, and then, as a control, a title asks of the
+//       same route
+// Then: each is refused and nothing reaches the second member; the title does move to it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_sdk_review_is_refused_even_when_the_route_names_another_member() {
     let failures = [
@@ -348,17 +414,24 @@ async fn a_failed_sdk_review_is_refused_even_when_the_route_names_another_member
         let second = aux.second.as_ref().unwrap();
         aux.mock.fail_messages(failure.clone());
         aux.mock.structured_answer(json!({"verdict": "approve"}));
-        aux.review(OWNER_REVIEW)
-            .await
-            .expect_err("the review is refused");
-        assert!(
-            second.requests().is_empty(),
-            "{failure:?}: the review reached the second member"
-        );
-        assert!(
-            aux.mock.requests().len() <= 3,
-            "{failure:?}: the CLI's own resends are counted apart (at most its three)"
-        );
+        for (owner, purpose) in [
+            (OWNER_REVIEW, RequestPurpose::EscalationReview),
+            ("user-simulator:t1", RequestPurpose::UserSimulation),
+            ("judge:t1", RequestPurpose::Judging),
+        ] {
+            let before = aux.mock.requests().len();
+            aux.structured(owner, purpose)
+                .await
+                .expect_err("the request is refused");
+            assert!(
+                second.requests().is_empty(),
+                "{failure:?}: the {purpose:?} request reached the second member"
+            );
+            assert!(
+                aux.mock.requests().len() - before <= 3,
+                "{failure:?}: the CLI's own resends are counted apart (at most its three)"
+            );
+        }
         // The control: a title moves on when the failure is one the route moves on from (a dropped
         // connection is not).
         if !matches!(failure, MessagesFailure::Disconnect) {

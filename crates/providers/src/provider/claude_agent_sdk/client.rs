@@ -182,14 +182,21 @@ impl ClaudeAgentSdkClient {
         Ok((observation.run_id.clone(), Generation::of(request)?))
     }
 
-    /// A title, a routing question or an escalation review: one answer from a disposable
-    /// session of its own (see [`super::auxiliary`]). Whatever this client cannot serve exactly
-    /// as asked is refused here, before anything is created.
+    /// A title, a routing question, an escalation review, a user simulation or a judging: one
+    /// answer from a disposable session of its own (see [`super::auxiliary`]). Whatever this
+    /// client cannot serve exactly as asked is refused here, before anything is created.
     async fn auxiliary(&self, request: &ChatRequest) -> Result<DeltaStream, ProviderError> {
         let Some(observation) = &request.observation else {
             return Err(unavailable("a request needs the run it belongs to"));
         };
         let review = observation.purpose == event_bus::RequestPurpose::EscalationReview;
+        // A user simulation and a judging (an evaluation's own requests, owned by a synthetic run
+        // id) are served like a review: only with their schema, as the structured output.
+        let structured = review
+            || matches!(
+                observation.purpose,
+                event_bus::RequestPurpose::UserSimulation | event_bus::RequestPurpose::Judging
+            );
         if request.service_tier.is_some()
             || request.access_program.is_some()
             || request.tool_choice.is_some()
@@ -199,17 +206,18 @@ impl ClaudeAgentSdkClient {
                 "service tiers, access programs, tool-choice limits and tools cannot be honoured on an auxiliary request",
             ));
         }
-        let schema = match (&request.output_schema, review) {
+        let schema = match (&request.output_schema, structured) {
             (Some(schema), true) => Some(schema.schema.clone()),
             (None, false) => None,
             (None, true) => {
-                return Err(unavailable(
-                    "an escalation review is served only with a structured output; its schema was dropped, and it is never sent as a prompt alone",
-                ));
+                return Err(unavailable(format!(
+                    "a {} request is served only with a structured output; its schema was dropped, and it is never sent as a prompt alone",
+                    observation.purpose.as_str()
+                )));
             }
             (Some(_), false) => {
                 return Err(unavailable(format!(
-                    "structured output is served for an escalation review only, not for {} requests",
+                    "structured output is served for an escalation review, a user simulation and a judging only, not for {} requests",
                     observation.purpose.as_str()
                 )));
             }
@@ -1169,6 +1177,8 @@ impl ClaudeAgentSdkClient {
                 event_bus::RequestPurpose::Title
                     | event_bus::RequestPurpose::Routing
                     | event_bus::RequestPurpose::EscalationReview
+                    | event_bus::RequestPurpose::UserSimulation
+                    | event_bus::RequestPurpose::Judging
             )
         }) {
             return self.auxiliary(request).await;
@@ -5369,7 +5379,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_runs_own_inference_is_served_and_the_rest_are_refused_by_name() {
         let text = json!([{"type": "text", "text": "hi"}]);
-        for purpose in ["compaction", "btw"] {
+        for purpose in ["compaction", "btw", "web_search", "image_generation"] {
             let error = refusal(request(purpose, text.clone())).await;
             assert!(
                 error.contains("a run's own inference only"),
@@ -5386,15 +5396,21 @@ mod tests {
     async fn an_auxiliary_request_that_cannot_be_served_as_asked_is_refused_before_anything_starts()
     {
         let text = json!([{"type": "text", "text": "hi"}]);
-        let error = refusal(request("escalation_review", text.clone())).await;
-        assert!(error.contains("never sent as a prompt alone"), "{error}");
+        for purpose in ["escalation_review", "user_simulation", "judging"] {
+            let error = refusal(request(purpose, text.clone())).await;
+            assert!(
+                error.contains("never sent as a prompt alone"),
+                "{purpose}: {error}"
+            );
+            assert!(error.contains(purpose), "{purpose}: {error}");
+        }
         let mut titled = request("title", text);
         titled.output_schema = Some(crate::JsonSchema {
             name: "x".into(),
             schema: json!({"type": "object"}),
         });
         let error = refusal(titled).await;
-        assert!(error.contains("escalation review only"), "{error}");
+        assert!(error.contains("a judging only, not for title"), "{error}");
     }
 
     #[tokio::test]
