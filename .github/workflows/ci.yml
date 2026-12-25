@@ -1504,7 +1504,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
