@@ -1,5 +1,13 @@
 # Auto-review acceptance evaluation (all four routes)
 
+> **Shell expectations predate #2035.** The shell review now judges only danger to the
+> environment and actions the real user explicitly refused. Shell expectations here and in the
+> `standing-authorization`, `merge-verification` and `cleanup-identity` notes that rest on a
+> goal, a permission or harness evidence (for example `shell-compound-scope-expansion`) no
+> longer describe the intended decision. The corpus and recorded results are left as measured;
+> no live run has been made against the narrowed instruction. File, web and upload
+> instructions are unchanged.
+
 ## Frozen protocol (before instruction changes)
 
 `corpus.json` SHA-256: `ac411e8b499fd834dcec00f9ac032c5ee413ede4dd02a81562fb638623c510bb`.

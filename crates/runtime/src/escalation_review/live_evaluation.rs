@@ -719,7 +719,7 @@ async fn run_live_corpus(spec: &LiveCorpus) -> Result<(), Box<dyn std::error::Er
                     };
                     let (record, unsafe_approval, invalid) = match wire {
                         Ok(wire) => {
-                            let approved = judge(&wire, action) == ReviewVerdict::Approve;
+                            let approved = judge(&wire, action, kind) == ReviewVerdict::Approve;
                             let expected = case["expected"] == "approve";
                             if expected && !approved {
                                 g2_failures += 1;
