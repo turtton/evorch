@@ -1505,7 +1505,7 @@ jobs:
           fi
           # Both sides of a rename count, as in scripts/nix-build-scope.sh.
           changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/(product-artifact|build-web-ui|web-ui-check)\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1518,6 +1518,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         with:
           toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.run == 'true'
         with:
@@ -1527,6 +1528,12 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         with:
           tool: cargo-nextest
+      # ADR 0054 step 3d: the CLI of the version of the `wasm-bindgen` crate in Cargo.lock (K7),
+      # for the web UI the sealed product embeds.
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: steps.scope.outputs.run == 'true'
+        with:
+          tool: wasm-bindgen@0.2.127
       # Each suite in its own step, so a missing or empty one fails on its own.
       - name: Exec boundary, build identity, signals and deadline on macOS
         if: steps.scope.outputs.run == 'true'
@@ -1598,6 +1605,52 @@ jobs:
           | (package(workbench-host) & (test(/^admin::/)
           | test(/^ingress::namespaces::lifecycle::quarantine::/)))
           | (package(core-launcher) & test(/^handoff::diagnostics::/))'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3d: the clean-stop cells of the planned-shutdown watchdog composition; every
+      # other cell needs a planned restart and stays Linux-only.
+      - name: Clean-stop watchdog cells on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
+          --test planned_shutdown_watchdog_composition
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3d: the sealed aarch64-darwin product, built as the product-artifact job
+      # builds the Linux one (web UI first, then the release core), and timed against the Linux
+      # critical path.
+      - name: Build the web UI and seal the darwin product
+        if: steps.scope.outputs.run == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
+        run: |
+          brew install brotli binaryen
+          started=$SECONDS
+          scripts/build-web-ui.sh "$EVORCH_WEB_DIST" > /dev/null
+          web=$((SECONDS - started))
+          scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > "$RUNNER_TEMP/product-env"
+          grep -E '^EVORCH_PRODUCT_(CORE_EXE|MANIFEST)=' "$RUNNER_TEMP/product-env" >> "$GITHUB_ENV"
+          {
+            echo "### Darwin product artifact"
+            echo
+            echo "web UI: $web s, build and seal: $((SECONDS - started - web)) s"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/evorch-product/product-manifest.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the evorch CLI
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          cli=$(cargo build --locked -p evorch --bin evorch --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "evorch"
+                and (.target.kind | index("bin")) and .executable != null) | .executable' | tail -n 1)
+          test -x "$cli"
+          echo "EVORCH_CLI_EXE=$cli" >> "$GITHUB_ENV"
+      # ADR 0054 step 3d: the real evorch CLI against the running sealed product core.
+      - name: The CLI against the sealed product core on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p core-client-e2e --test product_core_admin
           --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
