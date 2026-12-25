@@ -31,7 +31,7 @@ on macOS; it adds no defence against same-user attackers.
 | G4 | **No owned child outlives the predecessor's claims**: every owned child is stopped and reaped before exec (`ChildReapUnconfirmed` otherwise) | The Linux process guard (`sandbox::owned`), bwrap `--die-with-parent` |
 | G5 | **A shutdown signal is neither lost nor taken twice**, also while the image is replaced | `SIGINT`/`SIGTERM` blocked before the first thread, read with `signalfd`; a pending signal survives `execve`; per-thread masks checked through `/proc/self/task/*/status` |
 | G6 | **Clean stop is bounded and resumes only verified work**: 45 s natural wait, 75 s seal budget, an 85 s watchdog that `_exit(74)`s, and cold adoption only of exactly one verified clean seal with current authority | `CleanStop`, finalization, `shutdown_watchdog` (raw `poll`, `signalfd`), `clean_cold::classify` with `ColdBootProof` |
-| G7 | **Update never leaves a window for a second core and starts only the probed entries** | The GUI keeps the launch guard from the stop to the start (`core_launcher::successor`) and rechecks each prepared entry's file identity (device, inode, size, change time) before it starts it; the candidate is probed with `--describe-handoff` in a private fork-only subreaper (`PR_SET_CHILD_SUBREAPER`, `PR_SET_PDEATHSIG`) |
+| G7 | **Update never leaves a window for a second core; it starts only the probed core entry and identity-checked entries** | The GUI keeps the launch guard from the stop to the start (`core_launcher::successor`) and rechecks each prepared entry's file identity (device, inode, size, change time) before it starts it; the candidate is probed with `--describe-handoff` in a private fork-only subreaper (`PR_SET_CHILD_SUBREAPER`, `PR_SET_PDEATHSIG`) |
 
 **What macOS will keep.** G1, G2, G3, G5, G6 and G7 are kept with the equivalents in
 [Linux primitives and their macOS equivalents](#linux-primitives-and-their-macos-equivalents). G4 is
@@ -115,7 +115,7 @@ a real macOS test (see [Tests](#tests)).
 | Physical-adopt deadline | `timer_create` with `SIGEV_THREAD_ID` to the entry thread, `sigtimedwait` | `setitimer(ITIMER_REAL)` (process-directed `SIGALRM`, the process is single-threaded in this interval); the watchdog thread that takes over is created with `SIGALRM` blocked so delivery stays on the entry thread | macOS has no POSIX timers or `sigtimedwait` |
 | Build identity (G3, G7) | SHA-256 of `/proc/self/exe` (an ELF), `CurrentElf::record` compares its device and inode | At entry, open `proc_pidpath` (or `_NSGetExecutablePath`), require its device and inode to equal the vnode of the main image's mapping (`proc_pidinfo(PROC_PIDREGIONPATHINFO)` at the Mach header), keep that descriptor for the process lifetime and hash through it. Accept a thin arm64 Mach-O only (`MH_MAGIC_64`, `CPU_TYPE_ARM64`) | A path replaced after start is detected, as on Linux. `HandoffDescription.platform` becomes `darwin-aarch64` |
 | Candidate probe (G7) | Fork-only subreaper, `PR_SET_CHILD_SUBREAPER`, `PR_SET_PDEATHSIG`, `waitid` | The supervisor puts the candidate in a new process group, watches the core with `kqueue` `EVFILT_PROC NOTE_EXIT` (re-checking `getppid` after registering), kills the group on deadline, control end of file or core death, and waits until the group is empty with `proc_listpids(PROC_PGRP_ONLY)` and `kqueue`, as ADR 0053 D4 does | A descendant that leaves the group is not tracked (gap 1). The probed binary is the evorch core in describe mode, which starts nothing |
-| Owned children stopped before exec or stop (G4) | Process guard, `pidfd`, bwrap `--die-with-parent` | ADR 0052 launcher: group kill and group wait; ADR 0053 D4 for the SDK child | Gap 1 |
+| Owned children stopped before exec or stop (G4) | Process guard, `pidfd`, bwrap `--die-with-parent` | Group kill, then **group-empty confirmation** (`proc_listpids(PROC_PGRP_ONLY)` and `kqueue`, before the leader is reaped) for every owned child, as ADR 0053 D4 does for the SDK child (`process.rs::kill_and_confirm_group`) | Today the ordinary macOS path (`sandbox/src/process.rs` `GroupChild::wait`, `ledger/children.rs` `reap_in_background`) confirms only the launcher's reap, and `planned_exit.rs` relies on those ledger receipts, so a descendant still in the group could remain. D2 closes this before clean stop or restart ship. Escaped descendants stay gap 1 |
 | Same-user peer (management, Update) | `SO_PEERCRED` | `getpeereid`/`LOCAL_PEERCRED` through `UnixStream::peer_cred`; already works on macOS | |
 | Diagnostic receipt | `/proc/self/stat` start time, `/proc/sys/kernel/random/boot_id`, `/proc/self/fd/<fd>` | `PROC_PIDTBSDINFO` start time, `sysctl kern.bootsessionuuid`, `fcntl(F_GETPATH)` | *Measured* (the `sysctl` read is denied inside a Seatbelt profile, not in the core, which runs unsandboxed) |
 
@@ -165,10 +165,13 @@ with the Linux code moved, not rewritten. Specifically on macOS:
    physical-adopt deadline uses `setitimer`. **The final pending check** (`StoppedSignals::check_pending`
    and `exec_pending` in `restart/finalization/later.rs`, which forbid the exec when a shutdown
    signal arrived after the reader stopped) reads the same entry-registered kqueue without
-   consuming anything: the reader counts, per signal, the signals it took (written before it
-   forwards one), and the kqueue (with the entry `sigpending` check) counts delivery attempts. A
-   delivered count above the taken count means a signal is pending or arrived after the reader
-   stopped, and the exec is refused as on Linux. Two deliveries that the kernel merged into one
+   consuming anything: the lifecycle counts, per signal, the forwarded signals it has **consumed**
+   (read from the reader's pipe and latched as a shutdown request), and the kqueue (with the entry
+   `sigpending` check) counts delivery attempts. When the reader is stopped and joined, its pipe is
+   drained into the lifecycle's latch before the final check, so a signal the reader took but Tokio
+   had not read yet is latched, not dropped. A delivered count above the consumed count means a
+   signal is pending, forwarded but unread, or arrived after the reader stopped, and the exec is
+   refused as on Linux. Two deliveries that the kernel merged into one
    pending signal can make this report a signal that the reader already took; that errs towards
    refusing the exec (a shutdown really was requested), never towards losing one. No component relies on `sigpending` from a thread
    other than the only one, because Darwin keeps a process-directed signal pending on one thread.
@@ -179,9 +182,23 @@ with the Linux code moved, not rewritten. Specifically on macOS:
 `CleanStop`, finalization, `product_exit`, `shutdown_watchdog` and the signal reader are compiled and
 used on aarch64-darwin, replacing the plain `OperatorSignals` there. `ColdBootProof` and
 `clean_cold::classify` are enabled, so a cold start adopts exactly one verified clean seal with
-current authority, as on Linux. The budgets (45 s, 75 s, 85 s, exit code 74) are unchanged. Owned
-children are stopped through the ADR 0052 launcher and the ADR 0053 D4 evidence before the seal, as
-the restart's `ChildReapUnconfirmed` check already requires.
+current authority, as on Linux. The runtime's own gates are opened too:
+`runtime/src/quiesce/clean_stop.rs::begin_clean_stop` (which returns `RestartBusy` off Linux, so a
+stop exits unconfirmed without a seal) and `runtime/src/runtime/cold_restart.rs::prepare_clean_cold_boot`
+(compiled on Linux only). The budgets (45 s, 75 s, 85 s, exit code 74) are unchanged.
+
+Owned children must be confirmed gone before the seal or the exec. On macOS a ledger entry of an
+ordinary owned child (shell, git, MCP server and the others started through `sandbox::owned`) is
+retired only after the group is killed and confirmed empty before its leader is reaped, using the
+same `kill_and_confirm_group` as the SDK child (ADR 0053 D4); a group that cannot be confirmed keeps
+the entry, so the restart's `ChildReapUnconfirmed` refusal and the stop's existing handling apply.
+Today `GroupChild::wait` and `reap_in_background` confirm only the leader's reap on macOS; this
+change is part of D2.
+
+**Every Linux gate on the path is opened or justified.** Besides those named in this ADR, each
+step's PR lists the `cfg(target_os = "linux")` and `cfg!(target_os = "linux")` sites on its path
+(found by searching, not from memory) and says for each whether it is opened for aarch64-darwin or
+why it stays.
 
 ### D3. Update on aarch64-darwin
 
@@ -193,8 +210,13 @@ prepared entries' file identity (`update_paths::recheck`: device, inode, size an
 carried in `UpdatePrepared` as `FileIdentity`) immediately before each start; it does not recompute a
 digest, and the probe describes the final image reached from the entry, which may be a wrapper.
 This ADR keeps that guarantee as it is and does not widen it. Because the probe executes the same
-entry file whose identity is rechecked, a binary that macOS refuses to run (an invalid code
-signature, a quarantined download) fails in the probe, before anything is captured or stopped.
+entry file whose identity is rechecked, a **core** binary that macOS refuses to run (an invalid
+code signature, a quarantined download) fails in the probe, before anything is captured or stopped.
+The GUI entry is only identity-checked, not executed before the stop (as on Linux,
+`restart/public/update.rs::build` probes only `core.path`); a new GUI that macOS refuses to run
+fails after the new core is up, and the old window, which reads end of file from the new window's
+report pipe, stays open with the failure shown (`update/handoff.rs`). This ADR does not add a GUI
+preflight.
 The GUI's own executable identities that the Update record keeps (`update/flow.rs`, the old window's
 `/proc/self/exe` and the new window's `/proc/<pid>/exe`) use `proc_pidpath` on macOS, so that the
 record names the replaced and the new GUI and a reopened old build is offered the newer one.
@@ -314,7 +336,12 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
   (a planned handoff with a changed catalog: unchanged history and affinity, one tools-only
   boundary, prefix reuse on the next turn); the existing final-signal race tests of
   `restart/finalization` (a signal after the reader stopped forbids the exec), ported to the kqueue
-  check; the planned-shutdown watchdog worker cell, the GUI's
+  check, plus a new race test that holds the Tokio consumer (a barrier the test owns) while the
+  reader forwards a signal and then stops the reader: the exec must be refused; a public restart
+  with `--interrupt-on-timeout` that interrupts a call proved not dispatched; an ordinary owned
+  shell child whose descendant stays in its group, stopped by a clean stop and by a restart, with
+  the group confirmed empty before the ledger entry is retired; the planned-shutdown watchdog
+  worker cell, the GUI's
   `core_client::clean_stop` update test (no longer ignored on aarch64-darwin) and the management
   publication test (`admin_composition/capability/tests.rs`), plus one successful management
   mutation on a running macOS core through the real CLI (`evorch core graphs` or `evorch core
@@ -322,8 +349,8 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
   are enabled. The Update record test reopens the old GUI build after an Update and checks that the
   newer build is offered.
 - **Claude Agent SDK runs across a core restart** (AGENTS.md, "SDK verification"): the pinned-SDK
-  restart suite `runtime/tests/claude_agent_sdk_restart.rs` (planned handoff with and without a
-  changed catalog, checking host input, the MCP catalog, call/result pairing and follow-up prefix
+  restart suite `runtime/tests/claude_agent_sdk_restart.rs` (cold boot and planned handoff, each
+  with and without a changed catalog, checking host input, the MCP catalog, call/result pairing and follow-up prefix
   reuse on the bytes the mock received) runs on macOS against the darwin bundle. It needs the bundle,
   so it runs in the bundle-enabled `macos-seatbelt` job next to the other runtime SDK suites, not in
   the new job (see [CI](#ci) for its time).
@@ -350,7 +377,7 @@ make it the critical path.
 
 **Decision:** a second macOS job, `macos-core-lifecycle`, runs in parallel with the Linux jobs and
 with `macos-seatbelt`. It has its own path filter (`crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/`,
-`crates/gui/src/core_client/`, `crates/runtime/src/learning_jobs.rs` and its tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
+`crates/gui/src/core_client/`, `crates/evorch/src/cli/`, `crates/runtime/src/(quiesce|runtime/cold_restart|learning_jobs)` and their tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
 and its own Rust cache key, builds no Nix bundle, and joins the aggregate `ci` check with the same
 skip rule as `macos-seatbelt`. Condition, as ADR 0053 owner decision 5: **the job stays at or under
 the current Linux critical path**, so the wall time of a CI run does not grow. Estimate: about 6 to 10
@@ -365,7 +392,7 @@ billed; the cost is the macOS concurrency limit, which two macOS jobs per run st
 The one addition to `macos-seatbelt` is the SDK restart suite above, which needs the darwin bundle
 that only that job builds. It is one more test binary of `runtime` with the `recovery-test-support`
 feature that the job already compiles for its runtime SDK suites, so the expected addition is about
-1 to 2 minutes, inside the 2 to 9 minutes left. Step 5 records that job's time as well; if it
+1 to 2 minutes, inside the 2 to 9 minutes left. Steps 3 and 5 record that job's time as well; if it
 would cross the critical path, the SDK steps move to their own parallel job as ADR 0053 D5 step 3
 already allows.
 
@@ -381,19 +408,24 @@ the step that enables its feature.
    on macOS. Nothing calls them on macOS yet.
 2. **CI job** `macos-core-lifecycle` with step 1's tests, its time recorded against the Linux
    critical path of the same run.
-3. **Clean stop and cold adoption** (D2): lifecycle, finalization, watchdog and signal reader on
-   aarch64-darwin, `ColdBootProof` and `clean_cold::classify`, the watchdog cell and the clean-stop
-   cold-adoption cache scenarios on macOS; management published on aarch64-darwin with the restart leaf
+3. **Clean stop and cold adoption** (D2): group-empty confirmation for every ordinary owned child
+   on macOS and its test; lifecycle, finalization, watchdog and signal reader on aarch64-darwin,
+   `ColdBootProof`, `clean_cold::classify`, `begin_clean_stop` and `prepare_clean_cold_boot`, the
+   watchdog cell, the clean-stop cold-adoption cache scenarios and the cold-boot cases of the
+   pinned-SDK restart suite on macOS; management published on aarch64-darwin with the restart leaf
    still refusing, the admin service's effects gate and the management CLI opened there, and the
    CLI disposal test on macOS (D4, subject to question 5).
 4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor,
    `darwin-aarch64` descriptions, Mach-O identity in `CurrentElf` and `--describe-handoff`; the
    supervisor tests.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
-   aarch64-darwin, the restart leaf installed; `planned_exec.rs`, the planned-restart cache
-   scenarios, the final-signal race tests and the SDK restart suite on macOS.
-6. **Update** (D3): the Update leaf and the GUI panel, evidence and successor wait on
-   aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
+   aarch64-darwin, the restart leaf installed, and the restart's own gates opened
+   (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
+   `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and
+   connect-only successor wait (`core_client/connection.rs`), so that a GUI does not take a planned
+   restart for a crash; `planned_exec.rs`, the planned-restart cache scenarios, the final-signal race
+   tests, the interruption test and the planned-handoff cases of the SDK restart suite on macOS.
+6. **Update** (D3): the Update leaf and the GUI panel on aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
    update test and the reopened-old-build test on macOS; the user documentation of the macOS level
    and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
    accepted and implemented.
