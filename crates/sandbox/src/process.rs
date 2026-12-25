@@ -82,10 +82,10 @@ pub(crate) fn only_leader_left(wait: GroupWait, pgid: u32) -> bool {
     wait(pgid, &[pgid], std::time::Instant::now() + RETIRE_CONFIRM).is_ok()
 }
 
-/// The group ids signalled through [`signal_group`], in order, for tests that check that no
-/// signal follows a retirement.
+/// The group ids signalled through [`signal_group`], in order, each with the thread that sent
+/// it, for tests that check that no signal comes from a task a cancelled wait left behind.
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) static GROUP_SIGNALS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+pub(crate) static GROUP_SIGNALS: Mutex<Vec<(u32, std::thread::ThreadId)>> = Mutex::new(Vec::new());
 
 #[cfg(all(test, target_os = "macos"))]
 std::thread_local! {
@@ -101,7 +101,10 @@ fn signal_group(leader: Pid, signal: Signal) {
     GROUP_SIGNALS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(leader.as_raw_nonzero().get().unsigned_abs());
+        .push((
+            leader.as_raw_nonzero().get().unsigned_abs(),
+            std::thread::current().id(),
+        ));
     let _ = rustix::process::kill_process_group(leader, signal);
 }
 
