@@ -203,5 +203,6 @@ pub fn recorded_body(body: Value) -> Recorded {
         body,
         prompt_bytes: 0,
         cached_bytes: 0,
+        cli_system_entries: Vec::new(),
     }
 }

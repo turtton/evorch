@@ -565,6 +565,8 @@ fn session_binding(rig: &Rig, run: runtime::RunId) -> Value {
 
 pub async fn product_member_switch() {
     let mock = mock::Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let dir = test_socket_dir::SplitDir::new();
     let ca = dir.sockets().join("mock-ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -819,7 +821,7 @@ pub async fn product_member_switch() {
     // What the host owns of every request, expected from the fixture's inputs and results (the
     // user texts, the tool's output, the mock's replies) and built as the structure the wire
     // carries. The wire of O is not the source of any of it. The tool result is the host's
-    // output followed by the newline Claude Code adds, measured once and held exactly.
+    // output exactly (Claude Code adds no newline to it for these models).
     let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
     let assistant =
         |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
@@ -835,7 +837,7 @@ pub async fn product_member_switch() {
             {"type": "tool_use", "id": call.0, "name": call.1, "input": call.2}]}),
         json!({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": call.0,
-             "content": [{"type": "text", "text": "contents of fixture\n"}]}]}),
+             "content": [{"type": "text", "text": "contents of fixture"}]}]}),
         assistant("Mock done after tool results"),
         user(&turns[0].1),
         assistant("Mock reply to message 5"),
@@ -863,15 +865,22 @@ pub async fn product_member_switch() {
         "mutations: F->N {caught_f} caught, {through_f} left out; fixture {caught_fixture} caught, {through_fixture} left out"
     );
     // F's own text (message 6) is among the leaves tried, and a trailing space on it is caught.
-    let f_block = n.body["messages"][6]["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|block| block["text"] == turns[1].1)
-        .expect("F's text is a block of its message in N");
-    let f_text = format!(
-        "leaf [Key(\"messages\"), Index(6), Key(\"content\"), Index({f_block}), Key(\"text\")]"
-    );
+    // The CLI writes a user message of one text as a plain string, or as a list of blocks.
+    let f_text = match n.body["messages"][6]["content"].as_array() {
+        Some(blocks) => {
+            let f_block = blocks
+                .iter()
+                .position(|block| block["text"] == turns[1].1)
+                .expect("F's text is a block of its message in N");
+            format!(
+                "leaf [Key(\"messages\"), Index(6), Key(\"content\"), Index({f_block}), Key(\"text\")]"
+            )
+        }
+        None => {
+            assert_eq!(n.body["messages"][6]["content"], turns[1].1);
+            "leaf [Key(\"messages\"), Index(6), Key(\"content\")]".to_owned()
+        }
+    };
     for mutations in [&against_f, &against_fixture] {
         assert!(mutations.iter().any(|mutation| {
             mutation.label == f_text && mutation.want == Some(Broken::Message(6))
@@ -882,11 +891,19 @@ pub async fn product_member_switch() {
             .iter()
             .any(|m| m.label.starts_with("system leaf") && m.want.is_none())
     );
-    assert!(
-        against_f
-            .iter()
-            .any(|m| m.label.starts_with("left out") && m.want.is_none())
-    );
+    // There is something to leave out only where the wire holds an SDK reminder or a cache marker
+    // among the messages (the 5.x models' CLI writes neither there: its reminders travel in its own
+    // `role: "system"` entries, which the mock keeps apart).
+    let messages_text =
+        Value::Array(n.body["messages"].as_array().unwrap()[..f_len].to_vec()).to_string();
+    if messages_text.contains("cache_control") || messages_text.contains(continuity::REMINDER_OPEN)
+    {
+        assert!(
+            against_f
+                .iter()
+                .any(|m| m.label.starts_with("left out") && m.want.is_none())
+        );
+    }
     assert!(
         against_f
             .iter()
@@ -906,12 +923,21 @@ pub async fn product_member_switch() {
     assert_eq!(prefix_broken(f, &hidden), Some(Broken::HiddenHost));
     // What is left out stays left out: one more reminder, a cache marker somewhere else, the
     // string form of a content.
-    let mut more_reminders = n.clone();
+    let in_blocks = |request: &mock::Recorded| {
+        let mut request = request.clone();
+        for message in request.body["messages"].as_array_mut().unwrap() {
+            if let Some(text) = message["content"].as_str().map(str::to_owned) {
+                message["content"] = json!([{"type": "text", "text": text}]);
+            }
+        }
+        request
+    };
+    let mut more_reminders = in_blocks(n);
     more_reminders.body["messages"][6]["content"]
         .as_array_mut()
         .unwrap()
         .push(json!({"type": "text", "text": format!("{}x</system-reminder>", continuity::REMINDER_OPEN)}));
-    let mut marker = n.clone();
+    let mut marker = in_blocks(n);
     marker.body["messages"][0]["content"][0]["cache_control"] = json!({"type": "ephemeral"});
     let mut as_string = n.clone();
     as_string.body["messages"][6]["content"] = json!(turns[1].1);

@@ -656,8 +656,8 @@ fn pasted(sign_in: &SignIn, attempt: &SignInAttempt) -> String {
         .url()
         .split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
-        .to_owned();
+        // The pinned CLI's opaque page has no state, as in claude_agent_sdk_sign_in.
+        .unwrap_or("stand-in-state-of-an-opaque-page");
     format!("{}#{state}", sign_in.code)
 }
 

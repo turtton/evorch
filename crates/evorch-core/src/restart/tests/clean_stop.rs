@@ -1157,7 +1157,7 @@ struct IdleSdkSession {
 }
 
 impl IdleSdkSession {
-    const MODEL: &'static str = "claude-sonnet-4-6";
+    const MODEL: &'static str = "claude-sonnet-5-5";
 
     async fn start(run: &str) -> Self {
         use providers::provider::claude_agent_sdk::{

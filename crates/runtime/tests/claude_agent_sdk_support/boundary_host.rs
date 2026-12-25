@@ -40,6 +40,10 @@ struct Ingress {
     /// The product's event store on its default policy, fed from the same bus.
     store: recorder::storage_bridge::OwnedStorageBridge,
     store_config: storage::StorageConfig,
+    /// What another profile's client of this ingress is started with ([`Self::client_as`]).
+    ca: std::path::PathBuf,
+    bundle_dir: std::path::PathBuf,
+    bus: Arc<EventBus>,
 }
 
 impl Ingress {
@@ -55,6 +59,8 @@ impl Ingress {
 
     async fn start_on(bundle_dir: std::path::PathBuf) -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -78,13 +84,13 @@ impl Ingress {
                 profile: PROFILE.into(),
                 account_id: OFFLINE_ACCOUNT_ID.into(),
                 models: vec![MODEL.into()],
-                bundle_dir,
+                bundle_dir: bundle_dir.clone(),
                 launch: SdkLaunch::Offline {
                     addr: mock.addr,
-                    ca,
+                    ca: ca.clone(),
                 },
             },
-            Some(bus),
+            Some(bus.clone()),
         );
         // The cases of one test open more runs than the product default keeps resident, and none
         // of them is about the limit.
@@ -100,7 +106,29 @@ impl Ingress {
             auth: ProviderAuth::new(OFFLINE_ACCOUNT_ID),
             store,
             store_config,
+            ca,
+            bundle_dir,
+            bus,
         }
+    }
+
+    /// The client of another profile and account over the same mock, bundle and core (an offline
+    /// launch does not check the account against any sign-in), and the auth it sends with.
+    fn client_as(&self, profile: &str, account: &str) -> (ClaudeAgentSdkClient, ProviderAuth) {
+        let client = ClaudeAgentSdkClient::new(
+            SdkSettings {
+                profile: profile.into(),
+                account_id: account.into(),
+                models: vec![MODEL.into()],
+                bundle_dir: self.bundle_dir.clone(),
+                launch: SdkLaunch::Offline {
+                    addr: self.mock.addr,
+                    ca: self.ca.clone(),
+                },
+            },
+            Some(self.bus.clone()),
+        );
+        (client, ProviderAuth::new(account))
     }
 
     /// The delivery records of `run` as the event store holds them, read back from the
@@ -598,7 +626,7 @@ fn assert_result_of(request: &mock::Recorded, id: &str, output: &str, is_error: 
 
 /// What the user typed beside the tool result in the last request of `request`: the text the
 /// CLI frames as a message sent mid-turn, and the images that follow it.
-fn queued_input_of(request: &mock::Recorded) -> (String, Vec<&serde_json::Value>) {
+fn queued_input_of(request: &mock::Recorded) -> (String, Vec<serde_json::Value>) {
     let blocks = super::last_user(request);
     let at = blocks
         .iter()
@@ -610,7 +638,7 @@ fn queued_input_of(request: &mock::Recorded) -> (String, Vec<&serde_json::Value>
         .filter(|(_, block)| block["type"] == "image")
         .map(|(index, block)| {
             assert!(index > at, "the CLI puts the images after the framed text");
-            block
+            block.clone()
         })
         .collect();
     (
@@ -677,10 +705,40 @@ struct McpObserved {
 }
 
 impl McpObserved {
-    fn read(run: &str) -> Self {
-        let dir = run_copy_dir(run)
+    fn dir(run: &str) -> std::path::PathBuf {
+        run_copy_dir(run)
             .expect("the run has a copy")
-            .join("config/evorch-observer");
+            .join("config/evorch-observer")
+    }
+
+    /// Watch the directory (already created by tools/list) before checking the first
+    /// complete call record, so an append before or during registration isn't missed.
+    async fn wait_for_first_call(run: &str) {
+        let dir = Self::dir(run);
+        tokio::task::spawn_blocking(move || {
+            use rustix::fs::inotify;
+
+            let fd = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+            inotify::add_watch(&fd, &dir, inotify::WatchFlags::MODIFY).unwrap();
+            let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut changes = inotify::Reader::new(fd, &mut buffer);
+            let calls = dir.join("mcp-calls.jsonl");
+            loop {
+                match std::fs::read(&calls) {
+                    Ok(bytes) if bytes.contains(&b'\n') => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("reading {calls:?}: {e}"),
+                }
+                changes.next().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn read(run: &str) -> Self {
+        let dir = Self::dir(run);
         let lines = |file: &str| -> Vec<serde_json::Value> {
             std::fs::read_to_string(dir.join(file))
                 .unwrap_or_default()
@@ -827,7 +885,7 @@ pub async fn product_queued_user_images() {
     let (framed, images) = queued_input_of(&wire[1]);
     assert_eq!(framed, "QUEUE-left\nQUEUE-mid\nQUEUE-right");
     assert_eq!(images.len(), 2);
-    super::assert_wire_image(images[0], PNG);
+    super::assert_wire_image(&images[0], PNG);
     assert_eq!(
         images[1]["source"],
         serde_json::json!({"type": "base64", "media_type": "image/gif", "data": GIF})
@@ -1035,6 +1093,9 @@ async fn refused_queued_image(run: &str, media_type: &str, data: &str, reason: &
     let mut t = Ingress::start_observing().await;
     let (mut conversation, id) =
         waiting_on_a_call(&mut t, run, "G1: product host queued invalid image input").await;
+    // The assistant's completed frame does not imply MCP receipt. Refusing the
+    // image ends this session, so first establish that there is a call to hold.
+    McpObserved::wait_for_first_call(run).await;
     let call = conversation.messages.last().unwrap().clone();
     conversation.messages.extend([
         answer(&id, RESULT, false),
@@ -1212,15 +1273,21 @@ pub fn assert_no_cli_command(wire: &[mock::Recorded]) {
     }
 }
 
-/// The host's text of a message sent while a tool ran, when the CLI folds it into the result it
-/// hands the model: inside the `tool_result`, in the CLI's frame, after the output.
+/// The host's text of a message sent while a tool ran, when the CLI hands it to the model with the
+/// result: in the CLI's frame, inside the `tool_result` after the output (some models) or as a block
+/// after the result in the same message (the 5.x models).
 fn queued_texts(request: &mock::Recorded) -> Vec<String> {
-    super::last_user(request)
+    let blocks = super::last_user(request);
+    let nested = blocks
         .iter()
         .filter(|block| block["type"] == "tool_result")
         .flat_map(|block| block["content"].as_array().into_iter().flatten())
-        .filter_map(super::continuity::framed_user_input)
-        .collect()
+        .filter_map(super::continuity::framed_user_input);
+    let beside = blocks
+        .iter()
+        .filter(|block| block["type"] != "tool_result")
+        .filter_map(super::continuity::framed_user_input);
+    nested.chain(beside).collect()
 }
 
 const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
@@ -1228,13 +1295,14 @@ const GO: &str = r#"go [call-tool:read:{"path":"fixture"}]"#;
 /// The inputs that bring a run to the pressure at which an enabled CLI compacts on its own (the
 /// raw probe sends the same ones: `auto_compact_at_the_products_pressure_triggers_only_the_enabled_cli`),
 /// in repeats of a 25-byte sentence, and the tokens the first request after them is measured at.
-pub const PRESSURE_REPEATS: [usize; 4] = [8_000, 8_000, 8_000, 3_000];
+pub const PRESSURE_REPEATS: [usize; 8] = [8_000, 8_000, 8_000, 8_000, 8_000, 8_000, 8_000, 2_500];
 /// What the product's instructions and tool catalog add to its first request over the probe's.
 pub const PROBE_PADDING_REPEATS: usize = 990;
 
-/// The enabled CLI attempted a compaction at 173,000 tokens of this probe and not at 165,600 (measured
-/// with 3,600 and 2,400 repeats in the last input), so a run past this is where only it would act.
-pub const PRESSURE_FLOOR_TOKENS: usize = 170_000;
+/// The enabled CLI (2.1.355, `claude-sonnet-5-5`) attempted a compaction at 366,184 tokens of this
+/// probe and not at 365,790 (measured with 1,500 and 1,437 repeats in the last input, the other
+/// seven at 8,000), so a run past this is where only it would act.
+pub const PRESSURE_FLOOR_TOKENS: usize = 366_000;
 
 /// The tokens the mock counted in `request`'s prompt (what it reports as usage).
 pub fn pressure_tokens(request: &mock::Recorded) -> usize {
@@ -1930,5 +1998,201 @@ pub async fn product_turn_stopped_with_its_answer_outstanding_is_never_sent_agai
         "the turn was not sent a second time"
     );
     assert_eq!(recorded_in_flight(run)["turn"], 2);
+    t.finish(&[run]).await;
+}
+
+/// Where the refused request of [`product_member_summary_moves_to_another_profile_and_account`]
+/// sits in its turn.
+#[derive(Clone, Copy, Debug)]
+pub enum RefusedAt {
+    /// A new input, after a turn the session answered.
+    NewInput,
+    /// The request that carries a tool result back, after the call the session made.
+    ResultsStep,
+}
+
+const OTHER_PROFILE: &str = "claude-b";
+const OTHER_ACCOUNT: &str = "offline-other";
+
+/// Whether a member switch of `run` is one a summary follows, as `client` (another profile and
+/// account than the refused session's) asks it: the next request has the same instructions and
+/// settings, so only its profile tells it from the refused session's.
+async fn grounded_as(
+    client: &ClaudeAgentSdkClient,
+    run: &str,
+    request: &ChatRequest,
+) -> Result<bool, providers::ProviderError> {
+    let before: Vec<Message> = request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect();
+    let boundary = providers::sdk_boundary::SdkBoundary::new(
+        "b-1",
+        run,
+        vec![providers::sdk_boundary::BoundaryFact::Member { to: "next".into() }],
+    )
+    .unwrap();
+    client
+        .summary_boundary_host()
+        .expect("the client takes summary boundaries")
+        .member_summary_grounded(request, &before, &boundary)
+        .await
+}
+
+/// A run whose request was refused with a 429 moves to a client of another profile and account.
+/// The old record is judged as the refused session's own only when it names the identity this
+/// process saw the 429 on (a record naming another profile or account is not the refused
+/// session's); then the other profile's client is asked, and for a new input stages, adopts and
+/// sends the summary on a new session of its own profile and account, sending nothing to the old
+/// one. The same profile with another account alone is no member switch.
+pub async fn product_member_summary_moves_to_another_profile_and_account(at: RefusedAt) {
+    use providers::sdk_boundary::{BoundaryFact, SdkBoundary};
+    const SYSTEM: &str = "G3: the first member's instructions";
+    const CHECKPOINT: &str = "a summary stands here";
+    const LATEST: &str = "the latest input of the run";
+    let mut t = Ingress::start().await;
+    let run = match at {
+        RefusedAt::NewInput => "across-new-input",
+        RefusedAt::ResultsStep => "across-results-step",
+    };
+    let request = match at {
+        RefusedAt::NewInput => {
+            let mut request = t.request(
+                run,
+                vec![
+                    text(Role::System, SYSTEM),
+                    text(Role::User, "first question"),
+                ],
+            );
+            let reply = t.client.send(&t.auth, &request).await.unwrap();
+            request.messages.push(reply.message);
+            request.messages.push(text(Role::User, "second question"));
+            request
+        }
+        RefusedAt::ResultsStep => {
+            let (mut request, id) = waiting_on_a_call(&mut t, run, SYSTEM).await;
+            request.messages.push(answer(&id, "tool-output:one", false));
+            request
+        }
+    };
+    t.mock.rate_limit_response(2);
+    t.client
+        .send(&t.auth, &request)
+        .await
+        .expect_err("the request is refused with a 429");
+    let sent = t.mock.requests().len();
+    assert_eq!(sent, 2);
+    let run_dir = run_copy_dir(run).expect("the run's directory");
+    let old = binding_of(&run_dir);
+    assert_eq!(old["profile"], PROFILE);
+    assert_eq!(old["account"], OFFLINE_ACCOUNT_ID);
+    let old_session = old["session_id"].as_str().unwrap().to_owned();
+    let (other, other_auth) = t.client_as(OTHER_PROFILE, OTHER_ACCOUNT);
+    let before: Vec<Message> = request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect();
+    let after = t.request(
+        run,
+        vec![
+            text(Role::System, SYSTEM),
+            text(Role::User, CHECKPOINT),
+            text(Role::User, LATEST),
+        ],
+    );
+    let staged_boundary = SdkBoundary::new(
+        "b-x",
+        run,
+        vec![
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt-x".into(),
+            },
+            BoundaryFact::Member { to: "next".into() },
+        ],
+    )
+    .unwrap();
+    let nothing_staged = || {
+        std::fs::read_dir(run_dir.join("stage")).map_or(true, |mut staged| staged.next().is_none())
+    };
+
+    // A record that names another profile or account than the one the 429 was seen on is not the
+    // refused session's: nothing is asked of it, staged or sent.
+    let record = run_dir.join("binding.json");
+    let original = std::fs::read(&record).unwrap();
+    for field in ["profile", "account"] {
+        let mut tampered = old.clone();
+        tampered[field] = serde_json::json!("tampered");
+        std::fs::write(&record, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(
+            !grounded_as(&other, run, &request).await.unwrap(),
+            "a record of another {field} is not the refused session's"
+        );
+        if matches!(at, RefusedAt::NewInput) {
+            let refused = other
+                .summary_boundary_host()
+                .unwrap()
+                .stage_summary_boundary(&after, &before, &staged_boundary)
+                .await;
+            let error = refused
+                .err()
+                .unwrap_or_else(|| panic!("staged for {field}"));
+            assert!(
+                error.to_string().contains("cannot take a summary boundary"),
+                "{error}"
+            );
+        }
+        assert_eq!(t.mock.requests().len(), sent, "nothing was sent");
+        assert!(nothing_staged(), "nothing was staged");
+    }
+    std::fs::write(&record, &original).unwrap();
+
+    // The same profile with another account is no member switch: the resume judgement refuses it.
+    let (same_profile, _) = t.client_as(PROFILE, OTHER_ACCOUNT);
+    assert!(!grounded_as(&same_profile, run, &request).await.unwrap());
+
+    // Another profile and another account: the old record is judged as the refused session's own.
+    assert!(
+        grounded_as(&other, run, &request).await.unwrap(),
+        "the old record passes as the refused session's"
+    );
+
+    if matches!(at, RefusedAt::NewInput) {
+        let host = other.summary_boundary_host().unwrap();
+        let staged = host
+            .stage_summary_boundary(&after, &before, &staged_boundary)
+            .await
+            .unwrap();
+        assert_eq!(t.mock.requests().len(), sent, "staging sends nothing");
+        staged.adopt("b-x", "ckpt-x").unwrap();
+        let record = binding_of(&run_dir);
+        let new_session = record["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(new_session, old_session);
+        assert_eq!(record["profile"], OTHER_PROFILE);
+        assert_eq!(record["account"], OTHER_ACCOUNT);
+        assert_eq!(record["transition"]["method"], "host_summary");
+        assert_eq!(record["transition"]["replaced"], old_session);
+        assert_eq!(
+            record["transition"]["reasons"],
+            serde_json::json!(["compaction", "member"])
+        );
+        assert_eq!(record["transition"]["checkpoint"], "ckpt-x");
+
+        other.send(&other_auth, &after).await.unwrap();
+        let wire = t.mock.requests();
+        assert_eq!(wire.len(), sent + 1, "the summary reached the mock once");
+        let b = &wire[sent];
+        assert_eq!(b.message_count, 1, "a new session holding nothing");
+        assert!(
+            b.last_user_text.contains(CHECKPOINT),
+            "{}",
+            b.last_user_text
+        );
+        assert!(b.last_user_text.contains(LATEST), "{}", b.last_user_text);
+        assert_eq!(binding_of(&run_dir)["session_id"], new_session);
+    }
     t.finish(&[run]).await;
 }

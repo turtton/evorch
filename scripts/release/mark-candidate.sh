@@ -2,7 +2,10 @@
 # Mark a commit that has been used for at least 24 hours as a release candidate:
 # publish the signed tag candidate/<TS> for a commit that has an accepted run tag.
 #
-# Usage: scripts/release/mark-candidate.sh --rev REV [--yes]
+# Usage: scripts/release/mark-candidate.sh [--rev REV] [--yes]
+#
+# Without --rev, the commit of the newest run tag on the remote (by built-at) is
+# marked. An older run tag is never chosen instead when the newest one is refused.
 #
 # Run it from a terminal of the host, by the person who owns the signing key (not from
 # a sandbox or an agent). Check that `ci` and `nix-build` succeeded for the commit
@@ -22,12 +25,14 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 
 rev=''
+has_rev=false
 yes=false
 while (($# > 0)); do
   case $1 in
     --rev)
       (($# >= 2)) || { rel_err '--rev needs a value'; exit 2; }
       rev=$2
+      has_rev=true
       shift 2
       ;;
     --yes)
@@ -35,17 +40,55 @@ while (($# > 0)); do
       shift
       ;;
     *)
-      rel_err "unknown argument: $1 (usage: mark-candidate.sh --rev REV [--yes])"
+      rel_err "unknown argument: $1 (usage: mark-candidate.sh [--rev REV] [--yes])"
       exit 2
       ;;
   esac
 done
-[[ -n $rev ]] || { rel_err '--rev is required (usage: mark-candidate.sh --rev REV [--yes])'; exit 2; }
+
+# The commit of the newest annotated run tag of the remote, by tagger date (= built-at).
+# The tag objects are fetched without writing any local ref. The trust check of the
+# chosen tag is done by the caller. 1: there is no run tag; 2: a query failed.
+latest_run_commit() {
+  local out o ref c raw epoch s='' best=-1
+  local tagger_re=$'\ntagger [^\n]*> ([0-9]+) [+-][0-9]{4}\n'
+  local -A tag_oid=()
+  local -a commits=() refs=()
+  out=$(git ls-remote origin 'refs/tags/run/*') || { rel_err 'listing the remote run tags failed'; return 2; }
+  while IFS=$'\t' read -r o ref; do
+    [[ $ref =~ ^refs/tags/run/([0-9a-f]{40})(\^\{\})?$ ]] || continue
+    c=${BASH_REMATCH[1]}
+    if [[ -z ${BASH_REMATCH[2]} ]]; then
+      tag_oid[$c]=$o
+    elif [[ $o == "$c" ]]; then
+      commits+=("$c")
+      refs+=("refs/tags/run/$c")
+    fi
+  done <<<"$out"
+  ((${#commits[@]} > 0)) || { rel_err 'the remote has no run tag'; return 1; }
+  git fetch --quiet --no-tags --no-write-fetch-head --refmap= origin "${refs[@]}" ||
+    { rel_err 'fetching the run tags failed'; return 2; }
+  for c in "${commits[@]}"; do
+    raw=$(git cat-file tag "${tag_oid[$c]}") || { rel_err "cannot read the tag object of run/$c"; return 2; }
+    [[ ${raw%%$'\n\n'*}$'\n' =~ $tagger_re ]] || continue
+    epoch=${BASH_REMATCH[1]}
+    if ((epoch > best)); then
+      best=$epoch
+      s=$c
+    fi
+  done
+  [[ -n $s ]] || { rel_err 'no run tag has a tagger date'; return 1; }
+  printf '%s\n' "$s"
+}
 
 rel_check_origin || exit 2
 rel_check_signer || exit 2
 rel_fetch_main || exit 2
-s=$(rel_resolve_rev "$rev") || exit 2
+if [[ $has_rev == true ]]; then
+  s=$(rel_resolve_rev "$rev") || exit 2
+else
+  s=$(latest_run_commit) || exit $?
+fi
 if ! rel_on_main "$s"; then
   rel_err "$s is not reachable from origin/main"
   exit 1

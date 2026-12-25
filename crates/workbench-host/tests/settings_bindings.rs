@@ -1067,7 +1067,7 @@ claude = [{ profile = "claude" }, { profile = "claude", model = "claude-sonnet-4
 // When: the view lists the effort levels each route accepts
 // Then: levels written for the model win, the common set stands in for the rest, a union keeps the
 // candidates' order without repeats, the Claude API adds nothing and a Claude subscription is the
-// transport's levels narrowed by what is written
+// SDK option's levels narrowed by what is written
 #[tokio::test(flavor = "multi_thread")]
 async fn route_efforts_follow_the_models_of_their_candidates() {
     let f = Fixture::new(EFFORT_FILE);
@@ -1089,15 +1089,13 @@ async fn route_efforts_follow_the_models_of_their_candidates() {
         ["low", "high", "none", "minimal", "medium", "xhigh", "max"]
     );
     assert!(efforts("api").is_empty());
-    let transport: Vec<String> = providers::provider::claude::effort_levels("claude-opus-4-6")
+    // The subscription route offers what the SDK's `effort` option can express (opus-4-6 writes
+    // no levels), and the levels written for the other candidate only narrow its own offer.
+    let sdk: Vec<String> = providers::provider::claude_agent_sdk::SDK_EFFORTS
         .iter()
         .map(|level| (*level).to_owned())
         .collect();
-    let mut expected = transport.clone();
-    if !expected.contains(&"low".to_owned()) {
-        expected.push("low".to_owned());
-    }
-    assert_eq!(efforts("claude"), expected);
+    assert_eq!(efforts("claude"), sdk);
 }
 
 // Given: a snapshot / When: it is read / Then: it carries the template of each kind the screens can

@@ -155,10 +155,12 @@ pub struct Checked {
     pub models: Vec<String>,
 }
 
-/// What decides whether a pasted input belongs to one attempt: its `state`.
+/// What decides whether a pasted input belongs to one attempt: its `state`, when the page URL
+/// carried one (the first shape; the second shape of the pinned 2.1.355 carries none and the CLI
+/// alone verifies `<code>#<state>`).
 #[derive(Debug, Clone)]
 pub struct InputCheck {
-    state: String,
+    state: Option<String>,
 }
 
 impl InputCheck {
@@ -167,7 +169,7 @@ impl InputCheck {
     /// # Errors
     /// [`InputRejection`].
     pub fn check(&self, input: &str) -> Result<(), InputRejection> {
-        check_input(input.trim(), &self.state)
+        check_input(input.trim(), self.state.as_deref())
     }
 }
 
@@ -177,7 +179,7 @@ pub struct SignInAttempt {
     config: SignInConfig,
     staging: PathBuf,
     url: String,
-    state: String,
+    state: Option<String>,
     login: Option<BridgeSession>,
     /// The short private directory of the relay sockets of the login and of the check.
     relay: RelayArea,
@@ -250,7 +252,7 @@ impl SignInAttempt {
                 return Err(Self::ended(&staging, stopped, SignInError::NoLoginPage));
             }
         };
-        let Some(state) = state_of(&url) else {
+        let Some(state) = page_state(&url) else {
             let stopped = stop(&mut session).await;
             return Err(Self::ended(&staging, stopped, SignInError::NoLoginPage));
         };
@@ -288,12 +290,13 @@ impl SignInAttempt {
     }
 
     /// Whether `input` can be what the page showed: `<code>#<state>` with this attempt's state.
-    /// Decided here, so that an input of another sign-in never reaches the CLI.
+    /// Decided here, so that an input of another sign-in never reaches the CLI. When the page URL
+    /// carried no state (the second shape), only the shape of the input is checked here.
     ///
     /// # Errors
     /// [`InputRejection`].
     pub fn check_input(&self, input: &str) -> Result<(), InputRejection> {
-        check_input(input.trim(), &self.state)
+        check_input(input.trim(), self.state.as_deref())
     }
 
     /// The check of [`Self::check_input`] without the attempt, for a caller that keeps the
@@ -325,7 +328,7 @@ impl SignInAttempt {
     /// [`SignInError`]. A failed exchange leaves nothing to check; call [`Self::release`].
     pub async fn exchange(&mut self, input: &str) -> Result<(), SignInError> {
         let code = input.trim();
-        check_input(code, &self.state)?;
+        check_input(code, self.state.as_deref())?;
         let Some(session) = self.login.as_mut() else {
             return Err(SignInError::CliFailed);
         };
@@ -619,7 +622,39 @@ fn state_of(url: &str) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
-fn check_input(code: &str, state: &str) -> Result<(), InputRejection> {
+/// What the page URL tells about the attempt, for the two shapes the bridge lets through:
+/// `Some(Some(state))` for the first (`claude.com/cai/oauth/authorize?...&state=...`),
+/// `Some(None)` for the second (`claude.ai/oauth/authorize?<one opaque token>`, no state in the
+/// URL: the host cannot pre-check the pasted code, the CLI still verifies it), `None` for
+/// anything else (user decision question-f1be97248255cada769c9d39432d5a70-0).
+fn page_state(url: &str) -> Option<Option<String>> {
+    if let Some(state) = state_of(url) {
+        return Some(Some(state));
+    }
+    is_opaque_page(url).then_some(None)
+}
+
+/// The second shape, exactly: https, `claude.ai`, no port, user or fragment, path
+/// `/oauth/authorize`, and a query that is one token of `[A-Za-z0-9_-]{16,128}`.
+fn is_opaque_page(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let token = url.query().unwrap_or_default();
+    url.scheme() == "https"
+        && url.host_str() == Some("claude.ai")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/oauth/authorize"
+        && (16..=128).contains(&token.len())
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn check_input(code: &str, state: Option<&str>) -> Result<(), InputRejection> {
     let Some((head, tail)) = code.split_once('#') else {
         return Err(InputRejection::Malformed);
     };
@@ -632,10 +667,9 @@ fn check_input(code: &str, state: &str) -> Result<(), InputRejection> {
     if !plain(head) || !plain(tail) || code.len() > 2048 {
         return Err(InputRejection::Malformed);
     }
-    if tail == state {
-        Ok(())
-    } else {
-        Err(InputRejection::StateMismatch)
+    match state {
+        Some(state) if tail != state => Err(InputRejection::StateMismatch),
+        _ => Ok(()),
     }
 }
 
@@ -669,9 +703,9 @@ mod tests {
     //       half, whitespace inside and a second `#` never reach the CLI
     #[test]
     fn only_a_code_of_this_attempt_goes_to_the_cli() {
-        assert_eq!(check_input(&format!("c0de#{STATE}"), STATE), Ok(()));
+        assert_eq!(check_input(&format!("c0de#{STATE}"), Some(STATE)), Ok(()));
         assert_eq!(
-            check_input("c0de#another-state", STATE),
+            check_input("c0de#another-state", Some(STATE)),
             Err(InputRejection::StateMismatch)
         );
         for malformed in [
@@ -685,10 +719,64 @@ mod tests {
             "a\u{7f}#b",
         ] {
             assert_eq!(
-                check_input(malformed, STATE),
+                check_input(malformed, Some(STATE)),
                 Err(InputRejection::Malformed),
                 "{malformed:?}"
             );
+        }
+    }
+
+    // Given: an attempt whose page URL carried no state (the second shape)
+    // When: inputs are checked
+    // Then: the shape is still checked here, and no state is compared (the CLI verifies it)
+    #[test]
+    fn an_attempt_without_a_page_state_checks_only_the_shape_of_the_input() {
+        assert_eq!(check_input("c0de#anything", None), Ok(()));
+        for malformed in ["", "c0de", "#", "c0de#", "#state", "a b#c", "a#b#c"] {
+            assert_eq!(
+                check_input(malformed, None),
+                Err(InputRejection::Malformed),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    // Given: the page URLs the bridge can pass on
+    // When: the host reads what they say about the attempt
+    // Then: the first shape gives its state, the second exactly one opaque token on claude.ai
+    //       with none, and everything else (also the first shape without a state, and either
+    //       shape on the other's host or path) is no login page
+    #[test]
+    fn the_page_is_one_of_two_shapes_and_the_second_has_no_state() {
+        let token = "z-mmBeI_sVrrHvAbCdEfGhIjKlMnOpQrStUvWx012345";
+        assert_eq!(
+            page_state(&format!(
+                "https://claude.com/cai/oauth/authorize?code=true&state={STATE}"
+            )),
+            Some(Some(STATE.to_owned()))
+        );
+        assert_eq!(
+            page_state(&format!("https://claude.ai/oauth/authorize?{token}")),
+            Some(None)
+        );
+        let refused = [
+            "https://claude.com/cai/oauth/authorize?code=true".to_owned(),
+            "http://claude.ai/oauth/authorize?z-mmBeI_sVrrHvAbCdEfGhIjKl".to_owned(),
+            format!("https://claude.com/oauth/authorize?{token}"),
+            format!("https://claude.ai/cai/oauth/authorize?{token}"),
+            format!("https://claude.ai.evil.example/oauth/authorize?{token}"),
+            format!("https://user@claude.ai/oauth/authorize?{token}"),
+            format!("https://claude.ai:8443/oauth/authorize?{token}"),
+            format!("https://claude.ai/oauth/authorize?{token}#fragment"),
+            format!("https://claude.ai/oauth/authorize?{token}&x=1"),
+            format!("https://claude.ai/oauth/authorize?x={token}"),
+            "https://claude.ai/oauth/authorize?short".to_owned(),
+            format!("https://claude.ai/oauth/authorize?{}", "a".repeat(129)),
+            "https://claude.ai/oauth/authorize".to_owned(),
+            "not a url".to_owned(),
+        ];
+        for url in refused {
+            assert_eq!(page_state(&url), None, "{url}");
         }
     }
 

@@ -33,7 +33,7 @@ use sandbox::SpawnLedger;
 use serde_json::{Value, json};
 use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolImage, ToolResult};
 
-pub const MODEL: &str = "claude-sonnet-4-6";
+pub const MODEL: &str = "claude-sonnet-5-5";
 pub const PROFILE: &str = "claude";
 
 // The names the worker role is shown, bound to the behaviours the scenarios need:
@@ -537,6 +537,8 @@ impl Rig {
         instructions: Option<Arc<runtime::SystemPromptCatalog>>,
     ) -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("mock-ca.pem");
         std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -634,9 +636,19 @@ impl Rig {
         changed_read: bool,
         instructions: Arc<runtime::SystemPromptCatalog>,
     ) -> Process {
+        self.next_process_on(self.bundle.clone(), changed_read, instructions)
+    }
+
+    /// [`Self::next_process_with_prompts`] whose SDK sessions start from `bundle`.
+    pub fn next_process_on(
+        &self,
+        bundle: PathBuf,
+        changed_read: bool,
+        instructions: Arc<runtime::SystemPromptCatalog>,
+    ) -> Process {
         let bus = Arc::new(EventBus::new(1024));
         let ca = self.dir.sockets().join("mock-ca.pem");
-        let config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
+        let config = config_with(sdk_profile_on(&self.mock, ca, bundle));
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
         let mut executor = ToolExecutor::new(bus.clone());
         for tool in host_tools_of(&self.executed, changed_read) {
@@ -768,8 +780,18 @@ impl Rig {
             .collect()
     }
 
-    /// The runs' persistent copies (transcript and binding): what outlives a session.
+    /// The runs' persistent copies (transcript and binding): what outlives a session. A finished
+    /// run's dir that holds nothing but its launch record (the evidence of its last tree's stop,
+    /// kept so that the run can be continued) is not a copy: see [`Self::run_dirs`].
     pub fn copy_dirs(&self) -> Vec<PathBuf> {
+        self.run_dirs()
+            .into_iter()
+            .filter(|dir| !holds_only_a_launch_record(dir))
+            .collect()
+    }
+
+    /// Every run dir under the core's SDK work base, a launch-record-only one included.
+    pub fn run_dirs(&self) -> Vec<PathBuf> {
         std::fs::read_dir(self.work_base.join("runs"))
             .into_iter()
             .flatten()
@@ -1006,4 +1028,13 @@ pub fn earlier_calls_record(raw: &[Value], drawn_call: &str) -> String {
         ));
     }
     record
+}
+
+/// Whether `dir` holds nothing but a launch record that is a regular file.
+fn holds_only_a_launch_record(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+    names == ["launch.json"] && dir.join("launch.json").is_file()
 }

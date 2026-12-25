@@ -25,7 +25,10 @@ use std::{
 
 use sandbox::SpawnLedger;
 
+mod recovery_gate;
 mod restart_stop;
+use recovery_gate::RetireMark;
+pub(super) use recovery_gate::{GateRefusal, RecoveryGuard, take_for_recovery};
 use restart_stop::holds_stopping_marker;
 pub use restart_stop::{RestartStop, RestartStopping, begin_restart_stop};
 
@@ -551,6 +554,14 @@ impl Drop for EndingMark {
     }
 }
 
+/// Holds an end of `run_id`'s directory as pending until the returned value is dropped, as a
+/// stopping session's drop task does: a run whose end is under way that the test decides when to
+/// finish. Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn hold_run_end_for_tests(run_id: &str) -> impl Drop {
+    EndingMark::begin(run_id)
+}
+
 /// Takes the end published for `run_id` while a session or request of it was alive, if any, and
 /// marks it pending in the same step: both are done while [`ENDED`] is held, so a reader of
 /// [`run_end_pending`] never sees a gap between the end being taken and its mark being set.
@@ -611,10 +622,14 @@ static REFUSED: Mutex<Option<HashMap<String, Refused>>> = Mutex::new(None);
 /// What a refused attempt leaves to be checked against the session's copy: the session, and what
 /// the host itself recorded (never the copy's own account): the position the copy was confirmed at
 /// when the turn began, and the assistant messages of the turn it received since. `open_batch` is
-/// the calls whose results the request carried (empty for a new input).
+/// the calls whose results the request carried (empty for a new input). `profile` and `account`
+/// are the identity the refused session was launched under (the record it left names them): the
+/// member the run moves to may be another profile, and the old record is judged as its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Refused {
     pub session_id: String,
+    pub profile: String,
+    pub account: String,
     pub base: SdkPosition,
     /// The IDs of the assistant messages the host received in the open turn.
     pub received: Vec<String>,
@@ -663,6 +678,8 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
     let released = {
         let _slots = table();
         RESTART_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        // A new core holds no refusal of the one before it (its records stay on disk).
+        super::stop::hold::clear_all();
         handed().take()
     };
     drop(released);
@@ -778,12 +795,23 @@ async fn remove_earlier_copies(record_dir: &RunDir, expected: &super::store::Bin
     .unwrap_or(false)
 }
 
-/// Ends a run's directory like [`RunDir::reclaim`], trying again a few times for the same
+/// Ends a run's directory like [`RunDir::reclaim`], except that a terminal end removes nothing
+/// while the run holds a refusal of an unconfirmed stop (see [`super::stop::hold`]): the records a
+/// retry needs stay until the run's session is started, its thread is deleted or the core ends.
+/// The one place that decides this, for every end of a run's directory.
+fn end_dir(dir: &RunDir, run_id: &str, end: End) -> std::io::Result<()> {
+    if end == End::Terminal && super::stop::hold::retains(run_id) {
+        return Ok(());
+    }
+    dir.reclaim(end)
+}
+
+/// Ends a run's directory like [`end_dir`], trying again a few times for the same
 /// reason as [`remove_with_retries`]. A directory that cannot be read ends nothing.
-async fn reclaim_with_retries(dir: &RunDir, end: End) {
+async fn reclaim_with_retries(dir: &RunDir, run_id: &str, end: End) {
     let mut last = None;
     for _ in 0..10 {
-        match dir.reclaim(end) {
+        match end_dir(dir, run_id, end) {
             Ok(()) => return,
             Err(error) => last = Some(error),
         }
@@ -1255,6 +1283,9 @@ impl Drop for RunSession {
                 // Held from before the task exists, so that an end of the run that looks for
                 // stopping sessions (see `end_run_dir`) cannot miss this one.
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
+                // Counted for the recovery gate from before the task exists until it has let go
+                // of everything the session held (and is removed when the task is aborted).
+                let retire_mark = RetireMark::begin(&run_id);
                 let retired_run = run_id.clone();
                 let task = handle.spawn(async move {
                     let mut bridge = bridge;
@@ -1307,9 +1338,12 @@ impl Drop for RunSession {
                             None => false,
                         };
                         if !kept {
-                            reclaim_with_retries(&run_dir, end).await;
+                            reclaim_with_retries(&run_dir, &retired_run, end).await;
                         }
                     }
+                    // Before the end is marked done, so that whoever wakes on it finds the run
+                    // no longer retiring.
+                    drop(retire_mark);
                     drop(purging);
                 });
                 retiring.retain(|(_, task)| !task.is_finished());
@@ -1324,7 +1358,7 @@ impl Drop for RunSession {
                     tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
                 }
                 if let Some((dir, end)) = purge
-                    && let Err(error) = dir.reclaim(end)
+                    && let Err(error) = end_dir(&dir, &run_id, end)
                 {
                     tracing::warn!(%error, "could not end a Claude Agent SDK run directory");
                 }
@@ -1356,6 +1390,9 @@ fn table() -> MutexGuard<'static, Option<HashMap<String, Slot>>> {
 pub(super) struct Reservation {
     run_id: String,
     armed: bool,
+    /// The reservation is a staged candidate's (counted for the recovery gate, see
+    /// [`recovery_gate`]).
+    candidate: bool,
 }
 
 pub(super) enum Taken {
@@ -1474,13 +1511,7 @@ fn try_take(run_id: &str, owner: Option<&PrepareGuard>) -> Result<(Reservation, 
     };
     IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     slots.insert(run_id.to_owned(), Slot::Busy);
-    Ok((
-        Reservation {
-            run_id: run_id.to_owned(),
-            armed: true,
-        },
-        taken,
-    ))
+    Ok((Reservation::armed(run_id.to_owned()), taken))
 }
 
 /// The runs that a request is preparing a launch for (see [`prepare_launch`]), with the owner's
@@ -1599,6 +1630,25 @@ fn drop_handed(run_id: &str) {
 }
 
 impl Reservation {
+    /// A reservation of the slot `run_id` holds, counted for the recovery gate until it is
+    /// dropped. Made only under the table's lock, by whoever puts the slot in the table.
+    pub(super) fn armed(run_id: String) -> Self {
+        recovery_gate::reserve(&run_id);
+        Self {
+            run_id,
+            armed: true,
+            candidate: false,
+        }
+    }
+
+    /// The reservation now belongs to a staged candidate (once).
+    fn mark_candidate(&mut self) {
+        if !self.candidate {
+            self.candidate = true;
+            recovery_gate::mark_candidate(&self.run_id);
+        }
+    }
+
     /// Gives the session back. If the run ended while the request ran, the slot is
     /// gone and the session is retired instead of being kept for nobody.
     pub(super) fn put(self, session: Box<RunSession>) {
@@ -1661,6 +1711,11 @@ pub struct StagedCandidate {
     /// The boundary completes one that stopped the run's earlier session (see
     /// [`RunSession::restaged`]).
     restaged: bool,
+    /// The mark of the recovery that staged this candidate, if one did (see [`recovery_gate`]).
+    /// The last field on purpose: it is let go of after the session and the slot, so the run is
+    /// not recovered again while this candidate's session is still being let go. [`Self::adopt`]
+    /// keeps the same order.
+    recovery: Option<RecoveryGuard>,
 }
 
 /// Where a boundary came from, as the record and the notice name it: the kinds of its facts and,
@@ -1881,13 +1936,19 @@ pub(super) fn take_over(
 impl StagedCandidate {
     pub(super) fn new(
         session: Box<RunSession>,
-        slot: Reservation,
+        mut slot: Reservation,
         replaced: Replaced,
-        intent: Option<super::intent::IntentGuard>,
+        mut intent: Option<super::intent::IntentGuard>,
         key: Option<IntentKey>,
         provenance: Provenance,
         restaged: bool,
     ) -> Self {
+        slot.mark_candidate();
+        // The candidate is handed on from here: whatever becomes of it, a staged mark of a
+        // finished run's continuation stays (see `IntentGuard::arm`).
+        if let Some(guard) = intent.as_mut() {
+            guard.arm();
+        }
         Self {
             session,
             slot,
@@ -1896,7 +1957,14 @@ impl StagedCandidate {
             key,
             provenance,
             restaged,
+            recovery: None,
         }
+    }
+
+    /// The candidate holds the mark of the recovery that staged it until it is adopted or dropped.
+    pub(super) fn with_recovery(mut self, recovery: RecoveryGuard) -> Self {
+        self.recovery = Some(recovery);
+        self
     }
 
     /// Makes the candidate the session of its run once the host has committed the checkpoint
@@ -1909,7 +1977,10 @@ impl StagedCandidate {
     /// # Errors
     /// The binding could not be saved. The candidate is then dropped (its processes retired,
     /// its directory removed) and the run's earlier copy is left as it was.
-    pub fn adopt(self, boundary_id: &str, checkpoint: &str) -> Result<(), AdoptError> {
+    pub fn adopt(mut self, boundary_id: &str, checkpoint: &str) -> Result<(), AdoptError> {
+        // Bound before anything else, so that it is let go of last: after the session and the
+        // slot, however this returns (`take_over` can fail).
+        let recovery = self.recovery.take();
         let Self {
             mut session,
             slot,
@@ -1918,6 +1989,7 @@ impl StagedCandidate {
             key,
             provenance,
             restaged,
+            recovery: _,
         } = self;
         take_over(
             &mut session,
@@ -1933,6 +2005,7 @@ impl StagedCandidate {
         )?;
         session.restaged = restaged;
         slot.put(session);
+        drop(recovery);
         Ok(())
     }
 
@@ -1967,6 +2040,7 @@ impl Drop for Reservation {
                 end_run_dir(&self.run_id, end, mark);
             }
         }
+        recovery_gate::unreserve(&self.run_id, self.candidate);
     }
 }
 
@@ -1991,18 +2065,19 @@ fn end_run_dir(run_id: &str, end: End, mark: EndingMark) {
         if !stopping.is_empty() {
             // Registered while `retiring` is held, and the end is marked (`mark`) from before the
             // run's end was published: no request of the run can slip in before the end is done.
+            let held_run = run_id.to_owned();
             let task = handle.spawn(async move {
                 let _mark = mark;
                 for (_, task) in stopping {
                     let _ = task.await;
                 }
-                reclaim_with_retries(&dir, end).await;
+                reclaim_with_retries(&dir, &held_run, end).await;
             });
             retiring.push((run_id.to_owned(), task));
             return;
         }
     }
-    if let Err(error) = dir.reclaim(end) {
+    if let Err(error) = end_dir(&dir, run_id, end) {
         tracing::warn!(%error, run = run_id, "could not end a Claude Agent SDK run directory");
     }
     drop(mark);
@@ -2207,6 +2282,7 @@ pub fn saved_catalog_evidence(run_id: &str) -> Result<Option<SavedCatalogEvidenc
 /// stopping sessions are gone and its directories removed.
 pub fn forget_run(run_id: &str) {
     super::billing::forget(run_id);
+    super::stop::hold::forget(run_id);
     {
         // Under the auxiliary table, as a request registers in it: one that registered before
         // is withdrawn below, and one that comes after finds the run deleted.
@@ -2536,6 +2612,41 @@ pub async fn suspend_all() {
     }
 }
 
+/// [`suspend_all`], and then returns only when the tree each suspended session recorded is
+/// confirmed gone from the process table: a restart summary is judged against that table at its
+/// stage, and a tree whose last processes are still being reaped would be seen running. Tests
+/// only.
+///
+/// The wait polls the process table, which is what the judgement itself reads: a process that
+/// has exited has no way to tell this code so, and the reap of a tree's last members is not an
+/// event this crate can subscribe to.
+#[cfg(feature = "live-test-endpoints")]
+pub async fn suspend_all_confirmed_for_tests() {
+    let runs: Vec<String> = table()
+        .as_ref()
+        .map(|slots| {
+            slots
+                .iter()
+                .filter(|(_, slot)| matches!(slot, Slot::Idle(_)))
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    suspend_all().await;
+    let Some(host) = host_services() else {
+        return;
+    };
+    for run in runs {
+        let dir = host.run_dir(&run);
+        while matches!(
+            super::stop::judge(&dir, &run, &HostProc),
+            Err(refusal) if refusal.cause() == super::stop::StopCause::StillRunning
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+
 /// Waits until every session ended by [`release_run`] is confirmed stopped and its
 /// directory is removed. For a graceful core stop and for tests: a terminal run
 /// returns before its process group is confirmed gone.
@@ -2608,6 +2719,38 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
     first_error.map_or(Ok(removed), Err)
 }
 
+/// For the tests of other modules that read or replace the process-wide host services: they take
+/// turns with this module's own, which replace them.
+#[cfg(test)]
+pub(super) async fn host_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    tests::ONE_AT_A_TIME.lock().await
+}
+
+/// Installs the host services over a temporary directory, once for the test process.
+#[cfg(test)]
+pub(super) fn install_test_base() {
+    tests::install_base();
+}
+
+/// The retirement outcomes noted for `run_id`, and a way to note one (a hold must never touch
+/// them).
+#[cfg(test)]
+pub(super) fn retirement_outcomes_for_tests(run_id: &str) -> Vec<Result<(), String>> {
+    retirements()
+        .as_ref()
+        .and_then(|noted| noted.get(run_id).cloned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn note_retirement_for_tests(run_id: &str, outcome: Result<(), String>) {
+    retirements()
+        .get_or_insert_with(HashMap::new)
+        .entry(run_id.to_owned())
+        .or_default()
+        .push(outcome);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::resident::{self, ResidentPermit};
@@ -2661,6 +2804,8 @@ mod tests {
     fn a_refused_attempt_is_noted_per_run_and_cleared() {
         let refused = |session: &str, batch: &[&str]| Refused {
             session_id: session.to_owned(),
+            profile: "profile".to_owned(),
+            account: "account".to_owned(),
             base: SdkPosition::default(),
             received: Vec::new(),
             open_batch: batch.iter().map(|call| (*call).to_owned()).collect(),
@@ -2688,6 +2833,8 @@ mod tests {
             run,
             Refused {
                 session_id: "s1".to_owned(),
+                profile: "profile".to_owned(),
+                account: "account".to_owned(),
                 base: SdkPosition::default(),
                 received: Vec::new(),
                 open_batch: Vec::new(),
@@ -2789,12 +2936,82 @@ mod tests {
         assert!(record.exists(), "the end did not remove the new record");
     }
 
+    // Given: runs that hold a refusal of an unconfirmed stop, each with a transcript copy, a
+    //        binding and a launch record: one with no session stopping, one with a staged candidate
+    //        still stopping (the two places a terminal end is carried out), and one without a hold
+    // When: they end as terminal runs, and the run with a stopping candidate is then deleted
+    // Then: a terminal end removes nothing of a held run, however it is carried out, while a run
+    //       without a hold is ended as before (its copy goes); the deletion removes everything
+    //       and lets the hold go
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_end_keeps_a_held_run_dir_and_deleted_end_removes_it() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        install_base();
+        let dir_of = |run_id: &str| {
+            let run = host_services().unwrap().run_dir(run_id);
+            std::fs::create_dir_all(run.config_dir()).unwrap();
+            std::fs::write(run.config_dir().join("t.jsonl"), b"{}").unwrap();
+            std::fs::write(run.0.join("binding.json"), b"{}").unwrap();
+            std::fs::write(run.0.join(super::super::stop::LAUNCH_FILE), b"{}").unwrap();
+            run
+        };
+        let kept = ["binding.json", "config", "launch.json"];
+
+        let idle = "run-held-and-idle";
+        let run = dir_of(idle);
+        super::super::stop::refuse_stop_for_tests(idle);
+        release_run(idle);
+        wait_retired().await;
+        assert_eq!(names_in(&run.0), kept, "no session was stopping");
+        assert!(super::super::stop::current_refusal(idle).is_some());
+
+        let stopping = "run-held-with-a-candidate-stopping";
+        let (run, finish) = run_with_a_stopping_candidate(stopping);
+        std::fs::write(run.0.join("binding.json"), b"{}").unwrap();
+        std::fs::write(run.0.join(super::super::stop::LAUNCH_FILE), b"{}").unwrap();
+        super::super::stop::refuse_stop_for_tests(stopping);
+        release_run(stopping);
+        finish.send(()).unwrap();
+        wait_retired().await;
+        assert_eq!(
+            names_in(&run.0),
+            [
+                "binding.json",
+                "config",
+                "intent.json",
+                "launch.json",
+                "stage"
+            ],
+            "a candidate was stopping"
+        );
+
+        let plain = "run-not-held";
+        let run = dir_of(plain);
+        std::fs::remove_file(run.0.join("binding.json")).unwrap();
+        std::fs::write(run.0.join(super::super::intent::INTENT_FILE), b"{}").unwrap();
+        release_run(plain);
+        wait_retired().await;
+        assert_eq!(
+            names_in(&run.0),
+            ["intent.json", "launch.json"],
+            "without a hold the end is what it was: the copy goes"
+        );
+
+        forget_run(stopping);
+        wait_retired().await;
+        assert!(
+            !host_services().unwrap().run_dir(stopping).0.exists(),
+            "a deletion removes all"
+        );
+        assert_eq!(super::super::stop::current_refusal(stopping), None);
+    }
+
     /// Woken by the deletion on a thread with no runtime once it is really waiting for a task.
     pub(super) static DELETION_WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
     /// The tests that deal with the runtime a deletion on no runtime uses take turns, as that
     /// runtime is one per process.
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     // Given: a run whose staged candidate is still stopping, a runtime that has served a request
     //        of the run (through `take`), and a thread on no runtime that deletes the run's thread
@@ -2894,7 +3111,7 @@ mod tests {
     }
 
     /// Installs the host services over a temporary directory, once for the test process.
-    fn install_base() {
+    pub(super) fn install_base() {
         static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         BASE.get_or_init(|| {
             let base = tempfile::tempdir().unwrap();
@@ -2904,7 +3121,7 @@ mod tests {
     }
 
     /// Lowers the stop latch when a test that raised it ends, however it ends.
-    struct LatchReset;
+    pub(super) struct LatchReset;
 
     impl Drop for LatchReset {
         fn drop(&mut self) {
@@ -3574,10 +3791,11 @@ pub fn unsent_boundary(run_id: &str) -> Result<Option<UnsentBoundary>, UnsentErr
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let record = intent::pending_unsent(&run_dir).map_err(|error| UnsentError::Unreadable {
-        run_id: run_id.to_owned(),
-        source: Box::new(error),
-    })?;
+    let record =
+        intent::pending_unsent(&run_dir, run_id).map_err(|error| UnsentError::Unreadable {
+            run_id: run_id.to_owned(),
+            source: Box::new(error),
+        })?;
     if let Some(intent) = record {
         return Ok(Some(UnsentBoundary {
             boundary_id: intent.boundary_id,
@@ -3632,7 +3850,7 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let stopped = intent::stopped(&run_dir).map_err(|error| UnsentError::Unreadable {
+    let stopped = intent::stopped(&run_dir, run_id).map_err(|error| UnsentError::Unreadable {
         run_id: run_id.to_owned(),
         source: Box::new(error),
     })?;

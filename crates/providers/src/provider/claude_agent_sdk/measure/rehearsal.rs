@@ -23,11 +23,12 @@ use super::{
     budget::WINDOW,
     driver::{CallOutput, Done, Driver},
     fixture::{self, PRIMARY, REPEAT},
+    judge::LaterTurn,
     plan::{Ending, Harness, Pace, Parallel, Report, Start, StartRefusal, UpstreamOverlap},
     stop::{QuotaWarningPolicy, StopReason},
 };
 
-const MODEL: &str = "claude-sonnet-4-6";
+const MODEL: &str = "claude-sonnet-5-6";
 
 /// What one scripted call does. Anything not scripted is an arrival that the test did not expect.
 #[derive(Clone)]
@@ -141,7 +142,7 @@ impl Driver for Scripted {
         }];
         messages.extend_from_slice(conversation);
         serde_json::from_value(serde_json::json!({
-            "model": MODEL, "max_tokens": 128, "messages": messages,
+            "model": MODEL, "max_tokens": fixture::MAX_OUTPUT_TOKENS, "messages": messages,
             "observation": {"run_id": run_id}
         }))
         .unwrap()
@@ -651,7 +652,7 @@ async fn each_stop_condition_ends_the_measurement_at_the_call_that_showed_it() {
     let mut tool = ok(5000, 0);
     tool.asks_for_tool = true;
     let mut long = ok(5000, 0);
-    long.output = 129;
+    long.output = fixture::MAX_OUTPUT_TOKENS + 1;
     let mut auxiliary = ok(5000, 0);
     auxiliary.extra_model_tokens = 700;
     let mut retry = ok(5000, 0);
@@ -1246,6 +1247,57 @@ async fn the_first_pair_is_ended_before_the_repeat_and_everything_at_the_end() {
     assert!(!report.reclaimed);
 }
 
+// Given: a pair that passes the second turns, and a parallel pair whose third turns read only the
+//        first request's input (the second turns' line, T1 - 32, is reached by that alone) or
+//        the whole second request's input but nothing of one side
+// Then: the numbers of each third turn are computed and written, and the measurement ends as a
+//       cache failure after both were sent, exactly when a third turn misses either criterion
+#[tokio::test]
+async fn a_third_turn_that_reads_only_the_first_entry_ends_the_measurement_as_a_cache_failure() {
+    let third = |a_read, b_read| {
+        let mut replies = pair(5000, 600);
+        let mut sides = parallel(5000);
+        sides[0].read = a_read;
+        sides[1].read = b_read;
+        replies.extend(sides);
+        replies
+    };
+    // Both read the first request's input alone: short of the second request's line by 68.
+    let rig = Rig::new();
+    let sdk = Scripted::new(third(5000, 5000));
+    let report = rig.run(rig.start(false, false), &sdk, None).await;
+    assert_eq!(sdk.arrivals(), 6, "both third turns were sent");
+    assert_eq!(report.ending, Ending::Stopped(StopReason::CacheFailed));
+    let parallel = report.parallel.expect("the pair was sent");
+    assert!(parallel.completed && parallel.not_crossed);
+    let missed = LaterTurn {
+        reaches_previous_line: false,
+        reads_past_first_entry: false,
+        short_by_previous: 68,
+    };
+    assert_eq!(parallel.a_third_turn, Some(missed));
+    assert_eq!(parallel.b_third_turn, Some(missed));
+    assert!(!parallel.third_turns_hold());
+    let sheet = rig.sheet();
+    let record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
+    assert_eq!(record["a_third_short_by_previous"], 68);
+    assert_eq!(record["b_third_reads_past_first_entry"], false);
+    // One side short by one token fails the measurement; both on the line hold.
+    for (a_read, b_read, holds) in [(5068, 5068, true), (5068, 5067, false), (5067, 5100, false)] {
+        let rig = Rig::new();
+        let sdk = Scripted::new(third(a_read, b_read));
+        let report = rig.run(rig.start(false, false), &sdk, None).await;
+        let parallel = report.parallel.expect("the pair was sent");
+        assert_eq!(parallel.third_turns_hold(), holds, "{a_read} {b_read}");
+        assert_eq!(
+            report.ending == Ending::Completed,
+            holds,
+            "{a_read} {b_read}: {:?}",
+            report.ending
+        );
+    }
+}
+
 // Given: a parallel pair that was sent, with the sends running together on the host and, in
 //        another run, one after the other
 // Then: the report never says the service processed them together: both completed with their
@@ -1264,6 +1316,17 @@ async fn a_parallel_pair_is_completed_and_not_crossed_but_never_confirmed_upstre
             completed: true,
             not_crossed: true,
             upstream_overlap: UpstreamOverlap::Unconfirmed,
+            // A3 and B3 read the whole of the second request's input.
+            a_third_turn: Some(LaterTurn {
+                reaches_previous_line: true,
+                reads_past_first_entry: true,
+                short_by_previous: 0,
+            }),
+            b_third_turn: Some(LaterTurn {
+                reaches_previous_line: true,
+                reads_past_first_entry: true,
+                short_by_previous: 0,
+            }),
         })
     );
     assert!(report.unmeasured.contains(&"parallel_upstream_overlap"));
@@ -1271,6 +1334,11 @@ async fn a_parallel_pair_is_completed_and_not_crossed_but_never_confirmed_upstre
     let sheet = rig.sheet();
     let record = sheet.iter().find(|r| r["record"] == "parallel").unwrap();
     assert_eq!(record["upstream_overlap"], "unconfirmed");
+    for side in ["a", "b"] {
+        assert_eq!(record[format!("{side}_third_reaches_previous_line")], true);
+        assert_eq!(record[format!("{side}_third_reads_past_first_entry")], true);
+        assert_eq!(record[format!("{side}_third_short_by_previous")], 0);
+    }
     assert!(record["host_overlap_ms"].as_u64().unwrap() > 0);
     assert!(
         record.get("overlap_ms").is_none(),

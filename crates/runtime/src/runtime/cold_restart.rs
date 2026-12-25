@@ -225,6 +225,15 @@ impl AgentRuntime {
             .map_err(|_| error("fixture running build already fixed"))
     }
 
+    /// Test fixture: the next intent save after a snapshot commit of `run` whose history holds
+    /// at least `checkpoints` checkpoints fails (the commit is on disk, the intent is not).
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub fn arm_save_fault_after_checkpoint_commit_for_tests(&self, run: RunId, checkpoints: usize) {
+        self.shared
+            .quiesce
+            .arm_save_fault_after_checkpoint_commit(run, checkpoints);
+    }
+
     pub(super) fn has_restart_adoption(&self) -> bool {
         self.has_planned_restart_handoff() || self.shared.cold_adoption.get().is_some()
     }

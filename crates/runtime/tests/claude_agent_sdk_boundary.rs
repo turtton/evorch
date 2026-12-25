@@ -218,10 +218,15 @@ fn event<'a>(observation: &'a Observation, kind: &str, stage: &str) -> &'a Value
     matching[0]
 }
 
-fn last_user(request: &Recorded) -> &[Value] {
+/// The blocks of the last message of `request`, a user's; a content that is a plain string (what
+/// the CLI writes for the newest message of some models) is its one text block.
+fn last_user(request: &Recorded) -> Vec<Value> {
     let last = request.body["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["role"], "user");
-    last["content"].as_array().unwrap()
+    match &last["content"] {
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        content => content.as_array().unwrap().clone(),
+    }
 }
 
 fn wire_text(request: &Recorded) -> String {
@@ -377,10 +382,8 @@ async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_aut
         0
     );
     assert!(resumed.tool_results.is_empty());
-    let mut expected = continuity::host_messages(before);
-    let last = expected.last_mut().unwrap()["content"]
-        .as_array_mut()
-        .unwrap();
+    let expected = continuity::host_messages(before);
+    let last = expected.last().unwrap()["content"].as_array().unwrap();
     let pending_text = format!(
         "INT-pending-{} [call-tool:read:{{\"path\":\"fixture\"}}]",
         "pending call session content. ".repeat(100)
@@ -389,8 +392,9 @@ async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_aut
         last.as_slice(),
         [json!({"type":"text","text":pending_text})]
     );
-    last[0]["text"] = json!(pending_text + "\n");
-    last.push(json!({"type":"text","text":"Continue from where you left off."}));
+    // The resumed turn carries the host's pending input as it was: the CLI of the 5.x models adds
+    // no "Continue from where you left off." to it.
+    assert!(!wire_text(resumed).contains("Continue from where you left off."));
     assert_eq!(continuity::host_messages(resumed), expected);
     assert_prompt(resumed, boundary::OLD_PROMPT);
 }
@@ -528,7 +532,7 @@ fn assert_normal_prefix(previous: &Recorded, next: &Recorded) {
     );
 }
 
-fn assert_paired_tool(observation: &Observation, ordinal: usize) -> &Value {
+fn assert_paired_tool(observation: &Observation, ordinal: usize) -> Value {
     let callback = events(observation, "callback");
     assert_eq!(callback.len(), 1);
     let id = callback[0]["toolUseId"].as_str().unwrap();
@@ -549,7 +553,7 @@ fn assert_paired_tool(observation: &Observation, ordinal: usize) -> &Value {
     assert_eq!(uses[0]["id"], id);
     assert_eq!(uses[0]["name"], "mcp__evorch__read");
     assert_eq!(uses[0]["input"], json!({"path":"fixture"}));
-    let result = &last_user(&observation.wire[ordinal - 1])[0];
+    let result = last_user(&observation.wire[ordinal - 1])[0].clone();
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["tool_use_id"], id);
     assert_ne!(result["is_error"], true);
@@ -1507,6 +1511,41 @@ async fn host_role_chain_transition_after_a_429_on_the_first_batch_of_a_new_sess
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_to_another_profile_continues_on_a_host_summary() {
+    boundary_member_summary::product_member_summary_after_429_on_another_profile(
+        boundary_member_summary::FirstRequest,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_results_step_to_another_profile_continues_on_a_host_summary()
+ {
+    boundary_member_summary::product_member_summary_after_429_on_another_profile(
+        boundary_member_summary::ResultsStep,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_is_refused_when_the_next_request_is_routed_to_another_member() {
+    boundary_member_summary::product_member_summary_refused_when_the_next_request_is_routed_to_another_member()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_to_another_profile_without_a_429_is_refused() {
+    boundary_member_summary::product_member_switch_to_another_profile_without_a_429_is_refused()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_model_selection_of_another_profile_is_refused_on_resume() {
+    boundary_member_summary::product_model_selection_of_another_profile_is_refused_on_resume()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn host_member_summary_follows_a_refused_image_input() {
     boundary_host::product_member_summary_follows_a_refused_input_whatever_the_copy_holds_of_it(
         boundary_host::RefusedInput::Image,
@@ -1544,4 +1583,20 @@ async fn a_lead_answering_a_discord_candidate_with_send_is_recorded_and_the_next
 async fn a_discord_intake_takes_a_recorded_outcome_as_one_tail_append_and_the_next_turn_reuses_it()
 {
     boundary_candidate::intake_takes_a_recorded_outcome().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_moves_to_another_profile_and_account() {
+    boundary_host::product_member_summary_moves_to_another_profile_and_account(
+        boundary_host::RefusedAt::NewInput,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_moves_to_another_profile_and_account_on_the_results_step() {
+    boundary_host::product_member_summary_moves_to_another_profile_and_account(
+        boundary_host::RefusedAt::ResultsStep,
+    )
+    .await;
 }

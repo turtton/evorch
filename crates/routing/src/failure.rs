@@ -39,6 +39,7 @@ impl From<&providers::ProviderError> for FailureKind {
             | providers::ProviderError::InvalidSse { .. }
             | providers::ProviderError::InvalidJson { .. }
             | providers::ProviderError::Request(_)
+            | providers::ProviderError::CapabilityRefused { .. }
             | providers::ProviderError::Transport { .. } => Self::Other,
             providers::ProviderError::RetriesExhausted { last, .. } => Self::from(last.as_ref()),
         }
@@ -114,6 +115,7 @@ pub fn is_transient(error: &providers::ProviderError) -> bool {
         providers::ProviderError::SignInRequired { .. }
         | providers::ProviderError::ResponsesScopeChanged { .. }
         | providers::ProviderError::Request(_)
+        | providers::ProviderError::CapabilityRefused { .. }
         | providers::ProviderError::InvalidSse { .. }
         | providers::ProviderError::InvalidJson { .. } => false,
     }
@@ -179,6 +181,12 @@ mod tests {
             ),
             (
                 providers::ProviderError::Request(String::new()),
+                FailureKind::Other,
+            ),
+            (
+                providers::ProviderError::CapabilityRefused {
+                    detail: String::new(),
+                },
                 FailureKind::Other,
             ),
             (
@@ -450,6 +458,26 @@ mod tests {
         assert_eq!(
             FailureKind::classify(&denial(403, "forbidden"), OpenAiCodex),
             FailureKind::Auth
+        );
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    // Given: a capability refusal / When: classified / Then: it is not a transient failure that a
+    // later attempt repeats, and it never sets a cooldown (`Other`)
+    #[test]
+    fn a_capability_refusal_is_neither_transient_nor_retry_after() {
+        let error = providers::ProviderError::CapabilityRefused {
+            detail: "unsupported".into(),
+        };
+        assert!(!is_transient(&error));
+        assert_eq!(retry_after(&error), None);
+        assert_eq!(
+            FailureKind::classify(&error, model::ProviderType::AnthropicSubscription),
+            FailureKind::Other
         );
     }
 }

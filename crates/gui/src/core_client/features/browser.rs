@@ -34,7 +34,8 @@
 //!   or collapsed is told it is hidden, which stops its frames at once.
 //! * Without a renderer (no CEF, helper or bundle) the pane says why and shows the page's
 //!   source, bounded. It never hands the page to the core's renderer, and to another program only
-//!   when a person asks for it ([`external`]: "Open in default app").
+//!   when a person asks for it ([`external`]: "Open in default app", for a page or a verified
+//!   image).
 mod clock;
 mod external;
 mod frame;
@@ -181,7 +182,7 @@ pub struct BrowserFeature {
     connection: u64,
     selection: u64,
     reading: Option<Reading>,
-    /// A page asked to be opened in the system's default app.
+    /// A page or an image asked to be opened in the system's default app.
     external: external::External,
     frames_shown: u64,
     results_taken: u64,
@@ -836,7 +837,8 @@ impl Feature for BrowserFeature {
         // (a card's Open, an artifact's preview): a new snapshot does not carry it over. A
         // read in flight and a page already running are on this connection and stay.
         self.queue.clear();
-        self.external.overtaken();
+        // The data requests are void with the new snapshot: nothing to cancel.
+        let _ = self.external.overtaken();
         for p in &mut self.previews {
             if p.phase == Phase::Waiting {
                 p.phase = Phase::Lost(LOST_STALE_OPEN.to_owned());
@@ -860,6 +862,8 @@ impl Feature for BrowserFeature {
     fn data(&mut self, tag: u64, notice: DataNotice) {
         if observation::owns_tag(tag) {
             self.observation.data(tag, notice);
+        } else if external::owns_tag(tag) {
+            self.external.notice(tag, &notice);
         } else {
             self.images.notice(tag, &notice);
         }
@@ -929,7 +933,8 @@ impl Feature for BrowserFeature {
         self.observation.disconnected();
         self.images.disconnected();
         self.queue.clear();
-        self.external.overtaken();
+        // The connection's data requests are gone with it: nothing to cancel.
+        let _ = self.external.overtaken();
         self.online = false;
         self.connection += 1;
         self.reading = None;
@@ -966,7 +971,9 @@ impl Feature for BrowserFeature {
         // A page belongs to its conversation: another one, or the same one again later, starts
         // a new scope, and the pages of the old one end with their tabs.
         self.selection += 1;
-        self.external.overtaken();
+        if let Some(tag) = self.external.overtaken() {
+            ctx.cancel_data(tag);
+        }
         if let Some(reading) = self.reading.take() {
             ctx.cancel_html(reading.scope);
         }

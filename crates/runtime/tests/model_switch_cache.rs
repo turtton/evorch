@@ -146,9 +146,29 @@ async fn switch_scenario(
     );
     let small =
         StreamingMockOpenAi::spawn_with_prompt_cache_models(small_script, vec![small_model.into()]);
-    // Only its model list is served: it must never be sent a request.
-    let refusing =
-        StreamingMockOpenAi::spawn_with_prompt_cache_models(vec![], vec![REFUSING_MODEL.into()]);
+    // Only its model list is served: it must never be sent a request. The list says the model
+    // always thinks (adaptive thinking that cannot be disabled), which is why it takes only the
+    // default temperature.
+    let refusing = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": REFUSING_MODEL,
+                "display_name": REFUSING_MODEL,
+                "capabilities": {
+                    "effort": {"supported": true, "low": {"supported": true},
+                        "medium": {"supported": true}, "high": {"supported": true}},
+                    "thinking": {"supported": true, "types": {
+                        "adaptive": {"supported": true},
+                        "enabled": {"supported": false},
+                        "disabled": {"supported": false},
+                    }},
+                },
+            }],
+            "has_more": false,
+        })))
+        .mount(&refusing)
+        .await;
     let (refusing_sections, refusing_route) = if refusing_member {
         (
             format!(
@@ -162,7 +182,7 @@ default_model = "{REFUSING_MODEL}"
 [[routing.routes.refusing]]
 profile = "refusing"
 "#,
-                refusing.base_url()
+                refusing.uri()
             ),
             r#"{ route = "refusing" }, "#,
         )
@@ -386,9 +406,11 @@ summary_idle_timeout_secs = 60
         // its reason shown; the failure of the primary (after its send) shows none.
         assert!(
             refusing
-                .recorded_requests()
+                .received_requests()
+                .await
+                .unwrap()
                 .iter()
-                .all(|request| request.method != "POST"),
+                .all(|request| request.method.as_str() != "POST"),
             "the refusing member received no request"
         );
         let fallbacks: Vec<_> = events

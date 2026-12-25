@@ -136,6 +136,40 @@ impl FollowUp {
     }
 }
 
+/// What a turn after the second showed of its own session's history: how much of the previous
+/// request's input it read, and whether it read past the first request's.
+///
+/// The second turn's check ([`judge_follow_up`]) asks for `T1 - 32` of the first call. Where the
+/// CLI re-serializes the message that holds the cache breakpoint at the third request, a cache
+/// hit on the first entry alone reaches that line, so the third turn is held to its own: the
+/// previous request's whole input less the same tolerance, and more than the first request's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaterTurn {
+    /// Its read reached `T_previous - 32`.
+    pub reaches_previous_line: bool,
+    /// Its read is more than the first call's whole input.
+    pub reads_past_first_entry: bool,
+    /// How many tokens its read was short of the previous request's line (0 when it reached it).
+    pub short_by_previous: u64,
+}
+
+impl LaterTurn {
+    pub const fn holds(self) -> bool {
+        self.reaches_previous_line && self.reads_past_first_entry
+    }
+}
+
+/// Judges a turn after the second from the usage of the session's calls alone: `previous` is the
+/// call before it, `first` the session's first call.
+pub const fn judge_later_turn(previous: &Call, first: &Call, call: &Call) -> LaterTurn {
+    let needed = line(previous);
+    LaterTurn {
+        reaches_previous_line: call.read >= needed,
+        reads_past_first_entry: call.read > first.total_input,
+        short_by_previous: needed.saturating_sub(call.read),
+    }
+}
+
 /// Which session values are present in one answer. The answer itself is never retained here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AnswerClassification {
@@ -289,6 +323,50 @@ mod tests {
             assert_eq!(judged.other_value_present, other_value_present, "{answer}");
             assert_eq!(judged.passes(), passes, "{answer}");
         }
+    }
+
+    // Given: a session whose second request is longer than its first by a hundred tokens
+    // When: the third turn read the whole second input, only the first input, the second less
+    //       the tolerance and one token less than that
+    // Then: only a read that reaches the second input's line, and that is more than the first
+    //       input, holds; a read of the first input alone passes the second turn's own line and
+    //       still fails here
+    #[test]
+    fn a_third_turn_must_read_past_the_first_entry_to_the_previous_line() {
+        let (first, previous) = (call(5000, 0), call(5100, 5000));
+        let later = |read| judge_later_turn(&previous, &first, &call(5200, read));
+        let whole = later(5100);
+        assert!(whole.reaches_previous_line && whole.reads_past_first_entry && whole.holds());
+        assert_eq!(whole.short_by_previous, 0);
+        // The first input alone: the second turn's line (T1 - 32) is reached, this one is not.
+        let only_first = later(5000);
+        assert!(
+            judge_follow_up(&first, &call(5200, 5000), Side::A, PRIMARY, "x").read_reaches_the_line
+        );
+        assert!(!only_first.reaches_previous_line && !only_first.reads_past_first_entry);
+        assert!(!only_first.holds());
+        assert_eq!(only_first.short_by_previous, 68);
+        // The line itself is the second input less the tolerance, and one below it fails by one.
+        assert!(later(5068).holds());
+        let short = later(5067);
+        assert!(!short.reaches_previous_line && short.reads_past_first_entry);
+        assert_eq!(short.short_by_previous, 1);
+        assert!(!short.holds());
+    }
+
+    // Given: a second request only twenty tokens longer than the first, so that a read of the
+    //        first input alone is above the second input's line
+    // Then: reading past the first entry is its own criterion, strict at the first input
+    #[test]
+    fn reading_past_the_first_entry_is_strict_at_the_first_input() {
+        let (first, previous) = (call(5000, 0), call(5020, 5000));
+        let later = |read| judge_later_turn(&previous, &first, &call(5100, read));
+        let at_first = later(5000);
+        assert!(at_first.reaches_previous_line && !at_first.reads_past_first_entry);
+        assert!(!at_first.holds());
+        assert!(later(5001).holds());
+        assert!(!later(4987).reaches_previous_line);
+        assert!(later(4988).reaches_previous_line);
     }
 
     // Given: usage with each count missing in turn

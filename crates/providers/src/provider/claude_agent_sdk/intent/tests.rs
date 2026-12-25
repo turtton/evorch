@@ -7,6 +7,26 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::{ContentBlock, Message, Role, provider::claude_agent_sdk::session::ProcStat};
 
+/// The run every fixture of this module is of.
+const TEST_RUN: &str = "run-1";
+
+fn settle(
+    run: &RunDir,
+    binding: Option<&Binding>,
+    source: &dyn ProcSource,
+    purpose: &Purpose<'_>,
+) -> Result<Settled, IntentRefusal> {
+    super::settle(run, TEST_RUN, binding, source, purpose)
+}
+
+fn stopped(run: &RunDir) -> Result<Option<Stopped>, IntentRefusal> {
+    super::stopped(run, TEST_RUN)
+}
+
+fn pending_unsent(run: &RunDir) -> Result<Option<Intent>, IntentRefusal> {
+    super::pending_unsent(run, TEST_RUN)
+}
+
 #[derive(Default)]
 pub(in super::super) struct Table {
     pub(in super::super) procs: BTreeMap<u32, ProcStat>,
@@ -1826,4 +1846,436 @@ fn a_macos_record_is_judged_by_its_launchers_group() {
         ))
     );
     assert_eq!(ended, Ok(()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mark of a finished run's continuation
+// ---------------------------------------------------------------------------------------------
+
+fn accepted() -> AcceptedInput {
+    AcceptedInput {
+        prompt_id: "prompt-1".into(),
+        position: 3,
+        text_digest: AcceptedInput::digest_of("continue please"),
+    }
+}
+
+fn pending_mark() -> FinishedMark {
+    FinishedMark {
+        stage: FinishedStage::Pending,
+        input: accepted(),
+        refusal: Some(7),
+        unknown: true,
+        completed: Some(2),
+    }
+}
+
+fn pending_record() -> Intent {
+    Intent::finished_pending(TEST_RUN, pending_mark())
+}
+
+fn staged_record() -> Intent {
+    let (before, after) = conversations();
+    pending_record()
+        .finished_staged("boundary-1", key_over(&before, &after))
+        .unwrap()
+}
+
+/// The session record of the session that took the run over at the staged boundary.
+fn finished_takeover() -> Binding {
+    let mut record = named("new-session", "boundary-1", "checkpoint-1");
+    let (before, after) = conversations();
+    record.awaiting = Some(Awaiting {
+        key: key_over(&before, &after),
+        tree: tree(),
+        sent: false,
+    });
+    record
+}
+
+fn refused_with(stage: FinishedStage) -> impl Fn(&IntentRefusal) -> bool {
+    move |refusal| matches!(refusal, IntentRefusal::FinishedUnsettled { stage: found, .. } if *found == stage)
+}
+
+// Given: the pending and the staged mark of a finished run, and a record of any other boundary
+// When: they are read by the general reader and by the raw one
+// Then: the general reader refuses a mark before any other check, in the stage's own words, and
+//       reads every other record as before; the raw reader gives the mark back, and checks a
+//       record with no mark exactly as before (an empty key is still incomplete)
+#[test]
+fn a_mark_refuses_every_general_reader_and_is_given_back_only_to_the_raw_one() {
+    for (name, record, stage) in [
+        ("pending", pending_record(), FinishedStage::Pending),
+        ("staged", staged_record(), FinishedStage::Staged),
+    ] {
+        let (_temp, run) = dir();
+        run.write_intent(&record).unwrap();
+        assert!(
+            refused_with(stage)(&run.read_intent().unwrap_err()),
+            "{name}: {:?}",
+            run.read_intent()
+        );
+        assert_eq!(run.read_intent_raw().unwrap(), Some(record), "{name}");
+    }
+    let (_temp, run) = dir();
+    run.write_intent(&intent(false, tree())).unwrap();
+    assert_eq!(run.read_intent().unwrap(), Some(intent(false, tree())));
+    assert_eq!(run.read_intent_raw().unwrap(), Some(intent(false, tree())));
+    let mut empty_key = intent(false, tree());
+    empty_key.key.checkpoint.clear();
+    run.write_intent(&empty_key).unwrap();
+    assert!(matches!(
+        run.read_intent_raw(),
+        Err(IntentRefusal::Incomplete { .. })
+    ));
+}
+
+// Given: marks that do not have the shape they are written in: a pending one that keeps a staged
+//        key, a boundary, an old session, an old call, a resumable or unsent flag or a tree, and a
+//        staged one with no boundary or checkpoint, or with an old session or a tree
+// When: each is read raw
+// Then: each is refused as incomplete (a mark is never given back in another shape), and the
+//       general reader still names the mark
+#[test]
+fn a_mark_in_any_shape_but_its_own_is_incomplete() {
+    let staged = |change: &dyn Fn(&mut Intent)| {
+        let mut record = staged_record();
+        change(&mut record);
+        record
+    };
+    let pending = |change: &dyn Fn(&mut Intent)| {
+        let mut record = pending_record();
+        change(&mut record);
+        record
+    };
+    let (before, after) = conversations();
+    let cases = [
+        (
+            "pending with a key",
+            pending(&|record| record.key = key_over(&before, &after)),
+        ),
+        (
+            "pending with a boundary",
+            pending(&|record| record.boundary_id = "boundary-1".into()),
+        ),
+        (
+            "pending with an old session",
+            pending(&|record| record.old_session = Some("old".into())),
+        ),
+        (
+            "pending with an old call",
+            pending(&|record| record.old_pending = vec!["call-1".into()]),
+        ),
+        (
+            "pending resumable",
+            pending(&|record| record.resumable = true),
+        ),
+        ("pending unsent", pending(&|record| record.unsent = true)),
+        (
+            "pending with a tree",
+            pending(&|record| record.tree = tree()),
+        ),
+        (
+            "staged with no boundary",
+            staged(&|record| record.boundary_id.clear()),
+        ),
+        (
+            "staged with no checkpoint",
+            staged(&|record| record.key.checkpoint.clear()),
+        ),
+        (
+            "staged with an old session",
+            staged(&|record| record.old_session = Some("old".into())),
+        ),
+        ("staged with a tree", staged(&|record| record.tree = tree())),
+        ("staged unsent", staged(&|record| record.unsent = true)),
+    ];
+    for (name, record) in cases {
+        let (_temp, run) = dir();
+        run.write_intent(&record).unwrap();
+        assert!(
+            matches!(run.read_intent_raw(), Err(IntentRefusal::Incomplete { .. })),
+            "{name}: {:?}",
+            run.read_intent_raw()
+        );
+        assert!(
+            matches!(
+                run.read_intent(),
+                Err(IntentRefusal::FinishedUnsettled { .. })
+            ),
+            "{name}"
+        );
+    }
+}
+
+// Given: a record written by this build with no mark, and one with a mark
+// When: they are serialized
+// Then: the first has no `finished` key at all (it is byte for byte the old format), and an old
+//       reader's view of the second (no `finished` field known) is a boundary with an empty key
+#[test]
+fn a_record_with_no_mark_is_the_old_format_byte_for_byte() {
+    let plain = serde_json::to_value(intent(false, tree())).unwrap();
+    assert!(plain.get("finished").is_none());
+    let marked = serde_json::to_value(pending_record()).unwrap();
+    assert_eq!(marked["finished"]["stage"], "pending");
+    assert_eq!(marked["key"]["checkpoint"], "");
+    assert_eq!(marked["key"]["cut"], 0);
+    // The mark holds no text of the input.
+    assert!(!marked.to_string().contains("continue please"));
+}
+
+// Given: a staged mark and the run's session record in each state: the session that took the
+//        run over (all facts agree), and one that differs in the run, the boundary, the
+//        checkpoint, the awaited key, or that is gone; and a pending mark with the right record
+// When: the request settles the record, for the run asked about and for another run
+// Then: only the agreeing record of the run asked about completes it (the mark is removed and
+//       the launch is judged as before); every other case refuses and leaves the mark, and a
+//       pending mark never settles
+#[test]
+fn a_staged_mark_is_settled_only_by_the_session_that_took_the_run_over() {
+    let agree = finished_takeover();
+    let other_run = {
+        let mut record = finished_takeover();
+        record.run_id = "run-2".into();
+        record
+    };
+    let other_boundary = named("new-session", "boundary-9", "checkpoint-1");
+    let other_checkpoint = named("new-session", "boundary-1", "checkpoint-9");
+    let other_key = {
+        let mut record = finished_takeover();
+        record.awaiting.as_mut().unwrap().key.after_digest = "other".into();
+        record
+    };
+    let no_awaiting = {
+        let mut record = finished_takeover();
+        record.awaiting = None;
+        record
+    };
+    let cases = [
+        ("agree", Some(&agree), TEST_RUN, true),
+        ("another run's record", Some(&other_run), TEST_RUN, false),
+        ("another boundary", Some(&other_boundary), TEST_RUN, false),
+        (
+            "another checkpoint",
+            Some(&other_checkpoint),
+            TEST_RUN,
+            false,
+        ),
+        ("another awaited key", Some(&other_key), TEST_RUN, false),
+        ("awaiting nothing", Some(&no_awaiting), TEST_RUN, false),
+        ("no record", None, TEST_RUN, false),
+        ("asked as another run", Some(&agree), "run-2", false),
+    ];
+    for (name, binding, asked, settles) in cases {
+        let (_temp, run) = dir();
+        run.write_intent(&staged_record()).unwrap();
+        let result = super::settle(
+            &run,
+            asked,
+            binding,
+            &Table::default(),
+            &Purpose::Request { after: &[] },
+        );
+        if settles {
+            assert!(matches!(result, Ok(Settled::Clear)), "{name}: {result:?}");
+            assert_eq!(run.read_intent_raw().unwrap(), None, "{name}: removed");
+        } else {
+            assert!(
+                refused_with(FinishedStage::Staged)(result.as_ref().unwrap_err()),
+                "{name}: {result:?}"
+            );
+            assert_eq!(
+                run.read_intent_raw().unwrap(),
+                Some(staged_record()),
+                "{name}: the mark stays"
+            );
+        }
+    }
+    let (_temp, run) = dir();
+    run.write_intent(&pending_record()).unwrap();
+    let result = super::settle(
+        &run,
+        TEST_RUN,
+        Some(&agree),
+        &Table::default(),
+        &Purpose::Request { after: &[] },
+    );
+    assert!(refused_with(FinishedStage::Pending)(&result.unwrap_err()));
+    assert_eq!(run.read_intent_raw().unwrap(), Some(pending_record()));
+}
+
+// Given: a mark of each stage and the run's session record in each state
+// When: `stopped` and `pending_unsent` look at it, for the run and for another run
+// Then: they only read: the files are byte for byte what they were. A mark that nothing took
+//       over is a refusal, in its stage's words; the takeover of the staged boundary by the
+//       session record of the run asked about is "no unfinished boundary" (and removes nothing)
+#[test]
+fn the_readers_that_only_look_never_remove_a_mark() {
+    let agree = finished_takeover();
+    for (name, record, binding, asked, expected) in [
+        (
+            "pending",
+            pending_record(),
+            None,
+            TEST_RUN,
+            Some(FinishedStage::Pending),
+        ),
+        (
+            "pending, with a record",
+            pending_record(),
+            Some(&agree),
+            TEST_RUN,
+            Some(FinishedStage::Pending),
+        ),
+        (
+            "staged",
+            staged_record(),
+            None,
+            TEST_RUN,
+            Some(FinishedStage::Staged),
+        ),
+        (
+            "staged and taken over",
+            staged_record(),
+            Some(&agree),
+            TEST_RUN,
+            None,
+        ),
+        (
+            "staged and taken over, asked as another run",
+            staged_record(),
+            Some(&agree),
+            "run-2",
+            Some(FinishedStage::Staged),
+        ),
+    ] {
+        let (_temp, run) = dir();
+        run.write_intent(&record).unwrap();
+        if let Some(binding) = binding {
+            run.write(binding).unwrap();
+        }
+        let files = |run: &RunDir| {
+            (
+                std::fs::read(run.0.join("intent.json")).unwrap(),
+                std::fs::read(run.0.join("binding.json")).ok(),
+            )
+        };
+        let before = files(&run);
+        for (what, refused) in [
+            (
+                "stopped",
+                super::stopped(&run, asked).map(|found| found.is_some()),
+            ),
+            (
+                "pending_unsent",
+                super::pending_unsent(&run, asked).map(|found| found.is_some()),
+            ),
+        ] {
+            match (expected, refused) {
+                (Some(stage), Err(refusal)) => {
+                    assert!(refused_with(stage)(&refusal), "{name} {what}: {refusal:?}");
+                }
+                (None, Ok(false)) => {}
+                (_, other) => panic!("{name} {what}: {other:?}"),
+            }
+        }
+        assert_eq!(files(&run), before, "{name}: nothing was changed");
+    }
+}
+
+// Given: the guard of a staged mark, dropped before it was armed, after it was armed, after the
+//        candidate took the run over, and the guard of an ordinary resumable record, in each case
+// When: it is dropped
+// Then: an unarmed one writes the mark back as pending (its input, refusal, proof and flag kept),
+//       an armed one leaves the staged mark, an adopted one removes it, and the ordinary guard
+//       removes a resumable record exactly as before whether or not it is armed
+#[test]
+fn a_dropped_guard_of_a_staged_mark_goes_back_to_pending_only_before_it_is_armed() {
+    let (_temp, run) = dir();
+    run.write_intent(&staged_record()).unwrap();
+    drop(IntentGuard::new(run.clone(), staged_record(), true));
+    assert_eq!(run.read_intent_raw().unwrap(), Some(pending_record()));
+
+    run.write_intent(&staged_record()).unwrap();
+    let mut armed = IntentGuard::new(run.clone(), staged_record(), true);
+    armed.arm();
+    drop(armed);
+    assert_eq!(run.read_intent_raw().unwrap(), Some(staged_record()));
+
+    let mut adopted = IntentGuard::new(run.clone(), staged_record(), true);
+    adopted.arm();
+    adopted.settle_adopted();
+    assert_eq!(run.read_intent_raw().unwrap(), None);
+
+    let mut kept = IntentGuard::new(run.clone(), staged_record(), true);
+    run.write_intent(&staged_record()).unwrap();
+    kept.arm();
+    kept.keep_committed();
+    assert_eq!(run.read_intent_raw().unwrap(), Some(staged_record()));
+
+    for armed in [false, true] {
+        run.write_intent(&intent(true, tree())).unwrap();
+        let mut guard = IntentGuard::new(run.clone(), intent(true, tree()), true);
+        if armed {
+            guard.arm();
+        }
+        drop(guard);
+        assert_eq!(run.read_intent().unwrap(), None, "armed={armed}");
+    }
+}
+
+// Given: another run's pending mark, a staged mark, a record of an ordinary boundary and none
+// When: the stage asks for the pending mark of the run it completes
+// Then: only the run's own pending mark is given; every other is refused, the staged one in its
+//       own words
+#[test]
+fn a_stage_completes_only_the_pending_mark_of_its_own_run() {
+    let other = Intent::finished_pending("run-2", pending_mark());
+    for (name, record, ok) in [
+        ("own pending", Some(pending_record()), true),
+        ("another run's pending", Some(other), false),
+        ("staged", Some(staged_record()), false),
+        ("ordinary", Some(intent(false, tree())), false),
+        ("none", None, false),
+    ] {
+        let (_temp, run) = dir();
+        if let Some(record) = &record {
+            run.write_intent(record).unwrap();
+        }
+        let result = owned_pending(&run, TEST_RUN);
+        assert_eq!(result.is_ok(), ok, "{name}: {result:?}");
+        if name == "staged" {
+            assert!(refused_with(FinishedStage::Staged)(&result.unwrap_err()));
+        }
+    }
+}
+
+// Given: a run that holds a mark, in either stage, and one that holds none or an ordinary record
+// When: a candidate with no boundary of its own asks whether it may go on
+// Then: the mark refuses it in its own words; an ordinary record or none does not
+#[test]
+fn a_candidate_with_no_boundary_is_refused_over_a_mark_only() {
+    for (name, record, stage) in [
+        (
+            "pending",
+            Some(pending_record()),
+            Some(FinishedStage::Pending),
+        ),
+        ("staged", Some(staged_record()), Some(FinishedStage::Staged)),
+        ("ordinary", Some(intent(false, tree())), None),
+        ("none", None, None),
+    ] {
+        let (_temp, run) = dir();
+        if let Some(record) = &record {
+            run.write_intent(record).unwrap();
+        }
+        match (refuse_finished(&run), stage) {
+            (Err(refusal), Some(stage)) => assert!(refused_with(stage)(&refusal), "{name}"),
+            (Ok(()), None) => {}
+            (other, _) => panic!("{name}: {other:?}"),
+        }
+    }
+    let (_temp, run) = dir();
+    std::fs::write(run.0.join("intent.json"), b"{not json").unwrap();
+    assert!(refuse_finished(&run).is_err(), "an unparsable record");
 }

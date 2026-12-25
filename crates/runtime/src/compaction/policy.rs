@@ -204,6 +204,10 @@ pub(crate) struct CompactionLoopState {
     /// rules that hold a new compaction back (the setting, the cooldown, the per-run limit, the
     /// same-boundary rule, the threshold, the pause of automatic compaction) applies to it.
     pub sdk_recovery: Option<SdkRecoveryExpectation>,
+    /// Set only while the compaction in flight is the host summary that continues a finished SDK
+    /// run: its cut keeps the user input the run has not answered raw, and carries the input
+    /// since the last point the host proved a turn complete into the checkpoint.
+    pub finished: Option<crate::sdk_finished::FinishedPlan>,
 }
 
 /// What the completion of a stopped boundary was prepared for: the first request that follows it
@@ -350,6 +354,7 @@ mod tests {
             sdk_own_summary: false,
             sdk_open_batch: None,
             sdk_recovery: None,
+            finished: None,
         }
     }
 

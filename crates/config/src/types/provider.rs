@@ -1217,9 +1217,9 @@ pub const CURSOR_DEFAULT_BASE_URL: &str = "https://api2.cursor.sh";
 pub const CURSOR_DEFAULT_MODEL: &str = "default";
 pub const CURSOR_DEFAULT_MODELS: &[&str] = &[CURSOR_DEFAULT_MODEL];
 pub const CLAUDE_DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
-pub const CLAUDE_DEFAULT_MODEL: &str = "claude-sonnet-4-6";
+pub const CLAUDE_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const CLAUDE_DEFAULT_MODELS: &[&str] =
-    &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"];
+    &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5"];
 
 #[cfg(test)]
 mod tests {

@@ -282,6 +282,9 @@ pub(crate) struct LoopState {
     answered_questions: std::collections::HashSet<String>,
     pub(crate) resumed: bool,
     pub(crate) completed_turn_end: Option<usize>,
+    /// A finished SDK root run that its user continued: the loop summarizes its history into a
+    /// new SDK session before its first request.
+    pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
     /// Per subscription profile, the number of non-system messages up to and including the first
     /// response of its SDK backend that this run adopted into its history. The run owns it, so a
     /// reload of the model cannot lose it; the saved pins carry it.
@@ -295,6 +298,12 @@ pub(crate) struct LoopState {
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
     pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     pub(crate) boundary_context_deferred: bool,
+    /// This run's SDK session was never written to: a new run, or a run continued by the gate that
+    /// proved its record of a refused first SDK request. Lost by any call that may have sent.
+    sdk_unsent_basis: bool,
+    /// The run ends in the refusal of its reasoning effort before anything was ever sent to its SDK
+    /// session: its Error snapshot carries the record that lets it continue in place.
+    pub(crate) unsent_first_pending: bool,
     /// The pair of an SDK rejection (the response and the CLI's results) was committed and saved
     /// in the round that just ended: the next round releases it. Carried from that round to the
     /// next and nowhere else; the history alone says whether a pair is pending
@@ -436,6 +445,7 @@ impl LoopState {
             answered_questions: Default::default(),
             resumed: false,
             completed_turn_end: None,
+            sdk_finished: None,
             first_sdk_ends: std::collections::BTreeMap::new(),
             pending_user_messages: Vec::new(),
             host_input_ledger: std::sync::Mutex::new(host_inputs::HostInputLedger::restored(
@@ -446,6 +456,8 @@ impl LoopState {
             plan_notice: Default::default(),
             plan_reminder: Default::default(),
             boundary_context_deferred: false,
+            sdk_unsent_basis: false,
+            unsent_first_pending: false,
             release_next: false,
             model_switches: 0,
             last_switch_failure: None,
@@ -631,6 +643,15 @@ pub(crate) async fn run_agent(
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
     let restored_turn_observed = matches!(&restored, Some(state) if state.idle_turn_observed);
+    // Not a closure: the lint baseline keys the sites of this function by the order of its closures.
+    let sdk_finished = match &restored {
+        Some(state) => state.sdk_finished,
+        None => None,
+    };
+    let sdk_unsent_basis = match &restored {
+        Some(state) => state.sdk_unsent_basis,
+        None => task.handoff.is_none(),
+    };
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
     let restored_host_inputs = restored
@@ -640,6 +661,11 @@ pub(crate) async fn run_agent(
     let cache_snapshot = restored
         .as_ref()
         .and_then(|restored| restored.cache_observation.clone());
+    // `Some` for a restored run (whose record may be absent), `None` for a new one.
+    // (A function path, not a closure: the closures of this function number its lint baseline sites.)
+    let saved_reasoning_pin = restored
+        .as_ref()
+        .map(crate::restore::RestoredState::saved_reasoning_pin);
     let context = if let Some(checkpoint) = &benchmark {
         AgentContext::from_restored(
             task.run_id,
@@ -715,6 +741,15 @@ pub(crate) async fn run_agent(
             handoff,
         );
     }
+    if let Some(saved) = &saved_reasoning_pin
+        && let Some(pins) = state.shared.model.reasoning_pins()
+    {
+        pins.seed(
+            &state.task.run_id.to_string(),
+            saved.as_ref(),
+            Some(&state.shared.bus),
+        );
+    }
     if let Some(input) = &state.last_provider_input {
         state.shared.model.restore_checkpoint_provider_state(
             &state.task.run_id.to_string(),
@@ -779,6 +814,8 @@ pub(crate) async fn run_agent(
     state.declare_restored_sdk_boundary();
     state.resumed = is_restored;
     state.completed_turn_end = completed_turn_end;
+    state.sdk_finished = sdk_finished;
+    state.sdk_unsent_basis = sdk_unsent_basis;
     // What the saved run knew: the restored pins are in the model by now.
     state.first_sdk_ends = state.saved_first_sdk_ends();
     state.host_input_ledger =
@@ -2241,6 +2278,11 @@ impl LoopState {
                 ) => result,
             };
             drop(carry);
+            // A call that may have put anything on the wire ends the run's claim that its SDK session
+            // was never written to.
+            if !call.unsent() && !call.unsent_refusal() {
+                self.sdk_unsent_basis = false;
+            }
             // Whether that attempt succeeded or not, it used the boundary up.
             self.sdk_boundary.settle();
             invocation.sdk_boundary = None;
@@ -2371,6 +2413,10 @@ impl LoopState {
                 Err(error) => {
                     let reason = error.to_string();
                     tracing::error!(run_id = ?self.task.run_id, reason = %reason, "agent run failed");
+                    self.unsent_first_pending = self.sdk_unsent_basis
+                        && call.unsent_refusal()
+                        && crate::restore::holds_no_answer(&self.context.messages)
+                        && self.context.checkpoints().is_empty();
                     let _ = self.transition(AgentRunPhase::Error, Some(reason));
                     return;
                 }

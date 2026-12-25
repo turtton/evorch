@@ -295,7 +295,7 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(
-            budget.reserve(Backend::Sdk, 1, &[10], 129, now),
+            budget.reserve(Backend::Sdk, 1, &[10], MAX_OUTPUT_TOKENS + 1, now),
             Err(Refused::OutputOverLimit)
         );
         let late = now + WINDOW - CALL_TIME + Duration::from_secs(1);

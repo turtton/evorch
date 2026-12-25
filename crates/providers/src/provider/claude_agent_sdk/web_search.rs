@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     ContentBlock, HostedWebSearch, HostedWebSearchCitation, HostedWebSearchError,
-    HostedWebSearchRequest, HostedWebSearchResponse, ProviderAuth,
+    HostedWebSearchRequest, HostedWebSearchResponse, ProviderAuth, ProviderError,
 };
 
 /// What the session is told. The search is the CLI's own; the answer is the model's account of it.
@@ -61,7 +61,12 @@ impl HostedWebSearch for ClaudeAgentSdkClient {
             },
         )
         .await
-        .map_err(provider)?;
+        .map_err(|error| match error {
+            // The setting was refused by what the search session reported; the text is the host's
+            // own and says what to change.
+            ProviderError::CapabilityRefused { detail } => HostedWebSearchError::Refused(detail),
+            other => provider(other),
+        })?;
         let text: String = answered
             .response
             .message

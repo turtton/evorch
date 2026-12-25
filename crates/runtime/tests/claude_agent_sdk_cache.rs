@@ -165,6 +165,7 @@ async fn a_cache_that_misses_the_previous_turn_fails_the_contract() {
         body: serde_json::Value::Null,
         prompt_bytes,
         cached_bytes,
+        cli_system_entries: Vec::new(),
     };
     let allowed = TOLERANCE_TOKENS * BYTES_PER_TOKEN;
     let previous = record(10_000, 0);
@@ -333,17 +334,26 @@ async fn the_host_owned_input_survives_a_tool_result_and_the_normal_turn_after_i
 const FIRST_INPUT: &str = "first follow-up\nline <b> é日本 & `code`";
 const SECOND_INPUT: &str = "second follow-up";
 
+/// The blocks the input sits among: the parts of the tool result for some models, the blocks of
+/// the result's message (the result, then the input) for the 5.x models.
 fn tool_result_parts(body: &mut Value) -> &mut Vec<Value> {
-    body["messages"][2]["content"][0]["content"]
-        .as_array_mut()
-        .expect("the tool result's parts")
+    let nested = body["messages"][2]["content"][0]["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| framed_user_input(part).is_some()));
+    let content = &mut body["messages"][2]["content"];
+    if nested {
+        content[0]["content"].as_array_mut()
+    } else {
+        content.as_array_mut()
+    }
+    .expect("the blocks of the tool result's message")
 }
 
 fn framed_index(parts: &[Value]) -> usize {
     parts
         .iter()
         .position(|part| framed_user_input(part).is_some())
-        .expect("the user-input frame is in the tool result")
+        .expect("the user-input frame is in or beside the tool result")
 }
 
 // Given: a chat whose tool call waits for approval, two follow-ups queued to be
@@ -391,22 +401,29 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
 
     // The result the model gets: the call ID and the tool's own text, then the input.
     let host = host_messages(&requests[1]);
-    let result = &host[2]["content"][0];
+    // The CLI hands the input over in the message of the result: nested in the result for some
+    // models, a block after it for the 5.x models.
+    let blocks = host[2]["content"].as_array().unwrap();
+    let result = &blocks[0];
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["tool_use_id"], "toolu_mock1a");
-    let parts = result["content"].as_array().unwrap();
-    assert_eq!(parts.len(), 2, "tool output, then the input: {parts:?}");
+    let nested = result["content"].as_array().unwrap();
+    let (output, input) = match (nested.as_slice(), blocks.as_slice()) {
+        ([output, input], [_]) => (output, input),
+        ([output], [_, input]) => (output, input),
+        _ => panic!("tool output, then the input: {blocks:?}"),
+    };
     assert_eq!(
-        parts[0]["text"].as_str().unwrap().trim_end(),
+        output["text"].as_str().unwrap().trim_end(),
         "contents of a.txt"
     );
     assert!(
-        parts[0].get("surfaced_as").is_none(),
+        output.get("surfaced_as").is_none(),
         "tool output is not user input"
     );
-    assert_eq!(parts[1]["surfaced_as"], "user_input");
+    assert_eq!(input["surfaced_as"], "user_input");
     // Content, order and the join of the two messages, byte for byte.
-    assert_eq!(parts[1]["text"], format!("{FIRST_INPUT}\n\n{SECOND_INPUT}"));
+    assert_eq!(input["text"], format!("{FIRST_INPUT}\n\n{SECOND_INPUT}"));
     // Not a user message of its own: the user's turn in this request is the one question.
     assert_eq!(
         host.iter().filter(|m| m["role"] == "user").count(),
@@ -455,8 +472,8 @@ async fn input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_t
     let (before, after) = (host_messages(previous), host_messages(next));
     assert_eq!(after[..before.len()], before[..], "the same prefix");
     assert_eq!(
-        after[2]["content"][0]["content"][1]["text"],
-        before[2]["content"][0]["content"][1]["text"]
+        after[2], before[2],
+        "the result and the input stay in place"
     );
 
     // Each way the input could be damaged between two requests is caught.
@@ -576,4 +593,181 @@ async fn a_followup_on_a_managed_profile_reuses_the_whole_previous_input() {
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
+}
+
+// ---- A run refused on its reasoning effort before anything was sent continues in place ----
+
+fn effort_preference(effort: &str) -> runtime::ModelPreference {
+    runtime::ModelPreference {
+        profile: PROFILE.into(),
+        model: Some(MODEL.into()),
+        reasoning_effort: Some(effort.to_owned()),
+        daybreak: Default::default(),
+        speed: Default::default(),
+    }
+}
+
+fn saved_record(rig: &Rig, run: runtime::RunId) -> Option<Value> {
+    let descriptor: Value =
+        serde_json::from_str(&claude_agent_sdk_support::no_boundary::stored(rig, run).config_json)
+            .unwrap();
+    descriptor
+        .get("sdk_unsent_first")
+        .filter(|record| !record.is_null())
+        .cloned()
+}
+
+// Given: a chat whose effort was refused three times before anything reached the SDK (the SDK
+//        option cannot express `none`, nor `turbo`, and the launched session reports no effort
+//        for its model), each refusal saving the record that lets the run continue
+// When: the run is continued with an effort the session takes, and its message makes the model
+//       call a host tool; then a follow-up message comes
+// Then: it is the same run with every input kept; the SDK session is started once, with the effort
+//       asked; the tool round (call, result with the same ID, final answer) and the follow-up
+//       keep the host-owned input as an unchanged prefix, reuse the whole previous input within
+//       the tolerance, and carry the same catalog; the record was used up by the admission
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_refused_on_its_effort_continues_in_place_and_reuses_the_prefix() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            "sdk-effort-continue",
+            runtime::Role::Worker,
+            "first question".to_owned(),
+            runtime::RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                model_preference: Some(effort_preference("none")),
+                ..Default::default()
+            },
+        )
+        .expect("the chat starts");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+    assert!(
+        saved_record(&rig, run).is_some(),
+        "the first refusal saved its record"
+    );
+
+    let continue_with = |text: &str, effort: &str| {
+        rig.runtime
+            .continue_goal_with_model_update(
+                run,
+                text.into(),
+                runtime::RunConfig::default(),
+                runtime::ModelPreferenceUpdate::explicit(effort_preference(effort)),
+            )
+            .expect("the record lets the run continue")
+    };
+    // The syntax refusal again, and the refusal by what the launched session reports.
+    continue_with("second input", "turbo");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+    assert!(
+        saved_record(&rig, run).is_some(),
+        "the second refusal saved its record again"
+    );
+    {
+        let _no_effort = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+            providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(run.to_string()),
+            vec![Some(json!([{"value": MODEL, "resolved": null,
+                "effort": {"supports": false, "levels": null}}]))],
+        );
+        continue_with("third input", "high");
+        until_phase(&mut events, run, AgentRunPhase::Error).await;
+        rig.settle().await;
+    }
+    assert!(
+        saved_record(&rig, run).is_some(),
+        "the third refusal saved its record again"
+    );
+    assert!(rig.mock.requests().is_empty(), "nothing was ever sent");
+
+    continue_with(
+        &format!(r#"fourth input [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+        "high",
+    );
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert!(
+        saved_record(&rig, run).is_none(),
+        "admission used the record up"
+    );
+    rig.runtime.send_message(run, "fifth input".into()).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), 3, "call, step after the result, follow-up");
+    assert_eq!(rig.executed.count(), 1, "the tool ran once");
+    for request in &requests {
+        assert_eq!(request.body["output_config"]["effort"], "high");
+        assert_eq!(tools_of(request), tools_of(&requests[0]));
+    }
+    // Every input of the run is on the wire of the first request, in order.
+    let wire = host_messages(&requests[0])
+        .iter()
+        .flat_map(|message| {
+            let mut texts = Vec::new();
+            collect_texts(message, &mut texts);
+            texts
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut at = 0;
+    for input in [
+        "first question",
+        "second input",
+        "third input",
+        "fourth input",
+    ] {
+        at += wire[at..]
+            .find(input)
+            .unwrap_or_else(|| panic!("{input} is on the wire in order: {wire}"));
+    }
+    // The tool round and the follow-up, as the host recorded them.
+    assert_eq!(
+        message_ids(&requests[2])
+            .last()
+            .map(|(kind, _)| kind.as_str()),
+        Some("user:text")
+    );
+    let ids: Vec<_> = message_ids(&requests[2])
+        .into_iter()
+        .filter(|(kind, _)| kind != "user:text")
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("assistant:tool_use".to_owned(), "toolu_mock1a".to_owned()),
+            ("user:tool_result".to_owned(), "toolu_mock1a".to_owned()),
+            ("assistant:text".to_owned(), String::new()),
+        ]
+    );
+    for pair in requests.windows(2) {
+        assert_eq!(host_continuity_broken(&pair[0], &pair[1]), None);
+        assert_eq!(broken_continuation(&pair[0], &pair[1]), None);
+    }
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+/// Every text of a request message, in order (the nested ones of a tool result included).
+fn collect_texts(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                out.push(text.to_owned());
+            }
+            for (key, inner) in map {
+                if key != "text" {
+                    collect_texts(inner, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_texts(item, out)),
+        _ => {}
+    }
 }

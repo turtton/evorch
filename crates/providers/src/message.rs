@@ -390,6 +390,12 @@ pub struct ObservationContext {
     /// it never reaches a wire request, and two contexts never differ because of it.
     #[serde(skip)]
     pub cache_observation: Option<crate::cache_observation::AgentCacheObservation>,
+    /// The run's reasoning pin, attached to Agent requests only. Observation only like the
+    /// field above: the Claude API-key backend reads and writes it to keep a run's reasoning
+    /// controls stable; it never reaches a wire request itself, and two contexts never differ
+    /// because of it.
+    #[serde(skip)]
+    pub reasoning_pin: Option<crate::reasoning_pin::ReasoningPinCell>,
 }
 
 /// The observation handle is a side channel: a live context (with one) and a restored one

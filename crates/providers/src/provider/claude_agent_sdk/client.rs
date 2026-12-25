@@ -24,6 +24,7 @@ use super::{
     billing,
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, Queued, WindowSeen},
+    efforts,
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     input_report::ImageWatch,
     intent, limits,
@@ -36,6 +37,7 @@ use super::{
     },
     signals, stop,
     store::{self, RunDir},
+    unknown_outcome::{self, Unknown},
 };
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, LaunchAdmission, LaunchTicket, PreparedLaunch,
@@ -454,9 +456,9 @@ impl ClaudeAgentSdkClient {
             return Err(unavailable("the boundary belongs to another run"));
         }
         let facts = SummaryFacts::of(boundary)?;
-        if launch.is_some() && facts.restart.is_none() {
+        if launch.is_some() && facts.restart.is_none() && facts.finished.is_none() {
             return Err(unavailable(
-                "a granted place is for the summary of a restart only; nothing was staged",
+                "a granted place is for the summary of a restart or of a finished run only; nothing was staged",
             ));
         }
         let step = self.step_of(request, run_id, generation, None)?;
@@ -472,11 +474,24 @@ impl ClaudeAgentSdkClient {
             .collect();
         let launchable = preflight(&step)?;
         let (guard, place) = launch.unzip();
-        let (reservation, taken) = match &guard {
-            Some(guard) => hub::take_prepared(guard).await,
-            None => hub::take(&step.run_id).await,
-        }
-        .map_err(unavailable)?;
+        // A restart summary is a recovery: it goes through the gate, which refuses a run that is
+        // not recovered now and lets one recovery of the run be under way at a time. Its mark is
+        // kept by the candidate that is returned. So is the continuation of a finished run.
+        let (recovery, reservation, taken) = if facts.restart.is_some() || facts.finished.is_some()
+        {
+            let (recovery, reservation, taken) =
+                hub::take_for_recovery(&step.run_id, guard.as_ref())
+                    .await
+                    .map_err(|refusal| gate_error(&step, refusal))?;
+            (Some(recovery), reservation, taken)
+        } else {
+            let (reservation, taken) = match &guard {
+                Some(guard) => hub::take_prepared(guard).await,
+                None => hub::take(&step.run_id).await,
+            }
+            .map_err(unavailable)?;
+            (None, reservation, taken)
+        };
         drop(guard);
         *step
             .place
@@ -495,9 +510,15 @@ impl ClaudeAgentSdkClient {
             restart: facts.restart,
             catalog_only: facts.catalog_only,
             evidence: facts.evidence,
+            finished: facts.finished,
+            held: facts.held,
             provenance: facts.provenance,
         };
-        stage(&step, launchable, reservation, taken, Some(summary), proc).await
+        let candidate = stage(&step, launchable, reservation, taken, Some(summary), proc).await?;
+        Ok(match recovery {
+            Some(recovery) => candidate.with_recovery(recovery),
+            None => candidate,
+        })
     }
 }
 
@@ -558,9 +579,19 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             .iter()
             .filter(|message| message.role != Role::System)
             .collect();
+        // Only the restart's own boundary (a lone planned or cold restart) may replace a record
+        // whose copy cannot be trusted; a restore, a seal, a batch or a request with no restart
+        // is judged by its own request as before.
+        let copy_entry = matches!(
+            boundary.facts(),
+            [BoundaryFact::Planned(_) | BoundaryFact::Cold(_)]
+        );
         // The run's slot is held while its record is read, so that no request of the run changes
-        // it meanwhile; a live session is no restart's record and is left alone.
-        let (reservation, taken) = hub::take(&step.run_id).await.map_err(unavailable)?;
+        // it meanwhile (and no other recovery of the run starts, see the gate); a live session is
+        // no restart's record and is left alone. The recovery mark is let go of last.
+        let (_recovery, reservation, taken) = hub::take_for_recovery(&step.run_id, None)
+            .await
+            .map_err(|refusal| gate_error(&step, refusal))?;
         if let Taken::Session(session) = taken {
             reservation.put(session);
             return Ok(None);
@@ -573,6 +604,7 @@ impl SummaryBoundaryHost for ClaudeAgentSdkClient {
             restart,
             completed,
             unactivated,
+            copy_entry,
         )
     }
 
@@ -640,7 +672,9 @@ enum Ungrounded {
     NoRecord,
     #[error("the session record is not the refused session's")]
     OtherSession,
-    #[error("the request has the settings of the session: it is not a member switch")]
+    #[error(
+        "the request has the profile and the settings of the session: it is not a member switch"
+    )]
     SameSettings,
     #[error("a summary boundary of the run is not finished")]
     BoundaryOpen,
@@ -662,7 +696,9 @@ enum Ungrounded {
 /// confirmed position are the refused input and nothing else, and the unanswered batch of an
 /// open turn, if there is one, is answered in full by the host. Everything else the record
 /// is judged on stays as for a resume: ownership, profile, account, tool catalog, versions
-/// and that the host history extends what it confirmed. Only the member's own settings differ.
+/// and that the host history extends what it confirmed. Only the member's own settings differ,
+/// its profile among them: a record of another profile is judged as the refused session's own
+/// (see [`judged_owner`]), since the session was launched under that identity.
 fn refused_attempt_ground(
     step: &Step,
     before: &[&crate::Message],
@@ -676,7 +712,7 @@ fn refused_attempt_ground(
         .read()
         .map_err(Ungrounded::Refused)?
         .ok_or(Ungrounded::NoRecord)?;
-    if binding.session_id != noted.session_id {
+    if !is_refused_record(&binding, &noted) {
         return Err(Ungrounded::OtherSession);
     }
     if binding.awaiting.is_some()
@@ -687,11 +723,7 @@ fn refused_attempt_ground(
     {
         return Err(Ungrounded::BoundaryOpen);
     }
-    if binding.model == step.model
-        && binding.system_digest == system_digest
-        && binding.max_output_tokens == step.generation.max_output_tokens
-        && binding.effort == step.generation.effort
-    {
+    if !is_refused_member(&binding, step, system_digest) {
         return Err(Ungrounded::SameSettings);
     }
     // The old copy is discarded, never resumed, and the summary is made from the host's record
@@ -726,6 +758,7 @@ fn refused_attempt_ground(
         None,
         None,
         true,
+        judged_owner(&step.settings.profile, &noted.profile, &noted.account),
         || store::Transcript::Found(verified),
     ) {
         Ok(Ok(_)) => Ok(binding),
@@ -743,6 +776,37 @@ fn refused_attempt_ground(
         Ok(Err(refusal)) => Err(Ungrounded::Refused(refusal)),
         Err(error) => Err(Ungrounded::Bundle(error)),
     }
+}
+
+/// Whether `binding` is the record the refused session left: the session, and the profile and
+/// account it was launched under, all as this process noted them when it saw the 429.
+fn is_refused_record(binding: &store::Binding, noted: &hub::Refused) -> bool {
+    binding.session_id == noted.session_id
+        && binding.profile == noted.profile
+        && binding.account == noted.account
+}
+
+/// Whether the request is for another member than the refused session's: another profile or
+/// other settings. Another account alone is not a member (the ordinary resume judgement refuses
+/// it as `AccountChanged`).
+fn is_refused_member(binding: &store::Binding, step: &Step, system_digest: &str) -> bool {
+    binding.profile != step.settings.profile
+        || binding.model != step.model
+        || binding.system_digest != system_digest
+        || binding.max_output_tokens != step.generation.max_output_tokens
+        || binding.effort != step.generation.effort
+}
+
+/// The identity the old record is judged under, when the request is for another profile: the
+/// refused session's own, so that the profile and account check passes for the record only
+/// because it is the refused session's (checked by [`is_refused_record`]). `None` for the same
+/// profile, where the request's own identity is judged and an account that changed stops it.
+fn judged_owner<'a>(
+    step_profile: &str,
+    profile: &'a str,
+    account: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    (profile != step_profile).then_some((profile, account))
 }
 
 /// The record a refused attempt is judged on: the turn it was refused for certain left its own
@@ -776,9 +840,9 @@ struct SummaryFacts<'a> {
     /// The calls of the tool batch a restarted run stopped after, finished on the host and never
     /// returned to the SDK session (U3), and the safe point it stopped at.
     completed: Option<(&'a [String], crate::sdk_boundary::StopPoint)>,
-    /// A restart with no seal and no batch: the run's record is judged for a missing copy or
-    /// another writer's version (the only things beside a sealed wait or a completed batch a
-    /// restart's summary replaces).
+    /// A restart with no seal and no batch: the run's record is judged for a missing copy,
+    /// another writer's version or a copy that cannot be trusted (the only things beside a sealed
+    /// wait or a completed batch a restart's summary replaces).
     restart_copy: bool,
     restart: Option<&'a crate::sdk_boundary::RestartFact>,
     /// The restored run had no restart activation and its saved session was started with another
@@ -786,6 +850,10 @@ struct SummaryFacts<'a> {
     /// nothing), and the token of the record the fact's old build was read from is `evidence`.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The boundary continues a run that had finished, in place: the run holds no session.
+    finished: Option<crate::sdk_boundary::FinishedFact>,
+    /// The facts a refusal of an unconfirmed stop keeps (see [`Summary::held`]).
+    held: Vec<BoundaryFact>,
     provenance: hub::Provenance,
 }
 
@@ -794,9 +862,11 @@ impl<'a> SummaryFacts<'a> {
         let (mut checkpoint, mut seal, mut restart, mut member, mut completed) =
             (None, None, None, None, None);
         let mut unactivated = None;
+        let mut finished = None;
         for fact in boundary.facts() {
             match fact {
                 BoundaryFact::Compaction { checkpoint: named } => checkpoint = Some(named.as_str()),
+                BoundaryFact::Finished(fact) => finished = Some(*fact),
                 BoundaryFact::Seal { calls } if !calls.is_empty() => seal = Some(calls.as_slice()),
                 BoundaryFact::CompletedBatch { calls, stopped_at } => {
                     completed = Some((calls.as_slice(), *stopped_at));
@@ -840,6 +910,17 @@ impl<'a> SummaryFacts<'a> {
                 "a role-chain member switch is summarized only with its compaction, not with a restart in this build",
             ));
         }
+        if finished.is_some()
+            && (member.is_some()
+                || restart.is_some()
+                || seal.is_some()
+                || completed.is_some()
+                || unactivated.is_some())
+        {
+            return Err(unavailable(
+                "the continuation of a finished run is summarized only with its compaction, never with a restart or a member switch",
+            ));
+        }
         Ok(Self {
             checkpoint,
             member,
@@ -849,6 +930,21 @@ impl<'a> SummaryFacts<'a> {
             restart,
             catalog_only: unactivated.is_some(),
             evidence: unactivated.flatten(),
+            finished,
+            held: boundary
+                .facts()
+                .iter()
+                .filter(|fact| {
+                    matches!(
+                        fact,
+                        BoundaryFact::Planned(_)
+                            | BoundaryFact::Cold(_)
+                            | BoundaryFact::Seal { .. }
+                            | BoundaryFact::CompletedBatch { .. }
+                    )
+                })
+                .cloned()
+                .collect(),
             provenance: hub::Provenance {
                 reasons: boundary
                     .kinds()
@@ -861,7 +957,13 @@ impl<'a> SummaryFacts<'a> {
                     .filter(|_| unactivated.is_none())
                     .and_then(|fact| fact.old_build.clone()),
                 new_build: restart.and_then(|fact| fact.new_build.clone()),
-                finding: completed.map(|(_, stop)| format!("completed_batch:{}", stop.as_str())),
+                finding: completed
+                    .map(|(_, stop)| format!("completed_batch:{}", stop.as_str()))
+                    .or_else(|| {
+                        finished
+                            .is_some_and(|fact| fact.last_request_unknown)
+                            .then(|| "last_request_unknown".to_owned())
+                    }),
                 old_catalog: None,
                 new_catalog: None,
             },
@@ -909,7 +1011,9 @@ impl Generation {
     }
 }
 
-/// The reasoning effort the SDK can carry for `model`, or a refusal naming what it can.
+/// The reasoning effort as the SDK's `effort` option takes it. Only the syntax is judged here;
+/// whether the model takes the level is judged against the launched session's own report (see
+/// [`efforts::judge`]).
 pub(super) fn effort_for(
     model: &str,
     level: Option<&str>,
@@ -917,16 +1021,9 @@ pub(super) fn effort_for(
     let Some(level) = level else {
         return Ok(None);
     };
-    let carried = limits::effort_levels(model);
-    if !carried.contains(&level) {
-        return Err(unavailable(format!(
-            "the reasoning effort {level:?} cannot be honoured for {model} (Claude Code {} carries: {})",
-            limits::PINNED_CLAUDE_CODE,
-            if carried.is_empty() {
-                "none for this model".to_owned()
-            } else {
-                carried.join(", ")
-            }
+    if !limits::SDK_EFFORTS.contains(&level) {
+        return Err(ProviderError::Request(efforts::syntax_refusal(
+            model, level,
         )));
     }
     Ok(Some(level.to_owned()))
@@ -1309,9 +1406,15 @@ fn bridge_rejection(output_seen: bool) -> Option<Rejection> {
 
 /// A step that did not complete. `rejection` is set only for a confirmed refusal; `keep` hands
 /// back a session that nothing was written to, so that the run's slot is not left without it.
+/// `api_refused` is an ordinary request's refusal by the API before any output (a 400 to 403),
+/// which leaves nothing unknown. `unknown` is set where a failure after the first write leaves
+/// the request's outcome unknown: `drive`, after the observer was told the error as it was,
+/// turns it into the error routing never moves on from (see [`unknown_outcome::convert`]).
 struct StepFailure {
     error: ProviderError,
     rejection: Option<Rejection>,
+    api_refused: bool,
+    unknown: Option<Unknown>,
     keep: Option<Box<RunSession>>,
 }
 
@@ -1320,8 +1423,52 @@ impl From<ProviderError> for StepFailure {
         Self {
             error,
             rejection: None,
+            api_refused: false,
+            unknown: None,
             keep: None,
         }
+    }
+}
+
+const fn unknown_of(input: InputKind) -> Unknown {
+    match input {
+        InputKind::Turn => Unknown::Turn,
+        InputKind::Results => Unknown::Results,
+        InputKind::Release => Unknown::Release,
+    }
+}
+
+/// The failure of the write of an ordinary request's input (a turn or an input queued with
+/// results). The first request of a boundary (`unsent`) is unknown whatever failed; any other
+/// request only when the pipe itself failed after the credential check passed. A refusal before
+/// anything was written (the check, a stream over a limit, a retired session) stays as it is.
+fn write_failure(
+    unsent: Option<&intent::IntentKey>,
+    kind: InputKind,
+    error: BridgeError,
+) -> StepFailure {
+    let pipe_failed = matches!(error, BridgeError::Protocol(protocol::ProtocolError::Io(_)));
+    let unknown = match unsent {
+        Some(key) => Some(Unknown::FirstRequest {
+            checkpoint: key.checkpoint.clone(),
+        }),
+        None => pipe_failed.then(|| unknown_of(kind)),
+    };
+    StepFailure {
+        unknown,
+        ..StepFailure::from(bridge_error(error))
+    }
+}
+
+/// A failure of a request that was written to, after its pump: unless it is a confirmed refusal
+/// (a rejection, or the API's own refusal of an ordinary request), its outcome is unknown.
+fn mark_unknown(failure: StepFailure, input: InputKind) -> StepFailure {
+    if failure.unknown.is_some() || failure.rejection.is_some() || failure.api_refused {
+        return failure;
+    }
+    StepFailure {
+        unknown: Some(unknown_of(input)),
+        ..failure
     }
 }
 
@@ -1410,7 +1557,12 @@ async fn drive(
     mut observer: AttemptObserver,
     tx: mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) {
-    observer.emit_started();
+    // An explicit effort is judged against what the session of this request reports, so the
+    // attempt starts once its session is decided (see `run_step`); a refusal by that report
+    // happens before the attempt began and leaves no event behind.
+    if step.generation.effort.is_none() {
+        observer.emit_started();
+    }
     match run_step(&step, taken, &mut observer, &tx).await {
         Ok((mut session, response, first_request)) => {
             if !response.usage_reported {
@@ -1434,9 +1586,24 @@ async fn drive(
             let _ = tx.send(Ok(StreamEvent::Completed { response })).await;
         }
         Err(failure) => {
-            let StepFailure { error, keep, .. } = failure;
+            let StepFailure {
+                error,
+                keep,
+                unknown,
+                ..
+            } = failure;
             report_boundary_finding(&step);
-            observer.emit_failed(&error);
+            // The observer is told what happened; only what is delivered to routing is made the
+            // error that is never sent again or moved to another member.
+            let before_the_attempt = !observer.started();
+            if !(before_the_attempt && matches!(error, ProviderError::CapabilityRefused { .. })) {
+                observer.ensure_started();
+                observer.emit_failed(&error);
+            }
+            let error = match unknown {
+                Some(unknown) => unknown_outcome::convert(error, &unknown),
+                None => error,
+            };
             // A session that nothing was written to goes back to its slot: it still holds the
             // run (a boundary's first request is not lost to a failure before it was sent).
             match keep {
@@ -1633,19 +1800,33 @@ async fn run_step(
             .await?
         }
     };
+    if step.generation.effort.is_some() {
+        observer.ensure_started();
+    }
     if session.identity.profile != step.settings.profile
         || session.identity.model != step.model
         || session.identity.system_digest != system_digest
         || session.identity.catalog_digest != catalog_digest
         || session.identity.generation != step.generation
     {
-        return Err(untouched(
+        let identity = &session.identity;
+        let effort_only = identity.profile == step.settings.profile
+            && identity.model == step.model
+            && identity.system_digest == system_digest
+            && identity.catalog_digest == catalog_digest
+            && identity.generation.max_output_tokens == step.generation.max_output_tokens;
+        let error = if effort_only {
+            ProviderError::Request(efforts::live_effort_fixed(
+                identity.generation.effort.as_deref(),
+                step.generation.effort.as_deref(),
+            ))
+        } else {
             unavailable(
                 "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
                  cannot be reseeded in this build",
-            ),
-            session,
-        ));
+            )
+        };
+        return Err(untouched(error, session));
     }
     // A session that holds a rejected batch is asked for its one release and for nothing else:
     // the batch's calls are what the results of the request must answer.
@@ -1742,7 +1923,10 @@ async fn run_step(
                 .bridge()
                 .release_batch(&message_id)
                 .await
-                .map_err(|_| unavailable(REJECTION_UNKNOWN))?;
+                .map_err(|error| StepFailure {
+                    unknown: Some(Unknown::Release),
+                    ..StepFailure::from(bridge_error(error))
+                })?;
         }
         Input::Turn { content, sent } => {
             session.turns += 1;
@@ -1751,7 +1935,7 @@ async fn run_step(
                 .bridge()
                 .send_turn_blocks(&turn_id, &content)
                 .await
-                .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
+                .map_err(|error| write_failure(unsent.as_ref(), InputKind::Turn, error))?;
             images.expect(&turn_id, &sent);
         }
         Input::Results { results, queued } => {
@@ -1762,7 +1946,7 @@ async fn run_step(
                     .bridge()
                     .queue_input_blocks(&input_id, &content)
                     .await
-                    .map_err(|error| first_request_error(unsent.as_ref(), bridge_error(error)))?;
+                    .map_err(|error| write_failure(unsent.as_ref(), InputKind::Results, error))?;
                 images.expect(&input_id, &sent);
                 awaiting_input = Some(input_id);
             }
@@ -1771,6 +1955,7 @@ async fn run_step(
     }
     session.pending.clear();
     let session_id = session.identity.session_id.clone();
+    let input = facts.input;
     let done = match pump(
         session.bridge(),
         PumpFor {
@@ -1797,19 +1982,20 @@ async fn run_step(
             // Whatever ended the request after the release was written, its outcome is unknown:
             // not a refusal that may be answered by another member, and never sent again.
             let StepFailure { error, .. } = failure;
-            let error = match error {
-                ProviderError::Transport { .. } | ProviderError::RateLimited { .. } => {
-                    unavailable(REJECTION_UNKNOWN)
-                }
-                other => other,
-            };
             return Err(StepFailure {
                 error,
                 rejection: None,
+                api_refused: false,
+                unknown: Some(Unknown::Release),
                 keep: None,
             });
         }
-        Err(failure) => return Err(after_refusal(step, session, unsent, ground, failure).await),
+        Err(failure) => {
+            return Err(mark_unknown(
+                after_refusal(step, session, unsent, ground, failure).await,
+                input,
+            ));
+        }
     };
     // The answer is in: the save that follows (`drive`) is what clears the record of the turn.
     session.in_flight = None;
@@ -1854,8 +2040,6 @@ fn record_turn(session: &mut RunSession) -> std::io::Result<()> {
 }
 
 const REJECTION_NOT_RELEASED: &str = "holds an SDK rejection that has not been released";
-const REJECTION_UNKNOWN: &str =
-    "after an SDK rejection has an unknown outcome; it is not sent again";
 
 /// Whether the request is exactly the release of `calls`: the assistant message that ended the
 /// previous step is unchanged (`last_digest`), and the only new input is the results of the CLI's
@@ -1929,16 +2113,6 @@ fn verify_release(
     Ok(held)
 }
 
-fn first_request_error(key: Option<&intent::IntentKey>, error: ProviderError) -> ProviderError {
-    match key {
-        Some(key) => unavailable(format!(
-            "the first request after checkpoint {} has an unknown outcome; it is not sent again: {error}",
-            key.checkpoint
-        )),
-        None => error,
-    }
-}
-
 fn has_tool_result(message: &crate::Message) -> bool {
     message
         .content
@@ -1954,6 +2128,8 @@ fn untouched(error: ProviderError, session: Box<RunSession>) -> StepFailure {
     StepFailure {
         error,
         rejection: None,
+        api_refused: false,
+        unknown: None,
         keep: session.unsent.is_some().then_some(session),
     }
 }
@@ -2094,10 +2270,17 @@ impl RefusalGround {
         Some(turn)
     }
 
-    fn into_refused(self, session_id: String) -> Option<hub::Refused> {
+    fn into_refused(
+        self,
+        session_id: String,
+        profile: String,
+        account: String,
+    ) -> Option<hub::Refused> {
         let turn = self.turn?;
         Some(hub::Refused {
             session_id,
+            profile,
+            account,
             base: turn.base,
             received: turn.received,
             open_batch: self.calls,
@@ -2129,8 +2312,13 @@ async fn after_refusal(
     failure: StepFailure,
 ) -> StepFailure {
     let Some(key) = reclaimable(unsent.clone(), failure.rejection) else {
-        if unsent.is_some() {
-            return first_request_error(unsent.as_ref(), failure.error).into();
+        if let Some(key) = unsent.as_ref() {
+            return StepFailure {
+                unknown: Some(Unknown::FirstRequest {
+                    checkpoint: key.checkpoint.clone(),
+                }),
+                ..failure
+            };
         }
         // An ordinary request refused for certain: its session ends here, kill-first and with its
         // tree seen gone, so that nothing of it can answer once routing moves the run to
@@ -2139,7 +2327,12 @@ async fn after_refusal(
         // `refused_attempt_ground`). Any other failure leaves the outcome unknown and the
         // session is dropped as it always was.
         if retires_refused_session(unsent.as_ref(), failure.rejection) {
-            let session_id = session.identity.session_id.clone();
+            let identity = &session.identity;
+            let (session_id, profile, account) = (
+                identity.session_id.clone(),
+                identity.profile.clone(),
+                identity.account.clone(),
+            );
             match session.retire_for_member_switch().await {
                 Ok(kept) => {
                     // The member switch that follows keeps the run's place (a single try
@@ -2147,7 +2340,7 @@ async fn after_refusal(
                     if let Some(permit) = kept {
                         hub::hand_over(&step.run_id, permit);
                     }
-                    if let Some(refused) = ground.into_refused(session_id) {
+                    if let Some(refused) = ground.into_refused(session_id, profile, account) {
                         hub::note_refused_attempt(&step.run_id, refused);
                     }
                 }
@@ -2334,6 +2527,7 @@ async fn open_session(
     // request: this request is that first request, and the boundary is completed for it.
     let settled = intent::settle(
         &run_dir,
+        &step.run_id,
         record.as_ref(),
         &HostProc,
         &intent::Purpose::Request {
@@ -2879,8 +3073,77 @@ struct Summary<'a> {
     /// token of the record the restart fact's old build was read from.
     catalog_only: bool,
     evidence: Option<&'a str>,
+    /// The boundary continues a run that had finished: the run holds no session, and the mark of
+    /// the accepted input (`intent.json`) goes from pending to staged here.
+    finished: Option<crate::sdk_boundary::FinishedFact>,
+    /// The facts a refusal of an unconfirmed stop keeps for the run: the restart, the seal and the
+    /// completed batch of this boundary (an unactivated restore is never one).
+    held: Vec<BoundaryFact>,
     /// The kinds of the boundary's facts.
     provenance: hub::Provenance,
+}
+
+/// A run that the gate at the entry of a recovery does not let in is refused by name: logged, shown
+/// as a diagnostic, and returned as the error of this entry. Nothing was started or sent.
+fn gate_error(step: &Step, refusal: hub::GateRefusal) -> ProviderError {
+    let detail = refusal.message(&step.run_id);
+    tracing::warn!(run = %step.run_id, reason = refusal.word(), "a Claude Agent SDK recovery was refused at its entry");
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "providers.claude_agent_sdk".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: event_bus::event::diagnostic_codes::PROVIDER_UNAVAILABLE.into(),
+            detail: detail.clone(),
+            run_id: Some(step.run_id.clone()),
+            thread_id: None,
+            call_id: None,
+        }));
+    }
+    unavailable(detail)
+}
+
+/// A restart summary whose old session is not confirmed stopped is refused by name: logged, shown
+/// as the stop diagnostic, and returned as the error of this entry. Nothing was started or sent,
+/// and the run's records are kept. A refusal made while a record could not be read carries its own
+/// tag, because Continue (ContinueChat) cannot lift it.
+fn stop_error(step: &Step, refused: &stop::hold::Refused) -> ProviderError {
+    let word = refused.refusal.cause().word();
+    tracing::warn!(
+        run = %step.run_id,
+        cause = word,
+        detail = refused.refusal.detail_for_log(),
+        "a Claude Agent SDK restart summary was refused: the old session is not confirmed stopped"
+    );
+    if let Some(bus) = step.event_bus.as_ref() {
+        bus.emit(event_bus::Event::new(
+            refused.refusal.diagnostic(&step.run_id),
+        ));
+    }
+    let said = format!(
+        "{} cannot be recovered now: {} Nothing was started or sent, and the run's records are kept.",
+        step.run_id, refused.refusal
+    );
+    if refused.unreadable {
+        unavailable(format!(
+            "{} {word}] {said} Continue (with an empty composer) cannot confirm this stop while the run's launch or session record cannot be read; once it can be read, the next attempt checks again.",
+            stop::STOP_UNREADABLE_TAG
+        ))
+    } else {
+        unavailable(format!(
+            "{} {word}] {said} The old session's processes must be gone before this recovery can go on.",
+            stop::STOP_UNCONFIRMED_TAG
+        ))
+    }
+}
+
+/// A candidate with no boundary goes on only if the run holds no mark of a finished run's
+/// continuation (pending or staged): such a run is started by that boundary and no other way.
+fn refuse_finished_mark(step: &Step) -> Result<(), ProviderError> {
+    let Some(host) = hub::host_services() else {
+        return Ok(());
+    };
+    intent::refuse_finished(&host.run_dir(&step.run_id))
+        .map_err(|refusal| intent_error(step, &refusal))
 }
 
 /// A boundary record that stops a launch is a refusal of this run, shown to the user as a
@@ -2921,6 +3184,9 @@ async fn stage(
     let restart_copy = summary.as_ref().is_some_and(|summary| summary.restart_copy);
     let completed = summary.as_ref().and_then(|summary| summary.completed);
     let restart = summary.as_ref().and_then(|summary| summary.restart);
+    let held_facts = summary
+        .as_ref()
+        .map_or(&[][..], |summary| summary.held.as_slice());
     let catalog_only = summary.as_ref().is_some_and(|summary| summary.catalog_only);
     let evidence = summary.as_ref().and_then(|summary| summary.evidence);
     let mut provenance = summary
@@ -2946,8 +3212,25 @@ async fn stage(
     let mut guard: Option<intent::IntentGuard> = None;
     let mut restaged = false;
     let active;
+    // A candidate with no boundary (`stage_candidate`) never goes on over the mark of a finished
+    // run's continuation: it is looked at whether or not the run holds a session.
+    let unmarked = summary.is_none();
     let stopped = match taken {
         Taken::Session(mut old) => {
+            if unmarked && let Err(error) = refuse_finished_mark(step) {
+                reservation.put(old);
+                return Err(error);
+            }
+            if let Some(summary) = &summary
+                && summary.finished.is_some()
+            {
+                // The run of a finished boundary holds no session: a live one is not that run's.
+                reservation.put(old);
+                return Err(unavailable(format!(
+                    "{} has a live session, so the continuation of a finished run is not summarized; nothing was stopped",
+                    step.run_id
+                )));
+            }
             if summary
                 .as_ref()
                 .is_some_and(|summary| summary.member.is_some())
@@ -3051,7 +3334,61 @@ async fn stage(
                 _ => ActiveHome::Unknown,
             };
             let mut held = None;
-            if let (Some(summary), Some(run_dir)) = (&summary, &run_dir) {
+            if unmarked {
+                refuse_finished_mark(step)?;
+            }
+            if let Some(summary) = summary
+                .as_ref()
+                .filter(|summary| summary.finished.is_some())
+            {
+                // The continuation of a finished run: the accepted input's pending mark is read,
+                // the run's record is verified to hold nothing, and the stop of its last launch
+                // is judged, all in the gate and the slot this stage holds. Only then does the mark
+                // become the boundary's and the candidate start.
+                let run_dir = run_dir.as_ref().ok_or_else(|| {
+                    unavailable(
+                        "the core has not installed its process ledger and session directory",
+                    )
+                })?;
+                let before = before.unwrap_or_default();
+                let pending = intent::owned_pending(run_dir, &step.run_id)
+                    .map_err(|refusal| intent_error(step, &refusal))?;
+                let (_, verified) = verify_record(
+                    step,
+                    before,
+                    &system_digest,
+                    &catalog_digest,
+                    Replaces::FinishedRun,
+                    None,
+                    None,
+                    None,
+                )?;
+                let judged = stop::judge(run_dir, &step.run_id, proc);
+                if let stop::hold::Verdict::Refuse(refused) =
+                    stop::hold::decide(run_dir, &step.run_id, judged, &[], verified)
+                {
+                    // The refusal's number is what a Continue that confirms it names.
+                    let number = stop::hold::current_refusal(&step.run_id);
+                    let refused_mark = pending.with_refusal(number);
+                    if let Err(refusal) = run_dir.write_intent(&refused_mark) {
+                        tracing::warn!(run = %step.run_id, %refusal, "the refusal number of a finished run's pending mark could not be saved");
+                    }
+                    return Err(stop_error(step, &refused));
+                }
+                let staged = key
+                    .clone()
+                    .and_then(|key| pending.finished_staged(summary.boundary_id, key))
+                    .ok_or_else(|| {
+                        unavailable("the boundary of a finished run names no projection")
+                    })?;
+                run_dir
+                    .write_intent(&staged)
+                    .map_err(|refusal| intent_error(step, &refusal))?;
+                held = Some(intent::IntentGuard::new(run_dir.clone(), staged, true));
+            }
+            if let (Some(summary), Some(run_dir)) = (&summary, &run_dir)
+                && summary.finished.is_none()
+            {
                 let binding = match &record {
                     Some(Ok(binding)) => binding.as_ref(),
                     _ => None,
@@ -3061,7 +3398,7 @@ async fn stage(
                     before: summary.before,
                     after: summary.after,
                 };
-                match intent::settle(run_dir, binding, proc, &purpose) {
+                match intent::settle(run_dir, &step.run_id, binding, proc, &purpose) {
                     Err(refusal) => return Err(intent_error(step, &refusal)),
                     Ok(intent::Settled::Held(mut intent)) => {
                         if seal.is_some() || completed.is_some() || restart_copy {
@@ -3131,15 +3468,45 @@ async fn stage(
                         old_system_digest: binding.system_digest,
                     });
                 } else {
-                    let (id, digest, finding, sealed_catalog, sent_build) = verify_record(
-                        step,
-                        before,
-                        &system_digest,
-                        &catalog_digest,
-                        Replaces::of(seal, completed, restart_copy, catalog_only),
-                        restart,
-                        evidence,
-                    )?;
+                    // A stage that carries the facts of a refusal this core still holds is a
+                    // retry of it.
+                    let retry =
+                        restart.and_then(|_| stop::hold::held_retry(&step.run_id, held_facts));
+                    let ((id, digest, finding, sealed_catalog, sent_build), verified) =
+                        verify_record(
+                            step,
+                            before,
+                            &system_digest,
+                            &catalog_digest,
+                            Replaces::of(seal, completed, restart_copy, catalog_only),
+                            restart,
+                            evidence,
+                            retry,
+                        )?;
+                    if let Some((_, held_digest)) = retry
+                        && verified != Some(held_digest)
+                    {
+                        // The facts were verified against another binding than this one, even if
+                        // this one passes: they are not carried over it.
+                        return Err(refused(
+                            step,
+                            store::stale_record(
+                                &step.run_id,
+                                "the session record is not the one the refused recovery verified",
+                            ),
+                        ));
+                    }
+                    if let (Some(_), Some(run_dir)) = (restart, &run_dir) {
+                        // The one place a restart summary is judged for its old session's stop:
+                        // after the gate, `settle` and the record's verification, before anything
+                        // is launched.
+                        let judged = stop::judge(run_dir, &step.run_id, proc);
+                        if let stop::hold::Verdict::Refuse(refused) =
+                            stop::hold::decide(run_dir, &step.run_id, judged, held_facts, verified)
+                        {
+                            return Err(stop_error(step, &refused));
+                        }
+                    }
                     replaced.session_id = id;
                     replaced.catalog_digest = digest;
                     if let Some(finding) = &finding {
@@ -3320,11 +3687,15 @@ enum Replaces<'a> {
     SealedWait(&'a [String]),
     /// The stopped session of a tool batch that finished on the host, with these calls.
     CompletedBatch(&'a [String]),
-    /// A restart's record whose transcript copy is missing or was written by another version.
+    /// A restart's record whose transcript copy is missing, cannot be trusted or was written by
+    /// another version.
     UnreadableCopy,
     /// The record of a run restored without an activation, whose session was started with
     /// another tool catalog than the request's and which differs in nothing else.
     ChangedCatalog,
+    /// A run that had finished and holds no session record: there is nothing to replace, and a
+    /// record that is there is not the run's to summarize over.
+    FinishedRun,
 }
 
 impl<'a> Replaces<'a> {
@@ -3380,6 +3751,7 @@ fn describe_finding(finding: &crate::sdk_boundary::Finding) -> String {
         Finding::CopyMissing => "copy_missing".to_owned(),
         Finding::CompletedBatch => "completed_batch".to_owned(),
         Finding::CatalogChanged => "catalog_changed".to_owned(),
+        Finding::CopyDiverged(fault) => format!("copy_{}", fault.as_str()),
         Finding::VersionDifference(fields) => format!(
             "version_difference:{}",
             fields
@@ -3410,11 +3782,13 @@ type Verified = (
 /// With a sealed wait the record is instead the one judgement that says: the stopped session's
 /// calls are unanswered in the SDK, they are those of the wait, and the host holds every result
 /// of that batch in order. With an unreadable copy it is the judgement that says the copy is
-/// truly absent or was written by another SDK, Claude Code or Node, and nothing else differs.
+/// truly absent, was written by another SDK, Claude Code or Node, or cannot be trusted for one
+/// of the reasons [`restart_copy_finding`] names, and nothing else differs.
 /// Anything else the judgement found (another catalog, profile, account or setting, an altered
 /// or unreadable copy) is a refusal with it. A changed catalog alone is replaced only when the
 /// record names it as a well-formed digest, and only with a record to compare: a run with no
 /// record at all is never summarized for it.
+#[allow(clippy::too_many_arguments)]
 fn verify_record(
     step: &Step,
     before: &[&crate::Message],
@@ -3423,12 +3797,36 @@ fn verify_record(
     replaces: Replaces<'_>,
     restart: Option<&crate::sdk_boundary::RestartFact>,
     evidence: Option<&str>,
-) -> Result<Verified, ProviderError> {
+    retry: Option<(u64, [u8; 32])>,
+) -> Result<(Verified, Option<[u8; 32]>), ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
     })?;
     let run_dir = host.run_dir(&step.run_id);
-    let record = run_dir.read().map_err(|refusal| refused(step, refusal))?;
+    let (seen, record) = run_dir.read_verified();
+    // A retry of a refusal read the binding: one that is not the binding that refusal's facts were
+    // verified against voids its number, before anything below can return early.
+    if let Some((number, _)) = retry {
+        stop::hold::check_verified(&step.run_id, number, &seen);
+    }
+    let verified = match seen {
+        store::Seen::Bytes(digest) => Some(digest),
+        store::Seen::Absent | store::Seen::Unreadable => None,
+    };
+    let record = record.map_err(|refusal| refused(step, refusal))?;
+    if matches!(replaces, Replaces::FinishedRun) {
+        // The run's session ended with it: the continuation is staged only over no record.
+        return match record {
+            None => Ok(((None, None, None, false, None), verified)),
+            Some(_) => Err(refused(
+                step,
+                store::stale_record(
+                    &step.run_id,
+                    "the finished run holds a session record, which a continuation does not replace",
+                ),
+            )),
+        };
+    }
     let Some(binding) = record else {
         let has_history = before
             .iter()
@@ -3436,14 +3834,15 @@ fn verify_record(
         if has_history || matches!(replaces, Replaces::ChangedCatalog) {
             return Err(refused(step, store::missing_record(&step.run_id)));
         }
-        return Ok((None, None, None, false, None));
+        return Ok(((None, None, None, false, None), verified));
     };
     let seal = match replaces {
         Replaces::SealedWait(calls) => Some(calls),
         Replaces::Resumable
         | Replaces::UnreadableCopy
         | Replaces::CompletedBatch(_)
-        | Replaces::ChangedCatalog => None,
+        | Replaces::ChangedCatalog
+        | Replaces::FinishedRun => None,
     };
     let judged = judge_with_seal(
         step,
@@ -3463,19 +3862,8 @@ fn verify_record(
             &[]
         }
         (Replaces::UnreadableCopy, Err(refusal)) => {
-            let proven =
-                proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-            let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
             finding = Some(
-                refusal
-                    .restart_finding(known)
-                    .or_else(|| {
-                        if proven {
-                            None
-                        } else {
-                            refusal.catalog_finding(known)
-                        }
-                    })
+                restart_copy_finding(&refusal, &binding, before, restart, catalog_digest, true)
                     .ok_or_else(|| refused(step, refusal))?,
             );
             &[]
@@ -3537,6 +3925,12 @@ fn verify_record(
                 step.run_id
             )));
         }
+        (Replaces::FinishedRun, _) => {
+            return Err(unavailable(format!(
+                "{} holds a session record, which the continuation of a finished run does not replace",
+                step.run_id
+            )));
+        }
     };
     let shapes: Vec<String> = before.iter().map(|m| convert::shape(m)).collect();
     convert::plan(
@@ -3547,19 +3941,24 @@ fn verify_record(
     .map_err(|error| refused(step, store::stale_record(&step.run_id, &error.to_string())))?;
     let sent_build = sent_build_of(restart, evidence, &binding);
     Ok((
-        Some(binding.session_id),
-        Some(binding.catalog_digest),
-        finding,
-        sealed_catalog,
-        sent_build,
+        (
+            Some(binding.session_id),
+            Some(binding.catalog_digest),
+            finding,
+            sealed_catalog,
+            sent_build,
+        ),
+        verified,
     ))
 }
 
 /// What a restarted run's saved record is, for the host to decide before anything is staged:
-/// `Some` only for the findings a restart's summary replaces (the copy is truly missing, another
-/// SDK, Claude Code or Node wrote it, or, when the host names the calls of the tool batch it
-/// stopped after (`completed`), that batch never reached the session). Every other judgement,
+/// `Some` only for the findings a restart's summary replaces (the copy is truly missing or cannot
+/// be trusted, another SDK, Claude Code or Node wrote it, or, when the host names the calls of the
+/// tool batch it stopped after (`completed`), that batch never reached the session; `copy_entry`
+/// is whether the boundary is a lone planned or cold restart). Every other judgement,
 /// resumable or refused, is `None` and is delivered by the request itself as before.
+#[allow(clippy::too_many_arguments)]
 fn restart_finding(
     step: &Step,
     before: &[&crate::Message],
@@ -3568,6 +3967,7 @@ fn restart_finding(
     restart: Option<&crate::sdk_boundary::RestartFact>,
     completed: Option<&[String]>,
     unactivated: bool,
+    copy_entry: bool,
 ) -> Result<Option<crate::sdk_boundary::Finding>, ProviderError> {
     let host = hub::host_services().ok_or_else(|| {
         unavailable("the core has not installed its process ledger and session directory")
@@ -3592,23 +3992,72 @@ fn restart_finding(
         None,
         None,
     )?;
-    let proven = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some();
-    let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+    let known = proven_catalogs(restart, &binding.catalog_digest, catalog_digest).is_some()
+        || convert::is_catalog_digest(&binding.catalog_digest);
     Ok(judged.err().and_then(|refusal| {
         if unactivated {
             return refusal.catalog_finding(known);
         }
         match completed {
             Some(calls) => refusal.completed_batch_finding(&binding.pending, calls, known),
-            None => refusal.restart_finding(known).or_else(|| {
-                if proven {
-                    None
-                } else {
-                    refusal.catalog_finding(known)
-                }
-            }),
+            None => restart_copy_finding(
+                &refusal,
+                &binding,
+                before,
+                restart,
+                catalog_digest,
+                copy_entry,
+            ),
         }
     }))
+}
+
+/// The finding a restart's summary replaces a refused record for, the one rule the restart's
+/// query ([`restart_finding`]) and the stage ([`verify_record`]) both apply: the copy is truly
+/// absent, another SDK, Claude Code or Node wrote it, or only the tool catalog differs (each as
+/// before), or, when `copy_entry` says this is a restart's own summary (a lone planned or cold
+/// restart for the query, the restart's copy for the stage), only the transcript copy cannot be
+/// trusted. That last finding also needs a record with nothing unfinished, a confirmed position
+/// of the form a copy is written from, and exactly one unsent user input after it.
+fn restart_copy_finding(
+    refusal: &store::Refusal,
+    binding: &store::Binding,
+    before: &[&crate::Message],
+    restart: Option<&crate::sdk_boundary::RestartFact>,
+    current_catalog: &str,
+    copy_entry: bool,
+) -> Option<crate::sdk_boundary::Finding> {
+    let proven = proven_catalogs(restart, &binding.catalog_digest, current_catalog).is_some();
+    let known = proven || convert::is_catalog_digest(&binding.catalog_digest);
+    refusal
+        .restart_finding(known)
+        .or_else(|| {
+            if proven {
+                None
+            } else {
+                refusal.catalog_finding(known)
+            }
+        })
+        .or_else(|| {
+            (copy_entry
+                && binding.holds_nothing_unfinished()
+                && binding.sdk_position_well_formed()
+                && one_unsent_input(before, binding.host.messages))
+            .then(|| refusal.copy_finding(convert::is_catalog_digest(&binding.catalog_digest)))
+            .flatten()
+        })
+}
+
+/// Whether the host history holds exactly one message after the `held` ones the record confirmed,
+/// and it is user input the conversion carries: a summary of one unsent input loses nothing,
+/// because the one input is the one the summary keeps. `held` is read from disk, so it is never
+/// added to or used as a bare index.
+fn one_unsent_input(before: &[&crate::Message], held: usize) -> bool {
+    if !matches!(before.get(held..), Some([message]) if message.role == Role::User) {
+        return false;
+    }
+    let shapes: Vec<String> = before[..held].iter().map(|m| convert::shape(m)).collect();
+    convert::plan(before, &shapes, &[]).is_ok()
 }
 
 /// The restart's consumed evidence, when it proves why the tool catalog differs: the record's
@@ -3684,12 +4133,15 @@ fn judge_with_seal(
         seal,
         restored,
         boundary_member(step).is_some(),
+        None,
         || store::read_transcript(&home.config_dir(), &binding.session_id),
     )
 }
 
-/// [`judge_with_seal`] with the member switch and the transcript the judgement reads given by
-/// the caller.
+/// [`judge_with_seal`] with the member switch, the owner the record is judged under and the
+/// transcript the judgement reads given by the caller. `owner` is the profile and account a
+/// request for another profile is judged as (see [`judged_owner`]); `None` judges the request's
+/// own, as every ordinary resume does.
 #[allow(clippy::too_many_arguments)]
 fn judge_with(
     step: &Step,
@@ -3700,6 +4152,7 @@ fn judge_with(
     seal: Option<&[String]>,
     restored: Option<&crate::sdk_boundary::RestartFact>,
     member_switch: bool,
+    owner: Option<(&str, &str)>,
     transcript: impl FnOnce() -> store::Transcript,
 ) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
@@ -3708,8 +4161,8 @@ fn judge_with(
     let alive = |pid: u32| super::alive::process_exists(pid);
     let now = store::Current {
         run_id: &step.run_id,
-        profile: &step.settings.profile,
-        account: &step.settings.account_id,
+        profile: owner.map_or(step.settings.profile.as_str(), |(profile, _)| profile),
+        account: owner.map_or(step.settings.account_id.as_str(), |(_, account)| account),
         versions: &versions,
         model: &step.model,
         system_digest,
@@ -3920,6 +4373,16 @@ async fn launch_session(
         bridge_error(error)
     })?;
     hub::end_launch(&step.run_id);
+    // What the session of this launch says about the effort asked for: judged once per launch,
+    // and applied below once the launch is complete and its tree is recorded.
+    let judged = efforts::judge(
+        &step.model,
+        step.generation.effort.as_deref(),
+        &bridge.ready().efforts,
+        limits::REPORTED_NOT_CARRIED,
+    );
+    // A session was started for the run: a refusal of an unconfirmed stop it held is over.
+    stop::hold::launched(&step.run_id);
     discard.started();
     // The one snapshot the run's records are written from: taken right now, before anything has
     // looked at the tree again.
@@ -3954,11 +4417,22 @@ async fn launch_session(
     stop::finish(ticket, pin.as_ref());
     #[cfg(feature = "live-test-endpoints")]
     stop::wait_after_final_write_for_tests().await;
-    Ok(Box::new(match launch {
+    let session = Box::new(match launch {
         Launch::Candidate(..) => session.staged_for(own_dir),
         Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
         _ => session,
-    }))
+    });
+    // The last thing a launch does, after the run's launch record and tree are final and before
+    // anything takes ownership or writes to the session (the binding, a transition, a takeover):
+    // a refusal ends the session like any launch that failed after its start (it is retired on
+    // its drop, nothing was written to it, and a candidate's directory is discarded).
+    match judged {
+        Ok(()) => Ok(session),
+        Err(refused) => {
+            drop(session);
+            Err(refused.into())
+        }
+    }
 }
 
 /// Removes what earlier stages of the run left in its `stage/`, except the directory `keep`: the
@@ -4647,15 +5121,27 @@ async fn pump(
                 if is_error {
                     // A 429 is the API's refusal of the request itself: with nothing of an
                     // answer seen, the model did no work and the request can be made again.
-                    // Any other failure leaves the outcome unknown.
+                    // Any other failure leaves the outcome unknown (an ordinary request the API
+                    // itself refused with a 400 to 403 before any output is not one), and the
+                    // CLI's own text is kept only where the request is known not to have been
+                    // processed.
+                    let ordinary = foreign.facts.origin != Origin::Boundary
+                        && foreign.facts.input != InputKind::Release;
                     return Err(StepFailure {
                         error: convert::turn_error(
                             api_error_status,
-                            error_text.as_deref(),
+                            unknown_outcome::shown_error_text(
+                                ordinary,
+                                api_error_status,
+                                output_seen,
+                                error_text.as_deref(),
+                            ),
                             window,
                             SystemTime::now(),
                         ),
                         rejection: turn_rejection(api_error_status, output_seen),
+                        api_refused: unknown_outcome::api_refused(api_error_status, output_seen),
+                        unknown: None,
                         keep: None,
                     });
                 }
@@ -4721,6 +5207,8 @@ async fn pump(
                 return Err(StepFailure {
                     error: unavailable(format!("the bridge refused the turn: {reason}")),
                     rejection: bridge_rejection(output_seen),
+                    api_refused: false,
+                    unknown: None,
                     keep: None,
                 });
             }
@@ -4893,6 +5381,88 @@ mod tests {
                 "a record without a turn in flight is judged as it is"
             );
         }
+    }
+
+    fn refused_record(profile: &str, account: &str) -> store::Binding {
+        serde_json::from_value(json!({
+            "format": store::BINDING_FORMAT,
+            "run_id": "run-1",
+            "profile": profile,
+            "account": account,
+            "session_id": "s",
+            "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+            "model": "claude-test",
+            "system_digest": "sys",
+            "catalog_digest": "cat",
+            "max_output_tokens": null,
+            "effort": null,
+            "host": {"messages": 2, "fingerprint": "f"},
+            "sdk": null,
+            "pending": [],
+            "turns": 1,
+            "holder": 0,
+        }))
+        .unwrap()
+    }
+
+    fn noted(profile: &str, account: &str) -> hub::Refused {
+        hub::Refused {
+            session_id: "s".into(),
+            profile: profile.into(),
+            account: account.into(),
+            base: Default::default(),
+            received: Vec::new(),
+            open_batch: Vec::new(),
+        }
+    }
+
+    // Given: the identity this process noted a refused session under
+    // When: a record is compared with it
+    // Then: only the record of that session, profile and account is the refused session's
+    #[test]
+    fn a_refused_record_is_the_refused_sessions_own_under_its_identity() {
+        let noted = noted("sdk", "acct");
+        assert!(is_refused_record(&refused_record("sdk", "acct"), &noted));
+        assert!(!is_refused_record(&refused_record("other", "acct"), &noted));
+        assert!(!is_refused_record(&refused_record("sdk", "other"), &noted));
+        let mut other_session = refused_record("sdk", "acct");
+        other_session.session_id = "t".into();
+        assert!(!is_refused_record(&other_session, &noted));
+    }
+
+    // Given: the record of a refused session of profile `sdk`
+    // When: the request is for the same settings, other settings, another profile, or another
+    //       account only
+    // Then: another profile or other settings are a member switch; the same settings are not, and
+    //       another account alone is not (the resume judgement refuses it)
+    #[test]
+    fn only_another_profile_or_member_settings_make_a_member_switch_after_a_refusal() {
+        let record = refused_record("sdk", "acct");
+        let same = step(None);
+        assert!(!is_refused_member(&record, &same, "sys"));
+        assert!(is_refused_member(&record, &same, "other-sys"));
+        let mut model = step(None);
+        model.model = "claude-other".into();
+        assert!(is_refused_member(&record, &model, "sys"));
+        let mut limit = step(None);
+        limit.generation.max_output_tokens = Some(1);
+        assert!(is_refused_member(&record, &limit, "sys"));
+        let mut other_profile = step(None);
+        other_profile.settings.profile = "other".into();
+        assert!(is_refused_member(&record, &other_profile, "sys"));
+        let mut other_account = step(None);
+        other_account.settings.account_id = "other".into();
+        assert!(!is_refused_member(&record, &other_account, "sys"));
+    }
+
+    // Given: the identity of a refused session
+    // When: the request is for the same profile or for another
+    // Then: the record is judged under the request's own identity for the same profile (an
+    //       account that changed stops it), and under the refused session's own for another
+    #[test]
+    fn a_refused_record_is_judged_under_its_own_identity_only_for_another_profile() {
+        assert_eq!(judged_owner("sdk", "sdk", "acct"), None);
+        assert_eq!(judged_owner("other", "sdk", "acct"), Some(("sdk", "acct")));
     }
 
     // Given: a held rejected batch of two calls and the request that releases it
@@ -5460,23 +6030,33 @@ mod tests {
                 "{error}"
             );
         }
-        // A model whose thinking is budgeted ignores the SDK's effort: not offered.
-        assert!(
-            refused("claude-haiku-4-5", json!({"reasoning_effort": "low"}))
-                .contains("carries: none for this model")
-        );
-        // `none` has no SDK option; `xhigh` is not offered for this model; an unknown model has no efforts.
+        // `none` has no SDK option and an unknown level is not one: the refusal is of the syntax
+        // alone and names the levels the option takes.
         for (model, effort) in [
             ("claude-sonnet-4-6", "none"),
-            ("claude-sonnet-4-6", "xhigh"),
             ("claude-sonnet-4-6", "turbo"),
-            ("claude-test", "high"),
+            ("claude-sonnet-5-6", "none"),
         ] {
             let error = refused(model, json!({"reasoning_effort": effort}));
             assert!(
-                error.contains("reasoning effort") && error.contains(effort),
+                error.contains("reasoning effort")
+                    && error.contains(effort)
+                    && error.contains("accepts only low|medium|high|xhigh|max")
+                    && error.contains("This attempt sent nothing"),
                 "{error}"
             );
+        }
+        // Whether a model takes a level is not judged here but against the report of the session
+        // launched for the request: any level of the option is carried on to the launch.
+        for (model, effort) in [
+            ("claude-haiku-4-5", "low"),
+            ("claude-sonnet-4-6", "xhigh"),
+            ("claude-test", "high"),
+            ("claude-mythos-preview", "xhigh"),
+            ("sonnet", "medium"),
+        ] {
+            let carried = generation(model, json!({"reasoning_effort": effort})).unwrap();
+            assert_eq!(carried.effort.as_deref(), Some(effort), "{model}");
         }
     }
 
@@ -5502,8 +6082,8 @@ mod tests {
             ("claude-sonnet-4-6", json!({"temperature": 0.2})),
             ("claude-sonnet-4-6", json!({"max_tokens": 0})),
             ("claude-sonnet-4-6", json!({"max_tokens": 128_001})),
-            ("claude-sonnet-4-6", json!({"reasoning_effort": "xhigh"})),
-            ("claude-haiku-4-5", json!({"reasoning_effort": "low"})),
+            ("claude-sonnet-4-6", json!({"reasoning_effort": "none"})),
+            ("claude-haiku-4-5", json!({"reasoning_effort": "turbo"})),
         ] {
             let (asked, send) = ask(model, extra.clone());
             let ProviderError::Request(sent) = send.unwrap_err() else {
@@ -5517,6 +6097,7 @@ mod tests {
                 "claude-sonnet-4-6",
                 json!({"reasoning_effort": "max", "max_tokens": 4096}),
             ),
+            ("claude-haiku-4-5", json!({"reasoning_effort": "low"})),
         ] {
             let (asked, send) = ask(model, extra.clone());
             assert!(send.is_ok() && asked.is_none(), "{model} {extra}");
@@ -5865,6 +6446,366 @@ mod tests {
         ));
     }
 
+    fn user_text(text: &str) -> crate::Message {
+        crate::Message {
+            role: crate::Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn assistant_text(text: &str) -> crate::Message {
+        crate::Message {
+            role: crate::Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    /// A record of one settled turn (two host messages) whose confirmed position and catalog have
+    /// the form a real one is saved with; `edit` changes the JSON before it is read.
+    fn copy_record(edit: impl FnOnce(&mut serde_json::Value)) -> store::Binding {
+        let digest = |part: &str| convert::digest(&[part]);
+        let mut value = json!({
+            "format": store::BINDING_FORMAT,
+            "run_id": "run-1",
+            "profile": "sdk",
+            "account": "acct",
+            "session_id": "s",
+            "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+            "model": "m",
+            "system_digest": "sys",
+            "catalog_digest": digest("catalog"),
+            "max_output_tokens": null,
+            "effort": null,
+            "host": {"messages": 2, "fingerprint": "f"},
+            "sdk": {
+                "assistant_messages": 1,
+                "last_assistant_id": "msg_1",
+                "fingerprint": digest("fingerprint"),
+                "entries": 2,
+                "last_blocks": 1,
+                "opaque": digest("opaque"),
+            },
+            "pending": [],
+            "turns": 1,
+            "holder": 0,
+        });
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn refusal_of(cause: store::Cause) -> store::Refusal {
+        store::Refusal {
+            reason: "reason".into(),
+            recovery: "recovery",
+            cause,
+        }
+    }
+
+    // Given: the refusals of a copy that cannot be trusted, alone and beside a differing tool
+    // catalog (proven by the restart, identifiable, or not identifiable), the other findings a
+    // restart replaces a record for, and a history with the unsent input of the request
+    // When: the restart's query and the stage ask for the finding through the one rule
+    // Then: the four copy findings come out with the strings they record, only for a restart's own
+    // summary and a record that holds nothing unfinished and a position of the form a copy is
+    // written from; the findings of before are unchanged
+    #[test]
+    fn the_query_and_the_stage_name_one_finding_for_an_untrusted_copy() {
+        use crate::sdk_boundary::{CopyFault, Finding, VersionField};
+        let history = [user_text("hi"), assistant_text("hello"), user_text("next")];
+        let before: Vec<&crate::Message> = history.iter().collect();
+        let record = copy_record(|_| {});
+        let current = convert::digest(&["current"]);
+        let proven = RestartFact {
+            old_build: Some("old".into()),
+            new_build: Some("new".into()),
+            old_catalog: Some("fp-old".into()),
+            new_catalog: Some("fp-new".into()),
+            old_effective: Some(record.catalog_digest.clone()),
+            new_effective: Some(current.clone()),
+        };
+        let find = |cause: store::Cause,
+                    binding: &store::Binding,
+                    before: &[&crate::Message],
+                    restart: Option<&RestartFact>,
+                    catalog: &str,
+                    entry: bool| {
+            restart_copy_finding(&refusal_of(cause), binding, before, restart, catalog, entry)
+        };
+        let faults = [
+            (
+                store::Cause::CopyUnreadable,
+                CopyFault::Unreadable,
+                "copy_unreadable",
+            ),
+            (
+                store::Cause::TailMissing,
+                CopyFault::TailMissing,
+                "copy_tail_missing",
+            ),
+            (
+                store::Cause::ContentAltered,
+                CopyFault::ContentAltered,
+                "copy_content_altered",
+            ),
+            (
+                store::Cause::OpaqueMismatch,
+                CopyFault::OpaqueMismatch,
+                "copy_opaque_mismatch",
+            ),
+        ];
+        for (cause, fault, recorded) in faults {
+            let expected = Some(Finding::CopyDiverged(fault));
+            assert_eq!(describe_finding(&Finding::CopyDiverged(fault)), recorded);
+            // The same catalog, as the stage and the query both see it.
+            assert_eq!(
+                find(
+                    cause.clone(),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    true
+                ),
+                expected
+            );
+            assert_eq!(
+                find(
+                    cause.clone(),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    false
+                ),
+                None,
+                "not a restart's own summary"
+            );
+            let beside = |catalog_cause: store::Cause| {
+                store::Cause::Composite(vec![catalog_cause, cause.clone()])
+            };
+            // A differing catalog the restart proves, one the record identifies, and one it does
+            // not (the stored digest cannot be told from any catalog).
+            let composite = beside(store::Cause::CatalogChanged);
+            assert_eq!(
+                find(
+                    composite.clone(),
+                    &record,
+                    &before,
+                    Some(&proven),
+                    &current,
+                    true
+                ),
+                expected,
+                "proven"
+            );
+            assert_eq!(
+                find(composite.clone(), &record, &before, None, &current, true),
+                expected,
+                "identifiable"
+            );
+            let unidentifiable = copy_record(|v| v["catalog_digest"] = json!("not-a-digest"));
+            assert_eq!(
+                find(
+                    composite.clone(),
+                    &unidentifiable,
+                    &before,
+                    None,
+                    &current,
+                    true
+                ),
+                None
+            );
+            // A proof does not make a malformed saved digest well formed.
+            let proof_of_malformed = RestartFact {
+                old_build: Some("old".into()),
+                new_build: Some("new".into()),
+                old_catalog: Some("fp-old".into()),
+                new_catalog: Some("fp-new".into()),
+                old_effective: Some("not-a-digest".into()),
+                new_effective: Some(current.clone()),
+            };
+            assert_eq!(
+                find(
+                    composite,
+                    &unidentifiable,
+                    &before,
+                    Some(&proof_of_malformed),
+                    &current,
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                find(
+                    store::Cause::Composite(vec![store::Cause::AccountChanged, cause.clone()]),
+                    &record,
+                    &before,
+                    None,
+                    &record.catalog_digest,
+                    true
+                ),
+                None
+            );
+        }
+        // The findings of before are the same through the one rule.
+        let candidate = |reason: store::Reason, catalog_changed| {
+            store::Cause::Candidate(store::Candidate {
+                reason,
+                catalog_changed,
+            })
+        };
+        let same = &record.catalog_digest;
+        for entry in [false, true] {
+            assert_eq!(
+                find(
+                    candidate(store::Reason::CopyMissing, false),
+                    &record,
+                    &before,
+                    None,
+                    same,
+                    entry
+                ),
+                Some(Finding::CopyMissing)
+            );
+            let fields = vec![VersionField::Sdk];
+            assert_eq!(
+                find(
+                    candidate(store::Reason::VersionDifference(fields.clone()), false),
+                    &record,
+                    &before,
+                    None,
+                    same,
+                    entry
+                ),
+                Some(Finding::VersionDifference(fields))
+            );
+            assert_eq!(
+                find(
+                    store::Cause::CatalogChanged,
+                    &record,
+                    &before,
+                    None,
+                    &current,
+                    entry
+                ),
+                Some(Finding::CatalogChanged)
+            );
+            assert_eq!(
+                find(
+                    store::Cause::CatalogChanged,
+                    &record,
+                    &before,
+                    Some(&proven),
+                    &current,
+                    entry
+                ),
+                None,
+                "a proven change resumes the same session"
+            );
+            // A copy that is longer than the confirmed position, and another writer's version
+            // beside any copy difference, stay refusals.
+            for cause in [
+                store::Cause::TailAppended,
+                store::Cause::Composite(vec![
+                    candidate(store::Reason::VersionDifference(Vec::new()), false),
+                    store::Cause::ContentAltered,
+                ]),
+            ] {
+                assert_eq!(find(cause, &record, &before, None, same, entry), None);
+            }
+        }
+        for (what, edit) in [
+            (
+                "fingerprint",
+                json!({"sdk": {"fingerprint": "not-a-digest"}}),
+            ),
+            ("opaque", json!({"sdk": {"opaque": "not-a-digest"}})),
+            ("last id", json!({"sdk": {"last_assistant_id": ""}})),
+            (
+                "assistant messages",
+                json!({"sdk": {"assistant_messages": 0}}),
+            ),
+            ("entries", json!({"sdk": {"entries": 0}})),
+            ("no position", json!({"sdk": null})),
+            ("in flight", json!({"in_flight": {"turn": 1}})),
+            ("unanswered call", json!({"pending": ["toolu_1"]})),
+        ] {
+            let broken = copy_record(|v| {
+                for (key, patch) in edit.as_object().unwrap() {
+                    match patch.as_object() {
+                        Some(fields) if !v[key].is_null() => {
+                            for (field, value) in fields {
+                                v[key][field] = value.clone();
+                            }
+                        }
+                        _ => v[key] = patch.clone(),
+                    }
+                }
+            });
+            assert_eq!(
+                find(
+                    store::Cause::ContentAltered,
+                    &broken,
+                    &before,
+                    None,
+                    &broken.catalog_digest,
+                    true
+                ),
+                None,
+                "{what}"
+            );
+        }
+    }
+
+    // Given: a history of the two messages the record holds and the unsent input after them in
+    // each form (none, one of text, one of text and an image, two, one that is not user input,
+    // one the conversion refuses), and positions of the record that no history has
+    // When: the unsent input is asked for
+    // Then: exactly one user message the conversion carries is accepted; any other count, role or
+    // a position past the history (up to the largest) is refused without a panic
+    #[test]
+    fn exactly_one_unsent_user_input_after_the_confirmed_position_is_what_a_copy_summary_carries() {
+        let held = [user_text("hi"), assistant_text("hello")];
+        let with =
+            |after: Vec<crate::Message>| held.iter().cloned().chain(after).collect::<Vec<_>>();
+        let image = crate::Message {
+            role: crate::Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "look".into(),
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".into(),
+                },
+            ],
+        };
+        let result_only = crate::Message {
+            role: crate::Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "toolu_unknown".into(),
+                content: vec![crate::ToolResultContent::Text { text: "x".into() }],
+                is_error: false,
+            }],
+        };
+        let ask = |history: Vec<crate::Message>, held: usize| {
+            let before: Vec<&crate::Message> = history.iter().collect();
+            one_unsent_input(&before, held)
+        };
+        assert!(ask(with(vec![user_text("next")]), 2));
+        assert!(ask(with(vec![image]), 2));
+        assert!(!ask(with(Vec::new()), 2), "no unsent input");
+        assert!(!ask(with(vec![user_text("a"), user_text("b")]), 2));
+        assert!(
+            !ask(with(vec![assistant_text("again")]), 2),
+            "not user input"
+        );
+        assert!(!ask(with(vec![result_only]), 2), "no call to answer");
+        for held in [4, 100, usize::MAX - 1, usize::MAX] {
+            assert!(!ask(with(vec![user_text("next")]), held), "{held}");
+        }
+    }
+
     #[tokio::test]
     async fn a_declared_request_is_refused_before_a_session_is_touched() {
         let mut declared = request("agent", json!([{"type": "text", "text": "hi"}]));
@@ -6152,6 +7093,9 @@ mod tests {
     #[test]
     fn the_provider_message_keeps_reason_and_a_name_within_its_budget() {
         let key = intent::IntentKey::of(&"c".repeat(40), &[], &[]);
+        let boundary = Unknown::FirstRequest {
+            checkpoint: key.checkpoint.clone(),
+        };
         let all = [
             HoldBlock::UnverifiedBuild,
             HoldBlock::CatalogChange,
@@ -6189,12 +7133,16 @@ mod tests {
                     assert!(tail.contains(" more)"), "{message}");
                 }
                 // Through the first request of a boundary: the unknown-outcome wrapper.
-                let wrapped = first_request_error(Some(&key), error).to_string();
+                let wrapped = unknown_outcome::convert(error, &boundary).to_string();
                 assert!(wrapped.chars().count() <= 366, "{wrapped}");
+                assert!(
+                    wrapped.contains("[sdk_outcome_unknown: first_request]"),
+                    "{wrapped}"
+                );
                 let whole = composed(
                     50,
                     51,
-                    &first_request_error(Some(&key), outside_catalog_error(&[block], &calls)),
+                    &unknown_outcome::convert(outside_catalog_error(&[block], &calls), &boundary),
                 );
                 assert!(
                     whole.chars().count() <= 500,
@@ -6204,6 +7152,26 @@ mod tests {
                 assert!(
                     whole.contains(block.code()) && whole.contains(&first),
                     "{whole}"
+                );
+                // An ordinary request of unknown outcome keeps the same reason and name.
+                let results = composed(
+                    116,
+                    116,
+                    &unknown_outcome::convert(
+                        outside_catalog_error(&[block], &calls),
+                        &Unknown::Results,
+                    ),
+                );
+                assert!(
+                    results.chars().count() <= 500,
+                    "{} {results}",
+                    results.chars().count()
+                );
+                assert!(
+                    results.contains(block.code())
+                        && results.contains(&first)
+                        && results.contains("[sdk_outcome_unknown: results]"),
+                    "{results}"
                 );
                 let plain = composed(116, 116, &outside_catalog_error(&[block], &calls));
                 assert!(
@@ -6217,5 +7185,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn io_failure() -> BridgeError {
+        BridgeError::Protocol(protocol::ProtocolError::Io(std::io::Error::other("pipe")))
+    }
+
+    // Given: the failures of the write of an ordinary request's input
+    // When: they are classified
+    // Then: only a failure of the pipe is of unknown outcome; a refusal before anything was
+    // written stays as it is; the first request of a boundary is unknown whatever failed
+    #[test]
+    fn only_a_write_io_failure_leaves_an_ordinary_write_unknown() {
+        for (kind, unknown) in [
+            (InputKind::Turn, Unknown::Turn),
+            (InputKind::Results, Unknown::Results),
+        ] {
+            let failure = write_failure(None, kind, io_failure());
+            assert_eq!(failure.unknown, Some(unknown));
+            assert!(failure.rejection.is_none() && !failure.api_refused);
+            let refusals = || {
+                [
+                    BridgeError::Protocol(protocol::ProtocolError::StreamTooLarge {
+                        bytes: 1,
+                        blocks: 1,
+                    }),
+                    BridgeError::Protocol(protocol::ProtocolError::InvalidStream("x".to_owned())),
+                    BridgeError::Auth(
+                        crate::provider::claude_agent_sdk::AuthRefusal::CredentialGenerationChanged,
+                    ),
+                    BridgeError::Retired,
+                ]
+            };
+            for (refused, as_today) in refusals().into_iter().zip(refusals()) {
+                let failure = write_failure(None, kind, refused);
+                assert_eq!(failure.unknown, None);
+                assert_eq!(failure.error, bridge_error(as_today));
+            }
+        }
+        let key = intent::IntentKey::of("ckpt", &[], &[]);
+        for refused in [BridgeError::Retired, io_failure()] {
+            let failure = write_failure(Some(&key), InputKind::Turn, refused);
+            assert_eq!(
+                failure.unknown,
+                Some(Unknown::FirstRequest {
+                    checkpoint: "ckpt".to_owned()
+                })
+            );
+        }
+    }
+
+    // Given: failed steps with and without a confirmed refusal
+    // When: the failure of a written request is marked
+    // Then: a confirmed refusal (a rejection, the API's own refusal) is never marked, anything
+    // else is, and the first request of a boundary keeps its checkpoint
+    #[test]
+    fn confirmed_refusals_are_never_marked_unknown() {
+        let failure = |rejection, api_refused, unknown| StepFailure {
+            error: unavailable("x"),
+            rejection,
+            api_refused,
+            unknown,
+            keep: None,
+        };
+        for refused in [
+            failure(Some(Rejection::RateLimited), false, None),
+            failure(Some(Rejection::BeforeSend), false, None),
+            failure(None, true, None),
+        ] {
+            assert_eq!(mark_unknown(refused, InputKind::Turn).unknown, None);
+        }
+        assert_eq!(
+            mark_unknown(failure(None, false, None), InputKind::Results).unknown,
+            Some(Unknown::Results)
+        );
+        let boundary = Unknown::FirstRequest {
+            checkpoint: "ckpt".to_owned(),
+        };
+        assert_eq!(
+            mark_unknown(
+                failure(None, false, Some(boundary.clone())),
+                InputKind::Turn
+            )
+            .unknown,
+            Some(boundary)
+        );
     }
 }

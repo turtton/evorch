@@ -115,6 +115,38 @@ pub enum BoundaryFact {
     Compaction { checkpoint: String },
     /// The run moved to this role-chain member (an opaque routing identity).
     Member { to: String },
+    /// A run that had finished and whose SDK session ended with it is continued in place by a
+    /// message of its user. Declared beside the compaction that carries the host summary, and
+    /// nothing else: it is not a restart and says nothing about one.
+    Finished(FinishedFact),
+}
+
+/// How a finished run ended, and whether the host can prove its last request was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishedFact {
+    pub phase: FinishedPhase,
+    /// The host cannot prove that the run's last SDK request was settled: the summary and the
+    /// boundary record mark the new session's input as a possible duplicate.
+    pub last_request_unknown: bool,
+}
+
+/// The terminal phase a continued run was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishedPhase {
+    Done,
+    Error,
+    Stopped,
+}
+
+impl FinishedPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 /// The safe point a run stopped at with a completed tool batch the SDK never received. The set is
@@ -148,6 +180,7 @@ pub enum BoundaryFactKind {
     CompletedBatch,
     Compaction,
     Member,
+    Finished,
 }
 
 impl BoundaryFactKind {
@@ -162,6 +195,7 @@ impl BoundaryFactKind {
             Self::CompletedBatch => "completed_batch",
             Self::Compaction => "compaction",
             Self::Member => "member",
+            Self::Finished => "finished",
         }
     }
 }
@@ -178,6 +212,7 @@ impl BoundaryFact {
             Self::CompletedBatch { .. } => BoundaryFactKind::CompletedBatch,
             Self::Compaction { .. } => BoundaryFactKind::Compaction,
             Self::Member { .. } => BoundaryFactKind::Member,
+            Self::Finished(_) => BoundaryFactKind::Finished,
         }
     }
 }
@@ -201,6 +236,33 @@ impl VersionField {
     }
 }
 
+/// How the confirmed transcript copy cannot be trusted (and the record holds nothing unfinished),
+/// for a restart's host summary. A copy that is longer than the confirmed position is not one of
+/// these: it stays refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFault {
+    /// The copy exists but cannot be read (an I/O error or a damaged file).
+    Unreadable,
+    /// The copy ends before the confirmed position: a lost tail.
+    TailMissing,
+    /// The copy has the confirmed shape with other content.
+    ContentAltered,
+    /// The copy's opaque provider blocks (thinking) are not the confirmed ones.
+    OpaqueMismatch,
+}
+
+impl CopyFault {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::TailMissing => "tail_missing",
+            Self::ContentAltered => "content_altered",
+            Self::OpaqueMismatch => "opaque_mismatch",
+        }
+    }
+}
+
 /// What a refused resume found, in the terms of the boundary's restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
@@ -215,6 +277,10 @@ pub enum Finding {
     /// The saved session was started with another tool catalog than the request's, and nothing
     /// proves why; nothing else differs.
     CatalogChanged,
+    /// The transcript copy cannot be trusted: it is unreadable, ends before the confirmed
+    /// position, or differs from it in content or opaque blocks. The record holds no turn,
+    /// first request or call that is unfinished.
+    CopyDiverged(CopyFault),
 }
 
 /// A finding tied to the boundary (and so the restart) it was made for.
@@ -246,6 +312,9 @@ impl fmt::Display for BoundaryDiagnosis {
             }
             Finding::CatalogChanged => {
                 f.write_str("the saved session was started with another tool catalog")
+            }
+            Finding::CopyDiverged(fault) => {
+                write!(f, "the session copy cannot be trusted ({})", fault.as_str())
             }
             Finding::VersionDifference(fields) => write!(
                 f,
@@ -406,7 +475,11 @@ impl SdkBoundary {
                 // else.
                 let unactivated = BoundaryFactKind::Unactivated;
                 let compaction = BoundaryFactKind::Compaction;
+                // A finished run's continuation stands beside its compaction, nothing else.
+                let finished = BoundaryFactKind::Finished;
                 if a == b
+                    || (a == finished && b != compaction)
+                    || (b == finished && a != compaction)
                     || a == BoundaryFactKind::Restored
                     || b == BoundaryFactKind::Restored
                     || (a == unactivated && b != compaction)
@@ -1003,6 +1076,33 @@ mod tests {
             first.to_string(),
             "boundary b-1 of run-1 (cold+seal): the session copy is missing"
         );
+    }
+
+    // Given: a boundary of a planned restart, diagnosed with each way a copy cannot be trusted
+    // When: the diagnosis is shown
+    // Then: it names the fault, in the words its recorded string uses
+    #[test]
+    fn an_untrusted_copy_is_shown_with_its_fault() {
+        for (fault, shown) in [
+            (CopyFault::Unreadable, "unreadable"),
+            (CopyFault::TailMissing, "tail_missing"),
+            (CopyFault::ContentAltered, "content_altered"),
+            (CopyFault::OpaqueMismatch, "opaque_mismatch"),
+        ] {
+            let b = boundary(vec![BoundaryFact::Planned(RestartFact::default())]);
+            let claimed = b
+                .offer("run-1", "m", true)
+                .unwrap()
+                .claim("run-1", Some("m"))
+                .unwrap();
+            let diagnosis = claimed.diagnose(Finding::CopyDiverged(fault));
+            assert_eq!(
+                diagnosis.to_string(),
+                format!(
+                    "boundary b-1 of run-1 (planned): the session copy cannot be trusted ({shown})"
+                )
+            );
+        }
     }
 
     fn restored_of(old: &str, new: &str) -> RestoredFact {

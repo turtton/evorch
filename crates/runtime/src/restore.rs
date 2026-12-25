@@ -20,10 +20,13 @@ pub(crate) mod lifecycle;
 pub(crate) mod provenance;
 mod recovery;
 pub(crate) mod revision;
+mod sdk_unsent;
 pub use diagnostics::RunRestoreDiagnostics;
 pub use escalation::PendingEscalation;
 pub(crate) use escalation::persist_escalation_seed;
 pub use fork_seed::ChatForkSeed;
+pub use sdk_unsent::SdkUnsentFirst;
+pub(crate) use sdk_unsent::holds_no_answer;
 
 /// Proof that an adopted selection has not yet produced a provider input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,9 @@ pub(crate) struct RestoredState {
     pub(crate) turn_completed: bool,
     /// Only graph recovery can attest that the parent already saw this idle turn.
     pub(crate) idle_turn_observed: bool,
+    /// Set for a finished SDK root run continued in place by a message of its user: what its
+    /// loop takes to the host summary that starts the run's new SDK session.
+    pub(crate) sdk_finished: Option<crate::sdk_finished::FinishedPlan>,
     /// Boxed so the restore continuations stay small.
     pub(crate) allowed_directories: Box<crate::allowed_directories::ToldDirectories>,
     pub(crate) allowed_instructions: Box<crate::allowed_instructions::AllowedInstructions>,
@@ -72,6 +78,13 @@ pub(crate) struct RestoredState {
     pub(crate) host_inputs: Vec<String>,
     /// The saved prompt-cache observation of this same run; none for a fork or a new run.
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
+    /// The run's saved reasoning pin, exactly as saved: only the pin store reads it.
+    pub(crate) reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// This run's SDK session was never written to by anything before this restore: set only
+    /// when the continuation gate proved the run's saved record of a refused first SDK request
+    /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
+    /// a new run or a restore at start.
+    pub(crate) sdk_unsent_basis: bool,
 }
 
 /// What the saved raw history of a restored run says about offering it video reading. A run
@@ -91,6 +104,13 @@ impl RestoredState {
     ) -> crate::agent_loop::RunTask {
         task.restored = Some(self);
         task
+    }
+
+    /// The run's saved reasoning pin record, as saved (see [`RestoredState::reasoning_pin`]).
+    pub(crate) fn saved_reasoning_pin(
+        &self,
+    ) -> Option<providers::reasoning_pin::SavedReasoningPin> {
+        self.reasoning_pin.clone()
     }
 
     pub(crate) fn from_record(record: &RunContextRecord) -> Result<Self, crate::RuntimeError> {
@@ -184,6 +204,7 @@ impl RestoredState {
             trigger: None,
             turn_completed,
             idle_turn_observed: false,
+            sdk_finished: None,
             allowed_directories: Box::new(descriptor.allowed_directories),
             allowed_instructions: Box::new(descriptor.allowed_instructions),
             project_rule_injections: descriptor.project_rule_injections,
@@ -192,6 +213,8 @@ impl RestoredState {
             loaded_skills: descriptor.loaded_skills,
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
             cache_observation: descriptor.cache_observation,
+            reasoning_pin: descriptor.reasoning_pin,
+            sdk_unsent_basis: false,
         })
     }
 }
@@ -274,6 +297,24 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "providers::cache_observation::deserialize_lenient"
     )]
     pub cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
+    /// The reasoning controls the run was first sent with (Claude API-key backend), as one
+    /// opaque record. Only an absent field is `None`: a `null` or damaged record is kept and
+    /// written back as it is, never read here, and never stops the run from being restored.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "providers::reasoning_pin::deserialize_present"
+    )]
+    pub reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// The Error end of a run whose reasoning effort was refused before anything was sent to its
+    /// SDK session. An unreadable record reads as none; the field is consumed by the admission of
+    /// the continuation it allows.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sdk_unsent::deserialize_lenient"
+    )]
+    pub sdk_unsent_first: Option<SdkUnsentFirst>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -928,6 +969,17 @@ fn write_snapshot_gated(
         } else {
             providers::cache_observation::CacheObservationSnapshot::unusable()
         }),
+        reasoning_pin: state
+            .shared
+            .model
+            .reasoning_pins()
+            .and_then(|pins| pins.snapshot(&state.caller_run_id().to_string())),
+        // Only the Error end of the run's own refusal, with the history the refusal left whole.
+        sdk_unsent_first: (state.unsent_first_pending
+            && terminal_phase == "Error"
+            && end == context.messages.len())
+        .then(|| SdkUnsentFirst::of(&state.caller_run_id().to_string(), &context.messages[..end]))
+        .flatten(),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {
@@ -1048,6 +1100,11 @@ fn write_snapshot_gated(
         runtime.execution_hook(crate::runtime::HookPoint::SnapshotCommitted, &execution);
     }
     let reference = crate::checkpoint::SnapshotReference::RunContext { receipt };
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    runtime
+        .shared
+        .quiesce
+        .snapshot_committed(state.task.run_id, context.checkpoints().len());
     // A committed terminal snapshot ends the restart boundary this run inherited with its
     // restore. A checkpoint the loop recorded itself stays: the restart that asked for it
     // judges the run as before.
@@ -1080,18 +1137,20 @@ fn write_snapshot_gated(
             },
         )
         .map_err(SnapshotError::ResumeIntent)?;
-    #[cfg(target_os = "linux")]
-    providers::provider::claude_agent_sdk::acknowledge_first_response(
-        &state.task.run_id.to_string(),
-        || {
-            context
-                .visible_indexed()
-                .into_iter()
-                .filter(|(index, _)| *index < end)
-                .map(|(_, message)| message)
-                .collect()
-        },
-    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if providers::provider::claude_agent_sdk::PLATFORM_ENABLED {
+        providers::provider::claude_agent_sdk::acknowledge_first_response(
+            &state.task.run_id.to_string(),
+            || {
+                context
+                    .visible_indexed()
+                    .into_iter()
+                    .filter(|(index, _)| *index < end)
+                    .map(|(_, message)| message)
+                    .collect()
+            },
+        );
+    }
     Ok(reference)
 }
 

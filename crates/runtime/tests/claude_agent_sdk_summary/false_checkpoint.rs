@@ -62,7 +62,7 @@ fn assistant(text: &str) -> Value {
 /// The host's messages of the old session (seven; request `n` carries the first 1, 3, 5 and 7) and
 /// of the new one (three; B carries the first, N all), written out from the fixture's texts and
 /// the mock's replies alone: the goal, the second input, the call's text and path, B's text and
-/// the next input. The call's result is `contents of <path>` and the newline the CLI adds.
+/// the next input. The call's result is `contents of <path>` as the CLI hands it to the model.
 fn expected_wire(second: &str, path: &str, expected_b: &str) -> (Vec<Value>, Vec<Value>) {
     let call = json!([{"name": READ, "input": {"path": path}}]);
     let old = vec![
@@ -76,7 +76,7 @@ fn expected_wire(second: &str, path: &str, expected_b: &str) -> (Vec<Value>, Vec
         }]}),
         json!({"role": "user", "content": [{
             "type": "tool_result", "tool_use_id": CALL_ID,
-            "content": [{"type": "text", "text": format!("contents of {path}\n")}],
+            "content": [{"type": "text", "text": format!("contents of {path}")}],
         }]}),
     ];
     let new = vec![

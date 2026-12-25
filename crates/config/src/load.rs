@@ -24,6 +24,9 @@ const USER_MAIN_FILE: &str = "config.toml";
 /// The `[sandbox]` key whose value only the main user file may set.
 const AUTO_REVIEW_PROMPT_KEY: &str = "auto_review_prompt";
 
+/// The `[sandbox]` key that only the defaults and the user layers set.
+const REQUIRED_CHECKS_KEY: &str = "merge_required_checks";
+
 /// プロジェクト層の設定ディレクトリ名。
 pub const PROJECT_CONFIG_DIR: &str = ".agents/evorch";
 
@@ -493,6 +496,12 @@ impl Config {
             ));
         }
 
+        // Like the CPU limit, the required-check list is taken after the defaults and the user
+        // layers only, and put back after the project, environment and command line merged.
+        let trusted_required_checks = sandbox_table(&mut merged.value)?
+            .get(REQUIRED_CHECKS_KEY)
+            .cloned();
+
         if !standalone && let Some(dir) = &opts.project_dir {
             merge_project_layer(&mut merged.value, dir, &opts.file_overrides, source)?;
         }
@@ -515,6 +524,11 @@ impl Config {
             sandbox.insert("cpu_limit".to_owned(), limit);
         } else {
             sandbox.remove("cpu_limit");
+        }
+        if let Some(checks) = trusted_required_checks {
+            sandbox.insert(REQUIRED_CHECKS_KEY.to_owned(), checks);
+        } else {
+            sandbox.remove(REQUIRED_CHECKS_KEY);
         }
         // The review guidance comes from the main user file only, never from an included file, the
         // project, the environment or the command line.
@@ -561,6 +575,7 @@ impl Config {
         diag.check(config.self_improvement.validate())?;
         diag.check(config.storage.validate())?;
         diag.check(config.pull_requests.validate())?;
+        diag.check(config.sandbox.validate())?;
         diag.check(config.federation.validate())?;
         diag.check(config.compaction.idle.validate())?;
         diag.check(config.validate_model_tool_descriptions())?;

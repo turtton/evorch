@@ -16,6 +16,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[path = "module_fix_delegate_fixture/mod.rs"]
 mod module_fix_delegate_fixture;
+#[path = "claude_cache_e2e/restored_pins.rs"]
+mod restored_pins;
 
 struct Oracle {
     /// The `max_tokens` the run sending the next request must carry.
@@ -29,6 +31,9 @@ struct Oracle {
     searches: Vec<Value>,
     /// API-key requests must never carry subscription-only transport headers.
     api_key_header_leaks: Vec<String>,
+    /// Answer every request with text, whatever the history holds: for a real runtime, which
+    /// has no tools to run.
+    answer_only: bool,
 }
 
 impl Default for Oracle {
@@ -42,6 +47,7 @@ impl Default for Oracle {
             cached: Vec::new(),
             searches: Vec::new(),
             api_key_header_leaks: Vec::new(),
+            answer_only: false,
         }
     }
 }
@@ -85,7 +91,10 @@ impl Respond for ClaudeEndpoint {
                 "usage":{"input_tokens":31,"output_tokens":7,"server_tool_use":{"web_search_requests":1}}
             }));
         }
-        let expected_max_tokens = self.0.lock().unwrap().expected_max_tokens;
+        let (expected_max_tokens, answer_only) = {
+            let oracle = self.0.lock().unwrap();
+            (oracle.expected_max_tokens, oracle.answer_only)
+        };
         assert_eq!(body["max_tokens"], expected_max_tokens);
         // The turn of the sending run: tool calls on its first two, an answer on the third.
         let turn = model_input["messages"]
@@ -93,7 +102,8 @@ impl Respond for ClaudeEndpoint {
             .unwrap()
             .iter()
             .filter(|message| message["role"] == "assistant")
-            .count();
+            .count()
+            .max(if answer_only { 2 } else { 0 });
         let mut normalized = model_input.clone();
         // Normalize only the moving Anthropic breakpoint, not nested arguments.
         for message in normalized["messages"].as_array_mut().unwrap() {
@@ -249,7 +259,48 @@ async fn harness(effort_levels: Option<Vec<String>>, posts: u64) -> Harness {
     harness_with_limit(effort_levels, posts, Limit::Preset(128_000)).await
 }
 
+/// What the Models API says about a model that thinks adaptively and supports `efforts`.
+fn adaptive_listing(id: &str, efforts: &[&str]) -> Value {
+    listing_with(id, efforts, false)
+}
+
+/// Like [`adaptive_listing`]; `also_budgets` adds manual thinking budgets next to adaptive thinking.
+fn listing_with(id: &str, efforts: &[&str], also_budgets: bool) -> Value {
+    let mut effort = json!({"supported": true});
+    for level in efforts {
+        effort[*level] = json!({"supported": true});
+    }
+    json!({"data":[{
+        "id": id,
+        "display_name": id,
+        "capabilities": {
+            "effort": effort,
+            "thinking": {"supported": true, "types": {
+                "adaptive": {"supported": true},
+                "enabled": {"supported": also_budgets},
+                "disabled": {"supported": true}}}
+        }
+    }],"has_more":false})
+}
+
 async fn harness_with_limit(
+    effort_levels: Option<Vec<String>>,
+    posts: u64,
+    limit: Limit,
+) -> Harness {
+    harness_for(
+        "claude-sonnet-4-6",
+        adaptive_listing("claude-sonnet-4-6", &["low", "medium", "high", "max"]),
+        effort_levels,
+        posts,
+        limit,
+    )
+    .await
+}
+
+async fn harness_for(
+    model_id: &str,
+    listing: Value,
     effort_levels: Option<Vec<String>>,
     posts: u64,
     limit: Limit,
@@ -262,10 +313,8 @@ async fn harness_with_limit(
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .and(header(auth_header, &auth_value))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"data":[{"id":"claude-sonnet-4-6"}],"has_more":false})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+        .up_to_n_times(1)
         .expect(1)
         .mount(&server)
         .await;
@@ -276,6 +325,30 @@ async fn harness_with_limit(
         .expect(posts)
         .mount(&server)
         .await;
+    let (model, bus, dir, catalog) = compose_for(&server.uri(), model_id, effort_levels, limit);
+    Harness {
+        server,
+        oracle,
+        model,
+        bus,
+        _credentials: dir,
+        _catalog: catalog,
+    }
+}
+
+/// The production routed model for `model_id`, composed against the Claude endpoint at `uri`.
+fn compose_for(
+    uri: &str,
+    model_id: &str,
+    effort_levels: Option<Vec<String>>,
+    limit: Limit,
+) -> (
+    Arc<runtime::compose::RoutedModel>,
+    Arc<EventBus>,
+    tempfile::TempDir,
+    Option<tempfile::TempDir>,
+) {
+    let token = TOKEN;
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
     store.set("claude", &Secret::from(json!({"access_token":token,"refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
@@ -288,12 +361,12 @@ async fn harness_with_limit(
             management_credential: None,
             provider_type: ProviderTypeConfig::Anthropic,
             api_protocol: ApiProtocolConfig::AnthropicMessages,
-            base_url: server.uri(),
+            base_url: uri.to_owned(),
             credential: CredentialRefConfig::Env {
                 var: "CLAUDE_KEY".into(),
             },
-            models: vec![config::ModelEntryConfig::enabled("claude-sonnet-4-6")],
-            default_model: "claude-sonnet-4-6".into(),
+            models: vec![config::ModelEntryConfig::enabled(model_id)],
+            default_model: model_id.into(),
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
@@ -337,14 +410,7 @@ async fn harness_with_limit(
         Some(catalog_dir),
     )
     .unwrap();
-    Harness {
-        server,
-        oracle,
-        model,
-        bus,
-        _credentials: dir,
-        _catalog: catalog,
-    }
+    (model, bus, dir, catalog)
 }
 
 async fn exercise(effort: Option<&str>) {
@@ -1148,4 +1214,399 @@ async fn refresh_between_tool_turns() {
 #[tokio::test]
 async fn claude_api_key_catalog_refresh_keeps_admitted_runs_and_applies_to_new_runs() {
     refresh_between_tool_turns().await;
+}
+
+/// The model as a pin-bearing run's reload sees it: thinking with budgets, native effort, no
+/// adaptive thinking (the Claude Opus 4.5 shape).
+fn manual_listing(id: &str) -> Value {
+    json!({"data":[{
+        "id": id,
+        "display_name": id,
+        "capabilities": {
+            "effort": {"supported": true, "low": {"supported": true},
+                "medium": {"supported": true}, "high": {"supported": true}},
+            "thinking": {"supported": true, "types": {
+                "adaptive": {"supported": false},
+                "enabled": {"supported": true},
+                "disabled": {"supported": true}}}
+        }
+    }],"has_more":false})
+}
+
+/// A listing the next model composed against `server` is verified with.
+async fn mount_listing(server: &MockServer, listing: Value) {
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", TOKEN))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn agent_tools() -> Vec<ToolSpec> {
+    ["read", "inspect_run"]
+        .map(|name| ToolSpec {
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            name: name.into(),
+            description: "A tool".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"run_id":{"type":"string"}}}),
+        })
+        .to_vec()
+}
+
+/// One run's conversation, driven a turn at a time through whichever model is given.
+struct Chat {
+    run: &'static str,
+    model_id: &'static str,
+    messages: Vec<Message>,
+    turns: usize,
+}
+
+impl Chat {
+    fn new(run: &'static str, model_id: &'static str) -> Self {
+        Self {
+            run,
+            model_id,
+            messages: vec![
+                Message {
+                    role: MessageRole::System,
+                    content: vec![ContentBlock::Text {
+                        text: "Stable instructions. ".repeat(50),
+                    }],
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Read twice".into(),
+                    }],
+                },
+            ],
+            turns: 0,
+        }
+    }
+
+    /// Sends the next request; a refusal leaves the conversation as it was.
+    async fn turn(
+        &mut self,
+        model: &runtime::compose::RoutedModel,
+        bus: &Arc<EventBus>,
+        effort: Option<&str>,
+    ) -> Result<(), runtime::RuntimeError> {
+        let invocation = AgentInvocationContext {
+            run_id: self.run.into(),
+            model_preference: Some(ModelPreference {
+                profile: "claude".into(),
+                model: Some(self.model_id.into()),
+                reasoning_effort: effort.map(str::to_owned),
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let response = model
+            .complete_streaming(
+                &invocation,
+                Role::Worker,
+                &self.messages,
+                &agent_tools(),
+                bus,
+            )
+            .await?;
+        self.messages.push(Message {
+            role: MessageRole::Assistant,
+            content: response.message.content.clone(),
+        });
+        let call = response
+            .message
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            });
+        self.messages.push(Message {
+            role: MessageRole::User,
+            content: vec![match call {
+                Some(tool_call_id) => ContentBlock::ToolResult {
+                    tool_call_id,
+                    content: vec![ToolResultContent::Text {
+                        text: format!("result-{}\n", self.turns).repeat(2_000),
+                    }],
+                    is_error: false,
+                },
+                None => ContentBlock::Text {
+                    text: format!("continue-{}", self.turns),
+                },
+            }],
+        });
+        self.turns += 1;
+        Ok(())
+    }
+}
+
+fn adaptive_wire() -> Value {
+    json!({"type":"adaptive","display":"summarized"})
+}
+
+// Given: Claude Sonnet 5.6 and Opus 5.6, which no table of the product lists, described by the
+//        Models API as supporting `xhigh` and `max`
+// When: a run sends several turns at the highest effort each supports, then one without an effort
+// Then: the wire carries adaptive thinking and exactly that effort on every turn, the model list is
+//       fetched once, and the input-derived mock cache and the independent oracle both reuse the
+//       whole previous prompt; no effort sends no reasoning controls
+#[tokio::test]
+async fn claude_5_6_models_are_served_by_what_the_models_api_says() {
+    let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+        .map(str::to_owned)
+        .to_vec();
+    for (model_id, effort) in [("claude-sonnet-5-6", "xhigh"), ("claude-opus-5-6", "max")] {
+        let harness = harness_for(
+            model_id,
+            adaptive_listing(model_id, &["low", "medium", "high", "xhigh", "max"]),
+            Some(levels.clone()),
+            3,
+            Limit::Preset(128_000),
+        )
+        .await;
+        let mut chat = Chat::new("claude-5-6-run", model_id);
+        for _ in 0..3 {
+            chat.turn(&harness.model, &harness.bus, Some(effort))
+                .await
+                .unwrap();
+        }
+        let oracle = harness.oracle.lock().unwrap();
+        assert_eq!(oracle.requests.len(), 3, "{model_id}");
+        for body in &oracle.requests {
+            assert_eq!(body["thinking"], adaptive_wire(), "{model_id}");
+            assert_eq!(
+                body["output_config"],
+                json!({"effort": effort}),
+                "{model_id}"
+            );
+            assert!(body.get("context_management").is_none());
+        }
+        for index in 1..3 {
+            mock_openai::cache_contract::assert_append_only(
+                mock_openai::cache_contract::CacheProtocol::Anthropic,
+                &oracle.model_inputs[index - 1],
+                &oracle.model_inputs[index],
+            )
+            .unwrap();
+            assert!(oracle.cached[index] >= oracle.prompts[index - 1].len() as u64);
+        }
+    }
+
+    let model_id = "claude-sonnet-5-6";
+    let harness = harness_for(
+        model_id,
+        adaptive_listing(model_id, &["low", "medium", "high", "xhigh", "max"]),
+        None,
+        1,
+        Limit::Preset(128_000),
+    )
+    .await;
+    Chat::new("claude-5-6-plain", model_id)
+        .turn(&harness.model, &harness.bus, None)
+        .await
+        .unwrap();
+    let oracle = harness.oracle.lock().unwrap();
+    for field in ["thinking", "output_config", "context_management"] {
+        assert!(oracle.requests[0].get(field).is_none(), "{field}");
+    }
+}
+
+// Given: a run whose first request was sent on a model described as taking thinking budgets
+// When: the composition is reloaded with the model described as adaptive (the run's pin store is
+//       carried over), and a later description no longer supports the pinned effort
+// Then: the run keeps sending the budget it started with and reuses its whole prompt, a new run
+//       takes the new description, a pin the model no longer supports is refused before sending
+//       with its reason and left as it was, and another effort derives again and goes through
+#[tokio::test]
+async fn a_runs_pin_survives_a_reload_and_is_refused_not_changed() {
+    let model_id = "claude-opus-4-5";
+    let levels: Vec<String> = ["low", "medium", "high"].map(str::to_owned).to_vec();
+    let a = harness_for(
+        model_id,
+        manual_listing(model_id),
+        Some(levels.clone()),
+        4,
+        Limit::Preset(128_000),
+    )
+    .await;
+    let uri = a.server.uri();
+    let budget = json!({"type":"enabled","budget_tokens":16384});
+    let mut run = Chat::new("pinned-run", model_id);
+    run.turn(&a.model, &a.bus, Some("high")).await.unwrap();
+    assert_eq!(a.oracle.lock().unwrap().requests[0]["thinking"], budget);
+
+    // Reload: the same store, the model now described as adaptive.
+    mount_listing(
+        &a.server,
+        listing_with(model_id, &["low", "medium", "high"], true),
+    )
+    .await;
+    let (b, b_bus, _b_dir, _b_catalog) =
+        compose_for(&uri, model_id, Some(levels.clone()), Limit::Preset(128_000));
+    b.adopt_reasoning_pins(&a.model.reasoning_pins().unwrap());
+    run.turn(&b, &b_bus, Some("high")).await.unwrap();
+    Chat::new("fresh-run", model_id)
+        .turn(&b, &b_bus, Some("high"))
+        .await
+        .unwrap();
+
+    // A later description no longer supports the pinned effort.
+    mount_listing(&a.server, listing_with(model_id, &["low"], true)).await;
+    let (d, d_bus, _d_dir, _d_catalog) =
+        compose_for(&uri, model_id, Some(levels), Limit::Preset(128_000));
+    d.adopt_reasoning_pins(&a.model.reasoning_pins().unwrap());
+    let refused = run
+        .turn(&d, &d_bus, Some("high"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("effort \"high\" pinned as enabled budget 16384 is no longer supported by claude-opus-4-5"),
+        "{refused}"
+    );
+    assert!(refused.contains("To continue,"), "{refused}");
+    assert_eq!(
+        a.oracle.lock().unwrap().requests.len(),
+        3,
+        "nothing was sent"
+    );
+    run.turn(&d, &d_bus, Some("low")).await.unwrap();
+
+    let oracle = a.oracle.lock().unwrap();
+    assert_eq!(oracle.requests.len(), 4);
+    // Requests 0 and 1 are the pinned run before and after the reload.
+    for index in [0, 1] {
+        assert_eq!(oracle.requests[index]["thinking"], budget, "{index}");
+        assert_eq!(
+            oracle.requests[index]["output_config"],
+            json!({"effort": "high"})
+        );
+    }
+    assert_eq!(
+        oracle.requests[2]["thinking"],
+        adaptive_wire(),
+        "a new run takes the new description"
+    );
+    mock_openai::cache_contract::assert_append_only(
+        mock_openai::cache_contract::CacheProtocol::Anthropic,
+        &oracle.model_inputs[0],
+        &oracle.model_inputs[1],
+    )
+    .unwrap();
+    assert_eq!(oracle.requests[3]["thinking"], adaptive_wire());
+    assert_eq!(
+        oracle.requests[3]["output_config"],
+        json!({"effort": "low"})
+    );
+}
+
+// Given: a Claude API-key profile whose Models API fails (503, its body naming a secret and a URL)
+// When: a run asks for a turn, asks again, and the composition is then reloaded against a healthy API
+// Then: it is refused before anything is sent with the failure's kind and how to recover, the
+//       upstream body, the secret and the URL reach neither the error nor a diagnostic, the failure
+//       is kept (one listing request only) until the reload, and the reloaded composition serves it
+#[tokio::test]
+async fn a_failed_model_listing_is_refused_by_kind_kept_until_reload_and_then_recovered() {
+    let model_id = "claude-sonnet-4-6";
+    let levels: Vec<String> = ["low", "medium", "high"].map(str::to_owned).to_vec();
+    let server = MockServer::start().await;
+    let oracle = Arc::new(Mutex::new(Oracle::default()));
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_string(
+                "overloaded: key sk-ant-leak at https://internal.example/v1/models",
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ClaudeEndpoint(oracle.clone()))
+        .mount(&server)
+        .await;
+    let (model, bus, _dir, _catalog) = compose_for(
+        &server.uri(),
+        model_id,
+        Some(levels.clone()),
+        Limit::Preset(128_000),
+    );
+    let mut events = bus.subscribe();
+    let mut run = Chat::new("listing-run", model_id);
+    let expected = "model list could not be fetched (http error (status 503): Anthropic Models API (/v1/models) request failed); kept until the next reload: reload to verify again";
+    for _ in 0..2 {
+        let error = run
+            .turn(&model, &bus, Some("high"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        for leaked in ["sk-ant-leak", "internal.example", "overloaded"] {
+            assert!(!error.contains(leaked), "{error}");
+        }
+    }
+    let pending = events.drain_pending_snapshot();
+    let seen = format!("{pending:?}");
+    for leaked in ["sk-ant-leak", "internal.example", "overloaded"] {
+        assert!(!seen.contains(leaked), "{leaked} reached the event stream");
+    }
+    // The refusal is also a diagnostic for the run, with the failure's kind and how to recover.
+    let unavailable: Vec<_> = pending
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic) if diagnostic.code == "ProviderUnavailable" => {
+                Some(diagnostic)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !unavailable.is_empty(),
+        "the refusal is reported as a diagnostic"
+    );
+    for diagnostic in unavailable {
+        assert_eq!(diagnostic.run_id.as_deref(), Some("listing-run"));
+        assert!(
+            diagnostic.detail.contains(expected),
+            "{}",
+            diagnostic.detail
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count(),
+        1,
+        "a failed verification is kept until the composition is replaced"
+    );
+    assert!(requests.iter().all(|r| r.method.as_str() != "POST"));
+
+    mount_listing(
+        &server,
+        adaptive_listing(model_id, &["low", "medium", "high"]),
+    )
+    .await;
+    let (reloaded, reloaded_bus, _dir2, _catalog2) = compose_for(
+        &server.uri(),
+        model_id,
+        Some(levels),
+        Limit::Preset(128_000),
+    );
+    run.turn(&reloaded, &reloaded_bus, Some("high"))
+        .await
+        .unwrap();
+    assert_eq!(
+        oracle.lock().unwrap().requests[0]["thinking"],
+        adaptive_wire()
+    );
 }

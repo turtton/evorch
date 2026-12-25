@@ -616,7 +616,7 @@ fn a_provider_that_cannot_sign_in_says_why_and_offers_no_sign_in() {
         (
             SdkProblem::UnsupportedPlatform,
             "Claude sign-in is not available on this system",
-            "It needs Linux x86_64.",
+            "It needs Linux x86_64 or macOS on Apple silicon.",
         ),
         (
             SdkProblem::BindingLost,

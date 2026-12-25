@@ -19,7 +19,7 @@ use tokio::{
     net::TcpStream,
 };
 
-pub const OPUS: &str = "claude-opus-4-6";
+pub const OPUS: &str = "claude-opus-5-5";
 pub const OLD_PROMPT: &str = "G1 host base. Model preset: OLD-SONNET.";
 pub const NEW_PROMPT: &str = "G1 host base. Model preset: NEW-OPUS.";
 
@@ -75,6 +75,8 @@ pub struct Harness {
 impl Harness {
     pub async fn start() -> Self {
         let mock = mock::Mock::start().await;
+        mock.separate_cli_system_entries();
+        mock.user_strings_as_text_blocks();
         let dir = test_socket_dir::SplitDir::new();
         let ca = dir.sockets().join("ca.pem");
         let config = dir.sockets().join("config");
@@ -306,27 +308,9 @@ Other HTTP: {:?}",
     }
 }
 
-pub use super::claude_agent_sdk_support::proc_tree::{Proc, process_tree, still_running};
-
-/// Waits until nothing of `tree` runs. The processes are not children of this one, so nothing
-/// signals their exit: `/proc` is looked at again at intervals, elapsed time is never the
-/// success condition, and a process that never goes away is a hang that nextest bounds. What
-/// is left is printed whenever it changes.
-pub async fn wait_until_gone(tree: &[Proc]) {
-    let mut shown = Vec::new();
-    loop {
-        let running = still_running(tree).unwrap_or_else(|e| panic!("process unobservable: {e}"));
-        if running.is_empty() {
-            return;
-        }
-        let labels: Vec<String> = running.iter().map(Proc::label).collect();
-        if labels != shown {
-            eprintln!("waiting for process(es) to exit: {labels:?}");
-            shown = labels;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-}
+pub use super::claude_agent_sdk_support::proc_tree::{
+    Proc, process_tree, still_running, wait_until_gone,
+};
 
 /// Host processes whose command line names this session ID. A positive count while the
 /// session lives is what makes a later zero mean something.

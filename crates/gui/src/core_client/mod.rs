@@ -1200,7 +1200,8 @@ fn open_in_view(shared: &mut Shared, open: transcript::artifacts::OpenArtifact) 
     }
 }
 
-/// Hands a page to the default app (the build of a browser tab has none: nothing happens).
+/// Hands a page or an image to the default app (the build of a browser tab has none: nothing
+/// happens).
 fn open_in_default_app(
     shared: &mut Shared,
     open: transcript::artifacts::OpenArtifact,
@@ -1220,7 +1221,7 @@ fn open_in_default_app(
     let _ = (shared, open, window);
 }
 
-/// Says in the status line what became of the pages asked for in the default app: one note a
+/// Says in the status line what became of the artifacts asked for in the default app: one note a
 /// pass, so each is seen, and another pass is asked for while more wait.
 #[cfg(not(target_arch = "wasm32"))]
 fn say_external_notices(shared: &mut Shared, window: &egui::Context) {
