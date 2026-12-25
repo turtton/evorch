@@ -1505,7 +1505,7 @@ jobs:
           fi
           # Both sides of a rename count, as in scripts/nix-build-scope.sh.
           changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1583,6 +1583,21 @@ jobs:
           | test(/^quiesce::refusal_tests::a_clean_retirement_leaves_the_unstarted_launch_to_the_clean_stop$/)
           | test(/^sdk_rejection::loop_tests::the_fence_follows_stop_cancel_and_clean_retirement$/)
           | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3c (D4, owner decision 5): management published on aarch64-darwin with the
+      # status-only restart leaf and the clean-stop ingress; the effects gate, the management CLI
+      # and its connect-only diagnostics.
+      - name: Management on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core -p evorch -p workbench-host -p core-launcher
+          --lib --test public_restart_contracts --test restart_admin
+          -E '(package(evorch-core) & (test(/^admin_composition::/)
+          | test(/^restart::tests::public_stop::/) | binary(public_restart_contracts)))
+          | (package(evorch) & binary(restart_admin))
+          | (package(workbench-host) & (test(/^admin::/)
+          | test(/^ingress::namespaces::lifecycle::quarantine::/)))
+          | (package(core-launcher) & test(/^handoff::diagnostics::/))'
           --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
