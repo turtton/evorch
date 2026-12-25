@@ -109,8 +109,8 @@ a real macOS test (see [Tests](#tests)).
 | An inherited descriptor exists (cold launch) | `/proc/self/fd/<fd>` (`lib.rs:352`) | `fcntl(F_GETFD)`; already implemented | |
 | Single thread at entry (G3, G5) | `/proc/self/task` count | `proc_pidinfo(PROC_PIDTASKINFO).pti_threadnum` | *Measured* |
 | Per-thread signal mask (G5) | `/proc/self/task/*/status` `SigBlk` | No external per-thread read. The mask is set before the first thread (every thread inherits it), and the exec sets the successor's mask explicitly (`POSIX_SPAWN_SETSIGMASK`) | Gap 2 below |
-| Signal inbox (G5, G6) | `signalfd` | `kqueue` `EVFILT_SIGNAL` (readable descriptor for Tokio's `AsyncFd`) to wake, `sigpending` to look, `sigwait` to take one pending signal | *Measured*: the kqueue fires for a blocked `SIGINT` without consuming it; `sigwait` then takes it exactly once. A blocked `SIGTERM` sent before exec is still pending and blocked after it |
-| Watchdog observes a signal without taking it (G6) | `signalfd` readable without read | `sigpending` | |
+| Signal inbox (G5, G6) | `signalfd` | One dedicated reader thread blocked in `sigwait` on `SIGINT`, `SIGTERM` and a private stop signal, forwarding each signal it takes to a pipe that Tokio reads. To stop the reader under the final fence, the owner sends the stop signal to that thread only (`pthread_kill`) and joins it; signals that arrive afterwards stay pending (and survive the exec) | *Measured*: `sigwait` on the reader thread takes a signal that is pending on another thread, also one that was pending before the reader existed, exactly once. A blocked `SIGTERM` sent before exec is still pending and blocked after it. `sigpending` is **not** usable across threads on Darwin: a process-directed signal is marked pending on one thread, and `sigpending` on another thread does not show it (*measured*) |
+| Watchdog observes a signal without taking it (G6) | `signalfd` readable without read | A `kqueue` with `EVFILT_SIGNAL` for `SIGINT` and `SIGTERM`, registered at process entry while the process is still single-threaded, followed at once by `sigpending` (complete while single-threaded) so that a signal pending before registration is recorded too. After that the kqueue reports every delivery attempt, whichever thread the signal is pending on, and never consumes it | *Measured*: the kqueue fires for a blocked signal sent while another thread waits; it does **not** fire for a signal already pending when the filter is registered, hence the `sigpending` check at registration. A successor registers again at its own single-threaded entry, where the signals pending across the exec are visible to `sigpending` |
 | Bounded watchdog (G6) | raw `poll` on a socket and `signalfd`, Linux libc ABI constants | The same `poll` on a pipe with a timeout; the constants come from `libc` for the target, not the Linux table in `shutdown_watchdog/sys.rs` | |
 | Physical-adopt deadline | `timer_create` with `SIGEV_THREAD_ID` to the entry thread, `sigtimedwait` | `setitimer(ITIMER_REAL)` (process-directed `SIGALRM`, the process is single-threaded in this interval); the watchdog thread that takes over is created with `SIGALRM` blocked so delivery stays on the entry thread | macOS has no POSIX timers or `sigtimedwait` |
 | Build identity (G3, G7) | SHA-256 of `/proc/self/exe` (an ELF), `CurrentElf::record` compares its device and inode | At entry, open `proc_pidpath` (or `_NSGetExecutablePath`), require its device and inode to equal the vnode of the main image's mapping (`proc_pidinfo(PROC_PIDREGIONPATHINFO)` at the Mach header), keep that descriptor for the process lifetime and hash through it. Accept a thin arm64 Mach-O only (`MH_MAGIC_64`, `CPU_TYPE_ARM64`) | A path replaced after start is detected, as on Linux. `HandoffDescription.platform` becomes `darwin-aarch64` |
@@ -159,8 +159,10 @@ with the Linux code moved, not rewritten. Specifically on macOS:
    8192 B, the lifetime file regular and opened read-write, the lock held, the signal mask blocking
    `SIGINT` and `SIGTERM`, the configuration identity and the running build identity equal to the
    record. Any failure terminates; it never falls back to a cold acquire.
-4. The signal inbox, the watchdog and the physical-adopt deadline use the kqueue, `sigpending`,
-   `sigwait` and `setitimer` equivalents.
+4. The signal inbox is a dedicated `sigwait` reader thread; the watchdog observes through a kqueue
+   registered at single-threaded entry plus one `sigpending` check at that moment; the
+   physical-adopt deadline uses `setitimer`. No component relies on `sigpending` from a thread
+   other than the only one, because Darwin keeps a process-directed signal pending on one thread.
 5. Only aarch64-darwin is enabled. Other non-Linux targets keep the current refusals.
 
 ### D2. Clean stop and cold adoption on aarch64-darwin
@@ -265,8 +267,11 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
 - **Build identity**: the path of the running binary is replaced after start; `CurrentElf::record`
   and the running identity still name the running image, `revalidate` refuses the replaced path, and
   a fat or x86_64 Mach-O is refused.
-- **Signals and watchdog**: the kqueue inbox wakes for a blocked signal and takes it once; the
-  watchdog sees a pending signal without taking it. The physical-adopt deadline is tested in a
+- **Signals and watchdog**: the reader thread takes a signal sent before it started (pending since
+  single-threaded entry) and one sent while it waits, each exactly once; after the reader is stopped,
+  a new signal stays pending. The watchdog records a signal sent before its kqueue was registered
+  (through the entry `sigpending` check) and one sent later while the lifecycle thread is
+  deliberately held blocked (a barrier the test owns), and neither observation consumes the signal. The physical-adopt deadline is tested in a
   child process that never completes adoption; the test waits for its exit status and asserts the
   exit code, not the time it took (a kernel timer cannot run on virtual time; the reason is written
   in the test).
@@ -278,9 +283,15 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
   boot session is dead; a live other core is alive.
 - **Product paths on macOS**, reusing the existing scenarios rather than new copies:
   `evorch-core/tests/planned_exec.rs` (product exec reaches bootstrap; an unexpected inherited
-  descriptor is refused without cold fallback), one `public_restart_exec.rs` scenario with an active
-  run resumed after the exec against the mock provider, one clean-stop-then-cold-adoption scenario
-  from `startup_recovery.rs`, the planned-shutdown watchdog worker cell, the GUI's
+  descriptor is refused without cold fallback); for the cache contract (AGENTS.md, "Cache
+  correctness gate"), with their independent wire-prefix assertions, from `public_restart_cache.rs`
+  `a_same_build_public_restart_preserves_the_sent_prefix_and_settings` (planned restart),
+  `cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_turn` (clean stop, then
+  a cold start that adopts the seal and continues the run) and
+  `cold_adoption_after_build_update_has_one_tools_only_wire_boundary`, and from
+  `planned_exec_cache.rs` `raw_exec_different_build_changed_catalog_has_one_tools_only_boundary`
+  (a planned handoff with a changed catalog: unchanged history and affinity, one tools-only
+  boundary, prefix reuse on the next turn); the planned-shutdown watchdog worker cell, the GUI's
   `core_client::clean_stop` update test (no longer ignored on aarch64-darwin) and the management
   publication test (`admin_composition/capability/tests.rs`).
 - **Kept Linux-only**: the `/proc` and `signalfd` unit tests of the Linux module, the CEF expiry
@@ -306,7 +317,7 @@ make it the critical path.
 
 **Decision:** a second macOS job, `macos-core-lifecycle`, runs in parallel with the Linux jobs and
 with `macos-seatbelt`. It has its own path filter (`crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/`,
-`crates/gui/src/core_client/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
+`crates/gui/src/core_client/`, `crates/runtime/src/learning_jobs.rs` and its tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
 and its own Rust cache key, builds no Nix bundle, and joins the aggregate `ci` check with the same
 skip rule as `macos-seatbelt`. Condition, as ADR 0053 owner decision 5: **the job stays at or under
 the current Linux critical path**, so the wall time of a CI run does not grow. Estimate: about 6 to 10
@@ -325,21 +336,21 @@ the step that enables its feature.
 
 1. **Platform primitives** (`core-instance`, `runtime` learning-job origins): the platform modules
    with the Linux code moved unchanged, and the macOS equivalents of thread count, descriptor list,
-   pinned image identity (Mach-O), lock proof, pipe ticket, kqueue signal inbox, `setitimer`
+   pinned image identity (Mach-O), lock proof, pipe ticket, the `sigwait` signal reader and the entry-registered kqueue observer, `setitimer`
    deadline, start time and boot session; the exec-boundary, build-identity, signal and origin tests
    on macOS. Nothing calls them on macOS yet.
 2. **CI job** `macos-core-lifecycle` with step 1's tests, its time recorded against the Linux
    critical path of the same run.
 3. **Clean stop and cold adoption** (D2): lifecycle, finalization, watchdog and signal reader on
    aarch64-darwin, `ColdBootProof` and `clean_cold::classify`, the watchdog cell and the clean-stop
-   cold-adoption scenario on macOS; management published on aarch64-darwin with the restart leaf
+   cold-adoption cache scenarios on macOS; management published on aarch64-darwin with the restart leaf
    still refusing (D4, subject to question 5).
 4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor,
    `darwin-aarch64` descriptions, Mach-O identity in `CurrentElf` and `--describe-handoff`; the
    supervisor tests.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
-   aarch64-darwin, the restart leaf installed; `planned_exec.rs` and the `public_restart_exec.rs`
-   scenario on macOS.
+   aarch64-darwin, the restart leaf installed; `planned_exec.rs` and the planned-restart cache
+   scenarios on macOS.
 6. **Update** (D3): the Update leaf and the GUI panel, evidence and successor wait on
    aarch64-darwin; the GUI clean-stop update test on macOS; the user documentation of the macOS level
    and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
