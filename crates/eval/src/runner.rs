@@ -134,6 +134,8 @@ pub enum EvalError {
     Common(String),
     #[error("the comparison is not valid: {0}")]
     Comparison(String),
+    #[error("the judge settings could not be kept for the reports: {0}; nothing was run")]
+    JudgeSnapshot(#[source] std::io::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -409,9 +411,7 @@ pub async fn run_with_cleanup(
             if let Err(error) = guard.write_private_new(pins::judge::FILE, judge) {
                 manifest.finished_at = Some(output::timestamp(SystemTime::now()));
                 output::write_json(&manifest_path, &manifest)?;
-                return Err(EvalError::Usage(format!(
-                    "the judge settings could not be kept for the reports: {error}; nothing was run"
-                )));
+                return Err(EvalError::JudgeSnapshot(error));
             }
             if let Some(pins) = manifest.pins.as_mut() {
                 pins.judge_snapshot = Some(sha256_hex(judge));
