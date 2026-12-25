@@ -1564,9 +1564,9 @@ jobs:
       - name: Clean stop, signal reader and shutdown watchdog on macOS
         if: steps.scope.outputs.run == 'true'
         run: >-
-          cargo nextest run --locked -p evorch-core --lib
+          cargo nextest run --locked -p evorch-core --lib --bin evorch-core
           -E 'test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
-          | test(/^recovery_service::/)
+          | test(/^recovery_service::/) | test(/^darwin_entry_tests::/)
           | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/))'
           --success-output immediate --no-tests fail
       - name: Cold-boot proof and handoff description on macOS

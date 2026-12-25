@@ -44,9 +44,15 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<(), BootstrapError> {
     #[cfg(target_os = "linux")]
     let mask = Arc::new(core_instance::handoff::BlockedShutdownSignals::at_entry()?);
-    // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let mask = Arc::new(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry()?);
+    let args = args::parse(std::env::args().skip(1))?;
+    // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded,
+    // only when serving: the stdio relay and the one-shot modes keep the default termination.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mask = masks_shutdown_signals(&args.mode)
+        .then(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry)
+        .transpose()?
+        .map(Arc::new);
     // Before the planned/cold split and before any thread exists; the exec'd image re-enters here.
     evorch_core::allocator::configure_at_entry();
     // The running image is pinned before anything could replace its path (ADR 0054 D1).
@@ -71,7 +77,7 @@ fn run() -> Result<(), BootstrapError> {
             .map(|arg| arg.into_string().map_err(|_| "invalid UTF-8 option"))
             .collect::<Result<Vec<_>, _>>()?,
     )?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let args = args::parse(std::env::args().skip(1))?;
     #[cfg(target_os = "linux")]
     if let Some(inherited) = inherited {
@@ -142,6 +148,8 @@ fn run() -> Result<(), BootstrapError> {
     };
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mask = mask.ok_or("the shutdown signals were not blocked at entry")?;
         let inbox = mask.inbox()?;
         evorch_core::lifecycle::shutdown_watchdog::run_with_runtime(
             (identity.config_dir().to_path_buf(), args.web, launch, mask),
@@ -157,6 +165,12 @@ fn run() -> Result<(), BootstrapError> {
         .enable_all()
         .build()?
         .block_on(serve(identity.config_dir().to_path_buf(), args.web, launch))
+}
+/// Whether entry blocks SIGINT and SIGTERM for the clean stop. On darwin only the serving core
+/// does; on Linux every mode does, because the planned handoff entry needs the mask first.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn masks_shutdown_signals(mode: &args::Mode) -> bool {
+    *mode == args::Mode::Serve
 }
 async fn serve(
     config_dir: PathBuf,
@@ -348,5 +362,25 @@ mod tests {
         assert!(position("BlockedShutdownSignals::at_entry()") < position(call));
         assert!(position(call) < position("EntryOptions::parse("));
         assert!(position(call) < position("planned_entry::run("));
+    }
+}
+
+#[cfg(all(test, all(target_os = "macos", target_arch = "aarch64")))]
+mod darwin_entry_tests {
+    use super::{args::Mode, masks_shutdown_signals};
+
+    #[test]
+    fn only_the_serving_core_blocks_the_shutdown_signals_at_entry() {
+        assert!(masks_shutdown_signals(&Mode::Serve));
+        for mode in [
+            Mode::ConnectStdio,
+            Mode::Help,
+            Mode::PrintRendererHelper,
+            Mode::PrintWebUiDigest,
+            Mode::PrintClaudeAgentSdkBundle,
+            Mode::RotateInstance,
+        ] {
+            assert!(!masks_shutdown_signals(&mode), "{mode:?}");
+        }
     }
 }

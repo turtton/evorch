@@ -30,9 +30,9 @@ pub(crate) use observation::{
     read_ledger_refusal,
 };
 use pending::{PendingResolution, ResolutionStart};
-use runtime::{RunId, quiesce::RecoveryRecipe};
+use runtime::RunId;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
 };
 pub use update::UpdateService;
