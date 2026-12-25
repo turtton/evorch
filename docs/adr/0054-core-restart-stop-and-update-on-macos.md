@@ -196,8 +196,11 @@ ordinary owned child (shell, git, MCP server and the others started through `san
 retired only after the group is killed and confirmed empty before its leader is reaped, using the
 same `kill_and_confirm_group` as the SDK child (ADR 0053 D4); a group that cannot be confirmed keeps
 the entry, so the restart's `ChildReapUnconfirmed` refusal and the stop's existing handling apply.
-Today `GroupChild::wait` and `reap_in_background` confirm only the leader's reap on macOS; this
-change is part of D2.
+Today `GroupChild::wait` and `reap_in_background` confirm only the leader's reap on macOS, and the
+synchronous paths `StdioSession::reap_launcher` and `StdioSession::drop` (`sandbox/src/session.rs`,
+used by PTY jobs, LSP servers and the JS worker) retire ledger entries the same way; all of them get
+the group-empty confirmation (a blocking variant for the synchronous paths), each with its own
+retirement test. This change is part of D2.
 
 **Every Linux gate on the path is opened or justified.** Besides those named in this ADR, each
 step's PR lists the `cfg(target_os = "linux")` and `cfg!(target_os = "linux")` sites on its path
@@ -281,9 +284,12 @@ group is gone, not that no descendant left it.
    or Update entry, possibly a wrapper, in the core's environment without a Seatbelt profile (as on
    Linux, where the private supervisor is not a sandbox either), so a detached helper started by a
    wrapper would be left running **unsandboxed**. On Linux the subreaper and `PR_SET_PDEATHSIG`
-   reclaim it; on macOS nothing does. The entry is trusted (only a verified local connection of the
-   same user or a direct file edit can set a target, and a sandboxed agent must not be able to write
-   it), so this is a leftover process of a trusted program, not an escape from the sandbox. Accepted for the ordinary shell by ADR 0052 owner decision 2 and for
+   reclaim it; on macOS nothing does. The same holds for the **command resolver** of a restart or
+   Update target (`restart/public/resolver.rs`, started unsandboxed through `OwnedChild`): a
+   detached build helper it starts can stay running after its group is confirmed empty. The entry
+   and the resolver are trusted (only a verified local connection of the same user or a direct file
+   edit can set a target, and a sandboxed agent must not be able to write it), so this is a
+   leftover process of a trusted program, not an escape from the sandbox. Accepted for the ordinary shell by ADR 0052 owner decision 2 and for
    the SDK child by ADR 0053 owner decision 2; this ADR asks to extend it to restart and stop
    (question 2).
 2. **Per-thread signal mask by construction.** Linux reads every thread's mask before exec. macOS
@@ -448,7 +454,10 @@ the step that enables its feature.
    that a clean seal needs from the planned-restart code (`handoff_description::describe` with
    `HandoffDescription` for `ProductExitContext::clean_metadata`, and the recipe types that clean-stop
    recipe collection imports) are split out and compiled on aarch64-darwin here, without the public
-   `--describe-handoff` probe of step 5.
+   `--describe-handoff` probe of step 5. The management CLI's connect-only diagnostics
+   (`core_launcher::handoff::diagnostics`: `ConnectTarget`, `ReconnectPolicy` and the receipts they
+   read, used by `core_admin/flow.rs` and `core_admin/interrupt.rs`) move here as well, since the CLI
+   needs them even for a graph disposal.
 4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor
    and Mach-O identity in `CurrentElf`, with the supervisor tests run against a test-only
    description. The product's `--describe-handoff` stays unavailable on macOS in this step (it
@@ -463,6 +472,12 @@ the step that enables its feature.
    connect-only successor wait (`core_client/connection.rs`), so that a GUI does not take a planned
    restart for a crash; `planned_exec.rs`, the planned-restart cache scenarios, the final-signal race
    tests, the interruption test and the planned-handoff cases of the SDK restart suite on macOS.
+   `planned_exec_cache.rs` builds its own predecessor and successor (it copies
+   `CARGO_BIN_EXE_evorch-core`, strips it with GNU `strip` options, binds the copy with the Linux-only
+   `test_support::guard_bundle::bind_copy`, and its predecessor uses the ELF `.init_array`
+   constructor of `shared-test-support/signal_entry.rs`); this step gives it a Mach-O path (a
+   `__mod_init_func` constructor, Apple `strip`, and the darwin binding or none where the darwin
+   guard has no bundle) so that its tools-only boundary assertions run on macOS.
 6. **Update** (D3): the Update leaf and the GUI panel on aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
    update test and the reopened-old-build test on macOS, and the GUI Update path's cache scenarios
    from `core-client-e2e/tests/update_restart.rs`
@@ -480,7 +495,8 @@ the step that enables its feature.
 2. **Escaped descendants at restart and stop.** Extend ADR 0052 owner decision 2 (and ADR 0053's) to
    planned restart, clean stop and the Update probe: on macOS "every owned child is stopped" means
    every process that stayed in its group is gone? For the probe this includes that a detached
-   helper of a trusted restart or Update entry is left running without a sandbox (gap 1).
+   helper of a trusted restart or Update entry, or of its command resolver, is left running without a
+   sandbox (gap 1).
    *Recommended: yes*; process tracking is not required first.
 3. **Signal mask by construction.** Accept that macOS cannot inspect other threads' masks, with the
    mask set before the first thread, the boundary script forbidding an unblock elsewhere and the exec
@@ -502,7 +518,9 @@ the step that enables its feature.
 8. **The Update preset on macOS.** The GUI's only built-in Update preset builds `#evorch-gui-cef`
    (`update/preset.rs`), which `flake.nix` exports on x86_64-linux only (`isCefSystem`); on
    aarch64-darwin the flake has no GUI package at all. Hide that preset on macOS in step 6 and let
-   the panel point to a configured resolver or fixed-path target, and leave a darwin GUI flake output
+   the panel point to a configured Update target (the `argv` resolver kind with `gui_suffix` and
+   `core_suffix`, the only kind the Update list accepts; a fixed-path restart target does not
+   appear there), and leave a darwin GUI flake output
    with its own preset to a separate packaging change? *Recommended: yes*; a darwin GUI package is
    its own packaging decision, and Update works with a configured target meanwhile.
 
