@@ -71,7 +71,7 @@ impl AgentRuntime {
     /// The core supplies its compiled snapshot format and newly issued physical
     /// proof after acquiring the instance lock and ending exclusive DB startup.
     /// This API neither classifies old headers nor publishes any endpoints.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn prepare_clean_cold_boot(
         &self,
         physical: core_instance::ColdBootProof,

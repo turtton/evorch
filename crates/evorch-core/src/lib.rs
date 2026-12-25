@@ -7,7 +7,7 @@ pub mod connect_stdio;
 pub(crate) mod connection_log;
 pub mod federation;
 pub mod federation_admin;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod handoff_description;
 pub mod instance;
 pub mod lifecycle;
@@ -16,9 +16,16 @@ pub mod malloc_trim;
 #[cfg(target_os = "linux")]
 pub mod planned_bootstrap;
 pub mod restart;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 #[path = "../shared-test-support/signal_entry.rs"]
 pub(crate) mod signal_test_entry;
+// The shared entry shim names the darwin mask by crate name, in this crate's tests and in the
+// integration tests alike.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+extern crate self as evorch_core;
 // Only the core bootstrap installs graph recovery; embedded hosts remain legacy.
 pub mod recovery_admin;
 pub mod recovery_service;

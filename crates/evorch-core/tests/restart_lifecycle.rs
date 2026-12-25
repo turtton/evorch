@@ -1,6 +1,6 @@
 //! Test-binary worker uses the production driver; there is no production restart entry.
 use core_instance::{ConfigIdentity, Instance, LaunchGuard};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "../shared-test-support/signal_entry.rs"]
 mod signal_entry;
 use evorch_core::{
@@ -142,9 +142,9 @@ async fn restart_subprocess_worker() {
         host.host.clone(),
         instance.identity.clone(),
     ));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let signals = OperatorSignals::new().unwrap();
     let mut driver = LifecycleDriver::new(&host);
     let listener = instance.bind().unwrap();

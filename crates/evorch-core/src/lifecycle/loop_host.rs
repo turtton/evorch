@@ -1,9 +1,8 @@
 //! Shared hosts have neither an inbox nor a path to mutable finalization.
 #[cfg(target_os = "linux")]
-use super::{
-    finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization},
-    product_exit::ProductExitContext,
-};
+use super::finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization};
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use super::product_exit::ProductExitContext;
 use workbench_host::bootstrap::BootstrappedHost;
 pub(super) trait Listener {
     fn accept(
@@ -23,10 +22,11 @@ impl Listener for tokio::net::UnixListener {
 }
 pub(crate) enum LoopHost<'a> {
     Shared(&'a BootstrappedHost),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Owned {
         host: &'a mut BootstrappedHost,
         context: &'a ProductExitContext,
+        #[cfg(target_os = "linux")]
         inbox: Option<FinalizationInbox>,
     },
 }
@@ -34,7 +34,7 @@ impl LoopHost<'_> {
     pub(super) fn get(&self) -> &BootstrappedHost {
         match self {
             Self::Shared(host) => host,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             Self::Owned { host, .. } => host,
         }
     }
@@ -70,7 +70,7 @@ impl LoopHost<'_> {
             },
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) fn clean_stop(
         &mut self,
         coordinator: &crate::restart::RestartCoordinator,

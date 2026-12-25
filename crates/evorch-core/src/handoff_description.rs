@@ -1,9 +1,9 @@
 //! Hidden read-only preflight; this is not a user capability or a run catalog.
-use core_launcher::handoff::{HandoffDescription, SchemaRange};
+use core_launcher::handoff_description::{HandoffDescription, SchemaRange};
 use workbench_host::bootstrap::BootstrapError;
 
 pub fn describe() -> Result<HandoffDescription, BootstrapError> {
-    describe_with_verified_identity(core_instance::handoff::running_elf_identity()?)
+    describe_with_verified_identity(core_instance::running_build_identity()?)
 }
 
 pub fn describe_with_verified_identity(
