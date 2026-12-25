@@ -657,12 +657,8 @@ fn account_reminder(body: &Value, prompt: &[u8]) -> Option<std::ops::Range<usize
     let [block, fixture] = first["content"].as_array()?.as_slice() else {
         return None;
     };
-    let text = block["text"].as_str()?;
     if first["role"] != "user"
-        || block["type"] != "text"
-        || !text.starts_with("<system-reminder>\n")
-        || !text.contains("\n# userEmail\n")
-        || !text.ends_with("</system-reminder>\n")
+        || mock::email_reminder_address(block).is_none()
         || !fixture["text"].as_str()?.starts_with("#\nmarker: ")
     {
         return None;
@@ -680,7 +676,7 @@ fn only_the_sdk_account_reminder_is_free_and_it_still_breaks_the_wire_prefix() {
     plain["messages"][0]["content"] = fixture.into();
     let mut reminded = plain.clone();
     reminded["messages"][0]["content"] = serde_json::json!([
-        {"type":"text", "text":"<system-reminder>\n# userEmail\nuser@example.invalid\n</system-reminder>\n"},
+        mock::email_reminder("user@example.invalid"),
         {"type":"text", "text":fixture}
     ]);
     let a = mock::prompt_bytes(&plain, false);
@@ -700,12 +696,24 @@ fn only_the_sdk_account_reminder_is_free_and_it_still_breaks_the_wire_prefix() {
             Some("marker: first")
         );
     }
-    reminded["messages"][0]["content"][0]["text"] =
-        "<system-reminder>\nother\n</system-reminder>\n".into();
-    assert_eq!(
-        account_reminder(&reminded, &mock::prompt_bytes(&reminded, false)),
-        None
-    );
+    let mut changed = mock::email_reminder("user@example.invalid");
+    changed["text"] = changed["text"]
+        .as_str()
+        .unwrap()
+        .replace("private", "public")
+        .into();
+    for block in [
+        serde_json::json!({"type":"text", "text":"<system-reminder>\nother\n</system-reminder>\n"}),
+        mock::email_reminder("user@example.com"),
+        mock::email_reminder("two users@example.invalid"),
+        changed,
+    ] {
+        reminded["messages"][0]["content"][0] = block;
+        assert_eq!(
+            account_reminder(&reminded, &mock::prompt_bytes(&reminded, false)),
+            None
+        );
+    }
 }
 
 async fn rehearse_with(
