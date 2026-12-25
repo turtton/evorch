@@ -657,4 +657,4 @@ impl PreparedStartupComponent {
 
 #[cfg(test)]
 #[path = "recovery_startup_tests.rs"]
-mod tests;
+pub(crate) mod tests;

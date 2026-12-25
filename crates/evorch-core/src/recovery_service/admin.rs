@@ -43,12 +43,6 @@ pub trait RecoveryAdminHandler: Send + Sync {
         request: RecoveryResumeRequest,
     ) -> RecoveryAdminResult;
 }
-pub struct UnsupportedRecoveryAdmin;
-impl RecoveryAdminHandler for UnsupportedRecoveryAdmin {
-    fn resume(&self, _: &RecoveryAdminContext, _: RecoveryResumeRequest) -> RecoveryAdminResult {
-        Err(RecoveryAdminError::Unsupported)
-    }
-}
 
 pub(super) enum RecoveryRequest {
     Resume {

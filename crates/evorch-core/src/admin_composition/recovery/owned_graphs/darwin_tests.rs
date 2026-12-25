@@ -87,6 +87,8 @@ async fn status_release_resume_and_stop_run_and_the_planned_restart_is_refused()
         ))
         .await;
     assert_eq!(error_of(&refused).0, ErrorCode::Conflict);
+    assert_eq!(core.rows("recovery_graph_control"), before.0);
+    assert_eq!(core.rows("recovery_graph_effects"), before.1);
 
     // A graph in a format this build does not execute is released through the effects.
     rusqlite::Connection::open(&core.config.db_path)
