@@ -3318,6 +3318,46 @@ async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on(
     assert_nothing_left(&mut run).await;
 }
 
+// Given: a live session whose credential another run then rotates, and a credential re-check
+//        whose launched Claude Code reports unusable effort data (the report is replaced, the
+//        way a damaged or missing one would arrive)
+// When: the next turn is handed over, which makes the re-check run
+// Then: the re-check is not judged by its effort data (it is no inference launch): the changed
+//       credential is shown to the service again and the turn is served with the rotated bearer
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_recheck_is_not_refused_for_its_effort_data() {
+    use providers::provider::claude_agent_sdk::{
+        EffortOverrideTarget, override_ready_efforts_for_tests,
+    };
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let old = profile.access.clone();
+    run_turn(run.session(), "t1", "hello").await;
+    let _unusable = override_ready_efforts_for_tests(
+        EffortOverrideTarget::Reverify(String::new()),
+        vec![Some(json!({"not": "a report"}))],
+    );
+
+    let new = rotate_like_another_run(&mock, &profile);
+    let frames = run_turn(run.session(), "t2", "hello again").await;
+
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Messages, &old),
+            arrival(Arrival::Profile, &new),
+            arrival(Arrival::Messages, &new),
+        ]
+    );
+    assert_nothing_left(&mut run).await;
+}
+
 // Given: a live session that refreshed its own credential while a turn was served (the service
 //        refused the aged access token), and then the next turn
 // When: it is handed over

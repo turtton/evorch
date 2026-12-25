@@ -620,3 +620,95 @@ impl AgentRuntime {
             .map_err(|_| "保存された子の履歴を復元できません".into())
     }
 }
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::restore::SdkUnsentFirst;
+    use providers::{ContentBlock, Message, Role};
+
+    fn text(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn descriptor(saved: Option<SdkUnsentFirst>) -> RunRestoreDescriptor {
+        let mut descriptor: RunRestoreDescriptor = serde_json::from_value(serde_json::json!({
+            "role": "worker",
+            "name": null,
+            "parent_run_id": null,
+            "interactive": true,
+            "keep_alive": true,
+            "category": null,
+            "load_skills": [],
+            "model_preference": null,
+            "restorable": true,
+            "non_restorable_reason": null,
+        }))
+        .unwrap();
+        descriptor.sdk_unsent_first = saved;
+        descriptor
+    }
+
+    fn record(phase: &str, messages: &[Message], checkpoints: &str) -> storage::RunContextRecord {
+        storage::RunContextRecord {
+            run_id: "run-1".into(),
+            role: "worker".into(),
+            name: "run-1".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            messages_json: serde_json::to_string(messages).unwrap(),
+            checkpoints_json: checkpoints.into(),
+            terminal_phase: phase.into(),
+            restorable: true,
+            updated_at_ns: 0,
+            host_inputs_json: "[]".into(),
+        }
+    }
+
+    // Given: the history an effort refusal left (a system and a user message) and its record
+    // When: the proof is asked of the saved run, as it stands and with each condition broken
+    // Then: it holds only for an Error end whose history is the one recorded, holds no answer and
+    //       no compaction, and which carries a record of the same run
+    #[test]
+    fn the_proof_holds_only_for_the_history_it_was_recorded_with() {
+        let history = vec![text(Role::System, "s"), text(Role::User, "hello")];
+        let saved = SdkUnsentFirst::of("run-1", &history);
+        let proven = |phase: &str, messages: &[Message], checkpoints: &str, saved: Option<_>| {
+            proven_unsent_first(&record(phase, messages, checkpoints), &descriptor(saved))
+        };
+
+        assert!(proven("Error", &history, "[]", saved.clone()));
+        assert!(
+            !proven("Done", &history, "[]", saved.clone()),
+            "not an Error end"
+        );
+        assert!(!proven("Error", &history, "[]", None), "no record");
+        assert!(
+            !proven("Error", &history, "not json", saved.clone()),
+            "unreadable checkpoints"
+        );
+        let checkpoint = serde_json::json!([{"range": [0, 1], "summary": "s"}]).to_string();
+        assert!(
+            !proven("Error", &history, &checkpoint, saved.clone()),
+            "a compaction or an unreadable one"
+        );
+        let mut answered = history.clone();
+        answered.push(text(Role::Assistant, "answer"));
+        let answered_record = SdkUnsentFirst::of("run-1", &answered);
+        assert!(
+            !proven("Error", &answered, "[]", answered_record),
+            "an answer"
+        );
+        let mut grown = history.clone();
+        grown.push(text(Role::User, "more"));
+        assert!(
+            !proven("Error", &grown, "[]", saved.clone()),
+            "another history"
+        );
+        let other = SdkUnsentFirst::of("run-2", &history);
+        assert!(!proven("Error", &history, "[]", other), "another run");
+    }
+}

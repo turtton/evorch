@@ -256,3 +256,43 @@ async fn the_refusal_of_a_release_is_not_remembered() {
     assert_eq!(a.sent(), 1);
     assert!(!call.unsent_refusal());
 }
+
+// Given: a role chain [A, B] whose pinned member A is on the SDK backend and whose launched
+//        session refuses the effort
+// When: the call is made
+// Then: the run ends with A's refusal: B was not sent to, nothing moved (the pin is A's, no
+//       fallback event), and the refusal is remembered for the run
+#[tokio::test]
+async fn a_capability_refusal_in_a_chain_ends_the_run_without_a_fallback() {
+    let (mut model, _) = fixture_with_efforts(vec![None, None], &[Some("high"), None]);
+    on_sdk(&mut model, "profile-0");
+    verified(&mut model);
+    model.restore_route_pins("run", &[super::generation_refusal::pin(0)]);
+    let a = accepting(vec![Err(capability_refused())]);
+    let b = accepting(vec![]);
+    install(&mut model, "profile-0", &a);
+    install(&mut model, "profile-1", &b);
+    let mut rx = super::generation_refusal::watch(&mut model);
+
+    let (result, call) = complete_as(&model, &invocation("run"), None).await;
+
+    let reason = match result {
+        Err(RuntimeError::Model { reason }) => reason,
+        other => panic!("a model error, not a switch, was expected: {other:?}"),
+    };
+    assert!(reason.contains(CAPABILITY), "{reason}");
+    assert_eq!((a.sent(), b.sent()), (1, 0));
+    assert!(b.untouched());
+    assert!(call.unsent_refusal());
+    assert!(
+        super::generation_refusal::observe(&mut rx)
+            .fallbacks
+            .is_empty()
+    );
+    let pins: Vec<_> = model
+        .route_pins("run")
+        .into_iter()
+        .filter(|record| record.chain == "worker")
+        .collect();
+    assert_eq!(pins, [super::generation_refusal::pin(0)]);
+}

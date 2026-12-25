@@ -1440,3 +1440,55 @@ mod slots {
         rig.assert_clean().await;
     }
 }
+
+// ---- the reasoning effort of an auxiliary session -------------------------------------------
+
+// Given: a model the launched Claude Code reports as taking no effort (a budgeted-thinking
+//        model), listed by the profile, and a title that names it together with an effort
+// When: the title is asked for
+// Then: the session that was started for it is judged by its own report before the question: the
+//       request is refused with the model and the effort named, nothing reaches the upstream, and
+//       no process, scratch directory or counted tree is left
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auxiliary_session_whose_report_does_not_take_the_effort_is_refused_and_retired() {
+    const BUDGETED: &str = "claude-haiku-4-5";
+    let aux = Aux::build(false, false, |config| {
+        let profile = config.providers.get_mut(PROFILE).unwrap();
+        profile
+            .models
+            .push(config::ModelEntryConfig::enabled(BUDGETED));
+    })
+    .await;
+    let invocation = AgentInvocationContext {
+        model_preference: Some(runtime::ModelPreference {
+            profile: PROFILE.into(),
+            model: Some(BUDGETED.into()),
+            reasoning_effort: Some("high".into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Aux::invocation("auto-title:effort", RequestPurpose::Title)
+    };
+
+    let refused = aux
+        .model
+        .complete(
+            &invocation,
+            Role::Worker,
+            &[text(MessageRole::User, "Title this please")],
+            &[],
+        )
+        .await
+        .expect_err("the session's own report does not take the effort");
+
+    let reason = refused.to_string();
+    assert!(
+        reason.contains("reasoning effort \"high\"") && reason.contains(BUDGETED),
+        "{reason}"
+    );
+    assert!(
+        aux.mock.requests().is_empty(),
+        "nothing reached the upstream"
+    );
+    aux.assert_clean().await;
+}

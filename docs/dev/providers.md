@@ -231,7 +231,7 @@ as version 3.
 ## Claude API-key reasoning controls
 
 This section covers the Claude API-key backend (`type = "anthropic"`). The Claude Agent SDK backend
-keeps its own interim effort table (`claude::effort_levels`) until it moves to the same source.
+reads what the launched Claude Code reports instead (next section).
 
 **Source.** What a model supports comes from the Anthropic Models API
 (`GET /v1/models`, the `capabilities.effort` and `capabilities.thinking` groups), never from a
@@ -295,3 +295,63 @@ cooldown, and the chain moves on.
 
 **Not guaranteed.** An API 400 for a level the Models API lists as supported; downgrades (an older
 build reading a newer record); live behaviour (verified with local mocks only).
+
+## Claude Agent SDK reasoning effort
+
+The Claude Agent SDK backend (`type = "anthropic-subscription"` with `backend = "agent-sdk"`) has
+no table of what a model supports. It asks the session it launched.
+
+**Source and matching.** The bridge's `ready` frame carries `model_efforts`: at most 64 rows of
+`{value, resolved, effort}` built from the SDK's `ModelInfo` (`supportsEffort`,
+`supportedEffortLevels`; display names and descriptions are never sent). The host looks the launch
+model up by exact `value`, then by exact `resolved` (`resolvedModel`, the wire model an alias
+resolves to); several rows are intersected. A model with no row, a row without effort fields or
+with an invalid shape, a bridge that sends no report and a malformed report are *no data*, which is
+not "unsupported". `[1m]` and dated IDs are different IDs.
+
+**Where it is judged.** Once per launch, at the end of `launch_session` (after the launch is
+recorded and owned, before the session is handed over, so before any write to it, any transition
+report or any binding change), and for auxiliary sessions (title, `/btw`, hosted search, judging)
+after `start_admitted`. It is never judged against a table, a remembered refusal or another run's
+report. A live session and a held release launch nothing and are not judged again; the credential
+re-check, sign-in and measurements judge nothing. An unspecified effort is never refused: when the
+data is unusable the SDK default is left alone and one warning is logged per launch.
+
+**What the synchronous check still does.** `effort_for` keeps only the SDK option's syntax
+(`low|medium|high|xhigh|max`; `none` has no option), and `temperature` and the output limit are
+checked as before. Those refusals keep their old behaviour (the role chain may fall back from
+them).
+
+**What a capability refusal is.** `ProviderError::CapabilityRefused`: the session started and
+nothing was written to it. It is not retried, the role chain does not fall back from it, routing
+sets no cooldown and it is never an unknown outcome. The launched session is retired and its
+records are left as they were. The attempt's `RequestStarted` is not emitted for it (an explicit
+effort delays that event until the session is chosen). Texts (at most 420 characters): S1 "not
+supported by M (…; selectable: …)", S2 "no usable effort data (reason)", S4 a pair the host knows
+the CLI does not carry as asked (`REPORTED_NOT_CARRIED`, empty for Claude Code 2.1.355), all ending
+with how to continue; S3 is the synchronous syntax refusal.
+
+**Continuing.** A run that never sent to its SDK session can be continued in place after an effort
+refusal. The refusal's own end (an Error snapshot whose history is only the system prompt and the
+user inputs) saves `RunRestoreDescriptor.sdk_unsent_first` (`{v, run_id, messages, digest}`); a
+continuation of the same run reads it only at the existing "first SDK request unproven" gate and
+only when the run is an in-place Error continuation to the SDK with no session record, the record
+matches the saved history, and the history holds no answer, ToolResult or compaction. Admission
+removes it before the snapshot is reserved. It is written only for an effort refusal of this very
+call (the synchronous S3, taken only when the same settings without the effort pass, and the
+launch-time refusals S1, S2 and S4); a temperature, output-limit or attribute refusal, a recovery's
+first request, a held release, an earlier attempt that may have sent, a request that was sent and
+never answered, an older, damaged or mismatching record all fall to the existing
+`first_request_unproven`. A delegated child needs no record: change the role's effort, reload, and
+the parent messages it.
+
+**Answered sessions.** A session's effort is fixed when it starts. A different effort asked of a
+session that answered is refused (`S6-live`) or, after a restart, as a settings change that points
+to a new run. Nothing here promises a recovery for it, and a resumed or moved launch whose session
+no longer reports the fixed effort is refused without changing the effort.
+
+**Settings screen.** A subscription profile offers the SDK's five levels narrowed by the levels
+written for the model (`effort_levels`); the model's own support is judged at launch, so a level may
+be offered and then refused. Not guaranteed: a report that says supported while the upstream
+answers 400, the organisation's limits, live behaviour (verified with the pinned CLI against local
+mocks only; see `sidecars/claude-agent-sdk/GATE.md`).
