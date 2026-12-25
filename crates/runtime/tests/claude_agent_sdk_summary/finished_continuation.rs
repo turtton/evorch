@@ -61,17 +61,29 @@ struct WireCall {
     position: Option<usize>,
 }
 
+/// The requests whose input holds `filter`: those of one run, where a rig has more than one.
+/// Every request for an empty filter.
+pub(super) fn requests_with(rig: &Rig, filter: &str) -> Vec<Recorded> {
+    let mut requests = rig.mock.requests();
+    requests.retain(|request| request.body["messages"].to_string().contains(filter));
+    requests
+}
+
 /// What a continuation starts from: the requests the model has had, the checkpoints saved and
 /// the calls the fixture's history holds. Taken before the message is sent.
-struct Start {
-    before: usize,
-    checkpoints: usize,
+pub(super) struct Start {
+    pub(super) before: usize,
+    pub(super) checkpoints: usize,
     calls: Vec<WireCall>,
 }
 
 impl Start {
     fn of(rig: &Rig, run: RunId) -> Self {
-        let requests = rig.mock.requests();
+        Self::of_with(rig, run, "")
+    }
+
+    pub(super) fn of_with(rig: &Rig, run: RunId, filter: &str) -> Self {
+        let requests = requests_with(rig, filter);
         let raw = stored_messages(rig, run);
         let mut calls: Vec<WireCall> = Vec::new();
         let mut offset = 0;
@@ -200,8 +212,21 @@ async fn assert_continued(
     start: &Start,
     unknown: bool,
 ) -> Vec<String> {
+    assert_continued_with("", rig, runtime, events, run, start, unknown).await
+}
+
+/// [`assert_continued`] over the requests [`requests_with`] `filter` names.
+pub(super) async fn assert_continued_with(
+    filter: &str,
+    rig: &Rig,
+    runtime: &runtime::AgentRuntime,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    start: &Start,
+    unknown: bool,
+) -> Vec<String> {
     let before = start.before;
-    let requests = rig.mock.requests();
+    let requests = requests_with(rig, filter);
     assert_eq!(requests.len(), before + 1, "B is the only request");
     let b = &requests[before];
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
@@ -246,9 +271,17 @@ async fn assert_continued(
         .send_message(run, "the next normal turn".into())
         .unwrap();
     until_phase(events, run, AgentRunPhase::Waiting).await;
-    let requests = rig.mock.requests();
+    let requests = requests_with(rig, filter);
     let (b, n) = (&requests[before], &requests[before + 1]);
-    assert_eq!(host_continuity_broken(b, n), None);
+    // The run's own instructions, which a lane root does not share with the fixture's chats.
+    let instructions = instruction_blocks(&requests[before - 1]);
+    assert_eq!(instructions.len(), 1, "{instructions:?}");
+    assert_eq!(
+        instruction_blocks(b),
+        instructions,
+        "the boundary keeps the run's instructions"
+    );
+    assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
     assert!(
         reuses_previous_input(b, n),
         "N reused {} of {} bytes",
@@ -381,7 +414,7 @@ fn lose_the_old_sessions_records(rig: &Rig, run: RunId, whole_dir: bool) {
 }
 
 /// The reason the run ends in Error with, once it does.
-async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
+pub(super) async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
     use event_bus::{EventKind, LifecycleEvent};
     loop {
         let event = events.recv().await.expect("the bus stays open");
@@ -407,7 +440,7 @@ fn press_continue(rig: &Rig, run: RunId) -> Option<u64> {
     press_continue_on(&rig.runtime, run)
 }
 
-fn press_continue_on(runtime: &runtime::AgentRuntime, run: RunId) -> Option<u64> {
+pub(super) fn press_continue_on(runtime: &runtime::AgentRuntime, run: RunId) -> Option<u64> {
     let observation = runtime.observe_chat_resume(run).confirming_stop();
     let observed = observation.observed_refusal();
     runtime
@@ -432,7 +465,7 @@ fn assert_refused_with_continue_guidance(reason: &str) {
     );
 }
 
-fn occurrences(texts: &[String], needle: &str) -> usize {
+pub(super) fn occurrences(texts: &[String], needle: &str) -> usize {
     texts.iter().map(|text| text.matches(needle).count()).sum()
 }
 

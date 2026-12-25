@@ -121,6 +121,8 @@ impl LoopState {
                 &self.lane_failure_episode,
                 storage::lane_delivery::RUNTIME_FAILED,
                 self.interrupted() != Some(crate::InterruptKind::Cancel),
+                self.lane_failure
+                    .map(crate::sdk_finished::LaneContinuationFailure::summary),
             )
         {
             runtime.lane_delivery_diagnostic(

@@ -95,12 +95,13 @@ impl<'a> SdkRoute<'a> {
 }
 
 /// How a restore of a finished root run was asked for: a message of its user, an explicit
-/// Continue (with the number of the stop refusal it confirms, if it confirms one), or any other
-/// delivery (a lane's wake, a retained wait).
+/// Continue (with the number of the stop refusal it confirms, if it confirms one), a lane
+/// delivery's wake, or any other delivery (a retained wait).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FinishedEntry {
     Input,
     Resume(Option<u64>),
+    Wake,
     Delivery,
 }
 
@@ -341,9 +342,10 @@ impl AgentRuntime {
     /// Whether a restore of the finished root run `record` by `entry` is the continuation this
     /// build makes from a host summary, and on what basis. `None` when the run needs no such
     /// continuation (it holds its session, or the SDK backend does not serve it). A refusal is
-    /// the one of the entry: a message of the root's user or the user's confirmation of a stop
-    /// continue the run; every other delivery (a lane's wake, a retained wait, a Continue that
-    /// confirms nothing) is refused with what the user can do instead.
+    /// the one of the entry: a message of the root's user, the user's confirmation of a stop or
+    /// a lane delivery that carries an input of the lane root's lead continue the run; every
+    /// other delivery (another lane wake, a retained wait, a Continue that confirms nothing) is
+    /// refused with what the user can do instead.
     ///
     /// `deferred` is the refusal an input over a staged boundary got before this: it stands
     /// unless the run is continued as a message of its user, because only that takes up the
@@ -379,6 +381,11 @@ impl AgentRuntime {
             }
             (true, FinishedEntry::Resume(None)) => Err(deferred
                 .unwrap_or_else(|| failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into()))),
+            (true, FinishedEntry::Wake)
+                if deferred.is_none() && self.lane_wake_target_input(&record.run_id).is_some() =>
+            {
+                Ok(Some(Basis::Lane))
+            }
             _ => {
                 if let Some(deferred) = deferred {
                     return Err(deferred);

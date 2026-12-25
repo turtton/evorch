@@ -251,3 +251,74 @@ fn no_refusal_names_the_retired_continue_command_and_each_says_nothing_was_sent(
     assert!(refused_summary("run", "e", "", true).contains(confirm));
     assert!(!refused_summary("run", "e", "", false).contains(confirm));
 }
+
+// Given: each reason a lead input did not continue its lane root
+// When: the lead reads the report's preview
+// Then: why, what was sent and what to do next are within it
+#[test]
+fn each_lane_report_says_why_and_what_next_within_the_preview() {
+    use LaneContinuationFailure::{NotReceived, Refused, StopUnconfirmed, StopUnreadable};
+    for (failure, why, next) in [
+        (
+            StopUnconfirmed,
+            "not confirmed stopped",
+            "send the input again",
+        ),
+        (StopUnreadable, "cannot be read", "send the input again"),
+        (NotReceived, "was not received", "send it again"),
+        (
+            Refused,
+            "was refused",
+            "send the input again or open a new lane",
+        ),
+    ] {
+        let summary = failure.summary();
+        let preview = &summary[..summary.len().min(256)];
+        assert!(preview.contains(why), "{summary}");
+        assert!(preview.contains("nothing was sent"), "{summary}");
+        assert!(preview.contains(next), "{summary}");
+    }
+}
+
+// Given: a refusal before and after the input's receipt was committed
+// When: it is classified
+// Then: an input that was received is never reported as not received
+#[test]
+fn a_refusal_is_classified_by_the_receipt_first() {
+    use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG};
+    let classify = LaneContinuationFailure::classify;
+    for reason in ["anything", STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG] {
+        assert_eq!(
+            classify(false, reason),
+            LaneContinuationFailure::NotReceived
+        );
+    }
+    assert_eq!(
+        classify(true, &inconsistent("its lane receipt cannot be read")),
+        LaneContinuationFailure::Refused
+    );
+    assert_eq!(
+        classify(true, &format!("refused: {STOP_UNCONFIRMED_TAG}")),
+        LaneContinuationFailure::StopUnconfirmed
+    );
+    assert_eq!(
+        classify(true, &format!("refused: {STOP_UNREADABLE_TAG}")),
+        LaneContinuationFailure::StopUnreadable
+    );
+}
+
+// Given: the reasons a woken lane root ends with
+// When: they are read
+// Then: a received input stays in the conversation, and one not received is said to be so
+#[test]
+fn the_end_of_a_woken_lane_root_says_whether_its_input_was_received() {
+    let received = refused_lane_input("run", "a fault", "");
+    assert!(received.contains("The lane input stays in this conversation"));
+    assert!(!received.contains("was not received"), "{received}");
+    let lost = lane_input_not_received("run");
+    assert!(lost.contains("was not received"), "{lost}");
+    assert!(!lost.contains("stays in this conversation"), "{lost}");
+    for reason in [&received, &lost] {
+        assert!(reason.contains("no tool was run again"), "{reason}");
+    }
+}

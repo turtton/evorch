@@ -1,8 +1,9 @@
-//! The restore of a finished SDK root run that its user continues: what is proved from the saved
-//! record, and what is recorded durably, before the host writes anything for the message.
+//! The restore of a finished SDK root run that its user (or a lane root's lead) continues: what
+//! is proved from the saved record, and what is recorded durably, before the host writes anything
+//! for the input.
 
 use super::*;
-use crate::sdk_finished::{self as finished, Basis, FinishedPlan};
+use crate::sdk_finished::{self as finished, Basis, FinishedPlan, LaneAccept};
 use providers::provider::claude_agent_sdk::{
     AcceptedInput, accept_input, grant_continue, pending_of,
 };
@@ -15,9 +16,10 @@ pub(super) struct Accepted<'a> {
 
 impl AgentRuntime {
     /// Proves, from the saved record and before any notice or the input is added to it, what the
-    /// continuation of the finished run needs, and records (for a message of the user) that the
-    /// input was accepted. Judged before the host writes anything for the input: a refusal
-    /// changes nothing.
+    /// continuation of the finished run needs, and records that the input was accepted: for a
+    /// message of the user the input itself, for a lane wake a reservation the loop completes
+    /// once it received the lane input. Judged before the host writes anything for the input: a
+    /// refusal changes nothing.
     ///
     /// `restored` is the history as the restore made it (with the notices of calls whose outcome
     /// is unknown), and the input, if any, is not in it yet.
@@ -56,9 +58,10 @@ impl AgentRuntime {
             )));
         }
         let unknown = match basis {
-            Basis::Input => finished::last_request_unknown(run, completed),
+            Basis::Input | Basis::Lane => finished::last_request_unknown(run, completed),
             Basis::Confirmed(_) => pending.as_ref().is_some_and(|held| held.unknown),
         };
+        let mut lane = LaneAccept::None;
         match basis {
             Basis::Input => {
                 let accepted = accepted.ok_or_else(|| {
@@ -84,12 +87,39 @@ impl AgentRuntime {
                     completed,
                 );
                 let raw_from = finished::raw_from(&restored.messages, carry);
+                let thread = descriptor
+                    .thread_id
+                    .clone()
+                    .or_else(|| run.parse().ok().and_then(|run_id| self.goal_thread(run_id)))
+                    .unwrap_or_default();
+                let accepted = restored.host_inputs.contains(&held.input.prompt_id)
+                    || self
+                        .lane_input_proven(run, &thread, &held.input)
+                        .map_err(|_| unconfirmed())?;
                 let granted = held.refusal == Some(refusal)
-                    && restored.host_inputs.contains(&held.input.prompt_id)
+                    && accepted
                     && finished::input_in_place(&restored.messages, &held.input, raw_from)
                     && grant_continue(run, Some(refusal)) == Some(refusal);
                 if !granted {
                     return Err(unconfirmed());
+                }
+            }
+            Basis::Lane => {
+                lane = LaneAccept::OnReceipt;
+                // A pending mark of the run stays as it is (its input and its refusal number)
+                // until the lane input is received. Without one, the empty digest marks a
+                // reservation that no Continue accepts.
+                if pending.is_none() {
+                    let target = self
+                        .lane_wake_target_input(run)
+                        .ok_or_else(|| refuse(finished::inconsistent("no lane input to accept")))?;
+                    let reserved = AcceptedInput {
+                        prompt_id: format!("lane-notification:{target}"),
+                        position: crate::restore::conversation_len(&restored.messages),
+                        text_digest: String::new(),
+                    };
+                    accept_input(run, reserved, unknown, completed)
+                        .map_err(|detail| refuse(finished::inconsistent(&detail)))?;
                 }
             }
         }
@@ -97,6 +127,7 @@ impl AgentRuntime {
             phase,
             unknown,
             completed,
+            lane,
         })
     }
 }

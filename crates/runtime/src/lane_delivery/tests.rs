@@ -16,6 +16,7 @@ thread_local! {
 }
 mod cancelled_questions;
 mod discord_candidates;
+mod finished_wake;
 mod harness;
 pub(super) mod integration;
 mod lease;

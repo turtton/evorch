@@ -762,6 +762,7 @@ impl AgentRuntime {
                 ChatContinuation::Resume => {
                     super::child_renewal::FinishedEntry::Resume(confirmed_refusal)
                 }
+                ChatContinuation::Wake => super::child_renewal::FinishedEntry::Wake,
                 _ => super::child_renewal::FinishedEntry::Delivery,
             };
             finished_basis =

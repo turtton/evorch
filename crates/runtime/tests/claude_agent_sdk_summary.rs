@@ -11,6 +11,10 @@ mod claude_agent_sdk_support;
 mod false_checkpoint;
 #[path = "claude_agent_sdk_summary/finished_continuation.rs"]
 mod finished_continuation;
+// Drives lane deliveries and pauses the woken loop with the recovery fixtures' test seams.
+#[cfg(feature = "recovery-test-support")]
+#[path = "claude_agent_sdk_summary/finished_lane.rs"]
+mod finished_lane;
 #[cfg(feature = "recovery-test-support")]
 #[path = "claude_agent_sdk_summary/stopped_boundary.rs"]
 mod stopped_boundary;
