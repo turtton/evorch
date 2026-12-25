@@ -23,61 +23,89 @@ env:
 
 # No dependency cache on purpose: the cache budget belongs to the main builds of ci.yml.
 jobs:
-  probe:
-    name: probe (${{ matrix.group }})
+  # Round 1 (run 51754802703) probed every crate as it is on main. Round 2 probes what the
+  # port of the pipe, the peer authentication and the locks opens.
+  lower-layers:
+    name: lower layers (ported)
     runs-on: windows-latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: ipc
-            stages: lib,tests,bins,run
-            crates: >-
-              workbench-protocol workbench-authority test-socket-dir workbench-client
-              renderer-ipc core-instance core-launcher process-guard
-          - group: foundation
-            stages: lib,tests,run
-            crates: >-
-              event-bus secret-guard catalog reminder-schedule workspace-state issue-report
-              agents apply-patch config js-engine
-          - group: services
-            stages: lib,tests
-            crates: >-
-              sandbox storage browser providers model mock-openai routing tools test-support
-          - group: runtime
-            stages: lib,tests
-            crates: >-
-              recorder eval runtime workbench-web workbench-host
-          - group: products
-            stages: lib,tests,bins
-            crates: >-
-              evorch gui evorch-core evorch-offline evorch-js-worker core-client-e2e
-              browser-cef evorch-renderer
     steps:
+      # The image converts to CRLF by default; the patches and some fixtures compare LF.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Toolchain
+      - name: Toolchain and dependencies
         shell: bash
         run: |
           rustup show
           cargo --version
-          git config --get core.autocrlf || true
-      - name: Fetch the dependencies
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Build and run the tests of every ported crate
         shell: bash
-        run: cargo fetch --locked --target x86_64-pc-windows-msvc
-      - name: Probe every crate and target
-        shell: bash
-        env:
-          CRATES: ${{ matrix.crates }}
-          STAGES: ${{ matrix.stages }}
-        run: |
-          # shellcheck disable=SC2086 # a list of crate names
-          scripts/spike-windows-probe.sh spike-out "$STAGES" $CRATES
+        run: >-
+          scripts/spike-windows-probe.sh spike-out lib,tests,bins,run
+          windows-security workbench-protocol workbench-authority test-socket-dir
+          workbench-client renderer-ipc core-instance core-launcher process-guard
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: spike-windows-${{ matrix.group }}
+          name: spike-windows-lower-layers
+          path: spike-out
+          retention-days: 30
+
+  upper-layers:
+    name: upper layers (Unix names only)
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      # The image converts to CRLF by default; the patches and some fixtures compare LF.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Toolchain and dependencies
+        shell: bash
+        run: |
+          rustup show
+          cargo --version
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Climb the dependency graph
+        shell: bash
+        run: >-
+          scripts/spike-windows-layers.sh spike-out
+          sandbox storage browser providers model routing tools test-support
+          runtime recorder eval workbench-host evorch-offline evorch-js-worker
+          evorch-renderer evorch-core
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike-windows-upper-layers
+          path: spike-out
+          retention-days: 30
+
+  products:
+    name: CLI and window
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      # The image converts to CRLF by default; the patches and some fixtures compare LF.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Toolchain and dependencies
+        shell: bash
+        run: |
+          rustup show
+          cargo --version
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Build the CLI and the window
+        shell: bash
+        run: scripts/spike-windows-products.sh spike-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike-windows-products
           path: spike-out
           retention-days: 30

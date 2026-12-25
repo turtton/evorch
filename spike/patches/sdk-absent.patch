@@ -1,0 +1,41 @@
+diff --git a/crates/providers/src/client.rs b/crates/providers/src/client.rs
+index 96a41fc..94b96a7 100644
+--- a/crates/providers/src/client.rs
++++ b/crates/providers/src/client.rs
+@@ -52,6 +52,7 @@ pub trait SummaryBoundaryHost: Send + Sync {
+     /// # Errors
+     /// The boundary is not a compaction of this run, the old session or its record does not match
+     /// `before`, or the candidate could not be started.
++    #[cfg(not(windows))]
+     async fn stage_summary_boundary(
+         &self,
+         request: &ChatRequest,
+@@ -70,6 +71,7 @@ pub trait SummaryBoundaryHost: Send + Sync {
+     ///
+     /// # Errors
+     /// As [`Self::stage_summary_boundary`], and the boundary record of the run refuses it.
++    #[cfg(not(windows))]
+     async fn stage_summary_boundary_over_open_batch(
+         &self,
+         request: &ChatRequest,
+@@ -243,6 +245,7 @@ pub trait ResidentLaunchHost: Send + Sync {
+     /// As [`SummaryBoundaryHost::stage_summary_boundary`], and the launch was prepared for
+     /// another run or by another client, or the boundary carries no restart fact.
+     #[doc(hidden)]
++    #[cfg(not(windows))]
+     async fn stage_summary_placed(
+         &self,
+         _request: &ChatRequest,
+diff --git a/crates/providers/src/provider/mod.rs b/crates/providers/src/provider/mod.rs
+index 7fe8961..2f38044 100644
+--- a/crates/providers/src/provider/mod.rs
++++ b/crates/providers/src/provider/mod.rs
+@@ -17,7 +17,7 @@ pub mod claude;
+ pub mod cursor;
+ 
+ // ADR 0048: resident Claude Agent SDK backend of `anthropic-subscription`.
+-#[cfg(any(unix, windows))]
++#[cfg(not(windows))] // SPIKE: what happens where the SDK backend is not compiled.
+ pub mod claude_agent_sdk;
+ 
+ /// A run reached a terminal state: ends its Claude Agent SDK session, process

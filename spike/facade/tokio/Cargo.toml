@@ -1,0 +1,9 @@
+[package]
+name = "spike-tokio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+spike-std = { path = "../std" }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt", "signal"] }

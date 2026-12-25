@@ -24,7 +24,10 @@ errors=$out/errors.tsv
 : >"$results"
 : >"$errors"
 
-metadata=$(cargo metadata --no-deps --locked --format-version 1) || exit 2
+# shellcheck disable=SC2086 # flags is a list
+flags=${SPIKE_CARGO_FLAGS:---locked}
+
+metadata=$(cargo metadata --no-deps $flags --format-version 1) || exit 2
 
 has_target() { # <crate> <kind>
   jq -e --arg c "$1" --arg k "$2" \
@@ -85,10 +88,10 @@ probe() { # <crate> <stage> <cargo args>...
 for crate in "$@"; do
   for stage in ${stages//,/ }; do
     case $stage in
-      lib) has_target "$crate" lib && probe "$crate" lib check --locked --keep-going -p "$crate" --lib ;;
-      tests) probe "$crate" tests check --locked --keep-going -p "$crate" --tests ;;
-      bins) has_target "$crate" bin && probe "$crate" bins build --locked --keep-going -p "$crate" --bins ;;
-      run) probe "$crate" run test --locked --no-fail-fast -p "$crate" ;;
+      lib) has_target "$crate" lib && probe "$crate" lib check $flags --keep-going -p "$crate" --lib ;;
+      tests) probe "$crate" tests check $flags --keep-going -p "$crate" --tests ;;
+      bins) has_target "$crate" bin && probe "$crate" bins build $flags --keep-going -p "$crate" --bins ;;
+      run) probe "$crate" run test $flags --no-fail-fast -p "$crate" ;;
       *) echo "unknown stage $stage" >&2; exit 2 ;;
     esac
   done

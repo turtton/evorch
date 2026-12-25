@@ -1,0 +1,23 @@
+diff --git a/crates/gui/Cargo.toml b/crates/gui/Cargo.toml
+index ea21aca6..e5e38e04 100644
+--- a/crates/gui/Cargo.toml
++++ b/crates/gui/Cargo.toml
+@@ -54,7 +54,6 @@ arboard = "3.6"
+ raw-window-handle = "0.6"
+ rustix = { version = "1", features = ["event", "pipe", "process", "fs"] }
+ alacritty_terminal = { workspace = true }
+-ashpd = { workspace = true }
+ eframe = { workspace = true }
+ # eframe is built without `winit/default` (see the workspace manifest); naming winit here keeps its
+ # default features (Wayland client-side decorations, dlopen-ed libwayland).
+@@ -117,6 +116,10 @@ web-sys = { version = "0.3", features = [
+     "Window",
+ ] }
+ 
++# SPIKE: ashpd (XDG portals) does not compile on Windows.
++[target.'cfg(unix)'.dependencies]
++ashpd = { workspace = true }
++
+ [target.'cfg(target_os = "linux")'.dependencies]
+ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+ process-guard = { path = "../process-guard" }

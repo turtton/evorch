@@ -1,0 +1,28 @@
+diff --git a/crates/evorch-core/src/federation/connector.rs b/crates/evorch-core/src/federation/connector.rs
+--- a/crates/evorch-core/src/federation/connector.rs
++++ b/crates/evorch-core/src/federation/connector.rs
+@@ -162,8 +162,9 @@
+             .stdin(Stdio::piped())
+             .stdout(Stdio::piped())
+             .stderr(Stdio::null())
+-            .kill_on_drop(true)
+-            .process_group(0);
++            .kill_on_drop(true);
++        #[cfg(not(windows))] // SPIKE stub: tokio's process_group is an inherent Unix method.
++        command.process_group(0);
+         let mut relay = command
+             .spawn()
+             .map_err(|e| LinkError::Unreachable(format!("cannot start the relay: {e}")))?;
+diff --git a/crates/evorch-core/src/unix.rs b/crates/evorch-core/src/unix.rs
+--- a/crates/evorch-core/src/unix.rs
++++ b/crates/evorch-core/src/unix.rs
+@@ -133,6 +133,9 @@
+     mut shutdown: watch::Receiver<bool>,
+     log: &ConnectionLog,
+ ) -> io::Result<()> {
++    #[cfg(windows)] // SPIKE stub: the pipe verifier takes a pipe, the facade stream is none.
++    let verified_peer: workbench_authority::LocalConnection = unimplemented!();
++    #[cfg(not(windows))]
+     let verified_peer = workbench_authority::verify_unix_peer(&stream)?;
+     let (mut read, write) = stream.into_split();
+     let max_frame_bytes = backend.wire_limits().max_frame_bytes;

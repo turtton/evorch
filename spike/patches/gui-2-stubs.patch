@@ -1,0 +1,468 @@
+diff --git a/crates/core-launcher/src/lib.rs b/crates/core-launcher/src/lib.rs
+index 58ccb772..66419948 100644
+--- a/crates/core-launcher/src/lib.rs
++++ b/crates/core-launcher/src/lib.rs
+@@ -6,7 +6,9 @@ pub mod budget;
+ pub mod handoff;
+ #[cfg(unix)]
+ pub mod successor;
+-#[cfg(unix)]
++#[cfg(windows)]
++#[path = "successor_unsupported.rs"]
++pub mod successor;
+ pub mod update_paths;
+ 
+ pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
+diff --git a/crates/core-launcher/src/successor_unsupported.rs b/crates/core-launcher/src/successor_unsupported.rs
+new file mode 100644
+index 00000000..aea410df
+--- /dev/null
++++ b/crates/core-launcher/src/successor_unsupported.rs
+@@ -0,0 +1,106 @@
++//! SPIKE stub: starting a core in place of a stopped one is refused on Windows. Only the
++//! types the window's update flow names are here; no [`Successor`] can exist.
++use crate::{CoreBinary, LaunchError, Launcher};
++use core_instance::LaunchGuard;
++use std::{convert::Infallible, io, process::Command, process::ExitStatus, time::Duration};
++
++fn unsupported() -> LaunchError {
++    io::Error::new(
++        io::ErrorKind::Unsupported,
++        "replacing the running core is not supported on Windows",
++    )
++    .into()
++}
++
++pub async fn wait_lifetime_free(
++    _guard: &LaunchGuard,
++    _within: Duration,
++) -> Result<bool, LaunchError> {
++    Err(unsupported())
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Readiness {
++    Ready,
++    Exited(ExitStatus),
++    NotAnswering,
++    OtherCore,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Reaped {
++    Reaped,
++    NotReaped,
++}
++
++pub struct Successor(Infallible);
++
++impl Launcher {
++    pub fn spawn_under(
++        &self,
++        _guard: &LaunchGuard,
++        _binary: &CoreBinary,
++        _env: &EnvPolicy,
++    ) -> Result<Successor, LaunchError> {
++        Err(unsupported())
++    }
++    pub fn spawn_after_clean_stop(
++        &self,
++        _guard: &LaunchGuard,
++        _binary: &CoreBinary,
++        _env: &EnvPolicy,
++    ) -> Result<Successor, LaunchError> {
++        Err(unsupported())
++    }
++}
++
++impl Successor {
++    pub fn pid(&self) -> u32 {
++        match self.0 {}
++    }
++    pub fn try_alive(&mut self) -> bool {
++        match self.0 {}
++    }
++    pub async fn wait_ready(
++        &mut self,
++        _launcher: &Launcher,
++        _guard: &LaunchGuard,
++        _within: Duration,
++    ) -> Result<Readiness, LaunchError> {
++        match self.0 {}
++    }
++    pub async fn reap_within(&mut self, _term_grace: Duration, _kill_wait: Duration) -> Reaped {
++        match self.0 {}
++    }
++    pub fn handle(&self) -> CoreChild {
++        match self.0 {}
++    }
++    pub fn detach(self) {
++        match self.0 {}
++    }
++}
++
++#[derive(Clone)]
++pub struct CoreChild(Infallible);
++
++impl CoreChild {
++    pub fn pid(&self) -> u32 {
++        match self.0 {}
++    }
++    pub fn has_exited(&self) -> bool {
++        match self.0 {}
++    }
++    pub fn kill_now(&self) {
++        match self.0 {}
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct EnvPolicy;
++
++impl EnvPolicy {
++    pub fn current() -> Self {
++        Self
++    }
++    pub fn apply(&self, _command: &mut Command) {}
++}
+diff --git a/crates/core-launcher/src/update_paths.rs b/crates/core-launcher/src/update_paths.rs
+index 33db1baf..4d3b587c 100644
+--- a/crates/core-launcher/src/update_paths.rs
++++ b/crates/core-launcher/src/update_paths.rs
+@@ -6,11 +6,14 @@
+ //! [`recheck`] must run immediately before each start: a path whose identity moved is a
+ //! different file.
+ use crate::CoreBinary;
++#[cfg(unix)]
++use std::os::unix::fs::MetadataExt;
+ use std::{
+     fs, io,
+-    os::unix::fs::MetadataExt,
+-    path::{Component, Path, PathBuf},
++    path::{Path, PathBuf},
+ };
++#[cfg(unix)]
++use std::path::Component;
+ use workbench_protocol::namespaces::lifecycle::update::FileIdentity;
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -24,6 +27,13 @@ fn refused(reason: &'static str) -> io::Error {
+     io::Error::new(io::ErrorKind::PermissionDenied, reason)
+ }
+ 
++/// SPIKE stub: every entry is refused, so no identity is ever compared.
++#[cfg(windows)]
++pub fn inspect(_root: &Path, _relative: &Path) -> io::Result<Entry> {
++    Err(refused("update entries are not supported on Windows"))
++}
++
++#[cfg(unix)]
+ pub fn identity(metadata: &fs::Metadata) -> FileIdentity {
+     FileIdentity {
+         dev: metadata.dev(),
+@@ -36,6 +46,7 @@ pub fn identity(metadata: &fs::Metadata) -> FileIdentity {
+ 
+ /// `relative` is a path of plain components. Symlinks may be followed, but the result has to
+ /// stay below `root`; an executable outside it is not an entry of this output.
++#[cfg(unix)]
+ pub fn inspect(root: &Path, relative: &Path) -> io::Result<Entry> {
+     let root = fs::canonicalize(root)?;
+     if !root.is_dir() {
+@@ -81,7 +92,7 @@ pub fn recheck(root: &Path, entry: &Entry) -> io::Result<()> {
+     Ok(())
+ }
+ 
+-#[cfg(test)]
++#[cfg(all(test, unix))]
+ mod tests {
+     use super::*;
+     use std::{
+diff --git a/crates/gui/Cargo.toml b/crates/gui/Cargo.toml
+index e5e38e04..1b94c0e4 100644
+--- a/crates/gui/Cargo.toml
++++ b/crates/gui/Cargo.toml
+@@ -65,7 +65,7 @@ portable-pty = { workspace = true }
+ tempfile = { workspace = true }
+ tracing-subscriber = { workspace = true }
+ # The timer `rt` hands to on the desktop.
+-tokio = { workspace = true, features = ["time"] }
++tokio = { workspace = true, features = ["time", "rt-multi-thread"] }
+ core-instance = { path = "../core-instance" }
+ core-launcher = { path = "../core-launcher" }
+ renderer-ipc = { path = "../renderer-ipc" }
+diff --git a/crates/gui/src/attachments.rs b/crates/gui/src/attachments.rs
+index 31bfdbe4..81ec5aef 100644
+--- a/crates/gui/src/attachments.rs
++++ b/crates/gui/src/attachments.rs
+@@ -416,7 +416,7 @@ impl Drop for AttachmentIo {
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(unix)]
+ fn choose_files() -> Result<Vec<PathBuf>, String> {
+     tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+@@ -450,6 +450,12 @@ fn choose_files() -> Result<Vec<PathBuf>, String> {
+         })
+ }
+ 
++/// SPIKE stub: no native file dialog on Windows yet.
++#[cfg(windows)]
++fn choose_files() -> Result<Vec<PathBuf>, String> {
++    Err("Choosing files is not available on Windows".into())
++}
++
+ /// A browser tab has no portal file chooser.
+ #[cfg(target_arch = "wasm32")]
+ fn choose_files() -> Result<Vec<PathBuf>, String> {
+diff --git a/crates/gui/src/core_client/connection/data.rs b/crates/gui/src/core_client/connection/data.rs
+index 1236bc2f..e8a873df 100644
+--- a/crates/gui/src/core_client/connection/data.rs
++++ b/crates/gui/src/core_client/connection/data.rs
+@@ -209,7 +209,10 @@ async fn receive(
+     source: DataSource,
+ ) -> Result<(), DataClientError> {
+     let epoch = client.server_hello().instance_epoch.0;
++    #[cfg(unix)]
+     let channel = DataChannel::connect(endpoint).await?;
++    #[cfg(windows)]
++    let channel = DataChannel::from_stream(core_instance::connect_pipe(&endpoint)?.0).await?;
+     match source {
+         DataSource::AgentFrames {
+             scope,
+diff --git a/crates/gui/src/core_client/features/browser/external.rs b/crates/gui/src/core_client/features/browser/external.rs
+index bbc79cdc..14090fa9 100644
+--- a/crates/gui/src/core_client/features/browser/external.rs
++++ b/crates/gui/src/core_client/features/browser/external.rs
+@@ -31,12 +31,17 @@
+ use std::{
+     collections::VecDeque,
+     future::Future,
+-    os::fd::OwnedFd,
+     path::PathBuf,
+     pin::Pin,
+     sync::{Arc, Mutex, PoisonError},
+ };
+ 
++#[cfg(unix)]
++use std::os::fd::OwnedFd;
++/// SPIKE stub: nothing opens a file for the system on Windows.
++#[cfg(windows)]
++use std::os::windows::io::OwnedHandle as OwnedFd;
++
+ use workbench_protocol::namespaces::{artifacts::ArtifactRef, browser::data::MediaType};
+ 
+ use super::{observation, view_image};
+@@ -49,8 +54,12 @@ use crate::core_client::{
+     transcript::artifacts::OpenArtifact,
+ };
+ 
++#[cfg(unix)]
++mod portal;
++#[cfg(windows)]
++#[path = "external/portal_unsupported.rs"]
+ mod portal;
+-#[cfg(test)]
++#[cfg(all(test, unix))]
+ mod tests;
+ 
+ /// The first tag of the data requests this makes for images; they run up to the observation's
+diff --git a/crates/gui/src/core_client/features/browser/external/portal_unsupported.rs b/crates/gui/src/core_client/features/browser/external/portal_unsupported.rs
+new file mode 100644
+index 00000000..d4b8ace7
+--- /dev/null
++++ b/crates/gui/src/core_client/features/browser/external/portal_unsupported.rs
+@@ -0,0 +1,22 @@
++//! SPIKE stub: opening a page or an image in the default app is refused on Windows.
++use super::{OwnedFd, Portal};
++use std::{future::Future, io, path::Path, pin::Pin};
++
++pub(super) fn prepare(_dir: &Path, _bytes: &[u8], _suffix: &str) -> io::Result<OwnedFd> {
++    Err(io::ErrorKind::Unsupported.into())
++}
++
++struct Refused;
++
++pub(super) fn system() -> Box<dyn Portal> {
++    Box::new(Refused)
++}
++
++impl Portal for Refused {
++    fn open_file(
++        &mut self,
++        _file: OwnedFd,
++    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + '_>> {
++        Box::pin(async { Err("not supported on Windows".to_owned()) })
++    }
++}
+diff --git a/crates/gui/src/core_client/features/workspace/folder_picker.rs b/crates/gui/src/core_client/features/workspace/folder_picker.rs
+index 308bb043..ddef6060 100644
+--- a/crates/gui/src/core_client/features/workspace/folder_picker.rs
++++ b/crates/gui/src/core_client/features/workspace/folder_picker.rs
+@@ -23,7 +23,7 @@ impl FolderPicker for PortalPicker {
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(unix)]
+ fn choose_folder() -> Option<PathBuf> {
+     let runtime = tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+@@ -53,7 +53,8 @@ fn choose_folder() -> Option<PathBuf> {
+ }
+ 
+ /// A browser has no portal to ask: the dialog takes the path as typed.
+-#[cfg(target_arch = "wasm32")]
++// SPIKE: the same on Windows, where a native dialog is still to be chosen.
++#[cfg(not(unix))]
+ fn choose_folder() -> Option<PathBuf> {
+     None
+ }
+diff --git a/crates/gui/src/core_client/update/flow.rs b/crates/gui/src/core_client/update/flow.rs
+index a2769d02..02cb6d02 100644
+--- a/crates/gui/src/core_client/update/flow.rs
++++ b/crates/gui/src/core_client/update/flow.rs
+@@ -700,12 +700,16 @@ impl Flow {
+             return;
+         };
+         if child.alive() {
++            #[cfg(unix)]
+             child.signal(rustix::process::Signal::TERM);
+             let deadline = Instant::now() + self.timing.gui_grace;
+             while child.alive() && Instant::now() < deadline {
+                 sleep(Duration::from_millis(20)).await;
+             }
+             if child.alive() {
++                #[cfg(windows)]
++                child.kill();
++                #[cfg(unix)]
+                 child.signal(rustix::process::Signal::KILL);
+                 let deadline = Instant::now() + self.timing.gui_grace;
+                 while child.alive() && Instant::now() < deadline {
+diff --git a/crates/gui/src/core_client/update/handoff.rs b/crates/gui/src/core_client/update/handoff.rs
+index 3b599b28..c6fa3f70 100644
+--- a/crates/gui/src/core_client/update/handoff.rs
++++ b/crates/gui/src/core_client/update/handoff.rs
+@@ -8,15 +8,19 @@
+ //! reads end-of-file and keeps itself open.
+ use super::hold::GuiChild;
+ use core_launcher::successor::EnvPolicy;
++#[cfg(unix)]
+ use std::{
+-    fs::File,
+-    io::{self, BufRead, BufReader, Write},
++    io::{BufRead, BufReader},
+     os::{
+         fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+         unix::process::CommandExt,
+     },
+-    path::Path,
+     process::{Command, Stdio},
++};
++use std::{
++    fs::File,
++    io::{self, Write},
++    path::Path,
+     time::Duration,
+ };
+ use tokio::sync::oneshot;
+@@ -37,7 +41,19 @@ pub enum Report {
+     Ended,
+ }
+ 
++/// SPIKE stub: a window cannot be replaced on Windows.
++#[cfg(windows)]
++pub fn spawn_gui(
++    _gui: &Path,
++    _config_dir: &Path,
++    _core_pid: u32,
++    _env: &EnvPolicy,
++) -> io::Result<(GuiChild, oneshot::Receiver<Report>)> {
++    Err(io::ErrorKind::Unsupported.into())
++}
++
+ /// Start the new window. The returned receiver yields what it reports (or that it ended).
++#[cfg(unix)]
+ pub fn spawn_gui(
+     gui: &Path,
+     config_dir: &Path,
+@@ -107,7 +123,13 @@ pub enum Decision {
+ }
+ 
+ impl Expect {
++    /// SPIKE stub: no handle is taken over on Windows.
++    #[cfg(windows)]
++    pub fn from_fd(_fd: i32, _pid: u32) -> io::Result<Self> {
++        Err(io::ErrorKind::Unsupported.into())
++    }
+     /// Take over `fd`, which must be a pipe at 3 or above; it is made close-on-exec.
++    #[cfg(unix)]
+     pub fn from_fd(fd: i32, pid: u32) -> io::Result<Self> {
+         let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidInput, reason.to_owned());
+         if fd < 3 {
+diff --git a/crates/gui/src/core_client/update/hold.rs b/crates/gui/src/core_client/update/hold.rs
+index 7067f20a..8a178573 100644
+--- a/crates/gui/src/core_client/update/hold.rs
++++ b/crates/gui/src/core_client/update/hold.rs
+@@ -85,8 +85,13 @@ impl GuiChild {
+         self.try_wait().is_none()
+     }
+ 
++    /// SPIKE stub: no window is started on Windows, so there is none to end.
++    #[cfg(windows)]
++    pub fn kill(&self) {}
++
+     /// Signal a window that has not been reaped. Reaping is `try_wait` under this same lock, so a
+     /// window another holder already collected is not signalled by its number.
++    #[cfg(unix)]
+     pub fn signal(&self, signal: rustix::process::Signal) {
+         let mut child = self.lock();
+         if !matches!(child.try_wait(), Ok(None)) {
+diff --git a/crates/gui/src/core_client/update/install.rs b/crates/gui/src/core_client/update/install.rs
+index 70f53358..71b1fc17 100644
+--- a/crates/gui/src/core_client/update/install.rs
++++ b/crates/gui/src/core_client/update/install.rs
+@@ -58,7 +58,14 @@ pub fn nix_candidates(home: Option<&Path>, is_executable: impl Fn(&Path) -> bool
+         .collect()
+ }
+ 
++/// SPIKE stub: there is no Nix on Windows.
++#[cfg(windows)]
++pub fn installed_nix() -> Vec<PathBuf> {
++    Vec::new()
++}
++
+ /// [`nix_candidates`] on this machine.
++#[cfg(unix)]
+ pub fn installed_nix() -> Vec<PathBuf> {
+     use std::os::unix::fs::PermissionsExt;
+     let home = std::env::var_os("HOME").map(PathBuf::from);
+diff --git a/crates/gui/src/core_client/update/notice_view.rs b/crates/gui/src/core_client/update/notice_view.rs
+index 5bbfc989..9e5e47a5 100644
+--- a/crates/gui/src/core_client/update/notice_view.rs
++++ b/crates/gui/src/core_client/update/notice_view.rs
+@@ -12,9 +12,10 @@ use crate::theme::{
+     widgets::{icon_button, soft_frame},
+ };
+ use core_launcher::CoreBinary;
++#[cfg(unix)]
++use std::os::unix::process::CommandExt;
+ use std::{
+     io,
+-    os::unix::process::CommandExt,
+     path::{Path, PathBuf},
+     process::{Child, Command, Stdio},
+ };
+@@ -147,8 +148,9 @@ pub fn spawn_gui(notice: &Notice, config_dir: &Path) -> io::Result<Child> {
+         .arg(config_dir)
+         .stdin(Stdio::null())
+         .stdout(Stdio::null())
+-        .stderr(Stdio::null())
+-        .process_group(0);
++        .stderr(Stdio::null());
++    #[cfg(unix)]
++    command.process_group(0);
+     #[cfg(target_os = "linux")]
+     core_launcher::successor::EnvPolicy::current().apply(&mut command);
+     command.spawn()
