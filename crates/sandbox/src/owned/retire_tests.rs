@@ -212,7 +212,7 @@ fn pausing(pgid: u32, keep: &[u32], deadline: std::time::Instant) -> Result<(), 
     crate::group::wait_until_only(pgid, keep, deadline)
 }
 
-fn signals_sent() -> Vec<u32> {
+fn signals_sent() -> Vec<(u32, std::thread::ThreadId)> {
     crate::process::GROUP_SIGNALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -223,9 +223,13 @@ fn signals_sent() -> Vec<u32> {
 //        select loop drops the wait when a pipe read wins
 // When: a second wait confirms the group, reaps the launcher and retires the child, and only
 //       then the paused confirmation resumes and ends
-// Then: nothing signals the group id after the retirement, and the entry leaves as reaped
+// Then: every signal to the group came from the thread that polled the two waits, never from a
+//       blocking task the cancelled wait left behind (which could signal after the retirement),
+//       and the entry leaves as reaped
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_confirmation_signals_nothing_after_the_retirement() {
+    // The test's future, and with it both waits, is polled on this thread.
+    let owner = std::thread::current().id();
     let ledger = SpawnLedger::new();
     let (mut child, descendant) = spawn_child(&ledger, false).await;
     child.set_group_wait(pausing);
@@ -240,7 +244,6 @@ async fn an_abandoned_confirmation_signals_nothing_after_the_retirement() {
         _ = child.wait() => panic!("the wait ended before its confirmation paused"),
     }
     child.wait().await.unwrap();
-    let retired = signals_sent().len();
     tokio::task::spawn_blocking(|| {
         PAUSE_RESUME.wait();
         PAUSE_DONE.wait();
@@ -248,10 +251,13 @@ async fn an_abandoned_confirmation_signals_nothing_after_the_retirement() {
     .await
     .unwrap();
 
-    let after: Vec<u32> = signals_sent()[retired..].to_vec();
+    let elsewhere: Vec<_> = signals_sent()
+        .into_iter()
+        .filter(|(group, sender)| *group == pgid && *sender != owner)
+        .collect();
     assert!(
-        !after.contains(&pgid),
-        "group {pgid} signalled after its retirement: {after:?}"
+        elsewhere.is_empty(),
+        "group {pgid} was signalled from another thread than the waits': {elsewhere:?}"
     );
     assert_eq!(ledger.child_stats(), REAPED);
     assert!(not_running(descendant), "{descendant} still runs");

@@ -1559,6 +1559,31 @@ jobs:
           cargo nextest run --locked -p sandbox --lib
           -E 'test(/^owned::retire_tests::/)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 3b: the clean stop, its signal reader and shutdown watchdog, and the
+      # cold-boot proof on aarch64-darwin.
+      - name: Clean stop, signal reader and shutdown watchdog on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --lib --bin evorch-core
+          -E 'test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
+          | test(/^recovery_service::/) | test(/^darwin_entry_tests::/)
+          | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/))'
+          --success-output immediate --no-tests fail
+      - name: Cold-boot proof and handoff description on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p core-instance -p core-launcher --lib
+          -E 'test(/^cold_boot_proof::/) | test(/^handoff_description::/)'
+          --success-output immediate --no-tests fail
+      - name: Clean cold boot and clean retirement in the runtime on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p runtime --lib
+          -E 'test(/^quiesce::cold_restart_tests::/)
+          | test(/^quiesce::refusal_tests::a_clean_retirement_leaves_the_unstarted_launch_to_the_clean_stop$/)
+          | test(/^sdk_rejection::loop_tests::the_fence_follows_stop_cancel_and_clean_retirement$/)
+          | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/)'
+          --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
   # compiled profiles through /usr/bin/sandbox-exec. They are ignored elsewhere,
@@ -1592,7 +1617,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|crates/evorch-core/src/(restart|lifecycle)|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1737,6 +1762,16 @@ jobs:
         run: >-
           cargo nextest run --locked -p workbench-host
           --test claude_sdk_setup --test claude_sdk_sign_in
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3b: a clean stop on aarch64-darwin retires an idle SDK session (these
+      # need the bundle; the rest of the clean-stop cases run in macos-core-lifecycle).
+      - name: Clean stop of an idle SDK session on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p evorch-core --lib
+          -E 'test(/^restart::tests::clean_stop::/) & test(/idle_sdk_session/)'
           --success-output immediate --no-tests fail
       - name: Claude Agent SDK survivor test on macOS
         if: steps.scope.outputs.run == 'true'

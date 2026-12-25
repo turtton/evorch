@@ -20,7 +20,7 @@ pub use diagnostic::{
     PreparationFailure, PreparationStage,
 };
 use diagnostic::{FailureCause, classify_failure};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod clean_stop;
 mod finalization;
 #[cfg(target_os = "linux")]
@@ -109,9 +109,9 @@ pub struct RestartSnapshot {
     pub resolving: Option<workbench_protocol::namespaces::lifecycle::restart::RestartResolution>,
 }
 struct State {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     clean_stop: Option<clean_stop::CleanStop>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     shutdown_watchdog: Option<crate::lifecycle::shutdown_watchdog::Observer>,
     #[cfg(target_os = "linux")]
     resolution: Option<Arc<resolution::Reservation>>,
@@ -255,9 +255,15 @@ impl RestartCoordinator {
             producers,
             preparing,
             state: Mutex::new(State {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
                 shutdown_watchdog: None,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
                 clean_stop: None,
                 #[cfg(target_os = "linux")]
                 resolution: None,
@@ -307,7 +313,7 @@ impl RestartCoordinator {
             .expect("runtime already has another lifecycle owner");
         coordinator
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn set_shutdown_watchdog(
         &self,
         observer: crate::lifecycle::shutdown_watchdog::Observer,
@@ -1175,7 +1181,10 @@ async fn producer_change(receivers: &mut [watch::Receiver<u64>]) {
     })
     .await
 }
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod shutdown_watchdog_tests;
 #[cfg(test)]
 pub(crate) mod tests;

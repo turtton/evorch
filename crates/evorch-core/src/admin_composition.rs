@@ -10,7 +10,7 @@ use workbench_host::bootstrap::BootstrappedHost;
 pub mod capability;
 mod recovery;
 mod restart;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl crate::restart::RestartCoordinator {
     /// Invoke the internal shutdown owner with this host's authoritative
     /// bindings. No management operation or protocol command is installed.

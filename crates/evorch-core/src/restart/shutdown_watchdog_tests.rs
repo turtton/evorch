@@ -324,6 +324,7 @@ fn runtime_drop_unit_child() {
     panic!("runtime Drop returned despite the blocked worker");
 }
 
+#[cfg(target_os = "linux")]
 fn signal_hook_child(case: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -343,6 +344,7 @@ fn signal_hook_child(case: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+#[cfg(target_os = "linux")]
 #[test]
 fn real_inbox_received_and_stopped_hooks_cover_both_event_orders() {
     for case in [
@@ -354,10 +356,12 @@ fn real_inbox_received_and_stopped_hooks_cover_both_event_orders() {
         signal_hook_child(case);
     }
 }
+#[cfg(target_os = "linux")]
 #[test]
 fn real_signal_between_before_hook_and_read_is_not_lost_before_capture() {
     signal_hook_child("between-hook-and-read");
 }
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "subprocess-only: existing entry shim blocks real process signals"]
 fn real_inbox_hook_child() {
@@ -656,4 +660,106 @@ fn mandatory_watchdog_setup_failure_returns_the_unconsumed_context() {
             assert_eq!(*failure.context, "unconsumed planned boot context");
         }
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn darwin_child(test: &str, entry: &str, case: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("restart::shutdown_watchdog_tests::{test}"),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("EVORCH_MASKED_TEST_CHILD", entry)
+        .env("EVORCH_WATCHDOG_UNIT_CASE", case)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{case}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+/// The darwin reader forwards a signal it took; reading it from the pipe is the receipt, and
+/// the watchdog hook publishes it, before or after a capture.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn darwin_reader_receipt_publishes_the_signal_in_both_event_orders() {
+    for case in ["signal-first", "capture-first"] {
+        darwin_child("darwin_reader_hook_child", "1", case);
+    }
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "subprocess-only: the entry shim blocks real process signals"]
+fn darwin_reader_hook_child() {
+    use crate::lifecycle::OperatorSignals;
+    let case = std::env::var("EVORCH_WATCHDOG_UNIT_CASE").unwrap();
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut signals = OperatorSignals::new(crate::signal_test_entry::mask()).unwrap();
+    signals.set_shutdown_watchdog(observer.clone()).unwrap();
+    let signal_first = case == "signal-first";
+    if !signal_first {
+        observer.capture_started();
+    }
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+        .unwrap();
+    runtime.block_on(signals.received());
+    assert_eq!(signals.receipts(), 1);
+    if signal_first {
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (NORMAL, NORMAL_KIND)
+        );
+        clock.advance_to(700, &observer);
+        observer.capture_started();
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED + 700, PLANNED_KIND)
+        );
+    } else {
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED, PLANNED_KIND)
+        );
+    }
+}
+/// A `SIGTERM` already pending when the entry registers the watchdog's kqueue is not reported
+/// by the kqueue itself; the entry's `sigpending` check makes the watcher see it anyway, and the
+/// reader still takes it exactly once.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn darwin_watcher_sees_a_signal_pending_before_entry_and_the_reader_takes_it_once() {
+    darwin_child("darwin_pending_at_entry_child", "pending-term", "pending");
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "subprocess-only: the entry shim raises SIGTERM before registering the kqueue"]
+fn darwin_pending_at_entry_child() {
+    use crate::lifecycle::OperatorSignals;
+    let inbox = crate::signal_test_entry::mask().inbox().unwrap();
+    let (sender, probes) = test_clock::probe();
+    TestClock::with_probe(sender)
+        .run_with_inbox((), inbox, |(), runtime, inbox, observer| {
+            test_clock::wire(&observer);
+            observer.watch_signals();
+            let wait = next_wait(&probes, |wait| wait.deadline.is_some());
+            assert_eq!(wait.deadline, Some((NORMAL, NORMAL_KIND)));
+            assert!(!wait.inbox, "an observed signal is not polled again");
+            let _entered = runtime.enter();
+            let mut signals = OperatorSignals::from_inbox(inbox)?;
+            runtime.block_on(signals.received());
+            assert_eq!(signals.receipts(), 1);
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+        .unwrap();
 }

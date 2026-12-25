@@ -1,5 +1,5 @@
 //! Linux-only bounded syscall surface. No logging on the termination path.
-use super::state::Kind;
+use super::{NORMAL_DIAGNOSTIC, PLANNED_DIAGNOSTIC, state::Kind};
 use std::{
     ffi::{c_int, c_short, c_void},
     fs::{File, OpenOptions},
@@ -56,12 +56,16 @@ const O_NONBLOCK: c_int = if MIPS {
 } else {
     0x800
 };
-const PLANNED_DIAGNOSTIC: &[u8] =
-    b"evorch-core: planned shutdown exceeded 10s; exiting with code 74\n";
-// Does not claim a cause: it is not known whether a writer, a join or a drop stalled.
-const NORMAL_DIAGNOSTIC: &[u8] = b"evorch-core: shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed; exiting with code 74\n";
-// POSIX minimum PIPE_BUF: one write is atomic and never partially blocks.
-const _: () = assert!(PLANNED_DIAGNOSTIC.len() < 512 && NORMAL_DIAGNOSTIC.len() < 512);
+
+/// The descriptor the watcher polls for a pending signal: on Linux the signalfd inbox itself.
+pub(super) trait Watched {
+    fn watched_fd(&self) -> RawFd;
+}
+impl<T: AsRawFd> Watched for T {
+    fn watched_fd(&self) -> RawFd {
+        self.as_raw_fd()
+    }
+}
 
 pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: fcntl validates the integer and returns exclusive fd ownership.

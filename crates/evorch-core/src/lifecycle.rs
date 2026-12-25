@@ -45,19 +45,23 @@ impl IdleGrace {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod shutdown_watchdog;
 #[cfg(target_os = "linux")]
+#[path = "lifecycle/signals/linux.rs"]
 pub mod signals;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "lifecycle/signals/darwin.rs"]
+pub mod signals;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use signals::OperatorSignals;
 /// Signal handles are installed before publishing readiness, in both production and workers.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 pub struct OperatorSignals {
     terminate: tokio::signal::unix::Signal,
     interrupt: tokio::signal::unix::Signal,
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 impl OperatorSignals {
     pub fn new() -> std::io::Result<Self> {
         Ok(Self {
@@ -74,16 +78,16 @@ pub mod control;
 #[cfg(target_os = "linux")]
 pub mod finalization;
 pub(crate) mod loop_host;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod product_exit;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod stop;
 mod web_switch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use crate::restart::clean_stop::{CleanStop, CleanStopOrigin, CleanStopProgress};
 use loop_host::LoopHost;
 pub struct LifecycleDriver {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     watchdog: Option<shutdown_watchdog::Observer>,
     control: control::ControlDrainHandle,
     control_requests: tokio::sync::mpsc::UnboundedReceiver<control::Request>,
@@ -92,9 +96,9 @@ pub struct LifecycleDriver {
     finalization: finalization::FinalizationHandle,
     #[cfg(target_os = "linux")]
     finalization_inbox: Option<finalization::FinalizationInbox>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: stop::StopHandle,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop_requests: tokio::sync::mpsc::UnboundedReceiver<stop::Request>,
     /// Where the settings area asks for another `[web]`, and the state it shares with the core.
     web_control: Option<(
@@ -114,10 +118,10 @@ impl LifecycleDriver {
         let restart = crate::restart::RestartCoordinator::new(host);
         #[cfg(target_os = "linux")]
         let (finalization, inbox) = finalization::channel(restart.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             watchdog: None,
             control: control::ControlDrainHandle(send),
             control_requests,
@@ -126,9 +130,9 @@ impl LifecycleDriver {
             finalization,
             #[cfg(target_os = "linux")]
             finalization_inbox: Some(inbox),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: stop::StopHandle(stop, restart),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop_requests,
             #[cfg(test)]
             drain_barrier: None,
@@ -137,7 +141,7 @@ impl LifecycleDriver {
         }
     }
     /// Optional outside product entry; product wrappers require all wiring receipts.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn set_shutdown_watchdog(
         &mut self,
         observer: shutdown_watchdog::Observer,
@@ -165,7 +169,7 @@ impl LifecycleDriver {
     pub fn finalization(&self) -> finalization::FinalizationHandle {
         self.finalization.clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn stop_handle(&self) -> stop::StopHandle {
         self.stop.clone()
     }
@@ -192,21 +196,22 @@ impl LifecycleDriver {
         listener: tokio::net::UnixListener,
         web: Option<workbench_web::WebServer>,
         signals: OperatorSignals,
-        #[cfg(target_os = "linux")] context: &product_exit::ProductExitContext,
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))] context: &product_exit::ProductExitContext,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let host =
             LoopHost::Owned {
                 host,
                 context,
+                #[cfg(target_os = "linux")]
                 inbox: Some(self.finalization_inbox.take().ok_or_else(|| {
                     std::io::Error::other("finalization receiver already consumed")
                 })?),
             };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let host = LoopHost::Shared(host);
         // The inbox guard already lives in this scope if validation fails.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.validate_signals(&signals)?;
         self.run_loop(
             host,
@@ -219,7 +224,7 @@ impl LifecycleDriver {
         )
         .await
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     fn validate_signals(&self, signals: &OperatorSignals) -> std::io::Result<()> {
         if let Some(observer) = &self.watchdog {
             signals.set_shutdown_watchdog(observer.clone())?;
@@ -262,7 +267,7 @@ impl LifecycleDriver {
         // Shared callers cannot retain a live but unserviced receiver.
         #[cfg(target_os = "linux")]
         drop(self.finalization_inbox.take());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.validate_signals(&signals)?;
         self.run_with_clock(
             host,
@@ -337,11 +342,11 @@ impl LifecycleDriver {
         let index_work = host.get().thread_index_work_notify();
         let adoption = host.get().runtime.input_adoption_notifier();
         let mut restart = self.restart.subscribe();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let mut clean_stop = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let mut public_acceptance = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let mut initial_receipts = 0;
         let outcome = loop {
             host.get().host.lock().unwrap().service_mut().poll();
@@ -363,18 +368,21 @@ impl LifecycleDriver {
             );
             let expired = clock.expired(deadline);
             let grace_over = clock.expired(renderer_grace);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             let stop_request = self.stop_requests.recv();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(
+                target_os = "linux",
+                all(target_os = "macos", target_arch = "aarch64")
+            )))]
             let stop_request = std::future::pending::<Option<()>>();
             tokio::select! {
                 _ = signals.received() => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                     { initial_receipts = signals.receipts(); clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref()); }
                     break Ok(());
                 },
                 request = stop_request => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                     if let Some(request) = request {
                         match request {
                             stop::Request::Internal(reply) => {
@@ -391,7 +399,7 @@ impl LifecycleDriver {
                         }
                         if clean_stop.is_some() { break Ok(()); }
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
                     let _ = request;
                 }
                 command = host.recv_finalization() => {
@@ -541,13 +549,13 @@ impl LifecycleDriver {
         };
         // Every exit from the loop (signal, accepted stop, idle, accept error)
         // is a teardown, before approvals, joins or any acknowledgement wait.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if let Some(observer) = &self.watchdog {
             observer.teardown_started();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let cleaning = clean_stop.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let cleaning = false;
         let approvals = host.get().runtime.pending_approvals().len();
         if !cleaning && approvals > 0 {
@@ -562,7 +570,7 @@ impl LifecycleDriver {
             inbox.close();
         }
         drop(listener);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if let Some(operation) = clean_stop {
             if let Some(request) = public_acceptance {
                 request.accept(&operation, true);
@@ -572,7 +580,7 @@ impl LifecycleDriver {
         } else {
             self.restart.transition_to_shutdown();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         self.restart.transition_to_shutdown();
         backend.close();
         let _ = shutdown.send(true);
@@ -592,7 +600,7 @@ impl LifecycleDriver {
         outcome
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     async fn finish_clean_stop(
         &mut self,
         operation: CleanStop,
@@ -648,7 +656,7 @@ impl LifecycleDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn start_signal_stop(
     host: &mut LoopHost<'_>,
     coordinator: &crate::restart::RestartCoordinator,

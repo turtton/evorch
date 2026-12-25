@@ -19,7 +19,11 @@ fn stop_rejection(error: &runtime::RuntimeError) -> (RejectKind, String) {
             RejectKind::StopTargetChanged,
             STOP_TARGET_CHANGED.to_owned(),
         )
-    } else if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
+    } else if cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) && matches!(error, runtime::RuntimeError::RestartBusy)
+    {
         (RejectKind::StopUnconfirmed, STOP_UNCONFIRMED.to_owned())
     } else {
         (

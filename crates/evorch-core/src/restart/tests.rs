@@ -3,7 +3,7 @@ mod approvals;
 mod automatic_wake_stop;
 mod cancel_window;
 pub(super) use cancel_window::CancelWindowHooks;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_stop;
 pub(crate) mod finalization;
 #[cfg(target_os = "linux")]
@@ -1054,4 +1054,27 @@ async fn held_audit_callback_cancels_at_original_preparation_deadline() {
     assert!(core.wait_sealed(id).await.is_err());
     tokio::time::resume();
     host.shutdown().await.unwrap();
+}
+
+// A held blocking receive disables Tokio's idle auto-advance. Only explicit
+// advance() moves the test clock while this guard is alive.
+pub(crate) struct ManualClock(Option<std::sync::mpsc::Sender<()>>);
+impl ManualClock {
+    pub(crate) async fn pause() -> Self {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            let _ = hold.recv();
+        });
+        observed.await.unwrap();
+        tokio::time::pause();
+        Self(Some(release))
+    }
+}
+impl Drop for ManualClock {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        tokio::time::resume();
+    }
 }

@@ -350,7 +350,7 @@ impl BootstrappedHost {
 
     /// Product cold entry builds the host first, but starts recovery and
     /// producers only after it has obtained the listeners and instance lock.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub async fn open_cold_product(
         options: BootstrapOptions,
         identity: &str,
@@ -1240,7 +1240,7 @@ impl BootstrappedHost {
         Ok(bootstrap)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub async fn activate_cold_product(
         &mut self,
         recovery: &dyn core_startup::CoreStartupHook,
