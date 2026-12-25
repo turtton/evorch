@@ -303,6 +303,29 @@ mod tests {
         assert!(items["properties"]["model"].get("enum").is_none());
     }
 
+    #[test]
+    fn proposal_tool_spec_bytes_and_role_enum_are_locked() {
+        let spec = spec(PROPOSE);
+        let actual = serde_json::to_string_pretty(&spec).unwrap() + "\n";
+        crate::golden::assert_golden("setup_proposal_tool_spec.json", &actual);
+        let overrides = &spec.input_schema["properties"]["overrides"];
+        assert_eq!(overrides["maxItems"], 9);
+        assert_eq!(
+            overrides["items"]["properties"]["role"]["enum"],
+            json!([
+                "orchestrator",
+                "explorer",
+                "worker",
+                "reviewer",
+                "web_researcher",
+                "planner",
+                "advisor",
+                "multimodal_looker",
+                "evaluator"
+            ])
+        );
+    }
+
     struct NeverPrepare;
     impl SetupProposalSink for NeverPrepare {
         fn prepare(

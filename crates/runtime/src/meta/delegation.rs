@@ -34,26 +34,6 @@ fn present_review_of<'de, D: serde::Deserializer<'de>>(
     crate::RunId::deserialize(de).map(Some)
 }
 
-/// Stable public role order shared by the schema and runtime validation.
-/// Orchestrator is root-only and is never a delegate target (ADR 0044 §2).
-pub(super) const DELEGATE_ROLES: &[&str] = &[
-    "explorer",
-    "worker",
-    "reviewer",
-    "web_researcher",
-    "planner",
-    "advisor",
-    "oracle", // Legacy alias, like multimodallooker; normalized by parse_role.
-    "multimodal_looker",
-    "multimodallooker",
-    "evaluator",
-];
-
-/// The role whose categories a target.role spelling selects; `oracle` is the legacy name of `advisor`.
-pub(super) fn category_owner(role: &str) -> &str {
-    if role == "oracle" { "advisor" } else { role }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegateTarget {
@@ -79,19 +59,19 @@ impl DelegateTarget {
             })
             .to_string());
         }
-        if !DELEGATE_ROLES.contains(&self.role.as_str()) {
+        let Some(target) = config::agent_roles::delegate_spelling(&self.role) else {
             return Err(serde_json::json!({
                 "code":"unknown_role", "role":self.role,
                 "message":format!("unknown target.role: {}", self.role)
             })
             .to_string());
-        }
+        };
         let role = parse_role(&self.role)?;
         let Some(category) = self.category else {
             return Ok((role, None));
         };
-        let categories: Vec<_> = config::agent_categories::public_categories()
-            .filter(|category| category.role == category_owner(&self.role))
+        let categories: Vec<_> = target
+            .public_categories()
             .map(|category| category.id)
             .collect();
         if categories.is_empty() {
@@ -145,7 +125,9 @@ fn misplaced_target_error(input: &serde_json::Value) -> String {
         (_, Some(category)) => {
             serde_json::json!({"role": category.role(), "category": category.as_str()})
         }
-        (Some(role), None) if DELEGATE_ROLES.contains(&role) => serde_json::json!({"role": role}),
+        (Some(role), None) if config::agent_roles::delegate_spelling(role).is_some() => {
+            serde_json::json!({"role": role})
+        }
         _ => return message.to_owned(),
     };
     format!("{message} Use target={target}.")
@@ -628,6 +610,75 @@ pub(crate) async fn cleanup_delegates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dispatch decision for every accepted and refused spelling, byte for byte.
+    #[test]
+    fn delegate_resolution_matrix_is_locked() {
+        const ACCEPTED: [&str; 10] = [
+            "explorer",
+            "worker",
+            "reviewer",
+            "web_researcher",
+            "planner",
+            "advisor",
+            "oracle",
+            "multimodal_looker",
+            "multimodallooker",
+            "evaluator",
+        ];
+        const REFUSED: [&str; 12] = [
+            "Worker",
+            "PLANNER",
+            "webresearcher",
+            "WebResearcher",
+            "Oracle",
+            "MultimodalLooker",
+            "orchestrator",
+            "Orchestrator",
+            "compactor",
+            "image_generator",
+            "unknown",
+            "",
+        ];
+        let resolve = |role: &str, category: Option<&str>| {
+            let mut input = serde_json::json!({"role": role});
+            if let Some(category) = category {
+                input["category"] = category.into();
+            }
+            let target: DelegateTarget = serde_json::from_value(input.clone()).unwrap();
+            match target.resolve() {
+                Ok((role, category)) => {
+                    serde_json::json!({"input": input, "ok": [role, category]})
+                }
+                Err(error) => serde_json::json!({"input": input, "error": error}),
+            }
+        };
+        let categories: Vec<_> = std::iter::once(None)
+            .chain(
+                config::agent_categories::CategoryId::ALL
+                    .iter()
+                    .map(|id| Some(id.as_str())),
+            )
+            .chain(["plan", "deep", "unknown"].map(Some))
+            .collect();
+        let mut rows = Vec::new();
+        for role in ACCEPTED {
+            rows.extend(categories.iter().map(|category| resolve(role, *category)));
+        }
+        for role in REFUSED {
+            rows.extend([None, Some("quick")].map(|category| resolve(role, category)));
+        }
+        for role in ACCEPTED.into_iter().chain(REFUSED) {
+            let input = serde_json::json!({"role": role});
+            let error = misplaced_target_error(&input);
+            rows.push(serde_json::json!({"misplaced": input, "error": error}));
+        }
+        let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        crate::golden::assert_golden(
+            "delegate_resolve_matrix.json",
+            &format!("[\n{}\n]\n", rows.join(",\n")),
+        );
+    }
 
     #[tokio::test]
     async fn accepted_clean_stop_refuses_delegate_before_begin_without_registering_a_child() {

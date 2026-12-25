@@ -93,6 +93,10 @@ pub const EVALUATOR_TOOLS: [&str; 7] = [
 /// 3. delegate の解析・schema、設定バインディング、基準プロンプト・catalog、
 ///    GUI のロール選択へ登録する。
 ///
+/// Registering the role in `config::agent_roles::ROLES` lists it in the delegate
+/// targets, keyTriggers, the settings view and setup; the per-role matches behind
+/// those lists still need their own arm.
+///
 /// ツール権限の強制は [`RoleCapabilities`] を消費する共通の仕組みであり、
 /// ロールごとの強制ロジックを追加する必要はない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

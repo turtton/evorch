@@ -21,6 +21,27 @@ fn additional_role_names_are_case_insensitive() {
 }
 
 #[test]
+fn delegate_registry_covers_every_non_root_role() {
+    let targets: Vec<_> = config::agent_roles::delegable_roles()
+        .map(|entry| Role::from_config_key(entry.key).expect("registry key names a role"))
+        .collect();
+    for spelling in config::agent_roles::delegate_spellings() {
+        assert_eq!(
+            parse_role(spelling.name).ok(),
+            Role::from_config_key(spelling.role),
+            "{}",
+            spelling.name
+        );
+    }
+    let delegable: Vec<_> = Role::ALL
+        .into_iter()
+        .filter(|role| *role != Role::Orchestrator)
+        .collect();
+    assert_eq!(targets.len(), delegable.len());
+    assert!(delegable.iter().all(|role| targets.contains(role)));
+}
+
+#[test]
 fn unknown_role_is_structured_and_preserves_original_name() {
     let error = parse_role("CustomRole").expect_err("closed roles");
     let value: serde_json::Value = serde_json::from_str(&error).expect("JSON error");
