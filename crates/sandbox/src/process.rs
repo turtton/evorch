@@ -55,6 +55,56 @@ pub(crate) fn apply_launch_policy(command: &mut Command) {
     detach_from_terminal(command);
 }
 
+/// How long the retirement of an owned child waits for its killed group to be confirmed empty
+/// before its launcher is reaped (macOS, ADR 0054 D2). SIGKILL ends the members; the wait only
+/// observes their exits.
+#[cfg(target_os = "macos")]
+pub(crate) const RETIRE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The group wait of a retirement: [`crate::group::wait_until_only`], or a test's stand-in.
+#[cfg(target_os = "macos")]
+pub(crate) type GroupWait =
+    fn(u32, &[u32], std::time::Instant) -> Result<(), crate::group::WaitError>;
+
+/// Kills the group `leader` leads and waits until nothing but the unreaped `leader` is left in
+/// it (ADR 0053 D4, ADR 0054 D2). Blocking. Only for a caller that owns the unreaped `leader`
+/// exclusively (the ledger's reaper thread), so its id still names this group and no other.
+#[cfg(target_os = "macos")]
+pub(crate) fn kill_and_confirm_only_leader(leader: Pid, wait: GroupWait) -> bool {
+    signal_group(leader, Signal::KILL);
+    only_leader_left(wait, leader.as_raw_nonzero().get().unsigned_abs())
+}
+
+/// Observes, without signalling anything, until nothing but the unreaped leader `pgid` is left
+/// in its group or the retirement's deadline passes. Blocking.
+#[cfg(target_os = "macos")]
+pub(crate) fn only_leader_left(wait: GroupWait, pgid: u32) -> bool {
+    wait(pgid, &[pgid], std::time::Instant::now() + RETIRE_CONFIRM).is_ok()
+}
+
+/// The group ids signalled through [`signal_group`], in order, for tests that check that no
+/// signal follows a retirement.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) static GROUP_SIGNALS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "macos"))]
+std::thread_local! {
+    /// A group wait that [`ProcessGroup::new`] gives the groups this thread creates, so a test
+    /// can make the confirmation of a launch that fails inside its spawn refuse.
+    pub(crate) static NEW_GROUP_WAIT: std::cell::Cell<Option<GroupWait>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sends `signal` to the group `leader` leads.
+fn signal_group(leader: Pid, signal: Signal) {
+    #[cfg(all(test, target_os = "macos"))]
+    GROUP_SIGNALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(leader.as_raw_nonzero().get().unsigned_abs());
+    let _ = rustix::process::kill_process_group(leader, signal);
+}
+
 /// What a started command still needs before it may run: on macOS the
 /// launcher's handshake (ADR 0052, step 5), elsewhere nothing.
 #[cfg(target_os = "macos")]
@@ -83,6 +133,9 @@ pub struct ProcessGroup {
     /// The launcher's target, stopped with the group (ADR 0052, step 5).
     #[cfg(target_os = "macos")]
     target: Arc<Mutex<Option<Arc<crate::owned::launcher::Target>>>>,
+    /// The group wait that confirms the group empty before its leader is reaped.
+    #[cfg(target_os = "macos")]
+    confirm: GroupWait,
 }
 
 impl ProcessGroup {
@@ -116,6 +169,12 @@ impl ProcessGroup {
             stop_requested: Arc::default(),
             #[cfg(target_os = "macos")]
             target: Arc::default(),
+            #[cfg(all(target_os = "macos", not(test)))]
+            confirm: crate::group::wait_until_only,
+            #[cfg(all(target_os = "macos", test))]
+            confirm: NEW_GROUP_WAIT
+                .with(std::cell::Cell::get)
+                .unwrap_or(crate::group::wait_until_only),
         }
     }
 
@@ -129,7 +188,7 @@ impl ProcessGroup {
         self.stop_requested
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(leader) = *self.lock() {
-            let _ = rustix::process::kill_process_group(leader, Signal::KILL);
+            signal_group(leader, Signal::KILL);
         }
         self.stop_target();
     }
@@ -160,10 +219,49 @@ impl ProcessGroup {
         Arc::clone(&self.stop_requested)
     }
 
+    /// Kills the group and confirms that nothing but its unreaped leader is left in it, before
+    /// the caller reaps the leader (ADR 0054 D2). Blocking. `false` when the group was not
+    /// confirmed empty in time or the leader was already retired: the owner's ledger entry must
+    /// then leave as unconfirmed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn confirm_empty(&self) -> bool {
+        self.kill_members()
+            .is_some_and(|pgid| only_leader_left(self.confirm, pgid))
+    }
+
+    /// Sends SIGKILL to the group under the leader's lock, as [`kill_and_reap`](Self::kill_and_reap)
+    /// does, so it can never follow a reap that retired the handle; then stops the launcher's
+    /// target. Returns the group id to observe, `None` once the handle is retired. Whatever
+    /// waits afterwards only observes, so a wait that is abandoned midway (a cancelled future
+    /// whose blocking task still runs) signals nothing after a later retirement.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn kill_members(&self) -> Option<u32> {
+        let pgid = {
+            let leader = self.lock();
+            let pid = (*leader)?;
+            signal_group(pid, Signal::KILL);
+            pid.as_raw_nonzero().get().unsigned_abs()
+        };
+        self.stop_target();
+        Some(pgid)
+    }
+
+    /// The group wait of [`confirm_empty`](Self::confirm_empty).
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn group_wait(&self) -> GroupWait {
+        self.confirm
+    }
+
+    /// Replaces the group wait, so a test can make the confirmation fail.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_group_wait(&mut self, wait: GroupWait) {
+        self.confirm = wait;
+    }
+
     /// Send SIGTERM to the whole group while the leader still reserves its id.
     pub fn terminate(&self) {
         if let Some(leader) = *self.lock() {
-            let _ = rustix::process::kill_process_group(leader, Signal::TERM);
+            signal_group(leader, Signal::TERM);
         }
     }
 
@@ -179,7 +277,7 @@ impl ProcessGroup {
     ) -> io::Result<Option<T>> {
         let mut leader = self.lock();
         if let Some(pid) = *leader {
-            let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+            signal_group(pid, Signal::KILL);
         }
         self.stop_target();
         let reaped = reap();
@@ -201,7 +299,7 @@ impl ProcessGroup {
     pub fn kill_and_release(&self) {
         let mut leader = self.lock();
         if let Some(pid) = leader.take() {
-            let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+            signal_group(pid, Signal::KILL);
         }
         self.stop_target();
     }
@@ -303,7 +401,7 @@ mod legacy {
                     // Without the launcher's own exec report the target
                     // may have run: the dropped entry stays unconfirmed.
                     if let (Some(Some(entry)), true) = (failed.registered, failed.confirmable) {
-                        entry.reap_in_background(child);
+                        entry.reap_in_background(child, group.group_wait());
                     }
                     if !failed.confirmable {
                         // The target may have run: the caller must not take this for a launch
@@ -431,17 +529,27 @@ mod legacy {
         async fn wait_for_leader(&mut self) -> io::Result<ExitStatus> {
             loop {
                 self.leader_exited().await?;
-                let child = &mut self.child;
                 let reaped = match self.group.leader() {
                     Some(leader) => match has_exited(leader) {
-                        Ok(true) => self.group.kill_and_reap(|| try_wait(child))?,
+                        Ok(true) => {
+                            #[cfg(target_os = "macos")]
+                            self.confirm_before_reap().await;
+                            let child = &mut self.child;
+                            self.group.kill_and_reap(|| try_wait(child))?
+                        }
                         Ok(false) => None,
                         Err(error) => {
                             self.group.release();
                             return Err(error);
                         }
                     },
-                    None => try_wait(child)?,
+                    None => {
+                        // Retired without a confirmed empty group (macOS): the entry cannot
+                        // leave as reaped.
+                        #[cfg(target_os = "macos")]
+                        drop(self.entry.take());
+                        try_wait(&mut self.child)?
+                    }
                 };
                 if let Some(status) = reaped {
                     self.note_reaped();
@@ -453,13 +561,55 @@ mod legacy {
 
         pub(crate) fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
             self.kill();
-            if let Some(leader) = self.group.leader() {
-                wait_for_exit(leader)?;
-                let child = &mut self.child;
-                self.group.kill_and_reap(|| try_wait(child))?;
+            let Some(leader) = self.group.leader() else {
+                // Retired before (an earlier failed wait or reap): nothing confirms this
+                // child's reap now, so an entry still held leaves as unconfirmed.
+                drop(self.entry.take());
+                return Ok(());
+            };
+            wait_for_exit(leader)?;
+            #[cfg(target_os = "macos")]
+            if self.entry.is_some() && !self.group.confirm_empty() {
+                drop(self.entry.take());
             }
-            self.note_reaped();
+            let child = &mut self.child;
+            if self.group.kill_and_reap(|| try_wait(child))?.is_some() {
+                self.note_reaped();
+            } else {
+                drop(self.entry.take());
+            }
             Ok(())
+        }
+
+        /// Before the exited launcher is reaped, the group is killed and confirmed empty (ADR
+        /// 0054 D2); a group that is not confirmed in time lets the ledger entry leave as
+        /// unconfirmed, so a restart refuses and a stop reports it.
+        #[cfg(target_os = "macos")]
+        async fn confirm_before_reap(&mut self) {
+            if self.entry.is_none() {
+                return;
+            }
+            // Signalled here, under the leader's lock; the blocking task only observes, so if
+            // this future is dropped (a select that a pipe read won) and a later wait retires
+            // the child, the abandoned task cannot signal the retired group id.
+            let Some(pgid) = self.group.kill_members() else {
+                drop(self.entry.take());
+                return;
+            };
+            let wait = self.group.group_wait();
+            let confirmed =
+                tokio::task::spawn_blocking(move || super::only_leader_left(wait, pgid))
+                    .await
+                    .unwrap_or(false);
+            if !confirmed {
+                drop(self.entry.take());
+            }
+        }
+
+        /// Replaces the group wait of the retirement, so a test can make it fail.
+        #[cfg(all(test, target_os = "macos"))]
+        pub(crate) fn set_group_wait(&mut self, wait: super::GroupWait) {
+            self.group.set_group_wait(wait);
         }
 
         pub(crate) async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
@@ -528,7 +678,11 @@ mod legacy {
         fn drop(&mut self) {
             self.group.kill_and_release();
             if let (Some(entry), Some(child)) = (self.entry.take(), self.child.take()) {
-                entry.reap_in_background(child);
+                entry.reap_in_background(
+                    child,
+                    #[cfg(target_os = "macos")]
+                    self.group.group_wait(),
+                );
             }
         }
     }

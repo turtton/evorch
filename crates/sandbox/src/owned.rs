@@ -53,6 +53,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{OwnedChild, OwnedGroup, OwnedSession};
 
+#[cfg(all(test, target_os = "macos"))]
+mod retire_tests;
 #[cfg(not(target_os = "linux"))]
 mod unix;
 #[cfg(not(target_os = "linux"))]

@@ -82,11 +82,13 @@ mod raw {
                     (control, entry)
                 }
                 Err(failed) => {
+                    // The group is confirmed empty before the launcher is reaped (ADR 0054 D2).
+                    let confirmed = group.confirm_empty();
                     let reaped = group.kill_and_reap(|| child.wait().map(Some));
                     // Without the launcher's own exec report the target may have
                     // run: the entry stays unconfirmed even after the reap.
-                    if let (Ok(Some(_)), Some(Some(entry)), true) =
-                        (reaped, failed.registered, failed.confirmable)
+                    if let (Ok(Some(_)), Some(Some(entry)), true, true) =
+                        (reaped, failed.registered, failed.confirmable, confirmed)
                     {
                         entry.reaped();
                     }
@@ -230,6 +232,7 @@ mod raw {
                 // Reaped below, but the ledger keeps the stop unconfirmed.
                 drop(self.entry.take());
             }
+            self.confirm_before_reap();
             let child = &mut self.child;
             let launcher = self
                 .group
@@ -244,6 +247,21 @@ mod raw {
                     .map_err(ToString::to_string),
             );
             result
+        }
+
+        /// Before the launcher is reaped, its group is killed and confirmed empty (ADR 0054
+        /// D2); a group not confirmed in time lets the ledger entry leave as unconfirmed.
+        #[cfg(target_os = "macos")]
+        fn confirm_before_reap(&mut self) {
+            if self.entry.is_some() && !self.group.confirm_empty() {
+                drop(self.entry.take());
+            }
+        }
+
+        /// Replaces the group wait of the retirement, so a test can make it fail.
+        #[cfg(all(test, target_os = "macos"))]
+        pub(crate) fn set_group_wait(&mut self, wait: crate::process::GroupWait) {
+            self.group.set_group_wait(wait);
         }
 
         /// Polls and reaps an exited child without blocking on a running child.
@@ -298,6 +316,8 @@ mod raw {
             // child, and retry interrupted waits so a signal cannot leave a zombie.
             // The group goes first, while the unreaped child still reserves its id;
             // after try_wait reaped the child, nothing is signalled.
+            #[cfg(target_os = "macos")]
+            self.confirm_before_reap();
             let child = &mut self.child;
             let reaped = self.group.kill_and_reap(|| {
                 let _ = child.kill();
