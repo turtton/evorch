@@ -41,6 +41,14 @@ pub enum ContentBlock {
     Reasoning {
         /// 思考の本文。
         text: String,
+        /// Set only by a Chat Completions client on reasoning it generated; absent in records
+        /// saved before it existed and on reasoning from other providers.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::reasoning_replay::deserialize_present"
+        )]
+        replay: Option<crate::reasoning_replay::ReplayMarker>,
     },
     /// Confirmed Responses native state; never a displayable reasoning projection.
     ResponsesReasoning {
@@ -92,7 +100,11 @@ impl std::fmt::Debug for ContentBlock {
                 .field("data", data)
                 .finish(),
             Self::Text { text } => f.debug_struct("Text").field("text", text).finish(),
-            Self::Reasoning { text } => f.debug_struct("Reasoning").field("text", text).finish(),
+            Self::Reasoning { text, replay } => f
+                .debug_struct("Reasoning")
+                .field("text", text)
+                .field("replay", replay)
+                .finish(),
             // The native object is opaque, including future nested payloads.
             // Keep it out of Debug without changing its public type or serde.
             Self::ResponsesReasoning { origin, .. } => f
@@ -173,7 +185,7 @@ impl ContentBlock {
     /// Displayable reasoning, excluding opaque redacted data and signatures.
     pub fn reasoning_text(&self) -> Option<&str> {
         match self {
-            Self::Reasoning { text } => Some(text),
+            Self::Reasoning { text, .. } => Some(text),
             Self::Anthropic { block, .. } if block["type"] == "thinking" => {
                 block["thinking"].as_str()
             }

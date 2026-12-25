@@ -167,6 +167,7 @@ async fn codex_omitted_reasoning_cannot_inflate_the_cache_denominator() {
         0,
         ContentBlock::Reasoning {
             text: "private reasoning ".repeat(8_000),
+            replay: None,
         },
     );
     let (current, diagnostics) = scenario.complete(&request, 9_000, 8_192).await;
@@ -179,6 +180,7 @@ async fn codex_omitted_reasoning_cannot_inflate_the_cache_denominator() {
     // Ignored reasoning must not invalidate a real regression's baseline either.
     request.messages[2].content[0] = ContentBlock::Reasoning {
         text: "different private reasoning ".repeat(10_000),
+        replay: None,
     };
     let (regressed, diagnostics) = scenario.complete(&request, 11_702, 1_792).await;
     assert_eq!(current, regressed);

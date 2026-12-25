@@ -76,6 +76,7 @@ async fn reviewer_uses_only_final_text_for_approval_and_denial() {
         );
         response.message.content.push(ContentBlock::Reasoning {
             text: "Additional reasoning must not change the decision".into(),
+            replay: None,
         });
         response.message.content.insert(0, ContentBlock::Anthropic {
             block: serde_json::json!({"type":"thinking","thinking":"intermediate approval reasoning","signature":"signed-reasoning"}),
@@ -103,6 +104,7 @@ async fn reviewer_never_treats_reasoning_as_a_verdict() {
     let mut response = text_response("", FinishReason::Stop);
     response.message.content = vec![ContentBlock::Reasoning {
         text: APPROVE.into(),
+        replay: None,
     }];
     assert_invalid(response).await;
     assert_invalid(support::reasoning_response(

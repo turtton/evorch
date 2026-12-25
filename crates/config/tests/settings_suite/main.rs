@@ -21,6 +21,7 @@ mod orchestration;
 mod pricing;
 mod provider_model_defaults;
 mod pull_requests;
+mod reasoning_replay;
 mod role_chains;
 mod role_profiles;
 mod run_js_tools;

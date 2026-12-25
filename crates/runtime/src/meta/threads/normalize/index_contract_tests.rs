@@ -191,6 +191,7 @@ fn storage_extractor_matches_normalize_common_representation_and_keeps_positions
                 content: vec![
                     ContentBlock::Reasoning {
                         text: "hidden reasoning".into(),
+                        replay: None,
                     },
                     ContentBlock::Anthropic {
                         block: json!({"type":"text","text":"hidden raw"}),

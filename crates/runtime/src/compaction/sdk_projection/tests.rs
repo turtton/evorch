@@ -1223,7 +1223,10 @@ fn the_budget_counts_the_text_and_the_image_data_of_added_blocks() {
     let blocks = vec![
         ContentBlock::Text { text: "abc".into() },
         image("DDDDD"),
-        ContentBlock::Reasoning { text: "x".into() },
+        ContentBlock::Reasoning {
+            text: "x".into(),
+            replay: None,
+        },
     ];
     assert_eq!(blocks_bytes(&blocks), 3 + 5);
     assert_eq!(blocks_bytes(&[]), 0);

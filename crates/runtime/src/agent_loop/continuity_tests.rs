@@ -151,6 +151,7 @@ async fn chained_frozen_sources_are_isolated_redacted_and_bounded() {
             },
             ContentBlock::Reasoning {
                 text: "hidden reasoning".into(),
+                replay: None,
             },
             ContentBlock::Image {
                 media_type: "image/png".into(),

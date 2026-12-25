@@ -470,6 +470,7 @@ fn hidden_blocks_images_and_secrets_never_reach_any_output() {
             assistant(vec![
                 ContentBlock::Reasoning {
                     text: "reasoning-hidden".into(),
+                    replay: None,
                 },
                 ContentBlock::Anthropic {
                     block: json!({"type":"thinking","thinking":"thinking-hidden","signature":"sig-hidden"}),

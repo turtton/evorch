@@ -101,6 +101,7 @@ pub use schema::json_schema;
 pub use types::BudgetConfig;
 pub use types::OrchestrationConfig;
 pub use types::PullRequestsConfig;
+pub use types::ReasoningReplay;
 pub use types::{
     AgentSdkLive, AgentSdkOfflineMock, AgentSdkSetup, AgentsConfig, ApiProtocolConfig,
     CURRENT_VERSION, CategorizedRoleBindingConfig, CategoryBindingConfig, ChainEntryConfig,

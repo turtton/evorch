@@ -34,6 +34,7 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
         },
         models: vec!["model-a".into(), "model-b".into()],
         default_model: "model-a".into(),
+        reasoning_replay: Default::default(),
         edit_tool: Default::default(),
         new_run_backend: None,
         backend_explicit: false,

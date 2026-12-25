@@ -739,6 +739,7 @@ pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigEr
                     && model.price_tiers.is_none()
                     && model.effort_levels.is_none()
                     && model.edit_tool.is_none()
+                    && model.reasoning_replay.is_none()
                 {
                     toml_edit::Value::from(model.id)
                 } else {
@@ -808,6 +809,9 @@ pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigEr
                     }
                     if let Some(tool) = model.edit_tool {
                         table.insert("edit_tool", tool.as_str().into());
+                    }
+                    if let Some(mode) = model.reasoning_replay {
+                        table.insert("reasoning_replay", mode.as_str().into());
                     }
                     table.into()
                 },

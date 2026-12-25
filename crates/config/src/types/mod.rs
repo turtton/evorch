@@ -21,6 +21,7 @@ pub mod panel;
 pub mod provider;
 pub mod provider_backend;
 pub mod pull_requests;
+pub mod reasoning_replay;
 pub mod role_profile;
 pub mod routing;
 pub mod rules;
@@ -84,6 +85,7 @@ pub use provider_backend::{
     ProviderBackendConfig, SdkFallbackConfig, SubscriptionBackend,
 };
 pub use pull_requests::PullRequestsConfig;
+pub use reasoning_replay::ReasoningReplay;
 pub use role_profile::{
     DEFAULT_ROLE_PROFILE, RoleProfileConfig, chain_kind_problems, is_valid_role_profile_name,
     route_attribute_problems, route_mixing_problems, scope_kind_problems,

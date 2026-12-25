@@ -5,7 +5,7 @@
 
 use crate::ConfigError;
 use crate::agent_categories::{CategoryId, categories_for_role, category_for_role};
-use crate::types::EditToolConfig;
+use crate::types::{EditToolConfig, ReasoningReplay};
 
 const RESTART_TARGET_KEYS: &[&str] = &[
     "path",
@@ -85,6 +85,7 @@ const MODEL_ENTRY_KEYS: &[&str] = &[
     "price_tiers",
     "effort_levels",
     "edit_tool",
+    "reasoning_replay",
 ];
 const FAST_PRICE_KEYS: &[&str] = &["input", "output", "cache_read", "cache_write"];
 const PRICE_TIER_KEYS: &[&str] = &[
@@ -951,6 +952,7 @@ fn validate_models(profile: &toml::value::Table, profile_path: &str) -> Result<(
                 check_keys(table, &path, MODEL_ENTRY_KEYS)?;
                 check_price_tables(table, &path)?;
                 validate_edit_tool(table, &path)?;
+                validate_reasoning_replay(table, &path)?;
                 if !table
                     .get("id")
                     .and_then(toml::Value::as_str)
@@ -1015,6 +1017,26 @@ fn validate_edit_tool(table: &toml::value::Table, prefix: &str) -> Result<(), Co
         message: format!(
             "edit_tool must be one of: {}",
             EditToolConfig::ALL.map(EditToolConfig::as_str).join(", ")
+        ),
+    })
+}
+
+fn validate_reasoning_replay(table: &toml::value::Table, prefix: &str) -> Result<(), ConfigError> {
+    let Some(value) = table.get("reasoning_replay") else {
+        return Ok(());
+    };
+    if value
+        .as_str()
+        .and_then(ReasoningReplay::from_config_str)
+        .is_some()
+    {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidField {
+        path: field_path(prefix, "reasoning_replay"),
+        message: format!(
+            "reasoning_replay must be one of: {}",
+            ReasoningReplay::ALL.map(ReasoningReplay::as_str).join(", ")
         ),
     })
 }
