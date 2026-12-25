@@ -98,8 +98,8 @@ run_case() {
   fi
 }
 
-WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","evorch-offline","evorch-js-worker","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority","renderer-ipc","process-guard"]'
-EXT='"external": ["serde","serde_json","thiserror","tokio","tokio-util","regex","egui","wgpu","axum","http","futures-core","http-body-util","hyper","hyper-util","rustix","uuid"]'
+WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","evorch-offline","evorch-js-worker","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority","renderer-ipc","process-guard","windows-security"]'
+EXT='"external": ["serde","serde_json","thiserror","tokio","tokio-util","regex","egui","wgpu","axum","http","futures-core","http-body-util","hyper","hyper-util","rustix","uuid","windows-sys"]'
 GOOD='{"from":"workbench-protocol","to":"serde"},{"from":"workbench-protocol","to":"serde_json"},{"from":"workbench-protocol","to":"thiserror"},
       {"from":"workbench-client","to":"workbench-protocol"},{"from":"workbench-client","to":"tokio"},{"from":"workbench-client","to":"thiserror"},
       {"from":"gui","to":"workbench-client"},
@@ -841,6 +841,66 @@ SPEC
 
 run_case core_launcher_depends_on_authority fail "core-launcher must not depend on workspace crate workbench-authority" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"workbench-authority"}]}
+SPEC
+
+# Rule 12: the two Windows-only edges and the authority's windows-sys, each in that form alone.
+CI_WIN='{"from":"core-instance","to":"windows-security","target":"cfg(windows)"}'
+WIN_SYS='"Win32_Foundation","Win32_Security","Win32_System_Pipes","Win32_System_Threading"'
+
+run_case core_instance_windows_security_on_windows ok "boundary check passed" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, $CI_WIN]}
+SPEC
+
+run_case core_launcher_windows_dev_authority ok "boundary check passed" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"workbench-authority","kind":"dev","target":"cfg(windows)"}]}
+SPEC
+
+run_case authority_windows_sys_on_windows ok "boundary check passed" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","target":"cfg(windows)","features":[$WIN_SYS]}]}
+SPEC
+
+run_case launcher_reaches_windows_security_through_core_instance ok "boundary check passed" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"core-instance"}, $CI_WIN]}
+SPEC
+
+run_case core_instance_windows_security_for_every_target fail "core-instance must not depend on workspace crate windows-security" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-instance","to":"windows-security"}]}
+SPEC
+
+run_case core_instance_windows_security_for_a_wider_target fail "core-instance must not depend on workspace crate windows-security" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-instance","to":"windows-security","target":"cfg(any(unix, windows))"}]}
+SPEC
+
+run_case core_launcher_direct_windows_security fail "core-launcher must not depend on workspace crate windows-security" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"windows-security","target":"cfg(windows)"}]}
+SPEC
+
+run_case core_launcher_normal_authority_on_windows fail "core-launcher must not depend on workspace crate workbench-authority" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"workbench-authority","target":"cfg(windows)"}]}
+SPEC
+
+run_case core_launcher_dev_authority_for_every_target fail "core-launcher must not depend on workspace crate workbench-authority" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"workbench-authority","kind":"dev"}]}
+SPEC
+
+run_case core_launcher_windows_dev_authority_with_the_fake fail "core-launcher enables workbench-authority/test-support" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"core-launcher","to":"workbench-authority","kind":"dev","target":"cfg(windows)","features":["test-support"]}]}
+SPEC
+
+run_case windows_security_is_a_leaf fail "windows-security must not depend on workspace crate workbench-protocol" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"windows-security","to":"workbench-protocol"}]}
+SPEC
+
+run_case client_windows_security_on_windows fail "workbench-client must not depend on workspace crate windows-security" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"workbench-client","to":"windows-security","target":"cfg(windows)"}]}
+SPEC
+
+run_case authority_windows_sys_for_every_target fail "workbench-authority declares third-party dependency windows-sys" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","features":[$WIN_SYS]}]}
+SPEC
+
+run_case authority_windows_sys_with_an_extra_feature fail "workbench-authority enables feature(s) Win32_Storage_FileSystem of windows-sys" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","target":"cfg(windows)","features":[$WIN_SYS,"Win32_Storage_FileSystem"]}]}
 SPEC
 
 run_case runtime_depends_on_authority fail "core crate runtime must not depend on workbench-authority" <<SPEC
