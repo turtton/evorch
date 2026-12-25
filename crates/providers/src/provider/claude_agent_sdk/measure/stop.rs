@@ -80,6 +80,7 @@ pub const fn failure_class(error: &ProviderError, cut: bool) -> &'static str {
         ProviderError::Subscription(_) => "subscription",
         ProviderError::SignInRequired { .. } => "sign_in_required",
         ProviderError::Request(_) => "request",
+        ProviderError::CapabilityRefused { .. } => "capability_refused",
         ProviderError::Transport { .. } => "transport",
         ProviderError::RetriesExhausted { .. } => "retries_exhausted",
     }
@@ -451,7 +452,7 @@ mod tests {
     use super::*;
     use crate::provider::claude_agent_sdk::ModelUsageSeen;
 
-    const MODEL: &str = "claude-sonnet-4-6";
+    const MODEL: &str = "claude-sonnet-5-6";
 
     fn window(
         status: &str,

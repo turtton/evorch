@@ -1339,7 +1339,6 @@ fn submit(
         project,
         thread,
         exists,
-        role,
     };
     let clear = crate::core_client::Draft::clear;
     match slash::dispatch(&draft.text, &ctx) {

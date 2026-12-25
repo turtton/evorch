@@ -50,6 +50,16 @@ use super::{
     store::RunDir,
 };
 
+pub(super) mod hold;
+#[cfg(feature = "live-test-endpoints")]
+pub use hold::{
+    IdentityRecord, StopHoldView, fail_next_identity_read_for_tests, refuse_stop_for_tests,
+    stop_hold_for_tests,
+};
+pub use hold::{
+    STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, current_refusal, grant_continue, held_restart,
+};
+
 pub(super) const LAUNCH_FILE: &str = "launch.json";
 const FORMAT: u32 = 1;
 /// A record is a few hundred bytes; a file beyond this is not one this module wrote.
@@ -523,6 +533,8 @@ fn begin(
 /// The file could neither be written nor removed.
 pub(super) fn mark(dir: &RunDir, run_id: &str) -> Result<Ticket, RecordRefused> {
     let mut guard = records();
+    // A launch entry voids the run's refusal number whatever its marker comes to.
+    hold::invalidate(run_id);
     begin(&mut guard, &dir.0, run_id)
 }
 
@@ -656,6 +668,7 @@ pub(super) enum CheckMark {
 /// removed durably.
 pub(super) fn mark_check(launched: &Launched) -> Result<CheckMark, RecordRefused> {
     let mut guard = records();
+    hold::invalidate(&launched.run_id);
     match load(&launched.dir, &launched.run_id, true) {
         Found::Valid(stored) if stored.launch == launched.id => {
             begin(&mut guard, &launched.dir, &launched.run_id).map(CheckMark::Owned)

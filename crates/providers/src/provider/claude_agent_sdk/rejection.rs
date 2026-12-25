@@ -16,15 +16,28 @@ pub(super) struct Verified {
     pub sdk: &'static str,
     pub claude_code: &'static str,
     pub sdk_mjs_sha256: &'static str,
-    pub cli_sha256_x86_64: &'static str,
+    pub cli_sha256_x86_64_linux: &'static str,
+    pub cli_sha256_aarch64_darwin: &'static str,
 }
 
 pub(super) const VERIFIED: Verified = Verified {
-    sdk: "0.3.329",
-    claude_code: "2.1.329",
-    sdk_mjs_sha256: "faae08e9641391470f66a4ffe2f9e3a9a1516e30d96ecd2c7365f33ecade9933",
-    cli_sha256_x86_64: "30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d",
+    sdk: "0.3.355",
+    claude_code: "2.1.355",
+    sdk_mjs_sha256: "b6e86f9a6a7b1c028616a7de9b4020d8b49d01c21c91a2e8e75fb7049a78741a",
+    cli_sha256_x86_64_linux: "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2",
+    cli_sha256_aarch64_darwin: "6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853",
 };
+
+/// The verified CLI of this build's own target: the darwin one on macOS (its rejected-batch
+/// handling verified on darwin, ADR 0053 D1), the Linux one elsewhere. A session never runs the
+/// other platform's CLI, so the other hash is never taken here.
+pub(super) const fn verified_cli_sha256() -> &'static str {
+    if cfg!(target_os = "macos") {
+        VERIFIED.cli_sha256_aarch64_darwin
+    } else {
+        VERIFIED.cli_sha256_x86_64_linux
+    }
+}
 
 /// Whether the session runs exactly the verified build: all four values, the CLI's from the
 /// bundle (whose executable was hashed when it was opened) and the SDK's from the bridge's own
@@ -33,7 +46,7 @@ pub(super) fn recognizes(identity: &BridgeIdentity) -> bool {
     identity.sdk == VERIFIED.sdk
         && identity.claude_code == VERIFIED.claude_code
         && identity.sdk_sha256 == VERIFIED.sdk_mjs_sha256
-        && identity.cli_sha256 == VERIFIED.cli_sha256_x86_64
+        && identity.cli_sha256 == verified_cli_sha256()
 }
 
 const PREFIX: &str = "<tool_use_error>Error: No such tool available: ";
@@ -117,7 +130,7 @@ mod tests {
             sdk: VERIFIED.sdk.into(),
             claude_code: VERIFIED.claude_code.into(),
             sdk_sha256: VERIFIED.sdk_mjs_sha256.into(),
-            cli_sha256: VERIFIED.cli_sha256_x86_64.into(),
+            cli_sha256: verified_cli_sha256().into(),
             isolation: super::super::protocol::Isolation {
                 interfaces: Vec::new(),
                 direct: Default::default(),
@@ -136,8 +149,29 @@ mod tests {
         assert_eq!(pin["sdk"]["sdkMjsSha256"], VERIFIED.sdk_mjs_sha256);
         assert_eq!(
             pin["platforms"]["x86_64-linux"]["cliSha256"],
-            VERIFIED.cli_sha256_x86_64
+            VERIFIED.cli_sha256_x86_64_linux
         );
+        assert_eq!(
+            pin["platforms"]["aarch64-darwin"]["cliSha256"],
+            VERIFIED.cli_sha256_aarch64_darwin
+        );
+        assert_eq!(pin["platforms"]["aarch64-darwin"]["status"], "verified");
+    }
+
+    // Given: the verified build of this target
+    // When: its CLI hash is replaced by the other platform's verified CLI hash
+    // Then: it is not the verified build: each target recognizes only its own CLI
+    #[test]
+    fn the_other_platforms_cli_is_not_the_verified_build_here() {
+        let other = if cfg!(target_os = "macos") {
+            VERIFIED.cli_sha256_x86_64_linux
+        } else {
+            VERIFIED.cli_sha256_aarch64_darwin
+        };
+        let mut identity = identity();
+        identity.cli_sha256 = other.into();
+
+        assert!(!recognizes(&identity));
     }
 
     #[test]

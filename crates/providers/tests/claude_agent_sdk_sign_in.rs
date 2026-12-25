@@ -100,11 +100,19 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The state of the page URL. The page of the pinned 2.1.355 is one opaque token and carries
+/// none (user decision question-f1be97248255cada769c9d39432d5a70-0); the host then checks only
+/// the shape of the input, so a stand-in state is pasted.
 fn state_of(url: &str) -> String {
     url.split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
+        .unwrap_or("stand-in-state-of-an-opaque-page")
         .to_owned()
+}
+
+fn is_official_page(url: &str) -> bool {
+    url.starts_with("https://claude.com/cai/oauth/authorize?")
+        || url.starts_with("https://claude.ai/oauth/authorize?")
 }
 
 // Given: the CLI's login in the product sandbox over a stand-in of the two official hosts
@@ -117,7 +125,7 @@ async fn the_login_signs_in_over_the_product_sandbox_and_relay() {
     let mut attempt = SignInAttempt::begin(rig.config.clone()).await.unwrap();
     let url = attempt.url().to_owned();
     println!("G1 url: {}", url.split('?').next().unwrap());
-    assert!(url.starts_with("https://claude.com/cai/oauth/authorize?"));
+    assert!(is_official_page(&url), "{url}");
     let input = format!("{}#{}", rig.code, state_of(&url));
     attempt.exchange(&input).await.unwrap();
     println!(
@@ -238,15 +246,20 @@ async fn a_long_config_dir_does_not_stop_the_sign_in_at_the_relay_socket() {
 
 // Given: a code of another sign-in
 // When: it is pasted
-// Then: it is refused before the CLI gets it
+// Then: with a page that carries a state it is refused before the CLI gets it; the page of the
+//       pinned 2.1.355 carries none (question-f1be97248255cada769c9d39432d5a70-0), so the host
+//       can only refuse an input that is not `<code>#<state>` in shape, also before the CLI
 #[tokio::test]
 async fn a_code_of_another_sign_in_never_reaches_the_cli() {
     let rig = rig().await;
     let mut attempt = SignInAttempt::begin(rig.config.clone()).await.unwrap();
-    let error = attempt
-        .exchange(&format!("{}#not-this-state", rig.code))
-        .await
-        .unwrap_err();
+    let stateless = !attempt.url().contains("state=");
+    let wrong = if stateless {
+        rig.code.clone()
+    } else {
+        format!("{}#not-this-state", rig.code)
+    };
+    let error = attempt.exchange(&wrong).await.unwrap_err();
     assert!(matches!(error, SignInError::Input(_)), "{error:?}");
     assert!(rig.mock.code_exchange_shapes().is_empty());
     attempt.release().await.unwrap();

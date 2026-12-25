@@ -31,7 +31,7 @@ pub(super) struct RefusingClient {
 }
 
 impl RefusingClient {
-    fn build(
+    pub(super) fn build(
         refuses: impl Fn(&ChatRequest) -> Option<String> + Send + Sync + 'static,
         replies: Vec<Result<ChatResponse, ProviderError>>,
         set_up: Option<&str>,
@@ -49,11 +49,11 @@ impl RefusingClient {
         })
     }
 
-    fn sent(&self) -> usize {
+    pub(super) fn sent(&self) -> usize {
         self.sent.lock().unwrap().len()
     }
 
-    fn untouched(&self) -> bool {
+    pub(super) fn untouched(&self) -> bool {
         self.sent() == 0 && self.scopes.load(Ordering::SeqCst) == 0
     }
 }
@@ -68,7 +68,7 @@ fn refusing(reason: &'static str) -> Arc<RefusingClient> {
     )
 }
 
-fn accepting(replies: Vec<Result<ChatResponse, ProviderError>>) -> Arc<RefusingClient> {
+pub(super) fn accepting(replies: Vec<Result<ChatResponse, ProviderError>>) -> Arc<RefusingClient> {
     RefusingClient::build(|_| None, replies, None, false)
 }
 
@@ -304,7 +304,7 @@ pub(super) fn row_text(kind: &EventKind) -> String {
 }
 
 /// A chain of one profile carrying `model-a` then `model-b`.
-fn same_profile() -> RoutedModel {
+pub(super) fn same_profile() -> RoutedModel {
     let (mut model, _) = fixture(vec![None]);
     let provider = model.providers.get_mut("profile-0").unwrap();
     provider.profile.models = vec!["model-a".into(), "model-b".into()];

@@ -5,14 +5,7 @@ use super::*;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::{AgentInvocationContext, CorruptContextError, RunRestoreFailure};
 
-/// Why a finished run served by the Claude Agent SDK backend cannot be continued. Its SDK
-/// session, process group and transcript copy ended with the run (`release_agent_sdk_run`), and
-/// the backend cannot yet start a session from saved history.
-const SDK_FINISHED_RUN_BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
-
-/// The same, while the end of the run's session is still being carried out: what the run holds
-/// of it is going away and vouches for nothing yet.
-const SDK_FINISHED_RUN_RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released and cannot be continued in this build (structured reseeding comes later). Start a new run or thread";
+use crate::sdk_finished::{BLOCKED, NEW_RUN, RELEASING};
 
 /// Why `AgentRuntime::sdk_refusal` refuses. `SessionGone` is the one that is settled: the
 /// router resolved the continuation to the SDK backend and the run's own session is not there to
@@ -41,6 +34,45 @@ pub(super) enum SdkContinuation {
     NewRun,
 }
 
+/// What the gate of a run's first SDK request says about its continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstRequestGate {
+    /// Nothing the gate refuses: the continuation goes on to its own checks.
+    Passed,
+    /// The run's saved record of a reasoning effort refused before anything of it was ever sent
+    /// to its SDK session is the one of this very history: the SDK has never seen the run, so
+    /// the continuation is an ordinary first request. The record is still to be consumed by the
+    /// admission.
+    ProvenUnsent,
+}
+
+/// Whether the saved `record` of a finished run holds the proof that nothing of the run was
+/// ever sent to its SDK session (see [`crate::restore::SdkUnsentFirst`]): an Error end that
+/// carries the record, whose history is the one the record was written with and holds no answer
+/// and no compaction. The caller has already established that the run answered nowhere on the SDK
+/// backend, that the continuation goes to the SDK in place and that no session record exists.
+fn proven_unsent_first(
+    record: &storage::RunContextRecord,
+    descriptor: &RunRestoreDescriptor,
+) -> bool {
+    let Some(saved) = &descriptor.sdk_unsent_first else {
+        return false;
+    };
+    if record.terminal_phase != "Error" {
+        return false;
+    }
+    let Ok(messages) = serde_json::from_str::<Vec<providers::Message>>(&record.messages_json)
+    else {
+        return false;
+    };
+    let uncompacted =
+        serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(&record.checkpoints_json)
+            .is_ok_and(|checkpoints| checkpoints.is_empty());
+    uncompacted
+        && crate::restore::holds_no_answer(&messages)
+        && saved.matches(&record.run_id, &messages)
+}
+
 /// What a continuation would send with, as the real one settles it: the category and model
 /// choice of the request, and the project whose configuration routes it.
 pub(super) struct SdkRoute<'a> {
@@ -60,6 +92,16 @@ impl<'a> SdkRoute<'a> {
             project_root: descriptor.project_root.as_deref(),
         }
     }
+}
+
+/// How a restore of a finished root run was asked for: a message of its user, an explicit
+/// Continue (with the number of the stop refusal it confirms, if it confirms one), or any other
+/// delivery (a lane's wake, a retained wait).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinishedEntry {
+    Input,
+    Resume(Option<u64>),
+    Delivery,
 }
 
 /// Whether a continuation may compose its project's model (the ones that go on to register a
@@ -173,11 +215,43 @@ impl AgentRuntime {
         if !crate::compose::backend::answered_on_sdk(&descriptor.route_pins) {
             return Ok(());
         }
-        let Ok(role) = Role::from_name(&descriptor.role) else {
+        if !self.continuation_goes_to_sdk(record, descriptor, route, continuation, project)? {
             return Ok(());
+        }
+        if continuation == SdkContinuation::NewRun {
+            return Err(SdkRefusal::Other(NEW_RUN.into()));
+        }
+        // Before the record is looked at: it is only about to go, or to be kept as the end settles.
+        // A child that finished naturally and can be asked again is the one end that keeps its
+        // copy (`finish_agent_sdk_run`): its ask is accepted and waits for the end to settle.
+        if run_end_pending(&record.run_id) && !ends_keeping_its_copy(record, descriptor) {
+            return Err(SdkRefusal::SessionGone(RELEASING));
+        }
+        match holds_session_record(&record.run_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SdkRefusal::SessionGone(BLOCKED)),
+            Err(error) => Err(SdkRefusal::Other(format!(
+                "the Claude Agent SDK session record could not be looked at ({}); {BLOCKED}",
+                error.kind()
+            ))),
+        }
+    }
+
+    /// Whether the router resolves the continuation of `record` (the same role, category, model
+    /// choice and project the real send uses) to a profile served by the SDK backend.
+    fn continuation_goes_to_sdk(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
+        continuation: SdkContinuation,
+        project: SdkProject,
+    ) -> Result<bool, SdkRefusal> {
+        let Ok(role) = Role::from_name(&descriptor.role) else {
+            return Ok(false);
         };
         let Some(model) = self.continuation_model(route.project_root, project) else {
-            return Ok(());
+            return Ok(false);
         };
         // A new run is a fresh ID: it inherits the saved pins, not this run's session or health.
         let probe = match continuation {
@@ -192,28 +266,130 @@ impl AgentRuntime {
             purpose: event_bus::RequestPurpose::Agent,
             ..AgentInvocationContext::default()
         };
-        if !model
+        model
             .continuation_uses_sdk(&invocation, role, &descriptor.route_pins)
-            .map_err(|error| SdkRefusal::Other(error.to_string()))?
+            .map_err(|error| SdkRefusal::Other(error.to_string()))
+    }
+
+    /// The refusal of a finished run whose first SDK request was never answered: its saved
+    /// history holds no answer to anything (or only what a checkpoint stands for), so the SDK
+    /// provider would judge it a history it never saw and send the request again, while the
+    /// request may have been sent. In place only a run that holds no session record is judged,
+    /// and only a finished one (Done, Error or Stopped): a restore of any other state is left
+    /// as it was.
+    pub(super) fn refuse_unproven_first_sdk_request(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
+        continuation: SdkContinuation,
+    ) -> Result<FirstRequestGate, RuntimeError> {
+        use providers::provider::claude_agent_sdk::holds_session_record;
+        if crate::sdk_finished::phase_of(&record.terminal_phase).is_none()
+            || crate::compose::backend::answered_on_sdk(&descriptor.route_pins)
         {
-            return Ok(());
+            return Ok(FirstRequestGate::Passed);
         }
-        if continuation == SdkContinuation::NewRun {
-            return Err(SdkRefusal::Other(SDK_FINISHED_RUN_BLOCKED.into()));
+        let looks_fresh =
+            match serde_json::from_str::<Vec<providers::Message>>(&record.messages_json) {
+                Ok(messages) => {
+                    let answered = messages.iter().any(|message| {
+                        message.role == providers::Role::Assistant
+                            || crate::sdk_finished::has_tool_result(message)
+                    });
+                    let compacted = serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(
+                        &record.checkpoints_json,
+                    )
+                    .is_ok_and(|checkpoints| !checkpoints.is_empty());
+                    !answered || compacted
+                }
+                Err(_) => false,
+            };
+        if !looks_fresh {
+            return Ok(FirstRequestGate::Passed);
         }
-        // Before the record is looked at: it is only about to go, or to be kept as the end settles.
-        // A child that finished naturally and can be asked again is the one end that keeps its
-        // copy (`finish_agent_sdk_run`): its ask is accepted and waits for the end to settle.
-        if run_end_pending(&record.run_id) && !ends_keeping_its_copy(record, descriptor) {
-            return Err(SdkRefusal::SessionGone(SDK_FINISHED_RUN_RELEASING));
+        if !matches!(
+            self.continuation_goes_to_sdk(
+                record,
+                descriptor,
+                route,
+                continuation,
+                SdkProject::Compose
+            ),
+            Ok(true)
+        ) {
+            return Ok(FirstRequestGate::Passed);
         }
-        match holds_session_record(&record.run_id) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SdkRefusal::SessionGone(SDK_FINISHED_RUN_BLOCKED)),
-            Err(error) => Err(SdkRefusal::Other(format!(
-                "the Claude Agent SDK session record could not be looked at ({}); {SDK_FINISHED_RUN_BLOCKED}",
-                error.kind()
-            ))),
+        if continuation == SdkContinuation::InPlace
+            && !matches!(holds_session_record(&record.run_id), Ok(false))
+        {
+            return Ok(FirstRequestGate::Passed);
+        }
+        if continuation == SdkContinuation::InPlace && proven_unsent_first(record, descriptor) {
+            return Ok(FirstRequestGate::ProvenUnsent);
+        }
+        Err(RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason: RunRestoreFailure::UnsupportedConfig(
+                crate::sdk_finished::first_request_unproven(
+                    continuation == SdkContinuation::NewRun,
+                ),
+            ),
+        })
+    }
+
+    /// Whether a restore of the finished root run `record` by `entry` is the continuation this
+    /// build makes from a host summary, and on what basis. `None` when the run needs no such
+    /// continuation (it holds its session, or the SDK backend does not serve it). A refusal is
+    /// the one of the entry: a message of the root's user or the user's confirmation of a stop
+    /// continue the run; every other delivery (a lane's wake, a retained wait, a Continue that
+    /// confirms nothing) is refused with what the user can do instead.
+    ///
+    /// `deferred` is the refusal an input over a staged boundary got before this: it stands
+    /// unless the run is continued as a message of its user, because only that takes up the
+    /// pending record the refusal came from.
+    pub(super) fn finished_root_basis(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        route: &SdkRoute<'_>,
+        entry: FinishedEntry,
+        deferred: Option<RuntimeError>,
+    ) -> Result<Option<crate::sdk_finished::Basis>, RuntimeError> {
+        use crate::sdk_finished::Basis;
+        let failed = |reason: String| RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+        };
+        let refusal = match self.sdk_refusal(
+            record,
+            descriptor,
+            route,
+            SdkContinuation::InPlace,
+            SdkProject::Compose,
+        ) {
+            Ok(()) => return deferred.map_or(Ok(None), Err),
+            Err(refusal) => refusal,
+        };
+        let continued = matches!(&refusal, SdkRefusal::SessionGone(reason) if *reason == BLOCKED);
+        match (continued, entry) {
+            (true, FinishedEntry::Input) => Ok(Some(Basis::Input)),
+            (true, FinishedEntry::Resume(Some(refusal))) => {
+                deferred.map_or(Ok(Some(Basis::Confirmed(refusal))), Err)
+            }
+            (true, FinishedEntry::Resume(None)) => Err(deferred
+                .unwrap_or_else(|| failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into()))),
+            _ => {
+                if let Some(deferred) = deferred {
+                    return Err(deferred);
+                }
+                // Only a wake a lane delivery is running names its refusal: it reaches the lane's
+                // Failed report through the delivery's own scope, never through this error.
+                if let SdkRefusal::SessionGone(reason) = &refusal {
+                    crate::lane_delivery::note_lane_wake_refusal(&record.run_id, reason);
+                }
+                Err(failed(refusal.into_reason()))
+            }
         }
     }
 
@@ -442,5 +618,97 @@ impl AgentRuntime {
         RestoredState::for_conversation_bundle(&bundle)
             .map(|_| ())
             .map_err(|_| "保存された子の履歴を復元できません".into())
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::restore::SdkUnsentFirst;
+    use providers::{ContentBlock, Message, Role};
+
+    fn text(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn descriptor(saved: Option<SdkUnsentFirst>) -> RunRestoreDescriptor {
+        let mut descriptor: RunRestoreDescriptor = serde_json::from_value(serde_json::json!({
+            "role": "worker",
+            "name": null,
+            "parent_run_id": null,
+            "interactive": true,
+            "keep_alive": true,
+            "category": null,
+            "load_skills": [],
+            "model_preference": null,
+            "restorable": true,
+            "non_restorable_reason": null,
+        }))
+        .unwrap();
+        descriptor.sdk_unsent_first = saved;
+        descriptor
+    }
+
+    fn record(phase: &str, messages: &[Message], checkpoints: &str) -> storage::RunContextRecord {
+        storage::RunContextRecord {
+            run_id: "run-1".into(),
+            role: "worker".into(),
+            name: "run-1".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            messages_json: serde_json::to_string(messages).unwrap(),
+            checkpoints_json: checkpoints.into(),
+            terminal_phase: phase.into(),
+            restorable: true,
+            updated_at_ns: 0,
+            host_inputs_json: "[]".into(),
+        }
+    }
+
+    // Given: the history an effort refusal left (a system and a user message) and its record
+    // When: the proof is asked of the saved run, as it stands and with each condition broken
+    // Then: it holds only for an Error end whose history is the one recorded, holds no answer and
+    //       no compaction, and which carries a record of the same run
+    #[test]
+    fn the_proof_holds_only_for_the_history_it_was_recorded_with() {
+        let history = vec![text(Role::System, "s"), text(Role::User, "hello")];
+        let saved = SdkUnsentFirst::of("run-1", &history);
+        let proven = |phase: &str, messages: &[Message], checkpoints: &str, saved: Option<_>| {
+            proven_unsent_first(&record(phase, messages, checkpoints), &descriptor(saved))
+        };
+
+        assert!(proven("Error", &history, "[]", saved.clone()));
+        assert!(
+            !proven("Done", &history, "[]", saved.clone()),
+            "not an Error end"
+        );
+        assert!(!proven("Error", &history, "[]", None), "no record");
+        assert!(
+            !proven("Error", &history, "not json", saved.clone()),
+            "unreadable checkpoints"
+        );
+        let checkpoint = serde_json::json!([{"range": [0, 1], "summary": "s"}]).to_string();
+        assert!(
+            !proven("Error", &history, &checkpoint, saved.clone()),
+            "a compaction or an unreadable one"
+        );
+        let mut answered = history.clone();
+        answered.push(text(Role::Assistant, "answer"));
+        let answered_record = SdkUnsentFirst::of("run-1", &answered);
+        assert!(
+            !proven("Error", &answered, "[]", answered_record),
+            "an answer"
+        );
+        let mut grown = history.clone();
+        grown.push(text(Role::User, "more"));
+        assert!(
+            !proven("Error", &grown, "[]", saved.clone()),
+            "another history"
+        );
+        let other = SdkUnsentFirst::of("run-2", &history);
+        assert!(!proven("Error", &history, "[]", other), "another run");
     }
 }

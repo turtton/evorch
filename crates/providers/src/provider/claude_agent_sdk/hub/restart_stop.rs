@@ -98,13 +98,7 @@ impl RestartStopping {
                     Some(Slot::Idle(session)) => {
                         idle_at_take += 1;
                         IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        taken.push((
-                            session,
-                            Reservation {
-                                run_id: run,
-                                armed: true,
-                            },
-                        ));
+                        taken.push((session, Reservation::armed(run)));
                     }
                     Some(Slot::Busy) => {
                         busy_at_take += 1;

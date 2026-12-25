@@ -253,8 +253,8 @@ configure() {
 [providers.claude]
 type = "anthropic-subscription"
 credential = { type = "keyring", service = "evorch", account = "claude" }
-models = ["claude-sonnet-4-6"]
-default_model = "claude-sonnet-4-6"
+models = ["claude-sonnet-5-5"]
+default_model = "claude-sonnet-5-5"
 sdk_live = { bundle = "$bridge", store = "$store", expected_account = "$account" }
 EOF
   else

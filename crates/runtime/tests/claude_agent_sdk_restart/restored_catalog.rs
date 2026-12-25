@@ -430,7 +430,7 @@ enum Entry {
 
 /// A successor whose catalog the record does not prove is refused as it was before the evidence
 /// existed: the run ends in an error naming `expected`, nothing is sent and no tool runs, and once
-/// the run is collected another continuation is refused at the entry.
+/// the run is collected another message continues it in place from one host summary.
 async fn assert_refused_as_before(
     old: &Old,
     next: &Process,
@@ -495,13 +495,9 @@ async fn assert_refused_as_before(
     );
     assert_eq!(sdk::live_sessions(), 0);
 
-    let refused = continue_on(&next.runtime, run, "once more");
-    assert!(
-        matches!(&refused, Err(runtime::RuntimeError::RunRestoreFailed { reason, .. })
-            if format!("{reason:?}").contains("cannot be continued in this build")),
-        "{refused:?}"
-    );
-    assert_eq!(old.rig.mock.requests().len(), sent_before);
+    let mut later = next.bus.subscribe();
+    let continued = continue_on(&next.runtime, run, "once more");
+    assert_continued_in_place(&old.rig, next, &mut later, run, continued, sent_before).await;
 }
 
 const CATALOG_REFUSED: &str = "differs from the one its session was started with";
@@ -871,9 +867,10 @@ async fn assert_a_tool_turn_after_the_summary(
     let [(made, wire_result)]: [(String, String); 1] = pairing(result_request)
         .try_into()
         .expect("the wire holds the new call and its result only");
-    // The wire appends the host's token-budget reminder to the tool result.
-    assert!(
-        wire_result.starts_with("contents of a.txt\n\n<"),
+    // The result reaches the model as the tool returned it: the CLI appends no reminder to it for
+    // the 5.x models.
+    assert_eq!(
+        wire_result, "contents of a.txt",
         "the result the tool returned: {wire_result:?}"
     );
     let [(stored, _)]: [(String, String); 1] = pairing(&old.original).try_into().unwrap();
@@ -1219,7 +1216,7 @@ async fn a_summary_whose_first_request_had_started_is_neither_sent_nor_summarize
 // Then: the summary was committed and the session could not take it over, so the run ends once in
 // an error that names the checkpoint, and the old record is not resumed behind it: nothing more
 // is sent, the one checkpoint is kept, no record or intent is left to resume, no tool runs, and a
-// later continuation by a third core is refused and sends nothing.
+// later message continues the run in place from one host summary.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_committed_whose_session_could_not_take_over_ends_the_run_once() {
     let old = old_core(true, "sdk-restored-e9").await;
@@ -1268,26 +1265,9 @@ async fn a_summary_committed_whose_session_could_not_take_over_ends_the_run_once
         .runtime
         .set_running_build_for_fixture(BUILD_A)
         .unwrap();
-    let mut audit_after = third.bus.subscribe();
-    let refused = continue_on(&third.runtime, run, "once more");
-    assert!(
-        matches!(
-            &refused,
-            Err(runtime::RuntimeError::RunRestoreFailed { .. })
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(old.rig.mock.requests().len(), sent_before);
-    assert!(
-        !audit_after
-            .drain_pending_snapshot()
-            .iter()
-            .any(|event| matches!(
-                &event.kind,
-                event_bus::EventKind::Compaction(event_bus::CompactionEvent::Compacted { .. })
-            )),
-        "nothing was summarized again"
-    );
+    let mut later = third.bus.subscribe();
+    let continued = continue_on(&third.runtime, run, "once more");
+    assert_continued_in_place(&old.rig, &third, &mut later, run, continued, sent_before).await;
 }
 
 // Given: a chat of build A with evidence whose record also names another SDK version, and one
@@ -1381,7 +1361,7 @@ async fn another_account_beside_a_changed_catalog_is_refused_without_an_activati
 // When: a successor of build B whose `read` has another schema continues it
 // Then: the evidence does not make the turn safe to send again: the run ends in an error naming
 // the turn of unknown outcome, nothing is sent, no tool runs, and once the run is collected another
-// continuation is refused at the entry.
+// message continues the run in place from one host summary.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_of_unknown_outcome_is_not_sent_again_by_a_successor_with_a_changed_catalog() {
     let old = old_core(true, "sdk-restored-n4").await;

@@ -133,7 +133,7 @@ fn snapshot() -> SettingsSnapshot {
             (
                 ProviderKind::Anthropic,
                 "claude-api",
-                "claude-sonnet-4-6",
+                "claude-sonnet-5-5",
                 "ANTHROPIC_API_KEY",
             ),
             (
@@ -1482,13 +1482,13 @@ fn claude_api_add_and_edit() {
                 var: "ANTHROPIC_API_KEY".into()
             },
             models: vec![workbench_protocol::namespaces::settings::ModelInput {
-                id: "claude-sonnet-4-6".into(),
+                id: "claude-sonnet-5-5".into(),
                 enabled: true,
                 kind: None,
                 context_override: None,
             }],
             excluded_models: vec![],
-            default_model: "claude-sonnet-4-6".into(),
+            default_model: "claude-sonnet-5-5".into(),
             max_concurrent_requests: None,
         }
     );

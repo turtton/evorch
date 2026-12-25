@@ -81,6 +81,7 @@ pub(super) fn resolve(
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::WebSearch,
                 cache_observation: None,
+                reasoning_pin: None,
             }),
             usage_sink: Some(usage_sink),
         },
@@ -150,6 +151,7 @@ impl SearchProvider for HostedSearchProvider {
                 .await
                 .map_err(|error| match error {
                     HostedWebSearchError::Unsupported => SearchError::HostedSearchUnsupported,
+                    HostedWebSearchError::Refused(reason) => SearchError::ProviderRejected(reason),
                     HostedWebSearchError::Provider(error) => search_error(error),
                 })?;
         let limit = usize::try_from(options.max_results.unwrap_or(10).clamp(1, 10)).unwrap_or(10);
@@ -194,6 +196,7 @@ fn search_error(error: ProviderError) -> SearchError {
         }
         ProviderError::Subscription(failure) => SearchError::HttpStatus(failure.status()),
         ProviderError::SignInRequired { .. } => SearchError::HttpStatus(401),
+        ProviderError::CapabilityRefused { detail } => SearchError::ProviderRejected(detail),
         ProviderError::Request(_) | ProviderError::Transport { .. } => {
             SearchError::Transport("hosted-search request failed".into())
         }

@@ -196,7 +196,7 @@ impl<'a> Spec<'a> {
         let mut config = BridgeConfig::live(
             self.bundle.unwrap_or_else(bundle),
             dir.path().join("session"),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             self.catalog.unwrap_or_else(catalog),
             self.ledger.clone(),
@@ -379,6 +379,8 @@ fn count_in_tree(session: &BridgeSession, needles: &[String]) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_profile_is_refreshed_through_the_official_hosts_and_infers() {
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", true);
     profile.serve(&mock);
@@ -1211,7 +1213,7 @@ async fn a_resumed_session_is_matched_against_the_saved_binding_first() {
             let mut config = BridgeConfig::live(
                 bundle(),
                 dir.path().join("session"),
-                "claude-sonnet-4-6".to_owned(),
+                "claude-sonnet-5-5".to_owned(),
                 "Offline test.".to_owned(),
                 catalog(),
                 SpawnLedger::new(),
@@ -1364,7 +1366,7 @@ async fn a_live_launch_without_its_relay_is_refused_and_spawns_nothing() {
     let config = BridgeConfig::live(
         bundle(),
         work_dir.clone(),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         ledger.clone(),
@@ -1920,7 +1922,7 @@ async fn start_shape(
         Shape::Offline => BridgeConfig::offline(
             bundle,
             run.to_path_buf(),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -1929,7 +1931,7 @@ async fn start_shape(
         Shape::Live => BridgeConfig::live(
             bundle,
             run.to_path_buf(),
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -2124,7 +2126,7 @@ async fn a_store_that_overlaps_the_run_is_refused_before_anything_starts() {
         let config = BridgeConfig::live(
             bundle(),
             session,
-            "claude-sonnet-4-6".to_owned(),
+            "claude-sonnet-5-5".to_owned(),
             "Offline test.".to_owned(),
             catalog(),
             ledger.clone(),
@@ -2774,7 +2776,7 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
     let config = BridgeConfig::offline(
         bundle(),
         dir.path().join("session"),
-        "claude-sonnet-4-6".to_owned(),
+        "claude-sonnet-5-5".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
         SpawnLedger::new(),
@@ -2810,28 +2812,6 @@ async fn an_answered_call_stays_answered_when_the_write_fails() {
 }
 
 // ---- stage 2, W0: the fixed fixture on the wire ----------------------------------------------
-
-fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
-                paths_that_differ(
-                    &format!("{path}.{key}"),
-                    x.get(key).unwrap_or(&Value::Null),
-                    y.get(key).unwrap_or(&Value::Null),
-                    out,
-                );
-            }
-        }
-        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
-            for (index, (p, q)) in x.iter().zip(y).enumerate() {
-                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
-            }
-        }
-        _ if a == b => {}
-        _ => out.push(path.to_owned()),
-    }
-}
 
 /// The request body without its `cache_control` markers.
 fn without_cache_control(value: &Value) -> Value {
@@ -2880,15 +2860,123 @@ fn cache_control_positions(body: &Value) -> Vec<(String, Value)> {
     found
 }
 
+/// The pair without the account's email reminder when only one of the two first requests opens
+/// its first message with it. On macOS the pinned CLI sometimes sends a session's first request
+/// without it; the owner chose to ignore exactly that block here, not to make the bridge wait.
+/// Any other block, or the reminder for another email, is left as sent.
+fn without_a_lone_email_reminder(a: &Value, b: &Value, email: &str) -> (Value, Value) {
+    let opens_with_it = |body: &Value| {
+        mock::email_reminder_address(&body["messages"][0]["content"][0]) == Some(email)
+    };
+    let (mut a, mut b) = (a.clone(), b.clone());
+    if opens_with_it(&a) != opens_with_it(&b) {
+        let reminded = if opens_with_it(&a) { &mut a } else { &mut b };
+        reminded["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+    }
+    (a, b)
+}
+
+/// The sorted paths where the two first requests differ, and the index of A's last block of its
+/// first message (the one that holds the markers).
+fn first_pair_differences(a: &Value, b: &Value) -> (Vec<String>, usize) {
+    let mut differing = Vec::new();
+    mock::paths_that_differ("", a, b, &mut differing);
+    differing.sort();
+    let last_block = a["messages"][0]["content"].as_array().unwrap().len() - 1;
+    (differing, last_block)
+}
+
+fn expected_first_pair_differences(last_block: usize) -> Vec<String> {
+    let mut expected = vec![
+        ".metadata.user_id".to_owned(),
+        ".system[0].text".to_owned(),
+        format!(".messages[0].content[{last_block}].text"),
+    ];
+    expected.sort();
+    expected
+}
+
+// Given: two first requests of the fixture pair as the CLI writes them, with the account's email
+//        reminder and one other reminder before the markers
+// When: one of them lacks the email reminder, or the two differ in something else
+// Then: only a lone email reminder for the profile's own email is ignored; another email, a
+//       changed reminder text, a missing other reminder or an extra field still differ
+#[test]
+fn only_a_lone_email_reminder_is_ignored_in_the_fixture_pair() {
+    let email = "user-1@example.invalid";
+    let other = json!({"type": "text", "text": "<system-reminder>\nother\n</system-reminder>\n"});
+    let request = |reminders: Vec<Value>, markers: &str, billing: &str| {
+        let mut content = reminders;
+        content.push(json!({"type": "text", "text": markers}));
+        json!({
+            "system": [{"type": "text", "text": billing}, {"type": "text", "text": "instructions"}],
+            "messages": [{"role": "user", "content": content}],
+            "metadata": {"user_id": billing},
+        })
+    };
+    let judged = |a: &Value, b: &Value| {
+        let (a, b) = without_a_lone_email_reminder(a, b, email);
+        let (differing, last_block) = first_pair_differences(&a, &b);
+        differing == expected_first_pair_differences(last_block)
+    };
+    let reminded = |email: &str| vec![mock::email_reminder(email), other.clone()];
+    let a = request(reminded(email), "marker: a", "billing a");
+    let plain_a = request(vec![other.clone()], "marker: a", "billing a");
+
+    assert!(judged(
+        &a,
+        &request(reminded(email), "marker: b", "billing b")
+    ));
+    assert!(judged(
+        &a,
+        &request(vec![other.clone()], "marker: b", "billing b")
+    ));
+    assert!(judged(
+        &plain_a,
+        &request(reminded(email), "marker: b", "billing b")
+    ));
+
+    let mut changed = mock::email_reminder(email);
+    changed["text"] = changed["text"]
+        .as_str()
+        .unwrap()
+        .replace("private", "public")
+        .into();
+    let mut extra_field = mock::email_reminder(email);
+    extra_field["cache_control"] = json!({"type": "ephemeral"});
+    for b in [
+        request(reminded("user-2@example.invalid"), "marker: b", "billing b"),
+        request(
+            vec![
+                json!({"type": "text", "text": "<system-reminder>\nchanged\n</system-reminder>\n"}),
+            ],
+            "marker: b",
+            "billing b",
+        ),
+        request(vec![changed, other.clone()], "marker: b", "billing b"),
+        request(vec![extra_field, other.clone()], "marker: b", "billing b"),
+        request(vec![mock::email_reminder(email)], "marker: b", "billing b"),
+        request(vec![], "marker: b", "billing b"),
+        request(vec![other.clone(), other.clone()], "marker: b", "billing b"),
+    ] {
+        assert!(!judged(&a, &b), "{b}");
+        assert!(!judged(&plain_a, &b), "{b}");
+    }
+}
+
 // Given: two live sessions of one dedicated profile, started by the product launcher with the
 //        pinned CLI, and the fixed fixture (the same two marker lines in the other order, then
 //        the same body)
 // When: each session runs its first input and then an ordinary follow-up
 // Then: the first requests differ in the CLI's billing header, the block that holds the markers
-//       and the metadata only; instructions, tools and every reminder (the account's email
-//       included) are the same; a session's first message stays what it was in its follow-up;
-//       and `cache_control` sits where the product puts it: the two system blocks and the last
-//       block of the last message, none inside the fixture
+//       and the metadata only (the account's email reminder is not counted when only one
+//       session sent it); instructions, tools and every other reminder are the same; a
+//       session's first message stays what it was in its follow-up; and `cache_control` sits
+//       where the product puts it: the two system blocks and the last block of the last
+//       message, none inside the fixture
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_markers_and_metadata()
 {
@@ -2896,6 +2984,7 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
         FOLLOW_UP, PRIMARY, Side, first_input,
     };
     let mock = Mock::start().await;
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -2911,20 +3000,33 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
     let (a1, b1, a2, b2) = (body(0), body(1), body(2), body(3));
 
     // The first requests of the two sessions.
-    let mut differing = Vec::new();
-    paths_that_differ("", &a1, &b1, &mut differing);
-    let last_block = a1["messages"][0]["content"].as_array().unwrap().len() - 1;
-    let marker_block = format!(".messages[0].content[{last_block}].text");
-    differing.sort();
-    let mut expected = vec![
-        ".metadata.user_id".to_owned(),
-        ".system[0].text".to_owned(),
-        marker_block.clone(),
-    ];
-    expected.sort();
+    let (pair_a, pair_b) = without_a_lone_email_reminder(&a1, &b1, &profile.email);
+    let (differing, last_block) = first_pair_differences(&pair_a, &pair_b);
+    let expected = expected_first_pair_differences(last_block);
+    let heads = |body: &Value| -> Vec<String> {
+        body["messages"][0]["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .map(|block| {
+                        let text = block["text"].as_str().unwrap_or_default();
+                        format!(
+                            "{}:{}",
+                            text.len(),
+                            text.chars().take(80).collect::<String>().replace('\n', "|")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     assert_eq!(
-        differing, expected,
-        "only the billing header, the markers and the metadata differ"
+        differing,
+        expected,
+        "only the billing header, the markers and the metadata differ; first blocks a1 {:?} b1 {:?}",
+        heads(&a1),
+        heads(&b1)
     );
     let text_of = |body: &Value| {
         body["messages"][0]["content"][last_block]["text"]
@@ -2933,26 +3035,26 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
             .to_owned()
     };
     assert_eq!(
-        text_of(&a1),
+        text_of(&pair_a),
         first_input(Side::A, PRIMARY),
         "the input as the host sent it"
     );
-    assert_eq!(text_of(&b1), first_input(Side::B, PRIMARY));
+    assert_eq!(text_of(&pair_b), first_input(Side::B, PRIMARY));
     assert!(
-        a1["system"][0]["text"]
+        pair_a["system"][0]["text"]
             .as_str()
             .unwrap()
             .starts_with("x-anthropic-billing-header:")
     );
     assert_eq!(
-        a1["system"].as_array().unwrap()[1..],
-        b1["system"].as_array().unwrap()[1..],
+        pair_a["system"].as_array().unwrap()[1..],
+        pair_b["system"].as_array().unwrap()[1..],
         "the host's instructions"
     );
-    assert_eq!(a1["tools"], b1["tools"], "the catalog, in order");
+    assert_eq!(pair_a["tools"], pair_b["tools"], "the catalog, in order");
     assert_eq!(
-        a1["messages"][0]["content"].as_array().unwrap()[..last_block],
-        b1["messages"][0]["content"].as_array().unwrap()[..last_block],
+        pair_a["messages"][0]["content"].as_array().unwrap()[..last_block],
+        pair_b["messages"][0]["content"].as_array().unwrap()[..last_block],
         "every reminder is the same, the account's email included"
     );
 
@@ -2969,7 +3071,13 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
             "{side}: instructions"
         );
         assert_eq!(first["tools"], follow["tools"], "{side}: catalog");
-        let messages = follow["messages"].as_array().unwrap();
+        // The CLI's own `role: "system"` entry (the 5.x models) is not the host's conversation.
+        let messages: Vec<&Value> = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .collect();
         assert_eq!(
             messages.len(),
             3,
@@ -3041,9 +3149,10 @@ fn assert_wire_preserved(earlier: &Recorded, later: &Recorded, session_id: &str,
 
 /// The tools of a request as the host declared them, in the order the pinned CLI sends them:
 /// each position holds a declared tool's full MCP name, description and schema, and the
-/// positions are sorted by the full name. The pinned Claude Code 2.1.329 sends MCP tools in
-/// name order (measured: tools declared `zeta_lookup`, `alpha_read` reach the service as
-/// `alpha_read`, `zeta_lookup`; the bridge's `mcp.mjs` keeps the declared order). The order is
+/// positions are sorted by the full name. Claude Code (2.1.329 measured, and the pinned 2.1.355
+/// by this check) sends MCP tools in name order (measured on 2.1.329: tools declared
+/// `zeta_lookup`, `alpha_read` reach the service as `alpha_read`, `zeta_lookup`; the bridge's
+/// `mcp.mjs` keeps the declared order). The order is
 /// a fixed conversion that was there before any check of a credential, and it is stable, so a
 /// prefix that was sent stays one. What is checked here is that it is that order, position by
 /// position (not a set), at every request.
@@ -3140,6 +3249,8 @@ async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on(
     };
     let declared = vec![tool("zeta_lookup", "query"), tool("alpha_read", "path")];
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3203,6 +3314,46 @@ async fn a_credential_rotated_by_another_run_is_shown_again_and_the_run_goes_on(
         &id,
         &declared,
         "the turn after it",
+    );
+    assert_nothing_left(&mut run).await;
+}
+
+// Given: a live session whose credential another run then rotates, and a credential re-check
+//        whose launched Claude Code reports unusable effort data (the report is replaced, the
+//        way a damaged or missing one would arrive)
+// When: the next turn is handed over, which makes the re-check run
+// Then: the re-check is not judged by its effort data (it is no inference launch): the changed
+//       credential is shown to the service again and the turn is served with the rotated bearer
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_recheck_is_not_refused_for_its_effort_data() {
+    use providers::provider::claude_agent_sdk::{
+        EffortOverrideTarget, override_ready_efforts_for_tests,
+    };
+    let mock = Mock::start().await;
+    let root = private_dir();
+    let profile = Profile::create(root.path(), "max", false);
+    profile.serve(&mock);
+    let stub = private_dir();
+    let mut run = watched(&mock, &profile, stub.path()).await;
+    let old = profile.access.clone();
+    run_turn(run.session(), "t1", "hello").await;
+    let _unusable = override_ready_efforts_for_tests(
+        EffortOverrideTarget::Reverify(String::new()),
+        vec![Some(json!({"not": "a report"}))],
+    );
+
+    let new = rotate_like_another_run(&mock, &profile);
+    let frames = run_turn(run.session(), "t2", "hello again").await;
+
+    assert!(reply_of(&frames).starts_with("Mock reply"), "{frames:#?}");
+    assert_eq!(
+        mock.arrivals(),
+        vec![
+            arrival(Arrival::Profile, &old),
+            arrival(Arrival::Messages, &old),
+            arrival(Arrival::Profile, &new),
+            arrival(Arrival::Messages, &new),
+        ]
     );
     assert_nothing_left(&mut run).await;
 }
@@ -3486,6 +3637,8 @@ async fn the_last_place_is_given_to_a_new_session_while_a_credential_check_runs(
 async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
     // The first input.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3508,6 +3661,8 @@ async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
 
     // A queued input, while a call waits.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);
@@ -3557,6 +3712,8 @@ async fn a_rotation_is_followed_wherever_an_input_is_handed_over() {
 
     // The answers of a batch of two calls.
     let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
     let root = private_dir();
     let profile = Profile::create(root.path(), "max", false);
     profile.serve(&mock);

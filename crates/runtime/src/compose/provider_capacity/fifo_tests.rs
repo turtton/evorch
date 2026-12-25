@@ -261,6 +261,7 @@ fn agent_request(run_id: &str) -> ChatRequest {
             run_id: run_id.to_owned(),
             purpose: RequestPurpose::Agent,
             cache_observation: None,
+            reasoning_pin: None,
         }),
         ..super::tests::request()
     }

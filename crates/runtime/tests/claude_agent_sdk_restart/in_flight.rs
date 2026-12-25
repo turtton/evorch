@@ -58,7 +58,7 @@ fn assert_binding_says_turn_in_flight(rig: &Rig, run: RunId) {
 
 /// What the successor does with the run: it is continued once and ends in an error that names the
 /// turn of unknown outcome; nothing is sent, no tool runs, and once the run is collected another
-/// continuation is refused at the entry.
+/// message continues it in place from one host summary.
 async fn assert_successor_refuses(
     rig: &Rig,
     run: RunId,
@@ -89,24 +89,16 @@ async fn assert_successor_refuses(
     assert_eq!(started_calls(&seen), Vec::<String>::new());
     assert_eq!(sdk::live_sessions(), 0);
 
-    let refused = continue_on(&next.runtime, run, "once more");
-    assert!(
-        matches!(&refused, Err(runtime::RuntimeError::RunRestoreFailed { reason, .. })
-            if format!("{reason:?}").contains("cannot be continued in this build")),
-        "{refused:?}"
-    );
-    assert_eq!(
-        rig.mock.requests().len(),
-        sent_before,
-        "nothing was sent for it"
-    );
+    let mut later = next.bus.subscribe();
+    let continued = continue_on(&next.runtime, run, "once more");
+    assert_continued_in_place(rig, &next, &mut later, run, continued, sent_before).await;
 }
 
 // Given: a run with a confirmed position whose next turn reached the upstream and is not answered
 // When: the core is retired cleanly, the transcript copy is put back to the position the previous
 // turn confirmed, and a core that takes over continues the run
 // Then: the run ends in an error naming the turn of unknown outcome, the turn is not sent a
-// second time, no tool runs again, and a later continuation is refused at the entry.
+// second time, no tool runs again, and a later message continues the run from one host summary.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_in_flight_at_a_clean_retirement_is_not_sent_again_by_the_next_core() {
     let rig = Rig::start().await.with_storage();

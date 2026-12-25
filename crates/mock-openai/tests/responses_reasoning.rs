@@ -212,6 +212,7 @@ fn request(messages: Vec<Message>, replay: Option<ResponsesReplayContext>) -> Ch
             run_id: "run-1".into(),
             purpose: Default::default(),
             cache_observation: None,
+            reasoning_pin: None,
         }),
         access_program: None,
     }

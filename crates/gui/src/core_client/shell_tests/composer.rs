@@ -16,7 +16,6 @@ const HELP: &str = "/goal <text> — Track an objective in this conversation\n\
 /help — Show available commands\n\
 /new — Start a new thread\n\
 /compaction — Request context compaction at the next turn boundary\n\
-/continue — Resume the current conversation after a stop or error\n\
 /run <text> — Start a background run without opening a pane\n\
 /btw <question> — Ask a side question without adding to the conversation";
 
@@ -118,12 +117,12 @@ fn a_slash_offers_the_commands_the_core_client_carries_out() {
         "/help",
         "/new",
         "/compaction",
-        "/continue",
         "/run <text>",
         "/btw <question>",
     ] {
         screen.harness.get_by_label(offered);
     }
+    assert!(screen.harness.query_by_label("/continue").is_none());
     screen.capture("slash");
 }
 
@@ -269,57 +268,18 @@ fn the_role_of_a_new_conversation_can_be_switched() {
     screen.harness.get_by_label("Role: Worker");
 }
 
-// Given: thr-1, whose root run is an Orchestrator
-// When: "/continue now" is sent, then "/continue", then "/continue" in a new
-//       conversation the core does not have yet
-// Then: the arguments get the usage and keep the draft; the bare command
-//       continues thr-1 as the thread's role; the new conversation has no
-//       thread to continue
+// Given: thr-1
+// When: "/continue" is sent
+// Then: it is handled like any other unknown slash command and the draft stays
 #[test]
-fn continue_resumes_the_thread_as_its_role() {
+fn continue_slash_is_unknown_and_keeps_the_draft() {
     let mut screen = composer();
-    screen
-        .shared
-        .lock()
-        .unwrap()
-        .cache
-        .runs
-        .get_mut("run-1")
-        .unwrap()
-        .role = workbench_protocol::views::RunRole::Orchestrator;
-    screen.harness.run_steps(2);
-    screen.type_message("/continue now");
-    screen.press(Key::Enter);
-    screen.harness.get_by_label("usage: /continue");
-    assert_eq!(screen.draft("thr-1"), "/continue now");
-    assert!(screen.commands().is_empty());
-
-    screen.shared.lock().unwrap().drafts.clear();
-    screen.harness.run_steps(1);
-    screen.type_message("/continue");
-    screen.press(Key::Enter);
-    let commands = screen.commands();
-    let [Command::Conversation(ConversationCommand::ContinueChat(chat))] = commands.as_slice()
-    else {
-        panic!("one continuation: {commands:?}");
-    };
-    assert_eq!(
-        (chat.project.as_str(), chat.thread.as_str()),
-        ("proj-1", "thr-1")
-    );
-    assert_eq!(chat.composer_role, ComposerRole::Orchestrator);
-    assert_eq!(chat.model_preference, None);
-    screen.accept("thr-1");
-
-    screen.type_message("/new");
-    screen.press(Key::Enter);
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("What should we do in evorch?");
     screen.type_message("/continue");
     screen.press(Key::Enter);
     screen
         .harness
-        .get_by_label("Select or start a thread first");
+        .get_by_label("unknown command /continue — type /help");
+    assert_eq!(screen.draft("thr-1"), "/continue");
     assert!(screen.commands().is_empty());
 }
 
@@ -2369,9 +2329,9 @@ mod auto_restart {
 
     // Given: the root failed plainly
     // When: the round button is pressed
-    // Then: the ContinueChat the header's Continue sent goes out, once
+    // Then: the Continue button in the empty composer sends ContinueChat once
     #[test]
-    fn the_round_button_continues_a_plain_failure() {
+    fn the_empty_composer_continue_button_sends_continue_chat() {
         let mut screen = failed(false);
         tap(&mut screen, "Continue");
         assert!(is_disabled(&screen, "Continue"));

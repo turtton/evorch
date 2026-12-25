@@ -56,8 +56,8 @@ pub struct Cell {
     pub reached_model: bool,
     /// ... and it is there byte for byte (framed input unwrapped).
     pub exact: bool,
-    /// ... and it is nested in a `tool_result` (delivered inside the running turn), not a
-    /// turn of its own.
+    /// ... and it is in the message of a `tool_result` (delivered inside the running turn), not
+    /// a turn of its own.
     pub inside_tool_result: bool,
     /// `<command-name>` of a recorded command invocation, if the CLI ran one.
     pub command: Option<String>,
@@ -79,17 +79,24 @@ pub struct Cell {
     pub session_ids: usize,
 }
 
-/// Texts inside the `tool_result` blocks only: where the CLI nests a message the user sent
-/// while the turn ran.
+/// Texts inside the `tool_result` blocks, and the host's text of a user-input frame beside them in
+/// the message that holds the result: where the CLI delivers a message the user sent while the
+/// turn ran (nested in the result for some models, a block of its own after it for others).
 fn tool_result_texts(request: &Recorded) -> Vec<String> {
     let mut out = Vec::new();
     for message in request.body["messages"].as_array().into_iter().flatten() {
-        for block in message["content"].as_array().into_iter().flatten() {
+        let blocks = message["content"].as_array().into_iter().flatten();
+        if !blocks.clone().any(|block| block["type"] == "tool_result") {
+            continue;
+        }
+        for block in blocks {
             if block["type"] == "tool_result" {
                 for inner in block["content"].as_array().into_iter().flatten() {
                     out.extend(inner["text"].as_str().map(str::to_owned));
                     out.extend(continuity::framed_user_input(inner));
                 }
+            } else {
+                out.extend(continuity::framed_user_input(block));
             }
         }
     }

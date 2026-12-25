@@ -4,6 +4,9 @@
 //! observer. Fixed response usage is deliberately irrelevant to this contract.
 
 #[allow(dead_code)]
+#[path = "support/claude_models.rs"]
+mod claude_models;
+#[allow(dead_code)]
 #[path = "support/codex_contract.rs"]
 mod codex_contract_support;
 #[allow(dead_code)]
@@ -72,6 +75,7 @@ fn conversation_with_effort(model: &str, effort: &str) -> Vec<ChatRequest> {
         run_id: "stable-cache-prefix-conversation".into(),
         purpose: Default::default(),
         cache_observation: None,
+        reasoning_pin: None,
     });
     let mut turns = vec![request.clone()];
 
@@ -240,6 +244,7 @@ async fn codex_normal_turns_preserve_the_sent_prefix() {
 #[tokio::test]
 async fn anthropic_normal_turns_preserve_the_sent_prefix() {
     let server = MockServer::start().await;
+    claude_models::mount_models(&server, &[claude_models::manual_effort("claude-opus-4-5")]).await;
     let client = AnthropicClient::new(AnthropicConfig {
         base_url: server.uri(),
         timeout: TIMEOUT,
@@ -250,7 +255,7 @@ async fn anthropic_normal_turns_preserve_the_sent_prefix() {
         &server,
         &client,
         CacheProtocol::Anthropic,
-        "claude-sonnet-4-5",
+        "claude-opus-4-5",
         "/messages",
         "anthropic",
         "stream_text.sse",
@@ -262,7 +267,7 @@ async fn anthropic_normal_turns_preserve_the_sent_prefix() {
             body["thinking"],
             json!({"type": "enabled", "budget_tokens": 4095})
         );
-        assert!(body.get("output_config").is_none());
+        assert_eq!(body["output_config"], json!({"effort": "medium"}));
     }
 }
 
@@ -282,6 +287,7 @@ fn anthropic_client(server: &MockServer) -> AnthropicClient {
 #[tokio::test]
 async fn anthropic_effort_is_stable_across_normal_turns() {
     let server = MockServer::start().await;
+    claude_models::mount_models(&server, &[claude_models::adaptive("claude-sonnet-4-6")]).await;
     let bodies = assert_http_prefix_contract(
         &server,
         &anthropic_client(&server),
@@ -310,6 +316,7 @@ async fn anthropic_effort_is_stable_across_normal_turns() {
 #[tokio::test]
 async fn anthropic_effort_change_is_an_explicit_boundary_with_reuse_after_it() {
     let server = MockServer::start().await;
+    claude_models::mount_models(&server, &[claude_models::adaptive("claude-sonnet-4-6")]).await;
     Mock::given(method("POST"))
         .and(path("/messages"))
         .respond_with(support::sse_response(&support::fixture(
@@ -333,13 +340,7 @@ async fn anthropic_effort_change_is_an_explicit_boundary_with_reuse_after_it() {
             .expect("the fixture must complete successfully");
         assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
     }
-    let bodies: Vec<Value> = server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|request| serde_json::from_slice(&request.body).unwrap())
-        .collect();
+    let bodies = claude_models::posted(&server).await;
     assert_eq!(bodies.len(), 4);
     assert_append_only(CacheProtocol::Anthropic, &bodies[0], &bodies[1]).unwrap();
     assert_eq!(bodies[1]["output_config"], json!({"effort": "medium"}));
@@ -461,11 +462,12 @@ async fn a_continuation_boundary_never_reaches_a_non_sdk_wire() {
     assert_eq!(plain, bounded, "codex");
 
     let server = MockServer::start().await;
+    claude_models::mount_models(&server, &[claude_models::manual_effort("claude-opus-4-5")]).await;
     let client = anthropic_client(&server);
     let (plain, bounded) = plain_and_with_boundary(
         &server,
         &client,
-        "claude-sonnet-4-5",
+        "claude-opus-4-5",
         "/messages",
         "anthropic",
         "stream_text.sse",

@@ -95,6 +95,7 @@ impl Fixture {
             trigger: None,
             turn_completed: true,
             idle_turn_observed: false,
+            sdk_finished: None,
             allowed_directories: Default::default(),
             allowed_instructions: Default::default(),
             project_rule_injections: Default::default(),
@@ -103,6 +104,8 @@ impl Fixture {
             loaded_skills: Vec::new(),
             host_inputs: Vec::new(),
             cache_observation: None,
+            reasoning_pin: None,
+            sdk_unsent_basis: false,
         };
         let trigger = AgentMessage {
             message_id: "history-only".into(),

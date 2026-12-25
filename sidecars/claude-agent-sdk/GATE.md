@@ -169,7 +169,7 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 - **quota / OAuth refresh（must 1）。** `agent-sdk` profile は `ProviderProfileConfig::quota_supported()` が false になり、native の quota 取得・OAuth refresh の対象から外れる（保存済み login があっても、設定の再読込で native から切り替えても 0 リクエスト。`workbench-host` の `agent_sdk_profiles` 3 試験）。利用率の観測は SDK 側の rate-limit 通知に限り、手動 refresh は提供しない（機能差）。
 - **ToolResult の転送（must 3）。** host の ToolResult は 1 frame（4 MiB）に収まらないことがあるため、`tool_result_begin`（block の種類・MIME・長さ）→ `tool_result_chunk`（1 MiB 以下、text は文字境界）→ `tool_result_end` の bounded stream にした。上限は 64 block・32 MiB で、超過は短縮せずエラー。bridge は長さの一致と完了を検証してから MCP 応答を 1 回だけ返す。試験：Rust `a_result_above_one_frame_...`（5,242,880 byte の base64 画像と非 ASCII の text が内容・MIME・順序を保つ）、Node `result-stream.test.mjs`（3,932,160 byte の画像）、E2E `an_image_near_the_host_limit_is_delivered_and_a_small_one_arrives_unchanged`（約 3.9 MB の実 PNG が frame を超えても run が終了し、小画像は mock が受けた wire で MIME・バイトとも不変）。**限界：** Claude Code 自身が大きな画像を再エンコードして（image/jpeg）モデルへ送るため、大画像の「モデルへの wire 上のバイト一致」は SDK 所有部分であり保証しない。host→bridge の転送が無欠であることは単体試験で示す。
 - **ToolResult と同時に届く追加入力（must 2）。** 方式 B を採用した。agent loop が host の順序で「tool result と、同じ turn に溜まった user 入力」を渡すと、bridge は入力を SDK の入力ストリームへ `priority: "next"`・固有 uuid 付きで先に積み、SDK が読み取った後で MCP 結果を返す。Claude Code は `--replay-user-messages` でその uuid を echo するので、これを「SDK が実際に受け取った」証拠（`input_consumed`）とし、これが来ないまま推論または turn が終わったらエラーにする（入力を黙って落とさない）。CLI は入力を、その結果と同じ推論の tool_result の system-reminder として畳み込む（`<system-reminder>The user sent a new message while you were working: ...`）。結果は 1 回だけ返り、実行は増えない。試験：E2E `follow_ups_that_come_with_a_tool_result_reach_the_same_inference_in_order`（3/3 回成功、request は 2 件のまま、先頭の入力が後の入力より前）、convert の単体試験（順序、結果より前の入力、画像）。**限界：** 入力は独立した user message ではなく結果の reminder として届く（SDK 所有の表現）。ユーザー添付画像は引き続き明示エラー。
-- **生成設定（must 4）。** SDK は設定を黙って無視するので、扱えるものだけを渡し、扱えないものは送信前にエラーにする。`max_tokens` は環境変数 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`、`reasoning_effort` は SDK の `effort` option（`low|medium|high|xhigh|max`）で渡し、Claude Code が実際に送る request の `max_tokens` と `output_config.effort` で確認する（`the_output_limit_and_the_reasoning_effort_reach_the_request`）。拒否：`temperature`（SDK に option がない）、`max_tokens: 0`、そのモデルが対応しない effort と `none`（thinking を切る option がない）（`settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent`、`generation_settings_are_passed_on_or_refused_never_ignored`）。**制約：** effort と上限は session 開始時に固定され、run の途中で変わると「session を再構成できない」明示エラーになる（再 seed はしない）。native との機能差であり、1B-b の model switch で扱う。
+- **生成設定（must 4）。** SDK は設定を黙って無視するので、扱えるものだけを渡し、扱えないものは送信前にエラーにする。`max_tokens` は環境変数 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`、`reasoning_effort` は SDK の `effort` option（`low|medium|high|xhigh|max`）で渡し、Claude Code が実際に送る request の `max_tokens` と `output_config.effort` で確認する（`the_output_limit_and_the_reasoning_effort_reach_the_request`）。拒否：`temperature`（SDK に option がない）、`max_tokens: 0`、そのモデルが対応しない effort と `none`（thinking を切る option がない）（`settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent`、`generation_settings_are_passed_on_or_refused_never_ignored`）。**制約：** effort と上限は session 開始時に固定され、run の途中で変わると「session を再構成できない」明示エラーになる（再 seed はしない）。native との機能差であり、1B-b の model switch で扱う。 **Superseded for the effort part (runtime discovery, see "Reasoning effort reported by the launched session" below):** which efforts a model takes is no longer a host table; the host refuses `none`, unknown levels, `temperature` and over-limit values synchronously, and judges the level against what the launched session reports.
 - **SDK cache E2E の独立 assertion（must 5）。** `the_host_owned_input_survives_a_tool_result_and_the_normal_turn_after_it`：tool 呼出し → tool result 後の step → 通常の follow-up の 3 request について、SDK の wire 表現と独立に、host の instructions がちょうど 1 回・不変、catalog が host の tool のみ・同順・host の schema と description、role・text・call と結果の ID・`is_error`・内容が host の記録どおり、各 request が前の request の host 所有部分（過去の結果を含む）を不変の prefix として保つ、を検査する。同じ実 request を過去結果の書換・catalog の並べ替え・schema 変更・instructions 変更・過去の role/ID 変更・履歴の flatten に変異させ、いずれも検出されることを負例として確認する。SDK 所有の reminder と `cache_control` の位置は比較から除く。
 - **入力量の表（再計測）。** 上限 64,000 と同じ設定の native 側も含め、`max_tokens` が実 request に反映されていることを表の前提として検査した。値は前回と同じ（SDK 最大 72,004 byte ≒ 18,001 token 相当、native 70,212 byte ≒ 17,553。いずれも byte 数と 1 token=4 byte の推定で、token の実測ではない）。
 - **thread 削除の実経路（任意）。** `stop_retention_idle` は workbench host の永続化 bridge の flush を待つ gate（pending 書込みを数える）を通るため、runtime のみの rig では通せない。host 側の retention 試験が実経路を、ここでは同じ stop 後の回収を検査する。
@@ -178,7 +178,7 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 
 - **protocol version（must 2）。** frame の集合が変わった（分割 tool 結果、`queue_input`、`input_consumed`、`start` の生成設定）ので、両側の `PROTOCOL_VERSION` を 2 にした（Rust `protocol.rs`、Node `frames.mjs`。同値であることは `both_ends_of_the_pipe_speak_the_same_protocol_version` で照合）。旧 bundle（protocol 1）は handshake で `start` を送る前に拒否され、エラーに期待する版・実際の版・再ビルド手順（`nix build .#claude-agent-sdk-bridge` と `backend.offline_mock.bundle` の更新）を示す。互換層はない。試験：`a_bundle_of_another_protocol_is_refused_with_how_to_rebuild_it`（単体）、`a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent`（protocol 1 を名乗る bundle で起動し、`Startup` エラー・mock への到達 0・ledger の残存 0。bridge test、`--run-ignored`）。
 - **出力上限（must 1）。** Claude Code 2.1.329 は `CLAUDE_CODE_MAX_OUTPUT_TOKENS` をモデル別の upper limit まで黙って下げる（例：Haiku 4.5 は 64,000）。`limits.rs` の表（行にないモデルは CLI が仮定する 128,000）を超える `max_tokens` は、理由付き（値・上限・Claude Code の版）で送信前に拒否する。表は `PINNED_CLAUDE_CODE` に結び付き、`pin.json` の版と違えば `the_tables_are_tied_to_the_pinned_claude_code` が落ちて再確認を促す。再確認の手順：ignored の bridge test `the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assumes`（host の検査を通さず上限の 1,000,000 を bridge に直接渡し、実 CLI の request の `max_tokens` を行ごとに照合）と、runtime E2E を再実行して `limits.rs` を更新する。host の既定上限（`anthropic_output_limits.rs` の各モデル）がすべて CLI の上限以下であることは `the_hosts_default_limits_are_within_what_the_cli_sends` が照合する（unlisted の 4,096 を含む 22 モデルが拒否されず、request に既定値が載る）。runtime E2E `an_output_limit_is_carried_to_the_models_upper_limit_and_refused_above_it`：上限の異なる 2 モデル（Sonnet 4.6 = 128,000、Haiku 4.5 = 64,000）で、上限ちょうどは同じ値が request に載り、上限 + 1 は拒否で `/v1/messages` 0 件・子プロセス 0 件。
-- **effort（先回りの 1 件）。** CLI は effort をすべてのモデルで request に載せるわけではない。budgeted thinking のモデル（Haiku 4.5、Sonnet 4/4.5、Opus 4、Sonnet 3.7）は option を無視し、`claude-opus-4-0`/`claude-opus-4-1` は CLI が認識せず頼んでいない adaptive な effort を載せる。許可は `limits.rs` の `EFFORT_MODELS`（17 モデルの正確な ID）と、native が対応する水準 ∩ SDK の option（`low|medium|high|xhigh|max`。`none` は option がない）の組だけ。E2E `an_effort_is_allowed_exactly_where_the_cli_carries_it` は許可した全モデル・全水準の組（50 超）で request の `output_config.effort` が頼んだ値になることを確かめ、許可しない組（Haiku 4.5・Sonnet 4/4.5・Opus 4/4.1・Sonnet 3.7 の effort、`xhigh` を持たないモデルの `xhigh`、`none`、未知の水準）は送信前に拒否され mock に到達しないことを確かめる。**機能差：** native が対応する effort のうち、上の組以外（budgeted thinking のモデルなど）は SDK backend では使えない。
+- **effort（先回りの 1 件）。** CLI は effort をすべてのモデルで request に載せるわけではない。budgeted thinking のモデル（Haiku 4.5、Sonnet 4/4.5、Opus 4、Sonnet 3.7）は option を無視し、`claude-opus-4-0`/`claude-opus-4-1` は CLI が認識せず頼んでいない adaptive な effort を載せる。許可は `limits.rs` の `EFFORT_MODELS`（17 モデルの正確な ID）と、native が対応する水準 ∩ SDK の option（`low|medium|high|xhigh|max`。`none` は option がない）の組だけ。E2E `an_effort_is_allowed_exactly_where_the_cli_carries_it` は許可した全モデル・全水準の組（50 超）で request の `output_config.effort` が頼んだ値になることを確かめ、許可しない組（Haiku 4.5・Sonnet 4/4.5・Opus 4/4.1・Sonnet 3.7 の effort、`xhigh` を持たないモデルの `xhigh`、`none`、未知の水準）は送信前に拒否され mock に到達しないことを確かめる。**機能差：** native が対応する effort のうち、上の組以外（budgeted thinking のモデルなど）は SDK backend では使えない。 **Superseded (runtime discovery):** `EFFORT_MODELS` and the shared model table were removed. The basis of the judgment is the `ModelInfo` list of the launched session (`supportsEffort`, `supportedEffortLevels`, `resolvedModel`), matched as described below; the budgeted-thinking models still take no effort because their rows carry none.
 - **追加入力の次ターンまでの照合（must 3）。** `input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_turn`（`claude_agent_sdk_cache`）：承認待ちの tool 呼び出しに 2 件の追加入力（改行・非 ASCII・`<` を含む）を溜めて「次のターンに届ける」→承認→通常入力、の 3 request を実 SDK で通す。確認する 4 点を別々に照合する：（1）追加入力は SDK の user-input の外枠（reminder の `The user sent a new message while you were working:` から `Address the message above ...` まで）の中に host の文字列のまま（2 件は `\n\n` で連結）ちょうど 1 回あり、tool 結果の本文（`contents of a.txt`）・call ID（`toolu_mock1a`）とは別の part で、独立した user message ではない；（2）結果の本文と ID は外枠と別に取り出せる；（3）次の通常ターンの request でも、同じ位置に同じバイト列で残る（prefix 一致、追加入力を含めて）；（4）入力由来 mock の cache 判定が 2→3 件目でも許容差内。正規化は外枠だけを外して中身を host の入力として残し、落とした reminder に host の文字列が含まれていれば失敗にする。負例：書換・削除・重複・位置移動と、落とされる reminder への host 文字列の混入、の 5 種を検出する。
 - **thread 削除（任意）。** 引き続き対応しない（上記のとおり retention の実経路は workbench host の永続化 bridge を要する）。
 
@@ -536,3 +536,220 @@ steps took 3m26s of it (Nix 37 s, bundle build 60 s, manifest unit tests with th
 storage gate 17 s). The last Linux job, `tests (runtime 3/5)`, ended at 36m02s. The macOS job stays
 well inside the Linux critical path. **Pin bump:** rerun this gate on the new darwin
 binary before the pin gets a darwin entry (D1).
+
+# Pin 0.3.355 / 2.1.355 (offline, no real account)
+
+Raises the pin from 0.3.329 / 2.1.329. Decisions cited below are the user's or the lead's
+(question IDs in parentheses); sections above keep describing 2.1.329 as observed then.
+
+**Artifacts.** `@anthropic-ai/claude-agent-sdk` 0.3.355
+`sha512-17eq37sz6AMnrKjmIcFA840LZX6lUFTYk2NGNtoKPH9zwTeKXs7GkROWNV7lpC8ipIfGERQ/ZhNA8YwKsyfyxQ==`,
+`-linux-x64` `sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==`,
+`-darwin-arm64` `sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==`
+(each matched against the tarball before use). `sdk.mjs` sha256
+`b6e86f9a6a7b1c028616a7de9b4020d8b49d01c21c91a2e8e75fb7049a78741a`; CLI sha256 x86_64-linux
+`74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2`, aarch64-darwin
+`6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853` (a Mach-O arm64 binary, never run
+here). Node is unchanged (24.19.0; `flake.nix`, `flake.lock` and CI are untouched). `VERIFIED` names
+x86_64-linux only; darwin stays `candidate` (the macOS job of the PR builds its bundle, runs the
+unit tests and the storage gate).
+
+## What could not be done as planned, and what replaced it
+
+- **No static re-read of G1.** The 2.1.355 CLI is bytecode with no readable source, so the
+  re-reading of "1C"/G1 (hook paths, side requests, timeouts, env handling) is impossible. The user
+  approved a behavioural substitute (question-0150caf5227416e79d2d82774face70b-0): the effort and
+  output rows come from probes of the real CLI plus the CLI's embedded documentation; the model
+  list is every model ID found as a string in the executable; and the rejection, hook, egress,
+  auto-compaction and MCP-order claims are carried by the suites that run the real CLI (below).
+  `VERIFIED` was set only after all of them passed. **Unverified residual: a new hook-skipping or
+  egress path cannot be excluded by reading.** What was observed instead: the 9 bridge rejection
+  suites (held and released batches, a failing batch hook ends the turn with no further request,
+  a mixed batch stops the session) pass on the `-mcp-observed` bundle; the sign-in exchange reaches
+  only `platform.claude.com` (`POST /v1/oauth/token`) and `api.anthropic.com` (profile, roles);
+  the product's context-pressure probe still compacts only when auto-compaction is enabled.
+- **Rejection texts** are the same as in 2.1.329 (`test/rejection-fixtures.json` needed no new text).
+- **Bookkeeping kinds.** The 2.1.355 transcript copy has two more kinds, `api-request-route` and
+  `call-started`; neither has a `message`, both are added to `BOOKKEEPING` with real lines as test
+  data (a real 429 copy). For the 5.x models the CLI also records its own `role: "system"` entry
+  (environment, model identity, date) as a request blob; only the blob arm accepts that role now
+  (lead-approved deviation from K3/S-4: question-c928dfc9519d500e3d72bdda877ca215-0). Every other
+  part of the copy check is unchanged.
+- **Plan label.** 2.1.352 added the generic label `Claude subscription` for an account whose plan
+  is unknown. It is not on the allowlist and stays an unresolved plan (refused), with and without
+  surrounding whitespace.
+
+## Sign-in: the second login page shape (question-f1be97248255cada769c9d39432d5a70-0)
+
+`claude auth login --claudeai` of 2.1.329 prints
+`https://claude.com/cai/oauth/authorize?code=true&client_id=...&state=...`; 2.1.355 prints
+`https://claude.ai/oauth/authorize?<one opaque token>` (no key, redirect or state). The bridge
+keeps its first rule unchanged and has a second exact rule: https, host `claude.ai`, no port,
+userinfo or fragment, path `/oauth/authorize`, query exactly one token `[A-Za-z0-9_-]{16,128}`.
+On that shape the host skips only the optional state pre-check; its code-shape check stays.
+Negative controls: other host or path, an extra key, `=`, userinfo, port, fragment, token length,
+and either shape on the other's host.
+
+**Residual.** There is no host-side state binding for the new shape, and 2.1.355 was observed
+(against the loopback stand-in, which does not enforce PKCE) not to reject a pasted state it
+cannot know. What remains is PKCE (`code_verifier`, enforced by the real token endpoint, not
+verified here) and the host's account check after the sign-in. The exchange contacts no host
+beyond the two above.
+
+## Effort and output limits per model (probe of the real CLI)
+
+*Historical record.* The effort columns below are the measurement that fed the static table the runtime discovery removed (`EFFORT_MODELS`, `SDK_ONLY_EFFORT_ROWS`, the shared `claude::effort_levels`); the probe named here was replaced by the one of the next section, which reads the levels from the session instead. The output-limit column is still checked by `the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assumes`.
+
+`the_pinned_cli_carries_the_offered_efforts_and_lowers_each_limit_as_assumed` (ignored; bwrap and
+the pinned bundle) sends one turn for every model ID the CLI names (29 IDs, found in the
+executable) plus the host's own rows, at each of the 5 SDK levels with a limit far above every
+model's. **Carried** = the request's `output_config.effort` is the asked level and the request's
+model is the asked one. Everything offered is carried; a level that is carried but not offered is
+listed in `NOT_OFFERED` with the basis it lacks.
+
+| model | levels carried | thinking | `max_tokens` |
+|---|---|---|---|
+| `claude-opus-5`, `-5-5`, `-5-6`; `claude-sonnet-5`, `-5-5`, `-5-6`; `claude-haiku-5-5`; `claude-fable-5`, `-5-1`, `-5-2`; `claude-mythos-5`, `-5-1`, `-5-2`; `claude-opus-4-7`, `-4-8` | low medium high xhigh max | adaptive | 128000 |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | low medium high max (xhigh is sent as high) | adaptive | 128000 |
+| `claude-mythos-preview` | low medium high xhigh max | adaptive | 128000 |
+| `claude-opus-4-5` | low medium high (xhigh and max are sent as high) | budget | 64000 |
+| `claude-opus-4`, `claude-sonnet-4`, `-4-0`, `-4-5`, `claude-haiku-4-5` | none | budget | 32000 / 64000 |
+| `claude-3-5-haiku`, `claude-3-5-sonnet`, `claude-3-7-sonnet` | none | none | 8192 / 8192 / 64000 |
+| `claude-opus-4-0`, `claude-opus-4-1` | none as asked: **served as another model** (`claude-opus-5-6`) | adaptive | 128000 |
+
+- **Offered by the host (A(m))**: the levels carried as asked for which the model's own basis (the
+  shared reasoning profile, or `SDK_ONLY_EFFORT_ROWS`) lists the level. The two 5.6 models were
+  unknown to the shared profile; their row lives only in the SDK table, so the API-key wire is
+  untouched (`profile.rs` and `anthropic.rs` have no diff; a test fails if a row appears in both
+  places). Both offer low, medium, high, xhigh and max; the CLI's default is medium. The settings
+  screen reads the same table for subscription profiles.
+- **Carried, not offered** (`NOT_OFFERED`): `claude-mythos-preview` `xhigh`
+  (`model_lacks_level`: the model's own levels, the shared profile's row, do not include it).
+  Models for which the CLI carries no level as asked (the budgeted-thinking models, the 3.x
+  models, and `claude-opus-4-0`/`-4-1`, which it serves as another model) have an empty set and
+  are not offered, as before. `claude-haiku-4-5` has levels in the shared profile but the CLI
+  carries none, so the SDK does not offer it, as before (not a conflict: its set is empty).
+- **Old / new (2.1.329 and 2.1.355, same probe, both bundles)**: the wire is identical except
+  (1) `claude-opus-4-0` and `claude-opus-4-1` are served as `claude-opus-5-5` by 2.1.329 and as
+  `claude-opus-5-6` by 2.1.355 (not offered in either), and (2) the default effort of the two 5.6
+  models went from high to medium. No model lost a level or an upper limit, so no setting that
+  was accepted before is refused now (stop S-11 did not occur). The other defaults: the 5.5
+  models medium, `claude-opus-5` and `claude-sonnet-5` high.
+- The upper limit the host assumes equals the observed `max_tokens` for every probed model.
+  `claude-3-opus` (CLI 4096, host 128000) is a pre-existing difference, unchanged.
+
+## Reasoning effort reported by the launched session (W0 of the runtime discovery)
+
+The bridge copies the effort data of the CLI's `initialize` model list into `ready.model_efforts`
+(`redact.mjs` `modelEfforts`: at most 64 rows, a closed id alphabet, `value` / resolved Claude id /
+`supportsEffort` / `supportedEffortLevels` only, never display text). The host judges an explicit
+effort once per launch against the report of the session it launched (see
+`docs/dev/providers.md`, "Claude Agent SDK reasoning effort"). Measured with the modified bridge on
+the pinned bundle (Claude Code 2.1.355) against the loopback mock; no live call was made.
+
+`the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest` (ignored; bwrap and the
+bundle) launches every model ID the CLI names, the host's own rows and the aliases of the list
+(`default`, `sonnet`, `opus`, `haiku`, `best`, `[1m]` spellings), 40 launch models at each of the 5
+SDK levels (201 turns), reads `ready().efforts` of each launch and compares it with the request the
+CLI sent.
+
+- **P1 (reported means carried): holds for every pair.** Every level a session reports for its model
+  reaches `output_config.effort` exactly as asked, so `REPORTED_NOT_CARRIED` (the version-pinned
+  guard of pairs the CLI reports but does not carry) is **empty**.
+- **P2 (nothing the old table offered is lost): holds.** Every level the old tables offered
+  (`EFFORT_MODELS` and `SDK_ONLY_EFFORT_ROWS`, since removed) is reported by the session for that model.
+- **P3 (a model outside the old table works): holds.** The aliases `default`, `sonnet`, `opus` and
+  `haiku` are reported with all five levels, resolve to `claude-sonnet-5-6`, `claude-sonnet-5-6`,
+  `claude-opus-5-6` and `claude-haiku-5-5`, the request's model is the row's resolved id and the
+  effort is carried as asked; so are the `[1m]` ids of the 4.6 and 5.5 models. The long-context ids
+  are rows of their own in the list.
+- **P4 (record).** What a session reports for a launch model, and what the CLI sends for it:
+
+  | launch model | reported levels | the request |
+  |---|---|---|
+  | `claude-opus-5`, `-5-5`, `-5-6`; `claude-sonnet-5`, `-5-5`, `-5-6`; `claude-haiku-5-5`; `claude-fable-5`, `-5-1`, `-5-2`; `claude-mythos-5`, `-5-1`, `-5-2`; `claude-opus-4-7`, `-4-8`; `claude-mythos-preview`; the aliases above | low medium high xhigh max | as asked |
+  | `claude-opus-4-6`, `claude-sonnet-4-6` (and their `[1m]` ids) | low medium high max | as asked; `xhigh` is not reported (the CLI sends it as `high`) |
+  | `claude-opus-4-5` | low medium high | as asked; `xhigh`, `max` are not reported (sent as `high`) |
+  | `claude-opus-4`, `claude-sonnet-4`, `-4-0`, `-4-5`, `claude-haiku-4-5`, `claude-3-5-haiku`, `-3-5-sonnet`, `-3-7-sonnet` | row without effort fields | no effort on the wire |
+  | `claude-opus-4-0`, `claude-opus-4-1`, `best`, `opus[1m]`, `sonnet[1m]` | not listed | served as `claude-opus-5-6` / `claude-sonnet-5-6` |
+
+  The only difference from the old tables: `claude-mythos-preview` reports and carries `xhigh`,
+  which the old table refused. The CLI adds the launch model to the list (G8), and the row of a
+  model it adds itself (`claude-opus-5-6`, `-sonnet-5-6`, `-haiku-5-5`) carries effort data with no
+  resolved id.
+- **Resume.** `a_resumed_session_reports_the_effort_data_of_its_model` (ignored): a session resumed
+  from its transcript copy reports the same levels as the fresh launch of the same model and the
+  request carries the asked effort.
+
+**Rules that follow from the measurement.**
+
+- *Matching.* The session's row for the launch model is looked up by exact `value`, then by exact
+  `resolvedModel`; several rows are intersected (a row that says it supports no effort is the empty
+  set; `supportsEffort` omitted with a valid `supportedEffortLevels` is that list; `supportsEffort:
+  true` without levels is unusable). A model with no row, a row without effort fields or with an
+  invalid shape, a bridge that sends no report, and a malformed report are all *no data*: an
+  explicit effort is refused (`reasoning effort ... not sent: Claude Code 2.1.355 gave no usable
+  effort data`), an unspecified effort is left to the SDK default and logged once per launch.
+- *Where it is judged.* Once per launch, at the end of `launch_session` (after the launch is
+  recorded and owned, before the session is handed to its run) and for auxiliary sessions after
+  `start_admitted`, never against a table, a cached refusal or another run's report. A live session
+  or a held release launches nothing and is not judged again; the credential re-check and the
+  measurements judge nothing. The synchronous check keeps only the SDK option's syntax
+  (`low|medium|high|xhigh|max`), `temperature` and the output limit.
+- *What a refusal is.* `ProviderError::CapabilityRefused`: the session was started and nothing was
+  written to it. It is not retried, the role chain does not fall back from it, routing sets no
+  cooldown, and it is never an unknown outcome. The launch is retired and its records are left as
+  they were (no transition is reported or saved).
+- *Guard.* `REPORTED_NOT_CARRIED` names a pair the session reports but the CLI does not carry as
+  asked; it is empty for 2.1.355. A pair listed there is refused with what the CLI would send.
+- *Settings screen.* A Claude subscription profile offers the SDK's five levels narrowed by the
+  levels written for the model; the model's own support is judged at launch, so a level may be
+  offered and then refused (the refusal names the levels the model takes).
+
+If the pin moves, repeat the probe and update `REPORTED_NOT_CARRIED` in `limits.rs` (a pair that is
+reported but not carried must be listed with what the CLI sends instead).
+
+## Cache, models of the suites, the live shape
+
+- **Suites on 5.5.** The SDK suites that run the real CLI use `claude-sonnet-5-5` and
+  `claude-opus-5-5` instead of the 4.6 models (the 4.6 rows and their tests stay: they are
+  table rows, not CLI runs). What the CLI sends for 5.x differs and the suites state it: its own
+  `system` entries in `messages`, a user message of one text as a plain string, the queued input
+  as a block after the tool result, no appended newline or token-budget reminder, and no
+  "Continue from where you left off." on an interrupted resume. The context-pressure constants
+  were measured again (the enabled CLI compacts at 366,184 tokens of the probe, not 365,790).
+- **String and text-block forms (S-7, lifted with a narrowed equivalence A′).** In the mock cache
+  and in the independent wire check (implemented separately), for `role: system` and `role: user`
+  entries of `messages` only, a plain string equals exactly one `{type: text, text}` block with
+  byte-identical text (cache-control placement on a message content block aside). Everything else
+  is exact: role, position, count and order of messages, `output_config`, other attributes,
+  multi-block content, tool results and images. Negative controls fail (text change across forms,
+  two blocks against one concatenated string, an extra attribute, a ToolResult body, id or order,
+  a dropped, reordered or added message, a role change, a changed system text, a tool-schema value
+  named `cache_control`); positive controls pass (system and history-user string/array swaps).
+- **Third-turn judging.** With 5.x the CLI re-serializes the message that holds the previous
+  request's cache breakpoint, first seen at the third request of a session (at the message that
+  held the second request's breakpoint). The prefix bytes change there. The 2.1.329 bundle does
+  the same on `claude-sonnet-5-5` (the same three-request probe on both bundles, identical). The
+  literal rule "the follow-up's cache read is at least the previous turn's total input minus 32"
+  cannot tell, in this fixture, a reuse of the whole history from a hit on the first entry, because
+  a second turn that reads only the first entry already reaches `T1 - 32`. The harness therefore
+  judges the third turn of each session as well (`judge_later_turn`, pure, from the usage alone):
+  it reaches the previous request's line (`T_previous - 32`), it reads more than the first
+  request's input, and the shortfall is recorded. The live check passes only if the existing
+  second-turn judging and both third-turn criteria hold for both sessions. The existing judging,
+  `TOLERANCE` and the fixture text are unchanged; the six requests and 20 minutes are unchanged.
+- **Live shape.** `claude-sonnet-5-6`, effort `low`, `max_tokens` 1024 (question-88defa8aebaff208643b538f3e430011-2;
+  the earlier 128 stays the record of fixture 1), `sdk-stage2-fixture-2`; `live_rig`, the example
+  and the rehearsal share the constants, and the rehearsal checks model, `max_tokens`, effort and
+  `thinking` on all six captured requests. The live result is recorded in the PR, not here.
+- **Restart from the previous pin.** The test rewrites a binding to 0.3.329 / 2.1.329 and checks
+  the version-difference summary boundary (new session, history kept, no re-dispatch). It edits
+  the binding; it does not use a real 2.1.329 transcript copy.
+
+## Defaults and what did not change
+
+New Claude profiles default to `claude-sonnet-5-5` (and list `claude-opus-5-5`,
+`claude-haiku-4-5`); nothing is migrated (question-88defa8aebaff208643b538f3e430011-0/-1). The
+resume-boundary policy, fallback behaviour, plan-label allowlist, the API-key wire, Node, the
+flake and CI are unchanged.

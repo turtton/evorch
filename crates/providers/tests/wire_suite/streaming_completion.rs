@@ -63,6 +63,7 @@ async fn codex_streaming_preserves_reasoning_text_and_first_token() {
         run_id: "codex-run".into(),
         purpose: Default::default(),
         cache_observation: None,
+        reasoning_pin: None,
     });
     // When: consume through the new completion path rather than raw DeltaStream.
     let response = client

@@ -9,9 +9,10 @@
 //! is kept until the session stops. The bridge looks at what the sandbox mounted under the
 //! name and refuses to start Claude Code unless it is this very directory (`StoreChanged`).
 //!
-//! What may be in the store is a closed list, from what the pinned Claude Code 2.1.329 was
-//! seen to put there (`sidecars/claude-agent-sdk/GATE.md`, "R3 observations"): names, kinds,
-//! owners, modes, link counts and sizes, never values:
+//! What may be in the store is a closed list, from what Claude Code was seen to put there
+//! (2.1.329: `sidecars/claude-agent-sdk/GATE.md`, "R3 observations"; the pinned 2.1.355 puts
+//! nothing else: "Pin 0.3.355 / 2.1.355"): names, kinds, owners, modes, link counts and sizes,
+//! never values:
 //!
 //! | entry | kind | mode | size |
 //! |---|---|---|---|

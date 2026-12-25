@@ -21,6 +21,12 @@ slow-timeout = { period = "240s", terminate-after = 1, grace-period = "30s" }
 filter = 'binary(=core_browser_expiry)'
 slow-timeout = { period = "420s", terminate-after = 1, grace-period = "30s" }
 
+# crates/providers/tests/claude_agent_sdk_real_account: the ignored real-account check of ADR 0053
+# step 6 waits up to 30 minutes for the owner to give the sign-in code, then runs one turn.
+[[profile.default.overrides]]
+filter = 'binary(=claude_agent_sdk_real_account)'
+slow-timeout = { period = "2400s", terminate-after = 1, grace-period = "30s" }
+
 # The ignored display measurements (crates/core-client-e2e/tests/display_measure.rs) include a
 # 30-minute soak; run them with `-P measure`. Hang detection stays with the runner.
 [profile.measure]

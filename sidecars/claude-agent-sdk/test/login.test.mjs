@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "../login.mjs";
 
-// What the pinned CLI (2.1.329) printed for `auth login --claudeai`, with a synthetic challenge and state.
+// What the CLI of the first shape (2.1.329) printed for `auth login --claudeai`, with a synthetic challenge and state.
 const STATE = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 const CHALLENGE = "04FsnwUsYNxfMdx4qrg0frsx9-0Keqmf1DdBLmjTkns";
 const official = (extra = "", overrides = {}) => {
@@ -49,6 +49,47 @@ test("anything but the official page of the official client with the fixed redir
   ];
   for (const text of refused) assert.equal(checkAuthorizeUrl(text), null, text.slice(0, 80));
   assert.equal(checkAuthorizeUrl(undefined), null);
+});
+
+// What the pinned CLI (2.1.355) prints: one opaque token, no key (synthetic value).
+const TOKEN = "z-mmBeI_sVrrHvAbCdEfGhIjKlMnOpQrStUvWx012345";
+const opaque = (token = TOKEN, base = "https://claude.ai/oauth/authorize") => `${base}?${token}`;
+
+test("the second shape of the page (one opaque token on claude.ai) passes with no state", () => {
+  const checked = checkAuthorizeUrl(opaque());
+  assert.deepEqual(checked, { url: opaque(), state: null });
+  assert.deepEqual(checkAuthorizeUrl(opaque("a".repeat(16))), { url: opaque("a".repeat(16)), state: null });
+  assert.deepEqual(checkAuthorizeUrl(opaque("a".repeat(128))), { url: opaque("a".repeat(128)), state: null });
+});
+
+test("everything near the second shape but not exactly it is refused", () => {
+  const refused = [
+    opaque(TOKEN, "http://claude.ai/oauth/authorize"),
+    opaque(TOKEN, "https://claude.com/oauth/authorize"),
+    opaque(TOKEN, "https://claude.ai.evil.example/oauth/authorize"),
+    opaque(TOKEN, "https://www.claude.ai/oauth/authorize"),
+    opaque(TOKEN, "https://claude.ai/cai/oauth/authorize"),
+    opaque(TOKEN, "https://claude.ai/oauth/authorize/"),
+    opaque(TOKEN, "https://claude.ai/oauth/other"),
+    opaque(TOKEN, "https://user@claude.ai/oauth/authorize"),
+    opaque(TOKEN, "https://claude.ai:8443/oauth/authorize"),
+    `${opaque()}#fragment`,
+    `${opaque()}#`,
+    `${opaque()}&extra=1`,
+    `${opaque()}=1`,
+    `https://claude.ai/oauth/authorize?code=true&state=${TOKEN}`,
+    "https://claude.ai/oauth/authorize",
+    "https://claude.ai/oauth/authorize?",
+    opaque("a".repeat(15)),
+    opaque("a".repeat(129)),
+    opaque("tok.en0123456789abcdef"),
+    opaque("tok%20en0123456789abcdef"),
+    // the first shape's page on the second shape's host, and the second shape's token on the first's
+    official().replace("https://claude.com/cai/oauth/authorize", "https://claude.ai/oauth/authorize"),
+    official().replace("https://claude.com/cai/oauth/authorize", "https://claude.ai/cai/oauth/authorize"),
+    opaque(TOKEN, "https://claude.com/cai/oauth/authorize"),
+  ];
+  for (const text of refused) assert.equal(checkAuthorizeUrl(text), null, text.slice(0, 80));
 });
 
 test("the URL is found in the CLI's own wording", () => {

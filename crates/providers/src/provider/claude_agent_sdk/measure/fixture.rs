@@ -6,13 +6,17 @@
 //! from the sizes here: what the service counted is read from the usage of each call.
 
 /// The version of this fixture. A measurement sheet names it; a changed fixture is a new one.
-pub const FIXTURE_VERSION: &str = "sdk-stage2-fixture-1";
+///
+/// Version 2 raises the output limit from 128 to 1024 tokens, a change of the measurement
+/// method the user approved with question-88defa8aebaff208643b538f3e430011-2. Version 1 (128)
+/// stays the fixture of the earlier record. Nothing else of the fixture changed.
+pub const FIXTURE_VERSION: &str = "sdk-stage2-fixture-2";
 
 /// What the host may hand over per attempt (instructions, the ordered catalog and the history,
 /// serialised as the product serialises them), in UTF-8 bytes.
 pub const MAX_HOST_INPUT_BYTES: usize = 98_304;
 /// The output limit of every attempt, enforced on both backends.
-pub const MAX_OUTPUT_TOKENS: u64 = 128;
+pub const MAX_OUTPUT_TOKENS: u64 = 1024;
 
 /// Which of the two sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

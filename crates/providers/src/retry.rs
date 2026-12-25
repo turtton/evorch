@@ -59,6 +59,7 @@ pub fn is_retryable(error: &ProviderError) -> bool {
         | ProviderError::InvalidSse { .. }
         | ProviderError::InvalidJson { .. }
         | ProviderError::Request(_)
+        | ProviderError::CapabilityRefused { .. }
         | ProviderError::SignInRequired { .. }
         | ProviderError::RetriesExhausted { .. } => false,
     }
@@ -202,6 +203,9 @@ mod tests {
                 detail: String::new(),
             },
             ProviderError::Request(String::new()),
+            ProviderError::CapabilityRefused {
+                detail: String::new(),
+            },
             ProviderError::RetriesExhausted {
                 attempts: 3,
                 last: Box::new(ProviderError::Timeout),

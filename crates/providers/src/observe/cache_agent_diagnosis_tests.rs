@@ -73,6 +73,7 @@ fn observer(
             run_id: "run".into(),
             purpose,
             cache_observation: handle.cloned(),
+            reasoning_pin: None,
         }),
     )
     .with_cache_observation(wire)
@@ -683,6 +684,7 @@ async fn the_started_and_reuse_events_carry_the_diagnosis_for_agent_requests_onl
                     run_id: "run".into(),
                     purpose,
                     cache_observation: handle,
+                    reasoning_pin: None,
                 }),
             )
             .with_cache_observation(&wire);
@@ -731,9 +733,11 @@ fn a_live_context_and_a_restored_one_are_equal_whatever_the_handle() {
         run_id: "run".into(),
         purpose: RequestPurpose::Agent,
         cache_observation: Some(handle()),
+        reasoning_pin: None,
     };
     let restored = ObservationContext {
         cache_observation: None,
+        reasoning_pin: None,
         ..live.clone()
     };
     assert_eq!(live, restored);

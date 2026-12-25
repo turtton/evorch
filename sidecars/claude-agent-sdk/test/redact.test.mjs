@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "../redact.mjs";
+import { accountProof, accountReport, modelEfforts, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "../redact.mjs";
 
 // An identifying value of the kind a CLI's stderr or an error body could carry.
 const marker = `marker-${process.pid}-${Date.now().toString(16)}`;
@@ -108,4 +108,36 @@ test("the model ids are the resolved ids of the Claude family, in a closed alpha
   assert.equal(modelIds(many).length, 64);
   assert.deepEqual(modelIds(undefined), []);
   assert.deepEqual(modelIds({ models: rows }), []);
+});
+
+test("the model efforts are the bounded effort data of each listed model and nothing of its display text", () => {
+  const rows = [
+    { value: "default", resolvedModel: "claude-opus-5-5", displayName: marker, supportsEffort: true, supportedEffortLevels: ["low", "high", "max", "high", "ultra"] },
+    { value: "sonnet[1m]", resolvedModel: "claude-sonnet-5-5[1m]", description: marker, supportsEffort: false },
+    { value: "claude-fable-5-2", supportedEffortLevels: ["medium"] },
+    { value: "haiku", displayName: marker },
+    { value: "opus", resolvedModel: "not-claude", supportsEffort: "yes" },
+    { value: "x", supportedEffortLevels: "high" },
+    { value: "y", supportedEffortLevels: [1] },
+    { value: "bad value" },
+    { value: 7 },
+    null,
+  ];
+  const result = modelEfforts(rows);
+  assert.deepEqual(result, [
+    { value: "default", resolved: "claude-opus-5-5", effort: { supports: true, levels: ["low", "high", "max"] } },
+    { value: "sonnet[1m]", resolved: "claude-sonnet-5-5[1m]", effort: { supports: false, levels: null } },
+    { value: "claude-fable-5-2", resolved: null, effort: { supports: null, levels: ["medium"] } },
+    { value: "haiku", resolved: null, effort: null },
+    { value: "opus", resolved: null, effort: { invalid: true } },
+    { value: "x", resolved: null, effort: { invalid: true } },
+    { value: "y", resolved: null, effort: { invalid: true } },
+  ]);
+  assert.ok(!JSON.stringify(result).includes(marker));
+  const many = Array.from({ length: 200 }, (_, n) => ({ value: `m-${n}` }));
+  assert.equal(modelEfforts(many).length, 64);
+  assert.equal(modelEfforts([{ value: "a".repeat(129) }]).length, 0);
+  assert.equal(modelEfforts([{ value: "a".repeat(128) }]).length, 1);
+  assert.deepEqual(modelEfforts(undefined), []);
+  assert.deepEqual(modelEfforts({ models: rows }), []);
 });

@@ -389,6 +389,11 @@ pub enum BridgeFrame {
         /// The model ids the CLI offers (bounded; ids only, never display text).
         #[serde(default)]
         models: Vec<String>,
+        /// The effort data of each model row (bounded; ids and levels only), as the bridge copied
+        /// it from the CLI's model list. Parsed by `efforts::EffortReport` so that a field of
+        /// another shape costs the frame nothing.
+        #[serde(default)]
+        model_efforts: Option<Value>,
         /// The service's own answer for the credential, when the CLI obtained one.
         #[serde(default)]
         proof: Option<AccountProof>,

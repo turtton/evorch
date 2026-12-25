@@ -13,7 +13,8 @@
 
 import { TOOL_PREFIX } from "./mcp.mjs";
 
-// The CLI's text for a call of a tool the session does not have (pinned 2.1.329), as the
+// The CLI's text for a call of a tool the session does not have (the same in 2.1.329 and the
+// pinned 2.1.355: the rejection suites of both pass on these texts), as the
 // `tool_result` block carries it. test/rejection-fixtures.json holds the observed texts.
 export const PREFIX = "<tool_use_error>Error: No such tool available: ";
 export const END = "</tool_use_error>";

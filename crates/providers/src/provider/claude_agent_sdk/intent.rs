@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     convert,
+    finished::AcceptedInput,
     session::{ProcId, ProcSource},
     store::{self, Binding, RunDir},
 };
@@ -180,6 +181,37 @@ pub(super) struct Intent {
     /// ID, checkpoint and projection), and the next request of the run completes it on a session
     /// started for the target that request has.
     pub unsent: bool,
+    /// Set only for the continuation of a run that had finished (see [`FinishedMark`]). A record
+    /// of any other boundary carries none, and an older build that reads one ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<FinishedMark>,
+}
+
+/// How far the continuation of a finished run has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FinishedStage {
+    /// The host accepted a user's input for the run and has not yet started the boundary: the
+    /// record names no checkpoint.
+    Pending,
+    /// The boundary was started: its candidate session is staged and the host may commit its
+    /// checkpoint. Nothing proves whether it did until a session takes the run over.
+    Staged,
+}
+
+/// The durable mark of a finished run's continuation. It stands from the moment the input is
+/// accepted until the new session has taken the run over, and keeps every other path from
+/// starting a session of the run or summarizing it again meanwhile. It holds no text of the input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FinishedMark {
+    pub stage: FinishedStage,
+    pub input: AcceptedInput,
+    /// The number of the stop refusal this continuation was last refused with, if it was.
+    pub refusal: Option<u64>,
+    /// The host could not prove the run's last request was settled.
+    pub unknown: bool,
+    /// The last point (number of messages, System excluded) the host proved a turn complete.
+    pub completed: Option<usize>,
 }
 
 impl Intent {
@@ -203,7 +235,50 @@ impl Intent {
                 .unwrap_or_default(),
             resumable: old.is_some_and(|(_, _, resumable)| resumable),
             tree,
+            finished: None,
         }
+    }
+
+    /// The record of an accepted input of a finished run: no checkpoint, no old session and no
+    /// tree, because the run holds no session.
+    pub(super) fn finished_pending(run_id: &str, mark: FinishedMark) -> Self {
+        Self {
+            format: INTENT_FORMAT,
+            run_id: run_id.to_owned(),
+            boundary_id: String::new(),
+            key: IntentKey {
+                checkpoint: String::new(),
+                cut: 0,
+                before_digest: String::new(),
+                after_len: 0,
+                after_digest: String::new(),
+            },
+            old_session: None,
+            old_pending: Vec::new(),
+            resumable: false,
+            tree: TreeRecord::of(None),
+            unsent: false,
+            finished: Some(mark),
+        }
+    }
+
+    /// This pending mark, refused by the stop judgement with the number `refusal`.
+    pub(super) fn with_refusal(&self, refusal: Option<u64>) -> Self {
+        let mut refused = self.clone();
+        if let Some(mark) = refused.finished.as_mut() {
+            mark.refusal = refusal;
+        }
+        refused
+    }
+
+    /// This record of a pending mark, started as the boundary `boundary_id` over `key`.
+    pub(super) fn finished_staged(&self, boundary_id: &str, key: IntentKey) -> Option<Self> {
+        let mut mark = self.finished.clone()?;
+        mark.stage = FinishedStage::Staged;
+        let mut staged = Self::finished_pending(&self.run_id, mark);
+        staged.boundary_id = boundary_id.to_owned();
+        staged.key = key;
+        Some(staged)
     }
 }
 
@@ -288,6 +363,23 @@ pub(super) enum IntentRefusal {
         boundary_id: String,
         checkpoint: String,
     },
+    #[error("{}", finished_unsettled(*.stage, .boundary_id, .checkpoint))]
+    FinishedUnsettled {
+        stage: FinishedStage,
+        boundary_id: String,
+        checkpoint: String,
+    },
+}
+
+/// What a run that holds the mark of a finished run's continuation is told: a started boundary
+/// whose outcome nothing proves, or an accepted input that never reached its session.
+fn finished_unsettled(stage: FinishedStage, boundary_id: &str, checkpoint: &str) -> String {
+    match stage {
+        FinishedStage::Staged => format!(
+            "the continuation boundary {boundary_id} (checkpoint {checkpoint}) of this finished run was started, and evorch cannot tell whether the host committed it, but its new Claude Agent SDK session never took the run over; the run is not started afresh or summarized again, and nothing was sent. Start a new run or thread (its history stays readable)"
+        ),
+        FinishedStage::Pending => "a continuation of this finished run was accepted but has not reached its new Claude Agent SDK session (the core stopped or the continuation failed), so no SDK session of this run is started any other way and nothing was sent. Send a message to the thread's root conversation to continue it (it is checked again), or start a new run or thread".to_owned(),
+    }
 }
 
 fn listed(procs: &[Proc]) -> String {
@@ -304,8 +396,70 @@ impl RunDir {
     }
 
     /// Reads the record. `Ok(None)` is "no record"; one that cannot be read or parsed refuses
-    /// this run alone.
+    /// this run alone. The mark of a finished run's continuation refuses every reader of this
+    /// kind, before any other check: only the few that [`Self::read_intent_raw`] is made for
+    /// look at it.
     pub(super) fn read_intent(&self) -> Result<Option<Intent>, IntentRefusal> {
+        let Some((intent, _)) = self.parse_intent()? else {
+            return Ok(None);
+        };
+        if let Some(mark) = &intent.finished {
+            return Err(IntentRefusal::FinishedUnsettled {
+                stage: mark.stage,
+                boundary_id: intent.boundary_id,
+                checkpoint: intent.key.checkpoint,
+            });
+        }
+        self.checked_intent(intent)
+    }
+
+    /// [`Self::read_intent`] for the readers that decide what to do with the mark of a finished
+    /// run's continuation (`settle`, `stopped`, `pending_unsent` and the finished-run module). A
+    /// record with no mark is checked exactly as before. A mark is accepted only in the shape it
+    /// is written in: a pending one names no checkpoint, boundary, session or process, and a
+    /// staged one names a boundary and a checkpoint and no session or process.
+    pub(super) fn read_intent_raw(&self) -> Result<Option<Intent>, IntentRefusal> {
+        let Some((intent, shown)) = self.parse_intent()? else {
+            return Ok(None);
+        };
+        let Some(mark) = &intent.finished else {
+            return self.checked_intent(intent);
+        };
+        let key = &intent.key;
+        let no_session = intent.old_session.is_none()
+            && intent.old_pending.is_empty()
+            && !intent.resumable
+            && !intent.unsent
+            && intent.tree == TreeRecord::default();
+        let shaped = match mark.stage {
+            FinishedStage::Pending => {
+                no_session
+                    && intent.boundary_id.is_empty()
+                    && key.checkpoint.is_empty()
+                    && key.cut == 0
+                    && key.before_digest.is_empty()
+                    && key.after_len == 0
+                    && key.after_digest.is_empty()
+            }
+            FinishedStage::Staged => {
+                no_session
+                    && !intent.boundary_id.is_empty()
+                    && !key.checkpoint.is_empty()
+                    && key.cut > 0
+                    && key.after_len > 0
+            }
+        };
+        if !shaped {
+            return Err(IntentRefusal::Incomplete {
+                path: shown,
+                what: "well-formed mark of a finished run's continuation",
+            });
+        }
+        Ok(Some(intent))
+    }
+
+    /// The record as stored: its format is read first, and nothing else is checked.
+    pub(super) fn parse_intent(&self) -> Result<Option<(Intent, String)>, IntentRefusal> {
         let path = self.intent_path();
         let shown = path.display().to_string();
         let bytes = match std::fs::read(&path) {
@@ -337,8 +491,13 @@ impl RunDir {
             });
         }
         let intent: Intent = serde_json::from_value(raw).map_err(unparsable)?;
+        Ok(Some((intent, shown)))
+    }
+
+    fn checked_intent(&self, intent: Intent) -> Result<Option<Intent>, IntentRefusal> {
         // A key over nothing would match any conversation (the digest of an empty list is
         // one value like any other): such a record is not the record of a boundary.
+        let shown = self.intent_path().display().to_string();
         let empty = |what| IntentRefusal::Incomplete {
             path: shown.clone(),
             what,
@@ -505,13 +664,28 @@ pub(super) enum Settled {
 /// See [`IntentRefusal`].
 pub(super) fn settle(
     run_dir: &RunDir,
+    run_id: &str,
     binding: Option<&Binding>,
     source: &dyn ProcSource,
     purpose: &Purpose<'_>,
 ) -> Result<Settled, IntentRefusal> {
-    let Some(intent) = run_dir.read_intent()? else {
+    let Some(intent) = run_dir.read_intent_raw()? else {
         return Ok(Settled::Clear);
     };
+    // The mark of a finished run's continuation has no old session to see gone: the run goes on
+    // only when its own session took the run over, and nothing else settles it.
+    if intent.finished.is_some() {
+        return if finished_took_over(binding, &intent, run_id) {
+            // The binding names the boundary: it took the run over, and only the removal of its
+            // mark was lost. A mark that cannot be removed now is left for the next look.
+            if let Err(error) = run_dir.clear_intent() {
+                tracing::warn!(%error, "the mark of a completed finished-run boundary could not be removed");
+            }
+            Ok(Settled::Clear)
+        } else {
+            Err(finished_refusal(&intent))
+        };
+    }
     // Whichever way the record is settled, the old tree is seen again first: a record is
     // removed, and the run launched, only on a tree observed not to run.
     confirm_gone(source, &intent.tree)?;
@@ -606,6 +780,93 @@ pub(super) fn settle(
     }
 }
 
+/// The pending mark of the finished run `run_id` that a stage of its continuation completes. A
+/// staged mark, another run's mark, another boundary's record or no record at all is a refusal.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn owned_pending(run_dir: &RunDir, run_id: &str) -> Result<Intent, IntentRefusal> {
+    let mismatch = |detail: &str| IntentRefusal::Mismatch {
+        held: String::new(),
+        detail: detail.to_owned(),
+    };
+    let intent = run_dir
+        .read_intent_raw()?
+        .ok_or_else(|| mismatch("the finished run holds no accepted input to continue"))?;
+    match &intent.finished {
+        Some(mark) if mark.stage == FinishedStage::Staged => Err(finished_refusal(&intent)),
+        Some(_) if intent.run_id == run_id => Ok(intent),
+        Some(_) => Err(mismatch(
+            "the record is the pending continuation of another run",
+        )),
+        None => Err(mismatch(
+            "the run holds a boundary record that is not a pending continuation of a finished run",
+        )),
+    }
+}
+
+/// A candidate that is no boundary's goes on only over no mark of a finished run's continuation,
+/// in either stage. A record that cannot be read or parsed is a refusal too.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn refuse_finished(run_dir: &RunDir) -> Result<(), IntentRefusal> {
+    match run_dir.parse_intent()? {
+        Some((intent, _)) if intent.finished.is_some() => Err(finished_refusal(&intent)),
+        _ => Ok(()),
+    }
+}
+
+/// What the mark of a finished run's continuation refuses with.
+fn finished_refusal(intent: &Intent) -> IntentRefusal {
+    IntentRefusal::FinishedUnsettled {
+        stage: intent
+            .finished
+            .as_ref()
+            .map_or(FinishedStage::Staged, |mark| mark.stage),
+        boundary_id: intent.boundary_id.clone(),
+        checkpoint: intent.key.checkpoint.clone(),
+    }
+}
+
+/// Whether the session record is the one of the session that took the run over at the staged
+/// boundary the mark is of: the run `run_id` named by the request, the mark and the record all
+/// agree, the record names that boundary and its checkpoint, and the session awaits the first
+/// request of exactly that boundary. Only a staged mark can be taken over.
+pub(super) fn finished_took_over(binding: Option<&Binding>, intent: &Intent, run_id: &str) -> bool {
+    let (Some(binding), Some(mark)) = (binding, intent.finished.as_ref()) else {
+        return false;
+    };
+    mark.stage == FinishedStage::Staged
+        && intent.run_id == run_id
+        && binding.run_id == run_id
+        && binding.transition.as_ref().is_some_and(|transition| {
+            transition.boundary_id == intent.boundary_id
+                && transition.checkpoint.as_deref() == Some(intent.key.checkpoint.as_str())
+        })
+        && binding
+            .awaiting
+            .as_ref()
+            .is_some_and(|awaiting| awaiting.key == intent.key)
+}
+
+/// The mark of the finished run `run_id`, read for a decision that changes nothing: `Ok(true)`
+/// when the run's session took the run over from the marked boundary (the mark is then stale),
+/// and a refusal when it stands.
+fn finished_standing(
+    run_dir: &RunDir,
+    run_id: &str,
+    intent: &Intent,
+) -> Result<bool, IntentRefusal> {
+    let binding = run_dir.read().map_err(|error| {
+        IntentRefusal::BindingUnreadable(Cause::new(std::io::Error::other(error.to_string())))
+    })?;
+    if finished_took_over(binding.as_ref(), intent, run_id) {
+        return Ok(true);
+    }
+    Err(finished_refusal(intent))
+}
+
 /// Whether the run's binding is of a session that took the run over from the boundary the record
 /// is of: it names the same boundary, and its session is not the one the record reclaimed. An
 /// unsent boundary's own binding names the same boundary until a new session takes over, so it is
@@ -652,8 +913,16 @@ fn binding_of_unsent(run_dir: &RunDir, intent: &Intent) -> Result<Binding, Inten
 ///
 /// # Errors
 /// See [`IntentRefusal`].
-pub(super) fn pending_unsent(run_dir: &RunDir) -> Result<Option<Intent>, IntentRefusal> {
-    let Some(intent) = run_dir.read_intent()?.filter(|intent| intent.unsent) else {
+pub(super) fn pending_unsent(
+    run_dir: &RunDir,
+    run_id: &str,
+) -> Result<Option<Intent>, IntentRefusal> {
+    let intent = run_dir.read_intent_raw()?;
+    if let Some(finished) = intent.as_ref().filter(|intent| intent.finished.is_some()) {
+        // Only looked at: a mark is removed by the request or stage that holds the run's slot.
+        return finished_standing(run_dir, run_id, finished).map(|_| None);
+    }
+    let Some(intent) = intent.filter(|intent| intent.unsent) else {
         return Ok(None);
     };
     let binding = binding_of_unsent(run_dir, &intent)?;
@@ -680,11 +949,13 @@ pub(super) struct Stopped {
 ///
 /// # Errors
 /// The record, or the run's session record, cannot be read.
-pub(super) fn stopped(run_dir: &RunDir) -> Result<Option<Stopped>, IntentRefusal> {
-    let Some(intent) = run_dir
-        .read_intent()?
-        .filter(|intent| !intent.unsent && !intent.resumable)
-    else {
+pub(super) fn stopped(run_dir: &RunDir, run_id: &str) -> Result<Option<Stopped>, IntentRefusal> {
+    let intent = run_dir.read_intent_raw()?;
+    if let Some(finished) = intent.as_ref().filter(|intent| intent.finished.is_some()) {
+        // Only looked at: a mark is removed by the request or stage that holds the run's slot.
+        return finished_standing(run_dir, run_id, finished).map(|_| None);
+    }
+    let Some(intent) = intent.filter(|intent| !intent.unsent && !intent.resumable) else {
         return Ok(None);
     };
     let binding = run_dir.read().map_err(|error| {
@@ -911,6 +1182,10 @@ pub(super) struct IntentGuard {
     intent: Intent,
     gone: bool,
     done: bool,
+    /// Only the guard of a finished run's staged boundary is ever armed: its candidate was
+    /// handed to the host, which may have committed the checkpoint, so nothing proves the
+    /// boundary was not started and the mark must stay (see [`Self::arm`]).
+    armed: bool,
 }
 
 impl IntentGuard {
@@ -922,7 +1197,14 @@ impl IntentGuard {
             intent,
             gone,
             done: false,
+            armed: false,
         }
+    }
+
+    /// The candidate of this boundary is complete and handed on. From here a guard of a finished
+    /// run's mark that is dropped keeps the staged mark, whether or not the host committed.
+    pub(super) const fn arm(&mut self) {
+        self.armed = true;
     }
 
     /// The old session's tree is confirmed gone.
@@ -958,7 +1240,28 @@ impl IntentGuard {
 
 impl Drop for IntentGuard {
     fn drop(&mut self) {
-        if self.done || !(self.gone && self.intent.resumable) {
+        if self.done {
+            return;
+        }
+        if let Some(mark) = &self.intent.finished {
+            // A stage that failed or was cancelled before its candidate was armed started nothing:
+            // the accepted input is what remains, and it goes back to being pending. Once armed,
+            // the host may have committed the boundary, and the staged mark stays.
+            if !self.armed {
+                let pending = Intent::finished_pending(
+                    &self.intent.run_id,
+                    FinishedMark {
+                        stage: FinishedStage::Pending,
+                        ..mark.clone()
+                    },
+                );
+                if let Err(error) = self.run_dir.write_intent(&pending) {
+                    tracing::warn!(%error, "the pending mark of a finished run could not be restored");
+                }
+            }
+            return;
+        }
+        if !(self.gone && self.intent.resumable) {
             return;
         }
         if let Err(error) = self.run_dir.clear_intent() {
