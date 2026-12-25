@@ -366,3 +366,44 @@ fn a_different_device_is_refused_before_any_traversal() {
     assert!(report.entries.iter().all(|entry| matches!(&entry.action, Action::Failed(reason) if reason.contains("different filesystem"))));
     assert_eq!(snapshot(temp.path()), before);
 }
+
+#[test]
+fn the_judge_pin_is_written_into_the_locked_directory_only() {
+    let temp = tempfile::tempdir().unwrap();
+    for replace_with_link in [false, true] {
+        // Given: a locked output directory that is then moved, with another one (or a
+        // link to one) put at the path it had.
+        let case = temp.path().join(replace_with_link.to_string());
+        let (dir, moved, other) = (case.join("out"), case.join("moved"), case.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let guard = RunnerGuard::acquire(&dir).unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+        if replace_with_link {
+            symlink(&other, &dir).unwrap();
+        } else {
+            std::fs::create_dir(&dir).unwrap();
+        }
+
+        // When: the pin is written.
+        guard.write_private_new("pinned-judge.json", b"{}").unwrap();
+
+        // Then: it is in the locked directory only, private, and never rewritten.
+        assert_eq!(
+            std::fs::read(moved.join("pinned-judge.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!dir.join("pinned-judge.json").exists());
+        assert!(!other.join("pinned-judge.json").exists());
+        let mode = std::fs::metadata(moved.join("pinned-judge.json"))
+            .unwrap()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let again = guard.write_private_new("pinned-judge.json", b"changed");
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(moved.join("pinned-judge.json")).unwrap(),
+            b"{}"
+        );
+    }
+}

@@ -103,6 +103,7 @@ impl EvaluationArea {
             database: handles.database.clone(),
             credentials: handles.credentials.clone(),
             shell_cpu_budget: handles.shell_cpu_budget.clone(),
+            pending: Some(handles.evaluations.pending_runs()),
             seams: JobSeams::default(),
         });
         area.monitor = Some(handles.evaluation_monitor.clone());

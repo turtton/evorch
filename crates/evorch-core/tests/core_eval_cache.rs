@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use eval::evaluator::PendingRuns;
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use sandbox::CredentialStore as _;
@@ -262,7 +263,7 @@ async fn idle(tasks: &AreaTasks) {
 /// The host of the first scenarios: the production `evaluation` area over the
 /// recorded database, with only the isolation of the replays' tools switched off.
 fn job_host(root: &Path, config_dir: &Path, database: &Path) -> (CommandHost, AreaTasks) {
-    job_host_with(root, config_dir, database, None)
+    job_host_with(root, config_dir, database, None, None)
 }
 
 fn job_host_with(
@@ -270,6 +271,7 @@ fn job_host_with(
     config_dir: &Path,
     database: &Path,
     models: Option<FixedModels>,
+    pending: Option<PendingRuns>,
 ) -> (CommandHost, AreaTasks) {
     let bus = Arc::new(event_bus::EventBus::new(64));
     let runtime = runtime::AgentRuntime::new(
@@ -293,6 +295,7 @@ fn job_host_with(
         database: database.to_path_buf(),
         credentials: Arc::new(sandbox::FileCredentialStore::open(config_dir).unwrap()),
         shell_cpu_budget: None,
+        pending,
         seams: JobSeams {
             isolation: Isolation::DirectUnchecked,
             models,
@@ -590,6 +593,80 @@ async fn a_failed_preflight_without_a_report_writes_no_report_files() {
     idle(&tasks).await;
 }
 
+/// A job that carries the approval of a configuration this core pinned runs on
+/// it, whatever was saved since, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_job_runs_its_pinned_configuration_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let config_dir = root.join("config");
+    let database = root.join("events.db");
+    record_thread(&root, &database);
+    let mock = |responses| {
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.to_owned()])
+    };
+    let provider = mock(vec![text("agent-1", "done"), text("user-1", FINISH)]);
+    let later = mock(Vec::new());
+    let posts = |mock: &StreamingMockOpenAi| {
+        mock.recorded_requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count()
+    };
+
+    // Given: a configuration pinned for the output `cache-run`, then saved
+    // again with another provider.
+    configure(&config_dir, &provider.base_url());
+    let pinned = config::Config::load(&config::LoadOptions {
+        user_config_dir: Some(config_dir.clone()),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let inputs =
+        eval::pins::collect_from(Some(&config_dir), None, None, None, &pinned, None).unwrap();
+    let pinned =
+        eval::pins::PinnedRun::new(THREAD.into(), inputs, pinned.clone(), pinned, None).unwrap();
+    let digest = pinned.digest.clone();
+    let pending = PendingRuns::default();
+    let _held = pending.reserve("cache-run", Box::new(pinned)).ok().unwrap();
+    configure(&config_dir, &later.base_url());
+    let (mut host, tasks) = job_host_with(&root, &config_dir, &database, None, Some(pending));
+    let mut events = subscribe(&host);
+    let mut start = |id: &str| {
+        let mut run = run_of(id, THREAD);
+        run.approved_digest = Some(digest.clone());
+        host.handle_command(
+            Command::Evaluation(EvaluationCommand::StartEvaluationRun(Box::new(run))),
+            local_desktop(),
+        )
+        .unwrap();
+    };
+
+    // When: the job runs with the approval.
+    start("approved");
+    let done = settled(&mut events, "approved").await;
+
+    // Then: every request went to the pinned provider.
+    assert_eq!(done.operation.state, OperationState::Ready, "{done:?}");
+    assert_eq!((posts(&provider), posts(&later)), (2, 0));
+    idle(&tasks).await;
+
+    // When: another job sends the same approval.
+    start("again");
+    let again = settled(&mut events, "again").await;
+
+    // Then: it holds no configuration for it and is refused without a request.
+    assert!(
+        matches!(again.operation.state, OperationState::Failed { .. }),
+        "{again:?}"
+    );
+    let message = again.message.expect("the failure says why");
+    assert!(message.contains("Run eval_start again"), "{message}");
+    assert_eq!((posts(&provider), posts(&later)), (2, 0));
+    idle(&tasks).await;
+}
+
 /// A model that never answers and counts the requests it holds: a replay
 /// that is stopped must drop them.
 struct Hang {
@@ -664,6 +741,7 @@ async fn replaying(id: &str) -> Replaying {
         &config_dir,
         &database,
         Some(hanging(&entered, &live)),
+        None,
     );
     let events = subscribe(&host);
     host.handle_command(

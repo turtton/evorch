@@ -1,5 +1,5 @@
 //! GUI-independent callbacks used by the Evaluator's host tools.
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 pub type Reload = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 #[derive(Default)]
 pub struct EvaluatorHost {
@@ -7,6 +7,8 @@ pub struct EvaluatorHost {
     pub reload: OnceLock<Reload>,
     /// The lock of the settings saves, bound by `Areas::new` (#1750).
     pub writer: OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// The core's credential store, which the start check composes models from.
+    pub credentials: OnceLock<Arc<dyn sandbox::CredentialStore>>,
 }
 impl EvaluatorHost {
     fn live_runtime(&self) -> Result<runtime::AgentRuntime, String> {
@@ -28,6 +30,14 @@ impl eval::evaluator::EvaluatorHost for EvaluatorHost {
             .owns_background_run(run)
             .then_some(())
             .ok_or_else(|| "the initiating run is not owned by this host".into())
+    }
+    fn model_access(&self) -> Option<eval::evaluator::ModelAccess> {
+        self.credentials
+            .get()
+            .map(|credentials| eval::evaluator::ModelAccess {
+                credentials: Arc::clone(credentials),
+                env: Arc::new(routing::ProcessEnv),
+            })
     }
     fn deliver_notice(&self, run_id: &str, notice: &str) -> Result<String, String> {
         self.authorize_run(run_id)?;

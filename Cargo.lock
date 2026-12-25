@@ -2387,6 +2387,7 @@ dependencies = [
  "config",
  "core-instance",
  "core-launcher",
+ "eval",
  "event-bus",
  "libc",
  "mock-openai",

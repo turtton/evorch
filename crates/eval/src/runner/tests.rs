@@ -139,6 +139,7 @@ impl Fixture {
                 }),
             }),
             credentials: Some(Arc::new(credentials)),
+            pinned: None,
             catalog: None,
             cancel: None,
         }
@@ -627,10 +628,12 @@ async fn preflight_accepts_explicit_simulator_with_conversation_only_worker() {
         simulator: simulator_config(&config).0,
         inputs_guard: pins::Guard {
             user_config_dir: Some(fixture.user.path().into()),
-            project_root: fixture.user.path().into(),
-            common: None,
+            check: pins::Check::Reload {
+                project_root: fixture.user.path().into(),
+                common: None,
+                candidate: None,
+            },
             probe: None,
-            candidate: None,
             pinned: pins::collect(
                 Some(fixture.user.path()),
                 fixture.user.path(),
@@ -646,7 +649,7 @@ async fn preflight_accepts_explicit_simulator_with_conversation_only_worker() {
     };
     let evidence = preflight::check(
         &context,
-        &[(BASELINE, None)],
+        &[(BASELINE, &config)],
         &fixture.user.path().join("out"),
     )
     .await;
@@ -2028,4 +2031,323 @@ async fn the_database_is_closed_and_marked_before_the_verify_command_runs() {
     // And: once the trial is done, its outcome is there and the marker stays.
     assert!(trial.join(output::OUTCOME_FILE).exists());
     assert!(trial.join(output::DATABASE_CLOSED_FILE).exists());
+}
+
+/// The provider at `base_url`, with the judge on a route and model of its own.
+fn pinnable_config(fixture: &Fixture, base_url: String, models: [&str; 2], worker: &str) {
+    let [agent, judge] = models;
+    let text = format!(
+        r#"version = 3
+
+[providers.primary]
+provider_type = "openai-compatible"
+api_protocol = "openai-completions"
+base_url = "{base_url}"
+credential = {{ type = "env", var = "KEY" }}
+default_model = "{agent}"
+models = ["{agent}", "{judge}"]
+
+[routing.routes]
+worker = [{{ profile = "primary", model = "{agent}" }}]
+reviewer = [{{ profile = "primary", model = "{agent}" }}]
+orchestrator = [{{ profile = "primary", model = "{agent}" }}]
+judge = [{{ profile = "primary", model = "{judge}" }}]
+
+[eval.judge]
+models = [{{ route = "judge" }}]
+{worker}"#
+    );
+    std::fs::write(fixture.user.path().join("config.toml"), text).unwrap();
+}
+
+/// Pin the current configuration for `args`, as `eval_start` does.
+fn pin(fixture: &Fixture, args: &mut EvalArgs) -> Box<pins::PinnedRun> {
+    let dir = fixture.user.path();
+    let text = std::fs::read_to_string(args.candidate.as_ref().unwrap()).unwrap();
+    let candidate = Overlay {
+        value: toml::from_str(&text).unwrap(),
+        text,
+    };
+    let user = load_config(Some(dir), None, None).unwrap();
+    let side = load_config(Some(dir), None, Some(&candidate.value)).unwrap();
+    let inputs =
+        pins::collect_from(Some(dir), None, None, Some(&candidate), &user, Some(&side)).unwrap();
+    let pinned =
+        pins::PinnedRun::new("thread-1".into(), inputs, user.clone(), user, Some(side)).unwrap();
+    args.approved_digest = Some(pinned.digest.clone());
+    Box::new(pinned)
+}
+
+fn replay_script(model: &str) -> Vec<mock_openai::ScriptedResponse> {
+    let finish = r#"{"action":"finish","text":"","reason":"done"}"#;
+    ["baseline", "candidate"]
+        .into_iter()
+        .flat_map(|side| {
+            [
+                mock_openai::ScriptedResponse::text_stream(side, model, ["done"]),
+                mock_openai::ScriptedResponse::text_stream(side, model, [finish]),
+            ]
+        })
+        .collect()
+}
+
+fn judge_script(model: &str) -> Vec<mock_openai::ScriptedResponse> {
+    let verdicts: serde_json::Map<String, serde_json::Value> = crate::judge::aspects(false)
+        .into_iter()
+        .map(|aspect| {
+            (
+                aspect.to_owned(),
+                serde_json::json!({"winner": "tie", "reason": "alike"}),
+            )
+        })
+        .collect();
+    let verdicts = serde_json::Value::Object(verdicts).to_string();
+    let analysis = serde_json::json!({
+        "time_and_tokens": "a", "detours": "b", "delegation": "c",
+        "affected_roles": "d", "difference": "e",
+    })
+    .to_string();
+    [verdicts.clone(), verdicts, analysis]
+        .into_iter()
+        .map(|answer| mock_openai::ScriptedResponse::text_stream("judge", model, [answer]))
+        .collect()
+}
+
+/// The inference requests a mock received, as (model, temperature).
+fn inferences(mock: &mock_openai::StreamingMockOpenAi) -> Vec<(String, Option<f64>)> {
+    mock.recorded_requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| {
+            (
+                request.body["model"].as_str().unwrap().to_owned(),
+                request.body["temperature"]
+                    .as_f64()
+                    .map(|value| (value * 10.0).round() / 10.0),
+            )
+        })
+        .collect()
+}
+
+fn mock(
+    responses: Vec<mock_openai::ScriptedResponse>,
+    models: [&str; 2],
+) -> mock_openai::StreamingMockOpenAi {
+    mock_openai::StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        responses,
+        models.map(str::to_owned).to_vec(),
+    )
+}
+
+async fn judged(fixture: &Fixture, dir: &Path) -> crate::Report {
+    let deps = crate::ReportDeps {
+        env: Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")])),
+        judge: None,
+        credentials: Some(Arc::new(
+            sandbox::credential::FileCredentialStore::open(fixture.user.path().join("credentials"))
+                .unwrap(),
+        )),
+        catalog: None,
+    };
+    let args = crate::ReportArgs {
+        dirs: vec![dir.to_path_buf()],
+        user_config_dir: Some(fixture.user.path().into()),
+        ..Default::default()
+    };
+    crate::report(args, &deps).await.unwrap().remove(0)
+}
+
+#[tokio::test]
+async fn a_pinned_evaluation_keeps_its_models_while_the_configuration_changes() {
+    const PINNED: [&str; 2] = ["gpt-4o", "gpt-4o-judge"];
+    const CHANGED: [&str; 2] = ["gpt-5", "gpt-5-judge"];
+    let fixture = Fixture::new().await;
+    let mut script = replay_script(PINNED[0]);
+    script.extend(judge_script(PINNED[1]));
+    let first = mock(script, PINNED);
+    let second = mock(Vec::new(), CHANGED);
+    let changed = "\n[agents.worker.generation]\ntemperature = 0.9\n";
+    pinnable_config(&fixture, first.base_url(), PINNED, "");
+    let deps = |pinned| {
+        let mut deps = fixture.deps(vec![], vec![]);
+        deps.models = None;
+        deps.env = Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")]));
+        deps.pinned = Some(pinned);
+        deps
+    };
+
+    // Given: an evaluation pinned on the first provider. When: the configuration is
+    // saved again, pointing everything elsewhere, as the baseline ends.
+    let mut args = fixture.args(Some(WORKER_TEMPERATURE));
+    let pinned = pin(&fixture, &mut args);
+    let judge_digest = storage::eval_sample::sha256_hex(&pinned.judge_bytes);
+    let evaluation = run(args, deps(pinned), |report| {
+        if report.label == BASELINE {
+            pinnable_config(&fixture, second.base_url(), CHANGED, changed);
+        }
+    })
+    .await
+    .unwrap();
+
+    // Then: the candidate's agent and simulator requests still went to the pinned
+    // provider and model, with the candidate's own temperature.
+    for replay in &evaluation.runs {
+        assert_eq!(
+            replay.outcome.status,
+            Status::Completed,
+            "{:?}",
+            replay.outcome
+        );
+    }
+    let sent = inferences(&first);
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent.iter().all(|(model, _)| model == PINNED[0]), "{sent:?}");
+    assert_eq!(sent[2], (PINNED[0].to_owned(), Some(0.2)), "{sent:?}");
+    assert_eq!(inferences(&second), []);
+    // And: the judge settings are kept, private, under the digest the manifest records.
+    let kept = evaluation.dir.join(pins::judge::FILE);
+    assert_eq!(
+        storage::eval_sample::sha256_file_hex(&kept).unwrap(),
+        judge_digest
+    );
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept).unwrap().permissions())
+            & 0o777,
+        0o600
+    );
+    let manifest = read_json(&evaluation.dir.join(output::MANIFEST_FILE));
+    assert_eq!(manifest["pins"]["judge_snapshot"], judge_digest.as_str());
+
+    // When: it is reported after the change.
+    let report = judged(&fixture, &evaluation.dir).await;
+
+    // Then: the pinned judge judged it.
+    assert!(report.pairs[0].judging_error.is_none(), "{report:?}");
+    assert_eq!(report.judge.source, "eval.judge");
+    let sent = inferences(&first);
+    assert_eq!(sent.len(), 7, "{sent:?}");
+    assert!(sent[4..].iter().all(|(model, _)| model == PINNED[1]));
+    assert_eq!(inferences(&second), []);
+
+    // When: a new evaluation is pinned after the change.
+    second.enqueue(replay_script(CHANGED[0]));
+    let mut args = fixture.args(Some(WORKER_TEMPERATURE));
+    args.output = Some(fixture.user.path().join("out-after"));
+    let pinned = pin(&fixture, &mut args);
+    run(args, deps(pinned), |_| {}).await.unwrap();
+
+    // Then: it runs on the new provider, model and settings.
+    let sent = inferences(&second);
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0], (CHANGED[0].to_owned(), Some(0.9)), "{sent:?}");
+    assert_eq!(sent[2], (CHANGED[0].to_owned(), Some(0.2)), "{sent:?}");
+    assert_eq!(inferences(&first).len(), 7);
+
+    // When: the first evaluation's judge settings can no longer be read.
+    second.enqueue(judge_script(CHANGED[1]));
+    std::fs::write(&kept, "{}").unwrap();
+    let report = judged(&fixture, &evaluation.dir).await;
+
+    // Then: the current judge is asked, and the report says why.
+    assert!(
+        report
+            .judge
+            .source
+            .contains("the pinned one could not be read: it is not the file"),
+        "{}",
+        report.judge.source
+    );
+    let sent = inferences(&second);
+    assert_eq!(sent.len(), 7, "{sent:?}");
+    assert!(sent[4..].iter().all(|(model, _)| model == CHANGED[1]));
+    assert_eq!(inferences(&first).len(), 7);
+}
+
+#[tokio::test]
+async fn a_pinned_evaluation_still_refuses_an_edited_preset_and_another_overlay() {
+    // Given: a pinned evaluation of one baseline and one candidate replay.
+    let fixture = Fixture::new().await;
+    let presets = fixture.user.path().join("presets");
+    let mut args = fixture.args(Some(WORKER_TEMPERATURE));
+    let pinned = pin(&fixture, &mut args);
+    let mut deps = fixture.deps(vec![text("done")], vec![decision("finish", "")]);
+    deps.pinned = Some(pinned.clone());
+
+    // When: a prompt preset is edited as the baseline ends.
+    let error = run(args.clone(), deps, |report| {
+        if report.label == BASELINE {
+            std::fs::create_dir_all(&presets).unwrap();
+            std::fs::write(presets.join("role-worker.md"), "edited between the replays").unwrap();
+        }
+    })
+    .await
+    .unwrap_err();
+
+    // Then: the candidate never starts.
+    assert!(
+        matches!(&error, EvalError::Usage(text) if text.contains("prompt presets")),
+        "{error}"
+    );
+    let manifest = read_json(&fixture.user.path().join("out").join(output::MANIFEST_FILE));
+    assert_eq!(manifest["runs"].as_array().unwrap().len(), 1);
+
+    // When: the pinned configuration is offered to another overlay.
+    std::fs::remove_dir_all(&presets).unwrap();
+    std::fs::write(
+        args.candidate.as_ref().unwrap(),
+        "[agents.worker.generation]\n",
+    )
+    .unwrap();
+    args.output = Some(fixture.user.path().join("out-other"));
+    let mut deps = fixture.deps(vec![], vec![]);
+    deps.pinned = Some(pinned);
+    let error = run(args, deps, |_| panic!("no replay may start"))
+        .await
+        .unwrap_err();
+
+    // Then: nothing is made.
+    assert!(
+        matches!(&error, EvalError::Usage(text) if text.contains("changed after eval_start pinned them")),
+        "{error}"
+    );
+    assert!(!fixture.user.path().join("out-other").exists());
+}
+
+#[tokio::test]
+async fn without_a_pinned_configuration_only_the_digest_of_the_current_inputs_runs() {
+    // Given: a run that carries an approval, in a process that holds no
+    // configuration for it.
+    let fixture = Fixture::new().await;
+    let mut args = fixture.args(Some(WORKER_TEMPERATURE));
+    let pinned = pin(&fixture, &mut args);
+
+    // When: the approval is the one of a pinned configuration.
+    let error = run(args.clone(), fixture.deps(vec![], vec![]), |_| {
+        panic!("no replay may start")
+    })
+    .await
+    .unwrap_err();
+
+    // Then: it is refused: only the process that pinned it can honour it.
+    assert!(
+        matches!(&error, EvalError::Usage(text) if text.contains("Run eval_start again")),
+        "{error}"
+    );
+    assert!(!fixture.user.path().join("out").exists());
+
+    // When: the approval is the digest of the inputs, as earlier builds pinned it.
+    args.approved_digest = Some(pinned.inputs.digest());
+    let evaluation = run(
+        args,
+        fixture.deps(vec![text("done")], vec![decision("finish", "")]),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    // Then: it runs, and keeps no judge for its reports.
+    assert_eq!(evaluation.runs.len(), 2);
+    assert!(!evaluation.dir.join(pins::judge::FILE).exists());
+    let manifest = read_json(&evaluation.dir.join(output::MANIFEST_FILE));
+    assert!(manifest["pins"].get("judge_snapshot").is_none());
 }

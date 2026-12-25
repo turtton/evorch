@@ -687,6 +687,17 @@ impl RoutedModel {
             .collect())
     }
 
+    /// Why a new run on `profile` could not be served now, from what its client already
+    /// knows: it is not set up, or it is a stand-in for one that could not be built. The
+    /// profile's own choice for new runs decides. `None` when it can, or when the profile
+    /// is unknown. Reads no credential, starts nothing and sends nothing.
+    pub fn new_run_local_problem(&self, profile: &str) -> Option<String> {
+        let provider = self.providers.get(profile)?;
+        let backend = provider.profile.new_run_backend;
+        Self::local_problem(profile, backend, provider.client_for(backend))
+            .map(|problem| self.scrub(profile, &Self::local_reason(&problem)))
+    }
+
     /// Evaluation gate: every route must be listed and advertised by a fetched
     /// catalog. This sends no inference requests.
     pub async fn preflight_routes(
