@@ -299,9 +299,9 @@ async fn serve(
     lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
-    let inputs = inputs
-        .with_finalization(lifecycle.finalization(), &exit)
-        .with_stop(lifecycle.stop_handle());
+    let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let inputs = inputs.with_stop(lifecycle.stop_handle());
     evorch_core::admin_composition::install(&inputs);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     backend.finish_cold_startup();

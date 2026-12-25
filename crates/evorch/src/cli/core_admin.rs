@@ -34,21 +34,21 @@
 //! [`main`] is wired to the `core` route; [`run`] is what the end-to-end tests
 //! call.
 mod args;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod describe;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod flow;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod interrupt;
 
 pub use args::{AdminCommand, GraphsOp, ParseError, QuarantineOp, parse};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use flow::{AdminEnv, run};
 
 use std::process::ExitCode;
 
 /// Run the command line (`core restart …`, with or without the leading `core`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub fn main(argv: Vec<String>) -> ExitCode {
     use super::core_client::exit;
     let parsed = match parse(&argv) {
@@ -66,9 +66,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     exit::code(code)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 pub fn main(argv: Vec<String>) -> ExitCode {
     let _ = argv;
-    eprintln!("safe restart management is only available on Linux");
+    eprintln!("core management is only available on Linux and Apple Silicon Macs");
     ExitCode::from(1)
 }

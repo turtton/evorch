@@ -7,8 +7,9 @@ use crate::backend::HostBackend;
 use workbench_host::admin::{AdminService, InstalledFacades};
 
 /// `true` since the change that published management. Publication still needs
-/// every leaf registered and a Linux build (`publish_with`), so a platform that
-/// cannot run the effects stays refused and unadvertised. Reverting is this one
+/// every leaf registered and a platform that runs the effects (`publish_with`):
+/// Linux, or aarch64-darwin with the clean stop (ADR 0054 D4). Elsewhere
+/// management stays refused and unadvertised. Reverting is this one
 /// line plus `expected_published` and the hash in
 /// `scripts/check-admin-publish-boundary.sh`.
 const MANAGEMENT_PUBLISHED: bool = true;
@@ -26,7 +27,10 @@ pub enum Publication {
 pub(super) fn publish(admin: &AdminService, backend: &HostBackend) -> Publication {
     publish_with(
         MANAGEMENT_PUBLISHED,
-        cfg!(target_os = "linux"),
+        cfg!(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
         admin,
         backend,
     )
@@ -34,7 +38,7 @@ pub(super) fn publish(admin: &AdminService, backend: &HostBackend) -> Publicatio
 
 fn publish_with(
     published: bool,
-    linux: bool,
+    effects: bool,
     admin: &AdminService,
     backend: &HostBackend,
 ) -> Publication {
@@ -42,7 +46,7 @@ fn publish_with(
         return Publication::Off;
     }
     let installed = admin.installed_facades();
-    if !linux || !installed.all() {
+    if !effects || !installed.all() {
         return Publication::Blocked(installed);
     }
     admin.enable_management();

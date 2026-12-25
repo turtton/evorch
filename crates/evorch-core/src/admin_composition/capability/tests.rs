@@ -113,12 +113,12 @@ async fn storage_accessors_do_not_open_management() {
     inputs.storage_writer().barrier().unwrap();
     let _shared = inputs.storage_writer().clone();
     // No finalization handed in: the restart leaf is missing, so nothing opens.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     assert!(matches!(
         crate::admin_composition::install(&inputs),
         Publication::Blocked(installed) if !installed.restart
     ));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     assert!(matches!(
         crate::admin_composition::install(&inputs),
         Publication::Blocked(_)
@@ -187,13 +187,13 @@ async fn the_product_switch_publishes_only_a_complete_linux_composition() {
     assert!(!offered(&backend.hello()));
     boot.admin.install_owned_graphs(Arc::new(Leaf));
     assert!(boot.admin.installed_facades().all());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     {
         assert_eq!(publish(&boot.admin, &backend), Publication::Published);
         assert!(boot.admin.management_enabled());
         assert!(offered(&backend.hello()));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     {
         assert!(matches!(
             publish(&boot.admin, &backend),
