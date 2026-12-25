@@ -179,7 +179,10 @@ impl Composer<'_> {
 /// Every chain an evaluation of `samples` needs resolves and has a member a run
 /// could use now: both sides' bindings, the final-review chains the candidate
 /// changes, and the simulator and judge of the user's configuration. Nothing is
-/// sent to a provider; each replay's own preflight checks further.
+/// sent to a provider. Each replay's own preflight ([`check`]) checks further, so
+/// a start that passes here can still be refused there, before any replay: it
+/// needs every route listed in its provider's fetched model catalog and every
+/// Claude Agent SDK profile set up.
 ///
 /// # Errors
 /// Which configuration cannot be used, and why.
