@@ -23,7 +23,7 @@ env:
 
 # No dependency cache on purpose: the cache budget belongs to the main builds of ci.yml.
 jobs:
-  # Round 1 (run 51754802703) probed every crate as it is on main. Round 2 probes what the
+  # Round 1 (run 51754802703) probed every crate as it is on main. Rounds 2 and 3 probe what the
   # port of the pipe, the peer authentication and the locks opens.
   lower-layers:
     name: lower layers (ported)
@@ -107,5 +107,33 @@ jobs:
         if: always()
         with:
           name: spike-windows-products
+          path: spike-out
+          retention-days: 30
+
+  # These crates compile on Windows as they are; what fails is what they do there. Round 1 ran
+  # them from a CRLF checkout.
+  foundation:
+    name: foundation (run-time failures)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # The image converts to CRLF by default; the patches and some fixtures compare LF.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Toolchain and dependencies
+        shell: bash
+        run: |
+          rustup show
+          cargo --version
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Run the tests
+        shell: bash
+        run: scripts/spike-windows-probe.sh spike-out run apply-patch workspace-state catalog
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike-windows-foundation
           path: spike-out
           retention-days: 30

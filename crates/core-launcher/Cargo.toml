@@ -40,3 +40,4 @@ test-socket-dir = { path = "../test-socket-dir" }
 rustix = { version = "1", features = ["event"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "process", "test-util"] }
+workbench-authority = { path = "../workbench-authority" }

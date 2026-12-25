@@ -7,6 +7,11 @@ Never merged. The workflow is `.github/workflows/spike-windows.yml`; the evidenc
 1. Every crate as it is on main (a88a618c). The only change is the rename of `nix/pod/aux.sh`,
    whose name Windows cannot check out.
 2. The lower layers ported from `windows-support` (#1954), and what that opens above them.
+3. A launch test with real processes, the CEF crate with its feature on, and the run-time
+   failures of round 1 again from an LF checkout.
+
+The ported dependencies are not on the allowlist of `scripts/check-workbench-boundaries.sh`, so
+`quick-checks` of the Linux `ci` workflow is red here.
 
 ## Ported from `windows-support` (real code, not stubs)
 
@@ -18,6 +23,7 @@ Never merged. The workflow is `.github/workflows/spike-windows.yml`; the evidenc
 | workbench-client, test-socket-dir | the pipe instead of the socket. |
 | core-launcher | launch of the core, crash budget, harness. No successor, no update. |
 | renderer-ipc | `Channel`: a socket pair on Unix, a pair of pipes on Windows. |
+| browser-cef | the cursor handle and the sign of a C enum. |
 
 `workbench-authority` also gets tokio's `macros` feature: its lib does not build alone on Linux either.
 

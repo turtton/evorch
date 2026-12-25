@@ -95,10 +95,11 @@ mod tests {
         (server, client)
     }
 
+    // Round 2 of the spike asserted here that the check fails before the first read. It does not:
+    // Windows Server 2025 verified the peer at once. The order is the caller's duty alone.
     #[tokio::test]
-    async fn the_same_user_is_verified_only_after_its_first_bytes_were_read() {
+    async fn the_same_user_is_verified_after_its_first_bytes_were_read() {
         let (mut server, mut client) = pair(SECURITY_IDENTIFICATION).await;
-        assert!(verify_unix_peer(&server).is_err(), "nothing was read yet");
         client.write_u8(7).await.unwrap();
         assert_eq!(server.read_u8().await.unwrap(), 7);
         verify_unix_peer(&server).unwrap();

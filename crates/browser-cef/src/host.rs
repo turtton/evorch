@@ -8,6 +8,14 @@ const NO_RANGE: Range = Range {
     to: u32::MAX,
 };
 
+/// Windows C enums are signed; the renderer wire format is always u32.
+pub(crate) fn cursor_code(kind: &CursorType) -> u32 {
+    let value = kind.get_raw();
+    #[cfg(windows)]
+    let value = value.cast_unsigned();
+    value
+}
+
 fn mouse(x: i32, y: i32, modifiers: u32) -> MouseEvent {
     MouseEvent { x, y, modifiers }
 }
@@ -144,6 +152,6 @@ pub(crate) fn cursor_icon(cursor: u32) -> egui::CursorIcon {
         (CursorType::NONE, Icon::None),
     ];
     MAP.iter()
-        .find(|(kind, _)| kind.get_raw() == cursor)
+        .find(|(kind, _)| cursor_code(kind) == cursor)
         .map_or(Icon::Default, |(_, icon)| *icon)
 }

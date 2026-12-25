@@ -1497,6 +1497,7 @@ dependencies = [
  "uuid",
  "windows-security",
  "windows-sys 0.61.2",
+ "workbench-authority",
  "workbench-client",
  "workbench-protocol",
 ]

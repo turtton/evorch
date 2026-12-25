@@ -694,7 +694,7 @@ wrap_render_handler! {
 #[cfg(target_os = "macos")]
 type NativeCursor = *mut u8;
 #[cfg(not(target_os = "macos"))]
-type NativeCursor = std::os::raw::c_ulong;
+type NativeCursor = cef::CursorHandle;
 
 wrap_display_handler! {
     struct PreviewDisplay {
@@ -726,7 +726,7 @@ wrap_display_handler! {
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> i32 {
-            self.shared.status().cursor = type_.get_raw();
+            self.shared.status().cursor = crate::host::cursor_code(&type_);
             self.shared.notify();
             1
         }
