@@ -247,14 +247,27 @@ impl ChildEntry {
     /// leader on a thread of the ledger and only then leave the ledger as
     /// reaped. If that cannot be done (no thread, or the leader cannot be
     /// observed) the entry is dropped, which the ledger reports as unconfirmed.
+    /// On macOS the exited leader's group is also confirmed empty before the reap
+    /// (ADR 0054 D2), through `wait`; a group not confirmed leaves as unconfirmed.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn reap_in_background(self, mut child: tokio::process::Child) {
+    pub(crate) fn reap_in_background(
+        self,
+        mut child: tokio::process::Child,
+        #[cfg(target_os = "macos")] wait: crate::process::GroupWait,
+    ) {
         let spawned = std::thread::Builder::new()
             .name("child-reaper".to_owned())
             .spawn(move || {
                 let waited = match crate::process::unreaped_pid(&child) {
+                    #[cfg(target_os = "macos")]
+                    Some(leader) => {
+                        crate::process::wait_for_exit(leader).is_ok()
+                            && crate::process::kill_and_confirm_only_leader(leader, wait)
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     Some(leader) => crate::process::wait_for_exit(leader).is_ok(),
-                    None => true,
+                    // Already reaped by someone else: nothing confirms its group on macOS.
+                    None => cfg!(not(target_os = "macos")),
                 };
                 if waited && matches!(child.try_wait(), Ok(Some(_))) {
                     self.reaped();

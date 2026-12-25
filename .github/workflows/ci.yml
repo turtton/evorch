@@ -1551,6 +1551,14 @@ jobs:
           cargo nextest run --locked -p test-support --lib
           -E 'test(/^darwin_family::/)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 3 (D2): an ordinary owned child leaves the ledger as reaped only after
+      # its killed group was confirmed empty, on every path that retires one.
+      - name: Owned-child retirement on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox --lib
+          -E 'test(/^owned::retire_tests::/)'
+          --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
   # compiled profiles through /usr/bin/sandbox-exec. They are ignored elsewhere,
