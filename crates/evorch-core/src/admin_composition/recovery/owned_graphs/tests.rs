@@ -45,6 +45,11 @@ struct Installed {
     socket: PathBuf,
     stop: watch::Sender<bool>,
     server: tokio::task::JoinHandle<()>,
+    /// Only the darwin composition test drives the stop owner; elsewhere it only stays alive.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     driver: Option<crate::lifecycle::LifecycleDriver>,
 }
 impl Installed {
