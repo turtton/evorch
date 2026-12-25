@@ -4,6 +4,8 @@
 pub mod budget;
 #[cfg(target_os = "linux")]
 pub mod handoff;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub mod handoff_description;
 #[cfg(unix)]
 pub mod successor;
 #[cfg(unix)]

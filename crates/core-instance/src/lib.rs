@@ -16,6 +16,19 @@ pub use handoff_proof::InheritedHandoffProof;
 /// platform: restart records carry it even where the handoff itself (Linux only) cannot run.
 pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 
+/// The running build's identity, `sha256:<hex>` of the running image: on Linux the ELF behind
+/// `/proc/self/exe`, on aarch64-darwin the Mach-O pinned at entry (ADR 0054 D1, "Build
+/// identity"). A clean seal and a cold boot proof name the build with it.
+#[cfg(target_os = "linux")]
+pub fn running_build_identity() -> std::io::Result<String> {
+    handoff::running_elf_identity()
+}
+/// The aarch64-darwin variant of the function above.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn running_build_identity() -> std::io::Result<String> {
+    platform::darwin::image::running().map(|image| image.identity().to_owned())
+}
+
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
 #[cfg(feature = "recovery-test-support")]
 pub mod test_support {
@@ -383,7 +396,10 @@ pub struct Instance {
     pub socket: PathBuf,
     config: ConfigIdentity,
     _lifetime: File,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
     cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {
