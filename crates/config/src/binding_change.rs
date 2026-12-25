@@ -8,17 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const INITIAL_ROLES: [&str; 9] = [
-    "orchestrator",
-    "explorer",
-    "worker",
-    "reviewer",
-    "web_researcher",
-    "planner",
-    "advisor",
-    "multimodal_looker",
-    "evaluator",
-];
+pub use crate::agent_roles::INITIAL_ROLES;
+
 const SECTIONS: [&str; 2] = ["agents", "routing"];
 
 pub struct PreparedBindingChange {
