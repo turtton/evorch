@@ -2,6 +2,8 @@
 # nix build output symlinks
 /result
 /result-*
+# build output link of scripts/release/build-and-tag.sh
+/release
 # Local user config with provider credentials
 /evorch.toml
 # Previous project config directory. Not read any more; keep local leftovers

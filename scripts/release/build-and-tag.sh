@@ -3,6 +3,9 @@
 #
 # Usage: scripts/release/build-and-tag.sh [--rev REV]      (REV defaults to origin/main)
 #
+# The build is linked at ./release in the repository root (a nix GC root). Nothing is
+# built, and the link is not touched, when the run tag already exists.
+#
 # Run it from a terminal of the host, by the person who owns the signing key: it
 # needs the nix daemon, the signing key, an authenticated `gh` and the network. Not
 # from a sandbox or an agent. Needs git, nix, gh and jq.
@@ -39,6 +42,7 @@ done
 
 rel_check_origin || exit 2
 rel_check_signer || exit 2
+root=$(git rev-parse --show-toplevel) || exit 2
 rel_fetch_main || exit 2
 s=$(rel_resolve_rev "$rev") || exit 2
 if ! rel_on_main "$s"; then
@@ -90,7 +94,7 @@ case $rc in
   *) exit "$rc" ;;
 esac
 
-if ! out=$(nix build "github:turtton/evorch/$s#default" --no-link --print-out-paths); then
+if ! out=$(nix build "github:turtton/evorch/$s#default" --out-link "$root/release" --print-out-paths); then
   rel_err 'nix build failed'
   exit 1
 fi
