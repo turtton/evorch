@@ -133,7 +133,7 @@ a real macOS test (see [Tests](#tests)).
 | `gui/src/core_client/update/flow.rs` (`/proc/self/exe`, `/proc/<pid>/exe`) | The Update record's old and new GUI identities | Yes: without them the record names no old GUI and the launch entry as the new one, so a reopened old build is not offered the newer one | `proc_pidpath` for the own and the child's pid |
 | `runtime/src/lane_verification.rs:485` (`/proc/self/fd` link) | A lane artifact's opened path | No: not on the restart, stop or Update path. macOS already skips it and keeps the path and file-state checks | `fcntl(F_GETPATH)` (*measured*), as a separate change if wanted |
 | `runtime/src/escalation_review/gate/owned_repo.rs` | The owned-repo probe | **Out of scope**: it fails safe to ordinary review on macOS. Known gap, not changed here | None |
-| Test support (`shared-test-support/product_exec/*`, `kill_observer/tree.rs`) | The product exec and kill fixtures | Yes, for the macOS tests | `proc_listpids`, `proc_pidinfo`, `kqueue` `EVFILT_PROC` |
+| Test support (`shared-test-support/product_exec/*`, `kill_observer/tree.rs`) | The product exec and kill fixtures; `product_exec/process.rs` reopens the supervised process's standard-stream pipes through `/proc/<reaper>/fd/<n>` and relies on a subreaper and `pidfd` | Yes, for the macOS product tests | Observation by `proc_listpids`, `proc_pidinfo` and `kqueue` `EVFILT_PROC`. The darwin reaper passes the three pipes to the test over a Unix socket (`SCM_RIGHTS`) instead of reopening them, and cleans up by putting the fixture's whole family in one process group that it kills and confirms empty (the ADR 0053 D4 wait), since macOS has no subreaper; a fixture descendant that leaves the group is out of scope as in gap 1 |
 
 ## Decision
 
@@ -164,8 +164,12 @@ with the Linux code moved, not rewritten. Specifically on macOS:
    registered at single-threaded entry plus one `sigpending` check at that moment; the
    physical-adopt deadline uses `setitimer`. **The final pending check** (`StoppedSignals::check_pending`
    and `exec_pending` in `restart/finalization/later.rs`, which forbid the exec when a shutdown
-   signal arrived after the reader stopped) reads the same entry-registered kqueue without
-   consuming anything: the lifecycle counts, per signal, the forwarded signals it has **consumed**
+   signal arrived after the reader stopped) has **its own** kqueue, registered at the same
+   single-threaded entry as the watchdog's. Darwin's `EVFILT_SIGNAL` behaves as `EV_CLEAR`: reading
+   an event resets that registration's count, so one kqueue shared by two readers would let the
+   watchdog's read hide a delivery from the final check. With one registration per observer, each
+   keeps its own count; the final check adds every count it reads to a persistent per-signal
+   total in memory, so reading it again never loses what it saw. Neither consumes the signal: the lifecycle counts, per signal, the forwarded signals it has **consumed**
    (read from the reader's pipe and latched as a shutdown request), and the kqueue (with the entry
    `sigpending` check) counts delivery attempts. When the reader is stopped and joined, its pipe is
    drained into the lifecycle's latch before the final check, so a signal the reader took but Tokio
@@ -316,7 +320,9 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
 - **Build identity**: the path of the running binary is replaced after start; `CurrentElf::record`
   and the running identity still name the running image, `revalidate` refuses the replaced path, and
   a fat or x86_64 Mach-O is refused.
-- **Signals and watchdog**: the reader thread takes a signal sent before it started (pending since
+- **Signals and watchdog**: a signal that the watchdog's kqueue reports first (read before the
+  final check runs) is still counted by the final check's own kqueue, and the exec is refused; the
+  reader thread takes a signal sent before it started (pending since
   single-threaded entry) and one sent while it waits, each exactly once; after the reader is stopped,
   a new signal stays pending. The watchdog records a signal sent before its kqueue was registered
   (through the entry `sigpending` check) and one sent later while the lifecycle thread is
@@ -386,9 +392,18 @@ with `macos-seatbelt`. It has its own path filter (`crates/(core-instance|core-l
 `crates/gui/src/core_client/`, `crates/core-client-e2e/`, `crates/evorch/src/cli/`, `crates/runtime/src/(quiesce|runtime/cold_restart|learning_jobs)` and their tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
 and its own Rust cache key, builds no Nix bundle, and joins the aggregate `ci` check with the same
 skip rule as `macos-seatbelt`. Condition, as ADR 0053 owner decision 5: **the job stays at or under
-the current Linux critical path**, so the wall time of a CI run does not grow. Estimate: about 6 to 10
-minutes to build the `core-instance`, `core-launcher` and `evorch-core` test binaries and the GUI
-library tests with a warm cache, and 2 to 4 minutes of tests, about 10 to 15 minutes in all. Step 2
+the current Linux critical path**, so the wall time of a CI run does not grow. The product scenarios
+(`planned_exec.rs`, `public_restart_cache.rs`, `planned_exec_cache.rs`, `update_restart.rs`) need a
+sealed product executable and manifest (`ProductArtifact::require` / `require_from_env`), which today
+only the Ubuntu `product-artifact` job builds. The job therefore also builds a sealed darwin product
+with `scripts/product-artifact.sh build` (ported to aarch64-darwin in step 3, where these scenarios
+first run) and exports its variables to the test steps. Estimate, with a warm cache: about 6 to 10
+minutes for the debug test binaries of `core-instance`, `core-launcher`, `evorch-core`,
+`core-client-e2e` and the GUI library, about 6 to 10 minutes for the release product, and 2 to 4
+minutes of tests, about 15 to 24 minutes in all, against a budget of about 31 minutes (the shortest
+critical path measured). If the measured time leaves too little margin, the release product moves
+into its own parallel macOS job whose artifact the test job downloads, as the Linux
+`product-artifact` job does. Step 2
 records the job's completion against the last Linux job of the same run, and every later step that
 changes the job records it again. If it would exceed the critical path: narrow the filter per step
 (the GUI tests only for `crates/gui/` changes), then move the product scenarios behind the
@@ -407,7 +422,8 @@ already allows.
 Each step is one PR; Linux behaviour does not change, and every step keeps the macOS refusals until
 the step that enables its feature.
 
-1. **Platform primitives** (`core-instance`, `runtime` learning-job origins): the platform modules
+1. **Platform primitives** (`core-instance`, `runtime` learning-job origins, and the darwin
+   product-exec test fixture: the `SCM_RIGHTS` stream transport and the process-group reaper): the platform modules
    with the Linux code moved unchanged, and the macOS equivalents of thread count, descriptor list,
    pinned image identity (Mach-O), lock proof, pipe ticket, the `sigwait` signal reader and the entry-registered kqueue observer, `setitimer`
    deadline, start time and boot session; the exec-boundary, build-identity, signal and origin tests
@@ -425,7 +441,14 @@ the step that enables its feature.
    after the restart targets and the finalization owner, so this step splits the stop registration
    out of it and installs it on aarch64-darwin next to the unsupported planned-restart facade
    (otherwise `AdminService::submit_clean_stop` stays unavailable and the public-stop scenarios
-   cannot run).
+   cannot run). The restart facade installed in this step answers `status()` (the management epoch
+   that the CLI's stop, graph release and resume, the GUI's clean stop and the public-stop fixture
+   read first) and refuses only planned-restart inspection, commit and cancellation until step 5; a
+   test runs stop, graph release and resume against this intermediate facade. The internal pieces
+   that a clean seal needs from the planned-restart code (`handoff_description::describe` with
+   `HandoffDescription` for `ProductExitContext::clean_metadata`, and the recipe types that clean-stop
+   recipe collection imports) are split out and compiled on aarch64-darwin here, without the public
+   `--describe-handoff` probe of step 5.
 4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor
    and Mach-O identity in `CurrentElf`, with the supervisor tests run against a test-only
    description. The product's `--describe-handoff` stays unavailable on macOS in this step (it
