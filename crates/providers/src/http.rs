@@ -130,7 +130,9 @@ pub(crate) fn redact_gateway_error(error: ProviderError) -> ProviderError {
         ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {
             detail: "the gateway response is invalid".into(),
         },
-        ProviderError::Request(_) => ProviderError::Request("the gateway request failed".into()),
+        ProviderError::Request(_) | ProviderError::CapabilityRefused { .. } => {
+            ProviderError::Request("the gateway request failed".into())
+        }
         ProviderError::Transport { .. } => ProviderError::Transport {
             message: "the gateway could not be reached".into(),
         },

@@ -1494,6 +1494,10 @@ impl RoutedModel {
         let mut skipped_setup: Option<RuntimeError> = None;
         let mut skipped_setup_count = 0_usize;
         let mut attempts = 0_usize;
+        // Whether an earlier attempt of this call may have put something on the wire: every
+        // attempt that reached `structured::send` and did not end in a refusal by the reported
+        // effort capability (which is made before anything is written to the session).
+        let mut may_have_sent = false;
         loop {
             let first_pass = attempts == 0;
             attempts += 1;
@@ -1633,6 +1637,9 @@ impl RoutedModel {
                 && backend != Some(config::SubscriptionBackend::AgentSdk))
             .then(|| self.pins().cell(&invocation.run_id));
             let mut refused_settings = false;
+            // The SDK backend's refusal of the run's settings was the reasoning effort's alone: the
+            // same settings without the effort are not refused.
+            let mut effort_only_refusal = false;
             let mut judged_limit = None;
             let unavailable = if let Some(problem) = &local {
                 Some(Self::local_reason(problem))
@@ -1655,6 +1662,18 @@ impl RoutedModel {
                         reasoning_effort.clone(),
                         reasoning_pin.clone(),
                     ));
+                    effort_only_refusal = refusal.is_some()
+                        && reasoning_effort.is_some()
+                        && backend == Some(config::SubscriptionBackend::AgentSdk)
+                        && client
+                            .generation_refusal(&generation_probe(
+                                base_model_id,
+                                generation.temperature,
+                                limit,
+                                None,
+                                reasoning_pin.clone(),
+                            ))
+                            .is_none();
                 }
                 refusal.map(|reason| {
                     refused_settings = true;
@@ -1809,6 +1828,14 @@ impl RoutedModel {
                         && skipped_setup_count == failures.len()
                     {
                         return Err(error);
+                    }
+                    if effort_only_refusal
+                        && !may_have_sent
+                        && first.is_none()
+                        && release.is_none()
+                        && let Some(call) = call
+                    {
+                        call.note_unsent_refusal();
                     }
                     return Err(RuntimeError::Model {
                         reason: failures.join("; fell back to "),
@@ -2078,6 +2105,7 @@ impl RoutedModel {
             if let Some(call) = call {
                 call.send.mark_sent();
             }
+            let was_first = first.is_some();
             let result = structured::send(
                 provider,
                 placed.as_ref().unwrap_or(client),
@@ -2143,6 +2171,20 @@ impl RoutedModel {
                 }
                 Err(error) => error,
             };
+            if matches!(error, providers::ProviderError::CapabilityRefused { .. }) {
+                // Not retried and not fallen back from, so this is the call's final refusal: the
+                // effort was refused by the launched session's own report before anything was
+                // written to it.
+                if !may_have_sent
+                    && !was_first
+                    && release.is_none()
+                    && let Some(call) = call
+                {
+                    call.note_unsent_refusal();
+                }
+            } else {
+                may_have_sent = true;
+            }
             let detail = error.to_string();
             let scrub = |text: &str| {
                 if provider.auth.api_key.is_empty() {

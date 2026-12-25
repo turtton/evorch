@@ -20,10 +20,13 @@ pub(crate) mod lifecycle;
 pub(crate) mod provenance;
 mod recovery;
 pub(crate) mod revision;
+mod sdk_unsent;
 pub use diagnostics::RunRestoreDiagnostics;
 pub use escalation::PendingEscalation;
 pub(crate) use escalation::persist_escalation_seed;
 pub use fork_seed::ChatForkSeed;
+pub use sdk_unsent::SdkUnsentFirst;
+pub(crate) use sdk_unsent::holds_no_answer;
 
 /// Proof that an adopted selection has not yet produced a provider input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,11 @@ pub(crate) struct RestoredState {
     pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
     /// The run's saved reasoning pin, exactly as saved: only the pin store reads it.
     pub(crate) reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// This run's SDK session was never written to by anything before this restore: set only
+    /// when the continuation gate proved the run's saved record of a refused first SDK request
+    /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
+    /// a new run or a restore at start.
+    pub(crate) sdk_unsent_basis: bool,
 }
 
 /// What the saved raw history of a restored run says about offering it video reading. A run
@@ -206,6 +214,7 @@ impl RestoredState {
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
+            sdk_unsent_basis: false,
         })
     }
 }
@@ -297,6 +306,15 @@ pub struct RunRestoreDescriptor {
         deserialize_with = "providers::reasoning_pin::deserialize_present"
     )]
     pub reasoning_pin: Option<providers::reasoning_pin::SavedReasoningPin>,
+    /// The Error end of a run whose reasoning effort was refused before anything was sent to its
+    /// SDK session. An unreadable record reads as none; the field is consumed by the admission of
+    /// the continuation it allows.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sdk_unsent::deserialize_lenient"
+    )]
+    pub sdk_unsent_first: Option<SdkUnsentFirst>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -956,6 +974,12 @@ fn write_snapshot_gated(
             .model
             .reasoning_pins()
             .and_then(|pins| pins.snapshot(&state.caller_run_id().to_string())),
+        // Only the Error end of the run's own refusal, with the history the refusal left whole.
+        sdk_unsent_first: (state.unsent_first_pending
+            && terminal_phase == "Error"
+            && end == context.messages.len())
+        .then(|| SdkUnsentFirst::of(&state.caller_run_id().to_string(), &context.messages[..end]))
+        .flatten(),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {

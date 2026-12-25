@@ -24,6 +24,7 @@ use super::{
     billing,
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, Queued, WindowSeen},
+    efforts,
     hub::{self, Reservation, RunSession, StagedCandidate, Taken, WorkDir},
     input_report::ImageWatch,
     intent, limits,
@@ -978,7 +979,9 @@ impl Generation {
     }
 }
 
-/// The reasoning effort the SDK can carry for `model`, or a refusal naming what it can.
+/// The reasoning effort as the SDK's `effort` option takes it. Only the syntax is judged here;
+/// whether the model takes the level is judged against the launched session's own report (see
+/// [`efforts::judge`]).
 pub(super) fn effort_for(
     model: &str,
     level: Option<&str>,
@@ -986,16 +989,9 @@ pub(super) fn effort_for(
     let Some(level) = level else {
         return Ok(None);
     };
-    let carried = limits::effort_levels(model);
-    if !carried.contains(&level) {
-        return Err(unavailable(format!(
-            "the reasoning effort {level:?} cannot be honoured for {model} (Claude Code {} carries: {})",
-            limits::PINNED_CLAUDE_CODE,
-            if carried.is_empty() {
-                "none for this model".to_owned()
-            } else {
-                carried.join(", ")
-            }
+    if !limits::SDK_EFFORTS.contains(&level) {
+        return Err(ProviderError::Request(efforts::syntax_refusal(
+            model, level,
         )));
     }
     Ok(Some(level.to_owned()))
@@ -1529,7 +1525,12 @@ async fn drive(
     mut observer: AttemptObserver,
     tx: mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) {
-    observer.emit_started();
+    // An explicit effort is judged against what the session of this request reports, so the
+    // attempt starts once its session is decided (see `run_step`); a refusal by that report
+    // happens before the attempt began and leaves no event behind.
+    if step.generation.effort.is_none() {
+        observer.emit_started();
+    }
     match run_step(&step, taken, &mut observer, &tx).await {
         Ok((mut session, response, first_request)) => {
             if !response.usage_reported {
@@ -1562,7 +1563,11 @@ async fn drive(
             report_boundary_finding(&step);
             // The observer is told what happened; only what is delivered to routing is made the
             // error that is never sent again or moved to another member.
-            observer.emit_failed(&error);
+            let before_the_attempt = !observer.started();
+            if !(before_the_attempt && matches!(error, ProviderError::CapabilityRefused { .. })) {
+                observer.ensure_started();
+                observer.emit_failed(&error);
+            }
             let error = match unknown {
                 Some(unknown) => unknown_outcome::convert(error, &unknown),
                 None => error,
@@ -1763,19 +1768,33 @@ async fn run_step(
             .await?
         }
     };
+    if step.generation.effort.is_some() {
+        observer.ensure_started();
+    }
     if session.identity.profile != step.settings.profile
         || session.identity.model != step.model
         || session.identity.system_digest != system_digest
         || session.identity.catalog_digest != catalog_digest
         || session.identity.generation != step.generation
     {
-        return Err(untouched(
+        let identity = &session.identity;
+        let effort_only = identity.profile == step.settings.profile
+            && identity.model == step.model
+            && identity.system_digest == system_digest
+            && identity.catalog_digest == catalog_digest
+            && identity.generation.max_output_tokens == step.generation.max_output_tokens;
+        let error = if effort_only {
+            ProviderError::Request(efforts::live_effort_fixed(
+                identity.generation.effort.as_deref(),
+                step.generation.effort.as_deref(),
+            ))
+        } else {
             unavailable(
                 "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
                  cannot be reseeded in this build",
-            ),
-            session,
-        ));
+            )
+        };
+        return Err(untouched(error, session));
     }
     // A session that holds a rejected batch is asked for its one release and for nothing else:
     // the batch's calls are what the results of the request must answer.
@@ -4306,6 +4325,14 @@ async fn launch_session(
         bridge_error(error)
     })?;
     hub::end_launch(&step.run_id);
+    // What the session of this launch says about the effort asked for: judged once per launch,
+    // and applied below once the launch is complete and its tree is recorded.
+    let judged = efforts::judge(
+        &step.model,
+        step.generation.effort.as_deref(),
+        &bridge.ready().efforts,
+        limits::REPORTED_NOT_CARRIED,
+    );
     // A session was started for the run: a refusal of an unconfirmed stop it held is over.
     stop::hold::launched(&step.run_id);
     discard.started();
@@ -4342,11 +4369,22 @@ async fn launch_session(
     stop::finish(ticket, pin.as_ref());
     #[cfg(feature = "live-test-endpoints")]
     stop::wait_after_final_write_for_tests().await;
-    Ok(Box::new(match launch {
+    let session = Box::new(match launch {
         Launch::Candidate(..) => session.staged_for(own_dir),
         Launch::Resume { home: Some(_), .. } => session.staged_for(own_dir).adopted(),
         _ => session,
-    }))
+    });
+    // The last thing a launch does, after the run's launch record and tree are final and before
+    // anything takes ownership or writes to the session (the binding, a transition, a takeover):
+    // a refusal ends the session like any launch that failed after its start (it is retired on
+    // its drop, nothing was written to it, and a candidate's directory is discarded).
+    match judged {
+        Ok(()) => Ok(session),
+        Err(refused) => {
+            drop(session);
+            Err(refused.into())
+        }
+    }
 }
 
 /// Removes what earlier stages of the run left in its `stage/`, except the directory `keep`: the
@@ -5862,45 +5900,34 @@ mod tests {
                 "{error}"
             );
         }
-        // A model whose thinking is budgeted ignores the SDK's effort: not offered.
-        assert!(
-            refused("claude-haiku-4-5", json!({"reasoning_effort": "low"}))
-                .contains("carries: none for this model")
-        );
-        // `none` has no SDK option; `xhigh` is not offered for this model; an unknown model has no efforts.
+        // `none` has no SDK option and an unknown level is not one: the refusal is of the syntax
+        // alone and names the levels the option takes.
         for (model, effort) in [
             ("claude-sonnet-4-6", "none"),
-            ("claude-sonnet-4-6", "xhigh"),
             ("claude-sonnet-4-6", "turbo"),
-            ("claude-test", "high"),
             ("claude-sonnet-5-6", "none"),
-            ("claude-sonnet-5-6", "turbo"),
-            ("claude-mythos-preview", "xhigh"),
         ] {
             let error = refused(model, json!({"reasoning_effort": effort}));
             assert!(
                 error.contains("reasoning effort")
                     && error.contains(effort)
-                    && error.contains(limits::PINNED_CLAUDE_CODE),
+                    && error.contains("accepts only low|medium|high|xhigh|max")
+                    && error.contains("This attempt sent nothing"),
                 "{error}"
             );
         }
-        // The refusal lists the levels that model does carry: for 5.6 those the CLI was
-        // observed to put on the wire.
-        assert!(
-            refused("claude-sonnet-5-6", json!({"reasoning_effort": "none"}))
-                .contains("carries: low, medium, high, xhigh, max")
-        );
-        assert!(
-            refused(
-                "claude-mythos-preview",
-                json!({"reasoning_effort": "xhigh"})
-            )
-            .contains("carries: low, medium, high, max")
-        );
-        let carried =
-            generation("claude-sonnet-5-6", json!({"reasoning_effort": "xhigh"})).unwrap();
-        assert_eq!(carried.effort.as_deref(), Some("xhigh"));
+        // Whether a model takes a level is not judged here but against the report of the session
+        // launched for the request: any level of the option is carried on to the launch.
+        for (model, effort) in [
+            ("claude-haiku-4-5", "low"),
+            ("claude-sonnet-4-6", "xhigh"),
+            ("claude-test", "high"),
+            ("claude-mythos-preview", "xhigh"),
+            ("sonnet", "medium"),
+        ] {
+            let carried = generation(model, json!({"reasoning_effort": effort})).unwrap();
+            assert_eq!(carried.effort.as_deref(), Some(effort), "{model}");
+        }
     }
 
     // Given: settings the SDK cannot carry / When: the client is asked before any send
@@ -5925,8 +5952,8 @@ mod tests {
             ("claude-sonnet-4-6", json!({"temperature": 0.2})),
             ("claude-sonnet-4-6", json!({"max_tokens": 0})),
             ("claude-sonnet-4-6", json!({"max_tokens": 128_001})),
-            ("claude-sonnet-4-6", json!({"reasoning_effort": "xhigh"})),
-            ("claude-haiku-4-5", json!({"reasoning_effort": "low"})),
+            ("claude-sonnet-4-6", json!({"reasoning_effort": "none"})),
+            ("claude-haiku-4-5", json!({"reasoning_effort": "turbo"})),
         ] {
             let (asked, send) = ask(model, extra.clone());
             let ProviderError::Request(sent) = send.unwrap_err() else {
@@ -5940,6 +5967,7 @@ mod tests {
                 "claude-sonnet-4-6",
                 json!({"reasoning_effort": "max", "max_tokens": 4096}),
             ),
+            ("claude-haiku-4-5", json!({"reasoning_effort": "low"})),
         ] {
             let (asked, send) = ask(model, extra.clone());
             assert!(send.is_ok() && asked.is_none(), "{model} {extra}");

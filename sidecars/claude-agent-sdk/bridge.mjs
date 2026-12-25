@@ -22,7 +22,7 @@ import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./fr
 import { checkIsolation } from "./isolation.mjs";
 import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "./login.mjs";
 import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "./signals.mjs";
-import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
+import { accountProof, accountReport, modelEfforts, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import { checkLaunch, decideBatch } from "./rejection.mjs";
 import {
@@ -761,11 +761,13 @@ async function startSession(query, start) {
   let commandNames;
   let account = {};
   let models = [];
+  let modelEffortRows = [];
   const init = await Promise.race([
     q.initializationResult().then((result) => {
       commandNames = slashCommandNames(result.commands);
       account = accountReport(result.account);
       models = modelIds(result.models);
+      modelEffortRows = modelEfforts(result.models);
       return q.mcpServerStatus();
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
@@ -790,6 +792,7 @@ async function startSession(query, start) {
     mcp_servers: servers,
     account,
     models,
+    model_efforts: modelEffortRows,
     proof,
   });
 

@@ -636,9 +636,19 @@ impl Rig {
         changed_read: bool,
         instructions: Arc<runtime::SystemPromptCatalog>,
     ) -> Process {
+        self.next_process_on(self.bundle.clone(), changed_read, instructions)
+    }
+
+    /// [`Self::next_process_with_prompts`] whose SDK sessions start from `bundle`.
+    pub fn next_process_on(
+        &self,
+        bundle: PathBuf,
+        changed_read: bool,
+        instructions: Arc<runtime::SystemPromptCatalog>,
+    ) -> Process {
         let bus = Arc::new(EventBus::new(1024));
         let ca = self.dir.sockets().join("mock-ca.pem");
-        let config = config_with(sdk_profile_on(&self.mock, ca, self.bundle.clone()));
+        let config = config_with(sdk_profile_on(&self.mock, ca, bundle));
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
         let mut executor = ToolExecutor::new(bus.clone());
         for tool in host_tools_of(&self.executed, changed_read) {

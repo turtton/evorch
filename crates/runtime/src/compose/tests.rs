@@ -41,6 +41,7 @@ mod responses_replay;
 mod run_backend;
 mod sdk_boundary;
 mod sdk_recovery;
+mod sdk_unsent_refusal;
 mod setup_required;
 mod slot_mode;
 mod speed;

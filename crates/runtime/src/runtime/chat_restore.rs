@@ -738,6 +738,7 @@ impl AgentRuntime {
         // choice and project the send below will use (the input's own choice, else the saved one).
         // A finished SDK root that its user continues is judged here too, and on what basis.
         let finished_basis: Option<crate::sdk_finished::Basis>;
+        let mut proven_unsent_first = false;
         {
             let preference = update
                 .selection()
@@ -766,12 +767,12 @@ impl AgentRuntime {
             finished_basis =
                 self.finished_root_basis(&record, &descriptor, &route, entry, stopped_refusal)?;
             if finished_basis.is_none() {
-                self.refuse_unproven_first_sdk_request(
+                proven_unsent_first = self.refuse_unproven_first_sdk_request(
                     &record,
                     &descriptor,
                     &route,
                     super::child_renewal::SdkContinuation::InPlace,
-                )?;
+                )? == super::child_renewal::FirstRequestGate::ProvenUnsent;
             }
         }
         let mut restored = if archived {
@@ -960,6 +961,13 @@ impl AgentRuntime {
                 restored.turn.as_ref(),
             ));
         }
+        // The record of a refused first SDK request is used up by the admission of the continuation
+        // it allowed, before any retry copy of the descriptor is made: a release that comes before the
+        // registration puts back a descriptor that no longer holds it, and the next continuation is
+        // judged as any run whose first SDK request is unproven. Only a gate that proved it gives the
+        // restored run the basis for the next record.
+        descriptor.sdk_unsent_first = None;
+        restored.sdk_unsent_basis = proven_unsent_first;
         let reservation = if pending_handoff.is_none() {
             let reservation = SnapshotReservation::new(store, run_id, &record, &descriptor)?;
             descriptor.admission_reservation_id = Some(reservation.id().into());

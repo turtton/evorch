@@ -79,6 +79,14 @@ pub enum ProviderError {
         /// The provider profile to name in the instruction.
         profile: Option<String>,
     },
+    /// The Claude Agent SDK backend started its session and refused the request by what that
+    /// session reported for the model, before anything of the request was written to it. Never
+    /// retried and never answered by another chain member: the refusal is about the setting.
+    #[error("{detail}")]
+    CapabilityRefused {
+        /// The whole reason, with the backend prefix.
+        detail: String,
+    },
 }
 
 impl ProviderError {
@@ -140,6 +148,7 @@ impl ProviderError {
             | Self::InvalidSse { .. }
             | Self::InvalidJson { .. }
             | Self::Request(_)
+            | Self::CapabilityRefused { .. }
             | Self::Transport { .. }
             | Self::RetriesExhausted { .. } => None,
         }

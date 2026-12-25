@@ -220,6 +220,8 @@ fn fixture_for_runtime(
         plan_notice: Default::default(),
         plan_reminder: Default::default(),
         boundary_context_deferred: false,
+        sdk_unsent_basis: false,
+        unsent_first_pending: false,
         release_next: false,
         model_switches: 0,
         last_switch_failure: None,

@@ -14,6 +14,7 @@ mod bundle;
 mod child_area;
 mod client;
 mod convert;
+mod efforts;
 mod finished;
 mod fork;
 mod hub;
@@ -57,6 +58,9 @@ pub use client::{
     local_preflight, open_pinned_bundle,
 };
 #[cfg(feature = "live-test-endpoints")]
+pub use efforts::{EffortOverrideTarget, override_ready_efforts_for_tests};
+pub use efforts::{EffortReport, EffortRow, RowEffort, Unusable, Verdict};
+#[cfg(feature = "live-test-endpoints")]
 pub use finished::write_finished_mark_for_tests;
 pub use finished::{
     AcceptedInput, LastRequest, PendingView, accept_input, last_request_evidence, pending_of,
@@ -79,8 +83,8 @@ pub use hub::{
     suspend_all_confirmed_for_tests,
 };
 pub use limits::{
-    ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
-    SDK_ONLY_EFFORT_ROWS, effort_levels, output_upper, subscription_effort_levels,
+    ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, REPORTED_NOT_CARRIED,
+    ReportedNotCarried, SDK_EFFORTS, output_upper,
 };
 pub use managed::{
     CommitError, ManagedProfile, Readiness, ReadinessRefusal, clean_leftovers, managed_root,

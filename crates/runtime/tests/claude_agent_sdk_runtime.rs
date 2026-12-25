@@ -736,22 +736,70 @@ async fn an_output_limit_is_carried_to_the_models_upper_limit_and_refused_above_
     }
 }
 
-// Given: every model the host offers an effort for, at every level it offers
+/// The provider events of `run` that mark an attempt (its start or its failure).
+fn attempt_events(events: &[Event], run: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::Provider(
+                    ProviderEvent::RequestStarted { run_id: Some(id), .. }
+                        | ProviderEvent::RequestFailed { run_id: Some(id), .. }
+                ) if id == run
+            )
+        })
+        .count()
+}
+
+// Given: every model the pinned Claude Code reports effort levels for, at every level of the SDK's
+//        `effort` option (the levels per model are those the bridge probe saw reported and on the
+//        wire, GATE.md; they are not derived from anything under test)
 // When: a run asks for it
-// Then: the request the CLI sends carries exactly that effort; and an effort the CLI
-// would drop (a budgeted-thinking model), one the model lacks, or `none` is refused
-// before anything is sent.
+// Then: the request the Claude Code process sends carries exactly that effort. A level the session
+//       does not report for its model, or a model whose row has no effort data or is not listed,
+//       is refused after the session started and before anything was sent (the upstream sees
+//       nothing, the session is retired and the attempt leaves no event); `none` and an unknown
+//       level are refused before any session starts.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
-    let ids: Vec<&str> = sdk::EFFORT_MODELS.to_vec();
+async fn an_effort_reaches_the_request_exactly_where_the_launched_cli_reports_it() {
+    const ALL: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    let reported: Vec<(&str, &[&str])> = [
+        "claude-opus-5",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        // reported with `xhigh`, which the old model table did not offer
+        "claude-mythos-preview",
+    ]
+    .into_iter()
+    .map(|model| (model, ALL))
+    .chain([
+        ("claude-opus-4-6", &["low", "medium", "high", "max"][..]),
+        ("claude-sonnet-4-6", &["low", "medium", "high", "max"][..]),
+        ("claude-opus-4-5", &["low", "medium", "high"][..]),
+    ])
+    .collect();
+    let ids: Vec<&str> = reported.iter().map(|(model, _)| *model).collect();
     let rig = Rig::start_configured(|config| list_models(config, &ids, Some(64_000))).await;
     let mut pairs: Vec<(&str, Option<&str>)> = Vec::new();
-    for id in &ids {
-        for level in sdk::effort_levels(id) {
-            pairs.push((id, Some(level)));
+    for (model, levels) in &reported {
+        for level in *levels {
+            pairs.push((model, Some(level)));
         }
     }
-    assert!(pairs.len() > 50, "{}", pairs.len());
+    assert!(pairs.len() > 85, "{}", pairs.len());
     for (model, effort, phase, body) in requests_for(&rig, &pairs, 4).await {
         let effort = effort.unwrap();
         assert_eq!(phase, AgentRunPhase::Done, "{model} {effort}");
@@ -760,25 +808,30 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
     }
     rig.settle().await;
 
-    let refused: &[(&str, &str)] = &[
-        ("claude-haiku-4-5", "low"),
-        ("claude-sonnet-4-5", "high"),
-        ("claude-sonnet-4", "medium"),
-        ("claude-opus-4", "low"),
-        ("claude-opus-4-1", "low"),
-        ("claude-3-7-sonnet", "high"),
-        ("claude-sonnet-4-6", "xhigh"),
-        ("claude-opus-4-6", "none"),
-        ("claude-opus-4-5", "max"),
-        ("claude-sonnet-4-6", "turbo"),
-        // `none` has no SDK option, also on a model only the SDK backend's table knows
-        ("claude-sonnet-5-6", "none"),
-        // the CLI would carry this level, but the model does not take it
-        ("claude-mythos-preview", "xhigh"),
+    // (model, effort, what the refusal says)
+    let refused: &[(&str, &str, &str)] = &[
+        (
+            "claude-sonnet-4-6",
+            "xhigh",
+            "selectable: low|medium|high|max)",
+        ),
+        (
+            "claude-opus-4-6",
+            "xhigh",
+            "selectable: low|medium|high|max)",
+        ),
+        ("claude-opus-4-5", "max", "selectable: low|medium|high)"),
+        ("claude-opus-4-5", "xhigh", "selectable: low|medium|high)"),
+        ("claude-haiku-4-5", "low", "no effort fields"),
+        ("claude-sonnet-4-5", "high", "no effort fields"),
+        ("claude-sonnet-4", "medium", "no effort fields"),
+        ("claude-opus-4", "low", "no effort fields"),
+        ("claude-3-7-sonnet", "high", "no effort fields"),
+        ("claude-opus-4-1", "low", "model not listed"),
     ];
-    let models: Vec<&str> = refused.iter().map(|(model, _)| *model).collect();
+    let models: Vec<&str> = refused.iter().map(|(model, ..)| *model).collect();
     let rig = Rig::start_configured(|config| list_models(config, &models, Some(8_000))).await;
-    for (model, effort) in refused {
+    for (model, effort, says) in refused {
         let mut events = rig.bus.subscribe();
         let run = rig.spawn_model("hello", model, Some(effort));
         assert_eq!(
@@ -786,24 +839,21 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
             AgentRunPhase::Error,
             "{model} {effort}"
         );
-        let reason = error_reason(&events.drain_pending_snapshot());
+        let seen = events.drain_pending_snapshot();
+        let reason = error_reason(&seen);
         assert!(
             reason.contains("reasoning effort")
                 && reason.contains(effort)
-                && reason.contains(model),
+                && reason.contains(model)
+                && reason.contains(sdk::PINNED_CLAUDE_CODE)
+                && reason.contains(says)
+                && reason.contains("This attempt sent nothing"),
             "{reason}"
         );
-        // The refusal names the Claude Code build and the levels that model does carry.
-        let carries = match (*model, sdk::effort_levels(model)) {
-            // as observed on the wire (the bridge probe), not derived from the table under test
-            ("claude-sonnet-5-6", _) => "low, medium, high, xhigh, max".to_owned(),
-            (_, levels) if levels.is_empty() => "none for this model".to_owned(),
-            (_, levels) => levels.join(", "),
-        };
-        assert!(
-            reason.contains(sdk::PINNED_CLAUDE_CODE)
-                && reason.contains(&format!("carries: {carries}")),
-            "{reason}"
+        assert_eq!(
+            attempt_events(&seen, &run.to_string()),
+            0,
+            "{model} {effort}: a refusal by the report happens before the attempt starts"
         );
     }
     assert!(
@@ -812,4 +862,63 @@ async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
     );
     rig.settle().await;
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+
+    // `none` and an unknown level are refused by their syntax before a session is started.
+    let rig = Rig::start_configured(|config| {
+        list_models(
+            config,
+            &["claude-opus-4-6", "claude-sonnet-5-6"],
+            Some(8_000),
+        );
+    })
+    .await;
+    for (model, effort) in [
+        ("claude-opus-4-6", "none"),
+        ("claude-sonnet-5-6", "none"),
+        ("claude-sonnet-5-6", "turbo"),
+    ] {
+        let mut events = rig.bus.subscribe();
+        let run = rig.spawn_model("hello", model, Some(effort));
+        assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+        let reason = error_reason(&events.drain_pending_snapshot());
+        assert!(
+            reason.contains("accepts only low|medium|high|xhigh|max") && reason.contains(effort),
+            "{reason}"
+        );
+    }
+    assert!(rig.mock.requests().is_empty());
+    rig.settle().await;
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+// Given: aliases the Claude Code lists next to the model ids (outside the host's own rows)
+// When: a run asks for an effort on one
+// Then: the request goes to the model the row resolves to and carries the effort as asked: the
+//       alias is judged by the report of its own row.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_of_the_cli_list_takes_the_levels_its_row_reports() {
+    // (alias, the model its row resolves to), as observed (GATE.md)
+    let aliases = [
+        ("sonnet", "claude-sonnet-5-6"),
+        ("opus", "claude-opus-5-6"),
+        ("haiku", "claude-haiku-5-5"),
+        ("default", "claude-sonnet-5-6"),
+    ];
+    let ids: Vec<&str> = aliases.iter().map(|(alias, _)| *alias).collect();
+    let rig = Rig::start_configured(|config| list_models(config, &ids, Some(8_000))).await;
+    for (alias, resolved) in aliases {
+        for effort in ["low", "xhigh", "max"] {
+            let before = rig.mock.requests().len();
+            let run = rig.spawn_model("hello", alias, Some(effort));
+            assert_eq!(
+                rig.finish(run).await,
+                AgentRunPhase::Done,
+                "{alias} {effort}"
+            );
+            let request = rig.mock.requests().split_off(before).pop().unwrap();
+            assert_eq!(request.body["model"], resolved, "{alias}");
+            assert_eq!(request.body["output_config"]["effort"], effort, "{alias}");
+        }
+    }
+    rig.settle().await;
 }

@@ -404,6 +404,15 @@ This section records the retirement of the native Claude subscription backend. I
 - *Basis.* The service/account keying and the Linux attributes come from reading the keyring store sources. They were not checked against a real keyring, and neither PR #1940 nor this docs commit runs keyring commands.
 - *No code.* evorch does not clean these entries up.
 
+## Reasoning effort from the session's own report (2026-12-25)
+
+Status stays Proposed. The generation settings of decision 1 pass `reasoning_effort` as the SDK's `effort` option (`low|medium|high|xhigh|max`). Which model takes which level used to come from a static table of the pinned Claude Code; it now comes from the session itself.
+
+1. **Source.** The bridge sends the launched session's `ModelInfo` rows (`value`, `resolvedModel`, `supportsEffort`, `supportedEffortLevels`; at most 64 rows, never a display name) in `ready`. The model is matched by exact `value`, then exact `resolvedModel`. The measurement, the matching rules and the (empty) guard of pairs the CLI reports but does not carry are recorded in `sidecars/claude-agent-sdk/GATE.md`.
+2. **Judgement point.** Once per launch, at the end of `launch_session` (and after `start_admitted` for auxiliary sessions), before anything is written to the session. A live session and a held release are not judged again, the credential re-check and sign-in judge nothing, and nothing is remembered between launches or runs. Missing or unusable data refuses an explicit effort and leaves an unspecified one alone.
+3. **Refusal.** `ProviderError::CapabilityRefused`: not retried, no role-chain fallback, no cooldown, never an unknown outcome. The synchronous check keeps only the option's syntax, `temperature` and the output limit, with their former behaviour.
+4. **Continuation.** A run whose first SDK request never reached the session and was refused on its effort saves one record (`sdk_unsent_first`) in its Error snapshot, which lets the existing "first SDK request unproven" gate admit one in-place continuation. This adds no history-replacement boundary and does not touch `SendMark`; every other refusal, and a run that sent, keeps the existing gate. A session's effort is fixed once it started: a run whose session answered is not given a new recovery for another effort.
+
 ## Appendix A: SDK cache-gate rules moved from AGENTS.md (2026-12-18)
 
 AGENTS.md now keeps the binding summary of the Claude Agent SDK cache exception: its scope,

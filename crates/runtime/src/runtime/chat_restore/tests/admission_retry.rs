@@ -1162,3 +1162,45 @@ async fn failed_renewable_restore_retains_its_original_authority_gate() {
         .unwrap();
     assert!(fixture.runtime.wait_admission(run).await.is_err());
 }
+
+// Given: a finished run whose saved descriptor carries the record of a refused first SDK request
+// When: its continuation is admitted and the admission is rejected, so the snapshot is released
+//       before the registration
+// Then: the released snapshot is restorable again but no longer carries the record: admission
+//       used it up before the retry copy of the descriptor was made, so a later continuation is
+//       judged as any run whose first SDK request is unproven
+#[tokio::test]
+async fn a_rejected_admission_puts_back_a_snapshot_without_the_record_it_used_up() {
+    let model = Arc::new(RetryModel::default());
+    let fixture = Fixture::with_model(model.clone());
+    let runtime = &fixture.runtime;
+    let run = fixture.terminal().await;
+    let mut record = saved(&fixture, run);
+    let mut forged = descriptor(&record);
+    forged.sdk_unsent_first = Some(crate::restore::SdkUnsentFirst {
+        v: 1,
+        run_id: run.to_string(),
+        messages: 1,
+        digest: "0".repeat(64),
+    });
+    record.config_json = serde_json::to_string(&forged).unwrap();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    assert!(descriptor(&saved(&fixture, run)).sdk_unsent_first.is_some());
+    model.reject.store(true, Ordering::Relaxed);
+
+    runtime
+        .continue_goal(run, "again".into(), RunConfig::default())
+        .unwrap();
+
+    assert!(matches!(
+        runtime.wait_admission(run).await,
+        Err(RuntimeError::Model { reason }) if reason == "rejected"
+    ));
+    let released = saved(&fixture, run);
+    assert!(released.restorable);
+    assert!(descriptor(&released).sdk_unsent_first.is_none());
+}

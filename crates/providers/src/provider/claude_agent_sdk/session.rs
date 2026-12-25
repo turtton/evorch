@@ -41,6 +41,7 @@ use super::{
     auth::{AuthRefusal, Endpoints, LiveProfile, StoreIdentity},
     auth_store::{Generation, PreparedStore},
     bundle::{BridgeBundle, BundleError},
+    efforts::EffortReport,
     protocol::{
         AccountProof, AccountReport, AuthStart, AuxiliaryStart, BridgeFrame, CatalogTool,
         CliLaunch, FrameReader, HostFrame, InputKind, Isolation, LoginFrame, McpServerStatus,
@@ -534,6 +535,8 @@ pub struct ReadyInfo {
     pub account: AccountReport,
     /// The model ids the CLI offers, as `ready` reported them.
     pub models: Vec<String>,
+    /// What the CLI said about reasoning effort per model, as `ready` reported it.
+    pub efforts: EffortReport,
     /// What the service showed about the credential (a live launch only).
     pub proof: Option<AccountProof>,
 }
@@ -903,6 +906,7 @@ impl BridgeSession {
                 mcp_servers: Vec::new(),
                 account: AccountReport::default(),
                 models: Vec::new(),
+                efforts: EffortReport::NotReported,
                 proof: None,
             },
             timings: StartupTimings {
@@ -1084,6 +1088,7 @@ impl BridgeSession {
                 mcp_servers,
                 account,
                 models,
+                model_efforts,
                 proof,
                 ..
             } => {
@@ -1108,12 +1113,21 @@ impl BridgeSession {
                 {
                     return Err(refusal.into());
                 }
+                let efforts = EffortReport::parse(model_efforts.as_ref());
+                #[cfg(feature = "live-test-endpoints")]
+                let efforts = super::efforts::overridden_report(
+                    &config.run_id,
+                    config.reverify,
+                    config.auxiliary.is_none() && !config.login,
+                )
+                .unwrap_or(efforts);
                 self.ready = ReadyInfo {
                     cli_pid,
                     mcp_timeout_ms,
                     mcp_servers,
                     account,
                     models,
+                    efforts,
                     proof,
                 };
                 self.timings.start_to_ready = start_sent.elapsed();

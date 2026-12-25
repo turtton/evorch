@@ -175,13 +175,16 @@ impl SavedBindings {
 
 // ---- the view ---------------------------------------------------------------
 
-/// The Claude subscription accepts what the transport supports for the model, bounded by what
-/// the profile writes; every other kind takes the levels written for the model or the common set.
+/// The Claude subscription offers the levels the SDK's `effort` option can express, bounded by what
+/// the profile writes for the model. Which of them the model takes is what the launched Claude Code
+/// reports at the session's start, so a level offered here may still be refused there (naming the
+/// levels the model takes); `effort_levels` of the profile narrows what is offered. Every other kind
+/// takes the levels written for the model or the common set.
 fn candidate_efforts(profile: &ProviderProfileConfig, model: &str) -> Vec<String> {
     let written = profile.effort_levels_by_model();
     let levels = written.get(model).map(Vec::as_slice);
     if profile.provider_type == ProviderTypeConfig::AnthropicSubscription {
-        let supported = providers::provider::claude_agent_sdk::subscription_effort_levels(model);
+        let supported = providers::provider::claude_agent_sdk::SDK_EFFORTS;
         return levels.map_or_else(
             || supported.iter().map(|level| (*level).to_owned()).collect(),
             |levels| {
@@ -223,8 +226,9 @@ fn route_efforts(config: &Config, candidates: &[RouteCandidateConfig]) -> Vec<St
     choices
 }
 
-/// The levels each model of a Claude subscription profile accepts, for the chat model picker:
-/// what the transport supports for the model, bounded by the levels the profile writes for it.
+/// The levels each model of a Claude subscription profile offers, for the chat model picker: the
+/// levels the SDK's `effort` option can express, bounded by the levels the profile writes for the
+/// model (the model's own support is judged when its session starts).
 /// Models are taken in the order the default model, the listed models, the models the profile
 /// writes levels for, and only as many as a reply may list. A model that accepts none is left
 /// out, as a model with nothing written is.
@@ -246,7 +250,7 @@ pub(crate) fn claude_subscription_effort_levels(
         if resolved.contains_key(&model) {
             continue;
         }
-        let supported = providers::provider::claude_agent_sdk::subscription_effort_levels(&model);
+        let supported = providers::provider::claude_agent_sdk::SDK_EFFORTS;
         let levels: Vec<String> = match configured.get(&model) {
             None => supported.iter().map(|level| (*level).to_owned()).collect(),
             Some(written) => written
@@ -931,18 +935,19 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
-    // Given: Claude subscription models, one with levels written, one with none, one unknown
+    // Given: Claude subscription models, one with levels written, one with an empty list written,
+    // one with none written, and a model no table of the host knows
     // When: the levels the chat picker offers are resolved
-    // Then: a model with nothing written gets what the transport supports, written levels can
-    // only narrow that, and a model the transport knows nothing of is left out
+    // Then: a model with nothing written (whatever its name) is offered the levels the SDK's option
+    // can express, written levels can only narrow that (`none` has no option), and an empty list
+    // offers none
     #[test]
-    fn claude_levels_are_the_transports_bounded_by_what_is_written() {
-        let supported = providers::provider::claude::effort_levels("claude-opus-4-6");
-        assert!(!supported.is_empty());
+    fn claude_levels_are_the_sdk_efforts_bounded_by_what_is_written() {
+        let supported = providers::provider::claude_agent_sdk::SDK_EFFORTS;
         let configured: BTreeMap<String, Vec<String>> = [
             (
                 "claude-sonnet-4-6".to_owned(),
-                strings(&["low", "not-a-level"]),
+                strings(&["low", "none", "not-a-level"]),
             ),
             ("claude-haiku-4-5".to_owned(), vec![]),
         ]
@@ -957,35 +962,12 @@ mod tests {
             Some("claude-opus-4-6"),
             &configured,
         );
-        assert_eq!(
-            resolved["claude-opus-4-6"],
-            supported
-                .iter()
-                .map(|level| (*level).to_owned())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(resolved["claude-opus-4-6"], strings(&supported));
+        assert_eq!(resolved["mystery"], strings(&supported));
         assert_eq!(resolved["claude-sonnet-4-6"], strings(&["low"]));
         assert!(
             !resolved.contains_key("claude-haiku-4-5"),
             "an explicit empty list offers none"
-        );
-        assert!(!resolved.contains_key("mystery"));
-    }
-
-    // Given: a Claude subscription model only the SDK backend knows (the shared profile has no row)
-    // When: the levels the chat picker offers are resolved
-    // Then: it offers the SDK-only levels, which are not the shared profile's (none)
-    #[test]
-    fn a_model_only_the_sdk_backend_knows_offers_its_sdk_levels() {
-        assert!(providers::provider::claude::effort_levels("claude-sonnet-5-6").is_empty());
-        let resolved = claude_subscription_effort_levels(
-            &strings(&["claude-sonnet-5-6"]),
-            Some("claude-sonnet-5-6"),
-            &BTreeMap::new(),
-        );
-        assert_eq!(
-            resolved["claude-sonnet-5-6"],
-            strings(&["low", "medium", "high", "xhigh", "max"])
         );
     }
 

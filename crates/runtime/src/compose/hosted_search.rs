@@ -196,6 +196,7 @@ fn search_error(error: ProviderError) -> SearchError {
         }
         ProviderError::Subscription(failure) => SearchError::HttpStatus(failure.status()),
         ProviderError::SignInRequired { .. } => SearchError::HttpStatus(401),
+        ProviderError::CapabilityRefused { detail } => SearchError::ProviderRejected(detail),
         ProviderError::Request(_) | ProviderError::Transport { .. } => {
             SearchError::Transport("hosted-search request failed".into())
         }
