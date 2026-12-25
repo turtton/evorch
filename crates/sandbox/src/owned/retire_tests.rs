@@ -194,3 +194,86 @@ fn a_dropped_session_confirms_the_group_before_the_launcher_is_reaped() {
         }
     }
 }
+
+static PAUSE_ENTERED: std::sync::Barrier = std::sync::Barrier::new(2);
+static PAUSE_RESUME: std::sync::Barrier = std::sync::Barrier::new(2);
+static PAUSE_DONE: std::sync::Barrier = std::sync::Barrier::new(2);
+static PAUSE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The first confirmation stops at the test's barriers and then refuses; later ones observe the
+/// kernel.
+fn pausing(pgid: u32, keep: &[u32], deadline: std::time::Instant) -> Result<(), WaitError> {
+    if PAUSE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        PAUSE_ENTERED.wait();
+        PAUSE_RESUME.wait();
+        PAUSE_DONE.wait();
+        return Err(WaitError::StillRunning(1));
+    }
+    crate::group::wait_until_only(pgid, keep, deadline)
+}
+
+fn signals_sent() -> Vec<u32> {
+    crate::process::GROUP_SIGNALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+// Given: a child whose first wait is cancelled while its group confirmation is paused, as a
+//        select loop drops the wait when a pipe read wins
+// When: a second wait confirms the group, reaps the launcher and retires the child, and only
+//       then the paused confirmation resumes and ends
+// Then: nothing signals the group id after the retirement, and the entry leaves as reaped
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_confirmation_signals_nothing_after_the_retirement() {
+    let ledger = SpawnLedger::new();
+    let (mut child, descendant) = spawn_child(&ledger, false).await;
+    child.set_group_wait(pausing);
+    let pgid = child.id().unwrap();
+
+    let paused = tokio::task::spawn_blocking(|| {
+        PAUSE_ENTERED.wait();
+    });
+    tokio::select! {
+        biased;
+        _ = paused => {}
+        _ = child.wait() => panic!("the wait ended before its confirmation paused"),
+    }
+    child.wait().await.unwrap();
+    let retired = signals_sent().len();
+    tokio::task::spawn_blocking(|| {
+        PAUSE_RESUME.wait();
+        PAUSE_DONE.wait();
+    })
+    .await
+    .unwrap();
+
+    let after: Vec<u32> = signals_sent()[retired..].to_vec();
+    assert!(
+        !after.contains(&pgid),
+        "group {pgid} signalled after its retirement: {after:?}"
+    );
+    assert_eq!(ledger.child_stats(), REAPED);
+    assert!(not_running(descendant), "{descendant} still runs");
+}
+
+// Given: a launch registered in a ledger whose program does not exist, so the launcher reports
+//        the exec error, and a group wait that refuses
+// When: the failed launch is cleaned up
+// Then: the launcher is reaped, but without the group confirmed the entry leaves as unconfirmed
+#[test]
+fn a_failed_launch_without_a_confirmed_group_stays_unconfirmed() {
+    let ledger = SpawnLedger::new();
+    crate::process::NEW_GROUP_WAIT.with(|wait| wait.set(Some(refuse)));
+    let error = OwnedSession::spawn_owned(
+        Some(&ledger),
+        ChildKind::Other,
+        None,
+        &mut OwnedCommand::new("/nonexistent/program"),
+    )
+    .unwrap_err();
+    crate::process::NEW_GROUP_WAIT.with(|wait| wait.set(None));
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    assert_eq!(ledger.child_stats(), UNCONFIRMED);
+}
