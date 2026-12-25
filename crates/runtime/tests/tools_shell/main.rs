@@ -21,6 +21,7 @@ mod shell_final_review_runtime;
 mod shell_jobs_integration;
 mod shell_merge_review_runtime;
 mod shell_merge_verification_runtime;
+mod shell_review_responsibility_runtime;
 mod thread_scratch;
 mod tool_scope_gate;
 mod tool_specs;
