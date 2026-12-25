@@ -1,5 +1,7 @@
 //! A live direct parent may continue its finished child under the parent's
 //! current authority. Saved history alone never renews execution authority.
+//! A child whose SDK session ended with it is continued only by the parent's own send, from one
+//! host summary that starts a new session (ADR 0048, host summary boundary of a finished run).
 
 use super::*;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
@@ -23,6 +25,15 @@ impl SdkRefusal {
             Self::Other(reason) => reason,
         }
     }
+}
+
+/// Who a finished child is restored for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChildEntry {
+    /// A send by the current execution of its live direct parent.
+    ParentSend,
+    /// Anything else: a report or notice held for the child, an answer, the public send API.
+    Other,
 }
 
 /// Where a continuation of a finished run would run.
@@ -175,29 +186,17 @@ impl AgentRuntime {
         }
     }
 
-    /// Whether the saved, finished run `record` can still be continued, or why not. A run is
-    /// refused only when its history holds an SDK answer, the router resolves the continuation
-    /// to a profile served by the SDK backend (`route`: the same role, category, model choice
-    /// and project the real send uses), and no session is there to continue: in place, the
-    /// run's record is gone or its end is still under way; under a new ID, always. A record a
-    /// stopped core kept (or an unfinished summary boundary) still continues in place, and every
-    /// other continuation is unaffected. Nothing is pinned, restored or registered to find out.
+    /// Whether the saved, finished run `record` can still be continued from its own SDK session,
+    /// or why not. A run is refused only when its history holds an SDK answer, the router
+    /// resolves the continuation to a profile served by the SDK backend (`route`: the same role,
+    /// category, model choice and project the real send uses), and no session is there to
+    /// continue: in place, the run's record is gone or its end is still under way; under a new
+    /// ID, always. A record a stopped core kept (or an unfinished summary boundary) still
+    /// continues in place, and every other continuation is unaffected. Nothing is pinned,
+    /// restored or registered to find out.
     ///
     /// A project that is not composed yet (`SdkProject::IfResolved`) cannot be asked; the
     /// continuation itself asks it, so such a read judges nothing.
-    pub(super) fn sdk_continuation_block(
-        &self,
-        record: &storage::RunContextRecord,
-        descriptor: &RunRestoreDescriptor,
-        route: &SdkRoute<'_>,
-        continuation: SdkContinuation,
-        project: SdkProject,
-    ) -> Result<(), String> {
-        self.sdk_refusal(record, descriptor, route, continuation, project)
-            .map_err(SdkRefusal::into_reason)
-    }
-
-    /// [`Self::sdk_continuation_block`], keeping what kind of refusal it is.
     fn sdk_refusal(
         &self,
         record: &storage::RunContextRecord,
@@ -393,7 +392,7 @@ impl AgentRuntime {
         }
     }
 
-    /// [`Self::sdk_continuation_block`] as the refusal of a restore.
+    /// [`Self::sdk_refusal`] as the refusal of a restore.
     pub(super) fn refuse_finished_sdk_run(
         &self,
         record: &storage::RunContextRecord,
@@ -402,17 +401,79 @@ impl AgentRuntime {
         continuation: SdkContinuation,
     ) -> Result<(), RuntimeError> {
         self.sdk_refusal(record, descriptor, route, continuation, SdkProject::Compose)
-            .map_err(|refusal| {
-                // Only a wake a lane delivery is running names its refusal: it reaches the lane's
-                // Failed report through the delivery's own scope, never through this error.
-                if let SdkRefusal::SessionGone(reason) = &refusal {
-                    crate::lane_delivery::note_lane_wake_refusal(&record.run_id, reason);
+            .map_err(|refusal| Self::restore_refusal(record, refusal))
+    }
+
+    fn restore_refusal(record: &storage::RunContextRecord, refusal: SdkRefusal) -> RuntimeError {
+        // Only a wake a lane delivery is running names its refusal: it reaches the lane's
+        // Failed report through the delivery's own scope, never through this error.
+        if let SdkRefusal::SessionGone(reason) = &refusal {
+            crate::lane_delivery::note_lane_wake_refusal(&record.run_id, reason);
+        }
+        RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason: RunRestoreFailure::UnsupportedConfig(refusal.into_reason()),
+        }
+    }
+
+    /// What `entry` needs to restore the finished child `record`: nothing when its own SDK
+    /// session is there to continue (or the SDK backend does not serve it), or a host summary,
+    /// which only its parent's own send starts.
+    fn finished_child_basis(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        entry: ChildEntry,
+    ) -> Result<Option<crate::sdk_finished::Basis>, RuntimeError> {
+        use providers::provider::claude_agent_sdk::run_end_pending;
+        let Err(refusal) = self.sdk_refusal(
+            record,
+            descriptor,
+            &SdkRoute::saved(descriptor),
+            SdkContinuation::InPlace,
+            SdkProject::Compose,
+        ) else {
+            return Ok(None);
+        };
+        if entry != ChildEntry::ParentSend
+            || descriptor.parent_run_id.is_none()
+            || !matches!(refusal, SdkRefusal::SessionGone(BLOCKED))
+        {
+            return Err(Self::restore_refusal(record, refusal));
+        }
+        // An end under way reclaims the run's directory, and would remove a mark written now.
+        if run_end_pending(&record.run_id) {
+            return Err(Self::restore_refusal(
+                record,
+                SdkRefusal::SessionGone(RELEASING),
+            ));
+        }
+        Ok(Some(crate::sdk_finished::Basis::Input))
+    }
+
+    /// [`Self::sdk_refusal`] for what a parent's own send could do with its finished child, as far
+    /// as saved state says: the send itself judges the old session's stop.
+    fn parent_send_block(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+    ) -> Result<(), String> {
+        match self.sdk_refusal(
+            record,
+            descriptor,
+            &SdkRoute::saved(descriptor),
+            SdkContinuation::InPlace,
+            SdkProject::IfResolved,
+        ) {
+            Err(SdkRefusal::SessionGone(BLOCKED)) if descriptor.parent_run_id.is_some() => {
+                if providers::provider::claude_agent_sdk::run_end_pending(&record.run_id) {
+                    Err(RELEASING.into())
+                } else {
+                    Ok(())
                 }
-                RuntimeError::RunRestoreFailed {
-                    run_id: record.run_id.clone(),
-                    reason: RunRestoreFailure::UnsupportedConfig(refusal.into_reason()),
-                }
-            })
+            }
+            judged => judged.map_err(SdkRefusal::into_reason),
+        }
     }
 
     /// Operator stops hold until the thread root is resumed; cancellation discards.
@@ -463,6 +524,18 @@ impl AgentRuntime {
         bundle: &storage::thread_index::SnapshotBundle,
         descriptor: &RunRestoreDescriptor,
     ) -> Result<RestoredState, RuntimeError> {
+        self.renew_child(bundle, descriptor, ChildEntry::Other)
+            .map(|(restored, _)| restored)
+    }
+
+    /// [`Self::renewed_child_state`] for `entry`, with the basis of the host summary that the
+    /// continuation needs, if it needs one.
+    pub(super) fn renew_child(
+        &self,
+        bundle: &storage::thread_index::SnapshotBundle,
+        descriptor: &RunRestoreDescriptor,
+        entry: ChildEntry,
+    ) -> Result<(RestoredState, Option<crate::sdk_finished::Basis>), RuntimeError> {
         let record = &bundle.record;
         let run =
             record
@@ -481,19 +554,14 @@ impl AgentRuntime {
                 reason: RunRestoreFailure::ThreadDeleted(deleted),
             }
         })?;
-        self.refuse_finished_sdk_run(
-            record,
-            descriptor,
-            &SdkRoute::saved(descriptor),
-            SdkContinuation::InPlace,
-        )?;
+        let basis = self.finished_child_basis(record, descriptor, entry)?;
         saved_child_history_restorable(record.restorable, descriptor).map_err(|reason| {
             RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
                 reason: RunRestoreFailure::UnsupportedConfig(reason),
             }
         })?;
-        RestoredState::for_conversation_bundle(bundle)
+        Ok((RestoredState::for_conversation_bundle(bundle)?, basis))
     }
 
     /// Whether `parent` could continue its finished `child` with a message now,
@@ -528,13 +596,7 @@ impl AgentRuntime {
             .ok_or_else(|| RunRestoreFailure::MissingContext.to_string())?;
         let descriptor: RunRestoreDescriptor =
             serde_json::from_str(&record.config_json).map_err(|error| error.to_string())?;
-        self.sdk_continuation_block(
-            &record,
-            &descriptor,
-            &SdkRoute::saved(&descriptor),
-            SdkContinuation::InPlace,
-            SdkProject::IfResolved,
-        )?;
+        self.parent_send_block(&record, &descriptor)?;
         saved_child_history_restorable(record.restorable, &descriptor)
     }
 }
@@ -607,13 +669,7 @@ impl AgentRuntime {
         }
         self.reject_nested_orchestrator(record, &descriptor)
             .map_err(|error| error.to_string())?;
-        self.sdk_continuation_block(
-            record,
-            &descriptor,
-            &SdkRoute::saved(&descriptor),
-            SdkContinuation::InPlace,
-            SdkProject::IfResolved,
-        )?;
+        self.parent_send_block(record, &descriptor)?;
         saved_child_history_restorable(record.restorable, &descriptor)?;
         RestoredState::for_conversation_bundle(&bundle)
             .map(|_| ())

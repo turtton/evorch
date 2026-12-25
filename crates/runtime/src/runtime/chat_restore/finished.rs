@@ -1,10 +1,11 @@
-//! The restore of a finished SDK root run that its user continues: what is proved from the saved
-//! record, and what is recorded durably, before the host writes anything for the message.
+//! The restore of a finished SDK run that its user (a root) or its parent (a child) continues:
+//! what is proved from the saved record, and what is recorded durably, before the host writes
+//! anything for the message.
 
 use super::*;
 use crate::sdk_finished::{self as finished, Basis, FinishedPlan};
 use providers::provider::claude_agent_sdk::{
-    AcceptedInput, accept_input, grant_continue, pending_of,
+    AcceptedInput, accept_input, confirm_stopped, grant_continue, pending_of, run_end_pending,
 };
 
 /// The message (and its host ID) of the user whose continuation is accepted.
@@ -14,6 +15,47 @@ pub(super) struct Accepted<'a> {
 }
 
 impl AgentRuntime {
+    /// [`Self::finished_plan`] for a child continued by its parent's message `text`. A child has
+    /// no Continue to confirm a stop with, so an old session whose stop cannot be confirmed now
+    /// refuses the send with why, and nothing is recorded. This look permits nothing: the
+    /// boundary's stage judges the old session again.
+    pub(in crate::runtime) fn finished_child_plan(
+        &self,
+        basis: Basis,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        restored: &RestoredState,
+        message_id: &str,
+        text: &str,
+    ) -> Result<FinishedPlan, RuntimeError> {
+        let run = record.run_id.as_str();
+        let refuse = |reason: String| RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason: RunRestoreFailure::UnsupportedConfig(reason),
+        };
+        if let Err(refusal) = confirm_stopped(run) {
+            tracing::info!(
+                run,
+                cause = refusal.cause().word(),
+                detail = refusal.detail_for_log(),
+                "the old session's stop is not confirmed; the child is not continued"
+            );
+            return Err(refuse(finished::child_stop_unconfirmed(
+                run,
+                &refusal.to_string(),
+            )));
+        }
+        // Looked at again right before the mark: a reclaim under way would remove it.
+        if run_end_pending(run) {
+            return Err(refuse(finished::RELEASING.into()));
+        }
+        let accepted = Accepted {
+            prompt_id: message_id,
+            text,
+        };
+        self.finished_plan(basis, record, descriptor, restored, Some(accepted))
+    }
+
     /// Proves, from the saved record and before any notice or the input is added to it, what the
     /// continuation of the finished run needs, and records (for a message of the user) that the
     /// input was accepted. Judged before the host writes anything for the input: a refusal

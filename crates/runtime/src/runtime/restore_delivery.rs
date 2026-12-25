@@ -1,10 +1,12 @@
 use super::*;
+use crate::quiesce::{ResumeIntent, StopReason};
 use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::{CorruptContextError, RunRestoreFailure, RunStore};
+use child_renewal::{ChildEntry, followup_cancelled};
 
 mod registration;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 mod authorization;
 
@@ -36,6 +38,7 @@ impl AgentRuntime {
     pub(super) fn restore_and_deliver(
         &self,
         sender: RunId,
+        proof: Option<&cancellation::PublicationToken>,
         recipient: RunId,
         message: AgentMessage,
     ) -> Result<MessageDelivery, RuntimeError> {
@@ -43,17 +46,21 @@ impl AgentRuntime {
             sender,
             recipient,
             crate::mailbox::QueuedMessage::explicit(message),
+            proof,
         )
         .map(|delivery| delivery.expect("explicit messages cannot be observed completions"))
     }
 
     /// None means an in-flight automatic notice was acknowledged before commit.
     /// Keep its receipt even while waiting for restore_gate or reading storage.
+    /// `proof` is the fence of the sender's execution when the sender's own `send` tool carries
+    /// the message, and None for every other delivery.
     pub(super) fn restore_queued_and_deliver(
         &self,
         sender: RunId,
         recipient: RunId,
         mut queued: crate::mailbox::QueuedMessage,
+        proof: Option<&cancellation::PublicationToken>,
     ) -> Result<Option<MessageDelivery>, RuntimeError> {
         let _dispatch = self.dispatch_registration_guard()?;
         let fail = |reason| RuntimeError::RunRestoreFailed {
@@ -206,15 +213,38 @@ impl AgentRuntime {
             let role = Role::from_name(&descriptor.role)
                 .map_err(|error| fail(RunRestoreFailure::UnsupportedConfig(error.to_string())))?;
             self.reject_nested_orchestrator(&record, &descriptor)?;
+            // Only the parent's own send, never a notice or a report it forwards, may continue a
+            // child whose SDK session ended with it.
+            let parent_send = !from_child
+                && parent == Some(sender)
+                && matches!(
+                    queued.origin,
+                    crate::mailbox::completion::MessageOrigin::Explicit
+                )
+                && queued.message.sender_run_id == sender.to_string()
+                && proof.is_some_and(|token| self.parent_is_current(sender, token));
+            let entry = if parent_send {
+                ChildEntry::ParentSend
+            } else {
+                ChildEntry::Other
+            };
             // Owner-free current and ownership-only legacy snapshots follow the
             // same disk path. Never rebuild root authority from the recipe.
-            let mut restored = match self.renewed_child_state(&bundle, &descriptor) {
+            let (mut restored, finished_basis) = match self.renew_child(&bundle, &descriptor, entry)
+            {
                 Ok(restored) => restored,
                 Err(_) if from_child => {
                     return self.hold_queued_for_parent(sender, recipient, queued);
                 }
                 Err(error) => return Err(error),
             };
+            // Every refusal that can be judged now is judged before the continuation is marked.
+            if finished_basis.is_some()
+                && let Some(parent) = parent
+            {
+                self.refuse_unfit_finished_child(parent, recipient, store)
+                    .map_err(fail)?;
+            }
             if previous.is_none() {
                 restored.saved_children = self.prepare_saved_children(store, recipient)?;
             }
@@ -226,6 +256,31 @@ impl AgentRuntime {
             );
             if !rejected {
                 self.reserve_restored_shell_handles(recipient, &restored)?;
+            }
+            if let Some(basis) = finished_basis {
+                if rejected {
+                    return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                        crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+                    )));
+                }
+                if restored.snapshot_revision.get().is_none() {
+                    return Err(fail(RunRestoreFailure::SnapshotConsumeFailed(
+                        "snapshot revision is unknown".into(),
+                    )));
+                }
+                // Assigned now: the mark records the text the loop will add to the history.
+                if queued.message.message_id.is_empty() {
+                    queued.message.message_id = self.next_message_id();
+                }
+                let text = crate::agent_loop::format_agent_message(&queued.message);
+                restored.sdk_finished = Some(self.finished_child_plan(
+                    basis,
+                    &bundle.record,
+                    &descriptor,
+                    &restored,
+                    &queued.message.message_id,
+                    &text,
+                )?);
             }
             descriptor.restorable = false;
             descriptor.non_restorable_reason = Some("snapshot_consumed".into());
@@ -306,6 +361,18 @@ impl AgentRuntime {
                     crate::sdk_rejection::CONTINUATION_REFUSED.into(),
                 )));
             }
+            if finished_basis.is_some()
+                && let Some(token) = proof
+            {
+                if !Self::parent_execution_current(sender, token, &intents, &admissions, &runs) {
+                    return Err(RuntimeError::RunTerminated {
+                        run_id: sender.to_string(),
+                    });
+                }
+                if let Some(entry) = runs.get(&recipient) {
+                    Self::finished_and_not_cancelled(entry).map_err(fail)?;
+                }
+            }
             restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
             let execution = Self::prepare_restored_execution(recipient, parent, &intents)?;
@@ -350,10 +417,9 @@ impl AgentRuntime {
                 &execution,
             );
             self.shared.run_ids.observe(recipient);
-            queued.message.message_id = format!(
-                "msg-{}",
-                self.shared.next_message_id.fetch_add(1, Ordering::Relaxed)
-            );
+            if restored.sdk_finished.is_none() {
+                queued.message.message_id = self.next_message_id();
+            }
             restored.trigger = Some(queued.clone());
             let question_notice = queued.question_notice().cloned();
             self.register_restored(
@@ -393,10 +459,7 @@ impl AgentRuntime {
             drop(runs);
             return self.try_live_queued_delivery(sender, recipient, queued);
         }
-        queued.message.message_id = format!(
-            "msg-{}",
-            self.shared.next_message_id.fetch_add(1, Ordering::Relaxed)
-        );
+        queued.message.message_id = self.next_message_id();
         self.hold_queued_message(recipient, queued.clone());
         drop(runs);
         self.schedule_wake(recipient);
@@ -405,6 +468,101 @@ impl AgentRuntime {
             queued.message,
             DeliveryDisposition::Held,
         )))
+    }
+}
+
+impl AgentRuntime {
+    fn next_message_id(&self) -> String {
+        format!(
+            "msg-{}",
+            self.shared.next_message_id.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn parent_is_current(&self, parent: RunId, token: &cancellation::PublicationToken) -> bool {
+        let intents = self
+            .shared
+            .spawn_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admissions = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runs = lock_runs(&self.shared.runs);
+        Self::parent_execution_current(parent, token, &intents, &admissions, &runs)
+    }
+
+    /// What refuses a finished SDK child that its parent's send would continue with a host
+    /// summary: the operator's stop, a cancellation (registered, tombstoned or saved, however the
+    /// run ended), a paused recovery component, or an end that is not published yet.
+    fn refuse_unfit_finished_child(
+        &self,
+        parent: RunId,
+        child: RunId,
+        store: &RunStore,
+    ) -> Result<(), RunRestoreFailure> {
+        if self.operator_stopped(child) {
+            return Err(RunRestoreFailure::StoppedByOperator);
+        }
+        if let Some(entry) = lock_runs(&self.shared.runs).get(&child) {
+            Self::finished_and_not_cancelled(entry)?;
+        }
+        {
+            let intents = self
+                .shared
+                .spawn_intents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if [parent, child]
+                .iter()
+                .any(|run| intents.get(run).is_some_and(|intent| intent.cancelled))
+            {
+                return Err(RunRestoreFailure::Cancelled);
+            }
+            if intents
+                .get(&child)
+                .is_some_and(|intent| intent.paused_recovery.is_some())
+            {
+                return Err(RunRestoreFailure::UnsupportedConfig(
+                    "run belongs to a paused recovery component".into(),
+                ));
+            }
+        }
+        let unreadable = |error: String| {
+            RunRestoreFailure::UnsupportedConfig(format!(
+                "the saved record of a cancellation cannot be read: {error}"
+            ))
+        };
+        let saved = store
+            .with_database(|db| db.resume_intent(&child.to_string()))
+            .map_err(|error| unreadable(error.to_string()))?
+            .map(ResumeIntent::decode)
+            .transpose()
+            .map_err(unreadable)?;
+        if saved.is_some_and(|intent| intent.stop_reason == Some(StopReason::Cancelled)) {
+            return Err(RunRestoreFailure::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// The registered end of a finished child that may be continued: published (a closed mailbox
+    /// alone comes before the end is saved and released) and not cancelled, even under a later
+    /// Stop.
+    fn finished_and_not_cancelled(entry: &RunEntry) -> Result<(), RunRestoreFailure> {
+        if followup_cancelled(entry) {
+            return Err(RunRestoreFailure::Cancelled);
+        }
+        if !matches!(
+            *entry.phase_rx.borrow(),
+            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+        ) {
+            return Err(RunRestoreFailure::UnsupportedConfig(
+                crate::sdk_finished::RELEASING.into(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -9,6 +9,8 @@
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_summary/false_checkpoint.rs"]
 mod false_checkpoint;
+#[path = "claude_agent_sdk_summary/finished_child.rs"]
+mod finished_child;
 #[path = "claude_agent_sdk_summary/finished_continuation.rs"]
 mod finished_continuation;
 #[cfg(feature = "recovery-test-support")]
