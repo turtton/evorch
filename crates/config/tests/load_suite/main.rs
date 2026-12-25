@@ -13,6 +13,7 @@ mod load_candidate_text;
 mod load_file_overrides;
 mod load_layers;
 mod mcp_config;
+mod merge_required_checks;
 mod migration_marker_visibility;
 mod model_presets;
 mod preset_resolver;

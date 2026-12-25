@@ -17,6 +17,9 @@ use storage::{Database, StorageConfig, StorageError, StorageHandle};
 use crate::AgentRuntime;
 use crate::producer::{ProducerGate, ProducerPermit};
 
+#[cfg(target_os = "macos")]
+pub mod darwin;
+
 /// Whether the process that owns a job is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginLiveness {

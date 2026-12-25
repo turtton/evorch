@@ -1070,8 +1070,8 @@ impl Features {
         self.features.iter_mut().find_map(|f| f.as_browser_mut())
     }
 
-    /// A person asked for a page in the system's default app. The words of why not when it
-    /// cannot be taken up now.
+    /// A person asked for a page or an image in the system's default app. The words of why not
+    /// when it cannot be taken up now.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn request_external(
         &mut self,
@@ -1081,10 +1081,13 @@ impl Features {
         capabilities: &[Capability],
     ) -> Result<(), String> {
         if !self.is_shown(FeatureId::Browser, connected, capabilities) {
-            return Err("This core does not offer previews, so the page cannot be opened in the default app.".to_owned());
+            return Err(
+                "This core does not offer previews, so it cannot be opened in the default app."
+                    .to_owned(),
+            );
         }
         self.browser_mut()
-            .ok_or_else(|| "The page cannot be opened in the default app here.".to_owned())?
+            .ok_or_else(|| "It cannot be opened in the default app here.".to_owned())?
             .request_external(open, window)
     }
 

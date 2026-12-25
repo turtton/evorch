@@ -1,4 +1,4 @@
-{"root":108,"nodes":[
+{"root":109,"nodes":[
   {},
   {"any":0},
   {"keys":{"max_tokens":0,"temperature":0}},
@@ -98,14 +98,15 @@
   {"keys":{"context_window_tokens":0,"max_injection_bytes":0,"response_headroom_tokens":0}},
   {"strings":["user","off","auto","yolo"]},
   {"keys":{"homebrew":20}},
-  {"keys":{"auto_review_prompt":0,"cpu_limit":0,"escalate_to_user_on_deny":20,"escalation_approval":97,"macos":98,"web_tools_enabled":20}},
+  {"any":54},
+  {"keys":{"auto_review_prompt":0,"cpu_limit":0,"escalate_to_user_on_deny":20,"escalation_approval":97,"macos":98,"merge_required_checks":99,"web_tools_enabled":20}},
   {"keys":{"auto_on_boundaries":20,"collect_diagnostics":20,"collect_lessons":20,"daily_limit":0,"draft_dir":0,"duplicate_cooldown_secs":0,"enabled":20,"evidence_max_bytes":0,"max_candidates":0}},
   {"keys":{"enabled":20,"max_bytes":0}},
   {"keys":{"archived_delete_after_days":0,"archived_temp_file_delete_after_days":0,"auto_archive_after_days":0,"closed_lane_archive_after_days":0,"tool_body_delete_after_days":0}},
-  {"keys":{"thread_index":101,"thread_retention":102}},
+  {"keys":{"thread_index":102,"thread_retention":103}},
   {"keys":{"coordinate_actions":20,"enabled":20,"executable":0,"max_pages":0,"max_tabs":0}},
   {"keys":{"default_timeout_ms":0,"enabled":20,"max_timeout_ms":0,"max_tool_calls":0,"memory_limit_mib":0,"scopes":54}},
-  {"keys":{"browser":104,"run_js":105}},
+  {"keys":{"browser":105,"run_js":106}},
   {"keys":{"allowed_hosts":54,"allowed_origins":54,"enabled":20,"port":0}},
-  {"keys":{"agents":18,"budget":19,"comment_checker":21,"compaction":28,"core":30,"diagnostics":32,"discord":45,"eval":47,"federation":53,"include":54,"issue_submission":56,"metrics":57,"model_presets":59,"model_tool_descriptions":61,"orchestration":62,"panel":63,"permissions":64,"providers":84,"pull_requests":85,"role_profile":0,"role_profiles":95,"routing":93,"rules":96,"sandbox":99,"self_improvement":100,"storage":103,"tools":106,"version":0,"web":107}}
+  {"keys":{"agents":18,"budget":19,"comment_checker":21,"compaction":28,"core":30,"diagnostics":32,"discord":45,"eval":47,"federation":53,"include":54,"issue_submission":56,"metrics":57,"model_presets":59,"model_tool_descriptions":61,"orchestration":62,"panel":63,"permissions":64,"providers":84,"pull_requests":85,"role_profile":0,"role_profiles":95,"routing":93,"rules":96,"sandbox":100,"self_improvement":101,"storage":104,"tools":107,"version":0,"web":108}}
 ]}

@@ -11,6 +11,7 @@ Amendments:
 - 2026-10-23: the separate browser window was removed. The agent browser moved from a window into a per-conversation dock tab.
 - 2026-12-01: the desktop preview is drawn by a renderer helper owned by the GUI. When CEF is unavailable, the preview shows the source instead of handing the page to an external app.
 - 2026-12-12: a conversation card shows a larger still image, which becomes live in place when pressed (one live window at a time). A card can also be expanded to a modal, and an explicit "open in default app" action was added. The second change moves the trust boundary for explicit user actions, and the user approved it.
+- 2026-12-24: "Open in default app" also accepts verified PNG, JPEG, GIF and WebP images, from the image card menu and the View pane. The user approved it.
 
 ## Context
 
@@ -84,6 +85,14 @@ Candidates were compared with a prototype on the same fixtures. The main results
   the request. Later results are not tracked. Temporary files are not deleted automatically, because the opened app may read them later.
 - This explicit action changes the trust boundary: the page then runs outside evorch's containment, with scripts that can reach the network. The user approved this change. The browser pane and the live cards keep their containment.
 - Known limits: some sandboxed browsers cannot read the temporary location, and real display in a browser was not checked.
+
+### Amendment 2026-12-24: images in the default app
+
+- Scope: the explicit "Open in default app" action also accepts image artifacts of type `image/png`, `image/jpeg`, `image/gif` and `image/webp`. It is offered on the caret menu of an image card (and on the context menu of its row) of the conversation shown in the window, and on the info row of a shown image in the View pane. It is desktop only: the Web build offers no entry. It runs only when the user chooses it, with no confirmation prompt and no automatic fallback. An image that the View pane or the Artifacts pane failed to decode is never handed to the default app on its own.
+- Verification: the bytes are read by reference through the same client data plane the View pane uses, at the same 8 MiB limit, and are handed to the system only if all of these agree: the SHA-256 of the received bytes equals the blob's digest (checked by the connection actor), and that digest equals the SHA-256 digest of the artifact reference (checked by the client); the number of received bytes equals the blob's declared length (`BlobStart.total_bytes`; an artifact reference carries no length); the blob's media type equals the type the card declared; and the first bytes of the content are the signature of that type (PNG, JPEG SOI, GIF87a/GIF89a, RIFF…WEBP). Anything else is refused with one note in the status line, and nothing is handed over. The signature check does not decode the image.
+- File and hand-off: the same rules as for HTML. The file is created exclusively with owner-only permissions, opened again read-only and checked to be the same regular file, and given to the desktop portal's open-file method. Its extension (`.png`, `.jpg`, `.gif`, `.webp`) comes from the verified type, never from the declared type or the title. Completion is the portal's acceptance of the request. Later results are not tracked, and temporary files are not deleted automatically.
+- Trust boundary: the image is then decoded by an external program, outside the limits evorch applies when it decodes an image itself. evorch checks identity and type only, not that the image is well formed. The 2026-12-12 decision for HTML is unchanged, and the View and Artifacts panes keep decoding within their limits. The user approved this change (approval record: question-2f9491eaa925f43abe0a04a37653fc53-0).
+- Known limits: a damaged or very large image is the external program's to handle; some sandboxed viewers cannot read the temporary location; and real display in a desktop viewer was not checked.
 
 ### Distribution
 

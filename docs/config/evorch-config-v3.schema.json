@@ -2923,6 +2923,16 @@
             "homebrew": true
           }
         },
+        "merge_required_checks": {
+          "description": "Required status checks per repository, for the `auto` review of a `gh pr merge`. Each key is\na repository exactly as the merge command's `--repo` names it (`owner/name`); each value\nlists check names. For such a merge the reviewer is shown, for each listed name, the state\nthe run's own `gh pr checks` reported (or `missing`). Names read from `gh` output are never\nshown. Only the built-in defaults and the user layers set it; the project configuration,\nthe environment and the command line are discarded. Default: none (counts only). A name is\n1 to 100 characters of ASCII letters, digits, space and `_ . / : ( ) [ ] + @ , = # -`, not\nstarting or ending with a space; at most 64 names per repository and 64 repositories.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
         "web_tools_enabled": {
           "description": "Enables Web tools exposed by a role; each call still follows its tool policy.",
           "type": "boolean",

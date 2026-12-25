@@ -30,6 +30,13 @@ pub(crate) fn save_sandbox_in_scope(
     {
         section.insert("auto_review_prompt", prompt.clone());
     }
+    // So is the per-repository list of required checks.
+    if let Some(checks) = doc
+        .get("sandbox")
+        .and_then(|item| item.get("merge_required_checks"))
+    {
+        section.insert("merge_required_checks", checks.clone());
+    }
     // The macOS settings are edited by hand as well.
     if let Some(macos) = doc.get("sandbox").and_then(|item| item.get("macos")) {
         section.insert("macos", macos.clone());
