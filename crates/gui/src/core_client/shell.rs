@@ -104,8 +104,9 @@ pub enum Effect {
     /// "Open in View" chosen for a page or an image of a conversation's card: a page opens as
     /// a preview and an image as a tab of the View pane (desktop only).
     OpenInView(super::transcript::artifacts::OpenArtifact),
-    /// "Open in default app" chosen for a page of a conversation's card: the verified page is
-    /// handed to the system's program for HTML (desktop only; no effect in the browser build).
+    /// "Open in default app" chosen for a page or an image of a conversation's card: the
+    /// verified page or image is handed to the system's program for it (desktop only; no effect
+    /// in the browser build).
     OpenInDefaultApp(super::transcript::artifacts::OpenArtifact),
     /// A signal of the live page of the conversation: a still picture pressed, or what the
     /// live card declared in this frame (taken by the shell right after the conversation is

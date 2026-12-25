@@ -1,16 +1,16 @@
 //! The card a conversation shows where its owner presented artifacts: the presentation's
 //! title and caption, and for each artifact its title, caption and type. A page or an image of
 //! the conversation shown in the window has a split button: "Open in View", and a ▾ with the
-//! other way (the system's default app for a page, the Artifacts pane for an image); an image
-//! has a preview of itself too (pressing it opens it in View). Where there is no View (another
-//! conversation's card, the browser build) an image keeps its Open button and a page has none:
-//! it is opened from the menu of its row (right click) and from its enlarged view, in the
-//! system's default app.
+//! other ways (the system's default app for a page; the Artifacts pane and the system's default
+//! app for an image); an image has a preview of itself too (pressing it opens it in View). Where
+//! there is no View (another conversation's card, the browser build) an image keeps its Open
+//! button and a page has none: it is opened from the menu of its row (right click) and from its
+//! enlarged view, in the system's default app. An image has no default app there.
 //! Nothing is read to draw it, and nothing but a reference leaves it: a card in view only says
 //! that its image is wanted (the artifacts feature reads and verifies it), Open in View and Open
 //! ask the shell, which hands the artifact to the View pane or to the artifacts feature, and
-//! "Open in default app" asks the shell to hand the verified page to the system (the browser
-//! feature reads and verifies it).
+//! "Open in default app" asks the shell to hand the verified page or image to the system (the
+//! browser feature reads and verifies it).
 use std::hash::{Hash, Hasher};
 
 use egui::{
@@ -69,7 +69,8 @@ pub struct OpenArtifact {
 }
 
 impl OpenArtifact {
-    /// A page goes to the default app; every other artifact to the artifacts feature.
+    /// Whether this is a page (read by the page reader). Every other artifact that reaches the
+    /// default app is an image, read by reference through the data plane.
     pub fn is_page(&self) -> bool {
         self.media_type == HTML
     }
@@ -194,22 +195,25 @@ pub(super) fn card(
                                     || !env.cache.card_snapshots.is_unavailable(&request.reference))
                         });
                         let is_html = item.media_type == HTML;
-                        // A page goes to the default app only from the conversation it was
-                        // committed to, in the project that conversation belongs to.
-                        let default_app = request.as_ref().filter(|_| {
-                            cfg!(not(target_arch = "wasm32"))
-                                && is_html
-                                && message.thread == *shown_in
-                        });
+                        let is_image = MediaType::from_mime(&item.media_type).is_some();
                         // A page or an image of this conversation opens in the View pane,
                         // which only the conversation shown in the pane's window has: no
                         // other card, no browser tab.
                         let view = request.as_ref().filter(|_| {
                             cfg!(not(target_arch = "wasm32"))
-                                && (is_html || MediaType::from_mime(&item.media_type).is_some())
+                                && (is_html || is_image)
                                 && message.thread == *shown_in
                                 && inline.is_some()
                                 && !crate::core_client::web_shell::is_web(ui.ctx())
+                        });
+                        // A page or an image goes to the default app only from the conversation
+                        // it was committed to, in the project that conversation belongs to; an
+                        // image only where it can also be opened in View (the desktop window of
+                        // that conversation).
+                        let default_app = request.as_ref().filter(|_| {
+                            cfg!(not(target_arch = "wasm32"))
+                                && message.thread == *shown_in
+                                && (is_html || (is_image && view.is_some()))
                         });
                         let alternate = view.map(|_| {
                             if is_html {
@@ -303,6 +307,9 @@ pub(super) fn card(
                                     }
                                     _ => Effect::OpenArtifact(request.clone()),
                                 });
+                            }
+                            if pressed.default_app {
+                                env.effects.push(Effect::OpenInDefaultApp(request.clone()));
                             }
                         }
                         if pressed.open {
@@ -753,7 +760,7 @@ const ARTIFACTS_LABEL: &str = "Open in Artifacts";
 enum Alternate {
     /// A page: the system's program for HTML.
     DefaultApp,
-    /// An image: the Artifacts pane.
+    /// An image: the Artifacts pane, and the system's program for it after that.
     Artifacts,
 }
 
@@ -765,6 +772,8 @@ struct RowPressed {
     view: bool,
     /// The other entry of the split button's menu.
     alternate: bool,
+    /// An image's "Open in default app", the last entry of the split button's menu.
+    default_app: bool,
     /// "Stop live page", on the card that is the live page.
     stop: bool,
     expand: bool,
@@ -810,7 +819,9 @@ fn row(
             // has no button here: it is opened from the menu of the row and from the enlarged
             // view, in the system's default app.
             if let Some(alternate) = view {
-                (pressed.view, pressed.alternate) = open_split(ui, &item.title, alternate);
+                let split = open_split(ui, &item.title, alternate);
+                (pressed.view, pressed.alternate, pressed.default_app) =
+                    (split.view, split.other, split.default_app);
             } else if item.media_type != HTML {
                 let button = ui.add_enabled(
                     can_open,
@@ -854,11 +865,22 @@ fn split_parts(ui: &mut Ui) -> (egui::Response, egui::Response) {
     (main, caret)
 }
 
+/// What was pressed in a split button.
+#[derive(Default)]
+struct SplitPressed {
+    view: bool,
+    /// The other entry of the menu (the system's program for a page, the Artifacts pane for an
+    /// image).
+    other: bool,
+    /// An image's entry for the system's program, after the Artifacts pane's.
+    default_app: bool,
+}
+
 /// The split button: "Open in View" and, joined to it by a thin line, a ▾ that opens the menu
-/// of the other way (the system's program for a page, the Artifacts pane for an image).
-/// Returns what was pressed: View, the other entry.
-fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
-    let (mut view, mut other) = (false, false);
+/// of the other ways (the system's program for a page; the Artifacts pane and the system's
+/// program for an image). Returns what was pressed.
+fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> SplitPressed {
+    let mut pressed = SplitPressed::default();
     // A plain `horizontal` asks the row for all the width left in it, so it never moves to the
     // next line and its end can run past the card's edge. So the width the two parts need is
     // measured in an invisible pass and that is the width asked of the row: when it does not
@@ -883,7 +905,7 @@ fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
         |ui| {
             let (main, caret) = split_parts(ui);
             accessible(&main, &format!("Open {title} in View"));
-            view = main.clicked();
+            pressed.view = main.clicked();
             let caret = labeled(caret, &format!("More ways to open {title}"));
             egui::Popup::menu(&caret).show(|ui| {
                 let button = ui.button(icons::with_icon(
@@ -892,7 +914,7 @@ fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
                 ));
                 accessible(&button, VIEW_LABEL);
                 if button.clicked() {
-                    view = true;
+                    pressed.view = true;
                     ui.close();
                 }
                 let (icon, label, name) = match alternate {
@@ -908,13 +930,24 @@ fn open_split(ui: &mut Ui, title: &str, alternate: Alternate) -> (bool, bool) {
                 let button = ui.button(icons::with_icon(icon, label));
                 accessible(&button, &name);
                 if button.clicked() {
-                    other = true;
+                    pressed.other = true;
                     ui.close();
+                }
+                if alternate == Alternate::Artifacts {
+                    let button = ui.button(icons::with_icon(
+                        icons::ARROW_SQUARE_OUT,
+                        enlarged::OPEN_LABEL,
+                    ));
+                    accessible(&button, &format!("Open {title} in default app"));
+                    if button.clicked() {
+                        pressed.default_app = true;
+                        ui.close();
+                    }
                 }
             });
         },
     );
-    (view, other)
+    pressed
 }
 
 #[cfg(test)]

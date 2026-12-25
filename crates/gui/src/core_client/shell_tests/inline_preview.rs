@@ -79,8 +79,8 @@ fn a_pressed_card_runs_the_page_in_place_and_stop_gives_the_picture_back() {
     assert!(live_stage(&screen).is_none());
 }
 
-/// The system's side of "Open in default app": the pages the worker hands over, one text each.
-fn system_of(screen: &Screen, dir: &std::path::Path) -> std::sync::mpsc::Receiver<String> {
+/// The system's side of "Open in default app": the files the worker hands over, the bytes of each.
+fn system_of(screen: &Screen, dir: &std::path::Path) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let mut shared = screen.shared.lock().unwrap();
     shared
         .features
@@ -119,7 +119,10 @@ fn the_default_app_gets_the_page_while_the_live_page_runs_on() {
 
     open_in_default_app(&mut screen, "Login report");
     screen.run_preview(&mut renderer);
-    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
+    assert_eq!(
+        system.recv().unwrap(),
+        super::english_panes::PAGE.as_bytes()
+    );
     assert_eq!(live_stage(&screen).as_deref(), Some("live"));
     assert!(screen.harness.query_by_label("Capture").is_none());
     assert!(system.try_recv().is_err(), "once");
@@ -147,7 +150,10 @@ fn without_a_renderer_the_frame_offers_the_default_app_and_a_press_does_nothing(
         .get_by_label("Open Login report in default app")
         .click();
     screen.run_preview(&mut renderer);
-    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
+    assert_eq!(
+        system.recv().unwrap(),
+        super::english_panes::PAGE.as_bytes()
+    );
     assert!(live_stage(&screen).is_none());
     assert!(screen.harness.query_by_label("Capture").is_none());
 }
@@ -324,7 +330,10 @@ fn a_card_of_the_agents_tab_stays_a_picture_and_its_menu_opens_the_default_app()
     screen.harness.run_steps(4);
     open_in_default_app(&mut screen, "Subagent report");
     screen.run_preview(&mut renderer);
-    assert_eq!(system.recv().unwrap(), super::english_panes::PAGE);
+    assert_eq!(
+        system.recv().unwrap(),
+        super::english_panes::PAGE.as_bytes()
+    );
     assert_eq!(
         live_stage(&screen).as_deref(),
         Some("live"),

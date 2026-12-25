@@ -602,6 +602,79 @@ fn a_disconnect_loses_the_images() {
     screen.run_steps(3);
     assert!(matches!(screen.state().stage(0), Stage::Lost(why) if why == LOST_CONNECTION));
     screen.get_by_label("Open again");
+    assert!(screen.query_by_label(DEFAULT_APP).is_none());
+}
+
+const DEFAULT_APP: &str = "Open shot-1.png in default app";
+
+// Given: an image on screen
+// When: its "Open in default app" is pressed
+// Then: the request for that artifact is accepted (the dock's next pass reads it)
+#[test]
+fn a_shown_image_offers_the_default_app_and_a_press_asks_for_it() {
+    let mut screen = screen();
+    show(&mut screen, 1, 24, 24);
+    screen.get_by_label_contains("image/png");
+    assert!(screen.state().feature.external.waiting().is_none());
+    screen.get_by_label(DEFAULT_APP).click();
+    screen.run_steps(2);
+    assert_eq!(
+        screen.state().feature.external.waiting(),
+        Some(&image(1)),
+        "the artifact of the tab is asked for"
+    );
+}
+
+// Given: an image while it is read or decoded, and in the stages that end it
+// Then: no "Open in default app" is offered: only a shown image, which was verified and
+//       decoded, can be handed over from its row
+#[test]
+fn only_a_shown_image_offers_the_default_app() {
+    let mut screen = screen();
+    screen.state_mut().feature.open_image(image(1));
+    frames(&mut screen);
+    assert!(matches!(screen.state().stage(0), Stage::Receiving { .. }));
+    assert!(screen.query_by_label(DEFAULT_APP).is_none(), "receiving");
+
+    let mut screen = self::screen();
+    receive(&mut screen, 1, png(24, 24));
+    assert!(matches!(screen.state().stage(0), Stage::Decoding { .. }));
+    assert!(screen.query_by_label(DEFAULT_APP).is_none(), "decoding");
+    finish_decode(&mut screen);
+    screen.get_by_label(DEFAULT_APP);
+
+    let lost = failed_with(DataNotice::Cancelled);
+    assert!(matches!(lost.state().stage(0), Stage::Lost(_)));
+    assert!(lost.query_by_label(DEFAULT_APP).is_none(), "lost");
+    let failed = failed_with(DataNotice::Failed(FeatureError::new(
+        "data source or control epoch mismatch",
+    )));
+    assert!(matches!(failed.state().stage(0), Stage::Failed(_)));
+    assert!(failed.query_by_label(DEFAULT_APP).is_none(), "failed");
+}
+
+// Given: an image on screen and another request that is still before its hand-over
+// When: the button is pressed
+// Then: it is declined with the words for a busy place, said once in the status line's inbox
+#[test]
+fn a_press_that_is_declined_is_said_once() {
+    let mut screen = screen();
+    show(&mut screen, 1, 24, 24);
+    let window = screen.ctx.clone();
+    screen
+        .state_mut()
+        .feature
+        .request_external(image(2), &window)
+        .unwrap();
+    screen.get_by_label(DEFAULT_APP).click();
+    screen.run_steps(2);
+    let note = screen.state_mut().feature.take_external_notice();
+    assert!(
+        matches!(&note, Some((words, false)) if words.contains("still being prepared")),
+        "{note:?}"
+    );
+    assert_eq!(screen.state().feature.external.waiting(), Some(&image(2)));
+    assert!(screen.state_mut().feature.take_external_notice().is_none());
 }
 
 /// An image whose request failed with `error`, shown after three passes.
