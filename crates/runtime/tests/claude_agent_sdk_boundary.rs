@@ -1511,6 +1511,41 @@ async fn host_role_chain_transition_after_a_429_on_the_first_batch_of_a_new_sess
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_to_another_profile_continues_on_a_host_summary() {
+    boundary_member_summary::product_member_summary_after_429_on_another_profile(
+        boundary_member_summary::FirstRequest,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_after_a_429_on_the_results_step_to_another_profile_continues_on_a_host_summary()
+ {
+    boundary_member_summary::product_member_summary_after_429_on_another_profile(
+        boundary_member_summary::ResultsStep,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_is_refused_when_the_next_request_is_routed_to_another_member() {
+    boundary_member_summary::product_member_summary_refused_when_the_next_request_is_routed_to_another_member()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_role_chain_transition_to_another_profile_without_a_429_is_refused() {
+    boundary_member_summary::product_member_switch_to_another_profile_without_a_429_is_refused()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_model_selection_of_another_profile_is_refused_on_resume() {
+    boundary_member_summary::product_model_selection_of_another_profile_is_refused_on_resume()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn host_member_summary_follows_a_refused_image_input() {
     boundary_host::product_member_summary_follows_a_refused_input_whatever_the_copy_holds_of_it(
         boundary_host::RefusedInput::Image,
@@ -1548,4 +1583,20 @@ async fn a_lead_answering_a_discord_candidate_with_send_is_recorded_and_the_next
 async fn a_discord_intake_takes_a_recorded_outcome_as_one_tail_append_and_the_next_turn_reuses_it()
 {
     boundary_candidate::intake_takes_a_recorded_outcome().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_moves_to_another_profile_and_account() {
+    boundary_host::product_member_summary_moves_to_another_profile_and_account(
+        boundary_host::RefusedAt::NewInput,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_member_summary_moves_to_another_profile_and_account_on_the_results_step() {
+    boundary_host::product_member_summary_moves_to_another_profile_and_account(
+        boundary_host::RefusedAt::ResultsStep,
+    )
+    .await;
 }

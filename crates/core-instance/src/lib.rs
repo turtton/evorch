@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 mod cold_boot_proof;
 mod handoff_proof;
 pub mod log_file;
+pub mod platform;
 pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
@@ -362,10 +363,7 @@ impl LaunchGuard {
         }
         // Linux reports locks of this OFD, not just locks of some reused PID.
         #[cfg(target_os = "linux")]
-        if !fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))?
-            .lines()
-            .any(|l| l.starts_with("lock:") && l.contains(" FLOCK ") && l.contains(" WRITE "))
-        {
+        if !platform::linux::holds_flock_write(fd)? {
             return Err(unsafe_path());
         }
         // Without fdinfo, lock through this description again: a description that

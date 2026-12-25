@@ -99,7 +99,7 @@ pub enum ShutdownSignal {
 pub struct ShutdownInbox(File);
 impl BlockedShutdownSignals {
     pub fn at_entry() -> io::Result<Self> {
-        if fs::read_dir("/proc/self/task")?.count() != 1 {
+        if crate::platform::linux::thread_count()? != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "block shutdown signals before creating threads",
@@ -255,14 +255,14 @@ impl HandoffEntry {
     /// transferred from the OS (not owned by another Rust object). On error the
     /// caller must terminate, never try ordinary acquire.
     pub unsafe fn inspect(lifetime: i32, ticket: i32) -> io::Result<Self> {
-        if fs::read_dir("/proc/self/task")?.count() != 1
+        if crate::platform::linux::thread_count()? != 1
             || lifetime < 3
             || ticket < 3
             || lifetime == ticket
         {
             return Err(unsafe_path());
         }
-        let fds = fd_snapshot()?;
+        let fds = crate::platform::linux::descriptors()?;
         if !fds.iter().any(|(fd, _)| *fd == lifetime)
             || !fds.iter().any(|(fd, _)| *fd == ticket)
             || fds
@@ -356,13 +356,11 @@ impl Instance {
         }
         regular(&lifetime, &config.lifetime_path())?;
         if !rustix::fs::fcntl_getfl(&lifetime)?.contains(rustix::fs::OFlags::RDWR)
-            || !fs::read_to_string(format!("/proc/self/fdinfo/{}", lifetime.as_raw_fd()))?
-                .lines()
-                .any(|l| l.starts_with("lock:") && l.contains(" FLOCK ") && l.contains(" WRITE "))
+            || !crate::platform::linux::holds_flock_write(lifetime.as_raw_fd())?
         {
             return Err(unsafe_path());
         }
-        if fs::read_dir("/proc/self/task")?.count() != 1 {
+        if crate::platform::linux::thread_count()? != 1 {
             return Err(unsafe_path());
         }
         let socket = config.socket(ipc_parent)?;
@@ -466,7 +464,7 @@ impl Instance {
         ]);
         let argv_ptrs = pointers(&argv);
         let env_ptrs = pointers(&env);
-        let mut flags = fd_snapshot()?;
+        let mut flags = crate::platform::linux::descriptors()?;
         flags.retain(|(fd, flags)| {
             flags & libc::FD_CLOEXEC == 0 || *fd <= 2 || *fd == lifetime || *fd == ticket_fd
         });
@@ -591,7 +589,7 @@ pub fn elf_identity(path: &Path) -> io::Result<String> {
 /// applied only under the final spawn/FD fence.
 pub fn preflight_exec() -> io::Result<()> {
     let check = || {
-        fd_snapshot()?;
+        crate::platform::linux::descriptors()?;
         let file = seal_bytes(&[])?;
         // Never clear CLOEXEC during preflight: concurrent cold/tool spawns
         // must not inherit even this temporary capability-check descriptor.
@@ -643,26 +641,6 @@ fn cvt(value: i32) -> io::Result<i32> {
 }
 fn set_flags(fd: i32, flags: i32) -> io::Result<()> {
     cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) }).map(|_| ())
-}
-fn fd_snapshot() -> io::Result<Vec<(i32, i32)>> {
-    let names: Vec<_> = fs::read_dir("/proc/self/fd")?
-        .map(|e| {
-            e?.file_name()
-                .to_str()
-                .and_then(|s| s.parse::<i32>().ok())
-                .ok_or_else(unsafe_path)
-        })
-        .collect::<io::Result<_>>()?;
-    let mut out = Vec::new();
-    for fd in names {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags >= 0 {
-            out.push((fd, flags));
-        } else if io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(out)
 }
 fn cloexec_all(flags: &[(i32, i32)], fallback: bool) -> io::Result<()> {
     if !fallback {

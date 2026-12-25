@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -39,9 +39,94 @@ pub struct SandboxConfig {
     /// location an agent can write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_review_prompt: Option<String>,
+    /// Required status checks per repository, for the `auto` review of a `gh pr merge`. Each key is
+    /// a repository exactly as the merge command's `--repo` names it (`owner/name`); each value
+    /// lists check names. For such a merge the reviewer is shown, for each listed name, the state
+    /// the run's own `gh pr checks` reported (or `missing`). Names read from `gh` output are never
+    /// shown. Only the built-in defaults and the user layers set it; the project configuration,
+    /// the environment and the command line are discarded. Default: none (counts only). A name is
+    /// 1 to 100 characters of ASCII letters, digits, space and `_ . / : ( ) [ ] + @ , = # -`, not
+    /// starting or ending with a space; at most 64 names per repository and 64 repositories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_required_checks: BTreeMap<String, Vec<String>>,
     /// Settings of the macOS tool sandbox (Seatbelt); other platforms ignore them.
     #[serde(default)]
     pub macos: SandboxMacosConfig,
+}
+
+const MAX_REQUIRED_CHECK_REPOS: usize = 64;
+const MAX_REQUIRED_CHECKS_PER_REPO: usize = 64;
+const MAX_REQUIRED_CHECK_NAME_CHARS: usize = 100;
+const MAX_REQUIRED_CHECK_REPO_BYTES: usize = 256;
+
+fn invalid_required_checks(path: String, message: &str) -> crate::ConfigError {
+    crate::ConfigError::InvalidField {
+        path,
+        message: message.to_owned(),
+    }
+}
+
+/// Whether `repo` is a repository selector the merge gate can match: up to 256 bytes of ASCII
+/// letters, digits and `. _ -`, starting with a letter or digit, with one or two `/`.
+fn required_checks_repo_is_valid(repo: &str) -> bool {
+    repo.len() <= MAX_REQUIRED_CHECK_REPO_BYTES
+        && repo.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        && (1..=2).contains(&repo.bytes().filter(|b| *b == b'/').count())
+}
+
+fn required_check_name_is_valid(name: &str) -> bool {
+    (1..=MAX_REQUIRED_CHECK_NAME_CHARS).contains(&name.chars().count())
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " _./:()[]+@,=#-".contains(c))
+}
+
+impl SandboxConfig {
+    /// Checks `merge_required_checks`. The messages name the offending entry by position and never
+    /// echo a value.
+    ///
+    /// # Errors
+    /// A repository key or a check name outside the documented form, or more entries than allowed.
+    pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        let path = "sandbox.merge_required_checks";
+        if self.merge_required_checks.len() > MAX_REQUIRED_CHECK_REPOS {
+            return Err(invalid_required_checks(
+                path.to_owned(),
+                "has more than 64 repositories",
+            ));
+        }
+        for (index, (repo, names)) in self.merge_required_checks.iter().enumerate() {
+            let entry = format!("{path}.<repository #{index}>");
+            if !required_checks_repo_is_valid(repo) {
+                return Err(invalid_required_checks(
+                    entry,
+                    "the repository must be `owner/name` (ASCII letters, digits, `.`, `_`, `-`)",
+                ));
+            }
+            if names.len() > MAX_REQUIRED_CHECKS_PER_REPO {
+                return Err(invalid_required_checks(
+                    entry,
+                    "lists more than 64 check names",
+                ));
+            }
+            if let Some(position) = names
+                .iter()
+                .position(|name| !required_check_name_is_valid(name))
+            {
+                return Err(invalid_required_checks(
+                    format!("{entry}[{position}]"),
+                    "a check name must be 1 to 100 characters of ASCII letters, digits, space \
+                     and `_ . / : ( ) [ ] + @ , = # -`, without a leading or trailing space",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Settings of the macOS tool sandbox (Seatbelt, ADR 0052).
@@ -68,6 +153,7 @@ impl Default for SandboxConfig {
             escalation_approval: EscalationApproval::default(),
             escalate_to_user_on_deny: false,
             auto_review_prompt: None,
+            merge_required_checks: BTreeMap::new(),
             macos: SandboxMacosConfig::default(),
         }
     }

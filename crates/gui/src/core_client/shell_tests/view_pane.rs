@@ -57,6 +57,8 @@ struct Core {
     keys: HashMap<u64, DataKey>,
     /// The runs of the conversation with an agent page open.
     runs: Vec<&'static str>,
+    /// What the core sends for the image instead of a picture, when set.
+    bytes: Option<Vec<u8>>,
 }
 
 impl Core {
@@ -65,6 +67,7 @@ impl Core {
             renderer: Renderer::default(),
             keys: HashMap::new(),
             runs: runs.to_vec(),
+            bytes: None,
         }
     }
 
@@ -78,7 +81,7 @@ impl Core {
                     assert_eq!(*of, shot(), "only the image is read through the data plane");
                     let key = shared.features.data.claim(&data, source.clone()).unwrap();
                     self.keys.insert(data.tag, key);
-                    let bytes = png(1600, 900);
+                    let bytes = self.bytes.clone().unwrap_or_else(|| png(1600, 900));
                     let start = BlobStart {
                         core_epoch: 1,
                         transfer_id: 1,
@@ -241,6 +244,89 @@ fn the_cards_split_button_opens_an_image_in_view_or_in_artifacts() {
         !view_tab_front(&screen),
         "the Artifacts pane took the front"
     );
+}
+
+/// The system's side of "Open in default app": the bytes of each file the worker hands over.
+fn system_of(screen: &Screen, dir: &std::path::Path) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .browser_mut()
+        .expect("the browser feature")
+        .use_test_portal(dir)
+}
+
+// Given: a card with an image, and the View pane with that image shown
+// When: "Open in default app" is chosen in the card's caret menu, then pressed in the image's row
+// Then: each time the system is given the image's own bytes, once, in a file named by its type
+#[test]
+fn an_image_goes_to_the_default_app_from_the_cards_menu_and_from_the_view_row() {
+    let mut core = Core::new(&[]);
+    let mut screen = window(&mut core);
+    let dir = tempfile::tempdir().unwrap();
+    let system = system_of(&screen, dir.path());
+    screen
+        .harness
+        .get_by_label("More ways to open Shot")
+        .click();
+    screen.harness.run_steps(3);
+    screen.capture("view-menu-image-default-app");
+    screen
+        .harness
+        .get_by_label("Open Shot in default app")
+        .click();
+    core.run(&mut screen);
+    assert_eq!(system.recv().unwrap(), png(1600, 900));
+    assert!(!view_tab_front(&screen), "the View pane was not opened");
+
+    screen.harness.get_by_label("Open Shot in View").click();
+    core.run_to_the_picture(&mut screen);
+    assert!(view_tab_front(&screen));
+    screen.capture("view-image-default-app");
+    screen
+        .harness
+        .get_by_label("Open Shot in default app")
+        .click();
+    core.run(&mut screen);
+    assert_eq!(system.recv().unwrap(), png(1600, 900));
+    assert!(system.try_recv().is_err(), "once each");
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.iter().all(|name| name.ends_with(".png")), "{files:?}");
+}
+
+// Given: a core whose bytes for the image are not an image
+// When: "Open in default app" is chosen on the card
+// Then: nothing reaches the system and the status line says why
+#[test]
+fn bytes_that_are_not_the_image_are_refused_in_the_status_line() {
+    let mut core = Core::new(&[]);
+    core.bytes = Some(b"<!doctype html><p>not a picture</p>".to_vec());
+    let mut screen = window(&mut core);
+    let dir = tempfile::tempdir().unwrap();
+    let system = system_of(&screen, dir.path());
+    screen
+        .harness
+        .get_by_label("More ways to open Shot")
+        .click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Open Shot in default app")
+        .click();
+    core.run(&mut screen);
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label_contains("was not opened in the default app");
+    screen.capture("status-image-mismatch");
+    assert!(system.try_recv().is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 // Given: the page of a card running in place (the live page)

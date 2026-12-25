@@ -1,8 +1,14 @@
 //! A page asked for in the default app, as the window drives it: the real dock pass, the
 //! connection's side played by hand (a read is answered when the test says so) and the system
 //! played by a recorder. Completion is awaited on the recorder's channel, never by sleeping.
+use std::collections::HashMap;
+
 use super::*;
-use crate::core_client::transcript::artifacts::OpenArtifact;
+use crate::core_client::{
+    features::data::{Blob, DataKey, DataNotice, DataPayload, DataRequest, DataSource},
+    transcript::artifacts::OpenArtifact,
+};
+use workbench_protocol::namespaces::browser::data::{BlobSource, BlobStart, MediaType};
 
 const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
 const PAGE: &str = "<!doctype html><p>asked for</p>";
@@ -39,13 +45,26 @@ fn open(thread: &str, n: u64) -> OpenArtifact {
     }
 }
 
+fn image_open(thread: &str, n: u64) -> OpenArtifact {
+    OpenArtifact {
+        title: format!("image {n}"),
+        media_type: "image/png".to_owned(),
+        ..open(thread, n)
+    }
+}
+
 struct Rig {
     harness: Harness<'static, State>,
-    pages: std::sync::mpsc::Receiver<String>,
-    _dir: tempfile::TempDir,
+    pages: std::sync::mpsc::Receiver<Vec<u8>>,
+    dir: tempfile::TempDir,
     /// The reads the connection was asked to start, not yet answered.
     reads: Vec<(HtmlReadScope, ArtifactRef)>,
     cancels: Vec<HtmlReadScope>,
+    /// The data requests the connection was asked to start, with the slot claimed for each.
+    started: Vec<(u64, DataSource)>,
+    keys: HashMap<u64, DataKey>,
+    /// The data requests that were cancelled, in order.
+    cancelled: Vec<u64>,
 }
 
 impl Rig {
@@ -88,9 +107,12 @@ impl Rig {
         let mut rig = Self {
             harness,
             pages,
-            _dir: dir,
+            dir,
             reads: Vec::new(),
             cancels: Vec::new(),
+            started: Vec::new(),
+            keys: HashMap::new(),
+            cancelled: Vec::new(),
         };
         rig.pass();
         rig.pass();
@@ -101,6 +123,27 @@ impl Rig {
     fn pass(&mut self) {
         self.harness.run_steps(1);
         for frame in std::mem::take(&mut self.harness.state_mut().frames) {
+            for action in frame.data {
+                let features = &mut self.harness.state_mut().features;
+                match &action.request {
+                    DataRequest::Start(source) => {
+                        let key = features.data.claim(&action, source.clone()).expect("claim");
+                        self.keys.insert(action.tag, key);
+                        self.started.push((action.tag, source.clone()));
+                    }
+                    DataRequest::Cancel => {
+                        self.keys.remove(&action.tag);
+                        if features.data.remove(FeatureId::Browser, action.tag) {
+                            self.cancelled.push(action.tag);
+                            features.data_notice(
+                                FeatureId::Browser,
+                                action.tag,
+                                DataNotice::Cancelled,
+                            );
+                        }
+                    }
+                }
+            }
             for action in frame.html {
                 match action {
                     HtmlAction::Read(scope, artifact) | HtmlAction::Snapshot(scope, artifact) => {
@@ -138,6 +181,39 @@ impl Rig {
             .html_read(scope, Ok((artifact, PAGE.as_bytes().to_vec())));
     }
 
+    /// The core's blob for the data request `tag` (with the digest and length it must have),
+    /// and its signal.
+    fn publish(&mut self, tag: u64, of: &ArtifactRef, media: MediaType, bytes: Vec<u8>) -> bool {
+        let start = BlobStart {
+            core_epoch: 1,
+            transfer_id: 1,
+            source: BlobSource::Artifact,
+            media_type: media,
+            total_bytes: bytes.len() as u64,
+            digest: BlobStart::artifact_digest(&of.digest).unwrap(),
+        };
+        let key = self.keys[&tag];
+        let state = self.harness.state_mut();
+        let taken = state
+            .features
+            .data
+            .publish(key, DataPayload::Blob(Blob { start, bytes }));
+        state
+            .features
+            .data_notice(FeatureId::Browser, tag, DataNotice::Ready);
+        taken
+    }
+
+    /// The files made for the system, by name.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn notes(&mut self) -> Vec<String> {
         let state = self.harness.state_mut();
         std::iter::from_fn(|| state.features.take_external_notice().map(|(note, _)| note)).collect()
@@ -172,7 +248,7 @@ fn a_request_reads_its_own_page_when_the_reader_is_free_and_hands_it_over_once()
     assert_eq!(rig.reads[0].1, artifact("lane", 2));
     assert_eq!(rig.reads[0].0.kind, HtmlReadKind::PaneOpen);
     rig.answer();
-    assert_eq!(rig.pages.recv().unwrap(), PAGE);
+    assert_eq!(rig.pages.recv().unwrap(), PAGE.as_bytes());
     rig.pass();
     assert!(rig.reads.is_empty(), "nothing is read again");
     assert!(rig.notes().is_empty());
@@ -267,6 +343,142 @@ fn a_second_request_is_declined_while_the_first_is_not_handed_over() {
     assert!(rig.request(open("t", 2)).is_err());
     assert_eq!(rig.reads.len(), 1);
     rig.answer();
-    assert_eq!(rig.pages.recv().unwrap(), PAGE);
+    assert_eq!(rig.pages.recv().unwrap(), PAGE.as_bytes());
     rig.request(open("t", 2)).unwrap();
+}
+
+// Given: a pane read that holds the connection's page reader, and an image of another
+//        conversation asked for in the default app
+// Then: the image does not wait for the reader: it is read by reference at once on a tag of its
+//       own, the pane's page read is not touched, its slot is released when its bytes are taken,
+//       and the verified image reaches the system once in a `.png` file
+#[test]
+fn an_image_is_read_by_reference_without_the_page_reader_and_handed_over_once() {
+    let mut rig = Rig::new();
+    rig.browser(|browser| browser.open_preview(artifact("t", 1)));
+    rig.pass();
+    rig.pass();
+    assert_eq!(rig.reads.len(), 1, "the pane's read holds the reader");
+
+    let asked = image_open("lane", 2);
+    rig.request(asked.clone()).unwrap();
+    rig.pass();
+    rig.pass();
+    let [(tag, DataSource::Artifact(reference))] = rig.started.as_slice() else {
+        panic!("one artifact read was started: {:?}", rig.started);
+    };
+    let tag = *tag;
+    assert_eq!(*reference, asked.reference);
+    assert!(
+        (1 << 62..1 << 63).contains(&tag),
+        "the tag is the external range's: {tag:#x}"
+    );
+    assert_eq!(rig.reads.len(), 1, "no page is read for the image");
+    assert!(
+        rig.cancelled.is_empty(),
+        "the slot is held until its bytes arrive"
+    );
+
+    let bytes = png(3, 3);
+    assert!(rig.publish(tag, &asked.reference, MediaType::Png, bytes.clone()));
+    rig.pass();
+    rig.pass();
+    assert_eq!(rig.pages.recv().unwrap(), bytes);
+    assert_eq!(
+        rig.cancelled,
+        [tag],
+        "the slot is released when its bytes are taken"
+    );
+    let files = rig.files();
+    assert!(
+        matches!(files.as_slice(), [only] if only.ends_with(".png")),
+        "{files:?}"
+    );
+    assert!(rig.notes().is_empty());
+    assert_eq!(rig.started.len(), 1, "nothing is read again");
+    assert!(rig.pages.try_recv().is_err(), "once");
+
+    // The next image is another request on a tag that was not used before.
+    rig.request(image_open("lane", 3)).unwrap();
+    rig.pass();
+    assert!(matches!(rig.started.as_slice(), [_, (second, _)] if *second != tag));
+}
+
+// Given: an image being received
+// When: a new snapshot, a disconnect or another conversation ends the session it was asked in
+// Then: it ends with one note; only a change of conversation cancels the data request (the
+//       others void it); what the connection publishes later reaches no one
+#[test]
+fn an_image_request_ends_with_one_note_when_its_session_changes_before_the_hand_over() {
+    type Change = fn(&mut Rig);
+    let changes: [(&str, Change); 3] = [
+        ("snapshot", |rig| {
+            rig.harness
+                .state_mut()
+                .features
+                .begin_session(&[], Vec::new());
+        }),
+        ("disconnect", |rig| {
+            rig.harness.state_mut().features.disconnected();
+            rig.harness.state_mut().connected = false;
+        }),
+        ("selection", |rig| {
+            rig.harness.state_mut().selection = selection("other")
+        }),
+    ];
+    for (name, change) in changes {
+        let mut rig = Rig::new();
+        let asked = image_open("t", 1);
+        rig.request(asked.clone()).unwrap();
+        rig.pass();
+        rig.pass();
+        let tag = rig.started[0].0;
+        change(&mut rig);
+        rig.pass();
+        rig.pass();
+        let notes = rig.notes();
+        assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+        assert_eq!(
+            rig.cancelled,
+            if name == "selection" {
+                vec![tag]
+            } else {
+                Vec::new()
+            },
+            "{name}"
+        );
+        if rig.keys.contains_key(&tag) {
+            // A slot that is still there may take the bytes; nobody reads them.
+            rig.publish(tag, &asked.reference, MediaType::Png, png(2, 2));
+        }
+        rig.pass();
+        assert!(rig.notes().is_empty(), "{name}");
+        assert!(
+            rig.pages.try_recv().is_err(),
+            "{name}: nothing was handed over"
+        );
+        assert!(rig.files().is_empty(), "{name}");
+    }
+}
+
+// Given: an image being received
+// Then: the data signals of the pane's image tabs and of the agents' observation are not its own
+#[test]
+fn the_signals_of_other_data_requests_do_not_reach_the_image_request() {
+    let mut rig = Rig::new();
+    rig.request(image_open("t", 1)).unwrap();
+    rig.pass();
+    rig.pass();
+    let tag = rig.started[0].0;
+    rig.browser(|browser| {
+        Feature::data(browser, 1, DataNotice::Cancelled);
+        Feature::data(browser, observation::TAG_BASE + 1, DataNotice::Cancelled);
+    });
+    assert_eq!(
+        rig.browser(|browser| browser.external.receiving_tag()),
+        Some(tag)
+    );
+    assert!(rig.notes().is_empty());
+    rig.browser(|browser| Feature::data(browser, tag, DataNotice::Cancelled));
+    assert_eq!(rig.notes().len(), 1, "its own tag ends it");
 }

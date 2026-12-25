@@ -672,7 +672,9 @@ enum Ungrounded {
     NoRecord,
     #[error("the session record is not the refused session's")]
     OtherSession,
-    #[error("the request has the settings of the session: it is not a member switch")]
+    #[error(
+        "the request has the profile and the settings of the session: it is not a member switch"
+    )]
     SameSettings,
     #[error("a summary boundary of the run is not finished")]
     BoundaryOpen,
@@ -694,7 +696,9 @@ enum Ungrounded {
 /// confirmed position are the refused input and nothing else, and the unanswered batch of an
 /// open turn, if there is one, is answered in full by the host. Everything else the record
 /// is judged on stays as for a resume: ownership, profile, account, tool catalog, versions
-/// and that the host history extends what it confirmed. Only the member's own settings differ.
+/// and that the host history extends what it confirmed. Only the member's own settings differ,
+/// its profile among them: a record of another profile is judged as the refused session's own
+/// (see [`judged_owner`]), since the session was launched under that identity.
 fn refused_attempt_ground(
     step: &Step,
     before: &[&crate::Message],
@@ -708,7 +712,7 @@ fn refused_attempt_ground(
         .read()
         .map_err(Ungrounded::Refused)?
         .ok_or(Ungrounded::NoRecord)?;
-    if binding.session_id != noted.session_id {
+    if !is_refused_record(&binding, &noted) {
         return Err(Ungrounded::OtherSession);
     }
     if binding.awaiting.is_some()
@@ -719,11 +723,7 @@ fn refused_attempt_ground(
     {
         return Err(Ungrounded::BoundaryOpen);
     }
-    if binding.model == step.model
-        && binding.system_digest == system_digest
-        && binding.max_output_tokens == step.generation.max_output_tokens
-        && binding.effort == step.generation.effort
-    {
+    if !is_refused_member(&binding, step, system_digest) {
         return Err(Ungrounded::SameSettings);
     }
     // The old copy is discarded, never resumed, and the summary is made from the host's record
@@ -758,6 +758,7 @@ fn refused_attempt_ground(
         None,
         None,
         true,
+        judged_owner(&step.settings.profile, &noted.profile, &noted.account),
         || store::Transcript::Found(verified),
     ) {
         Ok(Ok(_)) => Ok(binding),
@@ -775,6 +776,37 @@ fn refused_attempt_ground(
         Ok(Err(refusal)) => Err(Ungrounded::Refused(refusal)),
         Err(error) => Err(Ungrounded::Bundle(error)),
     }
+}
+
+/// Whether `binding` is the record the refused session left: the session, and the profile and
+/// account it was launched under, all as this process noted them when it saw the 429.
+fn is_refused_record(binding: &store::Binding, noted: &hub::Refused) -> bool {
+    binding.session_id == noted.session_id
+        && binding.profile == noted.profile
+        && binding.account == noted.account
+}
+
+/// Whether the request is for another member than the refused session's: another profile or
+/// other settings. Another account alone is not a member (the ordinary resume judgement refuses
+/// it as `AccountChanged`).
+fn is_refused_member(binding: &store::Binding, step: &Step, system_digest: &str) -> bool {
+    binding.profile != step.settings.profile
+        || binding.model != step.model
+        || binding.system_digest != system_digest
+        || binding.max_output_tokens != step.generation.max_output_tokens
+        || binding.effort != step.generation.effort
+}
+
+/// The identity the old record is judged under, when the request is for another profile: the
+/// refused session's own, so that the profile and account check passes for the record only
+/// because it is the refused session's (checked by [`is_refused_record`]). `None` for the same
+/// profile, where the request's own identity is judged and an account that changed stops it.
+fn judged_owner<'a>(
+    step_profile: &str,
+    profile: &'a str,
+    account: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    (profile != step_profile).then_some((profile, account))
 }
 
 /// The record a refused attempt is judged on: the turn it was refused for certain left its own
@@ -2238,10 +2270,17 @@ impl RefusalGround {
         Some(turn)
     }
 
-    fn into_refused(self, session_id: String) -> Option<hub::Refused> {
+    fn into_refused(
+        self,
+        session_id: String,
+        profile: String,
+        account: String,
+    ) -> Option<hub::Refused> {
         let turn = self.turn?;
         Some(hub::Refused {
             session_id,
+            profile,
+            account,
             base: turn.base,
             received: turn.received,
             open_batch: self.calls,
@@ -2288,7 +2327,12 @@ async fn after_refusal(
         // `refused_attempt_ground`). Any other failure leaves the outcome unknown and the
         // session is dropped as it always was.
         if retires_refused_session(unsent.as_ref(), failure.rejection) {
-            let session_id = session.identity.session_id.clone();
+            let identity = &session.identity;
+            let (session_id, profile, account) = (
+                identity.session_id.clone(),
+                identity.profile.clone(),
+                identity.account.clone(),
+            );
             match session.retire_for_member_switch().await {
                 Ok(kept) => {
                     // The member switch that follows keeps the run's place (a single try
@@ -2296,7 +2340,7 @@ async fn after_refusal(
                     if let Some(permit) = kept {
                         hub::hand_over(&step.run_id, permit);
                     }
-                    if let Some(refused) = ground.into_refused(session_id) {
+                    if let Some(refused) = ground.into_refused(session_id, profile, account) {
                         hub::note_refused_attempt(&step.run_id, refused);
                     }
                 }
@@ -4089,12 +4133,15 @@ fn judge_with_seal(
         seal,
         restored,
         boundary_member(step).is_some(),
+        None,
         || store::read_transcript(&home.config_dir(), &binding.session_id),
     )
 }
 
-/// [`judge_with_seal`] with the member switch and the transcript the judgement reads given by
-/// the caller.
+/// [`judge_with_seal`] with the member switch, the owner the record is judged under and the
+/// transcript the judgement reads given by the caller. `owner` is the profile and account a
+/// request for another profile is judged as (see [`judged_owner`]); `None` judges the request's
+/// own, as every ordinary resume does.
 #[allow(clippy::too_many_arguments)]
 fn judge_with(
     step: &Step,
@@ -4105,6 +4152,7 @@ fn judge_with(
     seal: Option<&[String]>,
     restored: Option<&crate::sdk_boundary::RestartFact>,
     member_switch: bool,
+    owner: Option<(&str, &str)>,
     transcript: impl FnOnce() -> store::Transcript,
 ) -> Result<Result<store::Resume, store::Refusal>, ProviderError> {
     let bundle = open_pinned_bundle(&step.settings.bundle_dir)
@@ -4113,8 +4161,8 @@ fn judge_with(
     let alive = |pid: u32| super::alive::process_exists(pid);
     let now = store::Current {
         run_id: &step.run_id,
-        profile: &step.settings.profile,
-        account: &step.settings.account_id,
+        profile: owner.map_or(step.settings.profile.as_str(), |(profile, _)| profile),
+        account: owner.map_or(step.settings.account_id.as_str(), |(_, account)| account),
         versions: &versions,
         model: &step.model,
         system_digest,
@@ -5333,6 +5381,88 @@ mod tests {
                 "a record without a turn in flight is judged as it is"
             );
         }
+    }
+
+    fn refused_record(profile: &str, account: &str) -> store::Binding {
+        serde_json::from_value(json!({
+            "format": store::BINDING_FORMAT,
+            "run_id": "run-1",
+            "profile": profile,
+            "account": account,
+            "session_id": "s",
+            "versions": {"protocol": 1, "sdk": "1", "claude_code": "1", "node": "1"},
+            "model": "claude-test",
+            "system_digest": "sys",
+            "catalog_digest": "cat",
+            "max_output_tokens": null,
+            "effort": null,
+            "host": {"messages": 2, "fingerprint": "f"},
+            "sdk": null,
+            "pending": [],
+            "turns": 1,
+            "holder": 0,
+        }))
+        .unwrap()
+    }
+
+    fn noted(profile: &str, account: &str) -> hub::Refused {
+        hub::Refused {
+            session_id: "s".into(),
+            profile: profile.into(),
+            account: account.into(),
+            base: Default::default(),
+            received: Vec::new(),
+            open_batch: Vec::new(),
+        }
+    }
+
+    // Given: the identity this process noted a refused session under
+    // When: a record is compared with it
+    // Then: only the record of that session, profile and account is the refused session's
+    #[test]
+    fn a_refused_record_is_the_refused_sessions_own_under_its_identity() {
+        let noted = noted("sdk", "acct");
+        assert!(is_refused_record(&refused_record("sdk", "acct"), &noted));
+        assert!(!is_refused_record(&refused_record("other", "acct"), &noted));
+        assert!(!is_refused_record(&refused_record("sdk", "other"), &noted));
+        let mut other_session = refused_record("sdk", "acct");
+        other_session.session_id = "t".into();
+        assert!(!is_refused_record(&other_session, &noted));
+    }
+
+    // Given: the record of a refused session of profile `sdk`
+    // When: the request is for the same settings, other settings, another profile, or another
+    //       account only
+    // Then: another profile or other settings are a member switch; the same settings are not, and
+    //       another account alone is not (the resume judgement refuses it)
+    #[test]
+    fn only_another_profile_or_member_settings_make_a_member_switch_after_a_refusal() {
+        let record = refused_record("sdk", "acct");
+        let same = step(None);
+        assert!(!is_refused_member(&record, &same, "sys"));
+        assert!(is_refused_member(&record, &same, "other-sys"));
+        let mut model = step(None);
+        model.model = "claude-other".into();
+        assert!(is_refused_member(&record, &model, "sys"));
+        let mut limit = step(None);
+        limit.generation.max_output_tokens = Some(1);
+        assert!(is_refused_member(&record, &limit, "sys"));
+        let mut other_profile = step(None);
+        other_profile.settings.profile = "other".into();
+        assert!(is_refused_member(&record, &other_profile, "sys"));
+        let mut other_account = step(None);
+        other_account.settings.account_id = "other".into();
+        assert!(!is_refused_member(&record, &other_account, "sys"));
+    }
+
+    // Given: the identity of a refused session
+    // When: the request is for the same profile or for another
+    // Then: the record is judged under the request's own identity for the same profile (an
+    //       account that changed stops it), and under the refused session's own for another
+    #[test]
+    fn a_refused_record_is_judged_under_its_own_identity_only_for_another_profile() {
+        assert_eq!(judged_owner("sdk", "sdk", "acct"), None);
+        assert_eq!(judged_owner("other", "sdk", "acct"), Some(("sdk", "acct")));
     }
 
     // Given: a held rejected batch of two calls and the request that releases it

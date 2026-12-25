@@ -298,6 +298,15 @@ impl AgentRuntime {
             .set_global((approval, escalate_to_user_on_deny));
     }
 
+    /// Puts the required checks of `sandbox.merge_required_checks` in effect for the merge
+    /// reviews of runs that observe `gh pr checks` from now on. Called at core start and after
+    /// each successful shared configuration reload; it changes no request already sent.
+    pub fn apply_merge_required_checks(&self, config: &config::Config) {
+        self.shared
+            .run_verifications
+            .set_required_checks(&config.sandbox.merge_required_checks);
+    }
+
     /// Pins (`Some`) or releases (`None`) the review settings of one thread. Runs of that
     /// thread, delegated children included, use the pinned pair; every other thread
     /// keeps following the global one. Only an effective change voids a pending approval.

@@ -9,7 +9,8 @@
 //! size is checked from the header before any pixel is decoded, and the decoder
 //! keeps an allocation limit while it decodes. Decoding runs on a thread of its
 //! own (at most one at a time, see the feature); only the texture upload is the
-//! GUI thread's.
+//! GUI thread's. The one thing checked without decoding is the signature of the first bytes
+//! (`signature_matches`).
 use std::{
     io::Cursor,
     sync::mpsc::{Receiver, TryRecvError, channel},
@@ -40,6 +41,14 @@ fn format(media: MediaType) -> image::ImageFormat {
         MediaType::Gif => image::ImageFormat::Gif,
         MediaType::Webp => image::ImageFormat::WebP,
     }
+}
+
+/// Whether the first bytes of `bytes` are the signature of `media` (no decoding). Used where
+/// an image is handed to a program that decodes it outside these limits. Only the desktop
+/// hands images over; the browser build does not compile a caller.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::core_client::features) fn signature_matches(bytes: &[u8], media: MediaType) -> bool {
+    image::guess_format(bytes).ok() == Some(format(media))
 }
 
 fn problem(error: image::ImageError) -> ImageProblem {

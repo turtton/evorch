@@ -271,6 +271,22 @@ Pushing to my own forks is fine. Ask before anything touches a work repository.
 - **When it is decided**: at core start, after the saved workspace access is declared, and after each successful shared configuration reload: **Reload models**, an approved `eval_apply_config`, and a saved and approved initial routing. A failed reload keeps the previous value; a successful one that finds no usable text removes it. Nothing is re-checked between these points, and a place registered afterwards is judged at the next one.
 - **What a change does**: a different effective value is a settings change, like a change of mode: a review or human approval still pending, and a Web call allowed but not yet dispatched, is refused instead of carried out. The review manifest's instruction digest covers the text. Review requests stay separate, history-less requests; the prompts, tools and cached prefixes of ordinary runs are unchanged.
 
+## Required checks for the merge review
+
+`sandbox.merge_required_checks` lets the operator name the checks a repository requires, so the `auto` review of a `gh pr merge` can confirm each one by name (ADR 0033, amendment 2026-12-24; #2019). Without it the review sees only the number of checks per state and cannot tell that a specific check passed.
+
+```toml
+[sandbox.merge_required_checks]
+"turtton/evorch" = ["macos-seatbelt", "Build (linux)"]
+```
+
+- **Schema**: a table from repository to a list of check names. The default is an empty table (no entry is written when it is empty).
+- **Repository key**: matched exactly (case-sensitive) against the value of `--repo` in the run's `gh pr view`, `gh pr checks` and `gh pr merge` commands; a merge that names no `--repo` gets no list. `owner/name` or `host/owner/name`, ASCII letters, digits, `.`, `_`, `-`, at most 256 bytes, starting with a letter or digit.
+- **Check name**: 1 to 100 characters of ASCII letters, digits, space and `_ . / : ( ) [ ] + @ , = # -`, without a leading or trailing space. At most 64 names per repository and 64 repositories. A value outside these limits fails the load, naming the entry by position and never echoing it.
+- **What the reviewer receives**: for a repository with a list, `checks.required_checks` of the review request holds `{name, state}` for each listed name in name order. The name is the configured text, never text read from `gh` output; the state is the bucket `gh pr checks` printed for that exact name (`pass`, `fail`, `pending`, `skipping`, `cancel`; the worst one when the name is repeated) or `missing` when it printed none. Names from `gh` output that are not listed are never sent, and the per-state counts are unchanged. Without a list for the repository, the request is exactly as before.
+- **Where it is read from**: the built-in defaults and the user layers (the main file and its explicit includes) only. The same key in the project's `config.toml`, an `EVORCH_*` variable or a CLI override is discarded. It is put in effect at core start and after each successful shared configuration reload; a run uses the list in effect when it observed `gh pr checks`. It changes no ordinary run's prompt, tools or cached prefix.
+- **What it is not**: it never approves a merge. A missing, stale or mismatched verification, a missing final-review approval and the reviewer's own judgment apply as before.
+
 ## Lifecycle and ownership
 
 The Unix socket prefers the verified `$XDG_RUNTIME_DIR/evorch-core-<uid>/<config-identity-hash>.sock`.
