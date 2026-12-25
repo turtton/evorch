@@ -1,0 +1,83 @@
+name: spike-windows
+
+# SPIKE ONLY, never merged: find out where the current main fails on Windows.
+# It runs for pushes to the spike branch alone. Every crate and target is its own
+# cargo invocation (scripts/spike-windows-probe.sh), so no failure hides another.
+on:
+  push:
+    branches:
+      - spike/windows-ci-feasibility
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+
+# No dependency cache on purpose: the cache budget belongs to the main builds of ci.yml.
+jobs:
+  probe:
+    name: probe (${{ matrix.group }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: ipc
+            stages: lib,tests,bins,run
+            crates: >-
+              workbench-protocol workbench-authority test-socket-dir workbench-client
+              renderer-ipc core-instance core-launcher process-guard
+          - group: foundation
+            stages: lib,tests,run
+            crates: >-
+              event-bus secret-guard catalog reminder-schedule workspace-state issue-report
+              agents apply-patch config js-engine
+          - group: services
+            stages: lib,tests
+            crates: >-
+              sandbox storage browser providers model mock-openai routing tools test-support
+          - group: runtime
+            stages: lib,tests
+            crates: >-
+              recorder eval runtime workbench-web workbench-host
+          - group: products
+            stages: lib,tests,bins
+            crates: >-
+              evorch gui evorch-core evorch-offline evorch-js-worker core-client-e2e
+              browser-cef evorch-renderer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup show
+          cargo --version
+          git config --get core.autocrlf || true
+      - name: Fetch the dependencies
+        shell: bash
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Probe every crate and target
+        shell: bash
+        env:
+          CRATES: ${{ matrix.crates }}
+          STAGES: ${{ matrix.stages }}
+        run: |
+          # shellcheck disable=SC2086 # a list of crate names
+          scripts/spike-windows-probe.sh spike-out "$STAGES" $CRATES
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike-windows-${{ matrix.group }}
+          path: spike-out
+          retention-days: 30
