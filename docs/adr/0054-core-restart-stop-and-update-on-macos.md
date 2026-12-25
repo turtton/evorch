@@ -271,9 +271,15 @@ group is gone, not that no descendant left it.
 ## Gaps against Linux
 
 1. **Escaped descendants** (ADR 0052 gap 2). A descendant of a tool child or of the probe that left
-   its process group is not stopped by a planned restart or a clean stop. It keeps its Seatbelt
-   profile; nothing of it is part of the run's state, because the run's calls are settled from the
-   join records before capture. Accepted for the ordinary shell by ADR 0052 owner decision 2 and for
+   its process group is not stopped by a planned restart or a clean stop. A tool child's descendant
+   keeps its Seatbelt profile; nothing of it is part of the run's state, because the run's calls are
+   settled from the join records before capture. **The probe is different**: it runs the restart
+   or Update entry, possibly a wrapper, in the core's environment without a Seatbelt profile (as on
+   Linux, where the private supervisor is not a sandbox either), so a detached helper started by a
+   wrapper would be left running **unsandboxed**. On Linux the subreaper and `PR_SET_PDEATHSIG`
+   reclaim it; on macOS nothing does. The entry is trusted (only a verified local connection of the
+   same user or a direct file edit can set a target, and a sandboxed agent must not be able to write
+   it), so this is a leftover process of a trusted program, not an escape from the sandbox. Accepted for the ordinary shell by ADR 0052 owner decision 2 and for
    the SDK child by ADR 0053 owner decision 2; this ADR asks to extend it to restart and stop
    (question 2).
 2. **Per-thread signal mask by construction.** Linux reads every thread's mask before exec. macOS
@@ -377,7 +383,7 @@ make it the critical path.
 
 **Decision:** a second macOS job, `macos-core-lifecycle`, runs in parallel with the Linux jobs and
 with `macos-seatbelt`. It has its own path filter (`crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/`,
-`crates/gui/src/core_client/`, `crates/evorch/src/cli/`, `crates/runtime/src/(quiesce|runtime/cold_restart|learning_jobs)` and their tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
+`crates/gui/src/core_client/`, `crates/core-client-e2e/`, `crates/evorch/src/cli/`, `crates/runtime/src/(quiesce|runtime/cold_restart|learning_jobs)` and their tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
 and its own Rust cache key, builds no Nix bundle, and joins the aggregate `ci` check with the same
 skip rule as `macos-seatbelt`. Condition, as ADR 0053 owner decision 5: **the job stays at or under
 the current Linux critical path**, so the wall time of a CI run does not grow. Estimate: about 6 to 10
@@ -414,19 +420,33 @@ the step that enables its feature.
    watchdog cell, the clean-stop cold-adoption cache scenarios and the cold-boot cases of the
    pinned-SDK restart suite on macOS; management published on aarch64-darwin with the restart leaf
    still refusing, the admin service's effects gate and the management CLI opened there, and the
-   CLI disposal test on macOS (D4, subject to question 5).
-4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor,
-   `darwin-aarch64` descriptions, Mach-O identity in `CurrentElf` and `--describe-handoff`; the
-   supervisor tests.
+   CLI disposal test on macOS (D4, subject to question 5). The clean-stop ingress is registered on
+   its own: today its only production registration is inside `admin_composition/restart.rs::install_linux`,
+   after the restart targets and the finalization owner, so this step splits the stop registration
+   out of it and installs it on aarch64-darwin next to the unsupported planned-restart facade
+   (otherwise `AdminService::submit_clean_stop` stays unavailable and the public-stop scenarios
+   cannot run).
+4. **Probe and targets** (`core_launcher::handoff` on aarch64-darwin): the process-group supervisor
+   and Mach-O identity in `CurrentElf`, with the supervisor tests run against a test-only
+   description. The product's `--describe-handoff` stays unavailable on macOS in this step (it
+   answers no compatible description), so that no core can choose a build of this step as a
+   planned-restart target before that build can adopt a handoff; a test checks that such a target
+   is refused before capture.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
-   aarch64-darwin, the restart leaf installed, and the restart's own gates opened
+   aarch64-darwin, together with the product's `darwin-aarch64` `--describe-handoff` (advertised
+   only by a build that can adopt), the restart leaf installed, and the restart's own gates opened
    (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
    `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and
    connect-only successor wait (`core_client/connection.rs`), so that a GUI does not take a planned
    restart for a crash; `planned_exec.rs`, the planned-restart cache scenarios, the final-signal race
    tests, the interruption test and the planned-handoff cases of the SDK restart suite on macOS.
 6. **Update** (D3): the Update leaf and the GUI panel on aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
-   update test and the reopened-old-build test on macOS; the user documentation of the macOS level
+   update test and the reopened-old-build test on macOS, and the GUI Update path's cache scenarios
+   from `core-client-e2e/tests/update_restart.rs`
+   (`an_update_hands_the_conversation_to_the_product_without_disturbing_what_was_sent` and
+   `an_update_from_an_older_catalog_has_one_tools_only_wire_boundary`), which drive the resolver,
+   the launch guard and the successor start of a real Update with independent wire-prefix
+   assertions; the user documentation of the macOS level
    and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
    accepted and implemented.
 
@@ -436,8 +456,9 @@ the step that enables its feature.
    Macs and other non-Linux targets? *Recommended: yes*, matching ADR 0053.
 2. **Escaped descendants at restart and stop.** Extend ADR 0052 owner decision 2 (and ADR 0053's) to
    planned restart, clean stop and the Update probe: on macOS "every owned child is stopped" means
-   every process that stayed in its group is gone? *Recommended: yes*; process tracking is not
-   required first.
+   every process that stayed in its group is gone? For the probe this includes that a detached
+   helper of a trusted restart or Update entry is left running without a sandbox (gap 1).
+   *Recommended: yes*; process tracking is not required first.
 3. **Signal mask by construction.** Accept that macOS cannot inspect other threads' masks, with the
    mask set before the first thread, the boundary script forbidding an unblock elsewhere and the exec
    setting the successor's mask? *Recommended: yes.*
