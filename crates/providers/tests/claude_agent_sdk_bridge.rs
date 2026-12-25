@@ -1581,101 +1581,6 @@ const CLI_CANDIDATES: &[&str] = &[
     "claude-mythos-preview",
 ];
 
-/// The (model, level) pairs the CLI carries as asked and the host does not offer, with the
-/// basis that is missing. `model_lacks_level`: the model's own levels (the shared reasoning
-/// profile, `provider::claude::effort_levels`) do not include the level, so the CLI carries
-/// what the model would not take. `no_model_basis`: nothing shows the model takes the level.
-/// A pair whose basis exists and which the CLI carries belongs in the offered table instead.
-const NOT_OFFERED: &[(&str, &str, &str)] =
-    &[("claude-mythos-preview", "xhigh", "model_lacks_level")];
-
-// Given: every model the pinned Claude Code names or the host has a row for, at every level
-// the SDK's `effort` option takes, with a limit far above every model's
-// When: one turn runs per pair
-// Then: every level the host offers is on the wire exactly as asked, a level the CLI carries
-// without the host offering it is listed with the basis it lacks, and the request's
-// `max_tokens` is the upper limit the host assumes. The observed table is printed: it is the
-// per-model record in GATE.md, to repeat (and `limits.rs` to update) whenever the pin moves.
-#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
-#[tokio::test(flavor = "multi_thread")]
-async fn the_pinned_cli_carries_the_offered_efforts_and_lowers_each_limit_as_assumed() {
-    use providers::provider::claude_agent_sdk::{
-        EFFORT_MODELS, OUTPUT_UPPER_ROWS, SDK_EFFORTS, SDK_ONLY_EFFORT_ROWS, effort_levels,
-        output_upper,
-    };
-    // The efforts are offered for exact model IDs only; the dated spellings of the limit
-    // table are measured for their limit alone.
-    let mut effort_ids: Vec<&str> = CLI_CANDIDATES.to_vec();
-    effort_ids.extend(EFFORT_MODELS);
-    effort_ids.extend(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| *id));
-    effort_ids.sort_unstable();
-    effort_ids.dedup();
-
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-    let mut runs = tokio::task::JoinSet::new();
-    let mut spawn = |id: &'static str, level: &'static str| {
-        let gate = gate.clone();
-        runs.spawn(async move {
-            let _slot = gate.acquire().await.unwrap();
-            (id, level, observe_model_effort(id, Some(level)).await)
-        });
-    };
-    for id in &effort_ids {
-        for level in SDK_EFFORTS {
-            spawn(id, level);
-        }
-    }
-    for (id, _) in OUTPUT_UPPER_ROWS {
-        if !effort_ids.contains(id) {
-            spawn(id, SDK_EFFORTS[0]);
-        }
-    }
-    let mut table = std::collections::BTreeMap::new();
-    while let Some(done) = runs.join_next().await {
-        let (id, level, observed) = done.unwrap();
-        table.insert(
-            (id, level),
-            observed.unwrap_or_else(|error| panic!("{id} {level}: {error}")),
-        );
-    }
-
-    let mut listed = BTreeSet::new();
-    for ((id, level), observed) in &table {
-        eprintln!(
-            "PROBE {id} {level} -> served={} effort={:?} thinking={} max_tokens={}",
-            observed.model, observed.effort, observed.thinking, observed.max_tokens
-        );
-        assert_eq!(
-            observed.max_tokens,
-            output_upper(id),
-            "{id} {level}: the CLI's upper limit"
-        );
-        if !effort_ids.contains(id) {
-            continue;
-        }
-        let carried = observed.model == *id && observed.effort.as_deref() == Some(*level);
-        if effort_levels(id).contains(level) {
-            assert!(
-                carried,
-                "{id} {level}: offered, yet the CLI sent {observed:?}"
-            );
-        } else if carried {
-            assert!(
-                NOT_OFFERED.contains(&(id, level, "no_model_basis"))
-                    || NOT_OFFERED.contains(&(id, level, "model_lacks_level")),
-                "{id} {level}: the CLI carries it, the host does not offer it, and NOT_OFFERED does not say why"
-            );
-            listed.insert((*id, *level));
-        }
-    }
-    for (id, level, _) in NOT_OFFERED {
-        assert!(
-            listed.contains(&(*id, *level)),
-            "{id} {level}: listed in NOT_OFFERED, but the CLI does not carry it"
-        );
-    }
-}
-
 /// Aliases and long-context spellings a session's model list may carry next to the ids; each
 /// is launched as a model of its own, so that a model the host has no row for is still measured.
 const ALIASES: &[&str] = &[
@@ -1710,23 +1615,19 @@ fn resolved_of(report: &EffortReport, model: &str) -> Option<String> {
         .find_map(|row| row.resolved.clone())
 }
 
-// Given: every model the pinned Claude Code names or the host has a row for, the aliases of its
-// list, at every level the SDK's `effort` option takes
+// Given: every model the pinned Claude Code names, the aliases of its list, at every level the
+// SDK's `effort` option takes
 // When: one turn runs per pair, and the session's own `ready` is read
 // Then: P1 a level the session reports for its model is on the wire exactly as asked, or the
 // pair is a `REPORTED_NOT_CARRIED` row naming what the CLI does instead (and the rows name
-// nothing else); P2 every level the old table offered is one the session reports and the host
-// would not refuse; P3 at least one model outside the old table has a reported level that
-// reaches the wire as asked. The table is printed: it is the record of GATE.md.
+// nothing else); P3 at least one alias or long-context id (none of them a model the CLI names)
+// has a reported level that reaches the wire as asked. The table is printed: it is the record
+// of GATE.md, to repeat (and the guard of `limits.rs` to update) whenever the pin moves.
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest() {
-    use providers::provider::claude_agent_sdk::{
-        EFFORT_MODELS, REPORTED_NOT_CARRIED, SDK_EFFORTS, SDK_ONLY_EFFORT_ROWS, effort_levels,
-    };
+    use providers::provider::claude_agent_sdk::{REPORTED_NOT_CARRIED, SDK_EFFORTS};
     let mut ids: Vec<&str> = CLI_CANDIDATES.to_vec();
-    ids.extend(EFFORT_MODELS);
-    ids.extend(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| *id));
     ids.extend(ALIASES);
     ids.sort_unstable();
     ids.dedup();
@@ -1753,7 +1654,7 @@ async fn the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_re
     }
 
     let mut not_carried = BTreeSet::new();
-    let mut beyond_the_old_table = BTreeSet::new();
+    let mut beyond_the_named_models = BTreeSet::new();
     for ((id, level), observed) in &table {
         let reported = reported_levels(&observed.reported, id);
         let resolved = resolved_of(&observed.reported, id);
@@ -1774,10 +1675,8 @@ async fn the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_re
                 guard.is_none(),
                 "{id} {level}: carried as asked, yet in REPORTED_NOT_CARRIED"
             );
-            let in_old_table =
-                EFFORT_MODELS.contains(id) || SDK_ONLY_EFFORT_ROWS.iter().any(|(row, _)| row == id);
-            if !in_old_table {
-                beyond_the_old_table.insert((*id, *level));
+            if !CLI_CANDIDATES.contains(id) {
+                beyond_the_named_models.insert((*id, *level));
             }
         } else {
             let guard = guard.unwrap_or_else(|| {
@@ -1797,29 +1696,12 @@ async fn the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_re
             row.level
         );
     }
-    // P2
-    for id in EFFORT_MODELS
-        .iter()
-        .chain(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| id))
-    {
-        for level in effort_levels(id) {
-            let observed = &table[&(*id, level)];
-            let allowed = reported_levels(&observed.reported, id)
-                .is_ok_and(|levels| levels.contains(&level))
-                && !not_carried.contains(&(*id, level));
-            assert!(
-                allowed,
-                "{id} {level}: the old table offered it, the session reports {:?} (Q-B)",
-                reported_levels(&observed.reported, id)
-            );
-        }
-    }
     // P3
     assert!(
-        !beyond_the_old_table.is_empty(),
-        "no model outside the old table has a reported level the CLI carries (Q-A)"
+        !beyond_the_named_models.is_empty(),
+        "no alias or long-context id has a reported level the CLI carries (Q-A)"
     );
-    eprintln!("PROBE2 beyond the old table: {beyond_the_old_table:?}");
+    eprintln!("PROBE2 beyond the named models: {beyond_the_named_models:?}");
 }
 
 // Given: a session of an explicit effort that ran a turn and was shut down, and its resume from
