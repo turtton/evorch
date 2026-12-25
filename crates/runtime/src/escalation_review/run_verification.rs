@@ -7,9 +7,9 @@
 //! never read. The record is in memory, per run, bounded, and dropped when the run ends.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
@@ -129,12 +129,27 @@ struct ViewObs {
     decision: Option<Decision>,
 }
 
-#[derive(Clone, Copy, Debug)]
+const BUCKETS: [&str; 5] = ["pass", "fail", "pending", "skipping", "cancel"];
+
+/// How bad a bucket is when one check name appears more than once: the worst one is kept.
+const SEVERITY: [u8; 5] = [0, 4, 2, 1, 3];
+
+/// The state of one check the operator requires. `name` comes from the operator's configuration,
+/// never from `gh` output; `state` is a known bucket, or `missing` when `gh` listed no such check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct RequiredCheck {
+    name: String,
+    state: &'static str,
+}
+
+#[derive(Clone, Debug)]
 struct ChecksObs {
     target: Target,
     at: Instant,
     /// pass, fail, pending, skipping, cancel
     counts: [u32; 5],
+    /// The configured required checks of the target repository, in name order.
+    required: Vec<RequiredCheck>,
 }
 
 const _: () = assert!(size_of::<ViewObs>() < 200 && size_of::<ChecksObs>() < 200);
@@ -370,29 +385,56 @@ fn parse_view(body: &str, target: Target, at: Instant) -> Option<ViewObs> {
     })
 }
 
-fn parse_checks(body: &str, target: Target, at: Instant) -> Option<ChecksObs> {
+/// Counts the checks `gh` listed. A listed name matters only when it equals, exactly, a name in
+/// `required` (the operator's list); no other name is kept.
+fn parse_checks(body: &str, target: Target, at: Instant, required: &[String]) -> Option<ChecksObs> {
     let mut counts = [0u32; 5];
+    let mut worst: Vec<Option<usize>> = vec![None; required.len()];
     let mut lines = 0usize;
     for line in body.strip_suffix('\n').unwrap_or(body).split('\n') {
         lines += 1;
         let mut columns = line.split('\t');
-        let bucket = columns.nth(1)?;
+        let name = columns.next()?;
+        let bucket = columns.next()?;
         if lines > MAX_CHECK_LINES || columns.count() != 3 {
             return None;
         }
-        let slot = ["pass", "fail", "pending", "skipping", "cancel"]
-            .iter()
-            .position(|known| *known == bucket)?;
+        let slot = BUCKETS.iter().position(|known| *known == bucket)?;
         counts[slot] += 1;
+        for (wanted, seen) in required.iter().zip(&mut worst) {
+            if wanted == name && seen.is_none_or(|old| SEVERITY[slot] > SEVERITY[old]) {
+                *seen = Some(slot);
+            }
+        }
     }
-    (lines > 0 && !body.is_empty()).then_some(ChecksObs { target, at, counts })
+    let required = required
+        .iter()
+        .zip(worst)
+        .map(|(name, slot)| RequiredCheck {
+            name: name.clone(),
+            state: slot.map_or("missing", |slot| BUCKETS[slot]),
+        })
+        .collect();
+    (lines > 0 && !body.is_empty()).then_some(ChecksObs {
+        target,
+        at,
+        counts,
+        required,
+    })
 }
 
-fn observe(candidate: Candidate, result: &ToolResult, now: Instant) -> Option<Observation> {
+fn observe(
+    candidate: Candidate,
+    result: &ToolResult,
+    now: Instant,
+    required: &[String],
+) -> Option<Observation> {
     let body = complete_body(result)?;
     match candidate.kind {
         Kind::View => parse_view(body, candidate.target, now).map(Observation::View),
-        Kind::Checks => parse_checks(body, candidate.target, now).map(Observation::Checks),
+        Kind::Checks => {
+            parse_checks(body, candidate.target, now, required).map(Observation::Checks)
+        }
         Kind::Merge => None,
     }
 }
@@ -416,9 +458,33 @@ struct RunLog {
 #[derive(Default)]
 pub(crate) struct RunVerifications {
     runs: Mutex<HashMap<RunId, RunLog>>,
+    required: RwLock<Arc<RequiredChecks>>,
 }
 
+/// The operator's required check names, by the digest of the repository exactly as `--repo`
+/// names it. Sorted and without duplicates.
+#[derive(Default)]
+struct RequiredChecks(HashMap<[u8; 32], Vec<String>>);
+
 impl RunVerifications {
+    /// Puts the operator's required checks (`sandbox.merge_required_checks`) in effect for
+    /// observations made from now on; an empty list gives counts only.
+    pub(crate) fn set_required_checks(&self, config: &BTreeMap<String, Vec<String>>) {
+        let table = config
+            .iter()
+            .filter_map(|(repo, names)| {
+                let names: BTreeSet<&String> = names.iter().collect();
+                (!names.is_empty())
+                    .then(|| Some((repo_digest(repo)?, names.into_iter().cloned().collect())))
+                    .flatten()
+            })
+            .collect();
+        *self
+            .required
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(RequiredChecks(table));
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<RunId, RunLog>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -479,7 +545,19 @@ impl RunVerifications {
             return;
         }
         let tag = tag(call_id);
-        let observed = candidate.and_then(|candidate| observe(candidate, result, now));
+        let table = self
+            .required
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let observed = candidate.and_then(|candidate| {
+            let required = candidate
+                .target
+                .repo
+                .and_then(|repo| table.0.get(&repo))
+                .map_or(&[][..], Vec::as_slice);
+            observe(candidate, result, now, required)
+        });
         let mut runs = self.lock();
         let Some(log) = (if observed.is_some() {
             Some(runs.entry(run).or_default())
@@ -542,7 +620,7 @@ impl RunVerifications {
             if log.overflow || log.outstanding.front() != Some(&tag) {
                 return None;
             }
-            (log.view?, log.checks?)
+            (log.view?, log.checks.clone()?)
         };
         if view.target != target || checks.target != target || Some(view.head) != merge.head {
             return None;
@@ -571,6 +649,7 @@ impl RunVerifications {
                 pending: checks.counts[2],
                 skipping: checks.counts[3],
                 cancel: checks.counts[4],
+                required_checks: checks.required,
             },
         })
     }
@@ -624,6 +703,9 @@ struct ChecksItem {
     pending: u32,
     skipping: u32,
     cancel: u32,
+    /// Only for a repository with a configured list: each listed name and its state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    required_checks: Vec<RequiredCheck>,
 }
 
 #[cfg(test)]

@@ -1569,6 +1569,31 @@ fn a_webp_whose_frame_is_larger_than_its_canvas_is_refused_before_anything_is_al
     assert!(image::check_webp(&bomb[..40]).is_err());
 }
 
+// Given: one image of each type that can be handed to another program, and things that are not
+// Then: the signature of the first bytes is the type's own and no other's
+#[test]
+fn the_signature_of_an_image_is_its_types_and_no_others() {
+    let samples = [
+        (MediaType::Png, png(2, 2)),
+        (MediaType::Jpeg, jpeg_header_only(1, 1)),
+        (MediaType::Gif, gif_with_frame((1, 1))),
+        (MediaType::Webp, webp_lossless((1, 1))),
+    ];
+    for (media, bytes) in &samples {
+        for (other, _) in &samples {
+            assert_eq!(
+                image::signature_matches(bytes, *other),
+                media == other,
+                "{media:?} bytes as {other:?}"
+            );
+        }
+    }
+    for media in samples.map(|(media, _)| media) {
+        assert!(!image::signature_matches(b"", media));
+        assert!(!image::signature_matches(b"<!doctype html><p>x</p>", media));
+    }
+}
+
 #[test]
 fn a_file_that_matches_its_header_is_decoded_for_every_format_within_a_bounded_allocation() {
     // What each decoder allocates from a header alone, at the largest size let through

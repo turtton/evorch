@@ -138,9 +138,18 @@ pub fn validate_replay(record: &ResumeIntentRecord) -> Result<bool, StorageError
     let value: serde_json::Value = serde_json::from_str(&record.payload)
         .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
     let revoked = replay_secret_detected(&value)?;
-    match crate::replay_secrets::validate_intent(&value, &secret_guard::SecretRedactor::from_env())
-    {
-        Ok(()) => Ok(!revoked),
+    let clean = replay_scan_clean(&value, &secret_guard::SecretRedactor::from_env())?;
+    Ok(clean && !revoked)
+}
+
+/// Whether the exact payload has no replay secret for `redactor`; the one scan
+/// behind `validate_replay` and `save_live`.
+fn replay_scan_clean(
+    value: &serde_json::Value,
+    redactor: &secret_guard::SecretRedactor,
+) -> Result<bool, StorageError> {
+    match crate::replay_secrets::validate_intent(value, redactor) {
+        Ok(()) => Ok(true),
         Err(StorageError::ReplaySecretDetected { .. }) => Ok(false),
         Err(error) => Err(error),
     }
@@ -218,10 +227,14 @@ pub(crate) fn save_live(
         .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
     let candidate_value: serde_json::Value = serde_json::from_str(&record.payload)
         .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    // One guard and one scan per payload for this call: when neither record is
+    // revoked, the candidate was just scanned clean, so storing it needs no second
+    // scan. The current record is still scanned every time.
+    let redactor = secret_guard::SecretRedactor::from_env();
     let revoked = replay_secret_detected(&current_value)?
         || replay_secret_detected(&candidate_value)?
-        || !validate_replay(record)?
-        || !validate_replay(&current)?;
+        || !replay_scan_clean(&candidate_value, &redactor)?
+        || !replay_scan_clean(&current_value, &redactor)?;
     let replacement;
     let record = if revoked {
         replacement = revoke_replay(record, false)?;
@@ -231,11 +244,19 @@ pub(crate) fn save_live(
     };
     let outcome = match terminal {
         None => {
-            save(&tx, record, Some(&record.incarnation))?;
+            if revoked {
+                save(&tx, record, Some(&record.incarnation))?;
+            } else {
+                store_scanned(&tx, record, Some(&record.incarnation), None)?;
+            }
             ResumeIntentWriteOutcome::Saved
         }
         Some(completed) => {
-            let value = validate_payload(record)?;
+            let value = if revoked {
+                validate_payload(record)?
+            } else {
+                candidate_value
+            };
             if completed && value.get("active").and_then(serde_json::Value::as_bool) != Some(false)
             {
                 return Err(StorageError::Serialization(
@@ -308,6 +329,17 @@ pub(crate) fn save_with_revision(
     revision: Option<u64>,
 ) -> Result<(), StorageError> {
     validate_payload(record)?;
+    store_scanned(conn, record, expected, revision)
+}
+
+/// `save_with_revision` for a record whose payload the caller has already parsed,
+/// flag-checked and scanned clean with this process's guard in the same call.
+fn store_scanned(
+    conn: &rusqlite::Connection,
+    record: &ResumeIntentRecord,
+    expected: Option<&str>,
+    revision: Option<u64>,
+) -> Result<(), StorageError> {
     validate_predecessor(conn, record, expected, revision.is_some())?;
     // Only the recovery release -> manual admission path adds a revision fence.
     // Ordinary saves, retirement, and unregistered stops retain their own CAS.
@@ -1036,5 +1068,83 @@ mod tests {
         // When / Then: the release is a no-op instead of an error
         assert!(inactive_payload_rows(&conn).unwrap().is_empty());
         assert_eq!(release_inactive_payloads(&conn).unwrap(), 0);
+    }
+
+    fn text_intent(active: bool, text: &str) -> String {
+        serde_json::json!({
+            "active": active,
+            "provider_input": {"request": {"messages": [
+                {"role": "user", "content": [{"type": "text", "text": text}]}
+            ]}},
+        })
+        .to_string()
+    }
+
+    fn intent_scans() -> usize {
+        crate::replay_secrets::INTENT_SCANS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn save_live_scans_a_clean_candidate_once_and_the_current_record_once() {
+        // Given: a live intent whose replay content is clean
+        let db = Database::open_in_memory().unwrap();
+        save(&db.conn, &record("old", &text_intent(true, "before")), None).unwrap();
+
+        // When: a live save and a live retirement each write a new clean payload
+        let candidate = record("old", &text_intent(true, "after"));
+        let before = intent_scans();
+        let write = save_live(&db.conn, &candidate, None).unwrap();
+
+        // Then: the candidate and the current record are scanned once each
+        assert_eq!(intent_scans() - before, 2);
+        assert!(!write.replay_secret_detected);
+        assert_eq!(
+            db.resume_intent("run-41").unwrap().unwrap().payload,
+            candidate.payload
+        );
+        let retired = record("old", &text_intent(false, "after"));
+        let before = intent_scans();
+        save_live(&db.conn, &retired, Some(true)).unwrap();
+        assert_eq!(intent_scans() - before, 2);
+        assert_eq!(
+            db.resume_intent("run-41").unwrap().unwrap().payload,
+            retired.payload
+        );
+    }
+
+    #[test]
+    fn save_live_still_revokes_a_leaking_candidate_and_keeps_revocation_sticky() {
+        // Given: a live intent and a candidate whose replay content holds a credential
+        let db = Database::open_in_memory().unwrap();
+        save(&db.conn, &record("old", &text_intent(true, "before")), None).unwrap();
+        let secret = format!("sk-{}", "Ab1Cd2Ef3".repeat(3));
+
+        // When: the candidate is saved live
+        let write = save_live(
+            &db.conn,
+            &record("old", &text_intent(true, &format!("leak {secret}"))),
+            None,
+        )
+        .unwrap();
+
+        // Then: replay content is erased and the revocation flag stored
+        assert!(write.replay_secret_detected);
+        let stored = db.resume_intent("run-41").unwrap().unwrap();
+        assert!(!stored.payload.contains(&secret));
+        assert!(!validate_replay(&stored).unwrap());
+        let value: serde_json::Value = serde_json::from_str(&stored.payload).unwrap();
+        assert!(replay_secret_detected(&value).unwrap());
+
+        // And: a later clean candidate cannot clear the sticky flag
+        let write = save_live(
+            &db.conn,
+            &record("old", &text_intent(true, "clean again")),
+            None,
+        )
+        .unwrap();
+        assert!(write.replay_secret_detected);
+        let stored = db.resume_intent("run-41").unwrap().unwrap();
+        assert!(!stored.payload.contains("clean again"));
+        assert!(!validate_replay(&stored).unwrap());
     }
 }

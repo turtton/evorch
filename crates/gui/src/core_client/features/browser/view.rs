@@ -74,7 +74,10 @@ impl BrowserFeature {
         self.requests.extend(closes);
         let mut requests = Vec::new();
         if let Some(id) = self.selected.filter(|id| self.images.contains(*id)) {
-            self.images.draw(ui, id, &mut requests);
+            if let Some(open) = self.images.draw(ui, id, &mut requests) {
+                let window = ui.ctx().clone();
+                self.request_external_here(open, &window);
+            }
         } else if let Some(idx) = self.selected.and_then(|id| self.index(id)) {
             draw_preview(ui, &mut self.previews[idx], &mut requests);
         }
