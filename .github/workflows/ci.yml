@@ -1886,15 +1886,6 @@ jobs:
           cargo nextest run --locked --no-tests fail
           -p windows-security -p core-instance -p core-launcher
           -p workbench-authority -p workbench-client -p workbench-protocol
-      # D18: removed in the last commit before merge.
-      - name: Repeat the cross-process launch cases (temporary)
-        if: ${{ !cancelled() }}
-        run: |
-          for i in $(seq 20); do
-            cargo nextest run --locked -p core-launcher -E 'binary(=windows_launch)' --no-tests fail \
-              || { echo "failed on iteration $i"; exit 1; }
-          done
-          echo "windows_launch: 20/20 passed"
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
