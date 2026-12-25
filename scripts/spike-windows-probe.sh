@@ -36,6 +36,7 @@ has_target() { # <crate> <kind>
 list_errors() { # <log>
   awk '
     { sub(/\r$/, "") }
+    /^(warning|error: could not compile)/ { message = ""; next }
     /^error(\[E[0-9]+\])?: / { message = $0; next }
     /^ *--> / && message != "" { sub(/^ *--> /, ""); gsub(/\\/, "/"); print $0 "\t" message; message = "" }
   ' "$1"
