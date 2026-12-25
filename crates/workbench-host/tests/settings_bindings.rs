@@ -506,6 +506,54 @@ async fn the_view_shows_the_profile_of_the_saved_file() {
     );
 }
 
+// Given: the default configuration, then a second profile / When: each view is read
+// Then: both list the same roles, in order, each with the same categories
+#[tokio::test(flavor = "multi_thread")]
+async fn every_profile_lists_the_same_roles_and_categories_in_order() {
+    const EXPECTED: [(&str, &[&str]); 11] = [
+        ("orchestrator", &[]),
+        ("explorer", &[]),
+        (
+            "worker",
+            &[
+                "quick",
+                "wide",
+                "focused",
+                "module-fix",
+                "visual",
+                "writing",
+                "research",
+            ],
+        ),
+        ("reviewer", &["plan-review", "tool-execution"]),
+        ("roles.web_researcher", &[]),
+        ("roles.planner", &[]),
+        ("roles.advisor", &["requirements", "optimization"]),
+        ("roles.multimodal_looker", &[]),
+        ("roles.evaluator", &[]),
+        ("roles.compactor", &[]),
+        ("roles.image_generator", &[]),
+    ];
+    fn listed(view: &BindingSettingsView) -> Vec<(&str, Vec<&str>)> {
+        view.roles
+            .iter()
+            .map(|role| {
+                let categories = role.categories.iter().map(|c| c.category.as_str());
+                (role.role.as_str(), categories.collect())
+            })
+            .collect()
+    }
+    let expected: Vec<_> = EXPECTED
+        .iter()
+        .map(|(role, categories)| (*role, categories.to_vec()))
+        .collect();
+    let mut f = Fixture::new("");
+    assert_eq!(listed(&f.binding_view(None).unwrap()), expected);
+    let (state, message) = f.create_profile("create-extra", "default", "extra").await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(listed(&f.binding_view(Some("extra")).unwrap()), expected);
+}
+
 // Given: a file that does not load / When: the view is read / Then: it says why and has nothing
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_does_not_load_has_no_view_to_edit() {

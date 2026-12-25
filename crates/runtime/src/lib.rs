@@ -207,3 +207,5 @@ pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelP
 
 #[cfg(test)]
 mod codex_nullable_catalog_tests;
+#[cfg(test)]
+mod golden;

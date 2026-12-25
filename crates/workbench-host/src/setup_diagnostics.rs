@@ -276,3 +276,29 @@ pub(crate) fn to_issue_input(
     )
     .map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_routing_lists_the_initial_roles_in_order() {
+        let text = SetupFailureSummary::new(SettingsEvidence::default(), None).render();
+        assert!(
+            text.contains(
+                "Default role routing (configuration only; no provider checks):\n\
+                 - orchestrator: Unknown\n\
+                 - explorer: Unknown\n\
+                 - worker: Unknown\n\
+                 - reviewer: Unknown\n\
+                 - web_researcher: Unknown\n\
+                 - planner: Unknown\n\
+                 - advisor: Unknown\n\
+                 - multimodal_looker: Unknown\n\
+                 - evaluator: Unknown\n\
+                 Selected failure:"
+            ),
+            "{text}"
+        );
+    }
+}

@@ -449,6 +449,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegate_tool_spec_bytes_are_locked() {
+        let actual = serde_json::to_string_pretty(&tool_spec("delegate")).unwrap() + "\n";
+        crate::golden::assert_golden("delegate_tool_spec.json", &actual);
+    }
+
+    #[test]
     fn delegate_schema_requires_target_and_matches_public_role_category_ownership() {
         let specs = crate::META_OPS.iter().map(|name| tool_spec(name)).collect();
         let visible =

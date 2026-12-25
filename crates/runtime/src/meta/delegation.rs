@@ -629,6 +629,75 @@ pub(crate) async fn cleanup_delegates(
 mod tests {
     use super::*;
 
+    /// The dispatch decision for every accepted and refused spelling, byte for byte.
+    #[test]
+    fn delegate_resolution_matrix_is_locked() {
+        const ACCEPTED: [&str; 10] = [
+            "explorer",
+            "worker",
+            "reviewer",
+            "web_researcher",
+            "planner",
+            "advisor",
+            "oracle",
+            "multimodal_looker",
+            "multimodallooker",
+            "evaluator",
+        ];
+        const REFUSED: [&str; 12] = [
+            "Worker",
+            "PLANNER",
+            "webresearcher",
+            "WebResearcher",
+            "Oracle",
+            "MultimodalLooker",
+            "orchestrator",
+            "Orchestrator",
+            "compactor",
+            "image_generator",
+            "unknown",
+            "",
+        ];
+        let resolve = |role: &str, category: Option<&str>| {
+            let mut input = serde_json::json!({"role": role});
+            if let Some(category) = category {
+                input["category"] = category.into();
+            }
+            let target: DelegateTarget = serde_json::from_value(input.clone()).unwrap();
+            match target.resolve() {
+                Ok((role, category)) => {
+                    serde_json::json!({"input": input, "ok": [role, category]})
+                }
+                Err(error) => serde_json::json!({"input": input, "error": error}),
+            }
+        };
+        let categories: Vec<_> = std::iter::once(None)
+            .chain(
+                config::agent_categories::CategoryId::ALL
+                    .iter()
+                    .map(|id| Some(id.as_str())),
+            )
+            .chain(["plan", "deep", "unknown"].map(Some))
+            .collect();
+        let mut rows = Vec::new();
+        for role in ACCEPTED {
+            rows.extend(categories.iter().map(|category| resolve(role, *category)));
+        }
+        for role in REFUSED {
+            rows.extend([None, Some("quick")].map(|category| resolve(role, category)));
+        }
+        for role in ACCEPTED.into_iter().chain(REFUSED) {
+            let input = serde_json::json!({"role": role});
+            let error = misplaced_target_error(&input);
+            rows.push(serde_json::json!({"misplaced": input, "error": error}));
+        }
+        let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        crate::golden::assert_golden(
+            "delegate_resolve_matrix.json",
+            &format!("[\n{}\n]\n", rows.join(",\n")),
+        );
+    }
+
     #[tokio::test]
     async fn accepted_clean_stop_refuses_delegate_before_begin_without_registering_a_child() {
         use crate::{AgentInvocationContext, AgentModel, Role, RuntimeError};

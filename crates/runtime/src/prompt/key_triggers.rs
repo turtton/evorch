@@ -219,6 +219,14 @@ mod tests {
         assert_eq!(render_key_triggers(&sources), render_key_triggers(&sources));
     }
 
+    #[test]
+    fn default_key_triggers_bytes_are_locked() {
+        crate::golden::assert_golden(
+            "key_triggers_default.md",
+            &render_key_triggers(&default_role_triggers()),
+        );
+    }
+
     // Given: delegate できる 8 ロール (Orchestrator は root 専用)
     // When: default_role_triggers を構築する
     // Then: Orchestrator を除く全ロール分のエントリがツール一覧なしの用途説明で固定順に並ぶ
