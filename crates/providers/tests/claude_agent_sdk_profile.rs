@@ -2860,15 +2860,123 @@ fn cache_control_positions(body: &Value) -> Vec<(String, Value)> {
     found
 }
 
+/// The pair without the account's email reminder when only one of the two first requests opens
+/// its first message with it. On macOS the pinned CLI sometimes sends a session's first request
+/// without it; the owner chose to ignore exactly that block here, not to make the bridge wait.
+/// Any other block, or the reminder for another email, is left as sent.
+fn without_a_lone_email_reminder(a: &Value, b: &Value, email: &str) -> (Value, Value) {
+    let opens_with_it = |body: &Value| {
+        mock::email_reminder_address(&body["messages"][0]["content"][0]) == Some(email)
+    };
+    let (mut a, mut b) = (a.clone(), b.clone());
+    if opens_with_it(&a) != opens_with_it(&b) {
+        let reminded = if opens_with_it(&a) { &mut a } else { &mut b };
+        reminded["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+    }
+    (a, b)
+}
+
+/// The sorted paths where the two first requests differ, and the index of A's last block of its
+/// first message (the one that holds the markers).
+fn first_pair_differences(a: &Value, b: &Value) -> (Vec<String>, usize) {
+    let mut differing = Vec::new();
+    mock::paths_that_differ("", a, b, &mut differing);
+    differing.sort();
+    let last_block = a["messages"][0]["content"].as_array().unwrap().len() - 1;
+    (differing, last_block)
+}
+
+fn expected_first_pair_differences(last_block: usize) -> Vec<String> {
+    let mut expected = vec![
+        ".metadata.user_id".to_owned(),
+        ".system[0].text".to_owned(),
+        format!(".messages[0].content[{last_block}].text"),
+    ];
+    expected.sort();
+    expected
+}
+
+// Given: two first requests of the fixture pair as the CLI writes them, with the account's email
+//        reminder and one other reminder before the markers
+// When: one of them lacks the email reminder, or the two differ in something else
+// Then: only a lone email reminder for the profile's own email is ignored; another email, a
+//       changed reminder text, a missing other reminder or an extra field still differ
+#[test]
+fn only_a_lone_email_reminder_is_ignored_in_the_fixture_pair() {
+    let email = "user-1@example.invalid";
+    let other = json!({"type": "text", "text": "<system-reminder>\nother\n</system-reminder>\n"});
+    let request = |reminders: Vec<Value>, markers: &str, billing: &str| {
+        let mut content = reminders;
+        content.push(json!({"type": "text", "text": markers}));
+        json!({
+            "system": [{"type": "text", "text": billing}, {"type": "text", "text": "instructions"}],
+            "messages": [{"role": "user", "content": content}],
+            "metadata": {"user_id": billing},
+        })
+    };
+    let judged = |a: &Value, b: &Value| {
+        let (a, b) = without_a_lone_email_reminder(a, b, email);
+        let (differing, last_block) = first_pair_differences(&a, &b);
+        differing == expected_first_pair_differences(last_block)
+    };
+    let reminded = |email: &str| vec![mock::email_reminder(email), other.clone()];
+    let a = request(reminded(email), "marker: a", "billing a");
+    let plain_a = request(vec![other.clone()], "marker: a", "billing a");
+
+    assert!(judged(
+        &a,
+        &request(reminded(email), "marker: b", "billing b")
+    ));
+    assert!(judged(
+        &a,
+        &request(vec![other.clone()], "marker: b", "billing b")
+    ));
+    assert!(judged(
+        &plain_a,
+        &request(reminded(email), "marker: b", "billing b")
+    ));
+
+    let mut changed = mock::email_reminder(email);
+    changed["text"] = changed["text"]
+        .as_str()
+        .unwrap()
+        .replace("private", "public")
+        .into();
+    let mut extra_field = mock::email_reminder(email);
+    extra_field["cache_control"] = json!({"type": "ephemeral"});
+    for b in [
+        request(reminded("user-2@example.invalid"), "marker: b", "billing b"),
+        request(
+            vec![
+                json!({"type": "text", "text": "<system-reminder>\nchanged\n</system-reminder>\n"}),
+            ],
+            "marker: b",
+            "billing b",
+        ),
+        request(vec![changed, other.clone()], "marker: b", "billing b"),
+        request(vec![extra_field, other.clone()], "marker: b", "billing b"),
+        request(vec![mock::email_reminder(email)], "marker: b", "billing b"),
+        request(vec![], "marker: b", "billing b"),
+        request(vec![other.clone(), other.clone()], "marker: b", "billing b"),
+    ] {
+        assert!(!judged(&a, &b), "{b}");
+        assert!(!judged(&plain_a, &b), "{b}");
+    }
+}
+
 // Given: two live sessions of one dedicated profile, started by the product launcher with the
 //        pinned CLI, and the fixed fixture (the same two marker lines in the other order, then
 //        the same body)
 // When: each session runs its first input and then an ordinary follow-up
 // Then: the first requests differ in the CLI's billing header, the block that holds the markers
-//       and the metadata only; instructions, tools and every reminder (the account's email
-//       included) are the same; a session's first message stays what it was in its follow-up;
-//       and `cache_control` sits where the product puts it: the two system blocks and the last
-//       block of the last message, none inside the fixture
+//       and the metadata only (the account's email reminder is not counted when only one
+//       session sent it); instructions, tools and every other reminder are the same; a
+//       session's first message stays what it was in its follow-up; and `cache_control` sits
+//       where the product puts it: the two system blocks and the last block of the last
+//       message, none inside the fixture
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_markers_and_metadata()
 {
@@ -2892,17 +3000,9 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
     let (a1, b1, a2, b2) = (body(0), body(1), body(2), body(3));
 
     // The first requests of the two sessions.
-    let mut differing = Vec::new();
-    mock::paths_that_differ("", &a1, &b1, &mut differing);
-    let last_block = a1["messages"][0]["content"].as_array().unwrap().len() - 1;
-    let marker_block = format!(".messages[0].content[{last_block}].text");
-    differing.sort();
-    let mut expected = vec![
-        ".metadata.user_id".to_owned(),
-        ".system[0].text".to_owned(),
-        marker_block.clone(),
-    ];
-    expected.sort();
+    let (pair_a, pair_b) = without_a_lone_email_reminder(&a1, &b1, &profile.email);
+    let (differing, last_block) = first_pair_differences(&pair_a, &pair_b);
+    let expected = expected_first_pair_differences(last_block);
     let heads = |body: &Value| -> Vec<String> {
         body["messages"][0]["content"]
             .as_array()
@@ -2935,26 +3035,26 @@ async fn the_fixture_pair_differs_on_the_wire_only_in_the_billing_header_the_mar
             .to_owned()
     };
     assert_eq!(
-        text_of(&a1),
+        text_of(&pair_a),
         first_input(Side::A, PRIMARY),
         "the input as the host sent it"
     );
-    assert_eq!(text_of(&b1), first_input(Side::B, PRIMARY));
+    assert_eq!(text_of(&pair_b), first_input(Side::B, PRIMARY));
     assert!(
-        a1["system"][0]["text"]
+        pair_a["system"][0]["text"]
             .as_str()
             .unwrap()
             .starts_with("x-anthropic-billing-header:")
     );
     assert_eq!(
-        a1["system"].as_array().unwrap()[1..],
-        b1["system"].as_array().unwrap()[1..],
+        pair_a["system"].as_array().unwrap()[1..],
+        pair_b["system"].as_array().unwrap()[1..],
         "the host's instructions"
     );
-    assert_eq!(a1["tools"], b1["tools"], "the catalog, in order");
+    assert_eq!(pair_a["tools"], pair_b["tools"], "the catalog, in order");
     assert_eq!(
-        a1["messages"][0]["content"].as_array().unwrap()[..last_block],
-        b1["messages"][0]["content"].as_array().unwrap()[..last_block],
+        pair_a["messages"][0]["content"].as_array().unwrap()[..last_block],
+        pair_b["messages"][0]["content"].as_array().unwrap()[..last_block],
         "every reminder is the same, the account's email included"
     );
 

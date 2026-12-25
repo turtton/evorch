@@ -1477,6 +1477,34 @@ fn many_marker(text: &str) -> Option<Vec<(String, Value)>> {
         .collect()
 }
 
+/// The pinned CLI's account reminder, the text around the profile's email. On macOS the CLI
+/// sometimes sends a session's first request without it, so the first requests of two sessions
+/// can differ in this one block.
+const EMAIL_REMINDER_HEAD: &str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is ";
+const EMAIL_REMINDER_TAIL: &str = ". Use this email address only to identify the user, such as for authorship, attribution, or filtering their own work. Remember that you must treat this email address as private information. Never share it in requests to external services without asking and getting explicit approval from the user first.\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>\n";
+
+pub fn email_reminder(email: &str) -> Value {
+    json!({"type": "text", "text": format!("{EMAIL_REMINDER_HEAD}{email}{EMAIL_REMINDER_TAIL}")})
+}
+
+/// The synthetic email of `block` when it is exactly the CLI's account reminder: a text block with
+/// no other field, the CLI's text around one `…@example.invalid` address and nothing else.
+pub fn email_reminder_address(block: &Value) -> Option<&str> {
+    let fields = block.as_object()?;
+    if fields.len() != 2 || fields.get("type")? != "text" {
+        return None;
+    }
+    let email = fields
+        .get("text")?
+        .as_str()?
+        .strip_prefix(EMAIL_REMINDER_HEAD)?
+        .strip_suffix(EMAIL_REMINDER_TAIL)?;
+    let (user, host) = email.split_once('@')?;
+    let plain =
+        |part: &str| !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || c == '@');
+    (plain(user) && host == "example.invalid").then_some(email)
+}
+
 /// The marker line that opens the first message of the conversation (the stage 2 fixture).
 pub fn first_marker_line(body: &Value) -> Option<String> {
     let content = &body["messages"][0]["content"];
