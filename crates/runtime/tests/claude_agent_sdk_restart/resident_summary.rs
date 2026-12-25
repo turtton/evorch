@@ -647,7 +647,7 @@ async fn a_restart_summary_of_a_lost_copy_waits_for_a_full_table_and_resumes_whe
     let mut restarted = cold_boot_of(rig, run, original, session_before, cold, || {}).await;
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     let permit = held.take().expect("the place is held");
-    assert_summarized_restart_with(restarted, "copy_missing", false, Some(permit)).await;
+    assert_summarized_restart_with(restarted, "copy_missing", false, Some(permit), None).await;
 }
 
 // Given: the restart summary of a lost copy (3b) that waits for a place that someone else holds,
@@ -747,7 +747,7 @@ async fn manual_resume(
 
 /// Asserts the refusal of the entry for a run the Claude Agent SDK backend served and that has
 /// finished (turtton/evorch#1820). The text is one of two (blocked, or releasing its session);
-/// they share the part that tells the operator the run cannot be continued.
+/// they share the parts that say the run has finished and that nothing was sent.
 fn assert_refused_as_a_finished_sdk_run(result: &Result<RunId, runtime::RuntimeError>) {
     assert!(
         matches!(
@@ -755,7 +755,7 @@ fn assert_refused_as_a_finished_sdk_run(result: &Result<RunId, runtime::RuntimeE
             Err(runtime::RuntimeError::RunRestoreFailed {
                 reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
                 ..
-            }) if reason.contains("cannot be continued in this build")
+            }) if reason.contains("has finished") && reason.contains("nothing was sent")
         ),
         "{result:?}"
     );

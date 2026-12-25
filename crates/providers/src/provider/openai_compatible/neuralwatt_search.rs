@@ -53,7 +53,7 @@ fn sanitize(error: ProviderError) -> ProviderError {
         ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {
             detail: "Neuralwatt web search response JSON is invalid".into(),
         },
-        ProviderError::Request(_) => {
+        ProviderError::Request(_) | ProviderError::CapabilityRefused { .. } => {
             ProviderError::Request("Neuralwatt web search request failed".into())
         }
         ProviderError::Transport { .. } => ProviderError::Transport {
@@ -258,6 +258,7 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             Err(HostedWebSearchError::Unsupported) => observer.emit_failed(&invalid(
                 "search was not confirmed or the tool is unsupported",
             )),
+            Err(HostedWebSearchError::Refused(_)) => {}
         }
         result
     }

@@ -58,8 +58,9 @@ impl DataSource {
         }
     }
     /// Whether `feature` may start this source: the stored artifact bytes go to the Artifacts
-    /// pane and to the View (Browser) pane, which shows images itself; everything else of the
-    /// browser area is the Browser's alone.
+    /// pane and to the View (Browser) pane, which shows images itself and hands a verified one
+    /// to the default app on request; everything else of the browser area is the Browser's
+    /// alone.
     fn owned_by(&self, feature: FeatureId) -> bool {
         match self {
             Self::Artifact(_) => matches!(feature, FeatureId::Artifacts | FeatureId::Browser),

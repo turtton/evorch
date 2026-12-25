@@ -77,6 +77,43 @@ export function modelIds(models) {
   return ids;
 }
 
+const MODEL_VALUE = /^[A-Za-z0-9._:\[\]-]{1,128}$/;
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+// What one row of the CLI's model list says about reasoning effort: `null` when it says nothing
+// (neither `supportsEffort` nor `supportedEffortLevels`), `{ supports, levels }` (a field the row
+// omits is `null`) when it does, and `{ invalid: true }` when a field is of another type.
+function effortOf(row) {
+  const supports = row?.supportsEffort;
+  const levels = row?.supportedEffortLevels;
+  const supportsAbsent = supports === undefined || supports === null;
+  const levelsAbsent = levels === undefined || levels === null;
+  if (supportsAbsent && levelsAbsent) return null;
+  if (!supportsAbsent && typeof supports !== "boolean") return { invalid: true };
+  let kept = null;
+  if (!levelsAbsent) {
+    if (!Array.isArray(levels) || levels.some((level) => typeof level !== "string")) return { invalid: true };
+    kept = EFFORT_LEVELS.filter((level) => levels.includes(level));
+  }
+  return { supports: supportsAbsent ? null : supports, levels: kept };
+}
+
+// What the CLI says about reasoning effort per model, from its initialize answer: for each of the
+// first `MAX_MODEL_ROWS` rows whose value is in a closed alphabet, the value, the id it resolves
+// to (a Claude id, else `null`) and the effort data. The host matches the model it launched with
+// against these rows. Nothing else of a row (display names, descriptions) is kept or sent.
+export function modelEfforts(models) {
+  if (!Array.isArray(models)) return [];
+  const rows = [];
+  for (const row of models.slice(0, MAX_MODEL_ROWS)) {
+    const value = row?.value;
+    if (typeof value !== "string" || !MODEL_VALUE.test(value)) continue;
+    const resolved = typeof row.resolvedModel === "string" && MODEL_ID.test(row.resolvedModel) ? row.resolvedModel : null;
+    rows.push({ value, resolved, effort: effortOf(row) });
+  }
+  return rows;
+}
+
 // The service's answer for the credential, as the CLI wrote it into its global configuration
 // after its own `GET /api/oauth/profile`. A record that was not written after `notBeforeMs`
 // (the bridge's start) proves nothing about this launch and yields `null`, as does anything

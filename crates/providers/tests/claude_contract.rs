@@ -7,6 +7,10 @@ use std::sync::Arc;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+#[allow(dead_code)]
+#[path = "support/claude_models.rs"]
+mod models;
+
 fn request() -> ChatRequest {
     serde_json::from_value(json!({ "model": "claude-test", "max_tokens": 1024,
         "messages": [{"role":"system", "content":[{"type":"text", "text":"stable instructions".repeat(100)}]},
@@ -31,6 +35,7 @@ fn send_response() -> Value {
 #[tokio::test]
 async fn adaptive_reasoning_is_model_validated_on_the_api_key_wire() {
     let server = MockServer::start().await;
+    models::mount_models(&server, &[models::adaptive("claude-sonnet-4-6")]).await;
     Mock::given(method("POST"))
         .and(path("/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(send_response()))
@@ -43,7 +48,7 @@ async fn adaptive_reasoning_is_model_validated_on_the_api_key_wire() {
     let auth = ProviderAuth::new("fixture-token");
     let api = AnthropicClient::new(config(&server)).unwrap();
     api.send(&auth, &input).await.unwrap();
-    let captured = server.received_requests().await.unwrap();
+    let captured = models::received(&server, "POST").await;
     // API-key requests carry the thinking/effort mapping but none of the Claude Code
     // transport: no context_management beta, beta header, or CLI identity.
     let api_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
@@ -64,16 +69,25 @@ async fn adaptive_reasoning_is_model_validated_on_the_api_key_wire() {
 // Given: Claude Fable 5.2, a thinking-required xhigh model, including a dated snapshot
 // When: xhigh is sent over the API-key transport
 // Then: the wire carries adaptive thinking and the effort, and no context_management or beta
-// header; an invalid snapshot sends no controls.
+// header; an unrecognised snapshot is not listed by the Models API, so it is refused before
+// sending and makes no inference request.
 #[tokio::test]
 async fn fable_5_2_xhigh_reaches_the_api_key_wire() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(send_response()))
-        .expect(3)
+        .expect(2)
         .mount(&server)
         .await;
+    models::mount_models(
+        &server,
+        &[
+            models::always_thinking("claude-fable-5-2"),
+            models::always_thinking("claude-fable-5-2-20261017"),
+        ],
+    )
+    .await;
     let auth = ProviderAuth::new("fixture-token");
     let api = AnthropicClient::new(config(&server)).unwrap();
     let mut input = request();
@@ -82,11 +96,18 @@ async fn fable_5_2_xhigh_reaches_the_api_key_wire() {
         input.model = model.into();
         api.send(&auth, &input).await.unwrap();
     }
-    // An unrecognised suffix is not a Fable 5.2 snapshot: the API-key wire stays silent.
+    // An unrecognised suffix is not a Fable 5.2 snapshot: the Models API does not list it.
     input.model = "claude-fable-5-2-custom".into();
-    api.send(&auth, &input).await.unwrap();
+    let refused = api.send(&auth, &input).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("no capability data for claude-fable-5-2-custom"),
+        "{refused}"
+    );
 
-    let captured = server.received_requests().await.unwrap();
+    let captured = models::received(&server, "POST").await;
+    assert_eq!(captured.len(), 2);
     for sent in &captured[..2] {
         let api_body: Value = serde_json::from_slice(&sent.body).unwrap();
         assert_eq!(
@@ -96,10 +117,6 @@ async fn fable_5_2_xhigh_reaches_the_api_key_wire() {
         assert_eq!(api_body["output_config"], json!({"effort":"xhigh"}));
         assert!(api_body.get("context_management").is_none());
         assert!(!sent.headers.contains_key("anthropic-beta"));
-    }
-    let unrecognised: Value = serde_json::from_slice(&captured[2].body).unwrap();
-    for field in ["thinking", "output_config", "context_management"] {
-        assert!(unrecognised.get(field).is_none(), "{field}");
     }
 }
 
@@ -312,9 +329,10 @@ async fn request_started_records_the_effort_actually_sent() {
     Mock::given(method("POST"))
         .and(path("/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(send_response()))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
+    models::mount_models(&server, &[models::always_thinking("claude-opus-5-5")]).await;
     let bus = Arc::new(event_bus::EventBus::new(32));
     let mut receiver = bus.subscribe();
     let config = || AnthropicConfig {
@@ -330,13 +348,14 @@ async fn request_started_records_the_effort_actually_sent() {
         .send(&auth, &input)
         .await
         .unwrap();
-    // A model without a known effort mapping sends nothing, and records nothing.
+    // A model the Models API does not describe is refused before sending: nothing is sent and no
+    // request is recorded.
     input.model = "some-gateway/claude".into();
     AnthropicClient::new(config())
         .unwrap()
         .send(&auth, &input)
         .await
-        .unwrap();
+        .unwrap_err();
 
     // Every send has completed, so its RequestStarted is already published.
     let efforts: Vec<_> = receiver
@@ -351,5 +370,5 @@ async fn request_started_records_the_effort_actually_sent() {
         })
         .collect();
 
-    assert_eq!(efforts, [Some("high".to_owned()), None]);
+    assert_eq!(efforts, [Some("high".to_owned())]);
 }

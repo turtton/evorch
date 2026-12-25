@@ -187,7 +187,7 @@ async fn saved_command_reports_completion_or_failure_and_never_starts_an_agent_t
                 matches!(result.as_slice(), [HostEvent::ChatNotice { thread_id, text, .. }]
                 if thread_id == "thread" && if max_bytes == 0 {
                     text.starts_with("Could not compact saved conversation")
-                } else { text.contains("complete. Use /continue") })
+                } else { text.contains("complete. Use the Continue button with an empty composer") })
             );
             assert!(sink.service_mut().poll().is_empty());
             assert!(!sink.service().has_background_work());

@@ -80,6 +80,7 @@ pub const fn failure_class(error: &ProviderError, cut: bool) -> &'static str {
         ProviderError::Subscription(_) => "subscription",
         ProviderError::SignInRequired { .. } => "sign_in_required",
         ProviderError::Request(_) => "request",
+        ProviderError::CapabilityRefused { .. } => "capability_refused",
         ProviderError::Transport { .. } => "transport",
         ProviderError::RetriesExhausted { .. } => "retries_exhausted",
     }

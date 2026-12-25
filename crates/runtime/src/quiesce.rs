@@ -81,8 +81,11 @@ pub(crate) struct Coordinator {
     clean_retirement: watch::Sender<bool>,
     pub(crate) checkpoint_gate: Mutex<()>,
     pub(crate) manual_launch_gate: Mutex<()>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "recovery-test-support"))]
     fault: Mutex<Option<StorageStep>>,
+    // A fault the snapshot commit of one run arms once its history holds this many checkpoints.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    fault_after_commit: Mutex<Option<(RunId, usize)>>,
 }
 #[derive(Default)]
 struct Inner {
@@ -269,19 +272,37 @@ impl Default for Coordinator {
             clean_retirement: watch::channel(false).0,
             checkpoint_gate: Mutex::new(()),
             manual_launch_gate: Mutex::new(()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "recovery-test-support"))]
             fault: Mutex::default(),
+            #[cfg(any(test, feature = "recovery-test-support"))]
+            fault_after_commit: Mutex::default(),
         }
     }
 }
 impl Coordinator {
+    /// Test seam: the next intent save after a snapshot commit of `run` whose history holds at
+    /// least `checkpoints` checkpoints fails, so that the run's committed record is on disk and
+    /// the host's state for it (the quiesce intent) is not.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub(crate) fn arm_save_fault_after_checkpoint_commit(&self, run: RunId, checkpoints: usize) {
+        *self.fault_after_commit.lock().unwrap() = Some((run, checkpoints));
+    }
+    /// Called by a snapshot write right after its commit, before the intent save.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub(crate) fn snapshot_committed(&self, run: RunId, checkpoints: usize) {
+        let mut armed = self.fault_after_commit.lock().unwrap();
+        if armed.is_some_and(|(target, least)| target == run && checkpoints >= least) {
+            *armed = None;
+            *self.fault.lock().unwrap() = Some(StorageStep::Save);
+        }
+    }
     pub(crate) fn replay_revoked(&self, run: RunId, incarnation: &str) -> bool {
         self.lock().intents.get(&run).is_some_and(|intent| {
             intent.incarnation == incarnation && intent.replay_secret_detected
         })
     }
     pub(crate) fn storage_step(&self, step: StorageStep) -> Result<(), String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "recovery-test-support"))]
         {
             let mut fault = self.fault.lock().unwrap();
             if *fault == Some(step) {

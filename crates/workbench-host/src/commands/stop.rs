@@ -197,7 +197,7 @@ impl CommandService {
                         return vec![HostEvent::ChatNotice {
                             outcome: NoticeOutcome::NotApplied,
                             thread_id,
-                            text: "Already stopped; use /continue or send a message to resume"
+                            text: "Already stopped; use the Continue button with an empty composer or send a message to resume"
                                 .into(),
                         }];
                     }

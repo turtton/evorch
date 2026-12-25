@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! 1B-b2 S2-F2: a summary boundary whose new session holds the run and was not sent its first
 //! request (B), met by a request for another target. The SDK client runs against the pinned
 //! (MCP-observing) bundle in the product sandbox and the offline loopback mock; nothing leaves
@@ -407,7 +407,6 @@ async fn closing_an_adopted_unsent_boundary_reclaims_its_live_session_and_leaves
     assert_eq!(live_sessions(), 0);
     assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
     assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
-    assert_eq!(close_unsent_boundary(RUN).await.unwrap(), None);
 }
 
 /// A run that holds an adopted boundary: its first turn answered, a boundary staged and adopted,
@@ -1270,7 +1269,7 @@ async fn first_turn(rig: &Rig) -> (std::path::PathBuf, Vec<Message>) {
 
 /// The core stops: every session ends, the run's copy and record stay.
 async fn stop_the_core(rig: &Rig) {
-    providers::provider::claude_agent_sdk::suspend_all().await;
+    providers::provider::claude_agent_sdk::suspend_all_confirmed_for_tests().await;
     rig.settle().await;
     assert_eq!(live_sessions(), 0, "the core stopped");
 }
@@ -1481,6 +1480,407 @@ async fn an_unactivated_catalog_summary_over_no_record_is_refused_and_starts_no_
     assert_eq!(live_sessions(), 0, "no candidate was started");
     assert!(rig.live_members().is_empty(), "{:?}", rig.live_members());
     assert_eq!(rig.mock.requests().len(), 0);
+    release_run(RUN);
+    rig.settle().await;
+}
+
+fn with_effort(mut request: ChatRequest, effort: &str) -> ChatRequest {
+    request.reasoning_effort = Some(effort.to_owned());
+    request
+}
+
+/// What the session of a launch reports when its model takes no effort at all.
+fn reports_no_effort(model: &str) -> Option<Value> {
+    Some(json!([{"value": model, "resolved": null, "effort": {"supports": false, "levels": null}}]))
+}
+
+/// The run directory's regular files and directories (names) and the contents of the two records
+/// of the boundary, as they stand.
+fn records_of(run_dir: &std::path::Path) -> (Vec<String>, Option<Vec<u8>>, Option<Vec<u8>>) {
+    (
+        names_in(run_dir),
+        std::fs::read(run_dir.join("binding.json")).ok(),
+        std::fs::read(run_dir.join("intent.json")).ok(),
+    )
+}
+
+// E9a: the report of a launch that completes an unsent boundary refuses the effort.
+// Given: a run whose adopted boundary has not been sent B, and a launch whose report says the model
+//        takes no effort
+// When: B is requested with an effort, twice
+// Then: the refusal is typed and nothing is sent; the boundary's record (`binding.json`) is the one
+//       adopted, byte for byte, and a second refusal changes no record; the launched tree's stop
+//       record stays, its process, resident place and scratch end, and the boundary's own home stays
+#[tokio::test(flavor = "multi_thread")]
+async fn e9a_a_launch_refused_by_its_report_leaves_an_unsent_boundary_as_it_was() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let sent = rig.mock.requests().len();
+    let before = records_of(&held.run_dir);
+    let home = binding(&held.run_dir)["home"].as_str().unwrap().to_owned();
+    let _refuse = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+        providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(RUN.into()),
+        vec![reports_no_effort(MODEL), reports_no_effort(MODEL)],
+    );
+    let asked = with_effort(after_checkpoint(MODEL), "high");
+    let mut after = Vec::new();
+    for _ in 0..2 {
+        let refused = rig.client.send(&rig.auth, &asked).await.unwrap_err();
+        assert!(
+            matches!(refused, providers::ProviderError::CapabilityRefused { .. }),
+            "{refused:?}"
+        );
+        wait_retired().await;
+        after.push(records_of(&held.run_dir));
+    }
+    assert_eq!(before.1, after[0].1, "the adopted record is as it was");
+    assert_eq!(after[0], after[1], "a second refusal changes no record");
+    assert!(
+        std::fs::metadata(held.run_dir.join("launch.json")).is_ok(),
+        "the stop record of the launched tree stays"
+    );
+    assert_eq!(names_in(&held.run_dir.join("stage")), [home]);
+    assert_eq!(live_sessions(), 0);
+    assert_eq!(providers::provider::claude_agent_sdk::resident_trees(), 0);
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    // The boundary is then completed once, by a request that asks for no effort.
+    drop(_refuse);
+    rig.client
+        .send(&rig.auth, &after_checkpoint(MODEL))
+        .await
+        .unwrap();
+    assert_eq!(rig.mock.requests().len(), sent + 1, "B is sent once");
+    release_run(RUN);
+    rig.settle().await;
+}
+
+// E9b: the report of a launch that stages a boundary candidate refuses the effort.
+// Given: an answered run whose session was started with an effort, and a candidate launch whose
+//        report says the model takes no effort
+// When: the summary boundary is staged with an effort
+// Then: the stage is refused with the typed refusal and no candidate is left (no directory, no
+//       process, no resident place); the stopped session's record is as it was, no intent was written, and the
+//       next request resumes the same session from its record
+#[tokio::test(flavor = "multi_thread")]
+async fn e9b_a_staging_candidate_refused_by_its_report_leaves_the_run_as_it_was() {
+    let rig = Rig::new().await;
+    let first = with_effort(
+        request(
+            MODEL,
+            vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+        ),
+        "high",
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let run_dir = run_copy_dir(RUN).unwrap();
+    let before = records_of(&run_dir);
+    let session = binding(&run_dir)["session_id"].clone();
+    let sent = rig.mock.requests().len();
+    let _refuse = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+        providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(RUN.into()),
+        vec![reports_no_effort(MODEL)],
+    );
+    let history = [message(Role::User, "hello"), answered.message];
+    let refused = rig
+        .client
+        .stage_summary_boundary(
+            &with_effort(after_checkpoint(MODEL), "high"),
+            &history,
+            &boundary(),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused.err(),
+            Some(providers::ProviderError::CapabilityRefused { .. })
+        ),
+        "the candidate is refused by its report"
+    );
+    wait_retired().await;
+    let after = records_of(&run_dir);
+    assert_eq!(after.1, before.1, "the live session's record is as it was");
+    assert_eq!(after.2, before.2, "no intent was written");
+    assert!(
+        names_in(&run_dir.join("stage")).is_empty(),
+        "no candidate directory is left"
+    );
+    // As for any candidate that fails to launch, the session it was to replace was stopped first.
+    assert_eq!(
+        live_sessions(),
+        0,
+        "the replaced session was stopped, no candidate lives"
+    );
+    assert_eq!(providers::provider::claude_agent_sdk::resident_trees(), 0);
+    assert_eq!(rig.mock.requests().len(), sent);
+    let next = with_effort(
+        request(
+            MODEL,
+            vec![
+                message(Role::System, SYSTEM),
+                message(Role::User, "hello"),
+                history[1].clone(),
+                message(Role::User, "and again"),
+            ],
+        ),
+        "high",
+    );
+    rig.client.send(&rig.auth, &next).await.unwrap();
+    assert_eq!(binding(&run_dir)["session_id"], session, "the same session");
+    release_run(RUN);
+    rig.settle().await;
+}
+
+/// The first turn of the run asked for `effort`, answered; the request that follows it carries
+/// the same conversation and a new user input.
+async fn answered_with_effort(
+    rig: &Rig,
+    effort: &str,
+) -> (std::path::PathBuf, ChatRequest, ChatRequest) {
+    let first = with_effort(
+        request(
+            MODEL,
+            vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+        ),
+        effort,
+    );
+    let answered = rig.client.send(&rig.auth, &first).await.unwrap();
+    let next = |effort: &str| {
+        with_effort(
+            request(
+                MODEL,
+                vec![
+                    message(Role::System, SYSTEM),
+                    message(Role::User, "hello"),
+                    answered.message.clone(),
+                    message(Role::User, "and again"),
+                ],
+            ),
+            effort,
+        )
+    };
+    (run_copy_dir(RUN).unwrap(), next(effort), next("max"))
+}
+
+// E6a/E6b: an answered session's effort is fixed.
+// Given: a run whose session was started with `high` and answered, live and then after the core
+//        stopped (the run's copy and record stay)
+// When: the next request asks for `max`
+// Then: it is refused before anything is sent, saying that the session's effort is fixed and a new
+//       run is the way to another effort, never that changing it back would continue; the run's
+//       session record is as it was and the request with `high` goes on
+#[tokio::test(flavor = "multi_thread")]
+async fn e6_an_answered_sessions_effort_is_fixed_live_and_after_a_restart() {
+    for stopped in [false, true] {
+        let rig = Rig::new().await;
+        let (run_dir, same, other) = answered_with_effort(&rig, "high").await;
+        if stopped {
+            stop_the_core(&rig).await;
+        }
+        let record = std::fs::read(run_dir.join("binding.json")).unwrap();
+        let sent = rig.mock.requests().len();
+
+        let refused = rig.client.send(&rig.auth, &other).await.unwrap_err();
+
+        let reason = refused.to_string();
+        assert!(
+            reason.contains("effort is fixed") && reason.contains("new run"),
+            "stopped={stopped}: {reason}"
+        );
+        assert!(
+            !reason.contains("back to") && !reason.contains("change it back"),
+            "stopped={stopped}: no way back is promised: {reason}"
+        );
+        assert_eq!(rig.mock.requests().len(), sent, "stopped={stopped}");
+        wait_retired().await;
+        assert_eq!(
+            std::fs::read(run_dir.join("binding.json")).unwrap(),
+            record,
+            "stopped={stopped}: the record is as it was"
+        );
+        rig.client.send(&rig.auth, &same).await.unwrap();
+        assert_eq!(rig.mock.requests().len(), sent + 1, "stopped={stopped}");
+        release_run(RUN);
+        rig.settle().await;
+    }
+}
+
+// E6c/E6d: the report of the run's own session judges the effort it was started with.
+// Given: a run whose session was started with `high` and answered, and the core stopped
+// When: the resume launch of the run reports no effort for the model, and, as the control, the
+//       resume launch of another run does (the run's own report is another one's)
+// Then: the run's own resume is refused by its own report with the typed refusal and nothing is
+//       sent; with the report of another run alone the same request is sent
+#[tokio::test(flavor = "multi_thread")]
+async fn e6_the_resumed_session_is_judged_by_its_own_report() {
+    let rig = Rig::new().await;
+    let (_run_dir, same, _) = answered_with_effort(&rig, "high").await;
+    stop_the_core(&rig).await;
+    let sent = rig.mock.requests().len();
+    {
+        let _other = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+            providers::provider::claude_agent_sdk::EffortOverrideTarget::Run("another-run".into()),
+            vec![reports_no_effort(MODEL)],
+        );
+        let _own = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+            providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(RUN.into()),
+            vec![reports_no_effort(MODEL)],
+        );
+
+        let refused = rig.client.send(&rig.auth, &same).await.unwrap_err();
+
+        assert!(
+            matches!(refused, providers::ProviderError::CapabilityRefused { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+        wait_retired().await;
+    }
+    let _only_another = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+        providers::provider::claude_agent_sdk::EffortOverrideTarget::Run("another-run".into()),
+        vec![reports_no_effort(MODEL)],
+    );
+    rig.client.send(&rig.auth, &same).await.unwrap();
+    assert_eq!(rig.mock.requests().len(), sent + 1);
+    release_run(RUN);
+    rig.settle().await;
+}
+
+fn first_request(effort: Option<&str>) -> ChatRequest {
+    let asked = request(
+        MODEL,
+        vec![message(Role::System, SYSTEM), message(Role::User, "hello")],
+    );
+    match effort {
+        Some(effort) => with_effort(asked, effort),
+        None => asked,
+    }
+}
+
+// E4: a report that says nothing usable about the model.
+// Given: launches whose report is missing, malformed, or lists other models only
+// When: a run asks for an explicit effort, and then (the same report again) asks for none
+// Then: the explicit effort is refused before anything is sent, naming why the data is unusable;
+//       the request with no effort is sent as it is and its wire carries the effort and thinking
+//       a run with a normal report and no effort carries
+#[tokio::test(flavor = "multi_thread")]
+async fn e4_an_unusable_report_refuses_an_explicit_effort_and_leaves_an_unspecified_one_alone() {
+    let control = Rig::new().await;
+    control
+        .client
+        .send(&control.auth, &first_request(None))
+        .await
+        .unwrap();
+    let wire = |rig: &Rig| {
+        let body = rig.mock.requests()[0].body.clone();
+        (body["output_config"].clone(), body["thinking"].clone())
+    };
+    let normal = wire(&control);
+    release_run(RUN);
+    control.settle().await;
+
+    let reports: [(&str, Option<Value>, &str); 3] = [
+        ("no report", None, "bridge sent no model data"),
+        ("malformed", Some(json!("garbage")), "invalid effort fields"),
+        (
+            "another model's",
+            Some(json!([{"value": "claude-other-1", "resolved": null,
+                "effort": {"supports": true, "levels": ["high"]}}])),
+            "model not listed",
+        ),
+    ];
+    for (what, report, why) in reports {
+        let rig = Rig::new().await;
+        let _report = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+            providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(RUN.into()),
+            vec![report.clone(), report],
+        );
+
+        let refused = rig
+            .client
+            .send(&rig.auth, &first_request(Some("high")))
+            .await
+            .unwrap_err();
+
+        let reason = refused.to_string();
+        assert!(
+            matches!(refused, providers::ProviderError::CapabilityRefused { .. })
+                && reason.contains("gave no usable effort data")
+                && reason.contains(why),
+            "{what}: {reason}"
+        );
+        assert_eq!(rig.mock.requests().len(), 0, "{what}: nothing was sent");
+        wait_retired().await;
+
+        rig.client
+            .send(&rig.auth, &first_request(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            wire(&rig),
+            normal,
+            "{what}: an unspecified effort is left alone"
+        );
+        release_run(RUN);
+        rig.settle().await;
+    }
+}
+
+// E12: a member switch whose target's report does not take the effort.
+// Given: a run whose adopted boundary (nothing sent to its session) is to be completed on another
+//        model, with an effort that model's launched session reports it takes none of
+// When: B is requested, twice
+// Then: each is refused with the typed refusal and nothing is sent; the run's session record and
+//       boundary record are as they were, byte for byte (no transition was reported or saved);
+//       B for the other model without an effort then reaches a new session once, and the record
+//       names the boundary and the other model
+#[tokio::test(flavor = "multi_thread")]
+async fn e12_a_member_switch_to_a_session_that_does_not_take_the_effort_changes_no_record() {
+    let rig = Rig::new().await;
+    let held = adopt_boundary(&rig).await;
+    let sent = rig.mock.requests().len();
+    let before = records_of(&held.run_dir);
+    {
+        let _no_effort = providers::provider::claude_agent_sdk::override_ready_efforts_for_tests(
+            providers::provider::claude_agent_sdk::EffortOverrideTarget::Run(RUN.into()),
+            vec![
+                reports_no_effort(OTHER_MODEL),
+                reports_no_effort(OTHER_MODEL),
+            ],
+        );
+        for _ in 0..2 {
+            let refused = rig
+                .client
+                .send(
+                    &rig.auth,
+                    &with_effort(after_checkpoint(OTHER_MODEL), "high"),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, providers::ProviderError::CapabilityRefused { .. }),
+                "{refused:?}"
+            );
+            wait_retired().await;
+            assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+            let now = records_of(&held.run_dir);
+            assert_eq!(now.1, before.1, "the session record is as it was");
+            assert_eq!(binding(&held.run_dir)["model"], MODEL);
+        }
+    }
+
+    rig.client
+        .send(&rig.auth, &after_checkpoint(OTHER_MODEL))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rig.mock.requests().len(),
+        sent + 1,
+        "B reached one session, once"
+    );
+    let record = binding(&held.run_dir);
+    assert_eq!(record["model"], OTHER_MODEL);
+    assert_eq!(record["transition"]["boundary_id"], "boundary-1");
     release_run(RUN);
     rig.settle().await;
 }

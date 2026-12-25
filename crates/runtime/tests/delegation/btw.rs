@@ -167,6 +167,7 @@ impl AgentModel for PublishingModel {
                         run_id: invocation.run_id.clone(),
                         purpose: invocation.purpose,
                         cache_observation: None,
+                        reasoning_pin: None,
                     }),
                     access_program: None,
                 },

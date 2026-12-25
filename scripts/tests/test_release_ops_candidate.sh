@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests of scripts/release/mark-candidate.sh (K1-K8) against a bare remote, temporary
+# Tests of scripts/release/mark-candidate.sh (K1-K10) against a bare remote, temporary
 # keys and stubs of gh and date. No network.
 # shellcheck disable=SC2154 # rc, out and err are set by fx_in_work
 set -uo pipefail
@@ -100,8 +100,8 @@ mark --rev "$FX_SIDE" --yes
 eq 'K5 not reachable from main' "$rc" 1
 has 'K5 the reason is the reachability' "$err" 'not reachable from origin/main'
 eq 'K5 nothing pushed' "$(push_calls)" 0
-mark --yes
-eq 'K5 no --rev' "$rc" 2
+mark --rev '' --yes
+eq 'K5 empty --rev' "$rc" 2
 mark --rev
 eq 'K5 --rev without a value' "$rc" 2
 mark --rev "$FX_S" --bogus
@@ -160,6 +160,34 @@ signed=$FX_OID
 mark --rev "$FX_S" --yes
 eq 'K9 rc' "$rc" 0
 eq 'K9 the local signed tag is unchanged' "$(fx_local_oid unpushed-tag)" "$signed"
+
+# ---- K10: without --rev, the run tag with the newest built-at
+# The tag date decides, not the commit order: both directions.
+setup
+fx_plant "run/$FX_FIRST" "$FX_FIRST" "$(fx_run_msg "$FX_FIRST" "$OTHER_BTS")" $((FX_BUILT - 1))
+mark --yes
+eq 'K10 rc' "$rc" 0
+eq 'K10 stdout' "$out" "created candidate/$NOWTS"
+has 'K10 the newest run tag (stderr)' "$err" "commit  $FX_S"
+eq 'K10 no local run tag' "$("$FX_REAL_GIT" -C "$FX_WORK/work" tag --list 'run/*')" ''
+setup
+fx_plant "run/$FX_FIRST" "$FX_FIRST" "$(fx_run_msg "$FX_FIRST" "$(fx_ts $((FX_BUILT + 1)))")" $((FX_BUILT + 1))
+mark --yes
+eq 'K10 reversed: rc' "$rc" 0
+has 'K10 reversed: the newest run tag' "$err" "commit  $FX_FIRST"
+# The newest run tag is too young: refused, no fallback to the older one.
+setup
+fx_plant "run/$FX_FIRST" "$FX_FIRST" "$(fx_run_msg "$FX_FIRST" "$(fx_ts $((FX_NOW - 60)))")" $((FX_NOW - 60))
+mark --yes
+eq 'K10 young newest: rc' "$rc" 1
+has 'K10 young newest: F5' "$err" F5
+eq 'K10 young newest: no candidate' "$(candidates)" ''
+fx_reset
+mark --yes
+eq 'K10 no run tag: rc' "$rc" 1
+has 'K10 no run tag: reason' "$err" 'no run tag'
+GIT_WRAP_LSREMOTE_FAIL=1 mark --yes
+eq 'K10 query failure: rc' "$rc" 2
 
 # ---- K8: a second mark of the same commit
 setup

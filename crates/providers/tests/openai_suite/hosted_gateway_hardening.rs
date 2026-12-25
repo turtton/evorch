@@ -42,6 +42,7 @@ fn request() -> ChatRequest {
             turn: None,
             attempts: None,
             cache_observation: None,
+            reasoning_pin: None,
         }),
         access_program: None,
     }

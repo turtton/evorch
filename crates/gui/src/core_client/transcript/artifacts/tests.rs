@@ -2151,10 +2151,10 @@ fn an_image_and_a_page_of_the_shown_conversation_have_the_split_button() {
 
 // Given: the split button of an image
 // When: its main part is pressed; then the caret is opened
-// Then: the main part opens the image in View and nothing else; the menu holds View and
-//       Artifacts (no default app), and Artifacts makes the Artifacts request alone
+// Then: the main part opens the image in View and nothing else; the menu holds View, Artifacts
+//       and the default app in that order, and each of the last two makes its own request alone
 #[test]
-fn the_split_button_of_an_image_opens_in_view_or_in_artifacts() {
+fn the_split_button_of_an_image_opens_in_view_in_artifacts_or_in_the_default_app() {
     let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
     harness.run_steps(3);
     asked(harness.state_mut());
@@ -2169,8 +2169,14 @@ fn the_split_button_of_an_image_opens_in_view_or_in_artifacts() {
 
     harness.get_by_label("More ways to open Shot").click();
     harness.run_steps(3);
-    harness.get_by_label("Open in View");
-    assert!(harness.query_by_label("Open Shot in default app").is_none());
+    let view = harness.get_by_label("Open in View").rect().min.y;
+    let artifacts = harness.get_by_label("Open in Artifacts").rect().min.y;
+    let default_app = harness
+        .get_by_label("Open Shot in default app")
+        .rect()
+        .min
+        .y;
+    assert!(view < artifacts && artifacts < default_app);
     harness.get_by_label("Open in Artifacts").click();
     harness.run_steps(2);
     let effects = asked(harness.state_mut());
@@ -2179,6 +2185,54 @@ fn the_split_button_of_an_image_opens_in_view_or_in_artifacts() {
         "{} effects",
         effects.len()
     );
+
+    harness.get_by_label("More ways to open Shot").click();
+    harness.run_steps(3);
+    harness.get_by_label("Open Shot in default app").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::OpenInDefaultApp(open)]
+                if open.reference == reference(1) && open.media_type == "image/png"
+        ),
+        "{} effects",
+        effects.len()
+    );
+}
+
+// Given: the row of an image of the shown conversation
+// When: it is right-clicked and its default app entry is chosen
+// Then: the same request as the split button's is made, alone
+#[test]
+fn the_menu_of_an_image_row_has_the_default_app() {
+    let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], true);
+    harness.run_steps(3);
+    asked(harness.state_mut());
+    harness.get_by_label("Shot").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Open in View");
+    harness.get_by_label("Open in Artifacts");
+    harness.get_by_label("Open Shot in default app").click();
+    harness.run_steps(2);
+    let effects = asked(harness.state_mut());
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::OpenInDefaultApp(open)]
+                if open.reference == reference(1) && open.media_type == "image/png"
+        ),
+        "{} effects",
+        effects.len()
+    );
+}
+
+/// Right-clicks the row of the image and says whether its menu offers the default app.
+fn image_menu_has_the_default_app(harness: &mut Harness<'static, State>) -> bool {
+    harness.get_by_label("Shot").click_secondary();
+    harness.run_steps(3);
+    harness.query_by_label("Open Shot in default app").is_some()
 }
 
 // Given: the split button of a page
@@ -2253,17 +2307,83 @@ fn no_split_button_where_the_view_is_not_the_conversations() {
     assert!(harness.query_by_label("Open Shot in View").is_none());
     assert!(harness.query_by_label("Open Report in View").is_none());
     harness.get_by_label("Open Shot");
+    assert!(!image_menu_has_the_default_app(&mut harness), "inherited");
 
     let mut harness = view_harness(image_and_page(), &[("other", "p-2")], true);
     harness.run_steps(3);
     assert!(harness.query_by_label("Open Shot in View").is_none());
     harness.get_by_label("Open Shot");
+    assert!(!image_menu_has_the_default_app(&mut harness), "no project");
 
     let mut harness = view_harness(image_and_page(), &[("thr", "p-1")], false);
     harness.run_steps(3);
     assert!(harness.query_by_label("Open Shot in View").is_none());
     assert!(harness.query_by_label("Open Report in View").is_none());
     harness.get_by_label("Open Shot");
+    assert!(!image_menu_has_the_default_app(&mut harness), "a Run tab");
+}
+
+/// The shown conversation's cards as the Web draws them with the View offered: the Web's frame
+/// and an `inline` host, as the dock builds them when it shows the conversation.
+fn web_view_harness(
+    rows: Vec<CommittedMessage>,
+    threads: &[(&str, &str)],
+) -> Harness<'static, State> {
+    let mut shell = crate::core_client::web_shell::WebShell::default();
+    let state = State {
+        cache: cache(rows, threads),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(900.0, 700.0))
+        .build_ui_state(
+            move |ui, state: &mut State| {
+                let ctx = ui.ctx().clone();
+                shell.begin_frame(&ctx, crate::core_client::web_shell::Layout::Dock);
+                let thread = ThreadId::new("thr").unwrap();
+                transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                        inline: Some(InlineHost {
+                            live: None,
+                            can_run: true,
+                        }),
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                );
+            },
+            state,
+        )
+}
+
+// Given: the Web, with an `inline` host given (so the only thing that keeps View and the
+//        default app off the image card is the Web check itself)
+// Then: the image card of the shown conversation has no split button, and neither its caret
+//       nor its row's menu offers the default app; it keeps its Open
+#[test]
+fn on_the_web_an_image_card_offers_no_default_app() {
+    let mut harness = web_view_harness(image_and_page(), &[("thr", "p-1")]);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("More ways to open Shot").is_none());
+    assert!(harness.query_by_label("Open Shot in View").is_none());
+    assert!(harness.query_by_label("Open Shot in default app").is_none());
+    harness.get_by_label("Open Shot");
+    assert!(
+        !image_menu_has_the_default_app(&mut harness),
+        "the row's menu"
+    );
+    assert!(harness.query_by_label("Open in Artifacts").is_none());
 }
 
 // Given: a picture shown on a card that has the split button

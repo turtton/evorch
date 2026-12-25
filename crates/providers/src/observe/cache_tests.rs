@@ -27,6 +27,7 @@ fn scoped_observer(bus: &Arc<EventBus>, run: &str, request: &Value) -> AttemptOb
             run_id: run.into(),
             purpose: Default::default(),
             cache_observation: None,
+            reasoning_pin: None,
         }),
     )
     .with_cache_observation(request)
@@ -399,6 +400,7 @@ fn purposed_observer(
             run_id: "run".into(),
             purpose,
             cache_observation: None,
+            reasoning_pin: None,
         }),
     )
     .with_cache_observation(request)

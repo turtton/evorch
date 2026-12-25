@@ -37,11 +37,6 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         argument_hint: None,
     },
     SlashCommandSpec {
-        name: "continue",
-        description: "Resume the current conversation after a stop or error",
-        argument_hint: None,
-    },
-    SlashCommandSpec {
         name: "run",
         description: "Start a background run without opening a pane",
         argument_hint: Some("<text>"),
@@ -155,7 +150,7 @@ mod tests {
         assert!(completions_among("/goal x", Some(OFFERED)).is_empty());
         assert_eq!(
             completions_among("/c", None).len(),
-            2,
+            1,
             "every command without a filter"
         );
     }
@@ -167,6 +162,8 @@ mod tests {
             "/compaction ",
             " /g",
             "/G",
+            "/continue",
+            "/cont",
             "/goal\t",
             "/g\u{3000}",
             "/unknown",
@@ -256,6 +253,7 @@ mod tests {
         // Given
         for (raw, expected) in [
             ("/unknown args", "unknown"),
+            ("/continue", "continue"),
             ("/Goal x", "Goal"),
             ("//help", "/help"),
             ("/", ""),

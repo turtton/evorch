@@ -563,8 +563,157 @@ use providers::provider::claude_agent_sdk::measure::{
 use serde_json::Value;
 
 /// A harness over the rig's product client, with a private sheet directory of its own.
+/// The shape of the Messages requests a failed rehearsal sent, for its failure message: per
+/// request the tool names, the size of the system part and of each message (synthetic content
+/// only; this rig has no real account).
+fn wire_shapes(requests: &[mock::Recorded]) -> String {
+    requests
+        .iter()
+        .map(|request| {
+            let size = |value: &Value| value.to_string().len();
+            let messages: Vec<usize> = request.body["messages"]
+                .as_array()
+                .map(|messages| messages.iter().map(size).collect())
+                .unwrap_or_default();
+            let heads: Vec<String> = request.body["messages"][0]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .map(|block| {
+                            let text = block["text"].as_str().unwrap_or_default();
+                            format!(
+                                "{}:{}",
+                                text.len(),
+                                text.chars().take(80).collect::<String>().replace('\n', "|")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "[tools {:?} system {} messages {:?} first {:?} rest {}]",
+                request.tools,
+                size(&request.body["system"]),
+                messages,
+                heads,
+                request
+                    .body
+                    .as_object()
+                    .map(|body| body
+                        .iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "system" | "messages" | "tools"))
+                        .map(|(key, value)| format!("{key}:{}", size(value)))
+                        .collect::<Vec<_>>()
+                        .join(","))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn diagnose_first_pair(requests: &[mock::Recorded]) {
+    let [a, b, ..] = requests else { return };
+    let mut paths = Vec::new();
+    mock::paths_that_differ("", &a.body, &b.body, &mut paths);
+    eprintln!("A1/B1 differing paths: {paths:?}");
+    // Sizes only, never dump request contents or profile data.
+    let lengths = |blocks: &Value| {
+        blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| serde_json::to_vec(v).unwrap().len())
+            .collect::<Vec<_>>()
+    };
+    for (side, request) in [("A1", a), ("B1", b)] {
+        eprintln!("{side} prompt_bytes={}", request.prompt_bytes);
+        for key in ["system", "tools", "messages"] {
+            eprintln!("{side} {key}: {:?}", lengths(&request.body[key]));
+        }
+        for (i, message) in request.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            eprintln!(
+                "{side} messages[{i}].content: {:?}",
+                lengths(&message["content"])
+            );
+        }
+    }
+}
+
 async fn rehearse(rig: &LiveRig) -> (Report, tempfile::TempDir) {
     rehearse_with(rig, Default::default()).await
+}
+
+/// The CLI may prepend its own account reminder to the first fixture message.
+/// Count neither this block nor its separator, even when only one session has it.
+fn account_reminder(body: &Value, prompt: &[u8]) -> Option<std::ops::Range<usize>> {
+    let first = &body["messages"][0];
+    let [block, fixture] = first["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    if first["role"] != "user"
+        || mock::email_reminder_address(block).is_none()
+        || !fixture["text"].as_str()?.starts_with("#\nmarker: ")
+    {
+        return None;
+    }
+    let mut bytes = serde_json::to_vec(block).unwrap();
+    bytes.push(b',');
+    let start = prompt.windows(bytes.len()).position(|w| w == bytes)?;
+    Some(start..start + bytes.len())
+}
+
+#[test]
+fn only_the_sdk_account_reminder_is_free_and_it_still_breaks_the_wire_prefix() {
+    let [mut plain, ..] = cli_requests();
+    let fixture = "#\nmarker: first\n#\nmarker: second";
+    plain["messages"][0]["content"] = fixture.into();
+    let mut reminded = plain.clone();
+    reminded["messages"][0]["content"] = serde_json::json!([
+        mock::email_reminder("user@example.invalid"),
+        {"type":"text", "text":fixture}
+    ]);
+    let a = mock::prompt_bytes(&plain, false);
+    let b = mock::prompt_bytes(&reminded, false);
+    let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    assert!(host_prefix_broken(&plain, &reminded).is_some());
+    assert!(shared < a.len());
+    let total = mock::token_usage(a.len(), 0, None).0;
+    let excluded = account_reminder(&reminded, &b);
+    let (new, read, _) = mock::token_usage(b.len(), shared, excluded.clone());
+    assert_eq!(new + read, total);
+    assert!(read < total);
+    assert_eq!(mock::token_usage(b.len(), b.len(), excluded), (0, total, 0));
+    for body in [&plain, &reminded] {
+        assert_eq!(
+            mock::first_marker_line(body).as_deref(),
+            Some("marker: first")
+        );
+    }
+    let mut changed = mock::email_reminder("user@example.invalid");
+    changed["text"] = changed["text"]
+        .as_str()
+        .unwrap()
+        .replace("private", "public")
+        .into();
+    for block in [
+        serde_json::json!({"type":"text", "text":"<system-reminder>\nother\n</system-reminder>\n"}),
+        mock::email_reminder("user@example.com"),
+        mock::email_reminder("two users@example.invalid"),
+        changed,
+    ] {
+        reminded["messages"][0]["content"][0] = block;
+        assert_eq!(
+            account_reminder(&reminded, &mock::prompt_bytes(&reminded, false)),
+            None
+        );
+    }
 }
 
 async fn rehearse_with(
@@ -585,6 +734,7 @@ async fn rehearse_with(
         extra_usage_off_confirmed: true,
         quota_warning,
     };
+    rig.mock.exclude_from_usage(account_reminder);
     let driver = rig.driver();
     let armed = start.arm(&[]).unwrap();
     let report = Harness::new(
@@ -597,6 +747,17 @@ async fn rehearse_with(
     )
     .run()
     .await;
+    if matches!(
+        report.ending,
+        Ending::Stopped(StopReason::Unjudgeable | StopReason::UnjudgeableTwice)
+    ) {
+        let requests = rig.mock.requests();
+        eprintln!(
+            "unjudgeable rehearsal; requests: {}",
+            wire_shapes(&requests)
+        );
+        diagnose_first_pair(&requests);
+    }
     (report, sheets)
 }
 
@@ -716,7 +877,7 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
     assert_eq!(host_prefix_broken(&b1.body, &b2.body), None);
     // The sessions are different runs: B's first request is not A's continuation.
     assert!(host_prefix_broken(&a1.body, &b2.body).is_some());
-    // The usage the harness judged by is what the wire carried: A2 reused A1's input.
+    // Check reuse of the full wire bytes, even those excluded from token accounting.
     assert!(a2.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= a1.prompt_bytes);
     assert!(b2.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= b1.prompt_bytes);
     // What B1 shared with A1 is far below that line: the preamble only.
@@ -772,7 +933,8 @@ async fn the_harness_through_the_product_client_passes_and_the_wire_keeps_each_s
 #[tokio::test(flavor = "multi_thread")]
 async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
     let rig = LiveRig::new().await;
-    let first = first_turn("hello there");
+    let prompt = "hello there";
+    let first = first_turn(prompt);
     let answer = rig.send("run-prefix", &first).await.unwrap();
     let mut history = first;
     history.push(answer.message);
@@ -792,10 +954,23 @@ async fn the_wire_prefix_check_fails_for_each_kind_of_rewrite() {
             || previous["tools"].as_array().unwrap().len() < 2
     );
     assert!(mutate(&|b| b["tools"][0]["description"] = "another description".into()).is_some());
-    assert!(
-        mutate(&|b| b["messages"][0]["content"][0]["text"] = "a first message that changed".into())
-            .is_some()
-    );
+    // The earlier turn can be a string or blocks with an SDK reminder before the prompt.
+    // Rewrite only the host text, preserving the wire form and any reminder.
+    let rewrite_prompt = |b: &mut Value| {
+        let text = match &mut b["messages"][0]["content"] {
+            Value::Array(blocks) => {
+                let block = blocks
+                    .iter_mut()
+                    .find(|block| block["type"] == "text" && block["text"] == prompt)
+                    .expect("first user prompt");
+                &mut block["text"]
+            }
+            content => content,
+        };
+        assert_eq!(text.as_str(), Some(prompt));
+        *text = "a first message that changed".into();
+    };
+    assert!(mutate(&rewrite_prompt).is_some());
     assert!(mutate(&|b| b["messages"] = Value::Array(Vec::new())).is_some());
 }
 
@@ -1592,18 +1767,16 @@ async fn the_wire_carries_the_hosts_input_and_catalog_and_a_tool_result_keeps_it
 async fn both_parallel_requests_reach_the_service_before_either_is_answered() {
     let rig = LiveRig::new().await;
     rig.mock.hold_response(5);
-    let control = async {
-        let reached = tokio::time::timeout(Duration::from_secs(60), rig.mock.wait_requests(6))
-            .await
-            .is_ok();
-        rig.mock.release();
-        reached
-    };
-    let ((report, sheets), reached) = tokio::join!(rehearse(&rig), control);
-    assert!(
-        reached,
-        "the sixth request did not arrive while the fifth one's answer was held"
-    );
+    let rehearsal = rehearse(&rig);
+    tokio::pin!(rehearsal);
+    tokio::select! {
+        () = rig.mock.wait_requests(6) => rig.mock.release(),
+        (report, _) = &mut rehearsal => panic!(
+            "rehearsal ended before the sixth arrival while holding the fifth reply ({} arrivals): {report:?}",
+            rig.mock.requests().len()
+        ),
+    }
+    let (report, sheets) = rehearsal.await;
     assert_eq!(report.ending, Ending::Completed, "{report:?}");
     let parallel = report.parallel.as_ref().expect("the pair was sent");
     assert!(parallel.completed && parallel.not_crossed, "{parallel:?}");
@@ -1645,7 +1818,12 @@ async fn a_retirement_that_cannot_confirm_is_reported_though_the_session_table_i
     retire_with_proc_source_for_tests(Some(("stage2-1-B".into(), std::sync::Arc::new(Blind))));
     let (report, sheets) = rehearse(&rig).await;
     retire_with_proc_source_for_tests(None);
-    assert_eq!(report.ending, Ending::Completed, "{report:?}");
+    assert_eq!(
+        report.ending,
+        Ending::Completed,
+        "{report:?}\nfirst requests: {}",
+        wire_shapes(&rig.mock.requests())
+    );
     assert_eq!(live_sessions(), 0, "the table is empty");
     assert!(!report.reclaimed, "an empty table is not a confirmation");
     let sheet =

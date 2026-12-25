@@ -630,20 +630,34 @@ impl RoutedModel {
                 route.model_id, route.profile
             )));
         }
-        let failure = match self
-            .verification
-            .get()
-            .and_then(|results| results.get(&route.profile))
-        {
-            Some(Ok(models)) if models.iter().any(|model| model == base) => return None,
-            Some(Ok(_)) => "model is not advertised by provider".to_owned(),
-            Some(Err(error)) => error.to_string(),
-            None => "profile was not verified".to_owned(),
-        };
-        Some(RouteFailure::Unavailable(format!(
-            "profile={} model={}: {failure}",
-            route.profile, route.model_id
-        )))
+        let provider_type = self
+            .provider_configs
+            .get(&route.profile)
+            .map(|config| &config.provider_type);
+        let failure = verification_failure_text(
+            provider_type,
+            self.verification
+                .get()
+                .and_then(|results| results.get(&route.profile)),
+            Some(base),
+        )?;
+        Some(RouteFailure::Unavailable(
+            if is_api_key_backend(provider_type) {
+                super::reason_display::bounded_detail(
+                    &[("profile", &route.profile), ("model", &route.model_id)],
+                    &failure,
+                    self.providers
+                        .get(&route.profile)
+                        .map_or("", |provider| provider.auth.api_key.as_str()),
+                    ROUTE_DETAIL_LIMIT,
+                )
+            } else {
+                format!(
+                    "profile={} model={}: {failure}",
+                    route.profile, route.model_id
+                )
+            },
+        ))
     }
 
     /// Resolve one preflight binding using the same router and chat-chain checks
@@ -765,4 +779,55 @@ impl RoutedModel {
             }));
         }
     }
+}
+
+/// What an admission's route failure keeps of its text: with the `final-review candidates
+/// exhausted: ` prefix `provider_unavailable` puts before it (35 characters), the whole stays
+/// within the 500 characters it keeps.
+const ROUTE_DETAIL_LIMIT: usize = 465;
+
+/// Whether the profile is a Claude API-key backend (`ProviderTypeConfig::Anthropic`): the only
+/// one whose verification failures say how to recover and keep their reason when the names
+/// around it are long. The Claude Agent SDK and every other provider keep their text as it was.
+fn is_api_key_backend(provider_type: Option<&config::ProviderTypeConfig>) -> bool {
+    provider_type == Some(&config::ProviderTypeConfig::Anthropic)
+}
+
+/// Why a route's model cannot be used according to its profile's verification `result`, or
+/// `None` when the model is advertised. `model` is `None` when only the profile's own outcome
+/// is asked about (a profile that did not verify).
+pub(super) fn verification_failure_text(
+    provider_type: Option<&config::ProviderTypeConfig>,
+    result: Option<&Result<Vec<String>, ProviderError>>,
+    model: Option<&str>,
+) -> Option<String> {
+    let api_key = is_api_key_backend(provider_type);
+    Some(match result {
+        Some(Ok(models)) if model.is_some_and(|model| models.iter().any(|m| m == model)) => {
+            return None;
+        }
+        Some(Ok(_)) if model.is_some() => {
+            if api_key {
+                "model is not advertised by provider (absent from its fetched model list); check the model id, then reload".to_owned()
+            } else {
+                "model is not advertised by provider".to_owned()
+            }
+        }
+        Some(Err(error)) => {
+            if api_key {
+                format!(
+                    "model list could not be fetched ({error}); kept until the next reload: reload to verify again"
+                )
+            } else {
+                error.to_string()
+            }
+        }
+        _ => {
+            if api_key {
+                "profile was not verified; reload to verify again".to_owned()
+            } else {
+                "profile was not verified".to_owned()
+            }
+        }
+    })
 }

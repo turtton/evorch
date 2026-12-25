@@ -429,9 +429,16 @@ async fn the_end_of_a_run_collects_its_staged_candidate_with_the_run() {
     drop(staged);
     wait_retired().await;
 
+    let left: Vec<_> = std::fs::read_dir(&run_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
     assert!(
-        !run_dir.exists(),
-        "the run's directory and the candidate's are gone"
+        left.iter().all(|name| name == "launch.json"),
+        "nothing of the run and the candidate stays but the run's launch record: {left:?}"
     );
     assert!(
         members.iter().all(|pid| !tree::alive(*pid)),
@@ -456,6 +463,10 @@ async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
     let first = rig.client.stage_candidate(&request).await.unwrap();
     let home = first.session_id().to_owned();
     first.adopt("boundary-1", "ckpt-1").unwrap();
+    // The adopted SDK can still write its config. Stop it before taking the snapshot
+    // and before breaking the binding, which suspension itself writes.
+    suspend_all().await;
+    assert!(rig.live_members().is_empty(), "the adopted tree is gone");
     let adopted = run_dir.join("stage").join(&home);
     assert!(adopted.join("config").is_dir());
     let broken = b"{ not json".to_vec();
@@ -1310,6 +1321,7 @@ async fn the_first_request_of_a_restaged_boundary_never_moves_its_session() {
         cache_observation: Some(
             providers::cache_observation::AgentCacheObservation::new(run, "boot").for_member("m"),
         ),
+        reasoning_pin: None,
     });
     b.sdk_boundary = boundary_of(run, "boundary-2", "ckpt-1").offer(run, "m", true);
     assert!(b.sdk_boundary.is_some());

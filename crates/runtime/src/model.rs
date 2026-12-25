@@ -216,12 +216,29 @@ pub struct MainCall {
     pub resident_yield: Option<ResidentYield>,
     /// Whether anything of the invocation was sent.
     pub send: SendMark,
+    /// Set by `compose` only for the call's final refusal that is a refusal of the reasoning
+    /// effort made before anything of the call was put on the wire (a refusal by the SDK
+    /// backend's effort syntax, or by the effort capability its launched session reported). Never
+    /// inferred from a message, an event or the history.
+    pub(crate) unsent_refusal: std::sync::atomic::AtomicBool,
 }
 
 impl MainCall {
     /// Whether the invocation was routed and nothing of it was sent.
     pub fn unsent(&self) -> bool {
         self.send.unsent()
+    }
+
+    /// The call ends in a refusal of the reasoning effort that nothing of the call preceded.
+    pub(crate) fn note_unsent_refusal(&self) {
+        self.unsent_refusal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the call's final refusal was an unsent refusal of the reasoning effort.
+    pub fn unsent_refusal(&self) -> bool {
+        self.unsent_refusal
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1052,6 +1069,15 @@ pub trait AgentModel: Send + Sync {
 
     /// Adopts the state of the model this one replaces; unsupported models ignore it.
     fn restore_output_limit_catalogs(&self, _shared: &crate::compose::OutputLimitCatalogs) {}
+
+    /// The store of the runs' reasoning pins, handed to a replacement model like the
+    /// output-limit state above; models that pin nothing have none.
+    fn reasoning_pins(&self) -> Option<crate::compose::ReasoningPins> {
+        None
+    }
+
+    /// Adopts the pin store of the model this one replaces; unsupported models ignore it.
+    fn adopt_reasoning_pins(&self, _shared: &crate::compose::ReasoningPins) {}
 
     /// Every run's chain pins, carried over when a reconfigured model replaces this one.
     fn route_pins_by_run(&self) -> std::collections::BTreeMap<String, Vec<RoutePinRecord>> {

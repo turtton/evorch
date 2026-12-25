@@ -149,6 +149,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         CHAT_RESUME_FAILED => Ignored,
         // Cold recovery's operator-review notice is not a model or harness fault.
         RESTART_COLD_NEEDS_ATTENTION => Ignored,
+        // restore: a saved reasoning-settings record could not be read; a record of data damage
+        // for the user (an explicit effort is refused until changed), not an input about the model.
+        REASONING_PIN_UNREADABLE => Ignored,
         // runtime: an agent run's task panicked and was moved to Error.
         AGENT_RUN_PANICKED => HarnessImprovement,
         // storage bridge (spooled): the writer stopped accepting events entirely.

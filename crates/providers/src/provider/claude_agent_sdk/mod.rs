@@ -14,6 +14,8 @@ mod bundle;
 mod child_area;
 mod client;
 mod convert;
+mod efforts;
+mod finished;
 mod fork;
 mod hub;
 mod input_report;
@@ -30,17 +32,20 @@ mod sign_in;
 mod signals;
 mod stop;
 mod store;
+mod unknown_outcome;
 mod web_search;
 
 /// Stable filter key for the non-secret plan-login refusal diagnostic.
 pub const AUTH_REFUSAL_LOG_TARGET: &str = "providers::claude_agent_sdk::auth_refusal";
 
-/// Whether this build offers the backend on its platform: the one switch of ADR 0053. Linux
-/// offers it. macOS (aarch64) is wired through the same paths but stays off until the
-/// real-account check and the promotion of its pin turn it on here (ADR 0053 step 6); until
-/// then the routing factory, the host services and the sign-in area refuse or skip it there as
-/// they do on any other platform.
-pub const PLATFORM_ENABLED: bool = cfg!(target_os = "linux");
+/// Whether this build offers the backend on its platform: the one switch of ADR 0053. Linux and
+/// macOS on Apple silicon offer it; macOS was turned on after the real-account check of ADR 0053
+/// step 6. On any other platform (x86_64 macOS included) the routing factory, the host services
+/// and the sign-in area refuse or skip it.
+pub const PLATFORM_ENABLED: bool = cfg!(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+));
 
 pub use auth::{AccountId, AuthKind, AuthRefusal, LiveProfile, ProfileProblem};
 #[cfg(feature = "live-test-endpoints")]
@@ -51,6 +56,14 @@ pub use bundle::{BridgeBundle, BundleError, bundled_bundle, bundled_bundle_line,
 pub use client::{
     ClaudeAgentSdkClient, LocalProblem, OFFLINE_ACCOUNT_ID, SdkLaunch, SdkSettings,
     local_preflight, open_pinned_bundle,
+};
+#[cfg(feature = "live-test-endpoints")]
+pub use efforts::{EffortOverrideTarget, override_ready_efforts_for_tests};
+pub use efforts::{EffortReport, EffortRow, RowEffort, Unusable, Verdict};
+#[cfg(feature = "live-test-endpoints")]
+pub use finished::write_finished_mark_for_tests;
+pub use finished::{
+    AcceptedInput, LastRequest, PendingView, accept_input, last_request_evidence, pending_of,
 };
 pub use hub::{
     AdoptError, CatalogEvidenceInput, CloseError, ClosedBoundary, EvidenceAttached, LaunchFailure,
@@ -65,10 +78,13 @@ pub use hub::{
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
 #[cfg(feature = "live-test-endpoints")]
-pub use hub::{end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests};
+pub use hub::{
+    end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests,
+    suspend_all_confirmed_for_tests,
+};
 pub use limits::{
-    ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
-    SDK_ONLY_EFFORT_ROWS, effort_levels, output_upper, subscription_effort_levels,
+    ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, REPORTED_NOT_CARRIED,
+    ReportedNotCarried, SDK_EFFORTS, output_upper,
 };
 pub use managed::{
     CommitError, ManagedProfile, Readiness, ReadinessRefusal, clean_leftovers, managed_root,
@@ -297,6 +313,97 @@ async fn wait_at_turn_write_for_tests() {
     }
 }
 
+/// One write of a run's session, held between its two halves. Tests only: a failure of the pipe
+/// after part of a request was written is something a test can set up with the tree's death
+/// between the halves, and read back from here.
+#[cfg(feature = "live-test-endpoints")]
+pub struct WriteSplit {
+    reached: tokio::sync::Notify,
+    go: tokio::sync::watch::Sender<bool>,
+    wrote_result: std::sync::Mutex<Option<bool>>,
+    rest_failed: std::sync::Mutex<Option<bool>>,
+}
+
+#[cfg(feature = "live-test-endpoints")]
+impl WriteSplit {
+    /// Resolves once the first half of the write is out and the second is held.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the second half be written.
+    pub fn release(&self) {
+        self.go.send_replace(true);
+    }
+
+    /// Whether the second half failed (`None` until it was written or failed).
+    pub fn rest_failed(&self) -> Option<bool> {
+        *self
+            .rest_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the write carried the result of a tool call (`None` until it was reached).
+    pub fn wrote_result(&self) -> Option<bool> {
+        *self
+            .wrote_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn first_half_out(&self, result: bool) {
+        *self
+            .wrote_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        self.reached.notify_one();
+    }
+
+    async fn wait_for_release(&self) {
+        let mut go = self.go.subscribe();
+        let _ = go.wait_for(|go| *go).await;
+    }
+
+    fn rest_done(&self, failed: bool) {
+        *self
+            .rest_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failed);
+    }
+}
+
+#[cfg(feature = "live-test-endpoints")]
+static WRITE_SPLITS: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<WriteSplit>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Splits the next write of `run_id`'s session (a turn, an input queued with results, a result or
+/// a release) once: its first half is written, then the write waits for [`WriteSplit::release`].
+/// Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn split_next_write_for_tests(run_id: &str) -> std::sync::Arc<WriteSplit> {
+    let split = std::sync::Arc::new(WriteSplit {
+        reached: tokio::sync::Notify::new(),
+        go: tokio::sync::watch::channel(false).0,
+        wrote_result: std::sync::Mutex::new(None),
+        rest_failed: std::sync::Mutex::new(None),
+    });
+    WRITE_SPLITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(run_id.to_owned(), split.clone());
+    split
+}
+
+#[cfg(feature = "live-test-endpoints")]
+fn take_write_split(run_id: &str) -> Option<std::sync::Arc<WriteSplit>> {
+    WRITE_SPLITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id)
+}
+
 /// Whether this pinned SDK gives an escalation review its answer as a validated structured
 /// output on a disposable session. The product answers `true`; a test can turn it off to see
 /// where a review goes when the SDK cannot (never to a prompt-only request).
@@ -353,10 +460,14 @@ pub use session::{BoundaryProbes, ProbeFinding};
 pub use signals::{SdkSignal, SdkSignalEvent, subscribe_signals};
 #[cfg(feature = "live-test-endpoints")]
 pub use stop::{
-    RecordFault, RecordHold, fail_next_record_read_for_tests, fail_tree_capture_for_tests,
-    hold_launch_records_for_tests, script_launch_record_faults_for_tests,
+    IdentityRecord, RecordFault, RecordHold, StopHoldView, fail_next_identity_read_for_tests,
+    fail_next_record_read_for_tests, fail_tree_capture_for_tests, hold_launch_records_for_tests,
+    refuse_stop_for_tests, script_launch_record_faults_for_tests, stop_hold_for_tests,
 };
-pub use stop::{StopCause, StopEvidence, StopRefusal, confirm_stopped};
+pub use stop::{
+    STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG, StopCause, StopEvidence, StopRefusal,
+    confirm_stopped, current_refusal, grant_continue, held_restart,
+};
 
 /// The loopback stand-in of the official hosts that every live launch of this process goes to
 /// while a test has set one. Exists only under the `live-test-endpoints` feature, which no

@@ -1,0 +1,253 @@
+use super::*;
+use providers::ToolResultContent;
+
+fn text(role: Role, body: &str) -> Message {
+    Message {
+        role,
+        content: vec![ContentBlock::Text { text: body.into() }],
+    }
+}
+
+fn user(body: &str) -> Message {
+    text(Role::User, body)
+}
+
+fn assistant(body: &str) -> Message {
+    text(Role::Assistant, body)
+}
+
+fn call(id: &str) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: "shell".into(),
+            input: serde_json::json!({}),
+        }],
+    }
+}
+
+fn result(id: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text { text: "ok".into() }],
+            is_error: false,
+        }],
+    }
+}
+
+fn pin(chain: &str, position: usize) -> crate::RoutePinRecord {
+    crate::RoutePinRecord {
+        chain: chain.into(),
+        position,
+        profile: "claude".into(),
+        model: String::new(),
+        attributes: config::ModelAttributes::default(),
+    }
+}
+
+fn first_end(position: usize) -> crate::RoutePinRecord {
+    pin("@first-sdk-end", position)
+}
+
+// Given: a saved history ending in a plain assistant message, with and without the recorded end
+// When: the completion is proved
+// Then: only the exact recorded end of a history that ends in an assistant message without a
+//       tool call proves it, as a position without System
+#[test]
+fn completion_is_proved_only_by_the_recorded_end_of_a_plain_assistant_message() {
+    let saved = vec![text(Role::System, "rules"), user("goal"), assistant("done")];
+    assert_eq!(prove_completion(&saved, Some(3)), Some(2));
+    assert_eq!(
+        prove_completion(&saved, None),
+        None,
+        "Done alone proves nothing"
+    );
+    assert_eq!(prove_completion(&saved, Some(2)), None);
+    let ends_in_call = vec![user("goal"), call("a")];
+    assert_eq!(prove_completion(&ends_in_call, Some(2)), None);
+    let ends_in_user = vec![user("goal"), assistant("done"), user("more")];
+    assert_eq!(prove_completion(&ends_in_user, Some(3)), None);
+}
+
+// Given: a proof of completion and histories that agree and disagree with it
+// When: it is checked again after the restore
+// Then: it holds only when the place still ends a turn
+#[test]
+fn a_proof_of_completion_must_still_name_a_plain_assistant_message() {
+    let history = vec![
+        text(Role::System, "rules"),
+        user("goal"),
+        assistant("done"),
+        user("next"),
+        call("a"),
+        result("a"),
+    ];
+    assert!(completion_holds(&history, 2));
+    assert!(!completion_holds(&history, 0));
+    assert!(!completion_holds(&history, 1), "the purpose is no turn end");
+    assert!(
+        !completion_holds(&history, 4),
+        "the call is no completed turn"
+    );
+    assert!(!completion_holds(&history, 9));
+}
+
+// Given: runs whose first SDK answer is, and is not, in the saved history
+// When: the pins are checked
+// Then: every recorded end must be a place the history has with an assistant message, and a
+//       history with no recorded end proves nothing
+#[test]
+fn the_first_sdk_answer_must_be_in_the_saved_history() {
+    let saved = vec![user("goal"), assistant("a0"), user("x"), assistant("a1")];
+    assert!(first_answer_saved(&saved, &[first_end(2)]));
+    assert!(first_answer_saved(&saved, &[first_end(4)]));
+    assert!(
+        !first_answer_saved(&saved, &[first_end(3)]),
+        "a user message"
+    );
+    assert!(
+        !first_answer_saved(&saved, &[first_end(5)]),
+        "beyond the history"
+    );
+    assert!(!first_answer_saved(&saved, &[first_end(0)]));
+    assert!(!first_answer_saved(&saved, &[]));
+    assert!(!first_answer_saved(&saved, &[pin("@backend", 2)]));
+    assert!(!first_answer_saved(&saved, &[first_end(2), first_end(3)]));
+    let interrupted = vec![user("goal"), assistant("a0"), user("x")];
+    assert!(!first_answer_saved(&interrupted, &[first_end(4)]));
+}
+
+// Given: a history with a purpose, a proof of completion and a checkpoint end
+// When: the carry start is computed
+// Then: it is the latest of the three, never before the message after the purpose
+#[test]
+fn the_carry_starts_at_the_latest_of_the_proof_the_checkpoint_and_the_purpose() {
+    let history = vec![
+        text(Role::System, "rules"),
+        user("goal"),
+        assistant("a"),
+        user("b"),
+        assistant("c"),
+        user("d"),
+    ];
+    assert_eq!(carry_start(&history, None, None), 2);
+    assert_eq!(carry_start(&history, None, Some(2)), 3);
+    assert_eq!(carry_start(&history, Some(4), Some(2)), 4);
+    assert_eq!(carry_start(&history, Some(3), Some(4)), 5);
+    assert_eq!(carry_start(&history, Some(1), None), 2);
+}
+
+// Given: histories ending in several shapes
+// When: the current input's start is computed
+// Then: it follows the last assistant message and the last tool result, and never precedes the
+//       carry start (a checkpoint can cover the last user message)
+#[test]
+fn the_current_input_starts_after_the_last_assistant_message_and_result() {
+    let tool = vec![
+        user("goal"),
+        assistant("a"),
+        user("x"),
+        call("a"),
+        result("a"),
+        user("y"),
+        call("b"),
+        result("b"),
+        user("z"),
+    ];
+    assert_eq!(raw_from(&tool, 1), 8);
+    let after_call = vec![
+        user("goal"),
+        assistant("a"),
+        user("x"),
+        call("a"),
+        user("y"),
+        result("a"),
+    ];
+    assert_eq!(
+        raw_from(&after_call, 1),
+        6,
+        "the input between a call and its result is carried"
+    );
+    let covered = vec![user("goal"), assistant("a"), user("x"), user("y")];
+    assert_eq!(
+        raw_from(&covered, 4),
+        4,
+        "a checkpoint that covers the input"
+    );
+    assert!(!input_follows(&covered, 4));
+    assert!(input_follows(&covered, 2));
+    let mixed = vec![user("goal"), assistant("a"), user("x"), assistant("b")];
+    assert_eq!(raw_from(&mixed, 1), 4);
+    assert!(!input_follows(&mixed, 4));
+}
+
+// Given: an accepted input at a place of the history
+// When: the correlation is checked after it moved, changed or was covered
+// Then: only the same text at the same place, not before the current input's start, is found
+#[test]
+fn the_accepted_input_must_be_where_the_host_put_it() {
+    let history = vec![
+        text(Role::System, "rules"),
+        user("goal"),
+        assistant("a"),
+        user("x"),
+        user("y"),
+    ];
+    let input = |position: usize, body: &str| AcceptedInput {
+        prompt_id: "p".into(),
+        position,
+        text_digest: AcceptedInput::digest_of(body),
+    };
+    assert!(input_in_place(&history, &input(2, "x"), 3));
+    assert!(input_in_place(&history, &input(3, "y"), 3));
+    assert!(
+        !input_in_place(&history, &input(3, "x"), 3),
+        "another place"
+    );
+    assert!(
+        !input_in_place(&history, &input(2, "other"), 3),
+        "another text"
+    );
+    assert!(
+        !input_in_place(&history, &input(1, "a"), 3),
+        "an assistant message"
+    );
+    assert!(
+        !input_in_place(&history, &input(9, "x"), 3),
+        "no such place"
+    );
+    assert!(
+        !input_in_place(&history, &input(2, "x"), 4),
+        "before the current input's start"
+    );
+}
+
+// Given: the words every refusal says
+// When: they are read
+// Then: none tells the user to type /continue, and each says that nothing was sent
+#[test]
+fn no_refusal_names_the_retired_continue_command_and_each_says_nothing_was_sent() {
+    let all = [
+        BLOCKED.to_owned(),
+        RELEASING.to_owned(),
+        NEW_RUN.to_owned(),
+        UNCONFIRMED_CONTINUE.to_owned(),
+        first_request_unproven(false),
+        first_request_unproven(true),
+        FIRST_ANSWER_UNSAVED.to_owned(),
+        inconsistent("detail"),
+        no_input_follows("run"),
+        does_not_fit("run", 1, 2, 3),
+        refused_summary("run", "stop_unconfirmed", " guidance", true),
+    ];
+    for reason in all {
+        assert!(!reason.contains("/continue"), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+    }
+    let confirm = "press Continue with an empty composer on the root";
+    assert!(refused_summary("run", "e", "", true).contains(confirm));
+    assert!(!refused_summary("run", "e", "", false).contains(confirm));
+}

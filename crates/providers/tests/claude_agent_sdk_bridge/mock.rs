@@ -98,6 +98,7 @@ struct State {
     rate_limited_ordinals: Vec<usize>,
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
+    unbilled: Option<Unbilled>,
     /// Whether a message whose content is a plain string counts as the one text block the CLI
     /// writes for the same message later (see `Mock::count_string_content_as_text_blocks`).
     string_content_as_blocks: bool,
@@ -291,6 +292,7 @@ impl Default for State {
             rate_limited_ordinals: Vec::new(),
             other_paths: Vec::new(),
             prompts: Vec::new(),
+            unbilled: None,
             string_content_as_blocks: false,
             separate_cli_system_entries: false,
             user_strings_as_text_blocks: false,
@@ -415,6 +417,11 @@ impl Mock {
             refresh: refresh.to_owned(),
             ..OAuth::default()
         });
+    }
+
+    /// Adjust usage only, never the prompt, its longest shared prefix or the wire log.
+    pub fn exclude_from_usage(&self, unbilled: Unbilled) {
+        self.state.lock().unwrap().unbilled = Some(unbilled);
     }
 
     /// The CLI writes a message's content as a plain string while it is the newest and as a list of
@@ -1231,9 +1238,8 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .unwrap_or(0);
         recorded.prompt_bytes = prompt.len();
         recorded.cached_bytes = cached;
-        let tokens = |bytes: usize| bytes.div_ceil(BYTES_PER_TOKEN) as u64;
-        let read = tokens(cached);
-        usage = (tokens(prompt.len()) - read, read, 0);
+        let excluded = state.unbilled.and_then(|f| f(&body, &prompt));
+        usage = token_usage(prompt.len(), cached, excluded);
         state.prompts.push(prompt);
         state.requests[ordinal - 1] = recorded;
         let arrived = state.requests.len();
@@ -1376,6 +1382,44 @@ fn canonical_text_form(message: &mut Value) {
     }
 }
 
+type Unbilled = fn(&Value, &[u8]) -> Option<std::ops::Range<usize>>;
+
+pub fn token_usage(
+    total: usize,
+    cached: usize,
+    excluded: Option<std::ops::Range<usize>>,
+) -> (u64, u64, u64) {
+    let excluded = excluded.unwrap_or(0..0);
+    let tokens = |bytes: usize| {
+        let free = bytes.min(excluded.end).saturating_sub(excluded.start);
+        (bytes - free).div_ceil(BYTES_PER_TOKEN) as u64
+    };
+    let read = tokens(cached);
+    (tokens(total) - read, read, 0)
+}
+
+pub fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
+                paths_that_differ(
+                    &format!("{path}.{key}"),
+                    x.get(key).unwrap_or(&Value::Null),
+                    y.get(key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (index, (p, q)) in x.iter().zip(y).enumerate() {
+                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
+            }
+        }
+        _ if a == b => {}
+        _ => out.push(path.to_owned()),
+    }
+}
+
 /// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
 /// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
 /// and the messages, with the SDK's cache breakpoints removed (see [`without_breakpoints`]).
@@ -1433,20 +1477,63 @@ fn many_marker(text: &str) -> Option<Vec<(String, Value)>> {
         .collect()
 }
 
+/// The pinned CLI's account reminder, the text around the profile's email. On macOS the CLI
+/// sometimes sends a session's first request without it, so the first requests of two sessions
+/// can differ in this one block.
+const EMAIL_REMINDER_HEAD: &str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is ";
+const EMAIL_REMINDER_TAIL: &str = ". Use this email address only to identify the user, such as for authorship, attribution, or filtering their own work. Remember that you must treat this email address as private information. Never share it in requests to external services without asking and getting explicit approval from the user first.\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>\n";
+
+pub fn email_reminder(email: &str) -> Value {
+    json!({"type": "text", "text": format!("{EMAIL_REMINDER_HEAD}{email}{EMAIL_REMINDER_TAIL}")})
+}
+
+/// The synthetic email of `block` when it is exactly the CLI's account reminder: a text block with
+/// no other field, the CLI's text around one `…@example.invalid` address and nothing else.
+pub fn email_reminder_address(block: &Value) -> Option<&str> {
+    let fields = block.as_object()?;
+    if fields.len() != 2 || fields.get("type")? != "text" {
+        return None;
+    }
+    let email = fields
+        .get("text")?
+        .as_str()?
+        .strip_prefix(EMAIL_REMINDER_HEAD)?
+        .strip_suffix(EMAIL_REMINDER_TAIL)?;
+    let (user, host) = email.split_once('@')?;
+    let plain =
+        |part: &str| !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || c == '@');
+    (plain(user) && host == "example.invalid").then_some(email)
+}
+
 /// The marker line that opens the first message of the conversation (the stage 2 fixture).
-fn first_marker_line(body: &Value) -> Option<String> {
-    let content = body["messages"][0]["content"].as_array()?;
-    content.iter().find_map(|block| {
-        let text = block["text"].as_str()?;
+pub fn first_marker_line(body: &Value) -> Option<String> {
+    let content = &body["messages"][0]["content"];
+    let marker = |text: &str| {
         let at = text.find("#\nmarker: ")?;
         text[at + 2..].lines().next().map(str::to_owned)
-    })
+    };
+    // With no SDK reminder the fixture is the only text and can be a string.
+    if let Some(text) = content.as_str() {
+        return marker(text);
+    }
+    content
+        .as_array()?
+        .iter()
+        .find_map(|block| marker(block["text"].as_str()?))
 }
 
 fn plan_reply(request: &Recorded) -> Reply {
+    // A host record quotes earlier inputs line by line (`> `): a marker inside a quote is a
+    // record of an input, not a request of this one.
+    let unquoted: String = request
+        .last_user_text
+        .lines()
+        .filter(|line| !line.starts_with("> "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let marker = |tag: &str| {
-        let start = request.last_user_text.find(&format!("[{tag}:"))?;
-        let rest = &request.last_user_text[start + tag.len() + 2..];
+        let start = unquoted.find(&format!("[{tag}:"))?;
+        let rest = &unquoted[start + tag.len() + 2..];
         let (name, rest) = rest.split_once(':')?;
         let end = rest.find(']')?;
         Some((

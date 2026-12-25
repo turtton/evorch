@@ -191,6 +191,20 @@ pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<St
     host_continuity_broken_with(previous, next, &[HOST_INSTRUCTIONS.to_owned()])
 }
 
+/// The request after a new session's first one (`previous`) keeps what the host owns of it and
+/// the mock's cache, derived from the input it received, reused all of `previous` but the
+/// 32-token tolerance of the cache gate.
+pub fn assert_next_turn_reuses(previous: &Recorded, next: &Recorded) {
+    assert_eq!(host_continuity_broken(previous, next), None);
+    let allowed = 32 * super::mock::BYTES_PER_TOKEN;
+    assert!(
+        next.cached_bytes + allowed >= previous.prompt_bytes,
+        "the next turn reused {} of {} bytes",
+        next.cached_bytes,
+        previous.prompt_bytes
+    );
+}
+
 /// The same comparison for a run whose host instructions are `instructions` (the host's own
 /// system text, not the fixture default): carried exactly once, unchanged, in each request.
 pub fn host_continuity_broken_with(
@@ -262,14 +276,27 @@ const MODEL_NAMES: [(&str, &str, &str); 2] = [
 
 /// The kernel release the sandbox reports as the OS version, read here and not taken from the
 /// request.
+#[cfg(target_os = "linux")]
 fn os_version() -> String {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .expect("the kernel release is readable");
     format!("Linux {}", release.trim())
 }
 
+/// The kernel release the darwin CLI reports as the OS version (`uname -r`), read here and not
+/// taken from the request.
+#[cfg(target_os = "macos")]
+fn os_version() -> String {
+    let output = std::process::Command::new("/usr/bin/uname")
+        .arg("-r")
+        .output()
+        .expect("the kernel release is readable");
+    format!("Darwin {}", String::from_utf8_lossy(&output.stdout).trim())
+}
+
 /// The fixed lines the SDK puts before its advice bullets, and the one typed value (the kernel
 /// release).
+#[cfg(target_os = "linux")]
 fn environment_header() -> String {
     format!(
         "# Environment\nYou have been invoked in the following environment: \n \
@@ -277,6 +304,51 @@ fn environment_header() -> String {
          - Platform: linux\n - Shell: unknown\n - OS Version: {}",
         os_version()
     )
+}
+
+#[cfg(target_os = "linux")]
+fn environment_header_matches(text: &str) -> bool {
+    text == environment_header()
+}
+
+/// The darwin header around its shell: the real path of the shared working directory (ADR 0053
+/// D3, no remapping), the platform and, after the shell, the kernel release.
+#[cfg(target_os = "macos")]
+fn environment_header_around_shell() -> (String, String) {
+    let uid = String::from_utf8(
+        std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .expect("id runs")
+            .stdout,
+    )
+    .expect("a uid");
+    (
+        format!(
+            "# Environment\nYou have been invoked in the following environment: \n \
+             - Primary working directory: /private/tmp/evorch-cw-{}/work\n \
+             - Is a git repository: false\n - Platform: darwin\n - Shell: ",
+            uid.trim()
+        ),
+        format!("\n - OS Version: {}", os_version()),
+    )
+}
+
+/// The darwin header, with `zsh` for the shell.
+#[cfg(target_os = "macos")]
+fn environment_header() -> String {
+    let (head, tail) = environment_header_around_shell();
+    format!("{head}zsh{tail}")
+}
+
+/// As on Linux, except the shell: the darwin CLI looks up the user's login shell itself, so any
+/// one lowercase word is taken there.
+#[cfg(target_os = "macos")]
+fn environment_header_matches(text: &str) -> bool {
+    let (head, tail) = environment_header_around_shell();
+    text.strip_prefix(&head)
+        .and_then(|rest| rest.strip_suffix(&tail))
+        .is_some_and(|shell| !shell.is_empty() && shell.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 /// The advice bullets that follow the header, one line each, as (start, end) of the line. Only
@@ -301,9 +373,15 @@ fn environment_reminder() -> String {
 /// Whether `inner` is the SDK's environment reminder: the header, then exactly the advice
 /// bullets, each from its start to its end on one line.
 fn is_environment_reminder(inner: &str) -> bool {
-    let Some(bullets) = inner.strip_prefix(&format!("{}\n", environment_header())) else {
+    let Some((header, bullets)) = inner
+        .split_once("\n - Downloaded")
+        .map(|(header, rest)| (header, format!(" - Downloaded{rest}")))
+    else {
         return false;
     };
+    if !environment_header_matches(header) {
+        return false;
+    }
     let lines: Vec<&str> = bullets.split('\n').collect();
     lines.len() == ENVIRONMENT_ADVICE.len()
         && lines

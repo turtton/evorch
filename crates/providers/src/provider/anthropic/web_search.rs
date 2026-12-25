@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use event_bus::RequestPurpose;
 use serde_json::json;
 
-use super::{ANTHROPIC_PROTOCOL, AnthropicClient, MessagesRequest};
+use super::{ANTHROPIC_PROTOCOL, AnthropicClient, ClaudeReasoningControls, MessagesRequest};
 use crate::http::UsageEmitter;
 use crate::observe::AttemptObserver;
 use crate::wire::anthropic::{WireContentBlock, WireMessage, WireMessagesRequest, WireRole};
@@ -39,7 +39,7 @@ impl HostedWebSearch for AnthropicClient {
             purpose: RequestPurpose::WebSearch,
             ..request.observation.clone().unwrap_or_default()
         };
-        let mut wire = self.search_request(request).map_err(sanitize)?;
+        let mut wire = self.search_request(auth, request).await?;
         let tools = [json!({"type":"web_search_20250305", "name":"web_search", "max_uses":8})];
         let mut results = SearchResults::new(request.max_results);
         let emitter = UsageEmitter::new(self.event_bus.clone(), self.provider_label());
@@ -123,6 +123,7 @@ impl HostedWebSearch for AnthropicClient {
                                 "Anthropic backend does not support hosted web_search".into(),
                             ))
                         }
+                        HostedWebSearchError::Refused(_) => {}
                     }
                     return Err(error);
                 }
@@ -133,13 +134,32 @@ impl HostedWebSearch for AnthropicClient {
 }
 
 impl AnthropicClient {
-    fn search_request(
+    /// The search exchange, with the run's effort sent exactly or refused before anything is
+    /// sent: a refusal reaches the user as it is (`Refused`), never as a provider failure.
+    async fn search_request(
         &self,
+        auth: &ProviderAuth,
         request: &HostedWebSearchRequest,
-    ) -> Result<MessagesRequest, ProviderError> {
+    ) -> Result<MessagesRequest, HostedWebSearchError> {
         if request.query.trim().is_empty() {
-            return Err(ProviderError::Request("web search query is empty".into()));
+            return Err(
+                sanitize(ProviderError::Request("web search query is empty".into())).into(),
+            );
         }
+        let resolved = self
+            .resolution(
+                auth,
+                &request.model,
+                MAX_TOKENS,
+                request.reasoning_effort.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| match error {
+                ProviderError::Request(reason) => HostedWebSearchError::Refused(reason),
+                other => sanitize(other).into(),
+            })?;
         let text = |text: &str| WireContentBlock::Text {
             text: text.to_owned(),
             cache_control: None,
@@ -159,11 +179,8 @@ impl AnthropicClient {
                 temperature: None,
                 stream: false,
             },
-            reasoning: self.reasoning_controls(
-                &request.model,
-                MAX_TOKENS,
-                request.reasoning_effort.as_deref(),
-            ),
+            reasoning: Some(resolved.controls)
+                .filter(|controls| *controls != ClaudeReasoningControls::default()),
         })
     }
 }

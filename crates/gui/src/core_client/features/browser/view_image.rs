@@ -17,7 +17,7 @@ use egui::{
     Context, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2, load::SizedTexture, vec2,
 };
 
-use super::{LOST_CONNECTION, LOST_STALE_OPEN, UiRequest, observation, preview::PreviewId};
+use super::{LOST_CONNECTION, LOST_STALE_OPEN, UiRequest, external, preview::PreviewId};
 use crate::core_client::{
     features::{
         FeatureContext,
@@ -36,8 +36,9 @@ use crate::theme::{
     icons,
     text::muted,
     tokens::palette,
-    widgets::{accessible, ghost, icon_button, reason_label},
+    widgets::{accessible, ghost, icon_button, labeled, reason_label},
 };
+use workbench_protocol::namespaces::browser::data::MediaType;
 
 /// Image tabs open at once (a decoded picture is at most 33 MB of texture).
 pub(super) const MAX_IMAGES: usize = 4;
@@ -51,6 +52,8 @@ const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 const ZOOM_STEP: f32 = 1.25;
 const BUSY: &str = "The core is busy. Open it again in a moment.";
+/// The button of a shown image's tool row that hands it to the system's program for it.
+const DEFAULT_APP_LABEL: &str = "Open in default app";
 
 pub(super) enum Stage {
     Waiting,
@@ -337,7 +340,7 @@ impl Images {
         }
         self.next_tag += 1;
         let tag = self.next_tag;
-        debug_assert!(tag < observation::TAG_BASE);
+        debug_assert!(tag < external::TAG_BASE);
         ctx.start_data(tag, DataSource::Artifact(reference.clone()));
         tab.stage = Stage::Receiving { tag };
     }
@@ -401,8 +404,8 @@ impl Images {
         let Some(tab) = self.tabs.get_mut(at) else {
             return;
         };
-        match accept_blob(payload, &tab.open.reference, None) {
-            Ok((bytes, media)) if media.mime() == tab.open.media_type => {
+        match verified_image(payload, &tab.open) {
+            Ok((bytes, media)) => {
                 let info = format!("{} · {}", media.mime(), size_text(bytes.len() as u64));
                 let side = egui_ctx.input(|input| input.max_texture_side).max(1);
                 #[cfg(test)]
@@ -421,16 +424,20 @@ impl Images {
                 self.job = Some((tab.id, job));
                 tab.stage = Stage::Decoding { info };
             }
-            Ok(_) => tab.stage = stage_for(Problem::DigestMismatch),
             Err(problem) => tab.stage = stage_for(problem),
         }
     }
 
-    /// The tool row and the image of the tab `id`, in what is left of the pane.
-    pub(super) fn draw(&mut self, ui: &mut Ui, id: PreviewId, requests: &mut Vec<UiRequest>) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
-            return;
-        };
+    /// The tool row and the image of the tab `id`, in what is left of the pane. Gives the
+    /// artifact when its "Open in default app" was pressed.
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut Ui,
+        id: PreviewId,
+        requests: &mut Vec<UiRequest>,
+    ) -> Option<OpenArtifact> {
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == id)?;
+        let mut default_app = false;
         let warn = palette().WARNING_FG;
         let estimate = estimated_area(ui);
         let mut step = None;
@@ -456,6 +463,12 @@ impl Images {
             }
             Stage::Shown { original, info, .. } => {
                 ui.label(muted(info));
+                let name = format!("Open {} in default app", tab.open.title);
+                let button = ui.add(ghost(icons::with_icon(
+                    icons::ARROW_SQUARE_OUT,
+                    DEFAULT_APP_LABEL,
+                )));
+                default_app = labeled(button, &name).clicked();
                 let now = tab.zoom.unwrap_or_else(|| fit_for(*original, estimate));
                 if icon_button(ui, icons::MAGNIFYING_GLASS_MINUS, "Zoom out").clicked() {
                     step = Some(1.0 / ZOOM_STEP);
@@ -473,7 +486,7 @@ impl Images {
             texture, original, ..
         } = &tab.stage
         else {
-            return;
+            return None;
         };
         let original = *original;
         let area = ui.available_size().floor().max(Vec2::splat(IMAGE_MIN_SIDE));
@@ -541,6 +554,20 @@ impl Images {
             );
         });
         tab.offset = output.state.clamped_offset();
+        default_app.then(|| tab.open.clone())
+    }
+}
+
+/// The bytes of an image that arrived for `open`: they must be a blob of that artifact (digest,
+/// size) of the type the card declared, or nothing is decoded or handed to the system.
+pub(super) fn verified_image(
+    payload: DataPayload,
+    open: &OpenArtifact,
+) -> Result<(Vec<u8>, MediaType), Problem> {
+    match accept_blob(payload, &open.reference, None) {
+        Ok((bytes, media)) if media.mime() == open.media_type => Ok((bytes, media)),
+        Ok(_) => Err(Problem::DigestMismatch),
+        Err(problem) => Err(problem),
     }
 }
 
