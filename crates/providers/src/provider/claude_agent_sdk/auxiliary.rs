@@ -27,7 +27,7 @@ use super::{
         Generation, LaunchTarget, SdkSettings, bridge_error, create_session_dir, launch_target,
         open_pinned_bundle, unavailable,
     },
-    convert, fork, hub,
+    convert, efforts, fork, hub, limits,
     protocol::{BridgeFrame, CatalogTool, ModelUsageSeen, SearchHit, ToolContent},
     resident::{self, ResidentPermit},
     session::{AuxiliaryLaunch, BridgeConfig, BridgeError, BridgeSession, HostProc, RetireError},
@@ -333,11 +333,21 @@ async fn serve(
         }
     };
 
-    let outcome = tokio::select! {
-        biased;
-        () = withdrawn(&mut cancelled) => Err(withdrawn_error()),
-        () = tokio::time::sleep_until(until) => Err(deadline_error()),
-        answer = converse(&mut session, &request, &session_id) => answer,
+    // What the launched session reports for the model decides the effort before anything is
+    // asked of it; a refusal retires the session like any other end.
+    let outcome = match efforts::judge(
+        &request.model,
+        request.generation.effort.as_deref(),
+        &session.ready().efforts,
+        limits::REPORTED_NOT_CARRIED,
+    ) {
+        Err(refused) => Err(ProviderError::from(refused)),
+        Ok(()) => tokio::select! {
+            biased;
+            () = withdrawn(&mut cancelled) => Err(withdrawn_error()),
+            () = tokio::time::sleep_until(until) => Err(deadline_error()),
+            answer = converse(&mut session, &request, &session_id) => answer,
+        },
     };
 
     let retired = match hub::retire_source_override(&request.owner) {

@@ -10,8 +10,6 @@
 //! supported but does not carry as asked is a measured [`ReportedNotCarried`] row of
 //! [`super::limits`], refused with the level it would be sent as.
 
-#![allow(dead_code)] // the judgment is wired to the launch in the next commit
-
 use serde_json::Value;
 
 use super::limits::{PINNED_CLAUDE_CODE, ReportedNotCarried, SDK_EFFORTS};
@@ -241,6 +239,14 @@ pub(crate) struct Refused {
     pub detail: String,
 }
 
+impl From<Refused> for crate::ProviderError {
+    fn from(refused: Refused) -> Self {
+        Self::CapabilityRefused {
+            detail: refused.detail,
+        }
+    }
+}
+
 const PREFIX: &str = "Claude Agent SDK backend: ";
 
 /// Said after a refusal made at launch: the attempt sent nothing, and a run that has never sent
@@ -263,6 +269,39 @@ pub(crate) fn syntax_refusal(model: &str, effort: &str) -> String {
         short(effort, 12),
         short(model, 28),
         SDK_EFFORTS.join("|"),
+    )
+}
+
+/// How an effort is named where a session's fixed effort is spoken of: `"high"`, or the SDK
+/// default when none was asked.
+pub(crate) fn effort_name(effort: Option<&str>) -> String {
+    effort.map_or_else(
+        || "the SDK default".to_owned(),
+        |effort| format!("\"{}\"", short(effort, 12)),
+    )
+}
+
+/// S6-live: the run's live session was started with another effort, and a session's effort is
+/// fixed. The text is that of a refusal made before anything was sent; it does not suggest that
+/// going back would continue anything (the session may already be gone by then).
+pub(crate) fn live_effort_fixed(started_with: Option<&str>, asked: Option<&str>) -> String {
+    let asked = effort_name(asked);
+    format!(
+        "{PREFIX}reasoning effort {asked} was asked, but this run's SDK session was started with {} and a session's effort is fixed; nothing was sent. To use {asked}, start a new run.",
+        effort_name(started_with),
+    )
+}
+
+/// S6-resume: the effort of a saved session differs from the one a resume would run with.
+pub(crate) fn resumed_effort_fixed(
+    run: &str,
+    started_with: Option<&str>,
+    asked: Option<&str>,
+) -> String {
+    format!(
+        "The reasoning effort of {run} ({}) differs from {}, the one its session was started with; a session's effort is fixed.",
+        effort_name(asked),
+        effort_name(started_with),
     )
 }
 

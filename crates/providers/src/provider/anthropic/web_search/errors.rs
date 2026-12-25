@@ -23,7 +23,7 @@ pub(crate) fn sanitize(error: ProviderError) -> ProviderError {
         ProviderError::InvalidJson { .. } | ProviderError::InvalidSse { .. } => {
             invalid("Anthropic web search response is invalid")
         }
-        ProviderError::Request(_) => {
+        ProviderError::Request(_) | ProviderError::CapabilityRefused { .. } => {
             ProviderError::Request("Anthropic web search session or request failed".into())
         }
         ProviderError::Transport { .. } => ProviderError::Transport {

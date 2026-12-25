@@ -93,6 +93,7 @@ fn word(error: &ProviderError) -> String {
         ProviderError::InvalidSse { .. } => "invalid_sse".to_owned(),
         ProviderError::InvalidJson { .. } => "invalid_json".to_owned(),
         ProviderError::Request(_) => "request".to_owned(),
+        ProviderError::CapabilityRefused { .. } => "capability_refused".to_owned(),
         ProviderError::Transport { .. } => "transport".to_owned(),
         ProviderError::RetriesExhausted { .. } => "retries_exhausted".to_owned(),
         ProviderError::Subscription(failure) => format!("subscription_{}", failure.status()),

@@ -288,3 +288,22 @@ fn what_to_do_next_separates_this_attempt_from_what_the_run_sent_before() {
     }
     assert!(NOTHING_SENT.chars().count() <= 240);
 }
+
+#[test]
+fn a_session_whose_effort_is_fixed_says_so_without_promising_a_way_back() {
+    let live = live_effort_fixed(Some("high"), Some("max"));
+    assert!(live.starts_with("Claude Agent SDK backend: "));
+    assert!(live.contains("\"max\" was asked"));
+    assert!(live.contains("started with \"high\""));
+    assert!(live.contains("nothing was sent"));
+    assert!(live.contains("start a new run"));
+    assert!(live_effort_fixed(None, Some("low")).contains("started with the SDK default"));
+    assert!(live_effort_fixed(Some("low"), None).contains("the SDK default was asked"));
+    let resumed = resumed_effort_fixed("run-1", Some("high"), Some("max"));
+    assert!(resumed.contains("(\"max\") differs from \"high\""));
+    assert!(resumed.contains("a session's effort is fixed"));
+    for text in [&live, &resumed] {
+        assert!(!text.contains("change it back"));
+        assert!(!text.contains("revert"));
+    }
+}

@@ -934,18 +934,24 @@ impl Binding {
                 RECOVER_NEW_RUN,
             ));
         }
+        let effort_differs = self.effort.as_deref() != now.effort;
         if self.model != now.model
             || self.system_digest != now.system_digest
             || self.max_output_tokens != now.max_output_tokens
-            || self.effort.as_deref() != now.effort
+            || effort_differs
         {
-            found.push(refuse(
-                Cause::SettingsChanged,
+            let effort_only = effort_differs
+                && self.model == now.model
+                && self.system_digest == now.system_digest
+                && self.max_output_tokens == now.max_output_tokens;
+            let reason = if effort_only {
+                super::efforts::resumed_effort_fixed(run, self.effort.as_deref(), now.effort)
+            } else {
                 format!(
                     "The model, instructions, output limit or reasoning effort of {run} differ from the session's."
-                ),
-                RECOVER_NEW_RUN,
-            ));
+                )
+            };
+            found.push(refuse(Cause::SettingsChanged, reason, RECOVER_NEW_RUN));
         }
         found
     }
