@@ -13,6 +13,7 @@ pub mod message;
 mod models;
 pub(crate) mod observe;
 pub mod provider;
+pub mod reasoning_pin;
 pub mod reasoning_replay;
 pub mod responses_replay;
 pub mod retry;

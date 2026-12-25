@@ -3,9 +3,10 @@
 //! one (dummy credential, loopback mock) and the two are never mixed: [`AuthLaunch`] is exactly
 //! one of them.
 //!
-//! What the pinned Claude Code 2.1.329 reads and writes for authentication (offline analysis
-//! of the binary and the run of the launcher against a synthetic profile, see
-//! `sidecars/claude-agent-sdk/GATE.md`, "1C"):
+//! What Claude Code reads and writes for authentication: offline analysis of the binary of
+//! 2.1.329 and the run of the launcher against a synthetic profile (see
+//! `sidecars/claude-agent-sdk/GATE.md`, "1C"), and for the pinned 2.1.355 the launcher runs
+//! alone (the binary is bytecode without readable source; "Pin 0.3.355 / 2.1.355"):
 //!
 //! - `<store>/.credentials.json`, opened `O_NOFOLLOW` and written back atomically with mode
 //!   0600 when the access token is refreshed. `<store>` is `CLAUDE_SECURESTORAGE_CONFIG_DIR`,
@@ -87,7 +88,7 @@ pub enum AuthKind {
     /// A source this build does not know.
     OtherSource,
     /// The label the CLI reported is not a known plan name. This includes the `Claude API`
-    /// label the CLI uses while the plan is not yet resolved.
+    /// and `Claude subscription` labels the CLI uses while the plan is not yet resolved.
     UnknownPlan,
 }
 
@@ -99,7 +100,9 @@ enum PlanLabelKind {
     Blank,
     /// An exact member of [`PLAN_SUBSCRIPTIONS`].
     Listed,
-    /// `Claude API`: the plan was not resolved when the CLI reported.
+    /// `Claude API` or `Claude subscription` (the latter is a fallback label reported for
+    /// Claude Code 2.1.352 and later; not reproduced offline): the plan was not resolved when
+    /// the CLI reported. Neither is a plan name: both stay refused.
     Unresolved,
     /// `Claude <something>` that is not in the list (a renamed plan, for one).
     Unlisted,
@@ -124,7 +127,7 @@ fn plan_label_kind(report: &AccountReport) -> PlanLabelKind {
         None => PlanLabelKind::Unset,
         Some("") => PlanLabelKind::Blank,
         Some(plan) if PLAN_SUBSCRIPTIONS.contains(&plan) => PlanLabelKind::Listed,
-        Some("Claude API") => PlanLabelKind::Unresolved,
+        Some("Claude API" | "Claude subscription") => PlanLabelKind::Unresolved,
         Some(plan) if plan.starts_with("Claude ") => PlanLabelKind::Unlisted,
         Some(_) => PlanLabelKind::OtherForm,
     }
@@ -519,6 +522,35 @@ mod tests {
         }
     }
 
+    // Given: the fallback label reported for Claude Code 2.1.352 and later while the plan is not resolved
+    // When: the report is classified, also with whitespace around the label
+    // Then: it is refused as an unknown plan, not accepted as a plan name, and it is the
+    //       unresolved kind (the same as `Claude API`)
+    #[test]
+    fn the_unknown_plan_fallback_label_is_refused() {
+        for label in [
+            "Claude subscription",
+            "  Claude subscription",
+            "Claude subscription\t\n",
+        ] {
+            assert_eq!(
+                classify(&report(Some(label))),
+                Err(AuthRefusal::NotPlanLogin(AuthKind::UnknownPlan)),
+                "{label:?}"
+            );
+            assert_eq!(
+                plan_label_kind(&report(Some(label))),
+                PlanLabelKind::Unresolved,
+                "{label:?}"
+            );
+        }
+        assert!(!PLAN_SUBSCRIPTIONS.contains(&"Claude subscription"));
+        assert_eq!(
+            plan_label_kind(&report(Some("Claude subscriptions"))),
+            PlanLabelKind::Unlisted
+        );
+    }
+
     // Given: the `Ultra` label
     // When: the rest of the report or the proof is not a plan login's
     // Then: every other check refuses as it does for the other plans
@@ -661,6 +693,15 @@ mod tests {
         let cases: Vec<Case<'_>> = vec![
             (
                 report(Some("Claude API")),
+                NOT_PLAN_LOGIN,
+                vec![
+                    ("auth_kind", "UnknownPlan"),
+                    ("plan_label", "\"unresolved\""),
+                ],
+                vec![],
+            ),
+            (
+                report(Some("Claude subscription")),
                 NOT_PLAN_LOGIN,
                 vec![
                     ("auth_kind", "UnknownPlan"),

@@ -96,6 +96,7 @@ mod scheduled_reminders;
 pub mod scope;
 pub mod scratch;
 mod sdk_boundary;
+mod sdk_finished;
 mod sdk_rejection;
 pub mod self_improvement;
 pub mod setup;

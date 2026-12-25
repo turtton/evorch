@@ -326,7 +326,8 @@ pub const QUESTION_HINT: &str = "Needs you — a question is waiting for an answ
 pub const APPROVAL_HINT: &str = "Needs you — a tool call is waiting for your approval";
 
 /// How to resume a stopped run; shown on hover instead of a banner.
-pub const STOPPED_HINT: &str = "Stopped — send a message or /continue to resume";
+pub const STOPPED_HINT: &str =
+    "Stopped — send a message or use the Continue button with an empty composer to resume";
 
 /// A run its owner cancelled ends in `Error` on the wire but is not a failure.
 pub const CANCELLED_LABEL: &str = "Cancelled";

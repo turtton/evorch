@@ -177,6 +177,19 @@ impl AttemptObserver {
         &self.request_id
     }
 
+    /// Whether this attempt's start has been emitted.
+    pub(crate) const fn started(&self) -> bool {
+        self.started_emitted
+    }
+
+    /// Emits the attempt's start unless it was already emitted (a caller that starts later than
+    /// the first look at the attempt, once it knows the attempt can go on).
+    pub(crate) fn ensure_started(&mut self) {
+        if !self.started_emitted {
+            self.emit_started();
+        }
+    }
+
     /// attempt 開始を発行し、計測時計をこの時点へ合わせる。
     ///
     /// 呼び出し時点が「HTTP 送信直前」の開始点になるため、呼び出し元は
@@ -545,6 +558,7 @@ fn failure_kind(error: &ProviderError) -> ProviderFailureKind {
             _ => ProviderFailureKind::Auth,
         },
         ProviderError::SignInRequired { .. } => ProviderFailureKind::Auth,
+        ProviderError::CapabilityRefused { .. } => ProviderFailureKind::Other,
         ProviderError::ResponsesScopeChanged { .. }
         | ProviderError::Request(_)
         | ProviderError::Transport { .. } => ProviderFailureKind::Transport,
@@ -669,6 +683,12 @@ mod tests {
                 ProviderFailureKind::Transport,
             ),
             (
+                ProviderError::CapabilityRefused {
+                    detail: "unsupported".to_string(),
+                },
+                ProviderFailureKind::Other,
+            ),
+            (
                 ProviderError::Transport {
                     message: "reset".to_string(),
                 },
@@ -697,6 +717,31 @@ mod tests {
                 ProviderEvent::RequestFailed { failure, .. } if failure == expected
             ));
         }
+    }
+
+    // Given: an attempt that has not started / When: it is asked to start twice / Then: its start is
+    // emitted once, and an attempt that never started emits nothing when it is dropped
+    #[tokio::test]
+    async fn a_late_start_is_emitted_once_and_an_unstarted_attempt_leaves_nothing() {
+        let bus = Arc::new(EventBus::new(8));
+        let mut rx = bus.subscribe();
+        let mut late = observer(Some(bus.clone()), false);
+        assert!(!late.started());
+        late.ensure_started();
+        late.ensure_started();
+        assert!(late.started());
+        late.emit_completed(&Usage::default(), crate::FinishReason::Stop);
+        drop(late);
+        assert!(matches!(
+            next_provider_event(&mut rx).await,
+            ProviderEvent::RequestStarted { .. }
+        ));
+        assert!(matches!(
+            next_provider_event(&mut rx).await,
+            ProviderEvent::RequestCompleted { .. }
+        ));
+        drop(observer(Some(bus), false));
+        assert!(rx.drain_pending_snapshot().is_empty());
     }
 
     // Given: credential を含む長い多バイトの HTTP エラー本文 / When: attempt 失敗を発行 / Then: detail は credential を伏せ、UTF-8 境界で上限以下に切り詰められる

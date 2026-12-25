@@ -1,0 +1,271 @@
+//! The continuation of a root run that had finished (Done, Error or Stopped) after the Claude
+//! Agent SDK backend answered it, when its user sends it a message (ADR 0048, host summary
+//! boundary of a finished run).
+//!
+//! The run's SDK session ended with it. What continues it is one host summary that starts a new
+//! session, made from the host's own record of the run. This module holds what that needs to
+//! decide from the saved history alone: the host's proof that a turn was complete, where the
+//! summary's carried input starts and where the current input starts, whether the user's
+//! confirmation names the input the host accepted, and the words every refusal says. The marks
+//! that keep the run from being started another way live in the provider; the entry points are
+//! in `runtime::chat_restore`; the summary itself is `compaction::compact_finished`.
+
+use providers::provider::claude_agent_sdk::AcceptedInput;
+use providers::sdk_boundary::FinishedPhase;
+use providers::{ContentBlock, Message, Role};
+
+use crate::restore::{conversation_end, conversation_len};
+
+/// What lets a finished run continue: the message its user sent, or the user's explicit
+/// confirmation (Continue with an empty composer) of the stop that refused such a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Basis {
+    Input,
+    Confirmed(u64),
+}
+
+/// What the loop of a continued finished run takes with it to its summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FinishedPlan {
+    pub(crate) phase: FinishedPhase,
+    /// The host cannot prove the run's last SDK request was settled.
+    pub(crate) unknown: bool,
+    /// The last point (messages, System excluded) the host proved a turn complete.
+    pub(crate) completed: Option<usize>,
+}
+
+#[must_use]
+pub(crate) fn phase_of(terminal_phase: &str) -> Option<FinishedPhase> {
+    match terminal_phase {
+        "Done" => Some(FinishedPhase::Done),
+        "Error" => Some(FinishedPhase::Error),
+        "Stopped" => Some(FinishedPhase::Stopped),
+        _ => None,
+    }
+}
+
+/// Whether the run's last request is known to have been settled: what the provider recorded
+/// about it, else (nothing recorded) only the host's own proof of a completed turn.
+#[must_use]
+pub(crate) fn last_request_unknown(run_id: &str, completed: Option<usize>) -> bool {
+    use providers::provider::claude_agent_sdk::{LastRequest, last_request_evidence};
+    match last_request_evidence(run_id) {
+        LastRequest::Settled => false,
+        LastRequest::Unsettled => true,
+        LastRequest::NoEvidence => completed.is_none(),
+    }
+}
+
+fn has_block(message: &Message, matches: impl Fn(&ContentBlock) -> bool) -> bool {
+    message.content.iter().any(matches)
+}
+
+pub(crate) fn has_tool_use(message: &Message) -> bool {
+    has_block(message, |block| {
+        matches!(block, ContentBlock::ToolUse { .. })
+    })
+}
+
+pub(crate) fn has_tool_result(message: &Message) -> bool {
+    has_block(message, |block| {
+        matches!(block, ContentBlock::ToolResult { .. })
+    })
+}
+
+/// A user message that holds neither a tool call nor a tool result: the purpose, an input the
+/// user sent or a notice the host recorded.
+pub(crate) fn is_plain_user(message: &Message) -> bool {
+    message.role == Role::User && !has_tool_use(message) && !has_tool_result(message)
+}
+
+fn non_system(messages: &[Message]) -> impl Iterator<Item = &Message> {
+    messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+}
+
+/// The host's proof that the saved history ends a completed turn, read from the saved record
+/// before a notice or the new input is added to it: the descriptor's `completed_turn_end` is
+/// exactly the saved length and the history ends in an assistant message that calls no tool.
+/// Done alone proves nothing: a turn can end in Done with the record of its completion lost.
+/// The proof is the position (messages, System excluded) the turn ended at.
+#[must_use]
+pub(crate) fn prove_completion(
+    saved: &[Message],
+    completed_turn_end: Option<usize>,
+) -> Option<usize> {
+    (completed_turn_end == Some(saved.len())
+        && saved
+            .last()
+            .is_some_and(|last| last.role == Role::Assistant && !has_tool_use(last)))
+    .then(|| conversation_len(saved))
+}
+
+/// Whether a proof of completion (`completed`, messages without System) still names, in
+/// `messages`, the end of a turn: the history has that many messages, and the last of them is an
+/// assistant message that calls no tool.
+#[must_use]
+pub(crate) fn completion_holds(messages: &[Message], completed: usize) -> bool {
+    completed >= 1
+        && completed <= conversation_len(messages)
+        && non_system(messages)
+            .nth(completed - 1)
+            .is_some_and(|message| message.role == Role::Assistant && !has_tool_use(message))
+}
+
+/// Whether every first SDK answer the run adopted (`@first-sdk-end`) is in the saved history: at
+/// a place the history has, and an assistant message. A run whose first answer was an
+/// interrupted tool batch has its answer omitted from the saved history, and no summary of it
+/// can start a new session.
+#[must_use]
+pub(crate) fn first_answer_saved(saved: &[Message], pins: &[crate::RoutePinRecord]) -> bool {
+    let ends: Vec<usize> = pins
+        .iter()
+        .filter(|pin| pin.chain == crate::compose::backend::FIRST_SDK_END_PIN_CHAIN)
+        .map(|pin| pin.position)
+        .collect();
+    let len = conversation_len(saved);
+    !ends.is_empty()
+        && ends.iter().all(|end| {
+            (1..=len).contains(end)
+                && non_system(saved)
+                    .nth(end - 1)
+                    .is_some_and(|message| message.role == Role::Assistant)
+        })
+}
+
+/// Where the summary's carried input starts (raw index): the latest of the point the host
+/// proved a turn complete, the end of the latest checkpoint and the message after the purpose.
+/// Nothing before it is quoted again: what a checkpoint hid stays hidden, and what the proof
+/// covers was answered.
+#[must_use]
+pub(crate) fn carry_start(
+    messages: &[Message],
+    checkpoint_end: Option<usize>,
+    completed: Option<usize>,
+) -> usize {
+    let purpose = messages
+        .iter()
+        .position(is_plain_user)
+        .map_or(0, |index| index + 1);
+    let proven = completed.and_then(|completed| conversation_end(messages, completed));
+    [Some(purpose), proven, checkpoint_end]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+}
+
+/// Where the current input starts (raw index): after the last assistant message and the last
+/// message that holds a tool result, and not before `carry`. Everything from here on is user
+/// input the new session has not answered; the summary's carried input ends here.
+#[must_use]
+pub(crate) fn raw_from(messages: &[Message], carry: usize) -> usize {
+    let after_assistant = messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+        .map_or(0, |index| index + 1);
+    let after_result = messages
+        .iter()
+        .rposition(has_tool_result)
+        .map_or(0, |index| index + 1);
+    carry.max(after_assistant).max(after_result)
+}
+
+/// Whether the history holds user input from `raw_from` on: what the new session is given as
+/// its current input.
+#[must_use]
+pub(crate) fn input_follows(messages: &[Message], raw_from: usize) -> bool {
+    messages.get(raw_from..).is_some_and(|tail| {
+        non_system(tail).any(is_plain_user) && non_system(tail).all(is_plain_user)
+    })
+}
+
+/// Whether the history still holds, where the host put it, the input that was accepted: the
+/// `position`-th message (System excluded) is a user message of that one text, and it is not
+/// before the current input's start (`carry`'s `raw_from`).
+#[must_use]
+pub(crate) fn input_in_place(messages: &[Message], input: &AcceptedInput, raw_from: usize) -> bool {
+    let at_or_after = messages
+        .get(..raw_from)
+        .is_some_and(|before| input.position >= conversation_len(before));
+    at_or_after
+        && non_system(messages)
+            .nth(input.position)
+            .is_some_and(|message| {
+                is_plain_user(message)
+                    && matches!(
+                        message.content.as_slice(),
+                        [ContentBlock::Text { text }]
+                            if AcceptedInput::digest_of(text) == input.text_digest
+                    )
+            })
+}
+
+const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend and";
+
+/// Why a finished run is not continued by a delivery that is no message of its user (a lane's
+/// wake, a retained wait, a parent's send): its SDK session ended with it.
+pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
+
+/// The same, while the end of the run's session is still being carried out.
+pub(crate) const RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released, and nothing was sent. Send the message again in a moment, or start a new run or thread";
+
+/// A finished run's history is not continued under a new run ID.
+pub(crate) const NEW_RUN: &str = "this run was served by the Claude Agent SDK backend and has finished; its history is not continued under a new run ID, and nothing was sent. Send a message to the thread's root conversation itself to continue it, or start a new run or thread";
+
+/// Continue (an empty composer) that confirms no refusal of a message the user sent.
+pub(crate) const UNCONFIRMED_CONTINUE: &str = "this run was served by the Claude Agent SDK backend and has finished; pressing Continue with an empty composer on the root continues it only right after a refusal of a message you sent to it, in this core, and nothing was sent now. Send a message to the root conversation to continue it; the messages already sent stay in it and are continued with it";
+
+/// The run finished before its first SDK request was answered.
+pub(crate) fn first_request_unproven(new_run: bool) -> String {
+    let mut reason = format!(
+        "{WAS_SERVED} finished before its first SDK request was answered; evorch cannot prove whether that request was sent, so the run is not started afresh and nothing was sent. Start a new run or thread (its history stays readable)"
+    );
+    if new_run {
+        reason.push_str(" Its history is not continued under a new run ID either.");
+    }
+    reason
+}
+
+/// The run's first SDK answer is not in its saved history.
+pub(crate) const FIRST_ANSWER_UNSAVED: &str = "this run's first Claude Agent SDK answer is not provably in its saved history (it may have been an interrupted tool batch), so no summary of it can start a new session, and nothing was sent; no tool was run again. Start a new run or thread (its history stays readable)";
+
+/// The saved records of the run do not agree with what the continuation needs.
+pub(crate) fn inconsistent(detail: &str) -> String {
+    format!(
+        "{WAS_SERVED} has finished, but its records do not allow a continuation ({detail}), so nothing was sent and no tool was run again. Start a new run or thread (its history stays readable)"
+    )
+}
+
+/// No user input follows the run's settled history, when its continuation starts.
+#[must_use]
+pub(crate) fn no_input_follows(run: &str) -> String {
+    format!(
+        "{run} was not continued on the Claude Agent SDK backend: no user input follows its settled history, so nothing was sent and no tool was run again. Send a message to the root conversation to continue it."
+    )
+}
+
+/// The messages since the run's last confirmed point do not fit one host summary.
+#[must_use]
+pub(crate) fn does_not_fit(run: &str, bytes: usize, calls: usize, limit: usize) -> String {
+    format!(
+        "{run} could not be continued on the Claude Agent SDK backend: the messages since its last confirmed point ({bytes} bytes, {calls} recorded calls) do not fit one host summary (limit {limit}), so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
+    )
+}
+
+/// The host summary that continues the run was refused. `guidance` is what the user can do
+/// about a stop that is not confirmed; `unconfirmed` says it is that refusal.
+#[must_use]
+pub(crate) fn refused_summary(run: &str, error: &str, guidance: &str, unconfirmed: bool) -> String {
+    let mut text = format!(
+        "{run} could not be continued on the Claude Agent SDK backend: the host summary that starts a new SDK session for this finished run was refused ({error}).{guidance} Your message stays in this conversation and nothing was sent for it; no tool was run again."
+    );
+    if unconfirmed {
+        text.push_str(" Once the old processes are gone, press Continue with an empty composer on the root: it continues that message as it stands; if that is refused, send a message again and both are continued.");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests;

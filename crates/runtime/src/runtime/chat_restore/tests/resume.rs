@@ -35,7 +35,7 @@ impl AgentModel for RecordingModel {
     }
 }
 
-async fn wait_for_waiting(runtime: &AgentRuntime, run: RunId) {
+pub(super) async fn wait_for_waiting(runtime: &AgentRuntime, run: RunId) {
     let mut phase = runtime.entry(run).unwrap().phase_rx.clone();
     loop {
         let current = *phase.borrow_and_update();

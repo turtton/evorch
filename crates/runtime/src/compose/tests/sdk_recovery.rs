@@ -40,7 +40,7 @@ pub(super) fn work() -> Vec<Message> {
     }]
 }
 
-fn route(index: usize) -> routing::ResolvedRoute {
+pub(super) fn route(index: usize) -> routing::ResolvedRoute {
     routing::ResolvedRoute {
         profile: format!("profile-{index}"),
         model_id: format!("model-{index}"),

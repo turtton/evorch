@@ -29,6 +29,8 @@ mod image_generation;
 mod images;
 mod initial_selection;
 mod output_limits;
+mod reason_display;
+mod reasoning_pins;
 pub mod video;
 pub use initial_selection::InitialProviderSelection;
 pub(crate) mod provider_capacity;
@@ -357,6 +359,8 @@ pub struct RoutedModel {
     cached_metadata_catalog: tokio::sync::OnceCell<Option<Arc<catalog::ModelCatalog>>>,
     /// Catalog generations for output limits, pinned per run and shared across reconfiguration.
     output_limits: std::sync::RwLock<OutputLimitCatalogs>,
+    /// Per run, the reasoning controls it was first sent with, shared across reconfiguration.
+    pins: std::sync::RwLock<ReasoningPins>,
     /// models.dev cache directory; `None` uses [`catalog::default_cache_dir`].
     metadata_catalog_dir: Option<PathBuf>,
     model_presets: BTreeMap<String, config::ModelPresetConfig>,
@@ -372,6 +376,14 @@ pub struct RoutedModel {
 }
 
 impl RoutedModel {
+    /// The pin store of the runs this model serves.
+    fn pins(&self) -> ReasoningPins {
+        self.pins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Returns credential-free profiles in name order. Image models are left out: a
     /// picker selects a conversation model, and image models only serve the
     /// image generator (ADR 0038).
@@ -432,6 +444,7 @@ impl RoutedModel {
             metadata_catalog: tokio::sync::OnceCell::new(),
             cached_metadata_catalog: tokio::sync::OnceCell::new(),
             output_limits: std::sync::RwLock::new(OutputLimitCatalogs::new()),
+            pins: std::sync::RwLock::new(ReasoningPins::new()),
             metadata_catalog_dir: None,
             model_presets: BTreeMap::new(),
             edit_tools_by_run: Mutex::new(BTreeMap::new()),
@@ -896,6 +909,7 @@ impl RoutedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 cache_observation: None,
+                reasoning_pin: None,
             }),
         };
         let first = crate::SdkFirstRequest::of(route, edit_tool, &chat);
@@ -1480,6 +1494,10 @@ impl RoutedModel {
         let mut skipped_setup: Option<RuntimeError> = None;
         let mut skipped_setup_count = 0_usize;
         let mut attempts = 0_usize;
+        // Whether an earlier attempt of this call may have put something on the wire: every
+        // attempt that reached `structured::send` and did not end in a refusal by the reported
+        // effort capability (which is made before anything is written to the session).
+        let mut may_have_sent = false;
         loop {
             let first_pass = attempts == 0;
             attempts += 1;
@@ -1613,7 +1631,15 @@ impl RoutedModel {
             // A verified candidate whose client cannot carry the run's model or generation
             // settings is judged next, in the same place: it receives nothing either. The output
             // limit it is judged with is the one the request is sent with.
+            // The run's reasoning pin: only an Agent request of an API-key backend carries it.
+            let reasoning_pin = (invocation.purpose == event_bus::RequestPurpose::Agent
+                && benchmark.is_none()
+                && backend != Some(config::SubscriptionBackend::AgentSdk))
+            .then(|| self.pins().cell(&invocation.run_id));
             let mut refused_settings = false;
+            // The SDK backend's refusal of the run's settings was the reasoning effort's alone: the
+            // same settings without the effort are not refused.
+            let mut effort_only_refusal = false;
             let mut judged_limit = None;
             let unavailable = if let Some(problem) = &local {
                 Some(Self::local_reason(problem))
@@ -1634,22 +1660,35 @@ impl RoutedModel {
                         generation.temperature,
                         limit,
                         reasoning_effort.clone(),
+                        reasoning_pin.clone(),
                     ));
+                    effort_only_refusal = refusal.is_some()
+                        && reasoning_effort.is_some()
+                        && backend == Some(config::SubscriptionBackend::AgentSdk)
+                        && client
+                            .generation_refusal(&generation_probe(
+                                base_model_id,
+                                generation.temperature,
+                                limit,
+                                None,
+                                reasoning_pin.clone(),
+                            ))
+                            .is_none();
                 }
                 refusal.map(|reason| {
                     refused_settings = true;
                     format!("unsupported: {reason}")
                 })
             } else {
-                Some(
+                verification::verification_failure_text(
+                    self.provider_configs
+                        .get(&route.profile)
+                        .map(|config| &config.provider_type),
                     self.verification
                         .get()
                         .and_then(|results| results.get(&route.profile))
-                        .and_then(|result| result.as_ref().err())
-                        .map_or_else(
-                            || "profile was not verified".to_owned(),
-                            ToString::to_string,
-                        ),
+                        .filter(|result| result.is_err()),
+                    None,
                 )
             };
             if let Some(failure) = unavailable {
@@ -1662,17 +1701,43 @@ impl RoutedModel {
                 // The move to another member is a real fallback: the slot is given back
                 // before anything can wait on the next one.
                 reservation = None;
-                let detail = format!(
-                    "profile={} model={}{}: {failure}",
-                    route.profile,
-                    route.model_id,
-                    attributes_label(route.attributes)
-                        .map_or_else(String::new, |label| format!(" attributes={label}"))
-                );
-                let detail: String = scrub_secret(&detail, &provider.auth.api_key)
-                    .chars()
-                    .take(500)
-                    .collect();
+                let attributes = attributes_label(route.attributes);
+                // Only an API-key backend keeps the reason whole when the names are long; the
+                // others cut the text by position, as they always did.
+                let detail: String =
+                    if self
+                        .provider_configs
+                        .get(&route.profile)
+                        .is_some_and(|profile_config| {
+                            profile_config.provider_type == config::ProviderTypeConfig::Anthropic
+                        })
+                    {
+                        let mut labels = vec![
+                            ("profile", route.profile.as_str()),
+                            ("model", route.model_id.as_str()),
+                        ];
+                        if let Some(label) = &attributes {
+                            labels.push(("attributes", label.as_str()));
+                        }
+                        reason_display::bounded_detail(
+                            &labels,
+                            &failure,
+                            &provider.auth.api_key,
+                            500,
+                        )
+                    } else {
+                        let detail = format!(
+                            "profile={} model={}{}: {failure}",
+                            route.profile,
+                            route.model_id,
+                            attributes
+                                .map_or_else(String::new, |label| format!(" attributes={label}"))
+                        );
+                        scrub_secret(&detail, &provider.auth.api_key)
+                            .chars()
+                            .take(500)
+                            .collect()
+                    };
                 // The request is the held target's one request: whatever makes that member
                 // unavailable ends the run here, before any other member is looked at.
                 if release.is_some() {
@@ -1763,6 +1828,14 @@ impl RoutedModel {
                         && skipped_setup_count == failures.len()
                     {
                         return Err(error);
+                    }
+                    if effort_only_refusal
+                        && !may_have_sent
+                        && first.is_none()
+                        && release.is_none()
+                        && let Some(call) = call
+                    {
+                        call.note_unsent_refusal();
                     }
                     return Err(RuntimeError::Model {
                         reason: failures.join("; fell back to "),
@@ -1922,6 +1995,7 @@ impl RoutedModel {
                             handle
                                 .for_member(crate::cache_boot::member_identity(&route.member_key()))
                         }),
+                    reasoning_pin: reasoning_pin.clone(),
                 }),
             };
             if let Some(prepared) = first {
@@ -2031,6 +2105,7 @@ impl RoutedModel {
             if let Some(call) = call {
                 call.send.mark_sent();
             }
+            let was_first = first.is_some();
             let result = structured::send(
                 provider,
                 placed.as_ref().unwrap_or(client),
@@ -2096,6 +2171,20 @@ impl RoutedModel {
                 }
                 Err(error) => error,
             };
+            if matches!(error, providers::ProviderError::CapabilityRefused { .. }) {
+                // Not retried and not fallen back from, so this is the call's final refusal: the
+                // effort was refused by the launched session's own report before anything was
+                // written to it.
+                if !may_have_sent
+                    && !was_first
+                    && release.is_none()
+                    && let Some(call) = call
+                {
+                    call.note_unsent_refusal();
+                }
+            } else {
+                may_have_sent = true;
+            }
             let detail = error.to_string();
             let scrub = |text: &str| {
                 if provider.auth.api_key.is_empty() {
@@ -2269,6 +2358,7 @@ fn generation_probe(
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     reasoning_effort: Option<String>,
+    reasoning_pin: Option<providers::reasoning_pin::ReasoningPinCell>,
 ) -> ChatRequest {
     ChatRequest {
         sdk_boundary: None,
@@ -2283,7 +2373,10 @@ fn generation_probe(
         reasoning_effort,
         service_tier: None,
         access_program: None,
-        observation: None,
+        observation: reasoning_pin.map(|reasoning_pin| ObservationContext {
+            reasoning_pin: Some(reasoning_pin),
+            ..Default::default()
+        }),
     }
 }
 
@@ -2706,6 +2799,17 @@ impl AgentModel for RoutedModel {
         self.adopt_output_limit_state(shared);
     }
 
+    fn reasoning_pins(&self) -> Option<ReasoningPins> {
+        Some(self.pins())
+    }
+
+    fn adopt_reasoning_pins(&self, shared: &ReasoningPins) {
+        *self
+            .pins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = shared.clone();
+    }
+
     async fn sdk_summary_destination(
         &self,
         invocation: &AgentInvocationContext,
@@ -3035,6 +3139,7 @@ impl AgentModel for RoutedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Compaction,
                 cache_observation: None,
+                reasoning_pin: None,
             }),
         };
         let scope = provider
@@ -3670,6 +3775,7 @@ mod structured;
 mod verification;
 pub use live::{SwitchableModel, UnconfiguredModel};
 pub use output_limits::OutputLimitCatalogs;
+pub use reasoning_pins::ReasoningPins;
 
 /// Windows fixed by configuration: `[compaction.model_overrides]`, then each model's
 /// manual or preset window. The catalog, provider listings and Cursor's docs table fill

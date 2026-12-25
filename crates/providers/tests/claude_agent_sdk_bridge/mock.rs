@@ -48,6 +48,39 @@ pub struct Recorded {
     /// mock already carried as a prefix: the input-derived cache.
     pub prompt_bytes: usize,
     pub cached_bytes: usize,
+    /// The `role: "system"` entries of `messages` the mock took out of `body` and
+    /// `message_count` (see `Mock::separate_cli_system_entries`), as the CLI sent them.
+    pub cli_system_entries: Vec<Value>,
+}
+
+impl Recorded {
+    pub fn separate_cli_system_entries(&mut self) {
+        let Some(messages) = self.body["messages"].as_array_mut() else {
+            return;
+        };
+        let (system, host): (Vec<Value>, Vec<Value>) = messages
+            .drain(..)
+            .partition(|message| message["role"] == "system");
+        *messages = host;
+        self.message_count = messages.len();
+        self.cli_system_entries = system;
+    }
+
+    /// Writes the content of each `user` message that is a plain string as the one text block
+    /// of the same bytes (see `Mock::user_strings_as_text_blocks`). Nothing else changes.
+    pub fn user_strings_as_text_blocks(&mut self) {
+        let Some(messages) = self.body["messages"].as_array_mut() else {
+            return;
+        };
+        for message in messages
+            .iter_mut()
+            .filter(|message| message["role"] == "user")
+        {
+            if let Value::String(text) = message["content"].clone() {
+                message["content"] = serde_json::json!([{"type": "text", "text": text}]);
+            }
+        }
+    }
 }
 
 /// One token is counted as this many bytes of input. No offline tokenizer of the
@@ -65,9 +98,16 @@ struct State {
     rate_limited_ordinals: Vec<usize>,
     other_paths: Vec<String>,
     prompts: Vec<Vec<u8>>,
+    unbilled: Option<Unbilled>,
     /// Whether a message whose content is a plain string counts as the one text block the CLI
     /// writes for the same message later (see `Mock::count_string_content_as_text_blocks`).
     string_content_as_blocks: bool,
+    /// Whether the CLI's own `role: "system"` entries are kept apart from the host's messages in
+    /// what is recorded (see `Mock::separate_cli_system_entries`).
+    separate_cli_system_entries: bool,
+    /// Whether a `user` message whose content is a plain string is recorded as the one text block
+    /// of the same bytes (see `Mock::user_strings_as_text_blocks`).
+    user_strings_as_text_blocks: bool,
     count: tokio::sync::watch::Sender<usize>,
     oauth: Option<OAuth>,
     /// The bearer credential each Messages request carried, by ordinal (synthetic in these tests).
@@ -252,7 +292,10 @@ impl Default for State {
             rate_limited_ordinals: Vec::new(),
             other_paths: Vec::new(),
             prompts: Vec::new(),
+            unbilled: None,
             string_content_as_blocks: false,
+            separate_cli_system_entries: false,
+            user_strings_as_text_blocks: false,
             count: tokio::sync::watch::channel(0).0,
             oauth: None,
             bearers: Vec::new(),
@@ -376,12 +419,36 @@ impl Mock {
         });
     }
 
+    /// Adjust usage only, never the prompt, its longest shared prefix or the wire log.
+    pub fn exclude_from_usage(&self, unbilled: Unbilled) {
+        self.state.lock().unwrap().unbilled = Some(unbilled);
+    }
+
     /// The CLI writes a message's content as a plain string while it is the newest and as a list of
     /// text blocks once it is history. With this on, the mock's cache counts both as the same bytes,
     /// so a follow-up that reuses the previous input shows as a cache read in the numbers the mock
     /// answers with. Off (the default) keeps every other suite's cache derivation as it is.
     pub fn count_string_content_as_text_blocks(&self) {
         self.state.lock().unwrap().string_content_as_blocks = true;
+    }
+
+    /// The CLI adds a `role: "system"` entry (the environment, the model's identity, the date) to
+    /// `messages` for the models that take it there; the host's instructions never travel in
+    /// `messages`, so the entry is the CLI's own. With this on, what the mock records as
+    /// `body["messages"]` and `message_count` is the host's conversation alone, and the entries are
+    /// kept in `cli_system_entries`; the cache the mock derives still counts the whole request.
+    pub fn separate_cli_system_entries(&self) {
+        self.state.lock().unwrap().separate_cli_system_entries = true;
+    }
+
+    /// The CLI writes the content of a `user` message that holds one text as a plain string (the
+    /// newest one for some models, every one for the 5.x models) and as a list of text blocks
+    /// otherwise. With this on, what the mock records as `body["messages"]` has the one text block
+    /// of the same bytes for such a message: a user message of one string and of one block are
+    /// the same message, and nothing else is rewritten (a message of another role, a list, a
+    /// tool result, and the cache the mock derives from the request as the CLI sent it).
+    pub fn user_strings_as_text_blocks(&self) {
+        self.state.lock().unwrap().user_strings_as_text_blocks = true;
     }
 
     /// Sets the profile the service holds for this credential family: what a lookup with the
@@ -854,6 +921,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             body: Value::Null,
             prompt_bytes: 0,
             cached_bytes: 0,
+            cli_system_entries: Vec::new(),
         });
         state
             .message_hosts
@@ -1043,8 +1111,22 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
     let mut recorded = describe(&body);
-    let string_content_as_blocks = state.lock().unwrap().string_content_as_blocks;
+    let (string_content_as_blocks, separate_system, user_strings) = {
+        let state = state.lock().unwrap();
+        (
+            state.string_content_as_blocks,
+            state.separate_cli_system_entries,
+            state.user_strings_as_text_blocks,
+        )
+    };
+    // The cache is derived from what the CLI sent, the entries included.
     let prompt = prompt_bytes(&body, string_content_as_blocks);
+    if separate_system {
+        recorded.separate_cli_system_entries();
+    }
+    if user_strings {
+        recorded.user_strings_as_text_blocks();
+    }
     let reply = if let Some(script) = script {
         let Some(blocks) = script.get(ordinal - 1) else {
             return respond_json(
@@ -1156,9 +1238,8 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             .unwrap_or(0);
         recorded.prompt_bytes = prompt.len();
         recorded.cached_bytes = cached;
-        let tokens = |bytes: usize| bytes.div_ceil(BYTES_PER_TOKEN) as u64;
-        let read = tokens(cached);
-        usage = (tokens(prompt.len()) - read, read, 0);
+        let excluded = state.unbilled.and_then(|f| f(&body, &prompt));
+        usage = token_usage(prompt.len(), cached, excluded);
         state.prompts.push(prompt);
         state.requests[ordinal - 1] = recorded;
         let arrived = state.requests.len();
@@ -1268,23 +1349,81 @@ fn describe(body: &Value) -> Recorded {
         body: body.clone(),
         prompt_bytes: 0,
         cached_bytes: 0,
+        cli_system_entries: Vec::new(),
+    }
+}
+
+/// Removes the SDK's cache breakpoint from the top level of each block of `blocks`: where the
+/// CLI puts `cache_control` moves from request to request, and it is not part of the input. It
+/// is removed nowhere else: a key of that name inside a tool's schema or a block's own value is
+/// input like any other.
+fn without_breakpoints(blocks: &mut Value) {
+    for block in blocks.as_array_mut().into_iter().flatten() {
+        if let Value::Object(map) = block {
+            map.remove("cache_control");
+        }
+    }
+}
+
+/// The one representation difference of the CLI's own serialization of `system` and `user`
+/// entries of `messages` (the host's instructions never travel in `messages`, so a `system`
+/// entry is the CLI's own; a user message's text is the host's, and only its form is the CLI's):
+/// the same text as a plain string once later messages follow it and as one text block, which
+/// carries the cache breakpoint, while it is the newest. Only that equivalence is made: a string
+/// and exactly one `{type: text, text}` block with byte-identical text count as the same bytes.
+/// The text, the role, the position, `output_config` and every other attribute stay
+/// significant; several blocks, another block type, a block with another attribute and every
+/// other role are left as they are and compare exactly.
+fn canonical_text_form(message: &mut Value) {
+    if (message["role"] == "system" || message["role"] == "user")
+        && let Value::String(text) = message["content"].clone()
+    {
+        message["content"] = json!([{"type": "text", "text": text}]);
+    }
+}
+
+type Unbilled = fn(&Value, &[u8]) -> Option<std::ops::Range<usize>>;
+
+pub fn token_usage(
+    total: usize,
+    cached: usize,
+    excluded: Option<std::ops::Range<usize>>,
+) -> (u64, u64, u64) {
+    let excluded = excluded.unwrap_or(0..0);
+    let tokens = |bytes: usize| {
+        let free = bytes.min(excluded.end).saturating_sub(excluded.start);
+        (bytes - free).div_ceil(BYTES_PER_TOKEN) as u64
+    };
+    let read = tokens(cached);
+    (tokens(total) - read, read, 0)
+}
+
+pub fn paths_that_differ(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
+                paths_that_differ(
+                    &format!("{path}.{key}"),
+                    x.get(key).unwrap_or(&Value::Null),
+                    y.get(key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (index, (p, q)) in x.iter().zip(y).enumerate() {
+                paths_that_differ(&format!("{path}[{index}]"), p, q, out);
+            }
+        }
+        _ if a == b => {}
+        _ => out.push(path.to_owned()),
     }
 }
 
 /// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
 /// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
-/// and the messages, with `cache_control` markers removed.
-fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("cache_control");
-                map.values_mut().for_each(strip);
-            }
-            Value::Array(items) => items.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
+/// and the messages, with the SDK's cache breakpoints removed (see [`without_breakpoints`]).
+pub fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
     let mut system = body["system"].clone();
     if let Value::Array(blocks) = &mut system {
         blocks.retain(|b| {
@@ -1293,9 +1432,9 @@ fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
                 .is_some_and(|t| t.starts_with("x-anthropic-billing-header"))
         });
     }
+    without_breakpoints(&mut system);
     let mut out = Vec::new();
-    for mut part in [system, body["tools"].clone()] {
-        strip(&mut part);
+    for part in [system, body["tools"].clone()] {
         out.extend(serde_json::to_vec(&part).unwrap());
         out.push(b'\n');
     }
@@ -1304,7 +1443,8 @@ fn prompt_bytes(body: &Value, string_content_as_blocks: bool) -> Vec<u8> {
         if string_content_as_blocks && let Value::String(text) = message["content"].clone() {
             message["content"] = json!([{"type": "text", "text": text}]);
         }
-        strip(&mut message);
+        without_breakpoints(&mut message["content"]);
+        canonical_text_form(&mut message);
         out.extend(serde_json::to_vec(&message).unwrap());
         out.push(b'\n');
     }
@@ -1337,20 +1477,63 @@ fn many_marker(text: &str) -> Option<Vec<(String, Value)>> {
         .collect()
 }
 
+/// The pinned CLI's account reminder, the text around the profile's email. On macOS the CLI
+/// sometimes sends a session's first request without it, so the first requests of two sessions
+/// can differ in this one block.
+const EMAIL_REMINDER_HEAD: &str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is ";
+const EMAIL_REMINDER_TAIL: &str = ". Use this email address only to identify the user, such as for authorship, attribution, or filtering their own work. Remember that you must treat this email address as private information. Never share it in requests to external services without asking and getting explicit approval from the user first.\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>\n";
+
+pub fn email_reminder(email: &str) -> Value {
+    json!({"type": "text", "text": format!("{EMAIL_REMINDER_HEAD}{email}{EMAIL_REMINDER_TAIL}")})
+}
+
+/// The synthetic email of `block` when it is exactly the CLI's account reminder: a text block with
+/// no other field, the CLI's text around one `…@example.invalid` address and nothing else.
+pub fn email_reminder_address(block: &Value) -> Option<&str> {
+    let fields = block.as_object()?;
+    if fields.len() != 2 || fields.get("type")? != "text" {
+        return None;
+    }
+    let email = fields
+        .get("text")?
+        .as_str()?
+        .strip_prefix(EMAIL_REMINDER_HEAD)?
+        .strip_suffix(EMAIL_REMINDER_TAIL)?;
+    let (user, host) = email.split_once('@')?;
+    let plain =
+        |part: &str| !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || c == '@');
+    (plain(user) && host == "example.invalid").then_some(email)
+}
+
 /// The marker line that opens the first message of the conversation (the stage 2 fixture).
-fn first_marker_line(body: &Value) -> Option<String> {
-    let content = body["messages"][0]["content"].as_array()?;
-    content.iter().find_map(|block| {
-        let text = block["text"].as_str()?;
+pub fn first_marker_line(body: &Value) -> Option<String> {
+    let content = &body["messages"][0]["content"];
+    let marker = |text: &str| {
         let at = text.find("#\nmarker: ")?;
         text[at + 2..].lines().next().map(str::to_owned)
-    })
+    };
+    // With no SDK reminder the fixture is the only text and can be a string.
+    if let Some(text) = content.as_str() {
+        return marker(text);
+    }
+    content
+        .as_array()?
+        .iter()
+        .find_map(|block| marker(block["text"].as_str()?))
 }
 
 fn plan_reply(request: &Recorded) -> Reply {
+    // A host record quotes earlier inputs line by line (`> `): a marker inside a quote is a
+    // record of an input, not a request of this one.
+    let unquoted: String = request
+        .last_user_text
+        .lines()
+        .filter(|line| !line.starts_with("> "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let marker = |tag: &str| {
-        let start = request.last_user_text.find(&format!("[{tag}:"))?;
-        let rest = &request.last_user_text[start + tag.len() + 2..];
+        let start = unquoted.find(&format!("[{tag}:"))?;
+        let rest = &unquoted[start + tag.len() + 2..];
         let (name, rest) = rest.split_once(':')?;
         let end = rest.find(']')?;
         Some((

@@ -26,7 +26,7 @@ pub(super) fn sanitize(error: ProviderError) -> ProviderError {
         ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {
             detail: "Codex web search response JSON is invalid".into(),
         },
-        ProviderError::Request(_) => {
+        ProviderError::Request(_) | ProviderError::CapabilityRefused { .. } => {
             ProviderError::Request("Codex web search session or request failed".into())
         }
         ProviderError::Transport { .. } => ProviderError::Transport {

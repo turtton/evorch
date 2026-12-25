@@ -43,8 +43,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-/// The SHA-256 of the pinned CLI (Claude Code 2.1.329, `claude-agent-sdk-darwin-arm64` 0.3.329).
-const PINNED_CLI_SHA256: &str = "8c1729568b19cdadedd0a978bf692f9f279ef554c8a333c4e132b94fd8725550";
+/// The SHA-256 of the pinned CLI (Claude Code 2.1.355, `claude-agent-sdk-darwin-arm64` 0.3.355).
+const PINNED_CLI_SHA256: &str = "6242fc4c883d615fa49ad051efe64b5879bc8d580252cf5e85ebb6860ee64853";
 /// Each CLI run must end within this; a hang fails the test instead of the job.
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
@@ -512,7 +512,11 @@ async fn a_sign_in_writes_only_the_file_store() {
     });
     let url = tokio::time::timeout(RUN_LIMIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
-            if let Some(start) = line.find("https://claude.com/cai/oauth/authorize?") {
+            // The first shape (2.1.329) or the opaque one of the pinned 2.1.355.
+            if let Some(start) = line
+                .find("https://claude.com/cai/oauth/authorize?")
+                .or_else(|| line.find("https://claude.ai/oauth/authorize?"))
+            {
                 return Some(line[start..].split_whitespace().next().unwrap().to_owned());
             }
         }
@@ -529,7 +533,7 @@ async fn a_sign_in_writes_only_the_file_store() {
     let state = url
         .split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
+        .unwrap_or("stand-in-state-of-an-opaque-page")
         .to_owned();
     stdin
         .write_all(format!("{code}#{state}\n").as_bytes())

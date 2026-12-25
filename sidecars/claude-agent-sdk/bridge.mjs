@@ -22,7 +22,7 @@ import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./fr
 import { checkIsolation } from "./isolation.mjs";
 import { checkAuthorizeUrl, checkCode, classifyLoginEnd, findUrl } from "./login.mjs";
 import { apiRetryFrame, modelUsageEntries, rateLimitFrame, searchResultFrame } from "./signals.mjs";
-import { accountProof, accountReport, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
+import { accountProof, accountReport, modelEfforts, modelIds, cliExit, diagFatal, fatalFrame, turnErrorText, unansweredCall } from "./redact.mjs";
 import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
 import { checkLaunch, decideBatch } from "./rejection.mjs";
 import {
@@ -39,8 +39,9 @@ const BRIDGE_VERSION = "1";
 // The CLI's record of the service's answer about the credential only counts when it is newer than this.
 const BRIDGE_STARTED_AT = Date.now();
 const PROOF_WAIT_MS = 15_000;
-// The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
-// ambient environment variable can change it. The host may lower it for tests.
+// The CLI's own default (`Im=1e8` in 2.1.329; the bytecode of 2.1.355 has no readable source),
+// written out so that no ambient environment variable can change it. The host may lower it for
+// tests.
 const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
 // The PostToolBatch hook of a rejected batch waits for the host's release for as long as an MCP
 // call waits for its result. The unit is seconds (the same 1e8 ms). It is a safety valve only:
@@ -760,11 +761,13 @@ async function startSession(query, start) {
   let commandNames;
   let account = {};
   let models = [];
+  let modelEffortRows = [];
   const init = await Promise.race([
     q.initializationResult().then((result) => {
       commandNames = slashCommandNames(result.commands);
       account = accountReport(result.account);
       models = modelIds(result.models);
+      modelEffortRows = modelEfforts(result.models);
       return q.mcpServerStatus();
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
@@ -789,6 +792,7 @@ async function startSession(query, start) {
     mcp_servers: servers,
     account,
     models,
+    model_efforts: modelEffortRows,
     proof,
   });
 

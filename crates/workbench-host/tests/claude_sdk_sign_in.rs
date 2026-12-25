@@ -6,7 +6,10 @@
 //! Like the SDK E2E these need the pinned bundle (`EVORCH_CLAUDE_AGENT_SDK_BUNDLE`) and fail,
 //! never skip, without it. They run under nextest (a process each).
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 mod common;
 
@@ -384,10 +387,13 @@ fn subscription(name: &str) -> ProviderInput {
     }
 }
 
+/// The state of the page URL; the page of the pinned 2.1.355 is one opaque token and carries
+/// none (user decision question-f1be97248255cada769c9d39432d5a70-0), so a stand-in state is
+/// pasted (the host then checks only the shape of the input).
 fn state_of(url: &str) -> String {
     url.split(['?', '&'])
         .find_map(|pair| pair.strip_prefix("state="))
-        .unwrap()
+        .unwrap_or("stand-in-state-of-an-opaque-page")
         .to_owned()
 }
 
@@ -421,7 +427,8 @@ async fn an_add_form_signs_in_and_the_save_makes_the_sign_in_the_providers() {
         )
         .await;
     assert!(
-        url.starts_with("https://claude.com/cai/oauth/authorize?"),
+        url.starts_with("https://claude.com/cai/oauth/authorize?")
+            || url.starts_with("https://claude.ai/oauth/authorize?"),
         "{url}"
     );
     let input = rig.input_of(&url);
@@ -862,7 +869,9 @@ async fn a_cancel_after_the_code_was_accepted_is_not_taken() {
 }
 
 // Given: a login that waits for its code
-// When: its sign-in process ends on its own (the stream closes)
+// When: its sign-in process ends on its own (the stream closes): on Linux its leader is killed,
+//       which ends the tree; on macOS the launcher's whole process group is
+//       killed, because the CLI under the launcher holds the pipe
 // Then: the login fails, nothing is left, and a login begun right after it signs in
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_process_that_ends_while_waiting_fails_the_login_and_the_next_one_works() {
@@ -876,8 +885,13 @@ async fn a_sign_in_process_that_ends_while_waiting_fails_the_login_and_the_next_
         .collect();
     assert!(!leaders.is_empty());
     for leader in leaders {
+        let target = if cfg!(target_os = "macos") {
+            format!("-{leader}")
+        } else {
+            leader.to_string()
+        };
         let status = std::process::Command::new("kill")
-            .args(["-KILL", &leader.to_string()])
+            .args(["-KILL", "--", &target])
             .status()
             .unwrap();
         assert!(status.success());

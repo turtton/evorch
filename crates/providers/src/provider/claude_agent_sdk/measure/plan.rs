@@ -25,7 +25,7 @@ use super::{
     budget::{Backend, Budget, CALL_TIME, Refused, SDK_ATTEMPTS, WINDOW},
     driver::{CallOutput, Done, Driver},
     fixture::{self, FIXTURE_VERSION, FOLLOW_UP, FOLLOW_UP_AGAIN, Lines, MAX_OUTPUT_TOKENS, Side},
-    judge::{self, Call, Reported},
+    judge::{self, Call, LaterTurn, Reported},
     sheet::{Record, Sheet, SheetError},
     stop::{self, StopReason},
 };
@@ -223,6 +223,21 @@ pub struct Parallel {
     /// Each answer contains its own session's marker value (and neither contains the other's).
     pub not_crossed: bool,
     pub upstream_overlap: UpstreamOverlap,
+    /// What A3 read of A's history (`None` when it did not come back).
+    pub a_third_turn: Option<LaterTurn>,
+    /// What B3 read of B's history (`None` when it did not come back).
+    pub b_third_turn: Option<LaterTurn>,
+}
+
+impl Parallel {
+    /// Both third turns came back and each read past its session's first entry to the line of
+    /// its previous request: the part of the cache check the second turns cannot show.
+    pub fn third_turns_hold(&self) -> bool {
+        matches!(
+            (self.a_third_turn, self.b_third_turn),
+            (Some(a), Some(b)) if a.holds() && b.holds()
+        )
+    }
 }
 
 /// Whether the two calls of the parallel pair were processed together at the service.
@@ -242,6 +257,8 @@ struct Session {
     lines: Lines,
     conversation: Vec<Message>,
     first: Option<Call>,
+    /// The follow-up's call (A2, B2), kept for the judgement of the turn after it.
+    second: Option<Call>,
 }
 
 fn user(text: &str) -> Message {
@@ -587,6 +604,7 @@ impl<'a> Harness<'a> {
             lines,
             conversation: vec![user(&fixture::first_input(side, lines))],
             first: None,
+            second: None,
         }
     }
 
@@ -641,6 +659,7 @@ impl<'a> Harness<'a> {
             else {
                 return PairResult::Stopped;
             };
+            session.second = Some(call);
             let judged =
                 judge::judge_follow_up(&first, &call, session.side, session.lines, &answer);
             if self
@@ -1048,12 +1067,24 @@ impl<'a> Harness<'a> {
             .unwrap_or_default();
         let completed = done_a.is_some() && done_b.is_some();
         let not_crossed = completed && answer_a.is_own() && answer_b.is_own();
+        // What each third turn read of its own session's history, from the usage alone.
+        let third = |session: &Session, done: &Option<(Call, Done)>| {
+            let ((Some(first), Some(second)), Some((call, _))) =
+                ((session.first, session.second), done.as_ref())
+            else {
+                return None;
+            };
+            Some(judge::judge_later_turn(&second, &first, call))
+        };
+        let (third_a, third_b) = (third(&a, &done_a), third(&b, &done_b));
         // Sent, and nothing observes the service's processing of the two.
         self.unmeasured.push("parallel_upstream_overlap");
         let result = Parallel {
             completed,
             not_crossed,
             upstream_overlap: UpstreamOverlap::Unconfirmed,
+            a_third_turn: third_a,
+            b_third_turn: third_b,
         };
         if self
             .sheet
@@ -1068,6 +1099,12 @@ impl<'a> Harness<'a> {
                 a_other_value_present: answer_a.other_value_present,
                 b_own_value_present: answer_b.own_value_present,
                 b_other_value_present: answer_b.other_value_present,
+                a_third_reaches_previous_line: third_a.map(|t| t.reaches_previous_line),
+                a_third_reads_past_first_entry: third_a.map(|t| t.reads_past_first_entry),
+                a_third_short_by_previous: third_a.map(|t| t.short_by_previous),
+                b_third_reaches_previous_line: third_b.map(|t| t.reaches_previous_line),
+                b_third_reads_past_first_entry: third_b.map(|t| t.reads_past_first_entry),
+                b_third_short_by_previous: third_b.map(|t| t.short_by_previous),
                 upstream_overlap: "unconfirmed",
             })
             .is_err()
@@ -1080,7 +1117,7 @@ impl<'a> Harness<'a> {
             "parallel_upstream_overlap",
             "no observation of the service's processing of the two calls exists",
         );
-        if completed && !not_crossed {
+        if completed && !(not_crossed && result.third_turns_hold()) {
             self.end(StopReason::CacheFailed);
         }
         Some(result)

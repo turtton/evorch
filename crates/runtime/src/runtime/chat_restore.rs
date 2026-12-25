@@ -4,6 +4,7 @@ use crate::{CorruptContextError, RunRestoreFailure};
 pub(crate) use reservation::SnapshotReservation;
 
 mod deferred_resume;
+mod finished;
 mod lane_wait;
 pub use deferred_resume::ChatResumeObservation;
 pub(super) use deferred_resume::ResumeFence;
@@ -526,8 +527,21 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
-        if prompt.is_some() {
-            Self::refuse_input_over_stopped_sdk_boundary(&record)?;
+        // The pending mark of this very run's own accepted continuation (its message was refused
+        // before it reached a session, or the core stopped meanwhile) is taken up again by this
+        // message when the run is continued as a finished one; every other record refuses.
+        let mut stopped_refusal = None;
+        if prompt.is_some()
+            && let Err(refusal) = Self::refuse_input_over_stopped_sdk_boundary(&record)
+        {
+            if matches!(
+                providers::provider::claude_agent_sdk::pending_of(&run_id.to_string()),
+                Ok(Some(_))
+            ) {
+                stopped_refusal = Some(refusal);
+            } else {
+                return Err(refusal);
+            }
         }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
@@ -564,6 +578,15 @@ impl AgentRuntime {
                 CorruptContextError::goal_identity(),
             )));
         }
+        // The user's confirmation of an unconfirmed stop: only an explicit Continue marked as one,
+        // for the refusal it observed, and only once the run is confirmed to be a root. A wake, a
+        // lane's resume, an activation and a Followup are never one.
+        let confirmed_refusal = match &continuation {
+            ChatContinuation::Resume => {
+                after_stop.as_ref().and_then(ResumeFence::confirmed_refusal)
+            }
+            _ => None,
+        };
         let named_thread = descriptor.name.as_deref().and_then(|name| {
             let (saved_role, thread) = name.strip_prefix("chat:")?.split_once(':')?;
             (Role::from_name(saved_role) == Ok(role)).then(|| thread.to_owned())
@@ -713,6 +736,9 @@ impl AgentRuntime {
         }
         // Before anything is written: the continuation is judged with the role, category, model
         // choice and project the send below will use (the input's own choice, else the saved one).
+        // A finished SDK root that its user continues is judged here too, and on what basis.
+        let finished_basis: Option<crate::sdk_finished::Basis>;
+        let mut proven_unsent_first = false;
         {
             let preference = update
                 .selection()
@@ -725,17 +751,29 @@ impl AgentRuntime {
                     .clone()
                     .or_else(|| authority.project_root.clone())
             };
-            self.refuse_finished_sdk_run(
-                &record,
-                &descriptor,
-                &super::child_renewal::SdkRoute {
-                    category: authority.category.as_deref(),
-                    preference: preference.as_ref(),
-                    review_basis: authority.review_basis.as_ref(),
-                    project_root: project_root.as_deref(),
-                },
-                super::child_renewal::SdkContinuation::InPlace,
-            )?;
+            let route = super::child_renewal::SdkRoute {
+                category: authority.category.as_deref(),
+                preference: preference.as_ref(),
+                review_basis: authority.review_basis.as_ref(),
+                project_root: project_root.as_deref(),
+            };
+            let entry = match &continuation {
+                ChatContinuation::Followup(..) => super::child_renewal::FinishedEntry::Input,
+                ChatContinuation::Resume => {
+                    super::child_renewal::FinishedEntry::Resume(confirmed_refusal)
+                }
+                _ => super::child_renewal::FinishedEntry::Delivery,
+            };
+            finished_basis =
+                self.finished_root_basis(&record, &descriptor, &route, entry, stopped_refusal)?;
+            if finished_basis.is_none() {
+                proven_unsent_first = self.refuse_unproven_first_sdk_request(
+                    &record,
+                    &descriptor,
+                    &route,
+                    super::child_renewal::SdkContinuation::InPlace,
+                )? == super::child_renewal::FirstRequestGate::ProvenUnsent;
+            }
         }
         let mut restored = if archived {
             RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
@@ -854,6 +892,16 @@ impl AgentRuntime {
                 "handoff requires orchestrator role".into(),
             )));
         }
+        // A finished SDK root: what its continuation needs is proved from the saved record, and
+        // the accepted input is recorded durably, before the host writes anything for the input.
+        if let Some(basis) = finished_basis {
+            let accepted = prompt_id
+                .as_deref()
+                .zip(sent)
+                .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
+            restored.sdk_finished =
+                Some(self.finished_plan(basis, &record, &descriptor, &restored, accepted)?);
+        }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
             let after_wait = archived && !descriptor.recovery_waits.is_empty();
             // For a retained wait the CAS already holds the durable input.
@@ -913,6 +961,13 @@ impl AgentRuntime {
                 restored.turn.as_ref(),
             ));
         }
+        // The record of a refused first SDK request is used up by the admission of the continuation
+        // it allowed, before any retry copy of the descriptor is made: a release that comes before the
+        // registration puts back a descriptor that no longer holds it, and the next continuation is
+        // judged as any run whose first SDK request is unproven. Only a gate that proved it gives the
+        // restored run the basis for the next record.
+        descriptor.sdk_unsent_first = None;
+        restored.sdk_unsent_basis = proven_unsent_first;
         let reservation = if pending_handoff.is_none() {
             let reservation = SnapshotReservation::new(store, run_id, &record, &descriptor)?;
             descriptor.admission_reservation_id = Some(reservation.id().into());
@@ -1195,6 +1250,11 @@ impl AgentRuntime {
                     })?;
             }
         }
+        // Before the loop that restarts the run can reach its stop judgement, so that the
+        // confirmation is there when it asks. A resume that fails after this does not take it back.
+        if let Some(refusal) = confirmed_refusal {
+            self.grant_stop_confirmation(run_id, refusal);
+        }
         let admission = self.try_spawn_run_preadmitted(
             run_id,
             None,
@@ -1216,6 +1276,17 @@ impl AgentRuntime {
             self.commit_chat_resume(run_id, &admission.execution)?;
         }
         Ok(Some(admission.run))
+    }
+
+    /// Hands the user's confirmation of the refusal numbered `refusal` to the provider, which
+    /// grants it only while that is still the run's refusal and its records are unchanged.
+    fn grant_stop_confirmation(&self, run_id: RunId, refusal: u64) {
+        #[cfg(test)]
+        stop_confirmation_observer::record(run_id, refusal);
+        let _ = providers::provider::claude_agent_sdk::grant_continue(
+            &run_id.to_string(),
+            Some(refusal),
+        );
     }
 
     /// Resolve a thread's latest saved chat root without starting a new run.
@@ -1419,19 +1490,22 @@ impl AgentRuntime {
                         self.refuse_stopped_sdk_boundary(&record, &name)?;
                         // A new run ID holds no SDK session: its history cannot start one. Judged
                         // before any evidence is written or an ID is registered.
-                        self.refuse_finished_sdk_run(
+                        let route = super::child_renewal::SdkRoute {
+                            category: config.category.as_deref(),
+                            preference: config.model_preference.as_ref(),
+                            review_basis: config.review_basis.as_ref(),
+                            project_root: descriptor
+                                .project_root
+                                .as_deref()
+                                .or(config.project_root.as_deref()),
+                        };
+                        let new_run = super::child_renewal::SdkContinuation::NewRun;
+                        self.refuse_finished_sdk_run(&record, &descriptor, &route, new_run)?;
+                        self.refuse_unproven_first_sdk_request(
                             &record,
                             &descriptor,
-                            &super::child_renewal::SdkRoute {
-                                category: config.category.as_deref(),
-                                preference: config.model_preference.as_ref(),
-                                review_basis: config.review_basis.as_ref(),
-                                project_root: descriptor
-                                    .project_root
-                                    .as_deref()
-                                    .or(config.project_root.as_deref()),
-                            },
-                            super::child_renewal::SdkContinuation::NewRun,
+                            &route,
+                            new_run,
                         )?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
@@ -1905,5 +1979,30 @@ impl AgentRuntime {
         }
         restored.retain_lifecycle_receipts(receipts);
         Ok(restored)
+    }
+}
+
+/// What the tests see of the confirmations handed to the provider: one entry per hand-over, by
+/// run (run IDs are unique, so tests running side by side never see each other's).
+#[cfg(test)]
+pub(crate) mod stop_confirmation_observer {
+    use std::sync::{Mutex, PoisonError};
+
+    static SEEN: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(run: crate::RunId, refusal: u64) {
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((run.to_string(), refusal));
+    }
+
+    pub(crate) fn seen(run: crate::RunId) -> Vec<u64> {
+        let run = run.to_string();
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(seen, _)| *seen == run)
+            .map(|(_, refusal)| *refusal)
+            .collect()
     }
 }

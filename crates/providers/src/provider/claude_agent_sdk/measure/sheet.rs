@@ -122,6 +122,16 @@ pub enum Record {
         b_own_value_present: bool,
         /// Whether A's value appeared in B's answer; false when B did not complete.
         b_other_value_present: bool,
+        /// What A3 read of A's history (null when A3 did not come back): whether the read
+        /// reached the previous request's line, whether it is more than the first request's
+        /// input, and how many tokens it was short of that line.
+        a_third_reaches_previous_line: Option<bool>,
+        a_third_reads_past_first_entry: Option<bool>,
+        a_third_short_by_previous: Option<u64>,
+        /// The same for B3 and B's history.
+        b_third_reaches_previous_line: Option<bool>,
+        b_third_reads_past_first_entry: Option<bool>,
+        b_third_short_by_previous: Option<u64>,
         /// Whether the two were processed together at the service: `unconfirmed` (sent, and no
         /// observation of the service's processing exists).
         upstream_overlap: &'static str,

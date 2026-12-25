@@ -292,7 +292,9 @@ pub trait ProviderClient: Send + Sync {
     }
     /// Why this client would refuse `request` before sending anything because it cannot honour
     /// the model or generation settings, or `None`. Reads only `model`, `temperature`,
-    /// `max_tokens` and `reasoning_effort`; starts, reads and sends nothing. The reason is the
+    /// `max_tokens` and `reasoning_effort` (and, for the Claude API-key backend, what it has
+    /// already learnt of the model and the run's pin carried by `observation`); starts, reads
+    /// and sends nothing, so the model's capabilities are only judged once fetched. The reason is the
     /// client's own text (never upstream content) and is shown to the user. It is exactly what
     /// the send refuses for these fields: a client answering `None` sends them as it does today.
     fn generation_refusal(&self, _request: &ChatRequest) -> Option<String> {

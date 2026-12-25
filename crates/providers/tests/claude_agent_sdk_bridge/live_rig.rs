@@ -17,7 +17,10 @@ use providers::{
     provider::claude_agent_sdk::{
         AccountId, ClaudeAgentSdkClient, LoopbackUpstream, OFFLINE_ACCOUNT_ID, SdkLaunch,
         SdkSettings, install_host_services,
-        measure::driver::{ClientDriver, RequestShape},
+        measure::{
+            driver::{ClientDriver, RequestShape},
+            fixture::MAX_OUTPUT_TOKENS,
+        },
         open_bundles_outside_the_store_for_tests, redirect_live_launches_to,
     },
 };
@@ -29,7 +32,7 @@ use super::{
     profile::{Profile, private_dir},
 };
 
-pub const MODEL: &str = "claude-sonnet-4-6";
+pub const MODEL: &str = "claude-sonnet-5-6";
 pub const SYSTEM: &str = "You are a measurement fixture. Answer as briefly as you can.";
 
 pub struct LiveRig {
@@ -200,7 +203,7 @@ impl LiveRig {
                 input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
             }],
             temperature: None,
-            max_tokens: Some(128),
+            max_tokens: Some(MAX_OUTPUT_TOKENS),
             reasoning_effort: Some("low".into()),
             service_tier: None,
             access_program: None,

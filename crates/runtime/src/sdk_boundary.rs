@@ -137,6 +137,15 @@ fn completed_batch(
         .then_some(BoundaryFact::CompletedBatch { calls, stopped_at })
 }
 
+/// The facts a refused restart summary kept for the run, unless a restart activated the run: an
+/// activation names the restart itself, and the held facts are never looked up beside it.
+fn held_facts_unless_activated(
+    activated: bool,
+    held: impl FnOnce() -> Option<Vec<BoundaryFact>>,
+) -> Option<Vec<BoundaryFact>> {
+    if activated { None } else { held() }
+}
+
 impl crate::agent_loop::LoopState {
     /// Declares what a restored run carries into its first request: the restart that activated
     /// it (once: a later loop of the run declares none), a seal on a tool wait, and the facts
@@ -174,6 +183,12 @@ impl crate::agent_loop::LoopState {
                 self.recovery_waits.is_empty(),
             )
         });
+        // A run no restart activated and whose summary this core refused for its old session's stop
+        // re-enters with the facts that refusal kept (an activation is handed over once and never
+        // again, so a retry has nothing else to carry them).
+        let held = held_facts_unless_activated(activation.is_some(), || {
+            providers::provider::claude_agent_sdk::held_restart(&run.to_string())
+        });
         self.sdk_boundary.declare_restored(
             restart_fact(activation.as_ref(), consumed.as_ref()),
             sealed,
@@ -181,6 +196,9 @@ impl crate::agent_loop::LoopState {
             &marks,
             checkpoint,
         );
+        if let Some(facts) = held {
+            self.sdk_boundary.declare_held(facts);
+        }
     }
 }
 
@@ -198,6 +216,8 @@ pub(crate) struct PendingBoundary {
     /// is read only for the facts of the boundary, so no restart, seal or batch accessor can
     /// return it, and it is never declared beside another fact.
     restored: Option<BoundaryFact>,
+    /// The facts were carried over from a refused restart summary (see [`Self::declare_held`]).
+    held: bool,
     live: Option<SdkBoundary>,
 }
 
@@ -215,8 +235,12 @@ impl PendingBoundary {
     /// not a fact.
     pub(crate) fn declare(&mut self, fact: BoundaryFact) {
         // An unactivated restore is only asked about and staged with its compaction; it is
-        // never a declaration of the run.
-        if matches!(fact, BoundaryFact::Unactivated { .. }) {
+        // never a declaration of the run. Neither is a finished run's continuation: it is staged
+        // with its compaction, and the request that follows is an ordinary one.
+        if matches!(
+            fact,
+            BoundaryFact::Unactivated { .. } | BoundaryFact::Finished(_)
+        ) {
             return;
         }
         // A restored run's evidence stands alone: it is declared only while nothing else is, and
@@ -239,7 +263,9 @@ impl PendingBoundary {
         }
         self.restored = None;
         let slot = match &fact {
-            BoundaryFact::Restored(_) | BoundaryFact::Unactivated { .. } => {
+            BoundaryFact::Restored(_)
+            | BoundaryFact::Unactivated { .. }
+            | BoundaryFact::Finished(_) => {
                 unreachable!("declared above")
             }
             BoundaryFact::Planned(_) | BoundaryFact::Cold(_) => &mut self.restart,
@@ -290,6 +316,21 @@ impl PendingBoundary {
             self.declare(completed);
         }
         self.declare_committed(marks, checkpoint);
+    }
+
+    /// Declares the facts a refused restart summary kept for the run, after what the restore
+    /// itself declared: they stand where the activation would have, and the run's seal and batch
+    /// are theirs again.
+    pub(crate) fn declare_held(&mut self, facts: Vec<BoundaryFact>) {
+        for fact in facts {
+            self.declare(fact);
+        }
+        self.held = true;
+    }
+
+    /// [`Self::sealed_restart`] for facts that were carried over from a refused summary only.
+    pub(crate) fn held_sealed_restart(&self) -> Option<Vec<BoundaryFact>> {
+        self.held.then(|| self.sealed_restart()).flatten()
     }
 
     /// The restart that activated the run and the seal on its tool wait, when it carries both:
@@ -440,6 +481,76 @@ mod tests {
         pending.declare(unactivated);
         assert!(!pending.is_empty());
         assert_eq!(pending.kinds(), [BoundaryFactKind::Cold]);
+    }
+
+    // Given: the facts a refused restart summary kept (a restart alone, with a finished batch, with
+    //        a seal), declared for a run no restart activated
+    // When: the run's loop asks which entry it is at
+    // Then: it is at the entry those facts name (the run's own seal and batch are theirs again);
+    //       without held facts the same run is at none of them
+    #[test]
+    fn held_facts_return_a_loop_without_activation_to_its_entry() {
+        let batch = BoundaryFact::CompletedBatch {
+            calls: vec!["call-1".into()],
+            stopped_at: providers::sdk_boundary::StopPoint::ToolsApplied,
+        };
+        let seal = BoundaryFact::Seal {
+            calls: vec!["call-1".into()],
+        };
+
+        let mut alone = PendingBoundary::default();
+        alone.declare_held(vec![cold()]);
+        assert_eq!(alone.lone_restart(), Some(cold()));
+        assert_eq!(alone.held_sealed_restart(), None);
+
+        let mut finished = PendingBoundary::default();
+        finished.declare_held(vec![cold(), batch.clone()]);
+        assert_eq!(finished.completed_restart(), Some(vec![cold(), batch]));
+        assert_eq!(finished.held_sealed_restart(), None);
+
+        let mut sealed = PendingBoundary::default();
+        sealed.declare_held(vec![cold(), seal.clone()]);
+        assert_eq!(
+            sealed.held_sealed_restart(),
+            Some(vec![cold(), seal.clone()])
+        );
+
+        let mut not_held = PendingBoundary::default();
+        not_held.declare(cold());
+        not_held.declare(seal);
+        assert!(not_held.sealed_restart().is_some());
+        assert_eq!(not_held.held_sealed_restart(), None, "only held facts");
+    }
+
+    // Given: a run a restart activated and a run no restart activated
+    // When: the facts a refusal held are looked up for each
+    // Then: an activation wins: nothing is looked up beside it
+    #[test]
+    fn an_activation_wins_over_held_facts() {
+        let looked_up = std::cell::Cell::new(0);
+        let held = || {
+            looked_up.set(looked_up.get() + 1);
+            Some(vec![cold()])
+        };
+        assert_eq!(held_facts_unless_activated(true, held), None);
+        assert_eq!(looked_up.get(), 0);
+        assert_eq!(held_facts_unless_activated(false, held), Some(vec![cold()]));
+        assert_eq!(looked_up.get(), 1);
+    }
+
+    // Given: a refusal whose hold kept an unactivated restore (which a boundary never declares)
+    // When: it is declared as held facts
+    // Then: nothing is declared and no entry is named: the run goes back through its probe
+    #[test]
+    fn unactivated_is_never_held() {
+        let mut pending = PendingBoundary::default();
+        pending.declare_held(vec![BoundaryFact::Unactivated {
+            restart: RestartFact::default(),
+            evidence: None,
+        }]);
+        assert!(pending.is_empty());
+        assert_eq!(pending.held_sealed_restart(), None);
+        assert_eq!(pending.lone_restart(), None);
     }
 
     // Given: a handle no attempt used (the model switch moved the route first)

@@ -131,7 +131,8 @@ is revived from history. The execution-state contract is [ADR 0026](0026-durable
   resumes it with the current permission. A non-root parent continues under its own living parent's current permit, or waits until that parent resumes.
   Held items move to the inbox when the run is registered again. Messages that can be restored from disk alone are still delivered from disk. A user-stopped
   parent is not woken. Automatic wakes without user input are limited to 20 per conversation (`AUTO_WAKE_LIMIT`). When the limit is reached, an
-  `AutoContinuationPaused` event is emitted once, and later held items wait for the user's next input. Only user input and `/continue` reset the count.
+  `AutoContinuationPaused` event is emitted once, and later held items wait for the user's next input. Only user input and the
+  Continue button (with an empty composer) reset the count.
   Automatic wakes do not count as user input.
 - **2026-10-25, descendants and multiple live roots.** Per the user's explicit decision, a Done or Error root may continue while its children or
   grandchildren are running, and several live roots may exist in one conversation. The earlier exception covered only operator Stopped roots. Stopped,

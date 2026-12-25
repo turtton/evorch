@@ -30,6 +30,29 @@ fn summarizes_restart(waits: &[DurableWait]) -> bool {
         })
 }
 
+/// What the user can do about a restart summary that was refused because the old session's stop
+/// is not confirmed (the provider tags that refusal). A root conversation can confirm the stop
+/// with Continue (ContinueChat, pressed with an empty composer) once its processes are gone, but only in this core and only for the refusal
+/// just shown; a refusal made while a record could not be read cannot be confirmed that way, and
+/// says so itself. A child is continued from its parent.
+fn stop_refusal_guidance(error: &str, root: bool) -> &'static str {
+    use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG};
+    if !root {
+        return if error.contains(STOP_UNCONFIRMED_TAG) || error.contains(STOP_UNREADABLE_TAG) {
+            " This run is a child: continue it from its parent conversation once the old session's processes have stopped."
+        } else {
+            ""
+        };
+    }
+    if error.contains(STOP_UNREADABLE_TAG) {
+        ""
+    } else if error.contains(STOP_UNCONFIRMED_TAG) {
+        " If they have, press Continue (with an empty composer) on this conversation to confirm it; the confirmation is used once, for this refusal. It is valid only inside this core: after a core restart the confirmation and this recovery point are lost, and a later Continue may be refused for the ordinary reason; the history stays in the host record."
+    } else {
+        ""
+    }
+}
+
 impl LoopState {
     pub(crate) fn take_foreground_completion(
         &mut self,
@@ -235,6 +258,11 @@ impl LoopState {
                 return false;
             }
         }
+        // A finished run that its user continues has no tool wait: its history is replaced once,
+        // by the host summary that starts the run's new session, before its first request.
+        if self.sdk_finished.is_some() {
+            return self.summarize_finished_run().await;
+        }
         if !summarizable {
             return self.summarize_unreadable_restore().await;
         }
@@ -248,12 +276,13 @@ impl LoopState {
     }
 
     /// A run restarted idle (no tool wait) whose saved SDK record cannot be resumed in place
-    /// because its transcript copy is truly missing or another SDK, Claude Code or Node wrote it,
-    /// or because it stopped at a safe point after a tool batch that finished on the host and was
-    /// never returned to the SDK session (5c-U): the history is replaced once by a host checkpoint
-    /// and a new session takes the run over before its next request (ADR 0048 b2 3b). Nothing is
-    /// sent here and no call is dispatched. Any other judgement is left to the request, exactly as
-    /// without this step.
+    /// because its transcript copy is truly missing, another SDK, Claude Code or Node wrote it, or
+    /// the copy cannot be trusted (unreadable, a lost tail, other content or other opaque blocks;
+    /// an extended copy stays refused), or because it stopped at a safe point after a tool batch
+    /// that finished on the host and was never returned to the SDK session (5c-U): the history is
+    /// replaced once by a host checkpoint and a new session takes the run over before its next
+    /// request (ADR 0048 b2 3b). Nothing is sent here and no call is dispatched. Any other
+    /// judgement is left to the request, exactly as without this step.
     ///
     /// A restored run that no restart activated and nothing else declared for (no restored
     /// catalog evidence, no compaction mark) takes the same summary when its saved session was
@@ -262,6 +291,11 @@ impl LoopState {
     /// A summary that cannot be made leaves the history as it was and ends the run with the
     /// reason; the run is not continued on a record that cannot be resumed.
     async fn summarize_unreadable_restore(&mut self) -> bool {
+        // A run re-entered after its sealed wait's summary was refused for its old session's stop:
+        // its wait has ended and its results are on the host, so only the sealed summary is left.
+        if self.sdk_boundary.held_sealed_restart().is_some() {
+            return self.summarize_sealed_restart().await;
+        }
         let (restart, what) = if let Some(restart) = self.sdk_boundary.completed_restart() {
             (restart, "completed tool batch")
         } else if let Some(restart) = self.sdk_boundary.lone_restart() {
@@ -334,10 +368,96 @@ impl LoopState {
             self.finish_interrupted(kind);
         } else {
             self.finish_error(format!(
-                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its {what} was refused ({error}). Its history stays recorded on the host and no tool was run again.",
-                self.task.run_id
+                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary that replaces its {what} was refused ({error}).{} Its history stays recorded on the host and no tool was run again.",
+                self.task.run_id,
+                stop_refusal_guidance(&error.to_string(), self.task.parent.is_none())
             ));
         }
+        false
+    }
+
+    /// The host summary that continues a finished SDK run in a new session, before its first
+    /// request (ADR 0048, host summary boundary of a finished run). It does not ask the general
+    /// judgement of a stopped boundary: the run holds the pending record of its own accepted
+    /// continuation, which that judgement refuses for everyone else, and only the provider's stage
+    /// (which judges the old session's stop and turns the record into a started boundary) decides.
+    /// Nothing is sent here and no call is dispatched.
+    ///
+    /// A summary that cannot be made leaves the history as it was and ends the run with the
+    /// reason, the user's message staying in its history.
+    async fn summarize_finished_run(&mut self) -> bool {
+        use crate::sdk_finished as finished;
+        let Some(plan) = self.sdk_finished.take() else {
+            return true;
+        };
+        let run = self.task.run_id.to_string();
+        if !matches!(
+            providers::provider::claude_agent_sdk::pending_of(&run),
+            Ok(Some(_))
+        ) {
+            self.finish_error(finished::inconsistent(
+                "the record of its accepted continuation is not its own pending one",
+            ));
+            return false;
+        }
+        let carry = finished::carry_start(
+            &self.context.messages,
+            self.context
+                .latest_checkpoint()
+                .map(|checkpoint| checkpoint.range.1),
+            plan.completed,
+        );
+        if !finished::input_follows(
+            &self.context.messages,
+            finished::raw_from(&self.context.messages, carry),
+        ) {
+            self.finish_error(finished::no_input_follows(&run));
+            return false;
+        }
+        let error = loop {
+            match crate::compaction::compact_finished(self, plan).await {
+                Ok(_) => return true,
+                Err(error) => {
+                    if self.clean_retired {
+                        return false;
+                    }
+                    if matches!(
+                        error,
+                        crate::compaction::CompactionError::Runtime(
+                            crate::RuntimeError::ResidentWithdrawn
+                        )
+                    ) {
+                        if !self
+                            .quiesce_safe_point(
+                                crate::checkpoint::CheckpointBoundary::BeforeModelRequest,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break error;
+                }
+            }
+        };
+        if let Some(kind) = self.interrupted() {
+            self.finish_interrupted(kind);
+            return false;
+        }
+        let reason = match error {
+            crate::compaction::CompactionError::Finished(reason) => reason,
+            other => {
+                let shown = other.to_string();
+                finished::refused_summary(
+                    &run,
+                    &shown,
+                    stop_refusal_guidance(&shown, true),
+                    shown.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG),
+                )
+            }
+        };
+        self.finish_error(reason);
         false
     }
 
@@ -388,8 +508,9 @@ impl LoopState {
             self.finish_interrupted(kind);
         } else {
             self.finish_error(format!(
-                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary of its sealed tool wait was refused ({error}). Its tool results stay recorded on the host and no tool was run again.",
-                self.task.run_id
+                "{} cannot continue on the Claude Agent SDK backend after its restart: the summary of its sealed tool wait was refused ({error}).{} Its tool results stay recorded on the host and no tool was run again.",
+                self.task.run_id,
+                stop_refusal_guidance(&error.to_string(), self.task.parent.is_none())
             ));
         }
         false

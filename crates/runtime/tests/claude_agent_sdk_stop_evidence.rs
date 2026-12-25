@@ -171,7 +171,8 @@ fn launch_id(run: &str) -> String {
 //       terminal run
 // Then: the record names the session's tree as `recorded` and the session is `still_running`;
 //       once the finished run's session is retired it is evidence (the copy and the record are
-//       kept); a run that ended with nothing to keep leaves no record, so there is none to judge
+//       kept); a run that ended with nothing to keep leaves its launch record alone, which is the
+//       evidence of its last tree's stop that a continuation of the finished run reads
 #[tokio::test(flavor = "multi_thread")]
 async fn a_started_session_is_recorded_and_its_retirement_is_evidence() {
     const RUN: &str = "stop-evidence-1a";
@@ -195,8 +196,16 @@ async fn a_started_session_is_recorded_and_its_retirement_is_evidence() {
     let ended_dir = run_copy_dir(ENDED).unwrap();
     release_run(ENDED);
     wait_retired().await;
-    assert!(!ended_dir.exists(), "nothing of the run is kept");
-    assert_eq!(judged(ENDED), Err(StopCause::NotRecorded));
+    assert_eq!(
+        std::fs::read_dir(&ended_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>(),
+        ["launch.json"],
+        "nothing of the run is kept but its launch record"
+    );
+    assert!(judged(ENDED).is_ok(), "{:?}", judged(ENDED));
+    forget_run(ENDED);
     forget_run(RUN);
     wait_retired().await;
 }
@@ -408,41 +417,41 @@ async fn an_earlier_launch_that_finishes_after_a_later_one_marked_leaves_the_lat
     let rig = Rig::new().await;
     let mut history_a = Vec::new();
     let record_hold = hold_launch_records_for_tests(true).unwrap();
-    let a = {
-        let request = Rig::ask(RUN, &mut history_a, "from A");
-        let (client, auth) = (rig.client.clone(), rig.auth.clone());
-        tokio::spawn(async move { client.send(&auth, &request).await })
-    };
-    record_hold.reached().await;
+    let request_a = Rig::ask(RUN, &mut history_a, "from A");
+    let mut a = rig.client.send(&rig.auth, &request_a);
+    tokio::select! {
+        () = record_hold.reached() => {}
+        result = &mut a => panic!("A ended before the record hold: {result:?}"),
+    }
     let a_marker = launch_json(RUN);
     assert_eq!(a_marker["state"], "launching");
     release_run(RUN);
 
     let spawn_hold = hold_spawns_for_tests(true).unwrap();
     let mut history_b = Vec::new();
-    let b = {
-        let request = Rig::ask(RUN, &mut history_b, "from B");
-        let (client, auth) = (rig.client.clone(), rig.auth.clone());
-        tokio::spawn(async move { client.send(&auth, &request).await })
-    };
-    spawn_hold.reached().await;
+    let request_b = Rig::ask(RUN, &mut history_b, "from B");
+    let mut b = rig.client.send(&rig.auth, &request_b);
+    tokio::select! {
+        () = spawn_hold.reached() => {}
+        result = &mut b => panic!("B ended before the spawn hold: {result:?}"),
+    }
     let b_marker = launch_bytes(RUN).expect("B's marker");
     let b_json: Value = serde_json::from_slice(&b_marker).unwrap();
     assert_eq!(b_json["state"], "launching");
     assert_ne!(b_json["launch"], a_marker["launch"], "B's own ID");
 
     record_hold.release();
-    record_hold.finished().await;
+    tokio::select! {
+        () = record_hold.finished() => {}
+        result = &mut a => panic!("A ended before the final write: {result:?}"),
+    }
     assert_eq!(launch_bytes(RUN).as_deref(), Some(b_marker.as_slice()));
     assert_eq!(judged(RUN), Err(StopCause::LaunchUnconfirmed));
-    // What happens to the run's directory once the abandoned requests end the run (A and B both
-    // find the run ended, and the end removes the directory) belongs to the run's lifecycle,
-    // which this change leaves alone: nothing is asserted about it here.
-    b.abort();
-    let _ = b.await;
+    // B's fresh launch removed A's working directories. Cancel both at their holds:
+    // A's final write is complete, and no inference on that session is needed.
+    drop(b);
+    drop(a);
     hold_spawns_for_tests(false);
-    record_hold.release_after();
-    let _ = a.await;
     hold_launch_records_for_tests(false);
     forget_run(RUN);
     wait_retired().await;

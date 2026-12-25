@@ -20,20 +20,22 @@ pub const USER_INPUT_TAIL: &str = "\n\nThis is how Claude Code surfaces messages
 /// Texts the SDK (Claude Code) wraps around the host's own content.
 pub fn sdk_owned(block: &Value) -> bool {
     block["type"] == "text"
-        && block["text"]
+        && (block["text"]
             .as_str()
             .is_some_and(|text| text.trim_start().starts_with(REMINDER_OPEN))
+            || framed_user_input(block).is_some())
 }
 
 /// The host's own input inside Claude Code's frame for a message the user sent while the
 /// turn ran: only the frame is the SDK's, the text between its head and tail is the
-/// host's, byte for byte.
+/// host's, byte for byte. The frame is wrapped in a system reminder for some models and
+/// stands alone for others (the 5.x models).
 pub fn framed_user_input(block: &Value) -> Option<String> {
     let text = block["text"].as_str()?.trim();
-    let inner = text
-        .strip_prefix(REMINDER_OPEN)?
-        .strip_suffix(REMINDER_CLOSE)?
-        .trim_matches('\n');
+    let inner = match text.strip_prefix(REMINDER_OPEN) {
+        Some(wrapped) => wrapped.strip_suffix(REMINDER_CLOSE)?.trim_matches('\n'),
+        None => text,
+    };
     Some(
         inner
             .strip_prefix(USER_INPUT_HEAD)?
@@ -50,6 +52,38 @@ pub fn host_block(block: &Value) -> Option<Value> {
     }
     framed_user_input(block)
         .map(|input| json!({"type": "text", "text": input, "surfaced_as": "user_input"}))
+}
+
+/// A `role: "system"` entry of `messages`: the CLI's own record of the environment, the model's
+/// identity and the date, which it puts after the first user input for the models that take it
+/// there (the host's instructions never travel in `messages`; the client extracts them).
+pub fn is_cli_system_entry(message: &Value) -> bool {
+    message["role"] == "system"
+}
+
+/// The `role: "system"` entries of a request, wherever the mock kept them: still among the
+/// messages, or taken out of them by `Mock::separate_cli_system_entries`.
+fn cli_system_entries(request: &Recorded) -> Vec<&Value> {
+    request.body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| is_cli_system_entry(message))
+        .chain(request.cli_system_entries.iter())
+        .collect()
+}
+
+/// The text of a message's content: a plain string, or its text blocks joined.
+fn content_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
 }
 
 /// The host-owned content of a message: its role and its blocks without the SDK's own
@@ -86,7 +120,12 @@ pub fn dropped_texts(request: &Recorded) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
+    for message in request.body["messages"].as_array().into_iter().flatten() {
+        if !is_cli_system_entry(message) {
+            walk(message, &mut out);
+        }
+    }
+    out.extend(cli_system_entries(request).into_iter().map(content_text));
     out
 }
 
@@ -117,7 +156,13 @@ pub fn strip_cache_control(value: &mut Value) {
 pub fn host_messages(request: &Recorded) -> Vec<Value> {
     request.body["messages"]
         .as_array()
-        .map(|messages| messages.iter().map(host_blocks).collect())
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| !is_cli_system_entry(message))
+                .map(host_blocks)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -144,6 +189,20 @@ pub fn catalog(request: &Recorded) -> Vec<Value> {
 /// (user text, assistant calls, tool results with call IDs) as a prefix.
 pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<String> {
     host_continuity_broken_with(previous, next, &[HOST_INSTRUCTIONS.to_owned()])
+}
+
+/// The request after a new session's first one (`previous`) keeps what the host owns of it and
+/// the mock's cache, derived from the input it received, reused all of `previous` but the
+/// 32-token tolerance of the cache gate.
+pub fn assert_next_turn_reuses(previous: &Recorded, next: &Recorded) {
+    assert_eq!(host_continuity_broken(previous, next), None);
+    let allowed = 32 * super::mock::BYTES_PER_TOKEN;
+    assert!(
+        next.cached_bytes + allowed >= previous.prompt_bytes,
+        "the next turn reused {} of {} bytes",
+        next.cached_bytes,
+        previous.prompt_bytes
+    );
 }
 
 /// The same comparison for a run whose host instructions are `instructions` (the host's own
@@ -211,20 +270,33 @@ pub enum SdkReminder {
 
 /// What the SDK calls each model the fixtures route to, and the knowledge cutoff it states.
 const MODEL_NAMES: [(&str, &str, &str); 2] = [
-    ("claude-sonnet-4-6", "Sonnet 4.6", "August 2025"),
-    ("claude-opus-4-6", "Opus 4.6", "May 2025"),
+    ("claude-sonnet-5-5", "Sonnet 5.5", "June 2026"),
+    ("claude-opus-5-5", "Opus 5.5", "June 2026"),
 ];
 
 /// The kernel release the sandbox reports as the OS version, read here and not taken from the
 /// request.
+#[cfg(target_os = "linux")]
 fn os_version() -> String {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .expect("the kernel release is readable");
     format!("Linux {}", release.trim())
 }
 
+/// The kernel release the darwin CLI reports as the OS version (`uname -r`), read here and not
+/// taken from the request.
+#[cfg(target_os = "macos")]
+fn os_version() -> String {
+    let output = std::process::Command::new("/usr/bin/uname")
+        .arg("-r")
+        .output()
+        .expect("the kernel release is readable");
+    format!("Darwin {}", String::from_utf8_lossy(&output.stdout).trim())
+}
+
 /// The fixed lines the SDK puts before its advice bullets, and the one typed value (the kernel
 /// release).
+#[cfg(target_os = "linux")]
 fn environment_header() -> String {
     format!(
         "# Environment\nYou have been invoked in the following environment: \n \
@@ -232,6 +304,51 @@ fn environment_header() -> String {
          - Platform: linux\n - Shell: unknown\n - OS Version: {}",
         os_version()
     )
+}
+
+#[cfg(target_os = "linux")]
+fn environment_header_matches(text: &str) -> bool {
+    text == environment_header()
+}
+
+/// The darwin header around its shell: the real path of the shared working directory (ADR 0053
+/// D3, no remapping), the platform and, after the shell, the kernel release.
+#[cfg(target_os = "macos")]
+fn environment_header_around_shell() -> (String, String) {
+    let uid = String::from_utf8(
+        std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .expect("id runs")
+            .stdout,
+    )
+    .expect("a uid");
+    (
+        format!(
+            "# Environment\nYou have been invoked in the following environment: \n \
+             - Primary working directory: /private/tmp/evorch-cw-{}/work\n \
+             - Is a git repository: false\n - Platform: darwin\n - Shell: ",
+            uid.trim()
+        ),
+        format!("\n - OS Version: {}", os_version()),
+    )
+}
+
+/// The darwin header, with `zsh` for the shell.
+#[cfg(target_os = "macos")]
+fn environment_header() -> String {
+    let (head, tail) = environment_header_around_shell();
+    format!("{head}zsh{tail}")
+}
+
+/// As on Linux, except the shell: the darwin CLI looks up the user's login shell itself, so any
+/// one lowercase word is taken there.
+#[cfg(target_os = "macos")]
+fn environment_header_matches(text: &str) -> bool {
+    let (head, tail) = environment_header_around_shell();
+    text.strip_prefix(&head)
+        .and_then(|rest| rest.strip_suffix(&tail))
+        .is_some_and(|shell| !shell.is_empty() && shell.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 /// The advice bullets that follow the header, one line each, as (start, end) of the line. Only
@@ -256,9 +373,15 @@ fn environment_reminder() -> String {
 /// Whether `inner` is the SDK's environment reminder: the header, then exactly the advice
 /// bullets, each from its start to its end on one line.
 fn is_environment_reminder(inner: &str) -> bool {
-    let Some(bullets) = inner.strip_prefix(&format!("{}\n", environment_header())) else {
+    let Some((header, bullets)) = inner
+        .split_once("\n - Downloaded")
+        .map(|(header, rest)| (header, format!(" - Downloaded{rest}")))
+    else {
         return false;
     };
+    if !environment_header_matches(header) {
+        return false;
+    }
     let lines: Vec<&str> = bullets.split('\n').collect();
     lines.len() == ENVIRONMENT_ADVICE.len()
         && lines
@@ -313,7 +436,32 @@ pub fn sdk_first_input_reminder(text: &str, model: &str) -> Option<SdkReminder> 
     None
 }
 
-/// Every text block of a request's messages, in order.
+/// The reminders a `role: "system"` entry carries, when the whole of its text is exactly them: the
+/// environment, the model's identity and the date, one after the other, each separated by an
+/// empty line. Nothing else is the SDK's.
+fn system_entry_reminders(text: &str, model: &str) -> Option<Vec<SdkReminder>> {
+    let wrap = |part: &str| format!("{REMINDER_OPEN}\n{part}\n{REMINDER_CLOSE}");
+    let parts: Vec<&str> = text.split("\n\n").collect();
+    let [_, ..] = parts.as_slice() else {
+        return None;
+    };
+    // The environment reminder holds one empty line itself (none): its bullets are lines.
+    let kinds: Option<Vec<SdkReminder>> = parts
+        .iter()
+        .map(|part| sdk_first_input_reminder(&wrap(part), model))
+        .collect();
+    let kinds = kinds?;
+    (kinds
+        == [
+            SdkReminder::Environment,
+            SdkReminder::Model,
+            SdkReminder::Date,
+        ])
+    .then_some(kinds)
+}
+
+/// Every text block of a request's messages, in order. The text of a CLI `role: "system"` entry is
+/// one text, whatever its form.
 fn message_texts(request: &Recorded) -> Vec<String> {
     fn walk(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -330,7 +478,16 @@ fn message_texts(request: &Recorded) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(&request.body["messages"], &mut out);
+    for message in request.body["messages"].as_array().into_iter().flatten() {
+        if is_cli_system_entry(message) {
+            continue;
+        }
+        match &message["content"] {
+            Value::String(text) => out.push(text.clone()),
+            content => walk(content, &mut out),
+        }
+    }
+    out.extend(cli_system_entries(request).into_iter().map(content_text));
     out
 }
 
@@ -339,18 +496,30 @@ fn message_texts(request: &Recorded) -> Vec<String> {
 pub fn host_first_input_texts(request: &Recorded) -> Vec<String> {
     let model = request.body["model"].as_str().unwrap_or_default();
     let mut seen = Vec::new();
+    let system_entries: Vec<String> = cli_system_entries(request)
+        .into_iter()
+        .map(content_text)
+        .collect();
     let host: Vec<String> = message_texts(request)
         .into_iter()
-        .filter(|text| match sdk_first_input_reminder(text, model) {
-            Some(kind) => {
+        .filter(|text| {
+            let kinds = if system_entries.contains(text) {
+                system_entry_reminders(text, model)
+            } else {
+                None
+            }
+            .or_else(|| sdk_first_input_reminder(text, model).map(|kind| vec![kind]));
+            let Some(kinds) = kinds else {
+                return true;
+            };
+            for kind in kinds {
                 assert!(
                     !seen.contains(&kind),
                     "{kind:?} appears twice in one request"
                 );
                 seen.push(kind);
-                false
             }
-            None => true,
+            false
         })
         .collect();
     host
