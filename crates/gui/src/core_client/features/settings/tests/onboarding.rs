@@ -291,3 +291,200 @@ fn a_finished_onboarding_survives_a_reconnect() {
     assert_eq!(feature(&mut screen).modal_tab(), None);
     assert!(screen.query_by_label(ASSISTANT).is_none());
 }
+
+/// What the assistant needs from the core once it is open: the settings, the availability, the
+/// summary, the Features view and the credential status (`credential`: the provider `local` has
+/// a stored one). Every settings command is recorded and left for the test to answer; any other
+/// request this does not know is a failure, never silently ignored.
+fn serve_setup(
+    screen: &mut Harness<'static, Screen>,
+    core: &SettingsSnapshot,
+    credential: bool,
+) -> Vec<(u64, SettingsCommand)> {
+    use workbench_protocol::namespaces::{
+        auth::{CredentialFingerprint, CredentialSlot, CredentialState},
+        diagnostics::{DiagnosticsQuery, DiagnosticsReply, SetupSummaryView},
+    };
+    let mut commands = Vec::new();
+    for _ in 0..8 {
+        let sent = asked(screen);
+        if sent.is_empty() {
+            return commands;
+        }
+        for action in sent {
+            let reply = match &action.request {
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
+                    FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(
+                        Box::new(core.clone()),
+                    ))))
+                }
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                    feature_view('a', true)
+                }
+                FeatureRequest::Query(Query::Conversation(
+                    ConversationQuery::GetSetupAvailability {},
+                )) => FeatureReply::Query(Ok(QueryReply::Conversation(
+                    ConversationReply::SetupAvailability {
+                        started_without_providers: false,
+                    },
+                ))),
+                FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::GetSetupSummary(_))) => {
+                    FeatureReply::Query(Ok(QueryReply::Diagnostics(
+                        DiagnosticsReply::SetupSummary(SetupSummaryView {
+                            summary_ref: OperationId::new("summary-1").unwrap(),
+                            issue_reporting: None,
+                            text: "Settings read: Loaded".into(),
+                        }),
+                    )))
+                }
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                    let local = provider("local");
+                    let slots = if credential {
+                        vec![CredentialSlot {
+                            sdk: None,
+                            profile: local.name,
+                            kind: local.kind,
+                            storage: local.credential,
+                            state: CredentialState::Present {
+                                expires_at_unix: None,
+                            },
+                            login: None,
+                            fingerprint: Some(CredentialFingerprint(7)),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+                        revision: Revision(1),
+                        slots,
+                    }))))
+                }
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(
+                    refresh,
+                ))) => FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+                    AuthResult::Operation(AuthOperationView {
+                        operation: OperationView {
+                            operation_id: refresh.operation_id.clone(),
+                            state: OperationState::Ready,
+                            revision: Revision(1),
+                            result: None,
+                        },
+                        kind: AuthOperationKind::RefreshStatus,
+                        profile: None,
+                        message: None,
+                    }),
+                )))),
+                FeatureRequest::Command(Command::Settings(command)) => {
+                    commands.push((action.tag, command.clone()));
+                    continue;
+                }
+                other => panic!(
+                    "the assistant asked for something the fixture does not serve: {other:?}"
+                ),
+            };
+            answer(screen, action.tag, reply);
+        }
+    }
+    commands
+}
+
+/// The explicit credential check the assistant needs before Start (as the diagnostics tests do).
+fn check_credentials(screen: &mut Harness<'static, Screen>, core: &SettingsSnapshot) {
+    screen.get_by_label("Refresh credentials").click();
+    let commands = serve_setup(screen, core, true);
+    assert!(
+        commands.is_empty(),
+        "the credential check sends no settings command"
+    );
+    screen.run_steps(4);
+    let commands = serve_setup(screen, core, true);
+    assert!(commands.is_empty());
+}
+
+fn start_disabled(screen: &Harness<'static, Screen>) -> bool {
+    screen.get_by_label(START).accesskit_node().is_disabled()
+}
+
+fn applied_snapshot(saved: char, applied: Option<char>, failure: Option<&str>) -> SettingsSnapshot {
+    let mut core = core_with(saved, &["local"]);
+    core.applied_revision = applied.map(revision);
+    core.apply_failure = failure.map(str::to_owned);
+    core
+}
+
+// Given: a core without providers, and the first provider saved: the core applied it itself
+// When: the assistant opens and the credential is checked
+// Then: Start is enabled, and nothing sent a ReloadModels (the save applied the provider)
+#[test]
+fn the_first_provider_is_applied_by_its_save_and_the_assistant_can_start() {
+    let mut screen = onboarding_screen();
+    serve_setup(&mut screen, &core_with('a', &[]), false);
+    settings_changed(&mut screen);
+    let core = applied_snapshot('b', Some('b'), None);
+    let mut commands = serve_setup(&mut screen, &core, false);
+    screen.get_by_label(ASSISTANT);
+    assert!(screen.query_by_label("Try again").is_none());
+    check_credentials(&mut screen, &core);
+    commands.extend(serve_setup(&mut screen, &core, true));
+    assert!(
+        !start_disabled(&screen),
+        "the applied provider can start the assistant"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|(_, command)| !matches!(command, SettingsCommand::ReloadModels(_))),
+        "{commands:?}"
+    );
+}
+
+// Given: the first provider was saved but applying it failed
+// When: the assistant opens, then Try again is pressed once and the core applies the file
+// Then: Start is disabled with exactly one Try again while the apply failure stands; the click
+//       sends exactly one ReloadModels, and Start is enabled once the applied snapshot arrives
+#[test]
+fn a_failed_apply_of_the_first_provider_blocks_start_until_try_again_applies_it() {
+    let mut screen = onboarding_screen();
+    serve_setup(&mut screen, &core_with('a', &[]), false);
+    settings_changed(&mut screen);
+    let failed = applied_snapshot('b', None, Some("the project did not load"));
+    let mut commands = serve_setup(&mut screen, &failed, false);
+    screen.get_by_label(ASSISTANT);
+    check_credentials(&mut screen, &failed);
+    commands.extend(serve_setup(&mut screen, &failed, true));
+    // The summary and the credential check are settled: the apply failure is the only cause.
+    assert!(start_disabled(&screen));
+    assert!(
+        screen
+            .query_all_by_label_contains(
+                "Applying the saved settings to the running core failed: the project did not load"
+            )
+            .next()
+            .is_some()
+    );
+    assert_eq!(screen.query_all_by_label("Try again").count(), 1);
+    assert!(
+        commands.is_empty(),
+        "no ReloadModels before the click: {commands:?}"
+    );
+
+    screen.get_by_label("Try again").click();
+    let sent = serve_setup(&mut screen, &failed, true);
+    let [(tag, SettingsCommand::ReloadModels(reload))] = &sent[..] else {
+        panic!("exactly one ReloadModels was expected: {sent:?}");
+    };
+    let mut ready = view(
+        &reload.operation_id,
+        SettingsOperationKind::ReloadModels,
+        OperationState::Ready,
+    );
+    ready.revision = Some(revision('b'));
+    answer(&mut screen, *tag, command_reply(ready));
+    screen.run_steps(4);
+    let applied = applied_snapshot('b', Some('b'), None);
+    let more = serve_setup(&mut screen, &applied, true);
+    assert!(more.is_empty(), "{more:?}");
+    check_credentials(&mut screen, &applied);
+    assert!(!start_disabled(&screen));
+    assert!(screen.query_by_label("Try again").is_none());
+}

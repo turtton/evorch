@@ -39,6 +39,9 @@ pub(super) struct LoginAfterSave {
     operation: OperationId,
     name: String,
     saved: bool,
+    /// The revision the save wrote: the sign-in starts only while a fresh snapshot shows it (a
+    /// file another editor changed meanwhile may no longer hold this provider as it was saved).
+    wrote: Option<SettingsRevision>,
 }
 
 impl LoginAfterSave {
@@ -1094,6 +1097,7 @@ impl SettingsFeature {
             operation: operation_id.clone(),
             name: provider.name().to_owned(),
             saved: false,
+            wrote: None,
         });
         self.send(
             ctx,
@@ -1144,7 +1148,7 @@ impl SettingsFeature {
                 form.management_key.clear();
                 form.deleted = false;
                 form.original.clone_from(&name);
-                form.based_on = revision;
+                form.based_on.clone_from(&revision);
                 self.selected.clone_from(&name);
             }
             self.saved_write = Some(SavedWrite {
@@ -1162,6 +1166,7 @@ impl SettingsFeature {
             if worked {
                 if let Some(login) = &mut self.login_after_save {
                     login.saved = true;
+                    login.wrote.clone_from(&revision);
                 }
             } else {
                 self.login_after_save = None;
@@ -1190,6 +1195,15 @@ impl SettingsFeature {
             return;
         }
         if self.selected.as_deref() != Some(login.name.as_str()) {
+            self.login_after_save = None;
+            return;
+        }
+        if self.stale || self.snapshot_in_flight {
+            return;
+        }
+        // The file the sign-in is for is the one this save wrote: a snapshot of another revision
+        // (the file changed since) never starts it. The person can still press Sign in.
+        if self.snapshot.as_ref().map(|snapshot| &snapshot.revision) != login.wrote.as_ref() {
             self.login_after_save = None;
             return;
         }

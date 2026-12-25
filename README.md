@@ -29,8 +29,9 @@ The providers that evorch supports, and how each one authenticates, are listed i
 
 When the first provider is saved, the **Settings assistant** opens.
 
-The first provider is saved but not yet in use: press **Reload models** at the bottom of the
-Model Settings navigation to apply it. The assistant can start once the saved settings are applied.
+Saving applies the provider to the running core; no restart is needed, and the assistant can start
+once it is applied. If applying fails, the bottom of the Model Settings navigation says why: fix the
+cause and save again, or press **Try again**.
 
 Choose a model and press **Start with this model** to let it help you assign models to roles.
 You can also choose them yourself in the **Agent Roles** tab of Model Settings; the

@@ -187,8 +187,21 @@ impl Areas {
         areas.bind_artifacts(handles.artifacts.clone());
         areas.diagnostics.bind_quotas(handles, &areas.settings)?;
         let _ = areas.bind_sign_in(handles.tasks.clone());
+        let _ = areas.bind_config_writer(&handles.evaluator);
         Ok(areas)
     }
+
+    /// The Evaluator's `eval_apply_config` writes the user configuration under the lock of the
+    /// settings saves (#1750); [`Self::new`] does it, so does a test that wires the areas by hand.
+    pub fn bind_config_writer(
+        &self,
+        evaluator: &crate::bootstrap::evaluation::EvaluatorHost,
+    ) -> bool {
+        self.settings
+            .writer()
+            .is_some_and(|writer| evaluator.writer.set(writer).is_ok())
+    }
+
     /// Joins the `auth` and `settings` areas for the sign-in of the Claude Agent SDK: the sign-in of a
     /// provider that is not saved is kept where both the sign-in (which makes it) and the save
     /// (which keeps it) reach it, and a permanent sign-in is made under the writer lock of the

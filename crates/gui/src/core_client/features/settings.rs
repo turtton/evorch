@@ -363,18 +363,40 @@ fn operation_failure(state: &OperationState, message: Option<&str>) -> Option<St
     }
 }
 
-fn applied_label(snapshot: &SettingsSnapshot) -> String {
-    // Unknown (a reload failed part-way) is not "applied", whatever the
+/// What a save says when its file was written but applying it to the running core failed; the
+/// core's reason goes between the two.
+const UNAPPLIED_PREFIX: &str = "Saved, but applying it to the running core failed:";
+const UNAPPLIED_SUFFIX: &str = "Fix the cause and save again, or press Try again.";
+
+/// The revision a settings operation wrote: its own on `Ready`, and the one a failed save names
+/// when the file was written and only applying it failed. A stale read-back (another process
+/// wrote the file) is not this save's write, so it names none.
+fn written_revision(view: &SettingsOperationView) -> Option<&SettingsRevision> {
+    match view.operation.state {
+        OperationState::Ready => view.revision.as_ref(),
+        OperationState::Failed { code } if code != ErrorCode::StaleRevision => {
+            view.revision.as_ref()
+        }
+        _ => None,
+    }
+}
+
+fn applied_label(snapshot: &SettingsSnapshot, busy: bool) -> String {
+    // Unknown (an apply failed part-way) is not "applied", whatever the
     // saved file looks like: the models may be a mixture.
     if snapshot.applied_revision.is_none() {
         match &snapshot.apply_failure {
-            Some(reason) => format!(
-                "The applied state is unknown (the last reload failed: {reason}). Reload models."
-            ),
-            None => "The applied state is unknown. Reload models.".to_owned(),
+            Some(reason) => {
+                format!("Applying the saved settings to the running core failed: {reason}")
+            }
+            None => "The applied state is unknown.".to_owned(),
         }
     } else if snapshot.pending_apply() {
-        "Saved settings are not applied to the running core yet.".to_owned()
+        if busy {
+            "Applying the saved settings to the running core…".to_owned()
+        } else {
+            "The saved file is not applied to the running core: it changed outside Model Settings. Save a change or restart the core to apply it.".to_owned()
+        }
     } else {
         "Saved settings are applied.".to_owned()
     }
@@ -576,6 +598,13 @@ impl SettingsFeature {
         let kind = view.kind;
         let message = view.message.clone();
         let revision = view.revision.clone();
+        // Saved is not the same as applied: a save the core wrote but could not apply is kept as
+        // saved (its draft is the file), and says so.
+        let wrote = written_revision(&view).cloned();
+        let unapplied = matches!(state, OperationState::Failed { .. })
+            && wrote.is_some()
+            && kind != SettingsOperationKind::SaveResidentSessionLimit;
+        let saved = state == OperationState::Ready || unapplied;
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if kind == SettingsOperationKind::SaveFeatureSettings {
@@ -596,7 +625,7 @@ impl SettingsFeature {
             self.initial_operation_ended(&id, state, revision, message.as_deref());
             return;
         }
-        if state.is_final() && !matches!(state, OperationState::Ready) {
+        if state.is_final() && !saved {
             self.saving.remove(&id);
         }
         let quiet_refresh = state.is_final() && self.quiet_refreshes.remove(&id);
@@ -628,8 +657,8 @@ impl SettingsFeature {
                 .provider_saving
                 .as_ref()
                 .is_some_and(|save| save.id == id && save.with_sign_in);
-            self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
-            self.finish_request_limit_save(&id, state == OperationState::Ready);
+            self.finish_provider_save(&id, saved, wrote.clone());
+            self.finish_request_limit_save(&id, saved);
             self.finish_resident_limit_save(&id, revision.is_some());
         }
         match state {
@@ -664,10 +693,8 @@ impl SettingsFeature {
                         | SettingsOperationKind::SaveProviderRequestLimit
                         | SettingsOperationKind::DeleteProvider,
                         None,
-                    ) => {
-                        "Provider settings updated. Reload models to apply them.".into()
-                    }
-                    _ => "Saved. Reload models to apply it.".into(),
+                    ) => "Provider settings saved and applied to the running core.".into(),
+                    _ => "Saved. The model settings are applied to the running core.".into(),
                 };
                 if kind == SettingsOperationKind::SaveDocument {
                     self.saved_document(&id, revision.clone());
@@ -683,7 +710,28 @@ impl SettingsFeature {
                     self.auth.distrust();
                 }
                 if let (Some(save), Some(modal)) = (&current_save, &mut self.modal) {
-                    modal.saved(&save.job, revision.clone());
+                    modal.saved(&save.job, revision.clone(), None);
+                }
+                self.stale = true;
+            }
+            OperationState::Failed { .. } if unapplied => {
+                // The file holds the save; only applying it to the running core failed. The
+                // draft is the file, the footer offers Try again, and nothing says "applied".
+                let said = message.as_deref().unwrap_or_default();
+                self.status = format!("{UNAPPLIED_PREFIX} {said} {UNAPPLIED_SUFFIX}");
+                if kind == SettingsOperationKind::SaveDocument {
+                    self.saved_document(&id, wrote.clone());
+                }
+                if matches!(
+                    kind,
+                    SettingsOperationKind::SaveProvider
+                        | SettingsOperationKind::DeleteProvider
+                        | SettingsOperationKind::SaveDocument
+                ) {
+                    self.auth.distrust();
+                }
+                if let (Some(save), Some(modal)) = (&current_save, &mut self.modal) {
+                    modal.saved(&save.job, wrote.clone(), Some(self.status.clone()));
                 }
                 self.stale = true;
             }
@@ -695,7 +743,7 @@ impl SettingsFeature {
                     {
                         let why = message.as_deref().unwrap_or_default();
                         format!(
-                            "The session limit was saved, but applying it failed: {why} Reload models to try again."
+                            "The session limit was saved, but applying it failed: {why} Press Try again to retry."
                         )
                     }
                     // The core words why it does not keep the sign-in the save named.

@@ -36,6 +36,10 @@ struct RecordingHost {
     watch_refusal: Mutex<Option<String>>,
     reloads: AtomicUsize,
     reload_failure: Mutex<Option<String>>,
+    /// The lock a host's settings saves are made under, as the production host shares it.
+    writer: Arc<tokio::sync::Mutex<()>>,
+    /// Whether `writer` was held while the models were reloaded.
+    held_in_reload: std::sync::atomic::AtomicBool,
 }
 
 impl EvaluatorHost for RecordingHost {
@@ -72,11 +76,17 @@ impl EvaluatorHost for RecordingHost {
 
     fn reload_config(&self) -> Result<(), String> {
         self.reloads.fetch_add(1, Ordering::SeqCst);
+        self.held_in_reload
+            .store(self.writer.try_lock().is_err(), Ordering::SeqCst);
         self.reload_failure
             .lock()
             .unwrap()
             .clone()
             .map_or(Ok(()), Err)
+    }
+
+    fn config_writer(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        Some(self.writer.clone())
     }
 }
 
@@ -107,6 +117,8 @@ impl Fixture {
             watch_refusal: Mutex::new(None),
             reloads: AtomicUsize::new(0),
             reload_failure: Mutex::new(None),
+            writer: Arc::default(),
+            held_in_reload: std::sync::atomic::AtomicBool::new(false),
         });
         let (tools, monitor, service) = tools_with_service(EvaluatorContext {
             database: recorded.config.db_path.clone(),

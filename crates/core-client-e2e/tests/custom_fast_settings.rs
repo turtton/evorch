@@ -1,7 +1,7 @@
 //! A Custom provider's Fast follows the `supports_fast` of the provider's settings through the
 //! production core composition (`BootstrappedHost`, real `SettingsArea`, real config file and
-//! real project model): Routing's view follows a save at once, while the chat picker's choices
-//! (the applied project model) change only when the models are reloaded explicitly.
+//! real project model): Routing's view and the chat picker's choices (the applied project
+//! model) both follow a save at once.
 //!
 //! Nothing here contacts a provider: the saved provider points at a closed loopback port, the
 //! project model is only composed (never asked), and no quota is read because no client asks for
@@ -207,11 +207,10 @@ async fn current(http: &reqwest::Client, url: &str, id: &str) -> SettingsSnapsho
 // Given: a real core with a project whose model is composed from a Custom provider that has not
 //        turned Fast on
 // When: Fast is turned on in the provider's settings and saved, and then the models are reloaded
-// Then: after the save the file and Routing say it is on, the snapshot says the save is not
-//       applied yet, and the project's picker choices still say it is not enabled; after the
-//       reload the picker choices say it is on and the save is applied
+// Then: the save is applied and the file, Routing and picker agree before any explicit reload;
+//       reloading again keeps Fast enabled
 #[tokio::test(flavor = "multi_thread")]
-async fn the_picker_follows_a_custom_fast_save_only_after_the_models_are_reloaded() {
+async fn the_picker_follows_a_custom_fast_save_without_an_explicit_reload() {
     // SAFETY: Category 13 — library contract. This dedicated test binary has one test, so no
     // other thread reads or writes KEY_ENV while the host composes the project's model.
     unsafe { std::env::set_var(KEY_ENV, "fixture-custom-fast-key") };
@@ -303,7 +302,7 @@ default_model = 'm'\n"
             .fast_not_enabled
     );
 
-    // Fast is turned on and saved: the file and Routing follow, the applied model does not.
+    // Fast is turned on and saved: the file, Routing and applied model all follow.
     let snapshot = current(&http, &url, "snapshot-before").await;
     let id = OperationId::new("save-fast").unwrap();
     let saved = ask(
@@ -327,8 +326,8 @@ default_model = 'm'\n"
     assert_eq!(ended(&mut events, &id).await, OperationState::Ready);
 
     let after_save = current(&http, &url, "snapshot-saved").await;
-    assert!(after_save.pending_apply(), "the save is not applied yet");
-    assert_ne!(
+    assert!(!after_save.pending_apply());
+    assert_eq!(
         after_save.applied_revision,
         Some(after_save.revision.clone())
     );
@@ -343,14 +342,13 @@ default_model = 'm'\n"
             .await
             .fast_not_enabled
     );
+    let saved_reach = picker_reach(&http, &url, "choices-saved").await;
     assert!(
-        picker_reach(&http, &url, "choices-saved")
-            .await
-            .fast_not_enabled,
-        "the applied project model is the one of before the save"
+        saved_reach.fast && !saved_reach.fast_not_enabled,
+        "{saved_reach:?}"
     );
 
-    // The explicit reload moves the picker to the saved value.
+    // A subsequent explicit reload preserves the saved value.
     let reload = OperationId::new("reload").unwrap();
     let accepted_reload = ask(
         &http,

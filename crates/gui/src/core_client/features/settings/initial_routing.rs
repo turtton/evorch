@@ -37,7 +37,6 @@ pub(super) enum Action {
     Approve,
     Decline,
     Dismiss,
-    RetryReload,
     Restart,
     TryOrdinary,
     ReviewRoles,
@@ -82,9 +81,9 @@ impl SettingsFeature {
         else {
             return false;
         };
-        self.operations
-            .get(save)
-            .is_some_and(|op| op.operation.state == OperationState::Ready)
+        // The save wrote exactly this revision (applied or not): a failed apply that Try again
+        // later applies brings the offer back, and a stale write never shows it.
+        self.operations.get(save).and_then(written_revision) == Some(revision)
             && self.selected.as_ref() == Some(provider)
             && self.saved_write.is_none()
             && self.login_after_save.is_none()
@@ -240,7 +239,6 @@ impl SettingsFeature {
             }
             Action::ReviewRoles => self.open_modal(SettingsTab::AgentRoles),
             Action::Dismiss => self.initial_routing = InitialRouting::Idle,
-            Action::RetryReload if self.initial_retry_available() => self.reload_models(ctx),
             Action::Restart
                 if ctx.has(Capability::SafeRestart) && self.initial_restart_available() =>
             {
@@ -257,11 +255,6 @@ impl SettingsFeature {
                 && preview.problems.is_empty()
                 && preview.rows.iter().all(|row| row.status == InitialRoutingStatus::Keep)
                 && self.current_routing_snapshot(&preview.revision, None))
-    }
-
-    fn initial_retry_available(&self) -> bool {
-        matches!(&self.initial_routing, InitialRouting::Written { revision, failure: Some(_), .. }
-             if !self.stale && !self.snapshot_in_flight && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.revision == *revision && snapshot.problem.is_none() && snapshot.applied_revision.is_none()))
     }
 
     pub(super) fn showing_initial_review(&self) -> bool {
@@ -459,13 +452,6 @@ impl SettingsFeature {
                             .clicked()
                     {
                         return Some(Action::Restart);
-                    }
-                    if self.initial_retry_available()
-                        && ui
-                            .add_enabled(enabled, egui::Button::new("Reload models"))
-                            .clicked()
-                    {
-                        return Some(Action::RetryReload);
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Later")).clicked() {
                         return Some(Action::Dismiss);

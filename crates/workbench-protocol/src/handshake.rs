@@ -163,7 +163,10 @@ impl ProtocolVersion {
     /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
     /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and variants).
-    pub const CURRENT: Self = Self(68);
+    /// Version 69 makes every settings save of the user configuration apply it to the running core;
+    /// an earlier core leaves that to `reload_models`, which a version 69 client offers only after a
+    /// failed apply.
+    pub const CURRENT: Self = Self(69);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
