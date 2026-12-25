@@ -35,7 +35,7 @@ eq 'B1 rc' "$rc" 0
 eq 'B1 stdout' "$out" "sha $FX_S
 out $STORE
 created run/$FX_S"
-eq 'B1 nix arguments' "$(grep '^nix ' "$FX_CALLS")" "nix build github:turtton/evorch/$FX_S#default --out-link $("$FX_REAL_GIT" -C "$FX_WORK/work" rev-parse --show-toplevel)/release --print-out-paths"
+eq 'B1 nix arguments' "$(grep '^nix ' "$FX_CALLS")" "nix build github:turtton/evorch/$FX_S#default --out-link $("$FX_REAL_GIT" -C "$FX_WORK/work" rev-parse --show-toplevel)/result --print-out-paths"
 o=$(fx_remote_oid "run/$FX_S")
 eq 'B1 the local tag is the remote tag' "$(fx_local_oid "run/$FX_S")" "$o"
 raw=$("$FX_REAL_GIT" -C "$FX_WORK/work" cat-file tag "$o")

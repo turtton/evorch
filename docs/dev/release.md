@@ -82,7 +82,7 @@ Run these commands on the operator's host terminal. Do not run them from a sandb
 1. Checks the arguments, `origin` and the signing setup.
 2. Fetches `main` with `git fetch --no-tags --no-write-fetch-head origin +refs/heads/main:refs/remotes/origin/main`. It accepts only a commit reachable from `main` and resolves it to a 40-digit SHA. `.`, `path:…`, tree IDs and other non-commit values are rejected.
 3. Checks the existing run tag, if any, on the remote and locally. If it passes, the script reports `exists` and builds nothing.
-4. Builds `github:turtton/evorch/<SHA>#default` with `nix build --out-link <repository root>/release --print-out-paths`. The working tree is not used. `./release` then points to that build (a nix GC root, ignored by Git). When step 3 reports `exists`, the link is not touched. Immediately after the build succeeds, records the current UTC time as built-at in the TS format from section 4.
+4. Builds `github:turtton/evorch/<SHA>#default` with `nix build --out-link <repository root>/result --print-out-paths`. The working tree is not used. `./result` then points to that build (a nix GC root, ignored by Git). When step 3 reports `exists`, the link is not touched. Immediately after the build succeeds, records the current UTC time as built-at in the TS format from section 4.
 5. Creates the signed annotated tag `run/<SHA>` with `git tag -s` and the tagger date set to built-at. Then pushes it with `git push --no-follow-tags origin "<signed object>:refs/tags/run/<SHA>"`. The push never uses force.
 6. Checks the pushed tag with `rel_validate_tag`. The result must be accepted, and the accepted object must be the one this run created.
 
