@@ -905,6 +905,124 @@ async fn preparation_still_switches_to_a_member_that_refuses() {
     assert!(b.untouched());
 }
 
+/// The boundary of a role-chain switch to `profile-1/model-1`, named as the runtime names a
+/// member, with `more` facts beside it.
+fn member_boundary(more: Vec<BoundaryFact>) -> SdkBoundary {
+    let to = crate::cache_boot::member_identity(&routing::member_key(
+        "profile-1",
+        "model-1",
+        Default::default(),
+    ));
+    let mut facts = vec![BoundaryFact::Member { to }];
+    facts.extend(more);
+    SdkBoundary::new("boundary-1", "run", facts).unwrap()
+}
+
+async fn asked(
+    model: &RoutedModel,
+    boundary: &SdkBoundary,
+    invocation: &AgentInvocationContext,
+) -> Result<bool, crate::SdkBoundaryRefusal> {
+    let before = work();
+    model
+        .sdk_member_summary_grounded(crate::SdkBoundaryRequest {
+            invocation,
+            role: Role::Worker,
+            boundary,
+            before: &before,
+            after: &before,
+            tools: &[],
+            open_batch: false,
+            recovery: false,
+        })
+        .await
+}
+
+// Given: a boundary that declares profile-1 as the member it is for, and two SDK profiles that
+//        would each take a summary
+// When: the next request is routed to profile-0 (the run's pin, or an explicit selection made
+//       after the switch was decided), and when it is routed to the declared member
+// Then: the question and the staging are refused before any host is asked, with the declared
+//       member named; the declared member's host is asked once
+#[tokio::test]
+async fn a_member_boundary_is_refused_when_the_next_request_is_routed_to_another_member() {
+    let (mut model, _) = fixture(vec![None, None]);
+    let hosts: Vec<_> = ["profile-0", "profile-1"]
+        .into_iter()
+        .map(|profile| {
+            on_sdk(&mut model, profile);
+            let host = RefusingClient::build(|_| None, vec![], None, true);
+            install(&mut model, profile, &host);
+            host
+        })
+        .collect();
+    let before = work();
+    let selects_profile_0 = AgentInvocationContext {
+        model_preference: Some(crate::ModelPreference {
+            profile: "profile-0".into(),
+            model: Some("model-0".into()),
+            speed: Default::default(),
+            daybreak: Default::default(),
+            reasoning_effort: None,
+        }),
+        ..invocation("run")
+    };
+
+    model.restore_route_pins("run", &[pin(0)]);
+    let boundary = member_boundary(vec![]);
+    for invocation in [&invocation("run"), &selects_profile_0] {
+        let refusal = asked(&model, &boundary, invocation)
+            .await
+            .expect_err("routed to another member");
+        assert!(
+            refusal.0.contains("was declared for member")
+                && refusal.0.contains("nothing was staged"),
+            "{}",
+            refusal.0
+        );
+    }
+    let staged = member_boundary(vec![BoundaryFact::Compaction {
+        checkpoint: "ckpt-1".into(),
+    }]);
+    let request = crate::SdkBoundaryRequest {
+        invocation: &invocation("run"),
+        role: Role::Worker,
+        boundary: &staged,
+        before: &before,
+        after: &before,
+        tools: &[],
+        open_batch: false,
+        recovery: false,
+    };
+    let refused = model.prepare_sdk_boundary(request).await;
+    assert!(
+        refused
+            .as_ref()
+            .err()
+            .is_some_and(|refusal| refusal.0.contains("was declared for member")),
+        "staging is refused, never reaching a host that would stage it"
+    );
+    assert!(
+        hosts
+            .iter()
+            .all(|host| host.grounded.load(Ordering::SeqCst) == 0)
+    );
+
+    model.restore_route_pins("run", &[pin(1)]);
+    assert!(
+        asked(&model, &boundary, &selects_profile_0).await.is_err(),
+        "the selection routes elsewhere"
+    );
+    assert_eq!(
+        asked(&model, &boundary, &invocation("run"))
+            .await
+            .map_err(|error| error.0),
+        Ok(true)
+    );
+    assert_eq!(hosts[0].grounded.load(Ordering::SeqCst), 0);
+    assert_eq!(hosts[1].grounded.load(Ordering::SeqCst), 1);
+}
+
 // Given: an SDK member whose settings are refused, and one that are not
 // When: the boundary toward it is grounded
 // Then: the refusing member is named with the refusal and the host is never asked; the other
@@ -922,14 +1040,7 @@ async fn a_member_summary_toward_a_refusing_member_names_the_refusal() {
         );
         install(&mut model, "profile-1", &b);
         model.restore_route_pins("run", &[pin(1)]);
-        let boundary = SdkBoundary::new(
-            "boundary-1",
-            "run",
-            vec![BoundaryFact::Member {
-                to: "profile-1/model-1".into(),
-            }],
-        )
-        .unwrap();
+        let boundary = member_boundary(vec![]);
         let before = work();
 
         let result = model

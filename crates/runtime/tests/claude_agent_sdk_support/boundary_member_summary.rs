@@ -55,12 +55,36 @@ const THREE: Members<'static> = Members {
 /// with its own frozen instruction preset where it has one, the MCP-observing bundle, storage
 /// on. The presets directory lives as long as the returned guard.
 async fn member_rig(members: Members<'_>) -> (Rig, tempfile::TempDir) {
-    member_rig_with(members, false).await
+    member_rig_with(members, false, &[]).await
 }
 
+/// A profile other than [`PROFILE`] with the same model, preset and sign-in, served by a mock of
+/// its own: what reaches it is observed apart from what reaches the first profile.
+struct Other<'a> {
+    profile: &'a str,
+    /// The route of the worker chain it serves, when it is a member of the chain.
+    route: Option<&'a str>,
+    mock: &'a super::mock::Mock,
+}
+
+/// The second profile of a chain that moves across profiles, and a third that is no member of
+/// it (a run's explicit selection may name it).
+const OTHER_PROFILE: &str = "claude-b";
+const THIRD_PROFILE: &str = "claude-c";
+/// A worker chain of the first profile's member and then the second profile's.
+const ACROSS: Members<'static> = Members {
+    chain: &["worker", "worker-b"],
+    max_tokens: Some(ROLE_LIMIT),
+};
+
 /// [`member_rig`]; with `unset`, also a profile [`UNSET`] that is not set up (it has no backend and
-/// no sign-in), serving [`THIRD`] on the route `unset`.
-async fn member_rig_with(members: Members<'_>, unset: bool) -> (Rig, tempfile::TempDir) {
+/// no sign-in), serving [`THIRD`] on the route `unset`; each of `others` is a profile of its own
+/// (see [`Other`]).
+async fn member_rig_with(
+    members: Members<'_>,
+    unset: bool,
+    others: &[Other<'_>],
+) -> (Rig, tempfile::TempDir) {
     let mock = super::mock::Mock::start().await;
     mock.separate_cli_system_entries();
     mock.user_strings_as_text_blocks();
@@ -106,13 +130,33 @@ async fn member_rig_with(members: Members<'_>, unset: bool) -> (Rig, tempfile::T
         route.model = Some(THIRD.into());
         started.routing.routes.insert("unset".into(), vec![route]);
     }
+    for other in others {
+        let mut profile = started.providers[PROFILE].clone();
+        let other_ca = dir.sockets().join(format!("{}-ca.pem", other.profile));
+        std::fs::write(&other_ca, &other.mock.ca_pem).unwrap();
+        profile.backend = Some(config::ProviderBackendConfig::AgentSdk {
+            offline_mock: Some(config::types::AgentSdkOfflineMock {
+                bundle: observed_bundle_dir(),
+                address: other.mock.addr,
+                ca_file: other_ca,
+            }),
+            live: None,
+            max_resident_sessions: None,
+        });
+        started.providers.insert(other.profile.into(), profile);
+        if let Some(name) = other.route {
+            let mut route = started.routing.routes["worker"][0].clone();
+            route.profile = other.profile.into();
+            started.routing.routes.insert(name.into(), vec![route]);
+        }
+    }
     started.agents.worker.base.models = members
         .chain
         .iter()
         .map(|route| {
             let mut entry = config::ChainEntryConfig::route(*route);
             entry.preset = match *route {
-                "worker" => Some(SONNET_ENTRY.to_owned()),
+                "worker" | "worker-b" => Some(SONNET_ENTRY.to_owned()),
                 "opus" => Some(OPUS_ENTRY.to_owned()),
                 _ => None,
             };
@@ -906,6 +950,7 @@ async fn passes_over_a_middle_member(middle: Middle) {
             max_tokens: Some(ROLE_LIMIT),
         },
         unset,
+        &[],
     )
     .await;
     let mut events = rig.bus.subscribe();
@@ -1845,4 +1890,622 @@ pub async fn product_member_summary_after_429_on_the_results_step_of_a_summarize
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// The profile and model changes of every fallback the run's events show, as
+/// `(from profile, from model, to profile, to model)`.
+fn fallbacks_of(events: &[event_bus::Event]) -> Vec<(String, String, String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::FallbackTriggered {
+                from_provider,
+                from_model,
+                to_provider,
+                to_model,
+                ..
+            }) => Some((
+                from_provider.clone(),
+                from_model.clone().unwrap_or_default(),
+                to_provider.clone(),
+                to_model.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Why the run ended in an error, as the user is told.
+fn error_reason(events: &[event_bus::Event], run: RunId) -> String {
+    events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason: Some(reason),
+                ..
+            }) if run_id == &run.to_string() => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the run ended with a reason")
+}
+
+/// What a refused move across profiles leaves: no checkpoint and no summary, the history as it
+/// was (`raw_before` is a prefix of it), no call run again, no boundary notice, and nothing sent
+/// to any profile but the first (whose `sent` requests are all of its model); then the run's
+/// processes are gone.
+async fn assert_nothing_moved(
+    rig: &Rig,
+    run: RunId,
+    seen: &[event_bus::Event],
+    raw_before: &[Value],
+    others: &[&super::mock::Mock],
+) {
+    assert_eq!(stored_checkpoints(rig, run).len(), 0);
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        0
+    );
+    assert!(boundary_notices(seen).is_empty());
+    assert_eq!(tool_started(seen), Vec::<String>::new());
+    assert_eq!(rig.executed.count(), 1);
+    let raw_after = stored_messages(rig, run);
+    assert_eq!(&raw_after[..raw_before.len()], raw_before);
+    for mock in others {
+        assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
+    }
+    assert!(
+        rig.mock
+            .requests()
+            .iter()
+            .all(|request| request.model == MODEL)
+    );
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// A switch to another profile that no 429 explains: the request is refused with a 401 (the model
+/// may or may not have seen it), the chain moves to the second profile, and the old session's
+/// copy cannot be resumed there. The run ends with the reason and nothing reaches the second
+/// profile. The record is not looked at after the error (it is reclaimed with the run); what
+/// reached each profile is read from a mock of its own.
+pub async fn product_member_switch_to_another_profile_without_a_429_is_refused() {
+    let mock_b = super::mock::Mock::start().await;
+    let (rig, _presets) = member_rig_with(
+        ACROSS,
+        false,
+        &[Other {
+            profile: OTHER_PROFILE,
+            route: Some("worker-b"),
+            mock: &mock_b,
+        }],
+    )
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-across-profiles-401");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let raw_before = stored_messages(&rig, run);
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    rig.mock.fail_messages(super::mock::MessagesFailure::Status(
+        401,
+        r#"{"type":"error","error":{"type":"authentication_error","message":"no"}}"#.into(),
+    ));
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(
+        fallbacks_of(&seen),
+        [(
+            PROFILE.to_owned(),
+            MODEL.to_owned(),
+            OTHER_PROFILE.to_owned(),
+            MODEL.to_owned()
+        )],
+        "the chain moved to the second profile; otherwise this test proves nothing"
+    );
+    let reason = error_reason(&seen, run);
+    assert!(reason.contains("cannot be resumed"), "{reason}");
+    assert_nothing_moved(&rig, run, &seen, &raw_before, &[&mock_b]).await;
+}
+
+/// The run's explicit model selection names another profile after a restart: the old record of
+/// the first profile is refused on resume as it always was (no 429 evidence, no member switch,
+/// and no fallback: an explicit selection is not a chain), and nothing reaches either profile.
+pub async fn product_model_selection_of_another_profile_is_refused_on_resume() {
+    let mock_b = super::mock::Mock::start().await;
+    let (rig, _presets) = member_rig_with(
+        ACROSS,
+        false,
+        &[Other {
+            profile: OTHER_PROFILE,
+            route: Some("worker-b"),
+            mock: &mock_b,
+        }],
+    )
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-across-profiles-selection");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let raw_before = stored_messages(&rig, run);
+    let sent = rig.mock.requests().len();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    rig.runtime
+        .set_model_preference(
+            run,
+            Some(runtime::ModelPreference {
+                profile: OTHER_PROFILE.into(),
+                model: Some(MODEL.into()),
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }),
+        )
+        .unwrap();
+    rig.runtime
+        .send_message(run, "after the selection".into())
+        .unwrap();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert!(fallbacks_of(&seen).is_empty(), "{:?}", fallbacks_of(&seen));
+    let reason = error_reason(&seen, run);
+    assert!(reason.contains("was written under profile"), "{reason}");
+    assert_eq!(rig.mock.requests().len(), sent, "nothing was sent");
+    assert_nothing_moved(&rig, run, &seen, &raw_before, &[&mock_b]).await;
+}
+
+/// The profiles the run's requests were started on, in order (the ones a request made for it
+/// named), with the model of each.
+fn started_on(events: &[event_bus::Event]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestStarted { profile, model, .. }) => {
+                Some((profile.clone().unwrap_or_default(), model.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A run whose SDK member was refused for certain (a real 429, nothing received) moves to the next
+/// member of its worker chain, which is another profile serving the same model and settings (a
+/// profile of its own, with a mock of its own). The old copy is not resumed there: the summary is
+/// made from the host's record on a new session that the second profile starts, and the old
+/// record was judged as the refused session's own. Every expectation is written from the fixture.
+pub async fn product_member_summary_after_429_on_another_profile(refused: Refused) {
+    let mock_b = super::mock::Mock::start().await;
+    let (rig, _presets) = member_rig_with(
+        ACROSS,
+        false,
+        &[Other {
+            profile: OTHER_PROFILE,
+            route: Some("worker-b"),
+            mock: &mock_b,
+        }],
+    )
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-across-profiles");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let read_it = format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#);
+    let later = "third question";
+    if matches!(refused, Refused::FirstRequest) {
+        turn(&rig, &mut events, run, &read_it).await;
+        assert_eq!(rig.executed.count(), 1);
+    }
+    let copy = rig.copy_of(run).unwrap();
+    let old_binding = binding_of(&copy);
+    let old_session = old_binding["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(old_binding["profile"], PROFILE);
+    let before_requests = rig.mock.requests();
+    let old_list = mcp_lists(&copy);
+    assert!(!old_list.is_empty());
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    let mut dispatched = tool_started(&seen);
+    assert!(mock_b.requests().is_empty());
+
+    // The 429 of the first profile's request, for certain and before anything was received.
+    let (latest, refused_ordinal) = match refused {
+        Refused::FirstRequest => (later, before_requests.len() + 1),
+        Refused::ResultsStep => (read_it.as_str(), before_requests.len() + 2),
+    };
+    rig.mock.rate_limit_response(refused_ordinal);
+    turn(&rig, &mut events, run, latest).await;
+
+    // Nothing more reached the first profile; the second got B (and, when B asks for a call, the
+    // request that carries its result).
+    let after_b = match refused {
+        Refused::FirstRequest => 0,
+        Refused::ResultsStep => 1,
+    };
+    let requests_a = rig.mock.requests();
+    let requests_b = mock_b.requests();
+    assert_eq!(
+        requests_a.len(),
+        refused_ordinal,
+        "nothing after the refusal"
+    );
+    assert_eq!(requests_b.len(), 1 + after_b);
+    let (refused_request, b) = (&requests_a[refused_ordinal - 1], &requests_b[0]);
+    assert_eq!(
+        (refused_request.model.as_str(), b.model.as_str()),
+        (MODEL, MODEL),
+        "the same model on both profiles"
+    );
+    assert_eq!(b.message_count, 1, "B is the one input of a new session");
+    // The settings the switch was prepared for are the ones both sides were sent.
+    assert_eq!(refused_request.body["max_tokens"], ROLE_LIMIT);
+    assert_eq!(b.body["max_tokens"], ROLE_LIMIT);
+    assert_eq!(preset_blocks(refused_request, SONNET_PRESET).len(), 1);
+    assert_eq!(
+        preset_blocks(b, SONNET_PRESET),
+        preset_blocks(refused_request, SONNET_PRESET),
+        "the same member preset: this is a switch of profile alone"
+    );
+
+    // B is the host summary the fixture writes, not the old copy's history.
+    let raw_after = stored_messages(&rig, run);
+    let checkpoint_id = format!("ckpt-{run}-0");
+    let call_ids = stored_call_ids(&raw_after);
+    assert_eq!(call_ids.len(), 1 + after_b);
+    let call_id = call_ids[0].clone();
+    let position = result_position(&raw_after);
+    assert_eq!(
+        host_texts(b),
+        [expected_b(&checkpoint_id, &call_id, position, latest)]
+    );
+    assert!(!host_texts(b).iter().any(|text| text.contains("Mock reply")));
+
+    // The call and its result on each side of the switch, and what each MCP server received.
+    assert_eq!(tool_pairs(refused_request), [fixture_pair(&call_id)]);
+    assert!(tool_pairs(b).is_empty(), "B holds no call of the old copy");
+    let new_pairs = match refused {
+        Refused::FirstRequest => Vec::new(),
+        Refused::ResultsStep => {
+            let pairs = tool_pairs(&requests_b[1]);
+            assert_eq!(pairs, [fixture_pair(&call_ids[1])]);
+            assert_ne!(call_ids[1], call_id, "the new call has its own ID");
+            pairs
+        }
+    };
+    let old_mcp = McpSeen::read_config(&copy.join("config"));
+    assert_eq!(
+        mcp_calls(&old_mcp),
+        [(call_id.clone(), json!({"path": "a.txt"}))],
+        "{:#?}",
+        old_mcp.calls
+    );
+    assert_eq!(mcp_results(&old_mcp), 1, "{:#?}", old_mcp.responses);
+    let binding = binding_of(&copy);
+    let new_session = binding["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_session, old_session);
+    let new_mcp = McpSeen::read_config(&copy.join("stage").join(&new_session).join("config"));
+    let expected_new: Vec<_> = call_ids[1..]
+        .iter()
+        .map(|id| (id.clone(), json!({"path": "a.txt"})))
+        .collect();
+    assert_eq!(mcp_calls(&new_mcp), expected_new, "{:#?}", new_mcp.calls);
+    assert_eq!(mcp_results(&new_mcp), expected_new.len());
+    // The new session's CLI listed the tools the old one's did, in the same order.
+    let new_lists = mcp_lists(&copy.join("stage").join(&new_session));
+    assert!(!new_lists.is_empty());
+    for list in &new_lists {
+        assert_eq!(
+            Some(list),
+            old_list.last(),
+            "the same tools in the same order"
+        );
+    }
+
+    // One summary, nothing ran again, and what the user was told.
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was missed");
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::Compaction(CompactionEvent::Compacted { .. })
+            ))
+            .count(),
+        1,
+        "one summary"
+    );
+    dispatched.extend(tool_started(&seen));
+    assert_eq!(dispatched, call_ids, "each call ran once");
+    assert_eq!(rig.executed.count(), 1 + after_b);
+    assert_eq!(
+        fallbacks_of(&seen),
+        [(
+            PROFILE.to_owned(),
+            MODEL.to_owned(),
+            OTHER_PROFILE.to_owned(),
+            MODEL.to_owned()
+        )]
+    );
+    // The first profile's requests of the turn (a results step's call, and the refused request),
+    // then the second profile's.
+    let started = started_on(&seen);
+    let on_first = refused_ordinal - before_requests.len();
+    assert!(
+        started[..on_first]
+            .iter()
+            .all(|(profile, model)| profile == PROFILE && model == MODEL),
+        "{started:?}"
+    );
+    assert!(
+        started[on_first..]
+            .iter()
+            .all(|(profile, model)| profile == OTHER_PROFILE && model == MODEL),
+        "{started:?}"
+    );
+    assert_eq!(started.len(), on_first + 1 + after_b, "{started:?}");
+    let failures: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestFailed { failure, .. }) => Some(*failure),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [event_bus::ProviderFailureKind::RateLimited]);
+    // B's cache diagnosis: the committed host summary is its evidence, not an unexplained miss.
+    let b_attempt = seen
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestStarted {
+                profile,
+                cache_input: Some(diagnosis),
+                ..
+            }) if profile.as_deref() == Some(OTHER_PROFILE) => Some(diagnosis.clone()),
+            _ => None,
+        })
+        .expect("B's attempt was diagnosed");
+    assert_ne!(
+        b_attempt.outcome,
+        event_bus::CacheInputOutcome::Unexpected,
+        "{b_attempt:?}"
+    );
+    assert!(b_attempt.unexplained.is_empty(), "{b_attempt:?}");
+    assert_eq!(b_attempt.boundaries, [event_bus::CacheBoundary::Compaction]);
+
+    // The record: a new session of the second profile, from this boundary and checkpoint, the
+    // account the same.
+    assert_eq!(binding["profile"], OTHER_PROFILE);
+    assert_eq!(binding["account"], old_binding["account"]);
+    assert_eq!(binding["model"], MODEL);
+    assert_eq!(binding["home"], new_session);
+    assert_eq!(binding["pending"], json!([]));
+    let transition = &binding["transition"];
+    assert_eq!(transition["method"], "host_summary");
+    assert_eq!(transition["reasons"], json!(["compaction", "member"]));
+    assert_eq!(transition["checkpoint"], checkpoint_id);
+    assert_eq!(transition["replaced"], old_session);
+    assert_eq!(transition["session_id"], new_session);
+    assert_eq!(
+        (&transition["old_model"], &transition["new_model"]),
+        (&json!(MODEL), &json!(MODEL))
+    );
+    assert_eq!(
+        transition["old_system_digest"],
+        transition["new_system_digest"]
+    );
+    assert_eq!(
+        transition["old_catalog_digest"],
+        transition["new_catalog_digest"]
+    );
+    assert!(
+        transition["member"]
+            .as_str()
+            .unwrap()
+            .contains(OTHER_PROFILE),
+        "{transition}"
+    );
+    let boundary_id = transition["boundary_id"].as_str().unwrap().to_owned();
+    let notices = boundary_notices(&seen);
+    let [notice] = notices.as_slice() else {
+        panic!("one boundary notice expected: {notices:?}");
+    };
+    for needle in [&old_session, &new_session, &checkpoint_id, &boundary_id] {
+        assert!(notice.contains(needle.as_str()), "{needle} not in {notice}");
+    }
+    assert!(notice.contains("member"), "{notice}");
+    for request in requests_a.iter().chain(&requests_b) {
+        let wire = serde_json::to_string(&request.body).unwrap();
+        for needle in [boundary_id.as_str(), "host_summary"] {
+            assert!(!wire.contains(needle), "{needle} reached the model");
+        }
+    }
+    assert!(!copy.join("intent.json").exists());
+
+    // Only the new session is left of the run; the old one's process is gone.
+    sdk::wait_retired().await;
+    let staged: Vec<_> = std::fs::read_dir(copy.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(staged, std::slice::from_ref(&new_session));
+    assert_eq!(sdk::live_sessions(), 1);
+
+    // F and N on the second profile's session reuse B's whole input; nothing is summarized again.
+    let f_ordinal = mock_b.requests().len();
+    turn(&rig, &mut events, run, "F follow-up on the next member").await;
+    turn(&rig, &mut events, run, "N the next normal turn").await;
+    let requests_b = mock_b.requests();
+    let (f, n) = (&requests_b[f_ordinal], &requests_b[f_ordinal + 1]);
+    assert_eq!((f.model.as_str(), n.model.as_str()), (MODEL, MODEL));
+    assert_eq!(prefix_broken(b, f), None);
+    assert_eq!(prefix_broken(f, n), None);
+    let b_input = expected_b(&checkpoint_id, &call_id, position, latest);
+    let b_call = (after_b == 1).then(|| call_ids[1].as_str());
+    assert_eq!(
+        owned_messages(f),
+        expected_after_b(&b_input, b_call, &["F follow-up on the next member"])
+    );
+    assert_eq!(
+        owned_messages(n),
+        expected_after_b(
+            &b_input,
+            b_call,
+            &["F follow-up on the next member", "N the next normal turn"]
+        )
+    );
+    assert_eq!(tool_pairs(f), new_pairs);
+    assert_eq!(tool_pairs(n), new_pairs);
+    assert!(
+        n.cached_bytes + TOLERANCE_TOKENS * BYTES_PER_TOKEN >= f.prompt_bytes,
+        "N reused {} of F's {} bytes",
+        n.cached_bytes,
+        f.prompt_bytes
+    );
+    assert_eq!(
+        rig.mock.requests().len(),
+        refused_ordinal,
+        "the first profile is not asked again"
+    );
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    let (later_events, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(tool_started(&later_events), Vec::<String>::new());
+    assert!(boundary_notices(&later_events).is_empty());
+
+    // A stop of the core resumes the run from its copy on the same session, with no second
+    // summary and no call run again.
+    sdk::suspend_all().await;
+    rig.settle().await;
+    turn(&rig, &mut events, run, "after the restart").await;
+    assert_eq!(binding_of(&copy)["session_id"], new_session);
+    assert_eq!(binding_of(&copy)["profile"], OTHER_PROFILE);
+    assert_eq!(stored_checkpoints(&rig, run).len(), 1);
+    assert_eq!(rig.executed.count(), 1 + after_b);
+    rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// The run's next request is routed to a member other than the one the switch was decided for (an
+/// explicit selection of a third profile made while the refused request was in flight): the
+/// summary is refused before anything is staged, so the third profile and the second receive
+/// nothing, the history is as it was and no call is run again.
+pub async fn product_member_summary_refused_when_the_next_request_is_routed_to_another_member() {
+    let mock_b = super::mock::Mock::start().await;
+    let mock_c = super::mock::Mock::start().await;
+    let (rig, _presets) = member_rig_with(
+        ACROSS,
+        false,
+        &[
+            Other {
+                profile: OTHER_PROFILE,
+                route: Some("worker-b"),
+                mock: &mock_b,
+            },
+            Other {
+                profile: THIRD_PROFILE,
+                route: None,
+                mock: &mock_c,
+            },
+        ],
+    )
+    .await;
+    let mut events = rig.bus.subscribe();
+    let mut audit = rig.bus.subscribe();
+    let run = chain_chat(&rig, "sdk-across-profiles-routed-elsewhere");
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(
+        &rig,
+        &mut events,
+        run,
+        &format!(r#"read it [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    )
+    .await;
+    let raw_before = stored_messages(&rig, run);
+    let refused_ordinal = rig.mock.requests().len() + 1;
+    let _ = audit.drain_pending_snapshot_counting_lag();
+
+    // The request is held, the run is told to use the third profile, and only then is the
+    // request answered with its 429.
+    rig.mock.hold_response(refused_ordinal);
+    rig.mock.rate_limit_response(refused_ordinal);
+    rig.runtime
+        .send_message(run, "third question".into())
+        .unwrap();
+    rig.mock.wait_requests(refused_ordinal).await;
+    rig.runtime
+        .set_model_preference(
+            run,
+            Some(runtime::ModelPreference {
+                profile: THIRD_PROFILE.into(),
+                model: Some(MODEL.into()),
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            }),
+        )
+        .unwrap();
+    rig.mock.release();
+    assert_eq!(
+        next_settled_phase(&mut events, run).await,
+        AgentRunPhase::Error,
+        "the run must end rather than continue on the third profile"
+    );
+
+    let (seen, lag) = audit.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0);
+    assert_eq!(
+        fallbacks_of(&seen),
+        [(
+            PROFILE.to_owned(),
+            MODEL.to_owned(),
+            OTHER_PROFILE.to_owned(),
+            MODEL.to_owned()
+        )],
+        "the 429 moved the chain to the second profile"
+    );
+    let reason = error_reason(&seen, run);
+    assert!(
+        reason.contains("was declared for member") && reason.contains("nothing was staged"),
+        "{reason}"
+    );
+    assert_eq!(rig.mock.requests().len(), refused_ordinal);
+    assert!(
+        mock_c.requests().is_empty(),
+        "nothing reached the third profile"
+    );
+    assert_nothing_moved(&rig, run, &seen, &raw_before, &[&mock_b]).await;
 }
