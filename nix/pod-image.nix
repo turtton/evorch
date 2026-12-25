@@ -48,7 +48,7 @@ let
     (script "volume-owner" [ pkgs.coreutils ] [ ./pod/volume-owner.sh ])
     (script "seed" tools [ ./pod/seed.sh ])
     (script "core" tools [ ./pod/core.sh ])
-    (script "aux" tools [ ./pod/aux.sh ])
+    (script "aux" tools [ ./pod/auxiliary.sh ])
     (script "cli" tools [ ./pod/cli.sh ])
     (script "setup" tools [ ./pod/setup.sh ])
     (script "devenv-warm" tools [ ./pod/devenv-warm.sh ])

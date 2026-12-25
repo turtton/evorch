@@ -21,7 +21,7 @@ jobs:
   # checks configured today.
   ci:
     if: always()
-    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle]
+    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, windows-lower-layers]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1848,6 +1848,59 @@ jobs:
           cargo nextest run --locked -p providers
           --test claude_agent_sdk_darwin_storage --run-ignored only
           --success-output immediate --no-tests fail
+
+  # #1954 PR (i): the Windows lower layers (single instance, named pipe with peer
+  # authentication). Product code starts no process on Windows (D-NOPROC).
+  windows-lower-layers:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      # The image checks out CRLF by default; the protocol goldens compare LF.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.0
+          components: clippy
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: cargo-nextest
+      - name: Clippy (all targets)
+        run: >-
+          cargo clippy --locked --keep-going --all-targets
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+      # Own target dir: the lint config must not mix with the cached results above.
+      - name: No process start in the Windows product targets (D-NOPROC)
+        if: ${{ !cancelled() }}
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
+          CARGO_TARGET_DIR: target/windows-noproc
+        run: >-
+          cargo clippy --locked --keep-going --lib
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+      - name: Both cross-process launch cases are present
+        if: ${{ !cancelled() }}
+        run: |
+          list=$(cargo test --locked -p core-launcher --test windows_launch -- --list --format terse)
+          printf '%s\n' "$list"
+          test "$(grep -c ': test$' <<<"$list")" -eq 2
+      # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo nextest run --locked --no-tests fail
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
