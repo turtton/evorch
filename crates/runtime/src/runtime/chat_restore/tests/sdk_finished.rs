@@ -450,3 +450,149 @@ fn refusal(result: Result<RunId, RuntimeError>) -> String {
         other => panic!("expected a refused restore, got {other:?}"),
     }
 }
+
+/// Rewrites the saved record of `run` as one whose first SDK request got no adopted answer: only
+/// its user input, no first-answer pin and no checkpoint, served by the SDK backend.
+fn leave_unanswered(fixture: &Fixture, run: RunId) {
+    save_pins(fixture, run, vec![pin("@backend", 0, "agent-sdk")]);
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let mut record = store.restore_record(run).unwrap().unwrap();
+    let mut messages: Vec<providers::Message> =
+        serde_json::from_str(&record.messages_json).unwrap();
+    messages.retain(|message| {
+        message.role != providers::Role::Assistant && !crate::sdk_finished::has_tool_result(message)
+    });
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.checkpoints_json = "[]".into();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+}
+
+// Given: a finished root whose first SDK request got no adopted answer, in a core whose records
+//        cannot show that no session record is left (no process ledger)
+// When: a follow-up is sent to it
+// Then: it is judged as a finished run to be continued, so it is refused only for what its
+//       records do not allow here, not as a first request that cannot be proven
+#[tokio::test]
+async fn an_unanswered_sdk_root_is_judged_as_a_finished_run() {
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    leave_unanswered(&fixture, run);
+
+    let reason = refusal(
+        fixture
+            .runtime
+            .continue_goal(run, "again".into(), RunConfig::default()),
+    );
+
+    assert!(reason.contains("records do not allow"), "{reason}");
+    assert!(!reason.contains("before its first SDK request"), "{reason}");
+}
+
+// Given: the same root
+// When: it is resumed without a message and without the confirmation of a refusal
+// Then: it is refused as a Continue that confirms nothing
+#[tokio::test]
+async fn a_resume_of_an_unanswered_sdk_root_confirms_nothing() {
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    leave_unanswered(&fixture, run);
+
+    let reason = refusal(fixture.runtime.resume_chat(run, RunConfig::default()));
+
+    assert!(
+        reason.contains("pressing Continue with an empty composer on the root"),
+        "{reason}"
+    );
+}
+
+// Given: an unanswered root whose saved history also holds a checkpoint
+// When: a follow-up is sent to it
+// Then: it stays refused as a run whose first SDK request cannot be proven
+#[tokio::test]
+async fn an_unanswered_history_with_a_checkpoint_stays_unproven() {
+    let (fixture, _) = fixture_with(|_, _| true);
+    let run = fixture.terminal().await;
+    leave_unanswered(&fixture, run);
+    let store = fixture.runtime.shared.run_store.get().unwrap();
+    let mut record = store.restore_record(run).unwrap().unwrap();
+    record.checkpoints_json = serde_json::to_string(&[crate::CompactionCheckpoint {
+        id: "ckpt-planted".into(),
+        summary: providers::Message {
+            role: providers::Role::User,
+            content: vec![providers::ContentBlock::Text {
+                text: "summary".into(),
+            }],
+        },
+        range: (0, 1),
+        protects_history: false,
+        sdk_projection: None,
+    }])
+    .unwrap();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+
+    let reason = refusal(
+        fixture
+            .runtime
+            .continue_goal(run, "again".into(), RunConfig::default()),
+    );
+
+    assert!(reason.contains("before its first SDK request"), "{reason}");
+}
+
+// Given: a thread whose root got no adopted answer to its first SDK request
+// When: a new run on the same thread and role is started
+// Then: it is still refused as a first request that cannot be proven, also under a new run ID
+#[tokio::test]
+async fn a_new_run_on_an_unanswered_sdk_thread_stays_refused() {
+    let (fixture, _) = fixture_with(|_, _| true);
+    let source = fixture
+        .runtime
+        .delegate_chat("thread", Role::Worker, "first".into(), RunConfig::default())
+        .unwrap();
+    fixture.runtime.wait(source).await.unwrap();
+    leave_unanswered(&fixture, source);
+
+    let reason = refusal(fixture.runtime.delegate_chat(
+        "thread",
+        Role::Worker,
+        "second".into(),
+        RunConfig::default(),
+    ));
+
+    assert!(reason.contains("before its first SDK request"), "{reason}");
+    assert!(reason.contains("new run ID either"), "{reason}");
+}
+
+// Given: a finished child whose first SDK request got no adopted answer
+// When: its parent asks whether it can be continued
+// Then: it still can: the recovery of an unanswered first request changes nothing for children
+#[tokio::test]
+async fn an_unanswered_sdk_child_stays_continuable() {
+    let (fixture, _) = fixture_with(|_, _| true);
+    let parent = fixture.terminal().await;
+    let child = fixture
+        .runtime
+        .spawn_reserved(
+            fixture.runtime.reserve_run_id(),
+            Some(parent),
+            Role::Worker,
+            "child",
+            RunConfig::default(),
+        )
+        .unwrap();
+    fixture.runtime.wait(child).await.unwrap();
+    leave_unanswered(&fixture, child);
+
+    fixture
+        .runtime
+        .continuation_availability(parent, child)
+        .unwrap();
+}
