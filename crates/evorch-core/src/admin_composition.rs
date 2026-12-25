@@ -71,7 +71,7 @@ pub struct Inputs<'a> {
         crate::lifecycle::finalization::FinalizationHandle,
         &'a crate::lifecycle::product_exit::ProductExitContext,
     )>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: Option<crate::lifecycle::stop::StopHandle>,
 }
 impl<'a> Inputs<'a> {
@@ -81,11 +81,11 @@ impl<'a> Inputs<'a> {
             backend,
             #[cfg(target_os = "linux")]
             finalization: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: None,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn with_stop(mut self, handle: crate::lifecycle::stop::StopHandle) -> Self {
         self.stop = Some(handle);
         self

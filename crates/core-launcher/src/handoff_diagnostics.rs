@@ -9,8 +9,10 @@ pub mod reconnect;
 #[cfg(test)]
 #[path = "handoff_diagnostics/reconnect_tests.rs"]
 mod reconnect_tests;
+#[cfg(target_os = "linux")]
 use core_instance::{ConfigIdentity, handoff::receipt::RestartBootReceipt};
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum BootDiagnostic {
     Missing,
@@ -19,6 +21,7 @@ pub enum BootDiagnostic {
     Historical(RestartBootReceipt),
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_boot_diagnostic(
     config: &ConfigIdentity,
     transaction_id: &str,
@@ -39,7 +42,7 @@ pub fn read_boot_diagnostic(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]

@@ -10,7 +10,7 @@ pub(crate) mod finalization;
 mod force;
 mod learning;
 mod preparing;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod public_stop;
 mod shutdown;
 #[cfg(all(target_os = "linux", feature = "bootstrap-test-support"))]

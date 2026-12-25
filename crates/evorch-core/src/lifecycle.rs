@@ -174,7 +174,10 @@ impl LifecycleDriver {
         self.stop.clone()
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(
+        test,
+        any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+    ))]
     pub(crate) async fn decide_next_public_stop_for_test(
         &mut self,
         start: impl FnOnce() -> Result<CleanStop, String>,
