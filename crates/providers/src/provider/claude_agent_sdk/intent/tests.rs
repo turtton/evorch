@@ -1867,6 +1867,7 @@ fn pending_mark() -> FinishedMark {
         refusal: Some(7),
         unknown: true,
         completed: Some(2),
+        redo_of: None,
     }
 }
 
@@ -2222,6 +2223,31 @@ fn a_dropped_guard_of_a_staged_mark_goes_back_to_pending_only_before_it_is_armed
         drop(guard);
         assert_eq!(run.read_intent().unwrap(), None, "armed={armed}");
     }
+}
+
+// Given: the guard of a redo's staged mark, which replaced the started mark it redoes
+// When: it is dropped before it was armed, and after
+// Then: an unarmed one writes the started mark back byte for byte, never a pending one; an armed
+//       one leaves the redone mark
+#[test]
+fn a_dropped_guard_of_a_redo_goes_back_to_the_started_mark_only_before_it_is_armed() {
+    let (_temp, run) = dir();
+    let started = staged_record();
+    let redone = started
+        .redo_staged("boundary-2", started.key.clone())
+        .unwrap();
+    run.write_intent(&started).unwrap();
+    let bytes = std::fs::read(run.0.join("intent.json")).unwrap();
+
+    run.write_intent(&redone).unwrap();
+    drop(IntentGuard::new(run.clone(), redone.clone(), true).reverting_to(started.clone()));
+    assert_eq!(std::fs::read(run.0.join("intent.json")).unwrap(), bytes);
+
+    run.write_intent(&redone).unwrap();
+    let mut armed = IntentGuard::new(run.clone(), redone.clone(), true).reverting_to(started);
+    armed.arm();
+    drop(armed);
+    assert_eq!(run.read_intent_raw().unwrap(), Some(redone));
 }
 
 // Given: another run's pending mark, a staged mark, a record of an ordinary boundary and none

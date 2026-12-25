@@ -539,6 +539,17 @@ impl AgentRuntime {
                 Ok(Some(_))
             ) {
                 stopped_refusal = Some(refusal);
+            } else if crate::sdk_finished::phase_of(&record.terminal_phase).is_some()
+                && matches!(
+                    providers::provider::claude_agent_sdk::staged_of(&run_id.to_string()),
+                    Ok(Some(staged)) if !staged.redone
+                )
+            {
+                // A message is not accepted over a started continuation of a finished run;
+                // what is left to the user is its redo.
+                return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                    crate::sdk_finished::STAGED_REFUSED.into(),
+                )));
             } else {
                 return Err(refusal);
             }
@@ -759,9 +770,12 @@ impl AgentRuntime {
             };
             let entry = match &continuation {
                 ChatContinuation::Followup(..) => super::child_renewal::FinishedEntry::Input,
-                ChatContinuation::Resume => {
-                    super::child_renewal::FinishedEntry::Resume(confirmed_refusal)
-                }
+                ChatContinuation::Resume => super::child_renewal::FinishedEntry::Resume {
+                    refusal: confirmed_refusal,
+                    confirms: after_stop
+                        .as_ref()
+                        .is_some_and(ResumeFence::confirms_explicitly),
+                },
                 _ => super::child_renewal::FinishedEntry::Delivery,
             };
             finished_basis =

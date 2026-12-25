@@ -91,6 +91,8 @@ pub(crate) fn classify(run: &str, record: &Record, committed: impl Fn(&str) -> b
             None if committed(&held.checkpoint) => Class::Clear,
             None => Class::Recover(held.clone()),
         },
+        // The mark of a finished run's continuation is readable and says what can be done.
+        Err(UnsentError::FinishedUnsettled { reason, .. }) => Class::Stop(reason.clone()),
         Err(error) => Class::Stop(format!(
             "{run} cannot go on: the record of its stopped Claude Agent SDK summary boundary cannot be read ({error}); nothing was sent and the records are left as they are."
         )),

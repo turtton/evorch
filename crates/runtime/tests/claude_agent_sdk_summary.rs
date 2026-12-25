@@ -11,6 +11,8 @@ mod claude_agent_sdk_support;
 mod false_checkpoint;
 #[path = "claude_agent_sdk_summary/finished_continuation.rs"]
 mod finished_continuation;
+#[path = "claude_agent_sdk_summary/finished_redo.rs"]
+mod finished_redo;
 #[cfg(feature = "recovery-test-support")]
 #[path = "claude_agent_sdk_summary/stopped_boundary.rs"]
 mod stopped_boundary;

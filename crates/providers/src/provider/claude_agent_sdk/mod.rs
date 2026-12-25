@@ -63,7 +63,8 @@ pub use efforts::{EffortReport, EffortRow, RowEffort, Unusable, Verdict};
 #[cfg(feature = "live-test-endpoints")]
 pub use finished::write_finished_mark_for_tests;
 pub use finished::{
-    AcceptedInput, LastRequest, PendingView, accept_input, last_request_evidence, pending_of,
+    AcceptedInput, LastRequest, PendingView, StagedView, accept_input, last_request_evidence,
+    pending_of, staged_of, verify_staged_redo,
 };
 pub use hub::{
     AdoptError, CatalogEvidenceInput, CloseError, ClosedBoundary, EvidenceAttached, LaunchFailure,
@@ -79,8 +80,8 @@ pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
 #[cfg(feature = "live-test-endpoints")]
 pub use hub::{
-    end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests,
-    suspend_all_confirmed_for_tests,
+    end_pending_for_tests, hold_run_end_for_tests, observe_stages_with_proc_source_for_tests,
+    retire_with_proc_source_for_tests, suspend_all_confirmed_for_tests,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, REPORTED_NOT_CARRIED,

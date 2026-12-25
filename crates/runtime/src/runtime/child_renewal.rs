@@ -94,13 +94,17 @@ impl<'a> SdkRoute<'a> {
     }
 }
 
-/// How a restore of a finished root run was asked for: a message of its user, an explicit
-/// Continue (with the number of the stop refusal it confirms, if it confirms one), or any other
-/// delivery (a lane's wake, a retained wait).
+/// How a restore of a finished root run was asked for: a message of its user, a resume, or any
+/// other delivery (a lane's wake, a retained wait).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FinishedEntry {
     Input,
-    Resume(Option<u64>),
+    Resume {
+        /// The number of the stop refusal it confirms, if it confirms one.
+        refusal: Option<u64>,
+        /// It is the user's explicit Continue with an empty composer.
+        confirms: bool,
+    },
     Delivery,
 }
 
@@ -374,11 +378,28 @@ impl AgentRuntime {
         let continued = matches!(&refusal, SdkRefusal::SessionGone(reason) if *reason == BLOCKED);
         match (continued, entry) {
             (true, FinishedEntry::Input) => Ok(Some(Basis::Input)),
-            (true, FinishedEntry::Resume(Some(refusal))) => {
-                deferred.map_or(Ok(Some(Basis::Confirmed(refusal))), Err)
+            (true, FinishedEntry::Resume { refusal, confirms }) => {
+                if let Some(deferred) = deferred {
+                    return Err(deferred);
+                }
+                // A continuation that was started and never taken over is redone once, by the
+                // user's Continue alone.
+                if let Ok(Some(staged)) =
+                    providers::provider::claude_agent_sdk::staged_of(&record.run_id)
+                {
+                    return if staged.redone {
+                        Err(failed(staged.refusal))
+                    } else if confirms {
+                        Ok(Some(Basis::Redo))
+                    } else {
+                        Err(failed(crate::sdk_finished::STAGED_REFUSED.into()))
+                    };
+                }
+                match refusal {
+                    Some(refusal) => Ok(Some(Basis::Confirmed(refusal))),
+                    None => Err(failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into())),
+                }
             }
-            (true, FinishedEntry::Resume(None)) => Err(deferred
-                .unwrap_or_else(|| failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into()))),
             _ => {
                 if let Some(deferred) = deferred {
                     return Err(deferred);

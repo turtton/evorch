@@ -425,6 +425,7 @@ pub(crate) async fn compact_finished(
         providers::sdk_boundary::FinishedFact {
             phase: plan.phase,
             last_request_unknown: plan.unknown,
+            redo: plan.redo.map(|redo| redo.evidence),
         },
     )];
     compact_restart_with(state, restart, Some(plan)).await
@@ -602,6 +603,14 @@ async fn compact_now_inner(
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     let mut candidate = state.context.clone();
+    // A redo over a committed checkpoint of the started boundary summarizes as if it were not
+    // there; it is put back before the new one.
+    let aborted = state
+        .compaction
+        .finished
+        .and_then(|plan| plan.redo)
+        .and_then(|redo| redo.aborted)
+        .and_then(|index| candidate.set_aside_checkpoint(index));
     // The completion of a stopped boundary is built from the history it stopped on: input saved
     // after it is set aside here and put back once the checkpoint and projection are made.
     let tail_at = state
@@ -671,6 +680,9 @@ async fn compact_now_inner(
             return Err(error);
         }
     };
+    if let Some(checkpoint) = aborted {
+        candidate.reinstate_before_latest(checkpoint);
+    }
     if let Some(start) = tail_at {
         let refusal = match held_tail {
             Some(tail) if candidate.messages.len() == start => {

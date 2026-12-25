@@ -8,12 +8,12 @@ use claude_agent_sdk_support::no_boundary::stored;
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError, StopScope};
 
-fn continue_with(rig: &Rig, run: RunId, text: &str) -> Result<RunId, RuntimeError> {
+pub(super) fn continue_with(rig: &Rig, run: RunId, text: &str) -> Result<RunId, RuntimeError> {
     rig.runtime.continue_goal(run, text.into(), run_config())
 }
 
 /// The root chat run, answered once with a tool call, then stopped and fully released.
-async fn stopped_chat() -> (Rig, event_bus::EventReceiver, RunId) {
+pub(super) async fn stopped_chat() -> (Rig, event_bus::EventReceiver, RunId) {
     let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let run = rig.chat("sdk-finished", GOAL);
@@ -63,14 +63,14 @@ struct WireCall {
 
 /// What a continuation starts from: the requests the model has had, the checkpoints saved and
 /// the calls the fixture's history holds. Taken before the message is sent.
-struct Start {
-    before: usize,
-    checkpoints: usize,
+pub(super) struct Start {
+    pub(super) before: usize,
+    pub(super) checkpoints: usize,
     calls: Vec<WireCall>,
 }
 
 impl Start {
-    fn of(rig: &Rig, run: RunId) -> Self {
+    pub(super) fn of(rig: &Rig, run: RunId) -> Self {
         let requests = rig.mock.requests();
         let raw = stored_messages(rig, run);
         let mut calls: Vec<WireCall> = Vec::new();
@@ -192,7 +192,7 @@ fn host_tools_in(runtime: &runtime::AgentRuntime, run: RunId) -> Vec<providers::
 /// kind with the finding `unknown` says (and none otherwise), no mark left of the
 /// continuation, and the next normal turn keeping what the host owns and reusing B's input.
 /// Returns B's host texts.
-async fn assert_continued(
+pub(super) async fn assert_continued(
     rig: &Rig,
     runtime: &runtime::AgentRuntime,
     events: &mut event_bus::EventReceiver,
@@ -381,7 +381,7 @@ fn lose_the_old_sessions_records(rig: &Rig, run: RunId, whole_dir: bool) {
 }
 
 /// The reason the run ends in Error with, once it does.
-async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
+pub(super) async fn error_reason(events: &mut event_bus::EventReceiver, run: RunId) -> String {
     use event_bus::{EventKind, LifecycleEvent};
     loop {
         let event = events.recv().await.expect("the bus stays open");
@@ -407,7 +407,7 @@ fn press_continue(rig: &Rig, run: RunId) -> Option<u64> {
     press_continue_on(&rig.runtime, run)
 }
 
-fn press_continue_on(runtime: &runtime::AgentRuntime, run: RunId) -> Option<u64> {
+pub(super) fn press_continue_on(runtime: &runtime::AgentRuntime, run: RunId) -> Option<u64> {
     let observation = runtime.observe_chat_resume(run).confirming_stop();
     let observed = observation.observed_refusal();
     runtime
@@ -432,7 +432,7 @@ fn assert_refused_with_continue_guidance(reason: &str) {
     );
 }
 
-fn occurrences(texts: &[String], needle: &str) -> usize {
+pub(super) fn occurrences(texts: &[String], needle: &str) -> usize {
     texts.iter().map(|text| text.matches(needle).count()).sum()
 }
 
@@ -525,50 +525,9 @@ fn marked_input() -> sdk::AcceptedInput {
     }
 }
 
-fn intent_bytes(rig: &Rig) -> Vec<u8> {
+pub(super) fn intent_bytes(rig: &Rig) -> Vec<u8> {
     let [dir] = rig.run_dirs().try_into().expect("one run dir");
     std::fs::read(dir.join("intent.json")).expect("the mark is on disk")
-}
-
-// Given: a stopped SDK root whose continuation was started (a staged mark) but whose new session
-//        never took the run over, so that nothing says whether the host committed the boundary
-// When: its user sends a message, presses Continue, or resumes it
-// Then: each is refused with a reason, nothing is sent and the mark is the bytes it was; the run
-//       is neither started afresh nor summarized again
-#[tokio::test(flavor = "multi_thread")]
-async fn a_staged_mark_refuses_every_entry_and_stays_as_it_was() {
-    let (rig, _, run) = stopped_chat().await;
-    let [dir] = rig.run_dirs().try_into().expect("one run dir");
-    std::fs::create_dir_all(&dir).unwrap();
-    sdk::write_finished_mark_for_tests(
-        &run.to_string(),
-        Some(("boundary-planted", "ckpt-planted")),
-        marked_input(),
-    )
-    .unwrap();
-    let marked = intent_bytes(&rig);
-    let before = rig.mock.requests().len();
-
-    let refused = continue_with(&rig, run, "carry on");
-    let Err(runtime::RuntimeError::RunRestoreFailed {
-        reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
-        ..
-    }) = refused
-    else {
-        panic!("a message must be refused over a staged mark: {refused:?}");
-    };
-    assert!(reason.contains("was started"), "{reason}");
-    assert!(reason.contains("nothing was sent"), "{reason}");
-    let pressed = rig.runtime.resume_chat_observed(
-        run,
-        run_config(),
-        rig.runtime.observe_chat_resume(run).confirming_stop(),
-    );
-    assert!(pressed.is_err(), "Continue is refused too: {pressed:?}");
-    let resumed = rig.runtime.resume_chat(run, run_config());
-    assert!(resumed.is_err(), "a plain resume is refused: {resumed:?}");
-    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
-    assert_eq!(intent_bytes(&rig), marked, "the mark is untouched");
 }
 
 // Given: a stopped SDK root that accepted a message (a pending mark) and whose core stopped

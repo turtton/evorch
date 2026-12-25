@@ -514,6 +514,8 @@ impl ClaudeAgentSdkClient {
             held: facts.held,
             provenance: facts.provenance,
         };
+        let observed = hub::stage_source_override(&step.run_id);
+        let proc = observed.as_deref().unwrap_or(proc);
         let candidate = stage(&step, launchable, reservation, taken, Some(summary), proc).await?;
         Ok(match recovery {
             Some(recovery) => candidate.with_recovery(recovery),
@@ -3351,8 +3353,14 @@ async fn stage(
                     )
                 })?;
                 let before = before.unwrap_or_default();
-                let pending = intent::owned_pending(run_dir, &step.run_id)
-                    .map_err(|refusal| intent_error(step, &refusal))?;
+                // The one redo of a started continuation goes on over the staged mark the host
+                // verified its history against; every other stage over the pending one.
+                let redo = summary.finished.and_then(|finished| finished.redo);
+                let held_mark = match redo {
+                    Some(evidence) => intent::owned_staged(run_dir, &step.run_id, evidence),
+                    None => intent::owned_pending(run_dir, &step.run_id),
+                }
+                .map_err(|refusal| intent_error(step, &refusal))?;
                 let (_, verified) = verify_record(
                     step,
                     before,
@@ -3367,24 +3375,34 @@ async fn stage(
                 if let stop::hold::Verdict::Refuse(refused) =
                     stop::hold::decide(run_dir, &step.run_id, judged, &[], verified)
                 {
-                    // The refusal's number is what a Continue that confirms it names.
-                    let number = stop::hold::current_refusal(&step.run_id);
-                    let refused_mark = pending.with_refusal(number);
-                    if let Err(refusal) = run_dir.write_intent(&refused_mark) {
-                        tracing::warn!(run = %step.run_id, %refusal, "the refusal number of a finished run's pending mark could not be saved");
+                    // The refusal's number is what a Continue that confirms it names. A redo
+                    // leaves its mark as it is: the Continue is itself what asks for it.
+                    if redo.is_none() {
+                        let number = stop::hold::current_refusal(&step.run_id);
+                        let refused_mark = held_mark.with_refusal(number);
+                        if let Err(refusal) = run_dir.write_intent(&refused_mark) {
+                            tracing::warn!(run = %step.run_id, %refusal, "the refusal number of a finished run's pending mark could not be saved");
+                        }
                     }
                     return Err(stop_error(step, &refused));
                 }
                 let staged = key
                     .clone()
-                    .and_then(|key| pending.finished_staged(summary.boundary_id, key))
+                    .and_then(|key| match redo {
+                        Some(_) => held_mark.redo_staged(summary.boundary_id, key),
+                        None => held_mark.finished_staged(summary.boundary_id, key),
+                    })
                     .ok_or_else(|| {
                         unavailable("the boundary of a finished run names no projection")
                     })?;
                 run_dir
                     .write_intent(&staged)
                     .map_err(|refusal| intent_error(step, &refusal))?;
-                held = Some(intent::IntentGuard::new(run_dir.clone(), staged, true));
+                let guard = intent::IntentGuard::new(run_dir.clone(), staged, true);
+                held = Some(match redo {
+                    Some(_) => guard.reverting_to(held_mark),
+                    None => guard,
+                });
             }
             if let (Some(summary), Some(run_dir)) = (&summary, &run_dir)
                 && summary.finished.is_none()
