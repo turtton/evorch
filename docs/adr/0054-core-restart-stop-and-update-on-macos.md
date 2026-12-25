@@ -103,7 +103,7 @@ a real macOS test (see [Tests](#tests)).
 |---|---|---|---|
 | Exec in place, same pid (G1, G2) | `execve` | `execve`, or `posix_spawn` with `POSIX_SPAWN_SETEXEC` | *Measured*: same pid, same process start time (`proc_pidinfo(PROC_PIDTBSDINFO)`), the other threads end (3 threads before, 1 after) |
 | Exact inherited descriptor set (G3) | `/proc/self/fd` enumeration plus `close_range(CLOSE_RANGE_CLOEXEC)`, fallback per descriptor; concurrent descriptor creation must use atomic `O_CLOEXEC` | `POSIX_SPAWN_SETEXEC \| POSIX_SPAWN_CLOEXEC_DEFAULT` with `posix_spawn_file_actions_addinherit_np` for the allowlist | *Measured*: a stray descriptor without `FD_CLOEXEC` and a `pipe()` made without atomic `CLOEXEC` were not inherited; only 1, 2, the lock and the ticket were. Stronger than the Linux fallback: macOS has no `pipe2`, `accept4` or `SOCK_CLOEXEC`, so a race-free marking pass is not possible there, but this attribute closes everything else in the kernel. An allowlisted descriptor must have `FD_CLOEXEC` cleared first (*measured*: `EBADF` otherwise); the failure path restores it, as `restore_failed_exec` does today |
-| Ticket (G3) | `memfd_create` with `F_SEAL_SEAL \| SHRINK \| GROW \| WRITE`, 8192 B limit | A pipe: the predecessor writes the whole ticket (non-blocking; a short write refuses), closes the write end, and passes only the read end; the successor requires a FIFO and reads to end of file | *Measured*: ticket read once, then EOF. No other process holds the write end (CLOEXEC_DEFAULT), so the content cannot change after exec; the pid, device and inode, configuration and build bindings stay as they are. The default pipe buffer (16 KiB) holds the 8 KiB limit without a reader |
+| Ticket (G3) | `memfd_create` with `F_SEAL_SEAL \| SHRINK \| GROW \| WRITE`, 8192 B limit | A pipe: the predecessor writes the whole ticket (non-blocking; a short write refuses), closes the write end, and passes only the read end; the successor requires a FIFO, puts it in non-blocking mode and reads it at once: `EAGAIN` before end of file, no end of file within 8192 B, or more than 8192 B refuses the handoff, so a descriptor whose writer is still open elsewhere cannot hold the successor (and the lifetime lock) before the physical-adopt deadline starts | *Measured*: ticket read once, then EOF. No other process holds the write end (CLOEXEC_DEFAULT), so the content cannot change after exec; the pid, device and inode, configuration and build bindings stay as they are. The default pipe buffer (16 KiB) holds the 8 KiB limit without a reader |
 | Lifetime lock survives exec (G1) | `flock` on the open file description | The same: `flock` locks belong to the description | *Measured*: after exec, a second description of the same file gets `EWOULDBLOCK` |
 | The inherited descriptor holds the lock (G1, G3) | `/proc/self/fdinfo/<fd>` shows `FLOCK WRITE` (`lib.rs:365`, `handoff.rs:359`) | `flock(LOCK_EX \| LOCK_NB)` again through the inherited description, as the macOS cold path already does (`LaunchGuard::adopt`) | *Measured*: the same description succeeds, another description fails. If the lock had been free, this takes it, so either way the successor holds the exclusive lock when the check passes, which is what G1 needs |
 | An inherited descriptor exists (cold launch) | `/proc/self/fd/<fd>` (`lib.rs:352`) | `fcntl(F_GETFD)`; already implemented | |
@@ -113,7 +113,7 @@ a real macOS test (see [Tests](#tests)).
 | Watchdog observes a signal without taking it (G6) | `signalfd` readable without read | A `kqueue` with `EVFILT_SIGNAL` for `SIGINT` and `SIGTERM`, registered at process entry while the process is still single-threaded, followed at once by `sigpending` (complete while single-threaded) so that a signal pending before registration is recorded too. After that the kqueue reports every delivery attempt, whichever thread the signal is pending on, and never consumes it | *Measured*: the kqueue fires for a blocked signal sent while another thread waits; it does **not** fire for a signal already pending when the filter is registered, hence the `sigpending` check at registration. A successor registers again at its own single-threaded entry, where the signals pending across the exec are visible to `sigpending` |
 | Bounded watchdog (G6) | raw `poll` on a socket and `signalfd`, Linux libc ABI constants | The same `poll` on a pipe with a timeout; the constants come from `libc` for the target, not the Linux table in `shutdown_watchdog/sys.rs` | |
 | Physical-adopt deadline | `timer_create` with `SIGEV_THREAD_ID` to the entry thread, `sigtimedwait` | `setitimer(ITIMER_REAL)` (process-directed `SIGALRM`, the process is single-threaded in this interval); the watchdog thread that takes over is created with `SIGALRM` blocked so delivery stays on the entry thread | macOS has no POSIX timers or `sigtimedwait` |
-| Build identity (G3, G7) | SHA-256 of `/proc/self/exe` (an ELF), `CurrentElf::record` compares its device and inode | At entry, open `proc_pidpath` (or `_NSGetExecutablePath`), require its device and inode to equal the vnode of the main image's mapping (`proc_pidinfo(PROC_PIDREGIONPATHINFO)` at the Mach header), keep that descriptor for the process lifetime and hash through it. Accept a thin arm64 Mach-O only (`MH_MAGIC_64`, `CPU_TYPE_ARM64`) | A path replaced after start is detected, as on Linux. `HandoffDescription.platform` becomes `darwin-aarch64` |
+| Build identity (G3, G7) | SHA-256 of `/proc/self/exe` (an ELF), `CurrentElf::record` compares its device and inode | At entry, open `proc_pidpath` (or `_NSGetExecutablePath`), require its device and inode to equal the vnode of the main image's mapping (`proc_pidinfo(PROC_PIDREGIONPATHINFO)` at the Mach header), keep that descriptor for the process lifetime and hash through it. The running image's identity is the SHA-256 of whatever Mach-O file is mapped (thin or universal), so an ordinary cold start (`cold_boot_proof`) works for any binary that runs; only a restart or Update **target** must be a thin arm64 Mach-O (`MH_MAGIC_64`, `CPU_TYPE_ARM64`) | A path replaced after start is detected, as on Linux. `HandoffDescription.platform` becomes `darwin-aarch64` |
 | Candidate probe (G7) | Fork-only subreaper, `PR_SET_CHILD_SUBREAPER`, `PR_SET_PDEATHSIG`, `waitid` | The supervisor puts the candidate in a new process group, watches the core with `kqueue` `EVFILT_PROC NOTE_EXIT` (re-checking `getppid` after registering), kills the group on deadline, control end of file or core death, and waits until the group is empty with `proc_listpids(PROC_PGRP_ONLY)` and `kqueue`, as ADR 0053 D4 does | A descendant that leaves the group is not tracked (gap 1). The probed binary is the evorch core in describe mode, which starts nothing |
 | Owned children stopped before exec or stop (G4) | Process guard, `pidfd`, bwrap `--die-with-parent` | Group kill, then **group-empty confirmation** (`proc_listpids(PROC_PGRP_ONLY)` and `kqueue`, before the leader is reaped) for every owned child, as ADR 0053 D4 does for the SDK child (`process.rs::kill_and_confirm_group`) | Today the ordinary macOS path (`sandbox/src/process.rs` `GroupChild::wait`, `ledger/children.rs` `reap_in_background`) confirms only the launcher's reap, and `planned_exit.rs` relies on those ledger receipts, so a descendant still in the group could remain. D2 closes this before clean stop or restart ship. Escaped descendants stay gap 1 |
 | Same-user peer (management, Update) | `SO_PEERCRED` | `getpeereid`/`LOCAL_PEERCRED` through `UnixStream::peer_cred`; already works on macOS | |
@@ -156,7 +156,7 @@ with the Linux code moved, not rewritten. Specifically on macOS:
 2. The ticket is a pipe (D1 table). Its format and its bindings do not change;
    `HANDOFF_FORMAT_VERSION` stays as it is, because a darwin ticket is never read by a Linux core.
 3. The successor's entry checks are the same list: one thread, exactly the two inherited
-   descriptors above the standard streams, the ticket a FIFO within
+   descriptors above the standard streams, the ticket a FIFO read without blocking within
    8192 B, the lifetime file regular and opened read-write, the lock held, the signal mask blocking
    `SIGINT` and `SIGTERM`, the configuration identity and the running build identity equal to the
    record. Any failure terminates; it never falls back to a cold acquire.
@@ -314,7 +314,7 @@ duplicated on macOS. Real macOS tests cover only what is platform-specific:
   atomic `CLOEXEC` present before the exec; the lifetime lock is still held (a second description
   gets `EWOULDBLOCK`); a `SIGTERM` sent while blocked before the exec is taken exactly once by the
   successor's inbox; an 8192 B ticket is accepted and a longer one refused before exec; the successor
-  refuses an extra descriptor, a regular file as ticket, a different pid, device or inode, and
+  refuses an extra descriptor, a regular file as ticket, a FIFO whose writer stays open (refused at once, without waiting), a different pid, device or inode, and
   another build; a failed `SETEXEC` (missing target) restores the descriptor flags and the signal
   reader.
 - **Build identity**: the path of the running binary is replaced after start; `CurrentElf::record`
@@ -389,7 +389,7 @@ make it the critical path.
 
 **Decision:** a second macOS job, `macos-core-lifecycle`, runs in parallel with the Linux jobs and
 with `macos-seatbelt`. It has its own path filter (`crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/`,
-`crates/gui/src/core_client/`, `crates/core-client-e2e/`, `crates/evorch/src/cli/`, `crates/runtime/src/(quiesce|runtime/cold_restart|learning_jobs)` and their tests, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
+`crates/gui/src/core_client/`, `crates/core-client-e2e/`, `crates/evorch/src/cli/`, `crates/sandbox/` (the group confirmation of D2), `crates/runtime/src/(quiesce|runtime|learning_jobs)` (clean stop, cold restart, restart handoff and transaction, the tools-only boundary) and their tests, `crates/test-support/`, `scripts/product-artifact.sh`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and the workflow)
 and its own Rust cache key, builds no Nix bundle, and joins the aggregate `ci` check with the same
 skip rule as `macos-seatbelt`. Condition, as ADR 0053 owner decision 5: **the job stays at or under
 the current Linux critical path**, so the wall time of a CI run does not grow. The product scenarios
@@ -469,7 +469,7 @@ the step that enables its feature.
    (`an_update_hands_the_conversation_to_the_product_without_disturbing_what_was_sent` and
    `an_update_from_an_older_catalog_has_one_tools_only_wire_boundary`), which drive the resolver,
    the launch guard and the successor start of a real Update with independent wire-prefix
-   assertions; the user documentation of the macOS level
+   assertions; the built-in `#evorch-gui-cef` preset hidden on macOS (question 8); the user documentation of the macOS level
    and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
    accepted and implemented.
 
@@ -493,11 +493,18 @@ the step that enables its feature.
    graphs from a clean stop can be listed and disposed of? *Recommended: yes*; the alternative keeps
    needs-attention graphs without a management path on macOS until step 5.
 6. **Build format.** Accept only a thin arm64 Mach-O as a restart or Update target on macOS, refusing
-   universal binaries? *Recommended: yes*; the Nix outputs are thin, and one format keeps the
-   identity simple.
+   universal binaries as targets (a running universal binary still cold-starts and is identified by
+   its file hash)? *Recommended: yes*; the Nix outputs are thin, and one format keeps target
+   admission simple.
 7. **CI.** A second parallel macOS job under the ADR 0053 wall-time condition, required through the
    aggregate `ci` check for its paths, rather than more steps in `macos-seatbelt`? *Recommended: yes*,
    because `macos-seatbelt` has only about 2 to 9 minutes left before it becomes the critical path.
+8. **The Update preset on macOS.** The GUI's only built-in Update preset builds `#evorch-gui-cef`
+   (`update/preset.rs`), which `flake.nix` exports on x86_64-linux only (`isCefSystem`); on
+   aarch64-darwin the flake has no GUI package at all. Hide that preset on macOS in step 6 and let
+   the panel point to a configured resolver or fixed-path target, and leave a darwin GUI flake output
+   with its own preset to a separate packaging change? *Recommended: yes*; a darwin GUI package is
+   its own packaging decision, and Update works with a configured target meanwhile.
 
 ## Consequences
 
