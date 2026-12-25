@@ -1503,7 +1503,8 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          # Both sides of a rename count, as in scripts/nix-build-scope.sh.
+          changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
           if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -1527,11 +1528,16 @@ jobs:
         with:
           tool: cargo-nextest
       # Each suite in its own step, so a missing or empty one fails on its own.
-      - name: Exec-boundary primitives on macOS
+      - name: Exec boundary, build identity, signals and deadline on macOS
         if: steps.scope.outputs.run == 'true'
         run: >-
-          cargo nextest run --locked -p core-instance
-          -E 'binary(=darwin_primitives) | test(/^platform::darwin::/)'
+          cargo nextest run --locked -p core-instance --test darwin_primitives
+          --success-output immediate --no-tests fail
+      - name: Darwin platform unit cases of core-instance
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p core-instance --lib
+          -E 'test(/^platform::darwin::/)'
           --success-output immediate --no-tests fail
       - name: Learning-job origins on macOS
         if: steps.scope.outputs.run == 'true'
