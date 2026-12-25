@@ -100,6 +100,22 @@ mod tests {
         assert_eq!(origin.start_ticks, start_time(origin.pid).unwrap());
         assert!(origin.start_ticks.is_some());
         assert_eq!(origin.pid_ns.as_deref(), Some(DARWIN_PID_NAMESPACE));
+        // The boot is the kernel's session id; only a Seatbelt sandbox refuses the sysctl, and
+        // then the origin has none.
+        match boot_session() {
+            Ok(session) => {
+                assert_eq!(session.len(), 36, "{session}");
+                assert_eq!(origin.boot_id, Some(session));
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{error}"
+                );
+                assert_eq!(origin.boot_id, None);
+            }
+        }
     }
 
     #[test]
@@ -153,6 +169,15 @@ mod tests {
             probe.liveness(&theirs(pid, Some(started + 1))),
             OriginLiveness::Dead,
             "the pid was reused"
+        );
+        let other_boot = LearningOrigin {
+            boot_id: Some("older".into()),
+            ..theirs(pid, Some(started))
+        };
+        assert_eq!(
+            probe.liveness(&other_boot),
+            OriginLiveness::Dead,
+            "a live pid of another boot is not that origin"
         );
         drop(child.stdin.take());
         child.wait().unwrap();

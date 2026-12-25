@@ -268,25 +268,40 @@ mod tests {
 
     #[test]
     fn the_family_is_confirmed_empty_before_the_leader_is_reaped() {
+        use sandbox::group::{Kernel, Source};
+        // A background job of a non-interactive shell gets /dev/null as stdin unless it is
+        // redirected explicitly; each cat reads the test's pipe through descriptor 3, so neither
+        // can end before the test closes the writer, which it holds until after the cleanup.
         let mut command = Command::new("/bin/sh");
         command
             .args([
                 "-c",
-                "/bin/cat & a=$!; /bin/cat & b=$!; echo \"$a $b\"; wait",
+                "exec 3<&0; /bin/cat <&3 >/dev/null & a=$!; \
+                 /bin/cat <&3 >/dev/null & b=$!; echo \"$a $b\"; wait",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let mut family = Family::spawn(&mut command).unwrap();
+        let writer = family.leader().stdin.take().unwrap();
         let pgid = family.pgid();
+        let mut stdout = BufReader::new(family.leader().stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(family.leader().stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        stdout.read_line(&mut line).unwrap();
         let descendants: Vec<u32> = line
             .split_whitespace()
             .map(|pid| pid.parse().unwrap())
             .collect();
         assert_eq!(descendants.len(), 2, "{line}");
+
+        let members = Kernel.members(pgid).unwrap();
+        for pid in descendants.iter().copied().chain([pgid]) {
+            assert!(
+                members.contains(&pid),
+                "{pid} is not in group {pgid}: {members:?}"
+            );
+            let process = Kernel.process(pid).unwrap().expect("a member runs");
+            assert!(!process.zombie, "{pid} ended before the cleanup");
+        }
         let record = sandbox::group::record_now(pgid).unwrap();
 
         let status = family.kill_and_confirm().unwrap();
@@ -298,9 +313,14 @@ mod tests {
             sandbox::group::judge_now(record),
             sandbox::group::Recorded::Gone
         );
-        for pid in descendants {
-            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-            assert!(!alive, "descendant {pid} still runs");
+        // A killed descendant may still be listed as a zombie until launchd reaps it; nothing
+        // of the group runs.
+        for pid in Kernel.members(pgid).unwrap() {
+            if let Some(process) = Kernel.process(pid).unwrap() {
+                assert!(process.zombie, "member {pid} of group {pgid} still runs");
+            }
         }
+        drop(writer);
+        drop(stdout);
     }
 }

@@ -61,15 +61,29 @@ pub fn inbox_mask() -> libc::sigset_t {
     signal_set(&[libc::SIGINT, libc::SIGTERM, STOP_SIGNAL])
 }
 
-/// Blocks [`inbox_mask`] on the only thread, so every later thread inherits it.
+/// Blocks [`inbox_mask`] on the only thread, so every later thread inherits it, then resets the
+/// dispositions of those signals to the default action, as the Linux entry does. A launch from
+/// a non-interactive shell's background job inherits `SIG_IGN` for `SIGINT`; an ignored signal
+/// is discarded when it is sent, even while blocked, so it would never reach the reader (and the
+/// observer would count a delivery nothing can consume). Blocked first, so the default action
+/// can never run.
 ///
 /// # Errors
-/// The process already has more than one thread, or the mask could not be set.
+/// The process already has more than one thread, or the mask or a disposition could not be set.
 pub fn block_at_entry() -> io::Result<()> {
     single_threaded()?;
     let set = inbox_mask();
     // SAFETY: changes only the calling thread's mask.
-    cvt_code(unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut()) })
+    cvt_code(unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut()) })?;
+    // SAFETY: a zeroed sigaction with SIG_DFL and an empty mask is a valid default action.
+    let mut action: libc::sigaction = unsafe { mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in [libc::SIGINT, libc::SIGTERM, STOP_SIGNAL] {
+        // SAFETY: installs the default action for a signal this thread blocks.
+        cvt(unsafe { libc::sigaction(signal, &action, ptr::null_mut()) })?;
+    }
+    Ok(())
 }
 
 /// Whether `signal` is blocked on the calling thread.

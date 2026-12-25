@@ -46,7 +46,7 @@ impl Drop for Actions {
 /// `mask` as the signal mask and the signals of `defaults` reset to their default action.
 ///
 /// `POSIX_SPAWN_SETEXEC` refuses (`EBADF`) to inherit a descriptor that still has `FD_CLOEXEC`,
-/// so the flag is cleared on `inherit` just before the call and restored when the call fails.
+/// so the flag is cleared on the open standard streams and `inherit` just before the call and restored when the call fails.
 /// The caller holds its spawn fence: no other thread may fork while the flag is clear.
 ///
 /// Returns only on failure, with the process unchanged apart from the restored flags.
@@ -104,11 +104,11 @@ fn prepare_and_exec(
     cvt_code(unsafe { libc::posix_spawn_file_actions_init(&mut actions.0) })?;
 
     let mut saved = Vec::new();
-    // A closed standard stream cannot be inherited; it stays closed in the successor.
-    for fd in (0..3).filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0) {
-        cvt_code(unsafe { posix_spawn_file_actions_addinherit_np(&mut actions.0, fd) })?;
-    }
-    for &fd in inherit {
+    // A closed standard stream cannot be inherited; it stays closed in the successor. An open
+    // one is inherited like the allowlist, so its FD_CLOEXEC is cleared and restored too.
+    // SAFETY: F_GETFD only reads the flag.
+    let stdio = (0..3).filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0);
+    for fd in stdio.chain(inherit.iter().copied()) {
         // SAFETY: F_GETFD only reads the flag.
         let old = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if old < 0 {

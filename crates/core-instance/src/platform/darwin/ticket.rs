@@ -27,7 +27,7 @@ fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
 
 /// Writes `ticket` into a new pipe, closes the write end, and returns the read end with
 /// `FD_CLOEXEC` set (the exec passes it explicitly). The write never blocks: a ticket that does
-/// not fit at once is refused.
+/// not fit in one write is refused.
 ///
 /// # Errors
 /// The ticket is longer than [`TICKET_LIMIT`], or the pipe could not be made or filled.
@@ -46,24 +46,21 @@ pub fn write(ticket: &[u8]) -> io::Result<OwnedFd> {
         cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     }
     set_nonblocking(write.as_raw_fd())?;
-    let mut written = 0;
-    while written < ticket.len() {
-        // SAFETY: reads at most the remaining bytes of `ticket`.
-        let n = unsafe {
-            libc::write(
-                write.as_raw_fd(),
-                ticket[written..].as_ptr().cast(),
-                ticket.len() - written,
-            )
-        };
-        if n < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
+    // One write of the whole ticket: a short write refuses (ADR 0054, "Ticket"); only an
+    // interrupted call is retried.
+    let written = loop {
+        // SAFETY: reads at most `ticket.len()` bytes of `ticket`.
+        let n = unsafe { libc::write(write.as_raw_fd(), ticket.as_ptr().cast(), ticket.len()) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
-        written += n as usize;
+    };
+    if written != ticket.len() {
+        return Err(refused("the handoff ticket was written only in part"));
     }
     drop(write);
     Ok(read)

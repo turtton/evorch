@@ -67,6 +67,7 @@ fn run_role(role: &str) -> RoleResult {
         "observer-held" => observer_held(),
         "deadline" => deadline_expires(),
         "deadline-disarm" => deadline_disarm(),
+        "inherited-ignore" => inherited_ignore(),
         other => Err(format!("unknown role {other}")),
     }
 }
@@ -167,6 +168,13 @@ fn predecessor() -> RoleResult {
     let mask = signals::inbox_mask();
     let defaults = signals::inbox_mask();
 
+    // An open standard stream with FD_CLOEXEC is still inherited: SETEXEC needs the flag clear.
+    // SAFETY: sets the flag on this role's own standard input.
+    ensure(
+        unsafe { libc::fcntl(0, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+        "mark stdin close-on-exec",
+    )?;
+
     // A failed SETEXEC (missing target) restores the flags, and the signal reader starts again.
     let reader = io(signals::SignalReader::start(), "reader")?;
     io(reader.stop(), "stop reader")?;
@@ -183,7 +191,7 @@ fn predecessor() -> RoleResult {
         error.kind() == ErrorKind::NotFound,
         format!("missing target: {error}"),
     )?;
-    for fd in inherit {
+    for fd in [0].into_iter().chain(inherit) {
         ensure(
             fd_flags(fd) & libc::FD_CLOEXEC != 0,
             format!("FD_CLOEXEC of {fd} was not restored"),
@@ -267,16 +275,18 @@ fn successor() -> RoleResult {
     // SAFETY: the two descriptors were passed by the predecessor and are owned here.
     let lifetime = unsafe { File::from_raw_fd(lock_fd) };
     let ticket_fd = unsafe { OwnedFd::from_raw_fd(ticket_fd) };
-    io(
-        lock::hold_exclusive(&lifetime),
-        "the inherited description holds the lock",
-    )?;
+    // Another description is refused before the inherited one locks again, so the lock was
+    // held across the exec, not taken afresh by the relock.
     let lock_path = std::env::var_os("EVORCH_LOCK_PATH").ok_or("no lock path")?;
     let other = io(File::open(&lock_path), "open lock again")?;
     let refused = lock::hold_exclusive(&other).expect_err("a second description took the lock");
     ensure(
         refused.kind() == ErrorKind::WouldBlock,
         format!("second description: {refused}"),
+    )?;
+    io(
+        lock::hold_exclusive(&lifetime),
+        "the inherited description holds the lock",
     )?;
 
     let read = io(ticket::read(ticket_fd), "read ticket")?;
@@ -568,4 +578,61 @@ fn deadline_disarm() -> RoleResult {
 #[test]
 fn a_disarmed_deadline_leaves_no_timer() {
     assert_role(role_command("deadline-disarm"));
+}
+
+// ---------------------------------------------------------------- inherited dispositions
+
+fn disposition(signal: libc::c_int) -> libc::sighandler_t {
+    // SAFETY: only reads the current action.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
+    action.sa_sigaction
+}
+
+/// Started with `SIG_IGN` inherited for every inbox signal, as a background job of a
+/// non-interactive shell inherits it for `SIGINT`: the entry resets the dispositions, so a
+/// signal sent before the reader exists stays pending and is taken, and the stop signal works.
+fn inherited_ignore() -> RoleResult {
+    for signal in [libc::SIGINT, libc::SIGTERM, signals::STOP_SIGNAL] {
+        ensure(
+            disposition(signal) == libc::SIG_IGN,
+            format!("signal {signal} was not inherited ignored"),
+        )?;
+    }
+    io(signals::block_at_entry(), "block")?;
+    for signal in [libc::SIGINT, libc::SIGTERM, signals::STOP_SIGNAL] {
+        ensure(
+            disposition(signal) == libc::SIG_DFL,
+            format!("signal {signal} still has its inherited disposition"),
+        )?;
+    }
+    let mut observer = io(signals::SignalObserver::at_entry(), "observer")?;
+    send_self(libc::SIGINT)?;
+    ensure(pending_here(libc::SIGINT), "the SIGINT was discarded")?;
+    let mut reader = io(signals::SignalReader::start(), "reader")?;
+    ensure(
+        io(reader.recv(), "recv")? == Some(libc::SIGINT),
+        "the reader did not take the SIGINT",
+    )?;
+    let (_, consumed) = io(reader.stop(), "stop")?;
+    let left = io(observer.unconsumed(&consumed), "final check")?;
+    ensure(left.is_empty(), format!("unconsumed {left:?}"))
+}
+
+#[test]
+fn an_inherited_ignored_disposition_is_reset_at_entry() {
+    use std::os::unix::process::CommandExt;
+    let mut command = role_command("inherited-ignore");
+    // SAFETY: only async-signal-safe sigaction calls between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM, signals::STOP_SIGNAL] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    assert_role(command);
 }
