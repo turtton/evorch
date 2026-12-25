@@ -13,9 +13,9 @@
 //! closes, or either channel breaks, it stops its backend and returns the
 //! reason. The process that owns the helper decides what happens next.
 
+use crate::Channel;
 use std::collections::HashMap;
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -261,8 +261,8 @@ struct Shared {
     out: Mutex<Option<SyncSender<Outgoing>>>,
     exit: Mutex<Option<ExitReason>>,
     shutting_down: AtomicBool,
-    control_abort: UnixStream,
-    frames_abort: UnixStream,
+    control_abort: Channel,
+    frames_abort: Channel,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -530,8 +530,8 @@ struct Job {
 /// core as the `Hello` response. It and `Backend::shutdown` run on the
 /// calling thread, which matters for CEF.
 pub fn serve<B: Backend>(
-    control: UnixStream,
-    frames: UnixStream,
+    control: Channel,
+    frames: Channel,
     config: ServeConfig,
     init: impl FnOnce(BackendContext) -> Result<B, RemoteError>,
 ) -> ExitReason {
@@ -542,8 +542,8 @@ pub fn serve<B: Backend>(
 /// that the valve's effect is checked without waiting for it.
 #[doc(hidden)]
 pub fn serve_with_valve<B: Backend>(
-    control: UnixStream,
-    frames: UnixStream,
+    control: Channel,
+    frames: Channel,
     config: ServeConfig,
     valve: Arc<dyn SnapshotValve>,
     init: impl FnOnce(BackendContext) -> Result<B, RemoteError>,
@@ -588,8 +588,8 @@ pub fn serve_with_valve<B: Backend>(
 }
 
 fn run<B: Backend>(
-    control: &UnixStream,
-    frames_stream: UnixStream,
+    control: &Channel,
+    frames_stream: Channel,
     shared: &Arc<Shared>,
     config: ServeConfig,
     init: impl FnOnce(BackendContext) -> Result<B, RemoteError>,
@@ -680,7 +680,7 @@ fn run<B: Backend>(
     (Some(backend), reason)
 }
 
-fn read_request(control: &UnixStream, config: ServeConfig) -> Result<Job, CodecError> {
+fn read_request(control: &Channel, config: ServeConfig) -> Result<Job, CodecError> {
     let message = read_message(control, CONTROL_LIMITS, Vec::new(), config.io_timeout)?;
     if message.kind != Kind::Request {
         return Err(CodecError::Malformed(format!(
@@ -696,7 +696,7 @@ fn read_request(control: &UnixStream, config: ServeConfig) -> Result<Job, CodecE
 }
 
 fn read_loop(
-    control: &UnixStream,
+    control: &Channel,
     shared: &Arc<Shared>,
     config: ServeConfig,
     jobs: &SyncSender<Job>,
@@ -942,12 +942,7 @@ fn execute_now<B: Backend>(
     }
 }
 
-fn write_loop(
-    stream: UnixStream,
-    outgoing: Receiver<Outgoing>,
-    shared: &Shared,
-    config: ServeConfig,
-) {
+fn write_loop(stream: Channel, outgoing: Receiver<Outgoing>, shared: &Shared, config: ServeConfig) {
     let _ = stream.set_write_timeout(Some(config.io_timeout));
     for Outgoing { kind, meta, body } in outgoing.iter() {
         if let Err(error) = write_message(&stream, kind, &meta, &body, CONTROL_LIMITS) {
@@ -961,7 +956,7 @@ fn write_loop(
     }
 }
 
-fn frame_loop(stream: UnixStream, shared: &Shared, config: ServeConfig) {
+fn frame_loop(stream: Channel, shared: &Shared, config: ServeConfig) {
     let _ = stream.set_write_timeout(Some(config.io_timeout));
     let _ = stream.set_read_timeout(Some(config.ack_timeout));
     let mut ack_buffer = Vec::new();
@@ -1011,8 +1006,8 @@ fn frame_loop(stream: UnixStream, shared: &Shared, config: ServeConfig) {
 /// Starts [`serve`] on its own thread; for tests and embedders that do not
 /// need CEF's same-thread rule.
 pub fn serve_in_thread<B: Backend>(
-    control: UnixStream,
-    frames: UnixStream,
+    control: Channel,
+    frames: Channel,
     config: ServeConfig,
     init: impl FnOnce(BackendContext) -> Result<B, RemoteError> + Send + 'static,
 ) -> JoinHandle<ExitReason> {

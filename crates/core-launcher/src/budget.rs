@@ -19,10 +19,13 @@
 //! recovery reason; it is never retried silently nor reset automatically.
 use core_instance::LaunchGuard;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -215,11 +218,14 @@ impl Store {
         self.anomaly(format!("{what}: {e}"))
     }
     fn load(&self) -> Result<Ledger, BudgetError> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&self.path)
-        {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        #[cfg(windows)]
+        options
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(0);
+        let file = match options.read(true).open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ledger::empty()),
             Err(e) => return Err(self.io("cannot open", e)),
@@ -237,6 +243,11 @@ impl Store {
         ledger.validate().map_err(|r| self.anomaly(r))?;
         Ok(ledger)
     }
+    #[cfg(windows)]
+    fn check(&self, file: &File) -> Result<(), BudgetError> {
+        windows_security::validate_private_file(file).map_err(|e| self.io("unsafe file", e))
+    }
+    #[cfg(unix)]
     fn check(&self, file: &File) -> Result<(), BudgetError> {
         let m = file.metadata().map_err(|e| self.io("cannot stat", e))?;
         let p = fs::symlink_metadata(&self.path).map_err(|e| self.io("cannot stat", e))?;
@@ -261,16 +272,31 @@ impl Store {
             Err(e) => return Err(self.io("cannot clear temporary file", e)),
         }
         let write = || -> io::Result<()> {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            #[cfg(unix)]
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            options
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&tmp)?;
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            #[cfg(unix)]
+            let mut f = options.write(true).create_new(true).open(&tmp)?;
+            #[cfg(windows)]
+            let mut f = {
+                use windows_sys::Win32::Storage::FileSystem::*;
+                windows_security::create_file(
+                    &tmp,
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    0,
+                    CREATE_NEW,
+                )?
+            };
             f.write_all(&serde_json::to_vec(ledger).map_err(io::Error::other)?)?;
             f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &self.path)?;
-            File::open(&self.dir)?.sync_all()
+            #[cfg(unix)]
+            File::open(&self.dir)?.sync_all()?;
+            Ok(())
         };
         write().map_err(|e| {
             let _ = fs::remove_file(&tmp);

@@ -6,9 +6,9 @@
 //! admission and ledger, killing its process group) is not here: the client
 //! only reports, through [`CloseReason`], that the channels ended and why.
 
+use crate::Channel;
 use std::collections::{HashMap, VecDeque};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -207,9 +207,9 @@ struct State {
 
 struct Inner {
     generation: RendererGeneration,
-    writer: Mutex<UnixStream>,
-    control_abort: UnixStream,
-    frames_abort: UnixStream,
+    writer: Mutex<Channel>,
+    control_abort: Channel,
+    frames_abort: Channel,
     next_id: AtomicU64,
     /// Id of the `Shutdown` request, or zero before one was sent.
     shutdown_id: AtomicU64,
@@ -263,7 +263,7 @@ impl Inner {
         update(&mut lock(&self.state).stats);
     }
 
-    fn control_loop(&self, stream: &UnixStream) {
+    fn control_loop(&self, stream: &Channel) {
         loop {
             let message =
                 match read_message(stream, CONTROL_LIMITS, Vec::new(), self.config.io_timeout) {
@@ -325,7 +325,7 @@ impl Inner {
         Ok(())
     }
 
-    fn frame_loop(&self, stream: &UnixStream) {
+    fn frame_loop(&self, stream: &Channel) {
         loop {
             match self.read_frame(stream) {
                 Ok(()) => {}
@@ -344,7 +344,7 @@ impl Inner {
     /// Reads and handles one frame. The announced size is checked against the
     /// frame's own metadata, and room is reserved in the budget, **before** the
     /// body is buffered, so a hostile header cannot make the core allocate.
-    fn read_frame(&self, stream: &UnixStream) -> Result<(), CodecError> {
+    fn read_frame(&self, stream: &Channel) -> Result<(), CodecError> {
         let pool = &self.config.frame_pool;
         let mut admitted: Option<(FrameMeta, Option<crate::shared::Reserved>)> = None;
         let message = read_message_with(
@@ -427,7 +427,7 @@ struct ReaderCompletion {
 /// Running or dropping a job always publishes completion, including unwinding.
 pub struct ReaderJob {
     inner: Arc<Inner>,
-    stream: UnixStream,
+    stream: Channel,
     frames: bool,
     completion: Arc<ReaderCompletion>,
 }
@@ -458,8 +458,8 @@ impl RendererClient {
     /// The caller owns both jobs even if starting one fails. Dropping an
     /// unstarted job releases its completion; jobs never own the process.
     pub fn prepare(
-        control: UnixStream,
-        frames: UnixStream,
+        control: Channel,
+        frames: Channel,
         config: ClientConfig,
     ) -> Result<(Self, [ReaderJob; 2]), ClientError> {
         let io = |error: std::io::Error| ClientError::Local(error.to_string());
@@ -513,8 +513,8 @@ impl RendererClient {
 
     /// Standalone path: owns its threads and performs Hello as before.
     pub fn connect(
-        control: UnixStream,
-        frames: UnixStream,
+        control: Channel,
+        frames: Channel,
         config: ClientConfig,
     ) -> Result<(Self, HelperInfo), ClientError> {
         let (client, jobs) = Self::prepare(control, frames, config)?;
@@ -1079,8 +1079,8 @@ mod tests {
     /// channels open until the client closes them.
     fn client_with_a_silent_peer() -> (RendererClient, std::thread::JoinHandle<()>) {
         let generation = RendererGeneration(1);
-        let (control, peer_control) = UnixStream::pair().unwrap();
-        let (frames, peer_frames) = UnixStream::pair().unwrap();
+        let (control, peer_control) = Channel::pair().unwrap();
+        let (frames, peer_frames) = Channel::pair().unwrap();
         let peer = std::thread::spawn(move || {
             let hello = read_message(
                 &peer_control,
@@ -1143,7 +1143,7 @@ mod tests {
         // A frame header announcing a body that never fully arrives, then the
         // close an ordered stop or a crash brings: the same event as a clean
         // close between frames, only mistimed.
-        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let (reader, mut writer) = Channel::pair().unwrap();
         let meta = encode_meta(&FrameMeta {
             generation: client.inner.generation,
             tab: TabId(1),

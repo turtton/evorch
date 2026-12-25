@@ -264,6 +264,9 @@ impl LocalConnection {
         self.authority.clone()
     }
 }
+#[cfg(windows)]
+mod pipe;
+
 /// Verify the actual socket, never a UID supplied by a client. Product callers
 /// are restricted to evorch-core's Unix ingress by the boundary gate.
 #[cfg(unix)]
@@ -275,22 +278,38 @@ pub fn verify_unix_peer(stream: &tokio::net::UnixStream) -> std::io::Result<Loca
             "wrong socket peer owner",
         ));
     }
+    Ok(local_connection("unix-peer-uid", uid.to_string()))
+}
+
+/// The historical API name is also the sole local authority issuer on Windows.
+/// The server must have read the first frame before querying its writer's token.
+#[cfg(windows)]
+pub fn verify_unix_peer(
+    stream: &tokio::net::windows::named_pipe::NamedPipeServer,
+) -> std::io::Result<LocalConnection> {
+    Ok(local_connection(
+        "windows-pipe-sid",
+        pipe::verified_user(stream)?,
+    ))
+}
+
+fn local_connection(method: &str, subject: String) -> LocalConnection {
     let (lease, live) = watch::channel(true);
     let proof = Proof {
         source: Source::Local,
         principal: PrincipalRecord {
-            method: "unix-peer-uid".into(),
-            subject: uid.to_string(),
+            method: method.into(),
+            subject,
             binding: uuid::Uuid::new_v4().to_string(),
         },
         live,
         deadline: None,
         connection_epoch: next_connection_epoch(),
     };
-    Ok(LocalConnection {
+    LocalConnection {
         authority: TransportAuthority(Some(Arc::new(proof))),
         _lease: lease,
-    })
+    }
 }
 /// Contract-only issuers: never enable via a product feature.
 #[cfg(any(test, feature = "test-support"))]

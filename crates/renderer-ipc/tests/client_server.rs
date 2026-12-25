@@ -362,8 +362,8 @@ fn a_stop_during_large_frames_ends_as_an_acknowledged_shutdown_every_time() {
 
 #[test]
 fn external_owner_can_register_readers_before_hello_and_join_after_close() {
-    let (control, peer_control) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (frames, peer_frames) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (control, peer_control) = renderer_ipc::Channel::pair().unwrap();
+    let (frames, peer_frames) = renderer_ipc::Channel::pair().unwrap();
     let (_handles, init) = fake_init();
     let helper = serve_in_thread(peer_control, peer_frames, ServeConfig::default(), init);
     let (client, jobs) =
@@ -383,8 +383,8 @@ fn external_owner_can_register_readers_before_hello_and_join_after_close() {
 }
 #[test]
 fn dropping_an_unstarted_reader_does_not_lose_completion_on_partial_start_failure() {
-    let (control, _peer_control) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (frames, _peer_frames) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (control, _peer_control) = renderer_ipc::Channel::pair().unwrap();
+    let (frames, _peer_frames) = renderer_ipc::Channel::pair().unwrap();
     let (client, [control, frames]) =
         RendererClient::prepare(control, frames, ClientConfig::new(RendererGeneration(9))).unwrap();
     let thread = std::thread::spawn(move || control.run());

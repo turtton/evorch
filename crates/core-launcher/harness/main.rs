@@ -5,20 +5,38 @@ use core_launcher::{CoreBinary, LaunchStage, Launcher};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::Mutex,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use workbench_protocol::{handshake::*, ids::*, wire::InstanceEpoch};
 
-struct Control(Mutex<BufReader<UnixStream>>);
+#[cfg(windows)]
+use std::fs::File as Channel;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Channel;
+
+struct Control(Mutex<BufReader<Channel>>);
 impl Control {
     fn new(config: &ConfigIdentity) -> Self {
         let path = fs::read_to_string(config.config_dir().join("control")).unwrap();
-        Self(Mutex::new(BufReader::new(
-            UnixStream::connect(path).unwrap(),
-        )))
+        #[cfg(unix)]
+        let stream = Channel::connect(path).unwrap();
+        #[cfg(windows)]
+        let stream = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+            core_instance::validate_endpoint_path(path.as_ref()).unwrap();
+            let pipe = Channel::options()
+                .read(true)
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(path)
+                .unwrap();
+            windows_security::verify_owner(&pipe).unwrap();
+            pipe
+        };
+        Self(Mutex::new(BufReader::new(stream)))
     }
     fn point(&self, stage: &str, value: u32) {
         let mut io = self.0.lock().unwrap();
@@ -67,6 +85,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let config = ConfigIdentity::new(&config.unwrap())?;
+    #[cfg(unix)]
     if config.config_dir().join("ignore-sigterm").exists() {
         // Installed before the first control point, so a controller that has
         // seen the process report in knows SIGTERM can no longer end it.
@@ -76,6 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let control = Control::new(&config);
     if scan {
         // This is an actually exec'd process, not merely an fcntl assertion.
+        #[cfg(unix)]
         for entry in fs::read_dir("/proc/self/fd")? {
             let Ok(path) = fs::read_link(entry?.path()) else {
                 continue;
@@ -86,6 +106,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .is_some_and(|n| n == ".evorch-core.launch" || n == ".evorch-core.lock"),
                 "leaked {path:?}"
             );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+            // SAFETY: stdin is live. The inherited launch lock was replaced
+            // with NUL at adoption and must not reach this grandchild.
+            let kind = unsafe { GetFileType(std::io::stdin().as_raw_handle()) };
+            assert_eq!(kind, FILE_TYPE_CHAR);
         }
         control.point("scan-clean", 0);
         return Ok(());
@@ -138,13 +167,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .arg(config.config_dir());
     assert!(scan.status()?.success());
     control.point("before-ready", 0);
-    let listener = instance.bind()?;
-    listener.set_nonblocking(true)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let listener = tokio::net::UnixListener::from_std(listener)?;
+        #[cfg(unix)]
+        let listener = {
+            let listener = instance.bind()?;
+            listener.set_nonblocking(true)?;
+            tokio::net::UnixListener::from_std(listener)?
+        };
+        #[cfg(windows)]
+        let mut listener = instance.bind()?;
         let epoch = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
         let mut hello = ServerHello {
             protocol_version: ProtocolVersion::CURRENT,
@@ -175,7 +209,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control.point("ready", 0);
         drop(launch);
         loop {
+            #[cfg(unix)]
             let (mut socket, _) = listener.accept().await?;
+            #[cfg(windows)]
+            let mut socket = listener.accept().await?;
             if config.config_dir().join("disconnect-before-hello").exists() {
                 // The old owner stays alive after closing just this transport.
                 // The controller releases lifetime only after the new client

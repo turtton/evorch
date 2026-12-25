@@ -16,8 +16,8 @@ fn connect_to_raw_helper() -> (RendererClient, RawPeer) {
 }
 
 fn connect_to_raw_helper_with(config: ClientConfig) -> (RendererClient, RawPeer) {
-    let (control_core, control_helper) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (frames_core, frames_helper) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (control_core, control_helper) = renderer_ipc::Channel::pair().unwrap();
+    let (frames_core, frames_helper) = renderer_ipc::Channel::pair().unwrap();
     let connecting: JoinHandle<_> =
         std::thread::spawn(move || RendererClient::connect(control_core, frames_core, config));
     let (hello, _) = read_request_frame(&control_helper);

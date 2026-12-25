@@ -3,7 +3,19 @@
 #[cfg(target_os = "linux")]
 pub mod handoff;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{
+    PipeListener, bind_private_socket, connect_pipe, prepare_support_workspace, process_exists,
+    validate_endpoint_path, validate_socket,
+};
+#[cfg(windows)]
+use windows::{lock, probe_shared, read_record_file};
+
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, OFlags, flock};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 mod cold_boot_proof;
 mod handoff_proof;
@@ -11,8 +23,24 @@ pub mod log_file;
 pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
+/// Core and offline maintenance must elect the same writer for a given state root.
+pub fn ownership_root() -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")));
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    Ok(base
+        .ok_or_else(|| io::Error::other("cannot resolve ownership state directory"))?
+        .join("evorch")
+        .join("threads"))
+}
+
 /// Owner-free planned handoff. Older tickets are rejected before adoption. Defined on every
-/// platform: restart records carry it even where the handoff itself (Linux only) cannot run.
+/// platform because restart records carry it even where handoff cannot run.
 pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
@@ -37,19 +65,24 @@ pub mod test_support {
 }
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-            process::CommandExt,
-        },
-    },
     path::{Path, PathBuf},
-    process::{Child, Command},
 };
+
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, BorrowedFd, FromRawFd},
+    unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
+};
+#[cfg(any(unix, test))]
+use std::process::Command;
+#[cfg(unix)]
+use std::{fs::OpenOptions, process::Child};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstanceError {
@@ -61,6 +94,7 @@ pub enum InstanceError {
 fn unsafe_path() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "unsafe core IPC path")
 }
+#[cfg(unix)]
 fn check_meta(m: &fs::Metadata, directory: bool) -> io::Result<()> {
     if m.uid() != rustix::process::geteuid().as_raw()
         || m.file_type().is_symlink()
@@ -71,9 +105,11 @@ fn check_meta(m: &fs::Metadata, directory: bool) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn check(path: &Path, directory: bool) -> io::Result<()> {
     check_meta(&fs::symlink_metadata(path)?, directory)
 }
+#[cfg(unix)]
 fn regular(file: &File, path: &Path) -> io::Result<()> {
     let m = file.metadata()?;
     check_meta(&m, false)?;
@@ -83,6 +119,7 @@ fn regular(file: &File, path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn lock(path: &Path) -> Result<File, InstanceError> {
     let f = OpenOptions::new()
         .read(true)
@@ -106,25 +143,57 @@ fn lock(path: &Path) -> Result<File, InstanceError> {
 #[derive(Debug, Clone)]
 pub struct ConfigIdentity {
     config: PathBuf,
+    // Refuse directory rename or replacement while any guard can use this path.
+    #[cfg(windows)]
+    _directory: std::sync::Arc<File>,
     identity: String,
 }
 impl ConfigIdentity {
     pub fn new(config: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
         fs::create_dir_all(config)?;
-        let config = fs::canonicalize(config)?;
-        let m = fs::metadata(&config)?;
-        if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0 {
-            return Err(unsafe_path());
-        }
+        #[cfg(windows)]
+        windows::create_config(config)?;
+        Self::existing(config)
+    }
+
+    fn existing(config: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let (config, directory, identity) = windows::existing_config(config)?;
+        #[cfg(unix)]
+        let config = existing_config(config)?;
+        #[cfg(unix)]
         let identity = format!("{:x}", Sha256::digest(config.as_os_str().as_bytes()));
-        Ok(Self { config, identity })
+        Ok(Self {
+            config,
+            identity,
+            #[cfg(windows)]
+            _directory: std::sync::Arc::new(directory),
+        })
     }
     pub fn config_dir(&self) -> &Path {
         &self.config
     }
+
+    /// Check a successor's options against the original directory before
+    /// opening storage. Callers must then use this identity's path spelling.
+    pub fn revalidate_directory(&self, path: &Path) -> io::Result<()> {
+        let actual = Self::existing(path)?;
+        if actual.config != self.config || actual.identity != self.identity {
+            return Err(unsafe_path());
+        }
+        #[cfg(windows)]
+        if windows_security::identity(&actual._directory)?
+            != windows_security::identity(&self._directory)?
+        {
+            return Err(unsafe_path());
+        }
+        Ok(())
+    }
     pub fn identity(&self) -> &str {
         &self.identity
     }
+    #[cfg(unix)]
     pub fn socket(&self, parent: &Path) -> io::Result<PathBuf> {
         self.socket_in(&private_runtime_directory(parent)?)
             .ok_or_else(|| {
@@ -132,6 +201,7 @@ impl ConfigIdentity {
             })
     }
     /// The socket in `dir`, unless its path would not fit in `sun_path`.
+    #[cfg(unix)]
     fn socket_in(&self, dir: &Path) -> Option<PathBuf> {
         let socket = dir.join(format!("{}.sock", &self.identity[..32]));
         (socket.as_os_str().as_bytes().len() < 104).then_some(socket)
@@ -139,6 +209,7 @@ impl ConfigIdentity {
     /// The socket below `runtime`, or below `fallback` when there is no runtime directory
     /// or it is too deep to hold a socket name (as a runtime directory placed in macOS's
     /// per-user temporary directory is).
+    #[cfg(unix)]
     pub fn socket_with_runtime_dir(
         &self,
         runtime: Option<&Path>,
@@ -152,11 +223,13 @@ impl ConfigIdentity {
         }
         self.socket(fallback)
     }
+    #[cfg(unix)]
     pub fn default_socket(&self) -> io::Result<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.socket_with_runtime_dir(runtime.as_deref(), Path::new("/tmp"))
     }
     /// Reserved workspace identity. Only the empty leaf can be mounted.
+    #[cfg(unix)]
     pub fn support_workspace_path(&self) -> io::Result<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         let parent = runtime_parent(runtime.as_deref(), Path::new("/tmp"))?;
@@ -178,16 +251,11 @@ impl ConfigIdentity {
     /// ignored; unsafe filesystem objects are not followed.
     pub fn read_record(&self) -> io::Result<Option<EndpointRecord>> {
         let p = self.record_path();
-        let f = match OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
-            .open(&p)
-        {
+        let f = match read_record_file(&p) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        regular(&f, &p)?;
         let mut data = Vec::new();
         f.take(8193).read_to_end(&mut data)?;
         if data.len() > 8192 {
@@ -199,21 +267,40 @@ impl ConfigIdentity {
         if r.identity != self.identity || r.epoch == 0 {
             return Ok(None);
         }
-        let expected = format!("{}.sock", &self.identity[..32]);
-        let directory = format!("evorch-core-{}", rustix::process::geteuid().as_raw());
-        if !r.socket.is_absolute()
-            || r.socket.file_name() != Some(std::ffi::OsStr::new(&expected))
-            || r.socket.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(&directory))
-            || r.socket
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        #[cfg(windows)]
+        if r.socket != self.default_socket()? {
             return Err(unsafe_path());
+        }
+        #[cfg(unix)]
+        {
+            let expected = format!("{}.sock", &self.identity[..32]);
+            let directory = format!("evorch-core-{}", rustix::process::geteuid().as_raw());
+            if !r.socket.is_absolute()
+                || r.socket.file_name() != Some(std::ffi::OsStr::new(&expected))
+                || r.socket.parent().and_then(Path::file_name)
+                    != Some(std::ffi::OsStr::new(&directory))
+                || r.socket
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(unsafe_path());
+            }
         }
         Ok(Some(r))
     }
 }
+#[cfg(unix)]
+fn read_record_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
+        .open(path)?;
+    regular(&file, path)?;
+    Ok(file)
+}
+
 /// Refuse symlinked/untrusted socket directories even for a saved endpoint.
+#[cfg(unix)]
 pub fn validate_endpoint_path(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || path
@@ -229,6 +316,7 @@ pub fn validate_endpoint_path(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 pub fn validate_socket(path: &Path) -> io::Result<()> {
     validate_endpoint_path(path)?;
     check(path, false)?;
@@ -247,6 +335,7 @@ pub fn validate_socket(path: &Path) -> io::Result<()> {
 /// safe to change while other threads create files, so the socket's own mode is
 /// narrowed before bind instead, which bind then uses. Like a plain bind, this
 /// fails if `path` already exists.
+#[cfg(unix)]
 pub fn bind_private_socket(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     let listener = bind_owner_only(path)?;
     // A umask that also clears owner bits still narrows the mode: widen it back
@@ -277,7 +366,7 @@ fn bind_owner_only(path: &Path) -> io::Result<std::os::unix::net::UnixListener> 
 
 /// Elsewhere bind(2) ignores the socket's own mode (and fchmod on a socket
 /// fails), so the file is narrowed after bind, as before.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn bind_owner_only(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     std::os::unix::net::UnixListener::bind(path)
 }
@@ -317,6 +406,9 @@ impl LaunchGuard {
             Ok(f) => {
                 // An unrelated child can keep this OFD open between fork and exec.
                 // Unlike an ownership lock, this probe must release before we spawn.
+                #[cfg(windows)]
+                drop(f);
+                #[cfg(unix)]
                 flock(&f, FlockOperation::Unlock).map_err(io::Error::from)?;
                 Ok(true)
             }
@@ -326,6 +418,7 @@ impl LaunchGuard {
     }
     /// Only the forked child clears CLOEXEC. Concurrent tool/CEF/shell spawns
     /// in the parent cannot leak the lock.
+    #[cfg(unix)]
     pub fn spawn(&self, mut command: Command) -> io::Result<Child> {
         let fd = self.file.as_raw_fd();
         command.arg("--launch-fd").arg(fd.to_string());
@@ -343,6 +436,7 @@ impl LaunchGuard {
     /// # Safety
     /// fd must be an exclusively owned, valid inherited descriptor, not owned
     /// by any Rust object. Call at process entry before starting other threads.
+    #[cfg(unix)]
     pub unsafe fn adopt(config: &ConfigIdentity, fd: i32) -> io::Result<Self> {
         if fd < 3 {
             return Err(unsafe_path());
@@ -385,7 +479,7 @@ pub struct Instance {
     pub socket: PathBuf,
     config: ConfigIdentity,
     _lifetime: File,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {
@@ -395,9 +489,11 @@ impl Instance {
         let lifetime = lock(&config.lifetime_path())?;
         let socket = config.socket(ipc_parent)?;
         // A previous owner may have used another XDG_RUNTIME_DIR.
+        #[cfg(unix)]
         if let Some(record) = config.read_record()? {
             reap_socket(&record.socket)?;
         }
+        #[cfg(unix)]
         reap_socket(&socket)?;
         Ok(Self {
             identity: config.identity.clone(),
@@ -407,6 +503,7 @@ impl Instance {
             cold_proof: Some(std::sync::OnceLock::new()),
         })
     }
+    #[cfg(unix)]
     pub fn acquire_with_runtime_dir(
         launch: &LaunchGuard,
         runtime: Option<&Path>,
@@ -419,10 +516,12 @@ impl Instance {
             .ok_or_else(unsafe_path)?;
         Self::acquire(launch, parent)
     }
+    #[cfg(unix)]
     pub fn acquire_default(launch: &LaunchGuard) -> Result<Self, InstanceError> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         Self::acquire_with_runtime_dir(launch, runtime.as_deref(), Path::new("/tmp"))
     }
+    #[cfg(unix)]
     pub fn bind(&self) -> io::Result<std::os::unix::net::UnixListener> {
         bind_private_socket(&self.socket)
     }
@@ -432,7 +531,11 @@ impl Instance {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero epoch"));
         }
         validate_socket(&self.socket)?;
+        #[cfg(unix)]
         let mut tmp = tempfile::NamedTempFile::new_in(&self.config.config)?;
+        #[cfg(windows)]
+        let mut tmp = windows::temporary_record(&self.config.config)?;
+        #[cfg(unix)]
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         let r = EndpointRecord {
@@ -447,6 +550,7 @@ impl Instance {
         Ok(())
     }
 }
+#[cfg(unix)]
 fn reap_socket(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
@@ -459,6 +563,9 @@ fn reap_socket(path: &Path) -> io::Result<()> {
 }
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = fs::remove_file(self.config.record_path());
+        #[cfg(unix)]
         if validate_socket(&self.socket).is_ok() {
             let _ = fs::remove_file(&self.socket);
         }
@@ -474,12 +581,13 @@ impl Drop for Instance {
 /// are never unlinked or replaced.
 #[derive(Debug)]
 pub struct MaintenanceGuard {
-    config: PathBuf,
+    config: ConfigIdentity,
     _launch: Option<File>,
     _lifetime: Option<File>,
 }
 
 /// The config directory as it exists: never created, and as private as a core demands.
+#[cfg(unix)]
 fn existing_config(config: &Path) -> io::Result<PathBuf> {
     let config = fs::canonicalize(config)?;
     let m = fs::metadata(&config)?;
@@ -489,6 +597,7 @@ fn existing_config(config: &Path) -> io::Result<PathBuf> {
     Ok(config)
 }
 
+#[cfg(unix)]
 fn probe_shared(path: &Path) -> Result<Option<File>, InstanceError> {
     let f = match OpenOptions::new()
         .read(true)
@@ -519,13 +628,9 @@ impl MaintenanceGuard {
     /// [`InstanceError::AlreadyRunning`] while a core holds a lock; I/O errors for a
     /// missing or unsafe directory, a symlinked or foreign lock file.
     pub fn inspect(config: &Path) -> Result<Self, InstanceError> {
-        let config = existing_config(config)?;
-        let identity = ConfigIdentity {
-            identity: String::new(),
-            config: config.clone(),
-        };
-        let launch = probe_shared(&identity.launch_path())?;
-        let lifetime = probe_shared(&identity.lifetime_path())?;
+        let config = ConfigIdentity::existing(config)?;
+        let launch = probe_shared(&config.launch_path())?;
+        let lifetime = probe_shared(&config.lifetime_path())?;
         Ok(Self {
             config,
             _launch: launch,
@@ -539,13 +644,9 @@ impl MaintenanceGuard {
     /// # Errors
     /// As [`Self::inspect`].
     pub fn acquire(config: &Path) -> Result<Self, InstanceError> {
-        let config = existing_config(config)?;
-        let identity = ConfigIdentity {
-            identity: String::new(),
-            config: config.clone(),
-        };
-        let launch = lock(&identity.launch_path())?;
-        let lifetime = lock(&identity.lifetime_path())?;
+        let config = ConfigIdentity::existing(config)?;
+        let launch = lock(&config.launch_path())?;
+        let lifetime = lock(&config.lifetime_path())?;
         Ok(Self {
             config,
             _launch: Some(launch),
@@ -554,7 +655,7 @@ impl MaintenanceGuard {
     }
 
     pub fn config_dir(&self) -> &Path {
-        &self.config
+        self.config.config_dir()
     }
 }
 
@@ -617,6 +718,7 @@ mod tests {
     // Given: a runtime directory too deep to hold the socket name, and a short fallback
     // When: the socket is placed
     // Then: it goes below the fallback, and a runtime directory that fits is still used
+    #[cfg(unix)]
     #[test]
     fn a_runtime_directory_too_deep_for_a_socket_falls_back() {
         let config = tempfile::tempdir().unwrap();
@@ -643,12 +745,13 @@ mod tests {
 
     #[test]
     fn inspect_changes_nothing_and_a_missing_lock_means_no_core() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = MaintenanceGuard::inspect(dir.path()).unwrap();
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let temp = tempfile::tempdir().unwrap();
+        let private = ConfigIdentity::new(&temp.path().join("config")).unwrap();
+        let dir = private.config_dir();
+        let guard = MaintenanceGuard::inspect(dir).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         drop(guard);
-        assert!(MaintenanceGuard::inspect(&dir.path().join("absent")).is_err());
+        assert!(MaintenanceGuard::inspect(&dir.join("absent")).is_err());
     }
 
     #[test]
@@ -661,29 +764,31 @@ mod tests {
 
     fn check_maintenance_lock_reacquisition() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let config = ConfigIdentity::new(dir.path()).unwrap();
+        let config = ConfigIdentity::new(&dir.path().join("config")).unwrap();
         let launch = LaunchGuard::acquire(&config).unwrap();
         assert!(matches!(
-            MaintenanceGuard::inspect(dir.path()),
+            MaintenanceGuard::inspect(config.config_dir()),
             Err(InstanceError::AlreadyRunning)
         ));
         assert!(matches!(
-            MaintenanceGuard::acquire(dir.path()),
+            MaintenanceGuard::acquire(config.config_dir()),
             Err(InstanceError::AlreadyRunning)
         ));
         drop(launch);
-        let held = MaintenanceGuard::acquire(dir.path()).unwrap();
+        let held = MaintenanceGuard::acquire(config.config_dir()).unwrap();
         assert!(matches!(
             LaunchGuard::acquire(&config),
             Err(InstanceError::AlreadyRunning)
         ));
-        let lifetime_probe = MaintenanceGuard::inspect(dir.path());
+        let lifetime_probe = MaintenanceGuard::inspect(config.config_dir());
         assert!(matches!(lifetime_probe, Err(InstanceError::AlreadyRunning)));
         drop(held);
-        MaintenanceGuard::inspect(dir.path()).unwrap();
+        MaintenanceGuard::inspect(config.config_dir()).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn lifetime_probe_releases_the_lock_while_a_duplicate_is_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -700,6 +805,7 @@ mod tests {
         drop(inherited);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_lock_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -715,6 +821,7 @@ mod tests {
 
 /// Prepare only the config-scoped workspace leaf, never adopt an existing tree.
 /// This also recreates a removed leaf without changing its identity.
+#[cfg(unix)]
 pub fn prepare_support_workspace(path: &Path) -> io::Result<()> {
     let directory = path.parent().ok_or_else(unsafe_path)?;
     let private = directory.parent().ok_or_else(unsafe_path)?;
@@ -736,6 +843,7 @@ pub fn prepare_support_workspace(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn runtime_parent(runtime: Option<&Path>, fallback: &Path) -> io::Result<PathBuf> {
     match runtime {
         Some(path) => {
@@ -752,6 +860,7 @@ fn runtime_parent(runtime: Option<&Path>, fallback: &Path) -> io::Result<PathBuf
     }
 }
 
+#[cfg(unix)]
 fn private_runtime_directory(parent: &Path) -> io::Result<PathBuf> {
     if !parent.is_absolute() {
         return Err(io::Error::new(
@@ -772,7 +881,7 @@ fn private_runtime_directory(parent: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod support_workspace_tests {
     use super::*;
 

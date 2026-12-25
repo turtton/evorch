@@ -12,14 +12,17 @@ pub mod update_paths;
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 
 use core_instance::{ConfigIdentity, InstanceError, LaunchGuard, validate_socket};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
-use workbench_client::{ClientConfig, ClientError, TransportError, UnixTransport, WorkbenchClient};
+#[cfg(unix)]
+use workbench_client::UnixTransport;
+use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
 use workbench_protocol::{
     handshake::{CoreState, RecommendedAction, RejectReason},
     ids::CoreIdentity,
@@ -71,7 +74,9 @@ pub struct CoreBinary(PathBuf);
 impl CoreBinary {
     pub fn sibling() -> io::Result<Self> {
         let current = std::env::current_exe()?;
-        Self::explicit(&current.with_file_name("evorch-core"))
+        Self::explicit(
+            &current.with_file_name(format!("evorch-core{}", std::env::consts::EXE_SUFFIX)),
+        )
     }
     pub fn explicit(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() || fs::symlink_metadata(path)?.file_type().is_symlink() {
@@ -81,7 +86,16 @@ impl CoreBinary {
             ));
         }
         let path = fs::canonicalize(path)?;
-        let m = fs::metadata(&path)?;
+        Self::check_executable(&path)?;
+        Ok(Self(path))
+    }
+    #[cfg(windows)]
+    fn check_executable(path: &Path) -> io::Result<()> {
+        windows_security::validate_executable(path)
+    }
+    #[cfg(unix)]
+    fn check_executable(path: &Path) -> io::Result<()> {
+        let m = fs::metadata(path)?;
         let uid = rustix::process::geteuid().as_raw();
         if !m.is_file()
             || m.mode() & 0o111 == 0
@@ -105,7 +119,7 @@ impl CoreBinary {
                 ));
             }
         }
-        Ok(Self(path))
+        Ok(())
     }
 }
 
@@ -273,12 +287,29 @@ impl Launcher {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             }
+            #[cfg(unix)]
             let transport = match UnixTransport::connect(&socket).await {
                 Ok(t) => t,
                 Err(TransportError::Disconnected) => continue,
                 Err(e) => return Err(LaunchError::Readiness(e.to_string())),
             };
+            #[cfg(unix)]
             let peer_pid = transport.peer_pid();
+            #[cfg(windows)]
+            let (transport, peer_pid) = match core_instance::connect_pipe(&socket) {
+                Ok((pipe, pid)) => {
+                    let (read, write) = tokio::io::split(pipe);
+                    (
+                        workbench_client::StreamTransport::new(read, write),
+                        Some(pid),
+                    )
+                }
+                // 231 is ERROR_PIPE_BUSY.
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
@@ -342,6 +373,17 @@ impl Launcher {
     /// Sockets left by a core that died without dropping its `Instance`.
     /// Only meaningful while the launch guard is held and the lifetime lock is
     /// free: then no live owner can exist.
+    #[cfg(windows)]
+    fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
+        // Named pipes disappear with their process. Only an unclean exit leaves the record.
+        Ok(self
+            .config
+            .read_record()?
+            .map(|_| self.config.record_path())
+            .into_iter()
+            .collect())
+    }
+    #[cfg(unix)]
     fn stale_sockets(&self) -> Result<Vec<PathBuf>, LaunchError> {
         let mut candidates = vec![self.standard_socket.clone()];
         if let Some(record) = self.config.read_record()?

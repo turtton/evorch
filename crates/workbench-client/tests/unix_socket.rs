@@ -1,4 +1,5 @@
 //! The Unix socket transport against a real socket pair.
+#![cfg(unix)]
 
 mod support;
 
