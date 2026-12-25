@@ -19,6 +19,21 @@ pub const SDK_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The Claude Code build these tables were measured with.
 pub const PINNED_CLAUDE_CODE: &str = "2.1.355";
 
+/// A level the pinned CLI reports a model as supporting but does not put on the wire as asked
+/// (measured by the ignored bridge test, see `GATE.md`). The host refuses it, saying what the
+/// CLI would do, instead of sending something other than what the user chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedNotCarried {
+    /// The model as the session is launched with it.
+    pub model: &'static str,
+    pub level: &'static str,
+    /// The level the CLI sends instead; `None` when the effort does not reach the request.
+    pub sent_as: Option<&'static str>,
+}
+
+/// The measured [`ReportedNotCarried`] pairs of [`PINNED_CLAUDE_CODE`]. Empty until measured.
+pub const REPORTED_NOT_CARRIED: &[ReportedNotCarried] = &[];
+
 /// The upper limit the CLI applies to a model it has no row for.
 pub const ASSUMED_OUTPUT_UPPER: u64 = 128_000;
 

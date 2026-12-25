@@ -31,8 +31,9 @@ use std::{future::Future, io, pin::Pin, sync::Arc};
 
 use mock::Mock;
 use providers::provider::claude_agent_sdk::{
-    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, HostProc,
-    LoopbackUpstream, PROTOCOL_VERSION, ProcId, ProcSource, ProcStat, RetireError, ToolContent,
+    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, EffortReport,
+    HostProc, LoopbackUpstream, PROTOCOL_VERSION, ProcId, ProcSource, ProcStat, RetireError,
+    ToolContent, Verdict,
 };
 use sandbox::SpawnLedger;
 #[cfg(target_os = "linux")]
@@ -1514,6 +1515,8 @@ struct Observed {
     effort: Option<String>,
     thinking: Value,
     max_tokens: Value,
+    /// What the session's own `ready` said about effort, for the model it was launched with.
+    reported: EffortReport,
 }
 
 async fn observe_model_effort(model: &str, effort: Option<&str>) -> Result<Observed, String> {
@@ -1536,6 +1539,7 @@ async fn observe_model_effort(model: &str, effort: Option<&str>) -> Result<Obser
         effort: body["output_config"]["effort"].as_str().map(str::to_owned),
         thinking: body["thinking"].clone(),
         max_tokens: body["max_tokens"].clone(),
+        reported: rig.session.ready().efforts.clone(),
     };
     rig.session.shutdown().await.unwrap();
     Ok(observed)
@@ -1669,6 +1673,205 @@ async fn the_pinned_cli_carries_the_offered_efforts_and_lowers_each_limit_as_ass
             listed.contains(&(*id, *level)),
             "{id} {level}: listed in NOT_OFFERED, but the CLI does not carry it"
         );
+    }
+}
+
+/// Aliases and long-context spellings a session's model list may carry next to the ids; each
+/// is launched as a model of its own, so that a model the host has no row for is still measured.
+const ALIASES: &[&str] = &[
+    "default",
+    "sonnet",
+    "opus",
+    "haiku",
+    "best",
+    "sonnet[1m]",
+    "opus[1m]",
+    "claude-sonnet-4-6[1m]",
+    "claude-opus-4-6[1m]",
+    "claude-opus-5-5[1m]",
+    "claude-sonnet-5-5[1m]",
+];
+
+/// What `ready` of a launch with `model` reports as the levels it takes (`Err`: why it cannot
+/// say) and the wire model it resolves to.
+fn reported_levels(report: &EffortReport, model: &str) -> Result<Vec<&'static str>, String> {
+    match report.verdict(model) {
+        Verdict::Levels(levels) => Ok(levels),
+        Verdict::Unusable(why) => Err(format!("{why:?}")),
+    }
+}
+
+fn resolved_of(report: &EffortReport, model: &str) -> Option<String> {
+    let EffortReport::Rows(rows) = report else {
+        return None;
+    };
+    rows.iter()
+        .filter(|row| row.value == model)
+        .find_map(|row| row.resolved.clone())
+}
+
+// Given: every model the pinned Claude Code names or the host has a row for, the aliases of its
+// list, at every level the SDK's `effort` option takes
+// When: one turn runs per pair, and the session's own `ready` is read
+// Then: P1 a level the session reports for its model is on the wire exactly as asked, or the
+// pair is a `REPORTED_NOT_CARRIED` row naming what the CLI does instead (and the rows name
+// nothing else); P2 every level the old table offered is one the session reports and the host
+// would not refuse; P3 at least one model outside the old table has a reported level that
+// reaches the wire as asked. The table is printed: it is the record of GATE.md.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest() {
+    use providers::provider::claude_agent_sdk::{
+        EFFORT_MODELS, REPORTED_NOT_CARRIED, SDK_EFFORTS, SDK_ONLY_EFFORT_ROWS, effort_levels,
+    };
+    let mut ids: Vec<&str> = CLI_CANDIDATES.to_vec();
+    ids.extend(EFFORT_MODELS);
+    ids.extend(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| *id));
+    ids.extend(ALIASES);
+    ids.sort_unstable();
+    ids.dedup();
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut runs = tokio::task::JoinSet::new();
+    for id in &ids {
+        for level in SDK_EFFORTS {
+            let gate = gate.clone();
+            let id: &'static str = id;
+            runs.spawn(async move {
+                let _slot = gate.acquire().await.unwrap();
+                (id, level, observe_model_effort(id, Some(level)).await)
+            });
+        }
+    }
+    let mut table = std::collections::BTreeMap::new();
+    while let Some(done) = runs.join_next().await {
+        let (id, level, observed) = done.unwrap();
+        table.insert(
+            (id, level),
+            observed.unwrap_or_else(|error| panic!("{id} {level}: {error}")),
+        );
+    }
+
+    let mut not_carried = BTreeSet::new();
+    let mut beyond_the_old_table = BTreeSet::new();
+    for ((id, level), observed) in &table {
+        let reported = reported_levels(&observed.reported, id);
+        let resolved = resolved_of(&observed.reported, id);
+        eprintln!(
+            "PROBE2 {id} {level} -> reported={reported:?} resolved={resolved:?} served={} effort={:?} thinking={}",
+            observed.model, observed.effort, observed.thinking
+        );
+        let Ok(levels) = reported else { continue };
+        if !levels.contains(level) {
+            continue;
+        }
+        let carried = observed.effort.as_deref() == Some(*level);
+        let guard = REPORTED_NOT_CARRIED
+            .iter()
+            .find(|row| row.model == *id && row.level == *level);
+        if carried {
+            assert!(
+                guard.is_none(),
+                "{id} {level}: carried as asked, yet in REPORTED_NOT_CARRIED"
+            );
+            let in_old_table =
+                EFFORT_MODELS.contains(id) || SDK_ONLY_EFFORT_ROWS.iter().any(|(row, _)| row == id);
+            if !in_old_table {
+                beyond_the_old_table.insert((*id, *level));
+            }
+        } else {
+            let guard = guard.unwrap_or_else(|| {
+                panic!(
+                    "{id} {level}: reported as supported, but the CLI sent {observed:?} and REPORTED_NOT_CARRIED has no row"
+                )
+            });
+            assert_eq!(guard.sent_as, observed.effort.as_deref(), "{id} {level}");
+            not_carried.insert((*id, *level));
+        }
+    }
+    for row in REPORTED_NOT_CARRIED {
+        assert!(
+            not_carried.contains(&(row.model, row.level)),
+            "{} {}: in REPORTED_NOT_CARRIED, but the CLI reports it as supported and carries it, or does not report it",
+            row.model,
+            row.level
+        );
+    }
+    // P2
+    for id in EFFORT_MODELS
+        .iter()
+        .chain(SDK_ONLY_EFFORT_ROWS.iter().map(|(id, _)| id))
+    {
+        for level in effort_levels(id) {
+            let observed = &table[&(*id, level)];
+            let allowed = reported_levels(&observed.reported, id)
+                .is_ok_and(|levels| levels.contains(&level))
+                && !not_carried.contains(&(*id, level));
+            assert!(
+                allowed,
+                "{id} {level}: the old table offered it, the session reports {:?} (Q-B)",
+                reported_levels(&observed.reported, id)
+            );
+        }
+    }
+    // P3
+    assert!(
+        !beyond_the_old_table.is_empty(),
+        "no model outside the old table has a reported level the CLI carries (Q-A)"
+    );
+    eprintln!("PROBE2 beyond the old table: {beyond_the_old_table:?}");
+}
+
+// Given: a session of an explicit effort that ran a turn and was shut down, and its resume from
+// the same transcript copy (what a restart or a member switch back launches)
+// When: the resumed session's `ready` is read and one more turn runs
+// Then: it reports the same effort data for the model as the first launch did, and the request
+// carries the effort that was asked again.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_reports_the_effort_data_of_its_model() {
+    let mock = Mock::start().await;
+    mock.separate_cli_system_entries();
+    mock.user_strings_as_text_blocks();
+    let dir = private_dir();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let config_dir = dir.path().join("config");
+    let ledger = SpawnLedger::new();
+    let launch = |work: &str, resume: bool| {
+        let mut config = BridgeConfig::offline(
+            bundle(),
+            dir.path().join(work),
+            "claude-opus-4-6".to_owned(),
+            "Offline test.".to_owned(),
+            catalog(),
+            ledger.clone(),
+            LoopbackUpstream::new(mock.addr, ca.clone()).unwrap(),
+        );
+        config.config_dir = Some(config_dir.clone());
+        config.session_id = "3a1d1d6e-5f1b-4a53-9b0e-0000000000e1".to_owned();
+        config.resume = resume;
+        config.effort = Some("max".to_owned());
+        config
+    };
+    let mut first = BridgeSession::start(launch("first", false)).await.unwrap();
+    let before = first.ready().efforts.verdict("claude-opus-4-6");
+    run_turn(&mut first, "t1", "hello").await;
+    first.shutdown().await.unwrap();
+    let mut second = BridgeSession::start(launch("second", true)).await.unwrap();
+    let after = second.ready().efforts.verdict("claude-opus-4-6");
+    run_turn(&mut second, "t2", "again").await;
+    second.shutdown().await.unwrap();
+    eprintln!("PROBE3 resume: first={before:?} resumed={after:?}");
+    assert_eq!(
+        before,
+        Verdict::Levels(vec!["low", "medium", "high", "max"])
+    );
+    assert_eq!(after, before);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.body["output_config"]["effort"], "max");
     }
 }
 

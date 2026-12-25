@@ -636,6 +636,52 @@ listed in `NOT_OFFERED` with the basis it lacks.
 - The upper limit the host assumes equals the observed `max_tokens` for every probed model.
   `claude-3-opus` (CLI 4096, host 128000) is a pre-existing difference, unchanged.
 
+## Reasoning effort reported by the launched session (W0 of the runtime discovery)
+
+The bridge copies the effort data of the CLI's `initialize` model list into `ready.model_efforts`
+(`redact.mjs` `modelEfforts`: at most 64 rows, a closed id alphabet, `value` / resolved Claude id /
+`supportsEffort` / `supportedEffortLevels` only, never display text). The host judges an explicit
+effort once per launch against the report of the session it launched (see
+`docs/dev/providers.md`, "Claude Agent SDK reasoning effort"). Measured with the modified bridge on
+the pinned bundle (Claude Code 2.1.355) against the loopback mock; no live call was made.
+
+`the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest` (ignored; bwrap and the
+bundle) launches every model ID the CLI names, the host's own rows and the aliases of the list
+(`default`, `sonnet`, `opus`, `haiku`, `best`, `[1m]` spellings), 40 launch models at each of the 5
+SDK levels (201 turns), reads `ready().efforts` of each launch and compares it with the request the
+CLI sent.
+
+- **P1 (reported means carried): holds for every pair.** Every level a session reports for its model
+  reaches `output_config.effort` exactly as asked, so `REPORTED_NOT_CARRIED` (the version-pinned
+  guard of pairs the CLI reports but does not carry) is **empty**.
+- **P2 (nothing the old table offered is lost): holds.** Every level the old tables offered
+  (`EFFORT_MODELS` and `SDK_ONLY_EFFORT_ROWS`) is reported by the session for that model.
+- **P3 (a model outside the old table works): holds.** The aliases `default`, `sonnet`, `opus` and
+  `haiku` are reported with all five levels, resolve to `claude-sonnet-5-6`, `claude-sonnet-5-6`,
+  `claude-opus-5-6` and `claude-haiku-5-5`, the request's model is the row's resolved id and the
+  effort is carried as asked; so are the `[1m]` ids of the 4.6 and 5.5 models. The long-context ids
+  are rows of their own in the list.
+- **P4 (record).** What a session reports for a launch model, and what the CLI sends for it:
+
+  | launch model | reported levels | the request |
+  |---|---|---|
+  | `claude-opus-5`, `-5-5`, `-5-6`; `claude-sonnet-5`, `-5-5`, `-5-6`; `claude-haiku-5-5`; `claude-fable-5`, `-5-1`, `-5-2`; `claude-mythos-5`, `-5-1`, `-5-2`; `claude-opus-4-7`, `-4-8`; `claude-mythos-preview`; the aliases above | low medium high xhigh max | as asked |
+  | `claude-opus-4-6`, `claude-sonnet-4-6` (and their `[1m]` ids) | low medium high max | as asked; `xhigh` is not reported (the CLI sends it as `high`) |
+  | `claude-opus-4-5` | low medium high | as asked; `xhigh`, `max` are not reported (sent as `high`) |
+  | `claude-opus-4`, `claude-sonnet-4`, `-4-0`, `-4-5`, `claude-haiku-4-5`, `claude-3-5-haiku`, `-3-5-sonnet`, `-3-7-sonnet` | row without effort fields | no effort on the wire |
+  | `claude-opus-4-0`, `claude-opus-4-1`, `best`, `opus[1m]`, `sonnet[1m]` | not listed | served as `claude-opus-5-6` / `claude-sonnet-5-6` |
+
+  The only difference from the old tables: `claude-mythos-preview` reports and carries `xhigh`,
+  which the old table refused. The CLI adds the launch model to the list (G8), and the row of a
+  model it adds itself (`claude-opus-5-6`, `-sonnet-5-6`, `-haiku-5-5`) carries effort data with no
+  resolved id.
+- **Resume.** `a_resumed_session_reports_the_effort_data_of_its_model` (ignored): a session resumed
+  from its transcript copy reports the same levels as the fresh launch of the same model and the
+  request carries the asked effort.
+
+If the pin moves, repeat the probe and update `REPORTED_NOT_CARRIED` in `limits.rs` (a pair that is
+reported but not carried must be listed with what the CLI sends instead).
+
 ## Cache, models of the suites, the live shape
 
 - **Suites on 5.5.** The SDK suites that run the real CLI use `claude-sonnet-5-5` and

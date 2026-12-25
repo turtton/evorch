@@ -55,7 +55,7 @@ fn how_to_continue_with_room(above: u64) -> String {
 }
 
 /// `text` cut to `limit` characters, the last of them `…` when something was cut.
-fn short(text: &str, limit: usize) -> String {
+pub(crate) fn short(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }
@@ -63,7 +63,7 @@ fn short(text: &str, limit: usize) -> String {
 }
 
 /// `none` and the efforts joined by `|`; an empty set is `[]`.
-fn level_list(levels: &[&str]) -> String {
+pub(crate) fn level_list(levels: &[&str]) -> String {
     if levels.is_empty() {
         "[]".to_owned()
     } else {
