@@ -34,6 +34,45 @@ pub(super) enum SdkContinuation {
     NewRun,
 }
 
+/// What the gate of a run's first SDK request says about its continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstRequestGate {
+    /// Nothing the gate refuses: the continuation goes on to its own checks.
+    Passed,
+    /// The run's saved record of a reasoning effort refused before anything of it was ever sent
+    /// to its SDK session is the one of this very history: the SDK has never seen the run, so
+    /// the continuation is an ordinary first request. The record is still to be consumed by the
+    /// admission.
+    ProvenUnsent,
+}
+
+/// Whether the saved `record` of a finished run holds the proof that nothing of the run was
+/// ever sent to its SDK session (see [`crate::restore::SdkUnsentFirst`]): an Error end that
+/// carries the record, whose history is the one the record was written with and holds no answer
+/// and no compaction. The caller has already established that the run answered nowhere on the SDK
+/// backend, that the continuation goes to the SDK in place and that no session record exists.
+fn proven_unsent_first(
+    record: &storage::RunContextRecord,
+    descriptor: &RunRestoreDescriptor,
+) -> bool {
+    let Some(saved) = &descriptor.sdk_unsent_first else {
+        return false;
+    };
+    if record.terminal_phase != "Error" {
+        return false;
+    }
+    let Ok(messages) = serde_json::from_str::<Vec<providers::Message>>(&record.messages_json)
+    else {
+        return false;
+    };
+    let uncompacted =
+        serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(&record.checkpoints_json)
+            .is_ok_and(|checkpoints| checkpoints.is_empty());
+    uncompacted
+        && crate::restore::holds_no_answer(&messages)
+        && saved.matches(&record.run_id, &messages)
+}
+
 /// What a continuation would send with, as the real one settles it: the category and model
 /// choice of the request, and the project whose configuration routes it.
 pub(super) struct SdkRoute<'a> {
@@ -244,12 +283,12 @@ impl AgentRuntime {
         descriptor: &RunRestoreDescriptor,
         route: &SdkRoute<'_>,
         continuation: SdkContinuation,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<FirstRequestGate, RuntimeError> {
         use providers::provider::claude_agent_sdk::holds_session_record;
         if crate::sdk_finished::phase_of(&record.terminal_phase).is_none()
             || crate::compose::backend::answered_on_sdk(&descriptor.route_pins)
         {
-            return Ok(());
+            return Ok(FirstRequestGate::Passed);
         }
         let looks_fresh =
             match serde_json::from_str::<Vec<providers::Message>>(&record.messages_json) {
@@ -267,7 +306,7 @@ impl AgentRuntime {
                 Err(_) => false,
             };
         if !looks_fresh {
-            return Ok(());
+            return Ok(FirstRequestGate::Passed);
         }
         if !matches!(
             self.continuation_goes_to_sdk(
@@ -279,12 +318,15 @@ impl AgentRuntime {
             ),
             Ok(true)
         ) {
-            return Ok(());
+            return Ok(FirstRequestGate::Passed);
         }
         if continuation == SdkContinuation::InPlace
             && !matches!(holds_session_record(&record.run_id), Ok(false))
         {
-            return Ok(());
+            return Ok(FirstRequestGate::Passed);
+        }
+        if continuation == SdkContinuation::InPlace && proven_unsent_first(record, descriptor) {
+            return Ok(FirstRequestGate::ProvenUnsent);
         }
         Err(RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
