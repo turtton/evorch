@@ -86,8 +86,11 @@ async fn member_rig_with(
     others: &[Other<'_>],
 ) -> (Rig, tempfile::TempDir) {
     let mock = super::mock::Mock::start().await;
-    mock.separate_cli_system_entries();
-    mock.user_strings_as_text_blocks();
+    // Count host inputs the same way on every profile, including the one receiving B.
+    for endpoint in std::iter::once(&mock).chain(others.iter().map(|other| other.mock)) {
+        endpoint.separate_cli_system_entries();
+        endpoint.user_strings_as_text_blocks();
+    }
     let dir = test_socket_dir::SplitDir::new();
     let ca = dir.sockets().join("mock-ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
@@ -2345,7 +2348,7 @@ pub async fn product_member_summary_after_429_on_another_profile(refused: Refuse
     }
     assert!(notice.contains("member"), "{notice}");
     for request in requests_a.iter().chain(&requests_b) {
-        let wire = serde_json::to_string(&request.body).unwrap();
+        let wire = serde_json::to_string(&(&request.body, &request.cli_system_entries)).unwrap();
         for needle in [boundary_id.as_str(), "host_summary"] {
             assert!(!wire.contains(needle), "{needle} reached the model");
         }
