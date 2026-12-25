@@ -2,12 +2,12 @@
 
 ## Status
 
-**Proposed** (2026-12-25). Nothing is implemented. It extends
+**Accepted** (2026-12-25). Proposed the same day; nothing is implemented yet. It extends
 [ADR 0045](0045-single-core-and-client-protocol.md) §1, §8 and §9, which were built for Linux
 only, to aarch64-darwin. It builds on [ADR 0052](0052-macos-seatbelt-tool-sandbox.md) (the
 Seatbelt launcher and its process groups) and [ADR 0053](0053-claude-agent-sdk-child-on-macos.md)
-(retirement evidence of the SDK child). The owner decides the questions in
-[Open questions for the owner](#open-questions-for-the-owner) before step 1 starts.
+(retirement evidence of the SDK child). The owner accepted all eight
+recommendations on 2026-12-25; see [Owner decisions](#owner-decisions).
 
 ## Threat model and guarantees
 
@@ -38,7 +38,7 @@ on macOS; it adds no defence against same-user attackers.
 kept in the sense ADR 0052 and ADR 0053 already give "the tree is gone" on macOS: every process that
 stayed in the child's process group is gone.
 
-**What macOS will not keep** (each is a [gap](#gaps-against-linux), with an owner question where it
+**What macOS will not keep** (each is a [gap](#gaps-against-linux), with an owner decision where it
 is a new acceptance):
 
 - a descendant that left its process group (ADR 0052 gap 2) can survive a planned restart or a clean
@@ -234,7 +234,7 @@ record names the replaced and the new GUI and a reopened old build is offered th
 Linux, or aarch64-darwin once D2 is in. The all-or-nothing publication stays: every leaf is
 installed or nothing is advertised. When the planned restart leaf is not yet installed on macOS
 (between plan steps 3 and 5), the existing unsupported restart facade is the installed restart leaf
-and answers `UnsupportedCapability` with a reason; see [open question 5](#open-questions-for-the-owner).
+and answers `UnsupportedCapability` with a reason; see [owner decision 5](#owner-decisions).
 Publication is not the only gate: the workbench host's admin service refuses every management
 submission off Linux on its own (`workbench-host/src/admin/service.rs`, "management effects require
 Linux"), and the management CLI client is compiled for Linux only and exits with an error elsewhere
@@ -290,20 +290,20 @@ group is gone, not that no descendant left it.
    and the resolver are trusted (only a verified local connection of the same user or a direct file
    edit can set a target, and a sandboxed agent must not be able to write it), so this is a
    leftover process of a trusted program, not an escape from the sandbox. Accepted for the ordinary shell by ADR 0052 owner decision 2 and for
-   the SDK child by ADR 0053 owner decision 2; this ADR asks to extend it to restart and stop
-   (question 2).
+   the SDK child by ADR 0053 owner decision 2; owner decision 2 of this ADR extends it
+   to restart and stop.
 2. **Per-thread signal mask by construction.** Linux reads every thread's mask before exec. macOS
    cannot read another thread's mask, so the guarantee rests on the mask being set before the first
    thread, on no code unblocking `SIGINT`/`SIGTERM` (a new check in `scripts/` forbids it
    outside the signal module, as the cache and publish boundaries are checked today), and on the exec setting
    the successor's mask itself. A thread that unblocks one anyway would let a signal end the core
    with the default action; the next cold start treats that as an unsealed exit (needs attention,
-   nothing silently resumed). Question 3.
+   nothing silently resumed). Owner decision 3.
 3. **Lock proof by re-locking.** Proves that this process holds the exclusive lock after the check,
    not that it held it before; sufficient for G1 (above). No question.
 4. **The owned-repo probe** stays unavailable on macOS and fails safe to ordinary review. Not
    changed here.
-5. **Intel Macs** (x86_64-darwin) and other non-Linux targets keep the refusals. Question 1.
+5. **Intel Macs** (x86_64-darwin) and other non-Linux targets keep the refusals. Owner decision 1.
 
 ## Tests
 
@@ -442,7 +442,7 @@ the step that enables its feature.
    watchdog cell, the clean-stop cold-adoption cache scenarios and the cold-boot cases of the
    pinned-SDK restart suite on macOS; management published on aarch64-darwin with the restart leaf
    still refusing, the admin service's effects gate and the management CLI opened there, and the
-   CLI disposal test on macOS (D4, subject to question 5). The clean-stop ingress is registered on
+   CLI disposal test on macOS (D4, owner decision 5). The clean-stop ingress is registered on
    its own: today its only production registration is inside `admin_composition/restart.rs::install_linux`,
    after the restart targets and the finalization owner, so this step splits the stop registration
    out of it and installs it on aarch64-darwin next to the unsupported planned-restart facade
@@ -484,36 +484,36 @@ the step that enables its feature.
    (`an_update_hands_the_conversation_to_the_product_without_disturbing_what_was_sent` and
    `an_update_from_an_older_catalog_has_one_tools_only_wire_boundary`), which drive the resolver,
    the launch guard and the successor start of a real Update with independent wire-prefix
-   assertions; the built-in `#evorch-gui-cef` preset hidden on macOS (question 8); the user documentation of the macOS level
+   assertions; the built-in `#evorch-gui-cef` preset hidden on macOS (owner decision 8); the user documentation of the macOS level
    and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
    accepted and implemented.
 
-## Open questions for the owner
+## Owner decisions
+
+Decided by the owner on 2026-12-25, accepting each recommendation of the proposal as written:
 
 1. **Platform scope.** Enable these features on aarch64-darwin only, and keep the refusals on Intel
-   Macs and other non-Linux targets? *Recommended: yes*, matching ADR 0053.
+   Macs and other non-Linux targets: **yes**, matching ADR 0053.
 2. **Escaped descendants at restart and stop.** Extend ADR 0052 owner decision 2 (and ADR 0053's) to
    planned restart, clean stop and the Update probe: on macOS "every owned child is stopped" means
-   every process that stayed in its group is gone? For the probe this includes that a detached
-   helper of a trusted restart or Update entry, or of its command resolver, is left running without a
-   sandbox (gap 1).
-   *Recommended: yes*; process tracking is not required first.
+   every process that stayed in its group is gone: **yes**. For the probe this includes that a
+   detached helper of a trusted restart or Update entry, or of its command resolver, is left running
+   without a sandbox (gap 1). Process tracking is not required first.
 3. **Signal mask by construction.** Accept that macOS cannot inspect other threads' masks, with the
    mask set before the first thread, the boundary script forbidding an unblock elsewhere and the exec
-   setting the successor's mask? *Recommended: yes.*
-4. **In-place exec (D1) rather than stop-and-cold-start** for planned restart on macOS?
-   *Recommended: in-place exec*; the alternative weakens G2 and needs a client to start the
-   successor.
+   setting the successor's mask: **yes**.
+4. **In-place exec (D1) rather than stop-and-cold-start** for planned restart on macOS: **in-place exec**,
+   because the alternative weakens G2 and needs a client to start the successor.
 5. **Management publication before planned restart.** Publish management on aarch64-darwin at step
    3, with the restart leaf answering `UnsupportedCapability` until step 5, so that quarantined
-   graphs from a clean stop can be listed and disposed of? *Recommended: yes*; the alternative keeps
+   graphs from a clean stop can be listed and disposed of: **yes**. The alternative would keep
    needs-attention graphs without a management path on macOS until step 5.
 6. **Build format.** Accept only a thin arm64 Mach-O as a restart or Update target on macOS, refusing
    universal binaries as targets (a running universal binary still cold-starts and is identified by
-   its file hash)? *Recommended: yes*; the Nix outputs are thin, and one format keeps target
+   its file hash): **yes**. The Nix outputs are thin, and one format keeps target
    admission simple.
 7. **CI.** A second parallel macOS job under the ADR 0053 wall-time condition, required through the
-   aggregate `ci` check for its paths, rather than more steps in `macos-seatbelt`? *Recommended: yes*,
+   aggregate `ci` check for its paths, rather than more steps in `macos-seatbelt`: **yes**,
    because `macos-seatbelt` has only about 2 to 9 minutes left before it becomes the critical path.
 8. **The Update preset on macOS.** The GUI's only built-in Update preset builds `#evorch-gui-cef`
    (`update/preset.rs`), which `flake.nix` exports on x86_64-linux only (`isCefSystem`); on
@@ -521,7 +521,7 @@ the step that enables its feature.
    the panel point to a configured Update target (the `argv` resolver kind with `gui_suffix` and
    `core_suffix`, the only kind the Update list accepts; a fixed-path restart target does not
    appear there), and leave a darwin GUI flake output
-   with its own preset to a separate packaging change? *Recommended: yes*; a darwin GUI package is
+   with its own preset to a separate packaging change: **yes**. A darwin GUI package is
    its own packaging decision, and Update works with a configured target meanwhile.
 
 ## Consequences

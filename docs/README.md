@@ -73,7 +73,7 @@ that are missing belong to removed ADRs.
 - [0051](adr/0051-thread-read-only-directories.md) Thread-scoped read-only directories, so that investigation agents can read self-improvement drafts
 - [0052](adr/0052-macos-seatbelt-tool-sandbox.md) Add a Seatbelt (sandbox-exec) tool sandbox backend for macOS
 - [0053](adr/0053-claude-agent-sdk-child-on-macos.md) Run the Claude Agent SDK child on macOS (Apple Silicon) under Seatbelt
-- [0054](adr/0054-core-restart-stop-and-update-on-macos.md) Planned restart, clean stop, Update and management for the core on macOS (Apple Silicon) (proposed)
+- [0054](adr/0054-core-restart-stop-and-update-on-macos.md) Planned restart, clean stop, Update and management for the core on macOS (Apple Silicon)
 
 ## Developing evorch
 
