@@ -1,5 +1,7 @@
 # クラウド sandbox で thread/lane を動かす構想: 調査メモ（議論用）
 
+> **Decided design:** see [ADR 0056](../adr/0056-cloud-lanes-on-fly-sprites.md) (Accepted, 2026-12-26). This document is the research and PoC evidence record, not the decision record.
+
 - 取得日: **2026-12-04**（価格・仕様はすべてこの日時点。変動するので契約前に再確認すること）
 - 目的: 「evorch の thread/lane をクラウド sandbox で動かす」構想の方向性をユーザーと議論するための材料。**実装・アカウント作成・費用の発生する操作は一切していない。**
 - 表記: 価格は特記なき限り USD、Linux、税・転送・ログ・ディスク別。`未確認` = 材料から確認できなかった（**非対応を意味しない**）、`推測` = 材料からの推論または一般的知識（一次情報未取得）、`仮定` = 試算のために置いた前提。
