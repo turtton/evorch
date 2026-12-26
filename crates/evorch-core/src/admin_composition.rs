@@ -42,7 +42,7 @@ impl crate::restart::RestartCoordinator {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl HostBackend {
     /// Install the management leaves the way the product's `main` does, for a fixture process
     /// that builds its own host, driver and exit context: the old-catalog predecessor of the
@@ -66,7 +66,7 @@ impl HostBackend {
 pub struct Inputs<'a> {
     pub host: &'a BootstrappedHost,
     pub backend: &'a HostBackend,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     finalization: Option<(
         crate::lifecycle::finalization::FinalizationHandle,
         &'a crate::lifecycle::product_exit::ProductExitContext,
@@ -79,7 +79,7 @@ impl<'a> Inputs<'a> {
         Self {
             host,
             backend,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             finalization: None,
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: None,
@@ -93,7 +93,7 @@ impl<'a> Inputs<'a> {
     /// Trusted entry-only wiring. Tests/shared callers may omit it; restart
     /// finalization then remains unavailable. Leaf installation uses the same
     /// coordinator, instance, signal reader and control-drain owner as the loop.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn with_finalization(
         mut self,
         handle: crate::lifecycle::finalization::FinalizationHandle,
@@ -102,7 +102,7 @@ impl<'a> Inputs<'a> {
         self.finalization = Some((handle, context));
         self
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn finalization(
         &self,
     ) -> Option<(

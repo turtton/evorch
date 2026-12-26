@@ -3,12 +3,17 @@
 use core_instance::{
     ConfigIdentity, InheritedHandoffProof, Instance,
     handoff::{
-        HandoffEntry, ShutdownInbox,
+        HandoffEntry,
         boot::{BootFailure, BootWatchdog, PhysicalAdoptDeadline},
         receipt::{BootPhase, RestartBootReceipt},
     },
 };
 use runtime::{AgentRuntime, RestartAdoptionFailure};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::lifecycle::signals::ShutdownInbox;
+#[cfg(target_os = "linux")]
+use core_instance::handoff::ShutdownInbox;
 use std::{
     os::unix::net::UnixListener,
     path::Path,
@@ -159,7 +164,7 @@ impl PlannedBoot {
         match inbox.read_pending() {
             Ok(signals) => {
                 for signal in signals {
-                    if self.guard.shutdown_signal(signal) {
+                    if shutdown_signal(&self.guard, signal) {
                         self.fail(self.guard.selected_failure(), runtime);
                     }
                 }
@@ -217,7 +222,7 @@ impl PlannedBoot {
         options: BootstrapOptions,
         inbox: &ShutdownInbox,
     ) -> PlannedStorage {
-        if self.guard.watch_shutdown(inbox).is_err() {
+        if watch_shutdown(&mut self.guard, inbox).is_err() {
             self.fail(BootFailure::BeforeAdopt, None);
         }
         self.observe_signals(inbox, None);
@@ -433,4 +438,26 @@ impl PendingPlannedHost {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn shutdown_signal(guard: &BootWatchdog, signal: core_instance::handoff::ShutdownSignal) -> bool {
+    guard.shutdown_signal(signal)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn shutdown_signal(guard: &BootWatchdog, signal: libc::c_int) -> bool {
+    guard.select_failure(if signal == libc::SIGINT {
+        BootFailure::Interrupt
+    } else {
+        BootFailure::Terminate
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn watch_shutdown(guard: &mut BootWatchdog, inbox: &ShutdownInbox) -> std::io::Result<()> {
+    guard.watch_shutdown(inbox)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn watch_shutdown(guard: &mut BootWatchdog, inbox: &ShutdownInbox) -> std::io::Result<()> {
+    guard.watch_observer(inbox.take_boot_observer()?)
 }

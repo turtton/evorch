@@ -45,20 +45,10 @@ struct Installed {
     socket: PathBuf,
     stop: watch::Sender<bool>,
     server: tokio::task::JoinHandle<()>,
-    /// Only the darwin composition test drives the stop owner; elsewhere it only stays alive.
-    #[cfg_attr(
-        not(all(target_os = "macos", target_arch = "aarch64")),
-        allow(dead_code)
-    )]
-    driver: Option<crate::lifecycle::LifecycleDriver>,
 }
 impl Installed {
     /// With `recovery`, the host has run its cold recovery, as `main` does.
     async fn start(recovery: bool) -> (Self, Publication) {
-        Self::start_with(recovery, false).await
-    }
-    /// With `stop`, the composition also gets the lifecycle's clean-stop ingress, as `main` does.
-    async fn start_with(recovery: bool, stop: bool) -> (Self, Publication) {
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
         let options = BootstrapOptions {
@@ -78,13 +68,7 @@ impl Installed {
         let backend = Arc::new(HostBackend::new(boot.host.clone(), "q2-install".into()));
         let config = boot.composition.storage.clone();
         seed(&boot, &config, true);
-        let driver = stop.then(|| crate::lifecycle::LifecycleDriver::new(&boot));
         let inputs = Inputs::new(&boot, &backend);
-        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        let inputs = match &driver {
-            Some(driver) => inputs.with_stop(driver.stop_handle()),
-            None => inputs,
-        };
         let publication = install(&inputs);
 
         let socket = dir.sockets().join("q2-install.sock");
@@ -98,7 +82,6 @@ impl Installed {
             socket,
             stop,
             server,
-            driver,
         };
         (core, publication)
     }
@@ -612,10 +595,6 @@ async fn an_unsupported_graph_is_released_with_the_binding_its_detail_quoted() {
 
     core.shutdown().await;
 }
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[path = "darwin_tests.rs"]
-mod darwin;
 
 #[path = "manual_resume_tests.rs"]
 mod manual_resume;

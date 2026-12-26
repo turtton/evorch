@@ -108,7 +108,7 @@ impl RestartCoordinator {
 /// retained, never replaced by serializable booleans.
 pub struct FinalizationEnvironment {
     instance: Arc<core_instance::Instance>,
-    mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
+    mask: Arc<crate::lifecycle::product_exit::EntryMask>,
     signals: crate::lifecycle::OperatorSignals,
     control: crate::lifecycle::control::ControlDrainHandle,
     args: Vec<std::ffi::OsString>,
@@ -116,7 +116,7 @@ pub struct FinalizationEnvironment {
 impl FinalizationEnvironment {
     pub fn new(
         instance: Arc<core_instance::Instance>,
-        mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
+        mask: Arc<crate::lifecycle::product_exit::EntryMask>,
         signals: crate::lifecycle::OperatorSignals,
         control: crate::lifecycle::control::ControlDrainHandle,
         args: Vec<std::ffi::OsString>,
@@ -249,7 +249,7 @@ impl RestartCoordinator {
         let mut prepared = environment
             .instance
             .prepare_exec_handoff(
-                &environment.mask,
+                crate::lifecycle::product_exit::exec_policy(&environment.mask),
                 checked.canonical_entrypoint(),
                 &environment.args,
                 HandoffRecord {

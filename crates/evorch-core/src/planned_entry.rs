@@ -1,11 +1,12 @@
 //! Internal planned successor dispatch; no restart operation/capability publication.
 use super::*;
-use core_instance::handoff::{BlockedShutdownSignals, HandoffEntry, boot::BootFailure};
+use core_instance::handoff::{HandoffEntry, boot::BootFailure};
+use evorch_core::lifecycle::product_exit::EntryMask;
 use evorch_core::{lifecycle::OperatorSignals, planned_bootstrap::PlannedBoot};
 
 pub fn run(
     args: args::Args,
-    mask: Arc<BlockedShutdownSignals>,
+    mask: Arc<EntryMask>,
     inherited: HandoffEntry,
 ) -> Result<(), BootstrapError> {
     let config_dir = args

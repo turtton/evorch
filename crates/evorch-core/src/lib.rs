@@ -13,7 +13,7 @@ pub mod instance;
 pub mod lifecycle;
 pub mod logging;
 pub mod malloc_trim;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod planned_bootstrap;
 pub mod restart;
 #[cfg(all(

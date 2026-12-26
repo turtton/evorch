@@ -75,7 +75,7 @@ impl OperatorSignals {
 }
 /// Shared signal/idle/restart arbitration. Client loss never cancels a restart attempt.
 pub mod control;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod finalization;
 pub(crate) mod loop_host;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -92,9 +92,9 @@ pub struct LifecycleDriver {
     control: control::ControlDrainHandle,
     control_requests: tokio::sync::mpsc::UnboundedReceiver<control::Request>,
     pub restart: crate::restart::RestartCoordinator,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     finalization: finalization::FinalizationHandle,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     finalization_inbox: Option<finalization::FinalizationInbox>,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: stop::StopHandle,
@@ -116,7 +116,7 @@ impl LifecycleDriver {
     pub fn new(host: &workbench_host::bootstrap::BootstrappedHost) -> Self {
         let (send, control_requests) = tokio::sync::mpsc::unbounded_channel();
         let restart = crate::restart::RestartCoordinator::new(host);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let (finalization, inbox) = finalization::channel(restart.clone());
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
@@ -126,9 +126,9 @@ impl LifecycleDriver {
             control: control::ControlDrainHandle(send),
             control_requests,
             restart: restart.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             finalization,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             finalization_inbox: Some(inbox),
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: stop::StopHandle(stop, restart),
@@ -165,7 +165,7 @@ impl LifecycleDriver {
     pub fn control_drain(&self) -> control::ControlDrainHandle {
         self.control.clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn finalization(&self) -> finalization::FinalizationHandle {
         self.finalization.clone()
     }
@@ -202,15 +202,16 @@ impl LifecycleDriver {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))] context: &product_exit::ProductExitContext,
     ) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        let host =
-            LoopHost::Owned {
-                host,
-                context,
-                #[cfg(target_os = "linux")]
-                inbox: Some(self.finalization_inbox.take().ok_or_else(|| {
+        let host = LoopHost::Owned {
+            host,
+            context,
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            inbox: Some(
+                self.finalization_inbox.take().ok_or_else(|| {
                     std::io::Error::other("finalization receiver already consumed")
-                })?),
-            };
+                })?,
+            ),
+        };
         #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let host = LoopHost::Shared(host);
         // The inbox guard already lives in this scope if validation fails.
@@ -268,7 +269,7 @@ impl LifecycleDriver {
         signals: OperatorSignals,
     ) -> std::io::Result<()> {
         // Shared callers cannot retain a live but unserviced receiver.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         drop(self.finalization_inbox.take());
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.validate_signals(&signals)?;
@@ -294,7 +295,7 @@ impl LifecycleDriver {
         signals: OperatorSignals,
         clock: &C,
     ) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         drop(self.finalization_inbox.take());
         self.run_loop(
             LoopHost::Shared(host),
@@ -406,14 +407,14 @@ impl LifecycleDriver {
                     let _ = request;
                 }
                 command = host.recv_finalization() => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                     if let Some(command) = command
                         && !host.dispatch(command, &self.finalization, &mut signals).await {
                         initial_receipts = signals.receipts();
                         clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref());
                         break Ok(());
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
                     let _ = command;
                 },
                 Some(request) = self.control_requests.recv() => {
@@ -588,7 +589,7 @@ impl LifecycleDriver {
         backend.close();
         let _ = shutdown.send(true);
         while clients.join_next().await.is_some() {}
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         self.restart.wait_for_resolution().await;
         // Connections of the servers that were replaced or stopped; the work they accepted is
         // not waited for here (only a planned restart does).

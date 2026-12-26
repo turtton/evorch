@@ -23,14 +23,14 @@ use diagnostic::{FailureCause, classify_failure};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod clean_stop;
 mod finalization;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use finalization::FinalizationEnvironment;
 pub use finalization::FinalizationTarget;
 mod force;
 use force::ForcePhase;
 pub use force::{PreparationPolicy, SNAPSHOT_FORMAT_VERSION};
 mod preparing;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod resolution;
 mod stop;
 const PREPARATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -61,7 +61,7 @@ impl RestartPhase {
 
 enum PrepareError {
     Runtime(RuntimeError),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Ledger(PreparationFailure, Option<FailureCause>),
 }
 impl From<RuntimeError> for PrepareError {
@@ -101,11 +101,11 @@ pub struct RestartSnapshot {
     pub cancel_reason: Option<RestartCancelReason>,
     /// The current attempt's wait, or how the last one ended.
     pub diagnostic: Option<AttemptDiagnostic>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub refusal:
         Option<workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal>,
     /// Pre-admission resolver reservation; there is no restart ID at this stage.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub resolving: Option<workbench_protocol::namespaces::lifecycle::restart::RestartResolution>,
 }
 struct State {
@@ -113,7 +113,7 @@ struct State {
     clean_stop: Option<clean_stop::CleanStop>,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     shutdown_watchdog: Option<crate::lifecycle::shutdown_watchdog::Observer>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     resolution: Option<Arc<resolution::Reservation>>,
     idle_exit_claimed: bool,
     id: Option<RestartId>,
@@ -126,7 +126,7 @@ struct State {
     recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
     finalization:
         Option<Arc<tokio::sync::Mutex<workbench_host::bootstrap::planned_exit::PlannedExit>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     recipe_source: Option<Arc<public::RecipeSourceProof>>,
     capture_started: bool,
     force: ForcePhase,
@@ -173,7 +173,7 @@ impl State {
             .filter(|owned| Some(owned.id) == self.id)
     }
     fn retains_process(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if self.resolution.is_some() {
             return true;
         }
@@ -265,7 +265,10 @@ impl RestartCoordinator {
                     all(target_os = "macos", target_arch = "aarch64")
                 ))]
                 clean_stop: None,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
                 resolution: None,
                 idle_exit_claimed: false,
                 id: None,
@@ -277,7 +280,10 @@ impl RestartCoordinator {
                 sealed: None,
                 recipes: None,
                 finalization: None,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
                 recipe_source: None,
                 capture_started: false,
                 force: ForcePhase::default(),
@@ -379,9 +385,9 @@ impl RestartCoordinator {
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
             diagnostic,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             refusal: state.pre_attempt_refusal(operation),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             resolving: state
                 .resolution
                 .as_ref()
@@ -434,8 +440,10 @@ impl RestartCoordinator {
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         policy: impl Into<PreparationPolicy>,
-        #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
-        #[cfg(not(target_os = "linux"))] recipe_source: Option<()>,
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        recipe_source: Option<Arc<public::RecipeSourceProof>>,
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+        recipe_source: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
         ledger: Option<&storage::ThreadLedgerObservation>,
     ) -> Result<RestartId, RuntimeError> {
@@ -445,7 +453,7 @@ impl RestartCoordinator {
             recipe_source,
             operation,
             ledger,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             None,
         )
     }
@@ -453,17 +461,19 @@ impl RestartCoordinator {
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         policy: impl Into<PreparationPolicy>,
-        #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
-        #[cfg(not(target_os = "linux"))] _: Option<()>,
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        recipe_source: Option<Arc<public::RecipeSourceProof>>,
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))] _: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
         ledger: Option<&storage::ThreadLedgerObservation>,
-        #[cfg(target_os = "linux")] reservation: Option<&resolution::ResolutionLease>,
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        reservation: Option<&resolution::ResolutionLease>,
     ) -> Result<RestartId, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.idle_exit_claimed {
             return Err(RuntimeError::RestartBusy);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         match (&state.resolution, reservation) {
             (None, None) => {}
             (Some(active), Some(lease)) if lease.authorizes(active) => {}
@@ -508,7 +518,7 @@ impl RestartCoordinator {
             self.0.gate.release_restart_admission();
             return Err(RuntimeError::RestartLedgerChanged);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             state.resolution = None;
         }
@@ -526,7 +536,7 @@ impl RestartCoordinator {
         state.operation = operation;
         state.preparation_stage = PreparationStage::EvaluationDrain;
         state.recipes = recipes;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             state.recipe_source = recipe_source;
         }
@@ -612,7 +622,7 @@ impl RestartCoordinator {
             .gate
             .sealed(&self.0.runtime, id.generation, fence)
             .await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             let source = self.0.state.lock().unwrap().recipe_source.clone();
             if let Some(expected) = source {
@@ -776,7 +786,7 @@ impl RestartCoordinator {
                                     self.publish(&mut state, RestartPhase::Sealed);
                                     None
                                 }
-                                #[cfg(target_os = "linux")]
+                                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                                 Err(PrepareError::Ledger(reason, cause)) => Some((None, reason, cause)),
                                 Err(PrepareError::Runtime(RuntimeError::RestartRefusedByApprovals { pending })) => {
                                     Some((
@@ -907,7 +917,7 @@ impl RestartCoordinator {
         state.joined_operations.clear();
         state.attempt = None;
         state.recipes = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             state.recipe_source = None;
         }
@@ -1066,7 +1076,7 @@ impl RestartCoordinator {
         if !state.capture_started {
             Self::abort_worker(&mut state);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         state.cancel_resolution();
         state.id = None;
         // An owner still waiting in runtime must not settle a shut-down state.

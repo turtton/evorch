@@ -233,6 +233,17 @@ impl SignalObserver {
     ///
     /// # Errors
     /// The kqueue could not be read.
+    pub fn any_unconsumed(&mut self, consumed: &Counts) -> io::Result<bool> {
+        let delivered = self.delivered()?;
+        Ok(SHUTDOWN_SIGNALS
+            .into_iter()
+            .any(|s| delivered.of(s) > consumed.of(s)))
+    }
+
+    /// [`Self::any_unconsumed`], naming the signals.
+    ///
+    /// # Errors
+    /// The kqueue could not be read.
     pub fn unconsumed(&mut self, consumed: &Counts) -> io::Result<Vec<libc::c_int>> {
         let delivered = self.delivered()?;
         Ok(SHUTDOWN_SIGNALS

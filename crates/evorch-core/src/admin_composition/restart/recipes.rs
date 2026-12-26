@@ -1,7 +1,7 @@
 //! Current recipe evidence. Only initial admission can publish a missing
 //! binding, from current sidebar authority, never from a saved recipe.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use crate::restart::public::{LedgerVerification, RecipeLedgerKeys, RecipeSource, ledger_keys};
 use crate::restart::public::{
     ObservedRecipes, RecipeLedgers, RecipeThreadLedger, RecipeThreadState, Recipes,
@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use workbench_host::admin::{AdminIo, AdminReader};
 use workbench_host::{
     admin::AdminFailure,
@@ -33,9 +33,9 @@ pub struct HostRecipeSource {
     runtime: AgentRuntime,
     host: Arc<Mutex<CommandHost>>,
     storage: storage::StorageConfig,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     reader: Arc<AdminReader>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     writer: storage::StorageHandle,
     archive: Option<SidebarArchiveReader>,
 }
@@ -148,9 +148,9 @@ impl HostRecipeSource {
             runtime: host.runtime.clone(),
             host: host.host.clone(),
             storage: host.storage_config().clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             reader: host.admin.reader().clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             writer: host.storage_writer().clone(),
             archive: host
                 .host
@@ -187,7 +187,7 @@ impl HostRecipeSource {
             })?;
         inventory_unchanged(expected, &current)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     async fn collect_current(
         &self,
         cause: &mut Option<PreparationCause>,
@@ -380,7 +380,7 @@ impl HostRecipeSource {
     }
 }
 /// The public restart's source (Linux only until ADR 0054 plan step 5).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl RecipeSource for HostRecipeSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         Box::pin(async { self.collect_current(&mut None).await })
@@ -494,7 +494,7 @@ fn inventory_unchanged(
     }
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn inventory_error(error: runtime::RuntimeError) -> AdminFailure {
     match error {
         runtime::RuntimeError::RestartObservationChanged => conflict(),
@@ -800,5 +800,8 @@ fn conflict() -> AdminFailure {
     )
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod tests;

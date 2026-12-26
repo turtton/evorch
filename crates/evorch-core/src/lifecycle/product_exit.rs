@@ -13,6 +13,17 @@ pub type EntryMask = core_instance::handoff::BlockedShutdownSignals;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub type EntryMask = super::signals::BlockedShutdownSignals;
 
+/// The core-instance policy the planned exec checks and passes to the successor.
+#[cfg(target_os = "linux")]
+pub fn exec_policy(mask: &EntryMask) -> &core_instance::handoff::BlockedShutdownSignals {
+    mask
+}
+/// The core-instance policy the planned exec checks and passes to the successor.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn exec_policy(mask: &EntryMask) -> &core_instance::handoff::BlockedShutdownSignals {
+    mask.exec_policy()
+}
+
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
 pub struct ProductOptions {
     config_dir: PathBuf,
