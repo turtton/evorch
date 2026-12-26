@@ -90,6 +90,7 @@ use crate::{
     AgentContext, AgentInvocationContext, AgentModel, ExecutionPolicy, InterruptKind, RunConfig,
     RunId, RunInterrupt, RunMailbox, RunState, WorkspaceInspection,
 };
+pub(crate) use messages::format_agent_message;
 pub(crate) use tool_calls::standard_tool_specs;
 
 pub(crate) struct RunTask {
