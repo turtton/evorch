@@ -156,6 +156,8 @@ jobs:
       # failures, name collisions, timeout and interruption.
       - name: Reproduction wrapper regression tests
         run: scripts/tests/test_reproduce_under_limits.sh
+      - name: Disk guard
+        run: scripts/tests/test_disk_guard.sh
       # The sccache cache: the key, the server settings, the statistics and the
       # decision to save (mock sccache, rustc and gh), and which generations the
       # retirement may delete (fixtures in the shape of the cache listing API).
