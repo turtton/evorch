@@ -84,11 +84,12 @@ wiremock = "0.6"
 # --- Dev-build bloat mitigation ---
 # Full debuginfo across the ~704-crate dep tree (wgpu/egui stack) produced
 # ~750MB test binaries and 200G+ target dirs. Strip dependency debuginfo
-# entirely and keep only line tables for workspace crates, so backtraces and
-# panic messages keep file:line for OUR code (dep frames keep symbols only).
-# The main `ci` job forces CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0
-# (env overrides this manifest); other CI jobs (browser-e2e, cef-e2e)
-# pick up this slimmer profile to reduce their disk/link load.
+# entirely and keep only line tables for workspace crates, so `cargo build` and
+# `cargo run` backtraces keep file:line for OUR code (dep frames keep symbols
+# only). Test builds go further, see [profile.test] below.
+# The Linux and Windows CI test jobs set CARGO_PROFILE_DEV_DEBUG=0 /
+# CARGO_PROFILE_TEST_DEBUG=0 (env overrides this manifest); the macOS jobs do
+# not, so they use the values written here.
 # Tradeoff: variable inspection in a debugger needs the escape-hatch profile below.
 [profile.dev]
 debug = "line-tables-only"
@@ -103,6 +104,18 @@ opt-level = 3
 
 # Named GUI dependency overrides live in .cargo/config.toml so dependency
 # caches include their optimization settings in the cache key.
+
+# Test builds (`cargo test`, `cargo nextest`; lib dependencies included) carry
+# no debuginfo, to shrink test executables and rebuilds. Measured on runtime,
+# storage and gui (129 test executables): 32.5 -> 21.8 GiB; a rebuild after a
+# runtime lib edit got ~39% faster with incremental compilation, ~28% without.
+# A panic still reports its file:line and backtraces keep function names, but
+# backtrace frames lose file:line. To get them back for one test:
+#   RUST_BACKTRACE=1 CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+#     cargo test -p <crate> --test <target> <filter>
+# Details and timings: docs/dev/development.md.
+[profile.test]
+debug = 0
 
 # The release profile stays at Cargo's defaults. Measured on the shipped
 # binaries (2026-10, `-p evorch -p gui`): lto = "thin" grew them ~1.3% and made
