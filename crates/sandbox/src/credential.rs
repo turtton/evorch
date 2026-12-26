@@ -173,15 +173,12 @@ pub fn file_secret_exists(dir: impl AsRef<Path>, key: &str) -> Result<bool, Cred
     let bytes = match std::fs::read(dir.as_ref().join("credentials.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(CredentialError::Io {
-                detail: error.to_string(),
-            });
-        }
+        Err(error) => return Err(io_error(error)),
     };
+    // Fixed words: the parser's message can quote the file, which holds secrets.
     let values: HashMap<String, String> =
-        serde_json::from_slice(&bytes).map_err(|error| CredentialError::Malformed {
-            detail: error.to_string(),
+        serde_json::from_slice(&bytes).map_err(|_| CredentialError::Malformed {
+            detail: "credentials.json is not a map of strings".to_owned(),
         })?;
     Ok(values.contains_key(key))
 }
