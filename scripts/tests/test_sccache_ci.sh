@@ -98,6 +98,12 @@ prefix="evorch-ci-sccache-v1-runtime-debug-Linux-X64-$tool-sc0.18.0-g"
 [[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan runtime-debug: key: $out"
 [[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/runtime-debug" ]] || fail "plan runtime-debug: dir: $out"
 [[ "$(sed -n 's/^size=//p' <<< "$out")" == "344M" ]] || fail "plan runtime-debug: size: $out"
+# The darwin-release purpose (macos-core-product) likewise, apart from the Linux product's.
+out=$(sc "$d" "$script" plan darwin-release)
+prefix="evorch-ci-sccache-v1-darwin-release-Linux-X64-$tool-sc0.18.0-g"
+[[ "$(sed -n 's/^prefix=//p' <<< "$out")" == "$prefix" ]] || fail "plan darwin-release: prefix: $out"
+[[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/darwin-release" ]] || fail "plan darwin-release: dir: $out"
+[[ "$(sed -n 's/^size=//p' <<< "$out")" == "320M" ]] || fail "plan darwin-release: size: $out"
 
 # start: the server gets the directory and the limit, and a server with others is refused.
 d="$work/start"
