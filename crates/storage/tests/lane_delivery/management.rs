@@ -1,7 +1,11 @@
 //! Public single-writer integration at claim/receipt/management boundaries.
 use super::*;
 use storage::lane_management::*;
-fn manage(f: &Fixture, revision: u64, action: LaneManagementAction) -> LaneManagementResult {
+pub(super) fn manage(
+    f: &Fixture,
+    revision: u64,
+    action: LaneManagementAction,
+) -> LaneManagementResult {
     f.h()
         .apply_lane_management_transition(
             LaneManagementRequest {
