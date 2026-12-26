@@ -15,7 +15,7 @@ use super::primary_action::{self, Primary};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
 use super::{
-    Activity, ConversationIo, ConversationPane, continue_action, stop_action, stop_target,
+    Activity, ConversationIo, ConversationPane, HeldSend, continue_action, stop_action, stop_target,
 };
 use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
@@ -942,6 +942,7 @@ pub(super) fn composer(
                     {
                         if submit(pane, io, project, thread, role, effects) {
                             primary_action::lock(ui, thread);
+                            draw_held(ui, pane);
                         }
                         input.request_focus();
                     }
@@ -977,6 +978,7 @@ pub(super) fn composer(
         effects,
     ) {
         primary_action::lock(ui, thread);
+        draw_held(ui, pane);
     }
     // The panel below the transcript is sized from the last pass, so a list of
     // completions or files that appears or goes is laid out again at once instead of
@@ -1312,6 +1314,16 @@ fn release_waiting_send(
     submit(pane, io, project, thread, role, effects)
 }
 
+/// A send that was held is queued and drawn by another pass, asked for at once: within this
+/// frame when one more pass is allowed, else as the next frame.
+fn draw_held(ui: &egui::Ui, pane: &ConversationPane) {
+    if pane.held.is_some() {
+        ui.ctx()
+            .request_discard("a message is held for the next pass");
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Carries out a slash command, or sends the draft as a message.
 fn submit(
     pane: &mut ConversationPane,
@@ -1468,10 +1480,11 @@ fn submit(
         };
         Some(review)
     };
+    let submission = uuid::Uuid::new_v4().to_string();
     let chat = SendChat {
         project: project.clone(),
         thread: thread.clone(),
-        submission_id: SubmissionId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        submission_id: SubmissionId::new(submission.clone()).unwrap(),
         composer_role: role,
         text: draft.text.clone(),
         skills,
@@ -1492,10 +1505,27 @@ fn submit(
     } else {
         Command::Conversation(ConversationCommand::CreateExecution(chat))
     };
-    effects.push(Effect::send(Action::Command {
+    let action = Action::Command {
         command,
         draft: Some((thread.to_string(), draft.revision)),
-    }));
+    };
+    // The desktop holds the message for one pass: it is drawn as sending now and queued in the
+    // next one.
+    if io.web_outbox.desktop() {
+        if pane.held.is_some() {
+            return false;
+        }
+        pane.held = Some(HeldSend::take(
+            draft,
+            thread.clone(),
+            submission,
+            action,
+            (io.projection, io.epoch, io.syncing),
+            super::ready_files(io.attachment_drafts, thread.as_str()),
+        ));
+    } else {
+        effects.push(Effect::send(action));
+    }
     pane.notices.remove(thread.as_str());
     if unlisted {
         pane.notice(thread, SKILLS_UNLISTED.into());

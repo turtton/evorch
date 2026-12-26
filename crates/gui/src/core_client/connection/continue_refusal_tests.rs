@@ -8,7 +8,7 @@ use workbench_protocol::{
     commands::{ComposerRole, ContinueChat, SendChat},
     envelope::{ReplyPayload, ReplyResult, RequestBody},
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
-    ids::SubmissionId,
+    ids::{AttachmentId, SubmissionId},
     queries::CommandReceipt,
 };
 
@@ -61,25 +61,73 @@ async fn answer(
     draft: Option<(String, u64)>,
     answer: ReplyResult,
 ) {
+    answer_with(shared, ctx, command, draft, answer, &[]).await;
+}
+
+/// The discard of one of the uploads in `discards`, answered and struck off; anything else is
+/// not expected.
+fn answer_discard(
+    core: &mut workbench_client::fake::FakeServer,
+    request: &workbench_protocol::envelope::RequestEnvelope,
+    discards: &mut Vec<AttachmentId>,
+) {
+    let RequestBody::Command(Command::Conversation(ConversationCommand::DiscardAttachment {
+        attachment_id,
+    })) = &request.body
+    else {
+        panic!("unexpected request: {:?}", request.body);
+    };
+    let at = discards
+        .iter()
+        .position(|id| id == attachment_id)
+        .unwrap_or_else(|| panic!("unexpected discard: {attachment_id}"));
+    discards.remove(at);
+    core.reply(&request.request_id, accepts());
+}
+
+/// Nothing further reaches the core.
+async fn nothing_more(client: WorkbenchClient, mut core: workbench_client::fake::FakeServer) {
+    drop(client);
+    core.close();
+    if let Some(request) = core.recv_request().await {
+        panic!("nothing was resent, but: {:?}", request.body);
+    }
+}
+
+/// [`answer`], where the accepted message's files are then discarded from `discards`.
+pub(super) async fn answer_with(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    command: Command,
+    draft: Option<(String, u64)>,
+    answer: ReplyResult,
+    discards: &[AttachmentId],
+) {
     let mut pending = Pending::command(&command, draft);
     pending.issue(shared);
     let (client, mut core) = connect().await;
     let mut uncertain = Vec::new();
+    let mut discards = discards.to_vec();
     tokio::join!(
         send_command(&client, shared, ctx, &mut uncertain, command, pending),
         async {
             let request = core.recv_request().await.unwrap();
             core.reply(&request.request_id, answer);
+            while !discards.is_empty() {
+                let request = core.recv_request().await.unwrap();
+                answer_discard(&mut core, &request, &mut discards);
+            }
         },
     );
     assert!(uncertain.is_empty());
+    nothing_more(client, core).await;
 }
 
-fn accepts() -> ReplyResult {
+pub(super) fn accepts() -> ReplyResult {
     ReplyResult::Success(ReplyPayload::Command(CommandReply::accepted()))
 }
 
-fn refuses(reason: &str) -> ReplyResult {
+pub(super) fn refuses(reason: &str) -> ReplyResult {
     ReplyResult::Error(refusal(reason))
 }
 
@@ -91,7 +139,17 @@ async fn lose(
     uncertain: &mut Vec<(RequestId, Pending)>,
     command: Command,
 ) -> RequestId {
-    let mut pending = Pending::command(&command, None);
+    lose_with(shared, ctx, uncertain, command, None).await
+}
+
+pub(super) async fn lose_with(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    uncertain: &mut Vec<(RequestId, Pending)>,
+    command: Command,
+    draft: Option<(String, u64)>,
+) -> RequestId {
+    let mut pending = Pending::command(&command, draft);
     pending.issue(shared);
     let (client, mut core) = connect().await;
     let (_, request_id) = tokio::join!(
@@ -110,21 +168,33 @@ async fn reconcile(
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
+    states: Vec<(RequestId, CommandReceiptState)>,
+) {
+    reconcile_with(shared, ctx, uncertain, states, &[]).await;
+}
+
+/// [`reconcile`], where a message found applied then has its files discarded from `discards`.
+pub(super) async fn reconcile_with(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    uncertain: &mut Vec<(RequestId, Pending)>,
     mut states: Vec<(RequestId, CommandReceiptState)>,
+    discards: &[AttachmentId],
 ) {
     let (client, mut core) = connect().await;
     let mut held = Vec::new();
-    let asked = uncertain.len();
+    let mut discards = discards.to_vec();
     tokio::join!(
         reconcile_uncertain(&client, shared, ctx, uncertain, &mut held),
         async {
-            for _ in 0..asked {
+            while !states.is_empty() || !discards.is_empty() {
                 let query = core.recv_request().await.unwrap();
                 let RequestBody::Query(Query::Projection(ProjectionQuery::GetCommandReceipt {
                     request_id,
                 })) = &query.body
                 else {
-                    panic!("only a receipt is asked for: {:?}", query.body);
+                    answer_discard(&mut core, &query, &mut discards);
+                    continue;
                 };
                 let at = states.iter().position(|(id, _)| id == request_id).unwrap();
                 let (_, state) = states.remove(at);
@@ -141,9 +211,7 @@ async fn reconcile(
         },
     );
     assert!(held.is_empty());
-    drop(client);
-    core.close();
-    assert!(core.recv_request().await.is_none(), "nothing was resent");
+    nothing_more(client, core).await;
 }
 
 fn outcome(shared: &Arc<Mutex<Shared>>, thread: &str) -> Option<(u64, Option<String>)> {
@@ -155,13 +223,13 @@ fn outcome(shared: &Arc<Mutex<Shared>>, thread: &str) -> Option<(u64, Option<Str
         .cloned()
 }
 
-fn applied() -> CommandReceiptState {
+pub(super) fn applied() -> CommandReceiptState {
     CommandReceiptState::Applied {
         reply: CommandReply::accepted(),
     }
 }
 
-fn rejected(reason: &str) -> CommandReceiptState {
+pub(super) fn rejected(reason: &str) -> CommandReceiptState {
     CommandReceiptState::Rejected {
         error: refusal(reason),
     }
