@@ -942,6 +942,7 @@ async fn finished_candidate(
         phase: providers::sdk_boundary::FinishedPhase::Error,
         unknown: true,
         completed: None,
+        lane: crate::sdk_finished::LaneAccept::None,
     });
     let mut candidate = state.context.clone();
     let mut events = Vec::new();
