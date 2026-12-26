@@ -21,6 +21,7 @@ use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
 use crate::core_client::Draft;
+use crate::core_client::click_ops::{self, Kind, Target};
 use crate::core_client::connection::Action;
 use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
@@ -428,6 +429,14 @@ pub(super) fn composer(
             // Hints about what Send will do belong with the input, not with the scrollable
             // settings. Their full wrapped height takes priority on a very short viewport.
             let top = ui.cursor().top();
+            // Above the input row, so that a line appearing does not move the button.
+            click_ops::lines(
+                ui,
+                &[
+                    Target::Stop(thread.clone()),
+                    Target::Continue(thread.clone()),
+                ],
+            );
             if compact_space.is_some() {
                 super::queue::reattach_hint(ui, io, thread);
             }
@@ -646,7 +655,16 @@ pub(super) fn composer(
                     // The one button at the right end: Stop, Stop agents, Queue or Send. It is off
                     // for a moment after a send, as the Queue that was just pressed turns into
                     // Stop once the draft is empty.
-                    let primary_enabled = !primary_action::locked(ui, thread)
+                    let clicks = click_ops::shown(ui.ctx());
+                    let pending = match primary {
+                        p if p.stops() => stop
+                            .filter(|stop| clicks.stopping(stop))
+                            .map(|_| Kind::Stop),
+                        Primary::Continue => clicks.pending(&Target::Continue(thread.clone())),
+                        _ => None,
+                    };
+                    let primary_enabled = pending.is_none()
+                        && !primary_action::locked(ui, thread)
                         && if primary.stops() || primary == Primary::Continue {
                             !io.sync_shown
                         } else {
@@ -672,8 +690,19 @@ pub(super) fn composer(
                             web_dom::round_button_size(),
                         )
                     } else {
-                        primary_action::show(ui, primary, primary_enabled, round, &target).clicked()
+                        primary_action::show(
+                            ui,
+                            primary,
+                            (primary_enabled, pending.map(Kind::progress)),
+                            round,
+                            &target,
+                        )
+                        .clicked()
                     };
+                    if primary_pressed && (primary.stops() || primary == Primary::Continue) {
+                        // This frame is drawn again, so that it shows the button as waiting.
+                        ui.ctx().request_discard("show the button as waiting");
+                    }
                     if primary_pressed && primary == Primary::Continue {
                         effects.push(Effect::send(continue_action(
                             project,
@@ -932,8 +961,10 @@ pub(super) fn composer(
                             .filter(|stop| {
                                 !matches!(stop.expected, ObservedStop::AutomaticWakeFailure { .. })
                             })
+                            && !click_ops::shown(ui.ctx()).stopping(stop)
                         {
                             effects.push(Effect::send(stop_action(stop)));
+                            ui.ctx().request_discard("show the button as waiting");
                         }
                         input.request_focus();
                     } else if (send || enter)

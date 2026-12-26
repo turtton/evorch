@@ -2,6 +2,7 @@
 use web_time::Instant;
 
 use crate::core_client::cache::Cache;
+use crate::core_client::click_ops::{ClickOps, STOP_UNCONFIRMED, STOPPING, Stage};
 use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
@@ -17,10 +18,9 @@ use crate::panes::run_card_widgets::{
     run_card_header, stop_run_button,
 };
 use crate::panes::tab_attention::run_phase;
-use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::{ThreadRunPhase, palette, phase_color, phase_hint, phase_label};
-use crate::theme::widgets::{ghost, icon_text, metric_detailed};
+use crate::theme::widgets::{ghost, metric_detailed, status_lines_in_view};
 use workbench_protocol::{
     namespaces::{
         diagnostics::RunUsage,
@@ -116,7 +116,7 @@ pub(super) fn run_card(
     run: &RunDetail,
     shown: Shown,
     card_metrics: CardMetrics<'_>,
-    stop_failure: Option<&str>,
+    stops: &ClickOps<workbench_protocol::ids::RunId, ()>,
 ) -> (Option<CardAction>, bool) {
     let wall = card_metrics.wall;
     let id = run.summary.id.as_str();
@@ -161,13 +161,23 @@ pub(super) fn run_card(
                 {
                     action = Some(CardAction::Drill);
                 }
-                if stop_run_button(ui, id, is_stoppable(run)) {
+                let waiting = stops.get(&run.summary.id).map(|_| STOPPING);
+                if stop_run_button(ui, id, is_stoppable(run), waiting) {
                     action = Some(CardAction::Stop);
                 }
-                if let Some(why) = stop_failure.filter(|_| is_stoppable(run)) {
-                    stop_failed_mark(ui, why);
-                }
             });
+            if is_stoppable(run) {
+                let lost = stops
+                    .get(&run.summary.id)
+                    .filter(|op| matches!(op.stage, Stage::Unknown(_)))
+                    .map(|_| STOP_UNCONFIRMED);
+                let lines: Vec<&str> = lost
+                    .into_iter()
+                    .chain(stops.note(&run.summary.id))
+                    .collect();
+                let place = ui.scope_id().with(("stop-lines", id));
+                status_lines_in_view(ui, place, &lines);
+            }
             action
         })
     });
@@ -176,16 +186,6 @@ pub(super) fn run_card(
         ui.ctx().request_repaint_after(WALL_REPAINT);
     }
     (row.inner, visible)
-}
-
-/// A small warning icon beside Stop when the last Stop of the run failed; `why` is its hover text.
-fn stop_failed_mark(ui: &mut egui::Ui, why: &str) {
-    let response = ui.add(
-        egui::Label::new(icon_text(icons::WARNING_CIRCLE).color(palette().WARNING_FG))
-            .sense(egui::Sense::hover()),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Stop failed"));
-    response.on_hover_text(why);
 }
 
 /// Whether Stop is offered: only a run the runtime still holds and that is

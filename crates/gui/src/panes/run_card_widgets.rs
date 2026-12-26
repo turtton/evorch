@@ -11,7 +11,9 @@ use super::phase_glyph::{Glyph, glyph};
 use crate::theme::icons;
 use crate::theme::text::{muted, semibold};
 use crate::theme::tokens::{SP_2, palette};
-use crate::theme::widgets::{copy_id_button, empty_state, ghost, halo_dot, soft_frame};
+use crate::theme::widgets::{
+    copy_id_button, empty_state, ghost, halo_dot, hidden_text, pending_button, soft_frame,
+};
 
 /// The first line of a run card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,11 +122,31 @@ pub fn open_pane_button(ui: &mut egui::Ui) -> bool {
 }
 
 /// Stop with a two-click confirmation per run, using egui's frame time. A run
-/// that cannot be stopped draws nothing and forgets a pending confirmation.
-pub fn stop_run_button(ui: &mut egui::Ui, run_id: &str, stoppable: bool) -> bool {
+/// that cannot be stopped draws nothing and forgets a pending confirmation. While `waiting`
+/// names what the confirmed Stop waits for, the button shows a spinner and cannot be pressed.
+///
+/// The button is as wide as its confirmation in every state, so that it never changes size.
+pub fn stop_run_button(
+    ui: &mut egui::Ui,
+    run_id: &str,
+    stoppable: bool,
+    waiting: Option<&str>,
+) -> bool {
     let id = ui.make_persistent_id(("stop-run-confirmation", run_id));
     if !stoppable {
         ui.ctx().data_mut(|data| data.remove::<f64>(id));
+        return false;
+    }
+    let confirm = egui::WidgetText::from("Confirm?").into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let size = egui::vec2(confirm.size().x + 2.0 * ui.spacing().button_padding.x, 0.0);
+    if let Some(progress) = waiting {
+        let button = ghost(hidden_text("Stop")).min_size(size);
+        pending_button(ui, button, progress);
         return false;
     }
     let now = ui.input(|input| input.time);
@@ -142,7 +164,9 @@ pub fn stop_run_button(ui: &mut egui::Ui, run_id: &str, stoppable: bool) -> bool
     } else {
         muted("Stop")
     };
-    let response = ui.add(ghost(text)).on_hover_text("Stop this agent run");
+    let response = ui
+        .add(ghost(text).min_size(size))
+        .on_hover_text("Stop this agent run");
     if response.clicked() {
         if deadline.is_some() {
             ui.ctx().data_mut(|data| data.remove::<f64>(id));

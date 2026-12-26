@@ -7,7 +7,10 @@ use super::{
     run_tabs::RunPane,
     shell::Effect,
 };
-use crate::theme::{icons, widgets::accessible};
+use crate::theme::{
+    icons,
+    widgets::{accessible, hidden_text, pending_button, status_lines_in_view},
+};
 use chrono::{DateTime, Local};
 use egui::Ui;
 use std::collections::BTreeMap;
@@ -915,6 +918,7 @@ fn row(
             _ => {}
         }
     });
+    let mut unconfirmed = false;
     ui.horizontal_wrapped(|ui| {
         let who = match &r.creator {
             conversation::ReminderCreator::Human => "by you".to_owned(),
@@ -980,11 +984,13 @@ fn row(
         if !r.state.is_undelivered() {
             return;
         }
-        if let Some(mark) = model
+        if let Some(lost) = model
             .cancels
-            .mark(&(project.clone(), thread.clone()), &r.id)
+            .waiting(&(project.clone(), thread.clone()), &r.id)
         {
-            ui.label(mark);
+            let button = egui::Button::new(hidden_text("Cancel"));
+            pending_button(ui, button, "Cancelling…");
+            unconfirmed = lost;
         } else if ui
             .add_enabled(!model.busy(), egui::Button::new("Cancel"))
             .clicked()
@@ -1001,6 +1007,9 @@ fn row(
             ui.ctx().request_discard("show the reminder as cancelling");
         }
     });
+    let lost = unconfirmed.then_some("Cancel unconfirmed… Reading the latest state.");
+    let place = ui.scope_id().with("reminder-lines");
+    status_lines_in_view(ui, place, lost.as_slice());
 }
 
 pub(super) fn card(ui: &mut Ui, message: &CommittedMessage, effects: &mut Vec<Effect>) {
