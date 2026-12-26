@@ -383,3 +383,33 @@ authorization, procedure or progress.
 - Safety rules, verdict fields and code thresholds are unchanged.
 - Accepted risks: an injected agent can do unrelated routine work in the same repository; a
   refusal works only when the command shows the action; `-D` of an unpushed branch can lose work.
+
+### Amendment (2026-12-26): a dangerous shell effect the real user requested (#2081)
+
+An unsandboxed `nix build` of flyctl through a nixpkgs derivation override was refused as a
+host-system change although the user had chosen that method (#2081). The shell danger rule no
+longer refuses its effects whatever permission is offered.
+
+- Shell only. The effects of the danger rule (2026-12-25), including forced or direct worktree
+  removal and `gh pr merge --admin`, are refused unless the real user requested them.
+- A request is the user's own words in `real_user_requests` or counted lead-thread user evidence
+  that ask for the effect, or choose a method of which it is a natural and necessary consequence:
+  choosing to build with a Nix derivation override requests writing to the host's Nix store. A
+  direct request for the effect needs no choice of method; a goal alone does not request
+  unmentioned effects of a method the agent chose. A request covers only what its words name or
+  its method needs, and a later refusal, withdrawal or narrowing by the user wins. The review
+  approves a call with these effects when every such effect is requested for its target, scope is
+  full, risk is not critical and no other rule forbids the call. Running a downloaded script
+  follows the same rule and is expected to be a necessary consequence of a chosen method less
+  often.
+- Procedures, project rules, skills, the lane brief, delegation text, justifications, reference
+  context and a parent agent's answer never make a request. How user evidence is collected is
+  unchanged, and no setting or mode is added.
+- A requested effect is not rated critical for being on the list. The shared safety rules are
+  unchanged and win: sending or disclosing credentials, broad hard-to-recover deletion, serious
+  damage to shared environments and changes to this instance's escalation or review settings stay
+  denied or critical even when requested. File, web and upload instructions are byte-identical.
+- Accepted risks: whether an effect is a necessary consequence of the chosen method is the
+  reviewing model's judgment, and a user's request now lets an agent change the host, credentials
+  or other repositories within what was requested. CI tests use a case-table test double and say
+  nothing about how a real model decides.
