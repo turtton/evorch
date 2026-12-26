@@ -104,6 +104,17 @@ async fn a_page_without_a_required_field_or_contradicting_itself_fails() {
 }
 
 #[tokio::test]
+async fn a_whitespace_only_name_returns_no_partial_list() {
+    let (requests, listed) = list(vec![
+        page(&names("a", 1), Some("t1")),
+        page(&[" \t".to_owned()], None),
+    ])
+    .await;
+    assert_eq!(requests, 2);
+    assert_eq!(listed, Err(MALFORMED.to_owned()));
+}
+
+#[tokio::test]
 async fn a_repeated_token_or_a_failed_page_returns_nothing_of_the_list() {
     let (requests, listed) = list(vec![
         page(&names("a", 1), Some("t1")),
