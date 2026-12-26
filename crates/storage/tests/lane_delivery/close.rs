@@ -84,7 +84,42 @@ fn a_ready_without_any_artifact_or_review_closes_on_the_leads_judgement_alone() 
         stored
     });
     assert_eq!(f.count("lane_closes"), 1);
-    assert_eq!(closed_notices(&f), 1);
+    assert_eq!(closed_notices(&f), 0);
+}
+
+#[test]
+fn a_leads_own_close_is_recorded_without_notifying_it_and_a_human_close_still_notifies() {
+    let closed_keys = |f: &Fixture| -> u64 {
+        f.sql()
+            .query_row(
+                "SELECT COUNT(*) FROM lane_delivery_keys WHERE event_kind='closed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    let request = close_now(&f);
+    let closed = f.h().close_lane(request.clone()).unwrap();
+    assert_eq!(
+        f.h().current_lane_close("lane-1".into()).unwrap(),
+        Some(closed)
+    );
+    assert_eq!(
+        f.h().close_lane(request).unwrap().outcome,
+        LaneCloseOutcome::AlreadyClosed
+    );
+    assert_eq!((closed_notices(&f), closed_keys(&f)), (0, 0));
+
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    f.h()
+        .close_lane(human_close(&f, LaneCloseKind::HumanClosed))
+        .unwrap();
+    assert_eq!((closed_notices(&f), closed_keys(&f)), (1, 1));
 }
 
 #[test]
@@ -253,7 +288,7 @@ fn a_retry_returns_the_standing_close_and_never_reopens_a_cleared_one() {
     assert_eq!(again.close_id, first.close_id);
     assert_eq!(again.note, first.note);
     assert_eq!(f.count("lane_closes"), 1);
-    assert_eq!(closed_notices(&f), 1);
+    assert_eq!(closed_notices(&f), 0);
     // New input for the lane clears the close; the old request is stale, not a re-close.
     f.h()
         .accept_lane_user_input("lane-1".into(), user_receipt())
@@ -488,7 +523,7 @@ fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_
     revise_brief(&f, 7);
     assert_eq!(reason().archive_at_ns, None);
     assert_eq!(pending().as_deref(), Some("lane-1"));
-    assert_eq!(closed_notices(&f), 2);
+    assert_eq!(closed_notices(&f), 0);
 }
 
 #[test]
@@ -571,7 +606,7 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     assert_eq!(replay.close_id, first.close_id);
     assert_eq!(replay.outcome, LaneCloseOutcome::AlreadyClosed);
     assert_eq!(f.db().close_projection("lane-1").unwrap(), Some(observed));
-    assert_eq!(closed_notices(&f), 1);
+    assert_eq!(closed_notices(&f), 0);
 }
 
 #[test]
@@ -1211,7 +1246,9 @@ fn closing_a_lane_drops_its_read_notices_from_the_leads_listing_but_never_an_unr
     // An open lane keeps listing what was already read.
     assert_eq!(lead_kinds(&f), ["ready"]);
 
-    f.h().close_lane(close_now(&f)).unwrap();
+    f.h()
+        .close_lane(human_close(&f, LaneCloseKind::HumanClosed))
+        .unwrap();
     // The read Ready of the now closed lane leaves the listing; the unread Closed stays.
     assert_eq!(lead_kinds(&f), ["closed"]);
 
@@ -1225,6 +1262,16 @@ fn closing_a_lane_drops_its_read_notices_from_the_leads_listing_but_never_an_unr
             .len(),
         2
     );
+
+    // The lead's own close queues nothing, so nothing is left to list.
+    let f = Fixture::new();
+    started(&f);
+    f.h()
+        .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 3)
+        .unwrap();
+    deliver(&f, 10);
+    f.h().close_lane(close_now(&f)).unwrap();
+    assert!(lead_kinds(&f).is_empty());
 }
 
 /// The revisions one observation gives a lead: `(lane_id, ready_seq, management, request)`.

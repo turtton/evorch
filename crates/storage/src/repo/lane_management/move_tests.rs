@@ -310,6 +310,41 @@ fn a_move_hands_the_leads_questions_to_the_new_lead_and_keeps_the_users() {
     .unwrap();
 }
 
+// Given: a question the move handed to the new lead with a notice of its own
+// When: the lane reports waiting on it, then on a question nobody knows
+// Then: only the second report queues a milestone for the new lead
+#[test]
+fn a_waiting_report_after_a_move_is_covered_by_the_new_leads_notice() {
+    let f = Fixture::new(LanePolicy::Attached);
+    f.question();
+    f.mv("move", 1, "target");
+    assert_eq!(f.notices("target", "question").len(), 1);
+    let waiting = |question_ref: &str| {
+        crate::repo::lane_delivery::append_report(
+            f.c(),
+            "lane",
+            2,
+            LaneReportInput {
+                status: LaneStatus::Waiting,
+                summary: "asked".into(),
+                artifact_refs: vec![],
+                needs_human: true,
+                question_refs: vec![question_ref.into()],
+                reason_code: None,
+                producer: LaneReportProducer::LaneAgent,
+                artifact_revision: None,
+                failure_episode: None,
+            },
+            11,
+        )
+        .unwrap();
+    };
+    waiting("question-q-0");
+    assert!(f.notices("target", "milestone").is_empty());
+    waiting("question-unknown-0");
+    assert_eq!(f.notices("target", "milestone").len(), 1);
+}
+
 // Given: a question that fills the lead's page slot to the byte with the old lead's ID
 // When: the lane moves to a lead with the same, or a longer, thread ID
 // Then: the same length moves; one more byte is refused whole, with nothing changed

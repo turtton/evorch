@@ -514,10 +514,17 @@ async fn the_leads_notification_listing_omits_read_notices_of_a_lane_it_closed()
             .map(|n| n.notification_id.clone())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let full = ids(&db
+    let ledger = db
         .handle()
         .lane_inbox(lead_thread.clone(), String::new())
-        .unwrap());
+        .unwrap();
+    assert!(
+        ledger
+            .iter()
+            .all(|n| !matches!(n.kind, event_bus::lane::LaneNotificationKind::Closed { .. })),
+        "the lead's own close queued no notice to itself: {ledger:?}"
+    );
+    let full = ids(&ledger);
     let unread = ids(&db
         .handle()
         .lane_lead_inbox(lead_thread, String::new())
