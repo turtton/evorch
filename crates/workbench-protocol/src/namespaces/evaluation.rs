@@ -133,9 +133,10 @@ pub struct StartEvaluationRun {
     /// routing and role profiles only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common: Option<String>,
-    /// The digest of the sample, overlays, configuration and presets the
-    /// evaluation was pinned to at its start; the run is refused when they no longer
-    /// hash to it.
+    /// The approval `eval_start` pinned the evaluation to. A core that still
+    /// holds that start's configurations runs on them; otherwise this is the
+    /// digest of the sample, overlays, configuration and presets, and the run
+    /// is refused when they do not hash to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_digest: Option<String>,
     /// Replays per configuration; the configured `eval.repeat_target` when absent.

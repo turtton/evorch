@@ -1,5 +1,7 @@
 //! Stopping a chat or one run of it.
 
+use std::collections::HashMap;
+
 use runtime::RunId;
 
 use super::{CommandService, HostEvent, NoticeOutcome, RejectKind, StopExpectation};
@@ -40,28 +42,27 @@ impl CommandService {
         let Ok(target) = run_id.parse::<RunId>() else {
             return Self::run_not_active(thread_id);
         };
-        let bound = self.bindings.root_of(&thread_id);
-        let held = bound.is_some_and(|root| self.runtime.live_descendants(root).contains(&target))
-            || (self.runtime.graceful_stop_requested(target)
-                && self.runtime.thread_of_live_run(target).as_deref() == Some(thread_id.as_str()));
-        if !held {
-            // A lane the runtime started has a root no host binding names; its ledger does.
-            // A binding to another root is refused here, never bypassed by the ledger.
-            if bound.is_some() {
-                return Self::run_not_active(thread_id);
-            }
-            match self.lane_root_holds(&thread_id, target) {
-                Ok(true) => {}
-                Ok(false) => return Self::run_not_active(thread_id),
-                Err(error) => {
-                    return vec![HostEvent::ChatRejected {
-                        kind: RejectKind::Failed,
-                        thread_id,
-                        reason: format!(
-                            "The lane's root could not be confirmed, so nothing was stopped: {error}"
-                        ),
-                    }];
-                }
+        // A Stop can be repeated after its run has left the live set. It needs the same root
+        // as the first one.
+        let stopping = self.runtime.graceful_stop_requested(target)
+            && self.runtime.thread_of_live_run(target).as_deref() == Some(thread_id.as_str());
+        // A lane the runtime started has a root no host binding names; its ledger does.
+        // A binding to another root is never bypassed by the ledger.
+        let held = match self.bindings.root_of(&thread_id) {
+            Some(root) => Ok(self.root_holds(root, target, stopping)),
+            None => self.lane_root_holds(&thread_id, target, stopping),
+        };
+        match held {
+            Ok(true) => {}
+            Ok(false) => return Self::run_not_active(thread_id),
+            Err(error) => {
+                return vec![HostEvent::ChatRejected {
+                    kind: RejectKind::Failed,
+                    thread_id,
+                    reason: format!(
+                        "The lane's root could not be confirmed, so nothing was stopped: {error}"
+                    ),
+                }];
             }
         }
         match self.stop_for_host(target, runtime::StopScope::SelfOnly) {
@@ -77,16 +78,37 @@ impl CommandService {
         }
     }
 
-    /// Whether `target` is a live descendant of the root the lane ledger names for `thread_id`,
-    /// a run the runtime confirms as that thread's lane root. Reads only: nothing is bound.
+    /// Whether `target` is a live descendant of `root`; for a run that is already `stopping`,
+    /// whether it is `root` or any run below it.
+    fn root_holds(&self, root: RunId, target: RunId, stopping: bool) -> bool {
+        if self.runtime.live_descendants(root).contains(&target) {
+            return true;
+        }
+        if !stopping {
+            return false;
+        }
+        let parents: HashMap<_, _> = self
+            .runtime
+            .list_agents()
+            .into_iter()
+            .map(|run| (run.run_id, run.parent_run_id))
+            .collect();
+        std::iter::successors(Some(target), |run| parents.get(run).copied().flatten())
+            .take(parents.len() + 1)
+            .any(|run| run == root)
+    }
+
+    /// [`Self::root_holds`] for the root the lane ledger names for `thread_id`, a run the
+    /// runtime confirms as that thread's lane root. Reads only: nothing is bound.
     fn lane_root_holds(
         &self,
         thread_id: &str,
         target: RunId,
+        stopping: bool,
     ) -> Result<bool, runtime::lanes::LaneError> {
         match self.runtime.lane_continuation_root(thread_id) {
             Ok(Some(root)) => Ok(self.runtime.is_lane_root(thread_id, root)
-                && self.runtime.live_descendants(root).contains(&target)),
+                && self.root_holds(root, target, stopping)),
             Ok(None) => Ok(false),
             // A lane without a root yet has no run below it.
             Err(error) if error.code == "lane_starting" => Ok(false),

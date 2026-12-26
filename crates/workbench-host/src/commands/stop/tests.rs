@@ -145,6 +145,13 @@ impl World {
         })
     }
 
+    fn stop_run(&mut self, run: RunId) -> Vec<HostEvent> {
+        self.service.submit_authorized(HostCommand::StopRun {
+            thread_id: THREAD.into(),
+            run_id: run.to_string(),
+        })
+    }
+
     fn stop_shown(&mut self, execution: &str) -> Vec<HostEvent> {
         let root = self.run.to_string();
         self.stop(
@@ -173,6 +180,16 @@ fn is_refused(events: &[HostEvent]) -> bool {
     )
 }
 
+fn is_not_active(events: &[HostEvent]) -> bool {
+    matches!(
+        events,
+        [HostEvent::ChatNotice {
+            outcome: NoticeOutcome::NotApplied,
+            ..
+        }]
+    )
+}
+
 fn stopped_by_operator(result: Result<RunId, RuntimeError>) -> bool {
     matches!(
         result,
@@ -181,6 +198,46 @@ fn stopped_by_operator(result: Result<RunId, RuntimeError>) -> bool {
             ..
         })
     )
+}
+
+#[tokio::test]
+async fn a_repeated_run_stop_needs_the_same_binding_as_the_first() {
+    let mut w = world(true).await;
+    w.model.fail.store(false, Ordering::SeqCst);
+    w.model.arrived.notified().await; // The root's own call.
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *w.model.gate.lock().unwrap() = Some(gate);
+    let child = w
+        .runtime
+        .delegate_background_as_child(w.run, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    w.model.arrived.notified().await;
+
+    // The same binding may repeat a Stop, while the run is stopping and after it has stopped.
+    assert!(w.stop_run(child).is_empty());
+    assert!(w.runtime.graceful_stop_requested(child));
+    assert!(w.stop_run(child).is_empty());
+    let _ = release.send(());
+    assert_eq!(w.runtime.wait(child).await.unwrap(), AgentRunPhase::Stopped);
+    assert!(w.stop_run(child).is_empty());
+
+    // A binding to another root does not reach it, as it would not on the first Stop.
+    let other = w.runtime.reserve_run_id();
+    w.service.bindings.chat_runs.insert(THREAD.into(), other);
+    let events = w.stop_run(child);
+    assert!(is_not_active(&events), "{events:?}");
+    // Nor does a thread with neither a binding nor a lane.
+    w.service.bindings.chat_runs.remove(THREAD);
+    let events = w.stop_run(child);
+    assert!(is_not_active(&events), "{events:?}");
+
+    // The bound root itself is not below itself; its own binding still repeats its Stop.
+    w.runtime.stop(w.run, runtime::StopScope::SelfOnly).unwrap();
+    w.service.bindings.chat_runs.insert(THREAD.into(), w.run);
+    assert!(w.stop_run(w.run).is_empty());
+    w.service.bindings.chat_runs.insert(THREAD.into(), other);
+    let events = w.stop_run(w.run);
+    assert!(is_not_active(&events), "{events:?}");
 }
 
 #[tokio::test]

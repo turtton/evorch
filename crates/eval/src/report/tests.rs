@@ -2087,3 +2087,203 @@ async fn judge_payload_protects_the_verification_output_by_its_decoded_value() {
     });
     assert!(kept, "the verification output was dropped");
 }
+
+/// The judge of an evaluation that pinned `eval.judge` on the `judge` route.
+fn pinned_judge() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("{CONFIG}{JUDGE_BINDING}"),
+    )
+    .unwrap();
+    let config = runner::load_config(Some(dir.path()), None, None).unwrap();
+    judge_snapshot::JudgeSnapshotV1::project(&judge_config(&config))
+        .to_bytes()
+        .unwrap()
+}
+
+/// Record `bytes` in the manifest as the judge the evaluation kept, and keep it.
+fn keep_judge(fixture: &Fixture, bytes: &[u8]) {
+    let config = Config::default();
+    let inputs = crate::pins::collect_from(None, None, None, None, &config, None).unwrap();
+    let build = crate::pins::Build::current(
+        &runtime::tool_descriptions::BuiltinCatalog::for_evaluation().unwrap(),
+    );
+    let mut pins = crate::pins::Pins::new(inputs, build, "Worker", &config, None);
+    pins.judge_snapshot = Some(storage::eval_sample::sha256_hex(bytes));
+    edit_manifest(fixture, |manifest| manifest.pins = Some(pins));
+    std::fs::write(fixture.dir().join(judge_snapshot::FILE), bytes).unwrap();
+}
+
+fn answers() -> Vec<Step> {
+    vec![
+        verdicts(["A", "A", "A", "A", ""], false),
+        verdicts(["B", "B", "B", "B", ""], false),
+        analysis(),
+    ]
+}
+
+/// Report once, returning the report and how many judge requests it made.
+async fn reported(fixture: &Fixture) -> (Report, usize) {
+    let before = fixture.judge_requests().len();
+    let report = report(fixture.args(false), &fixture.deps(answers()).await)
+        .await
+        .unwrap()
+        .remove(0);
+    (report, fixture.judge_requests().len() - before)
+}
+
+fn cached_identities(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .judgments()
+        .iter()
+        .map(|name| {
+            let path = fixture.dir().join(output::JUDGMENTS_DIR).join(name);
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            value["identity"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+fn live(fixture: &Fixture, extra: &str) {
+    std::fs::write(
+        fixture.user().join("config.toml"),
+        format!("{CONFIG}{extra}"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_judge_cache_follows_the_judge_that_judged() {
+    // Given: an evaluation that kept the judge X, reported once.
+    let fixture = Fixture::new(None, CONFIG);
+    let kept = pinned_judge();
+    keep_judge(&fixture, &kept);
+    let (first, asked) = reported(&fixture).await;
+    assert_eq!(asked, 3);
+    assert_eq!(first.judge.source, "eval.judge");
+    assert_eq!(first.judge.binding.head_route(), Some("judge"));
+    let pinned = cached_identities(&fixture);
+
+    // When / Then: saving settings the judge does not use keeps its judgments.
+    live(&fixture, "\n[panel]\n");
+    let (again, asked) = reported(&fixture).await;
+    assert_eq!(asked, 0);
+    assert_eq!(again.judge, first.judge);
+    // Nor does the current judge: it is not the one that judges here.
+    live(
+        &fixture,
+        "\n[eval.judge]\nmodels = [{ route = \"orchestrator\" }]\n",
+    );
+    assert_eq!(reported(&fixture).await.1, 0);
+
+    // When: the kept settings no longer read back.
+    live(&fixture, "");
+    std::fs::write(fixture.dir().join(judge_snapshot::FILE), "{}").unwrap();
+    let (fallback, asked) = reported(&fixture).await;
+
+    // Then: the current judge Y judges both the comparisons and the analysis, and
+    // the report names it.
+    assert_eq!(asked, 3);
+    assert_eq!(fallback.judge.binding, config::RoleBindingConfig::default());
+    assert!(
+        fallback
+            .judge
+            .source
+            .starts_with("agents.orchestrator (eval.judge is unset) (the current configuration: the pinned one could not be read:"),
+        "{}",
+        fallback.judge.source
+    );
+    let current = cached_identities(&fixture);
+    assert_eq!(current.len(), 3);
+    assert!(current.iter().all(|identity| !pinned.contains(identity)));
+
+    // When / Then: still unreadable, a change of the current judge is followed.
+    live(
+        &fixture,
+        "\n[eval.judge]\nmodels = [{ route = \"orchestrator\" }]\n",
+    );
+    let (changed, asked) = reported(&fixture).await;
+    assert_eq!(asked, 3);
+    assert_eq!(changed.judge.binding.head_route(), Some("orchestrator"));
+    assert_eq!(reported(&fixture).await.1, 0);
+
+    // When / Then: readable again, X judges again.
+    std::fs::write(fixture.dir().join(judge_snapshot::FILE), &kept).unwrap();
+    let (restored, asked) = reported(&fixture).await;
+    assert_eq!(asked, 3);
+    assert_eq!(restored.judge, first.judge);
+    assert_eq!(cached_identities(&fixture), pinned);
+}
+
+#[tokio::test]
+async fn a_linked_or_altered_judge_file_falls_back_to_the_current_judge() {
+    // Given: an evaluation that kept a judge.
+    let fixture = Fixture::new(None, CONFIG);
+    let kept = pinned_judge();
+    keep_judge(&fixture, &kept);
+    let file = fixture.dir().join(judge_snapshot::FILE);
+    let elsewhere = fixture.root.path().join("elsewhere.json");
+    std::fs::write(&elsewhere, &kept).unwrap();
+
+    // When: its file is a link, even to the same bytes.
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    let (linked, _) = reported(&fixture).await;
+
+    // Then: it is not followed.
+    assert!(
+        linked.judge.source.contains("is not a file"),
+        "{}",
+        linked.judge.source
+    );
+
+    // When: the file holds other bytes than the recorded ones.
+    std::fs::remove_file(&file).unwrap();
+    let mut altered = kept.clone();
+    altered.push(b'\n');
+    std::fs::write(&file, altered).unwrap();
+    let (mismatched, _) = reported(&fixture).await;
+
+    // Then: it is not used.
+    assert!(
+        mismatched
+            .judge
+            .source
+            .contains("it is not the file the evaluation recorded"),
+        "{}",
+        mismatched.judge.source
+    );
+}
+
+#[tokio::test]
+async fn a_directory_that_kept_no_judge_is_reported_as_before() {
+    // Given: an older evaluation, reported once.
+    let fixture = Fixture::new(None, CONFIG);
+    let (first, asked) = reported(&fixture).await;
+    assert_eq!(asked, 3);
+    let manifest: Manifest =
+        serde_json::from_slice(&std::fs::read(fixture.dir().join(output::MANIFEST_FILE)).unwrap())
+            .unwrap();
+    let changes = manifest_changes(&manifest);
+    let aspects = judge::aspects(false);
+    let identities = cached_identities(&fixture);
+    let expected = judge::compare_identity(&aspects, &changes, None);
+    assert_eq!(
+        identities
+            .iter()
+            .filter(|identity| **identity == expected)
+            .count(),
+        2
+    );
+    assert!(identities.contains(&judge::analysis_identity(&changes, None)));
+
+    // When: a judge file that its manifest does not record appears next to it.
+    std::fs::write(fixture.dir().join(judge_snapshot::FILE), pinned_judge()).unwrap();
+    let (again, asked) = reported(&fixture).await;
+
+    // Then: it is not read, and the old judgments are still used.
+    assert_eq!(asked, 0);
+    assert_eq!(again.judge, first.judge);
+}

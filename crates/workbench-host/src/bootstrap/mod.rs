@@ -674,7 +674,10 @@ impl BootstrappedHost {
             Some(mcp) => mcp,
             None => host_services::mcp(&options.config_dir, spawn_ledger.clone()).await?,
         };
-        let evaluator = Arc::new(evaluation::EvaluatorHost::default());
+        let evaluator = Arc::new(evaluation::EvaluatorHost {
+            credentials: credentials.clone().into(),
+            ..Default::default()
+        });
         let (evaluation_tools, evaluation_monitor, evaluations) =
             eval::evaluator::tools_with_service(eval::evaluator::EvaluatorContext {
                 database: storage_config.db_path.clone(),

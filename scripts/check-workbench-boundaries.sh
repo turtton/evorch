@@ -80,9 +80,10 @@
 #      workbench-authority (dev: the cross-process test of the product client
 #      path). The closure walks and rule 9's dependents skip them in that form
 #      alone; any other form is a violation as before. windows-security is a
-#      leaf. The authority may also declare windows-sys, for `cfg(windows)`
-#      alone, with the features of its list. No crate outside rule 9's
-#      dependents may enable the fake verifier, not even as a dev-dependency.
+#      leaf. The authority may also declare windows-sys as a normal
+#      dependency for `cfg(windows)` alone, with the features of its list. No
+#      crate outside rule 9's dependents may enable the fake verifier, not even
+#      as a dev-dependency.
 # Each violation prints the dependency path that causes it.
 #
 # Usage: scripts/check-workbench-boundaries.sh [metadata.json]
@@ -352,7 +353,7 @@ external_violations() {
   local root=$1 allowed=$2 windows_only=${3:-}
   awk -F'\t' -v root="$root" -v allowed=" $allowed " -v windows_only=" $windows_only " -v want="$WINDOWS_TARGET_NOTE" '
     $1 == "D" && $2 == root && $4 != "dev" && !index(allowed, " " $3 " ") {
-      if (index(windows_only, " " $3 " ") && substr($5, length($5) - length(want) + 1) == want) next
+      if ($4 == "normal" && index(windows_only, " " $3 " ") && substr($5, length($5) - length(want) + 1) == want) next
       print "VIOLATION: " root " declares third-party dependency " $3 " [" $4 "; " $5 "] outside its allowlist (" allowed ")"
     }' "$work/edges.tsv"
 }

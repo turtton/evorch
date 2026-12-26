@@ -36,7 +36,7 @@ struct Check {
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-struct Binding {
+pub(crate) struct Binding {
     role: String,
     category: Option<String>,
 }
@@ -72,9 +72,215 @@ impl Binding {
     }
 }
 
+/// The chains a replay by `thread_role` needs: the starting role's binding, and
+/// the base and categories of every role the two sides bind differently.
+fn needed_bindings(thread_role: Role, configs: &[&Config]) -> BTreeSet<Binding> {
+    let swapped = match configs {
+        [baseline, candidate] => roles::swapped_roles(baseline, candidate),
+        _ => Vec::new(),
+    };
+    // A role-wide model union can hide a missing implicit base route behind a
+    // valid category. Resolve the actual starting binding, and independently
+    // check each changed child role's base and categories on both sides.
+    let mut bindings = BTreeSet::from([Binding {
+        role: roles::address(thread_role.name())
+            .expect("runtime role address")
+            .into(),
+        category: replay_category(thread_role),
+    }]);
+    for role in &swapped {
+        bindings.insert(Binding::base(&role.role));
+        for config in configs {
+            let categories: Vec<_> = match role.role.as_str() {
+                "worker" => config.agents.worker.categories.keys().collect(),
+                "reviewer" => config.agents.reviewer.categories.keys().collect(),
+                "roles.advisor" => config.agents.roles.advisor.categories.keys().collect(),
+                _ => Vec::new(),
+            };
+            for category in categories {
+                bindings.insert(Binding {
+                    role: role.role.clone(),
+                    category: Some(category.clone()),
+                });
+            }
+        }
+    }
+    bindings
+}
+
+/// The final-review chains the two sides differ on, as the categories that
+/// select them: in the chain itself, the routes it names or their providers.
+fn changed_review_chains(baseline: &Config, candidate: &Config) -> Vec<Option<String>> {
+    let chain = |config: &Config, category: Option<&str>| {
+        let (entries, address) = config.agents.worker.review_chain(category);
+        let routes: Vec<_> = entries
+            .iter()
+            .map(|entry| config.routing.routes.get(&entry.route))
+            .collect();
+        let providers: Vec<_> = routes
+            .iter()
+            .flatten()
+            .flat_map(|candidates| candidates.iter())
+            .map(|candidate| config.providers.get(&candidate.profile))
+            .collect();
+        serde_json::to_string(&(entries, address, &routes, providers)).unwrap_or_default()
+    };
+    let categories: BTreeSet<&String> = baseline
+        .agents
+        .worker
+        .categories
+        .keys()
+        .chain(candidate.agents.worker.categories.keys())
+        .collect();
+    std::iter::once(None)
+        .chain(categories.into_iter().map(Some))
+        .filter(|category| {
+            let category = category.map(String::as_str);
+            chain(baseline, category) != chain(candidate, category)
+        })
+        .map(Option::<&String>::cloned)
+        .collect()
+}
+
+/// One thread `eval_start` plans, with the two sides it would be replayed under.
+pub(crate) struct Sample<'a> {
+    pub thread_id: &'a str,
+    pub role: Role,
+    pub baseline: &'a Config,
+    pub candidate: &'a Config,
+}
+
+/// What the start check composes models from, as the replays do.
+pub(crate) struct Composer<'a> {
+    pub user_config_dir: &'a Path,
+    pub credentials: &'a Arc<dyn CredentialStore>,
+    pub env: &'a Arc<dyn EnvLookup>,
+}
+
+impl Composer<'_> {
+    fn compose(
+        &self,
+        who: &str,
+        config: &Config,
+    ) -> Result<Arc<runtime::compose::RoutedModel>, String> {
+        // Its diagnostics are not the user's: the reason is returned instead.
+        let bus = Arc::new(EventBus::new(64));
+        configured_routed_model(
+            config,
+            Some(self.user_config_dir),
+            self.credentials,
+            self.env,
+            &bus,
+        )
+        .map_err(|error| format!("{who}: its configuration cannot be built: {error}"))
+    }
+}
+
+/// Every chain an evaluation of `samples` needs resolves and has a member a run
+/// could use now: both sides' bindings, the final-review chains the candidate
+/// changes, and the simulator and judge of the user's configuration. Nothing is
+/// sent to a provider. Each replay's own preflight ([`check`]) checks further, so
+/// a start that passes here can still be refused there, before any replay: it
+/// needs every route listed in its provider's fetched model catalog and every
+/// Claude Agent SDK profile set up.
+///
+/// # Errors
+/// Which configuration cannot be used, and why.
+pub(crate) fn start_check(
+    composer: &Composer<'_>,
+    user: &Config,
+    samples: &[Sample<'_>],
+) -> Result<(), String> {
+    let own = composer.compose("the user's configuration", user)?;
+    for sample in samples {
+        let mut sides = Vec::new();
+        for (label, config) in [(BASELINE, sample.baseline), (CANDIDATE, sample.candidate)] {
+            let who = format!("thread {} ({label})", sample.thread_id);
+            let model = composer.compose(&who, config)?;
+            sides.push((who, config, model));
+        }
+        let bindings = needed_bindings(sample.role, &[sample.baseline, sample.candidate]);
+        for (who, config, model) in &sides {
+            for binding in &bindings {
+                usable_binding(who, model, config, binding)?;
+            }
+        }
+        for category in changed_review_chains(sample.baseline, sample.candidate) {
+            for (who, config, model) in &sides {
+                let (entries, address) = config.agents.worker.review_chain(category.as_deref());
+                if !entries.is_empty() {
+                    usable_chain(who, model, config, &address, entries)?;
+                }
+            }
+        }
+    }
+    usable_binding(
+        "the user simulator",
+        &own,
+        &simulator_config(user).0,
+        &Binding::base("worker"),
+    )?;
+    usable_binding(
+        "the judge",
+        &own,
+        &crate::report::judge_config(user).0,
+        &Binding::base("orchestrator"),
+    )
+}
+
+fn usable_binding(
+    who: &str,
+    model: &runtime::compose::RoutedModel,
+    config: &Config,
+    binding: &Binding,
+) -> Result<(), String> {
+    let entries = binding
+        .entries(config)
+        .map_err(|error| format!("{who}: {error}"))?;
+    if binding.role == "roles.compactor" && entries.is_empty() {
+        return Ok(());
+    }
+    usable_chain(who, model, config, &binding.key(), &entries)
+}
+
+/// The chain resolves and at least one member can serve a new run: its client is
+/// ready, and its protocol carries the route's attributes.
+fn usable_chain(
+    who: &str,
+    model: &runtime::compose::RoutedModel,
+    config: &Config,
+    key: &str,
+    entries: &[config::ChainEntryConfig],
+) -> Result<(), String> {
+    let routes = model
+        .preflight_chain(key, entries)
+        .map_err(|error| format!("{who}: {error}"))?;
+    let mut problems = BTreeSet::new();
+    for route in &routes {
+        let problem = model.new_run_local_problem(&route.profile).or_else(|| {
+            config
+                .providers
+                .get(&route.profile)
+                .and_then(|provider| provider.api_protocol.attribute_problem(route.attributes))
+        });
+        let Some(problem) = problem else {
+            return Ok(());
+        };
+        problems.insert(format!("{}/{}: {problem}", route.profile, route.model_id));
+    }
+    let problems = if problems.is_empty() {
+        "it has no model route".to_owned()
+    } else {
+        problems.into_iter().collect::<Vec<_>>().join("; ")
+    };
+    Err(format!(
+        "{who}: no member of `{key}` can be used: {problems}"
+    ))
+}
+
 pub(super) async fn check(
     context: &Context,
-    configurations: &[(&str, Option<&toml::Value>)],
+    configurations: &[(&str, &Config)],
     dir: &Path,
 ) -> Report {
     let mut report = Report {
@@ -84,73 +290,25 @@ pub(super) async fn check(
     if report.skipped_fixed_models {
         return report;
     }
-    // Live project files may have changed since the captured start. Use the same
-    // reconstruction as replay, not the source checkout's current configuration.
-    let workspace = match workspace::prepare(
+    // The clone a replay starts from must be buildable before any replay starts.
+    if let Err(error) = workspace::prepare(
         &context.thread.source_toplevel,
         &context.thread.snapshot,
         &dir.join("preflight-workspace"),
         &context.identity,
     ) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            report.checks.push(Check {
-                label: "workspace".into(),
-                bindings: Vec::new(),
-                models: Vec::new(),
-                error: Some(error.to_string()),
-                diagnostics: Vec::new(),
-            });
-            return report;
-        }
-    };
-    let configs: Vec<_> = configurations
-        .iter()
-        .map(|(label, overlay)| {
-            (
-                *label,
-                load_config(
-                    context.user_config_dir.as_deref(),
-                    Some(&workspace.project_dir),
-                    *overlay,
-                )
-                .map_err(|error| error.to_string()),
-            )
-        })
-        .collect();
-    let swapped = match configs.as_slice() {
-        [(_, Ok(baseline)), (_, Ok(candidate))] => roles::swapped_roles(baseline, candidate),
-        _ => Vec::new(),
-    };
-    // A role-wide model union can hide a missing implicit base route behind a
-    // valid category. Resolve the actual starting binding, and independently
-    // check each changed child role's base and categories on both sides.
-    let mut bindings = BTreeSet::from([Binding {
-        role: roles::address(context.thread.role.name())
-            .expect("runtime role address")
-            .into(),
-        category: replay_category(context.thread.role),
-    }]);
-    for role in &swapped {
-        bindings.insert(Binding::base(&role.role));
-        for (_, config) in &configs {
-            if let Ok(config) = config {
-                let categories: Vec<_> = match role.role.as_str() {
-                    "worker" => config.agents.worker.categories.keys().collect(),
-                    "reviewer" => config.agents.reviewer.categories.keys().collect(),
-                    "roles.advisor" => config.agents.roles.advisor.categories.keys().collect(),
-                    _ => Vec::new(),
-                };
-                for category in categories {
-                    bindings.insert(Binding {
-                        role: role.role.clone(),
-                        category: Some(category.clone()),
-                    });
-                }
-            }
-        }
+        report.checks.push(Check {
+            label: "workspace".into(),
+            bindings: Vec::new(),
+            models: Vec::new(),
+            error: Some(error.to_string()),
+            diagnostics: Vec::new(),
+        });
+        return report;
     }
-    for (label, config) in configs {
+    let configs: Vec<_> = configurations.iter().map(|(_, config)| *config).collect();
+    let bindings = needed_bindings(context.thread.role, &configs);
+    for &(label, config) in configurations {
         report
             .checks
             .push(check_config(context, label, config, &bindings).await);
@@ -159,7 +317,7 @@ pub(super) async fn check(
         check_config(
             context,
             "user_simulator",
-            Ok(context.simulator.clone()),
+            &context.simulator,
             &BTreeSet::from([Binding::base("worker")]),
         )
         .await,
@@ -170,7 +328,7 @@ pub(super) async fn check(
 async fn check_config(
     context: &Context,
     label: &str,
-    config: Result<Config, String>,
+    config: &Config,
     bindings: &BTreeSet<Binding>,
 ) -> Check {
     let bus = Arc::new(EventBus::new(BUS_CAPACITY));
@@ -183,16 +341,15 @@ async fn check_config(
         diagnostics: Vec::new(),
     };
     let result = async {
-        let config = config?;
         let model = configured_routed_model(
-            &config,
+            config,
             context.user_config_dir.as_deref(),
             &context.credentials,
             &context.deps.env,
             &bus,
         )?;
         for binding in bindings {
-            let entries = binding.entries(&config)?;
+            let entries = binding.entries(config)?;
             if binding.role == "roles.compactor" && entries.is_empty() {
                 continue;
             }
