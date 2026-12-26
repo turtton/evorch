@@ -341,9 +341,10 @@ async fn t1_a_started_core_adopts_the_election_and_is_connected() {
         Some(pid),
         "the pipe's server is the child"
     );
-    for stage in ["adopted", "no-leak"] {
-        assert_eq!(rig.events.matching(stage, Some(pid)), [(pid, 1)], "{stage}");
-    }
+    assert_eq!(rig.events.matching("adopted", Some(pid)), [(pid, 1)]);
+    // Reported by the process the core started, which checks what it inherited.
+    let checked = rig.events.matching("no-leak", None);
+    assert_eq!(checked.iter().map(|(_, ok)| *ok).collect::<Vec<_>>(), [1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
