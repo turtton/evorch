@@ -531,6 +531,204 @@ expect_line "<4>left (not ours): $copy"
 [[ -e $copy ]] || fail "removed a copy the record does not list"
 pass "install and uninstall: a NUL in the record's copy entry leaves the copy alone"
 
+# ---- failing commands ----------------------------------------------------
+# Nothing a failed command printed may make a file ours or publish one. The stubs
+# are on the PATH of the script under test only.
+
+inject=$work/inject
+fault_dir=$work/fault
+mkdir -p "$inject"/{sha,head,date,mktemp}
+# Prints FAULT_OUT and exits FAULT_RC when the condition FAULT_IF holds for its
+# input ($input); otherwise the real digest.
+cat >"$inject/sha/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+PATH=$REAL_PATH
+input=$FAULT_DIR/input
+cat >"$input"
+if eval "$FAULT_IF"; then
+    printf '%s' "$FAULT_OUT"
+    exit "$FAULT_RC"
+fi
+sha256sum <"$input"
+EOF
+# The expected marker or header, from a head that failed.
+cat >"$inject/head/head" <<'EOF'
+#!/usr/bin/env bash
+case ${!#} in
+    *.install) echo '# evorch-disk-guard install record v1' ;;
+    *) echo '# managed-by: evorch disk-guard' ;;
+esac
+exit 1
+EOF
+printf '#!/usr/bin/env bash\nprintf %%s "$FAULT_OUT"\nexit "$FAULT_RC"\n' >"$inject/date/date"
+cat >"$inject/mktemp/mktemp" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${!#} == *"$FAULT_TEMPLATE"* ]]; then
+    printf '%s\n' "$FAULT_OUT"
+    exit "$FAULT_RC"
+fi
+PATH=$REAL_PATH exec mktemp "$@"
+EOF
+chmod +x "$inject"/*/*
+
+faulty() { # <stub set> <FAULT_IF> <FAULT_OUT> <FAULT_RC> <script args>...
+    rm -rf -- "$fault_dir"
+    mkdir "$fault_dir"
+    run env -C "$repo" PATH="$inject/$1:$PATH" FAULT_DIR="$fault_dir" FAULT_IF="$2" \
+        FAULT_OUT="$3" FAULT_RC="$4" "$script" "${@:5}"
+}
+# A refused install of M2: nothing changes, no systemctl.
+refused_with_fault() { # <what> <stub set> <FAULT_IF> <FAULT_OUT> <FAULT_RC>
+    local before
+    before=$(snapshot "$env_dir")
+    : >"$SYSTEMCTL_LOG"
+    faulty "$2" "$3" "$4" "$5" install --commit "$M2" --review-head "$H" --sha256 "$D2"
+    expect_rc 1
+    expect_match '^<3>install refused: '
+    expect_eq "$(snapshot "$env_dir")" "$before" "$1: files"
+    expect_eq "$(calls "$SYSTEMCTL_LOG")" 0 "$1: systemctl calls"
+}
+input_is() { # <digest>: the condition "the input has this digest"
+    printf '[[ $(sha256sum <"$input") == "%s  -" ]]' "$1"
+}
+line_digest() { printf '%s\n' "$1" | sha256sum | cut -d' ' -f1; }
+marker='# managed-by: evorch disk-guard'
+a63=$(printf 'a%.0s' {1..63})
+z64=$(printf 'z%.0s' {1..64})
+
+# No usable digest at all: nothing is ours.
+for case in missing empty short non-hex; do
+    new_env
+    install_guard "$M" "$D"
+    expect_rc 0
+    foreign "$units/evorch-disk-guard-scan.timer"
+    case $case in
+        missing) out_stub="" rc_stub=127 ;;
+        empty) out_stub="" rc_stub=0 ;;
+        short) out_stub="$a63  -" rc_stub=0 ;;
+        non-hex) out_stub="$z64  -" rc_stub=0 ;;
+    esac
+    refused_with_fault "sha256sum $case" sha true "$out_stub" "$rc_stub"
+    before=$(snapshot "$env_dir")
+    : >"$SYSTEMCTL_LOG"
+    faulty sha true "$out_stub" "$rc_stub" uninstall
+    expect_rc 2
+    expect_line "<4>left (not ours): $units/evorch-disk-guard-scan.timer"
+    expect_eq "$(snapshot "$env_dir")" "$before" "sha256sum $case: files"
+    expect_eq "$(calls "$SYSTEMCTL_LOG")" 0 "sha256sum $case: systemctl calls"
+done
+pass "a missing, empty or malformed sha256sum output: install refuses, uninstall touches nothing"
+
+# A matching digest, or a matching first line, from a command that failed.
+for case in actual-digest expected-digest head; do
+    new_env
+    install_guard "$M" "$D"
+    expect_rc 0
+    path=$units/evorch-disk-guard-scan.timer
+    foreign "$path"
+    hash=$(sha "$path")
+    case $case in
+        actual-digest) stub=(sha '[[ $(<"$input") == "[Unit]" ]]' "$(line_digest "$marker")  -" 1) ;;
+        expected-digest) stub=(sha "$(input_is "$(line_digest "$marker")")" "$(line_digest '[Unit]')  -" 1) ;;
+        head) stub=(head true "" 1) ;;
+    esac
+    [[ $case == head ]] || refused_with_fault "failed $case" "${stub[@]}"
+    : >"$SYSTEMCTL_LOG"
+    faulty "${stub[@]}" uninstall
+    expect_rc 2
+    expect_line "<4>left (not ours): $path"
+    expect_eq "$(sha "$path")" "$hash" "failed $case: foreign timer"
+    ! grep -q 'disable --now evorch-disk-guard-scan.timer' "$SYSTEMCTL_LOG" ||
+        fail "failed $case: disabled the foreign timer"
+done
+pass "a matching digest or first line from a failed command does not make a foreign unit ours"
+
+new_env
+install_guard "$M" "$D"
+expect_rc 0
+sed -i "s|^file $D $copy\$|file  $copy|" "$record"
+grep -qxF "file  $copy" "$record" || fail "fixture: empty digest entry"
+refused_with_fault "copy hash" sha "$(input_is "$D")" "" 1
+expect_line "<3>not ours: $copy"
+faulty sha "$(input_is "$D")" "" 1 uninstall
+expect_rc 2
+expect_line "<4>left (not ours): $copy"
+expect_eq "$(sha "$copy")" "$D" "copy whose hash failed"
+pass "a failed copy hash does not match a record entry without a digest"
+
+new_env
+install_guard "$M" "$D"
+expect_rc 0
+chmod u+w "$copy"
+echo '# edited' >>"$copy"
+edited=$(sha "$copy")
+refused_with_fault "edited copy" sha "$(input_is "$edited")" "$D  -" 1
+expect_line "<3>not ours: $copy"
+faulty sha "$(input_is "$edited")" "$D  -" 1 uninstall
+expect_rc 2
+expect_line "<4>left (not ours): $copy"
+expect_eq "$(sha "$copy")" "$edited" "edited copy"
+pass "an edited copy stays when hashing it fails with the recorded digest"
+
+new_env
+install_guard "$M" "$D"
+expect_rc 0
+refused_with_fault "new script hash" sha "$(input_is "$D2")" "$D2  -" 1
+expect_match 'cannot hash scripts/disk-guard.sh'
+refused_with_fault "unit hash" sha 'grep -qxF "[Unit]" "$input" && (($(wc -l <"$input") > 1))' \
+    "$(line_digest unit)  -" 1
+expect_match 'cannot hash evorch-disk-guard-space.service'
+refused_with_fault "date" date "" 2000-01-01T00:00:00Z 1
+expect_match 'cannot read the date'
+refused_with_fault "empty date" date "" "" 0
+expect_match 'cannot read the date'
+pass "install: a failing hash of the script or a unit, or a failing date, changes nothing"
+
+new_env
+: >"$SYSTEMCTL_LOG"
+# Passes the first hash of the new script (before it is placed), fails the next.
+faulty sha "$(input_is "$D2")"' && ! mkdir "$FAULT_DIR/once" 2>/dev/null' "$D2  -" 1 \
+    install --commit "$M2" --review-head "$H" --sha256 "$D2"
+expect_rc 1
+expect_line "<3>install failed: cannot hash $copy"
+for path in "$record" "${unit_names[@]/#/$units/}"; do
+    [[ ! -e $path ]] || fail "published $path after a failed hash"
+done
+expect_eq "$(calls "$SYSTEMCTL_LOG")" 0 "systemctl after a failed hash of the placed copy"
+pass "install: a failing hash of the placed copy publishes no record or unit"
+
+# A mktemp that names an existing directory: the cleanup must not empty it.
+for template in .install. .disk-guard.; do
+    for status in 1 0; do
+        new_env
+        victim=$env_dir/victim
+        for name in disk-guard.sh disk-guard.install "${unit_names[@]}"; do
+            foreign "$victim/$name"
+        done
+        before=$(snapshot "$env_dir")
+        : >"$SYSTEMCTL_LOG"
+        run env -C "$repo" PATH="$inject/mktemp:$PATH" FAULT_TEMPLATE="$template" FAULT_OUT="$victim" \
+            FAULT_RC="$status" "$script" install --commit "$M2" --review-head "$H" --sha256 "$D2"
+        expect_eq "$(snapshot "$env_dir")" "$before" "mktemp $template exit $status: files"
+        expect_rc 1
+        expect_match '^<3>install refused: cannot create a temporary directory'
+        expect_eq "$(calls "$SYSTEMCTL_LOG")" 0 "mktemp $template exit $status: systemctl calls"
+    done
+done
+pass "install: a directory that mktemp did not create is not cleaned up"
+
+new_env
+install_guard "$M" "$D"
+expect_rc 0
+: >"$SYSTEMCTL_LOG"
+# Only the first hash fails: the ownership check before stopping the space timer.
+faulty sha 'mkdir "$FAULT_DIR/once" 2>/dev/null' "" 1 uninstall
+expect_rc 2
+expect_line "<4>left (not ours): $units/evorch-disk-guard-space.timer"
+[[ -e $units/evorch-disk-guard-space.timer ]] || fail "removed a timer that was not stopped"
+expect_eq "$(<"$SYSTEMCTL_LOG")" $'--user disable --now evorch-disk-guard-scan.timer\n--user daemon-reload' "systemctl calls"
+pass "uninstall: a timer that was not stopped is not removed"
+
 new_env
 run env -C "$repo" SYSTEMCTL_FAIL=enable "$script" install --commit "$M" --review-head "$H" --sha256 "$D"
 expect_rc 1

@@ -247,17 +247,31 @@ exists() {
     [[ -e $1 || -L $1 ]]
 }
 
+# Ownership, publishing and removal never rest on the output of a command that
+# failed. These paths run inside `if`, `!` and `&&`, where errexit is off: every
+# status is checked explicitly.
+
+# Prints the SHA-256 of stdin; fails unless sha256sum succeeded and printed one.
+digest_stdin() {
+    local raw hash
+    raw=$(sha256sum) || return 1
+    hash=${raw%% *}
+    [[ $hash =~ ^[0-9a-f]{64}$ && $raw == "$hash  -" ]] || return 1
+    printf '%s' "$hash"
+}
+
 file_hash() {
-    local hash
-    hash=$(sha256sum <"$1")
-    printf '%s' "${hash%% *}"
+    digest_stdin <"$1"
 }
 
 # A regular file (not a link) whose first line is exactly <line>. Compared by
 # digest: putting the line itself into a variable would drop its NUL bytes.
 starts_with() { # <file> <line>
-    [[ -f $1 && ! -L $1 ]] &&
-        [[ $(head -n 1 -- "$1" | sha256sum) == "$(printf '%s\n' "$2" | sha256sum)" ]]
+    local actual expected
+    [[ -f $1 && ! -L $1 ]] || return 1
+    actual=$(head -n 1 -- "$1" | digest_stdin) || return 1
+    expected=$(printf '%s\n' "$2" | digest_stdin) || return 1
+    [[ $actual == "$expected" ]]
 }
 
 # The copy carries no marker (it is byte-identical to the reviewed script): it is
@@ -265,9 +279,10 @@ starts_with() { # <file> <line>
 copy_is_ours() {
     local current
     [[ -f $copy && ! -L $copy ]] && starts_with "$record" "$RECORD_HEADER" || return 1
-    current=$(file_hash "$copy")
-    # A whole line, NUL bytes included (`read` would drop them).
-    grep -a -qxF -- "file $current $copy" "$record"
+    current=$(file_hash "$copy") || return 1
+    # A whole line, NUL bytes included (`read` would drop them). Without -q, so
+    # that a read error is not a match.
+    grep -a -xF -- "file $current $copy" "$record" >/dev/null
 }
 
 unit_content() { # <unit name> <commit>
@@ -323,17 +338,27 @@ ensure_dir() {
     local dir=$1 missing=()
     while [[ ! -d $dir ]]; do
         missing=("$dir" "${missing[@]}")
-        dir=$(dirname -- "$dir")
+        dir=$(dirname -- "$dir") && [[ -n $dir ]] || die "install refused: cannot resolve $1"
     done
     for dir in "${missing[@]}"; do
-        mkdir -- "$dir"
+        mkdir -- "$dir" || die "install refused: cannot create $dir"
         created_dirs=("$dir" "${created_dirs[@]}")
     done
+}
+
+# Prints a new directory <parent>/<prefix>XXXXXXXX; fails unless mktemp succeeded
+# and printed such a directory. What it prints is later emptied and removed.
+make_tmp_dir() { # <parent> <prefix>
+    local dir
+    dir=$(mktemp -d "$1/${2}XXXXXXXX") || return 1
+    [[ $dir == "$1/$2"???????? && ${dir#"$1/"} != */* && -d $dir && ! -L $dir ]] || return 1
+    printf '%s' "$dir"
 }
 
 cmd_install() {
     local commit="" review_head="" digest="" libexec copy record unit_dir
     local unit path systemctl=${DISK_GUARD_SYSTEMCTL:-systemctl} conflicts=()
+    local tmp actual installed_at unit_hash entries=()
     while (($#)); do
         (($# >= 2)) || die "install: $1 needs a value"
         case $1 in
@@ -354,10 +379,14 @@ cmd_install() {
         die "install refused: $commit is not part of origin/main"
     trap install_cleanup EXIT
     ensure_dir "$libexec"
-    tmp_libexec=$(mktemp -d "$libexec/.install.XXXXXXXX")
+    tmp=$(make_tmp_dir "$libexec" .install.) ||
+        die "install refused: cannot create a temporary directory in $libexec"
+    tmp_libexec=$tmp
     git show "$commit:$SOURCE_PATH" >"$tmp_libexec/disk-guard.sh" ||
         die "install refused: cannot read $SOURCE_PATH of $commit"
-    [[ $(file_hash "$tmp_libexec/disk-guard.sh") == "$digest" ]] ||
+    actual=$(file_hash "$tmp_libexec/disk-guard.sh") ||
+        die "install refused: cannot hash $SOURCE_PATH of $commit"
+    [[ $actual == "$digest" ]] ||
         die "install refused: $SOURCE_PATH of $commit does not match the reviewed SHA-256"
     for unit in "${UNITS[@]}"; do
         path=$unit_dir/$unit
@@ -376,22 +405,29 @@ cmd_install() {
 
     # Prepare every file before the first one is replaced.
     ensure_dir "$unit_dir"
-    tmp_units=$(mktemp -d "$unit_dir/.disk-guard.XXXXXXXX")
+    tmp=$(make_tmp_dir "$unit_dir" .disk-guard.) ||
+        die "install refused: cannot create a temporary directory in $unit_dir"
+    tmp_units=$tmp
+    installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) && [[ -n $installed_at ]] ||
+        die "install refused: cannot read the date"
+    for unit in "${UNITS[@]}"; do
+        unit_content "$unit" "$commit" >"$tmp_units/$unit"
+        unit_hash=$(file_hash "$tmp_units/$unit") ||
+            die "install refused: cannot hash $unit"
+        entries+=("file $unit_hash $unit_dir/$unit")
+    done
     {
         printf '%s\ncommit=%s\nreview_head=%s\nsha256=%s\ninstalled_at=%s\n' \
-            "$RECORD_HEADER" "$commit" "$review_head" "$digest" \
-            "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            "$RECORD_HEADER" "$commit" "$review_head" "$digest" "$installed_at"
         printf 'file %s %s\n' "$digest" "$copy"
-        for unit in "${UNITS[@]}"; do
-            unit_content "$unit" "$commit" >"$tmp_units/$unit"
-            printf 'file %s %s\n' "$(file_hash "$tmp_units/$unit")" "$unit_dir/$unit"
-        done
+        printf '%s\n' "${entries[@]}"
     } >"$tmp_libexec/disk-guard.install"
     chmod 0555 "$tmp_libexec/disk-guard.sh"
 
     installing=1
     mv -fT -- "$tmp_libexec/disk-guard.sh" "$copy"
-    [[ $(file_hash "$copy") == "$digest" ]] ||
+    actual=$(file_hash "$copy") || die "install failed: cannot hash $copy"
+    [[ $actual == "$digest" ]] ||
         die "install failed: $copy does not match the reviewed SHA-256"
     # The record directly after the copy: it is what proves the copy is ours.
     mv -fT -- "$tmp_libexec/disk-guard.install" "$record"
@@ -408,18 +444,21 @@ cmd_install() {
 
 cmd_uninstall() {
     local libexec copy record unit_dir unit timer path removed=0 left=()
-    local systemctl=${DISK_GUARD_SYSTEMCTL:-systemctl}
+    local systemctl=${DISK_GUARD_SYSTEMCTL:-systemctl} stopped=" "
     install_paths
     for timer in "${TIMERS[@]}"; do
         if starts_with "$unit_dir/$timer" "$UNIT_MARKER"; then
             "$systemctl" --user disable --now "$timer" ||
                 die "uninstall failed: disable --now $timer (nothing removed)"
+            stopped+="$timer "
         fi
     done
     # Units, then the copy, then the record that proves the copy is ours.
     for unit in "${UNITS[@]}"; do
         path=$unit_dir/$unit
-        if starts_with "$path" "$UNIT_MARKER"; then
+        # A timer goes only after it was stopped here.
+        if [[ $unit != *.timer || $stopped == *" $unit "* ]] &&
+            starts_with "$path" "$UNIT_MARKER"; then
             rm -f -- "$path"
             removed=1
             say 6 "removed $path"
