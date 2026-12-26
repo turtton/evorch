@@ -32,6 +32,7 @@ crates/core-instance/src/handoff.rs	let rc = unsafe { libc::pthread_sigmask(libc
 
 # The macOS exec sets the successor's mask (POSIX_SPAWN_SETSIGMASK) to the inbox mask.
 crates/core-instance/src/platform/darwin/exec.rs	| libc::POSIX_SPAWN_SETSIGMASK
+crates/core-instance/src/platform/darwin/exec.rs	cvt_code(unsafe { libc::posix_spawnattr_setsigmask(&mut attributes.0, mask) })?;
 
 # The physical-adopt deadline unblocks SIGALRM only.
 crates/core-instance/src/platform/darwin/deadline.rs	super::cvt_code(unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, ptr::null_mut()) })?;

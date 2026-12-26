@@ -430,13 +430,14 @@ impl LaunchGuard {
         if fd < 3 {
             return Err(unsafe_path());
         }
-        // SAFETY: only queried; nothing takes ownership here.
-        rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) }).map_err(|error| {
-            io::Error::new(
+        // SAFETY: queries the raw number without borrowing it, so a closed one is no borrow.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("--launch-fd {fd} is not an open descriptor at entry: {error}"),
-            )
-        })?;
+            ));
+        }
         Ok(())
     }
     /// Adopt without reopening/reflocking; restore CLOEXEC before other work.

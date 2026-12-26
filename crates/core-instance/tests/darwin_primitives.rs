@@ -552,9 +552,11 @@ fn reader_flood() -> RoleResult {
         consumed.of(libc::SIGTERM) == latched.len() as u64,
         format!("consumed {consumed:?}"),
     )?;
-    send_self(libc::SIGTERM)?;
+    // SIGINT: the flood can already have left a SIGTERM pending after the stop.
+    ensure(!pending_here(libc::SIGINT), "SIGINT pending before it was sent")?;
+    send_self(libc::SIGINT)?;
     ensure(
-        pending_here(libc::SIGTERM),
+        pending_here(libc::SIGINT),
         "a signal after stop is not pending",
     )
 }
