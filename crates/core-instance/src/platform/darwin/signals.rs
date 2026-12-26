@@ -327,36 +327,72 @@ impl SignalReader {
     }
 
     /// Stops the reader under the final fence: sends [`STOP_SIGNAL`] to the reader thread only,
-    /// joins it, then drains its pipe so that a signal it took but nobody read yet is latched
-    /// (returned and counted as consumed), not dropped. A shutdown signal that arrives after this
-    /// stays pending and survives an exec.
+    /// drains its pipe until the thread ends and closes the write end, then joins it. A signal it
+    /// took but nobody read yet is latched (returned and counted as consumed), not dropped. A
+    /// shutdown signal that arrives after this stays pending and survives an exec.
     ///
     /// # Errors
     /// The thread could not be signalled or failed, or the pipe could not be drained.
     pub fn stop(mut self) -> io::Result<(Vec<libc::c_int>, Counts)> {
-        let thread = self.thread.take().expect("the reader runs until stop");
+        let latched = self.halt()?;
+        Ok((latched, self.consumed))
+    }
+
+    // Draining comes before the join: under a signal flood the pipe can be full, and the reader
+    // then blocks in its write and never reaches `sigwait` for the stop signal. Reading until end
+    // of file frees that write, and end of file is the reader's exit (it owns the only write end),
+    // so neither side waits on the other. The read end may be non-blocking (an async owner), so
+    // an empty pipe waits in `poll`.
+    fn halt(&mut self) -> io::Result<Vec<libc::c_int>> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(Vec::new());
+        };
         self.stopping.store(true, Ordering::SeqCst);
-        // SAFETY: the thread is joinable (not joined yet), so its pthread_t is valid.
-        cvt_code(unsafe { libc::pthread_kill(thread.as_pthread_t(), STOP_SIGNAL) })?;
+        // SAFETY: the thread is joinable (not joined yet), so its pthread_t is valid. ESRCH: it
+        // already saw `stopping` after a forwarded signal and returned.
+        match unsafe { libc::pthread_kill(thread.as_pthread_t(), STOP_SIGNAL) } {
+            0 | libc::ESRCH => {}
+            code => return Err(io::Error::from_raw_os_error(code)),
+        }
+        let mut latched = Vec::new();
+        loop {
+            match self.recv() {
+                Ok(Some(signal)) => latched.push(signal),
+                Ok(None) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_readable(self.inbox.as_fd())?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         thread
             .join()
             .map_err(|_| io::Error::other("the signal reader panicked"))??;
-        let mut latched = Vec::new();
-        while let Some(signal) = self.recv()? {
-            latched.push(signal);
+        Ok(latched)
+    }
+}
+
+fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: polls one owned descriptor without a timeout; the reader's exit ends the wait.
+        if unsafe { libc::poll(&mut poll, 1, -1) } >= 0 {
+            return Ok(());
         }
-        Ok((latched, self.consumed))
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
 impl Drop for SignalReader {
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.stopping.store(true, Ordering::SeqCst);
-            // SAFETY: as in `stop`.
-            unsafe { libc::pthread_kill(thread.as_pthread_t(), STOP_SIGNAL) };
-            let _ = thread.join();
-        }
+        let _ = self.halt();
     }
 }
 
@@ -374,5 +410,10 @@ fn forward(write: &File, stopping: &AtomicBool) -> io::Result<()> {
         }
         let byte = u8::try_from(signal).map_err(|_| io::Error::other("signal out of range"))?;
         (&*write).write_all(&[byte])?;
+        // A flood keeps a shutdown signal pending, and `sigwait` takes the lowest-numbered
+        // pending signal first, so the stop signal alone could wait forever.
+        if stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
     }
 }

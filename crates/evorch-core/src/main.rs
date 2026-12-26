@@ -46,6 +46,11 @@ fn run() -> Result<(), BootstrapError> {
     let mask = Arc::new(core_instance::handoff::BlockedShutdownSignals::at_entry()?);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let args = args::parse(std::env::args().skip(1))?;
+    // Only serving adopts the descriptor; the one-shot diagnostics ignore it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let (args::Mode::Serve, Some(fd)) = (&args.mode, args.launch_fd) {
+        LaunchGuard::inherited_at_entry(fd)?;
+    }
     // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded,
     // only when serving: the stdio relay and the one-shot modes keep the default termination.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
