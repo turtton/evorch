@@ -61,6 +61,10 @@ pub struct Descriptor {
     pub role: Role,
     pub parts: Vec<(String, bool)>,
     pub input: Option<InputBody>,
+    /// The receipt id of a `User` row read from an input receipt; `None` on every other row, so
+    /// event rows keep the encoding their stored `encoded_len` measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<super::ToolRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +585,7 @@ fn inputs(
                         bytes,
                     },
                 ),
+                submission_id: (reminder.is_none() && discord_report.is_none()).then(|| id.clone()),
                 tool: None,
                 presentation: None,
                 context_len: None,
@@ -815,6 +820,7 @@ impl PreparedHistory<'_> {
                         role: Role::Reminder,
                         parts: vec![],
                         input: None,
+                        submission_id: None,
                         tool: None,
                         presentation: None,
                         context_len: None,
@@ -834,6 +840,7 @@ impl PreparedHistory<'_> {
                         role: Role::Notice,
                         parts: vec![],
                         input: None,
+                        submission_id: None,
                         tool: None,
                         presentation: None,
                         context_len: None,
@@ -857,6 +864,7 @@ impl PreparedHistory<'_> {
                         id: input.id.clone(),
                         bytes: input.bytes,
                     }),
+                    submission_id: Some(input.id.clone()),
                     tool: None,
                     presentation: None,
                     context_len: None,
@@ -942,6 +950,7 @@ impl PreparedHistory<'_> {
                     role: header.role,
                     parts: message.parts,
                     input: None,
+                    submission_id: None,
                     tool: message.tool,
                     presentation: message.presentation,
                     context_len: message.context_len,

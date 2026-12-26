@@ -3,7 +3,7 @@
 //! `eval run/report`, `reindex-threads`, `maintenance backfill-events` and `core ...`
 //! each have a module here and reach the core over the protocol. The local tools that
 //! need the database, the runtime or the sandbox in their own process (`maintenance`
-//! except `backfill-events`, `inspect`, `eval clean`, `benchmark`) are not linked: the
+//! except `backfill-events`, `inspect`, `eval clean`, `benchmark`, `cloud`) are not linked: the
 //! CLI replaces itself with the `evorch-offline` executable beside it ([`offline`]).
 use std::process::ExitCode;
 
@@ -29,8 +29,8 @@ pub enum Route {
     Backfill,
     /// `evorch core ...`: management of a running core.
     CoreAdmin,
-    /// `evorch maintenance <anything else>`, `inspect`, `eval clean`, `benchmark`: the local
-    /// tools, run by `evorch-offline`.
+    /// `evorch maintenance <anything else>`, `inspect`, `eval clean`, `benchmark`, `cloud`: the
+    /// local tools, run by `evorch-offline`.
     Offline,
 }
 
@@ -38,7 +38,7 @@ pub enum Route {
 pub fn route(argv: &[String]) -> Route {
     match argv.first().map(String::as_str) {
         Some("core") => Route::CoreAdmin,
-        Some("benchmark" | "inspect") => Route::Offline,
+        Some("benchmark" | "cloud" | "inspect") => Route::Offline,
         // `backfill-events` is online and must be told apart before the rest of `maintenance`:
         // it never falls back to the offline tool, whether or not a core can be reached.
         Some("maintenance") if argv.get(1).map(String::as_str) == Some("backfill-events") => {
@@ -94,6 +94,7 @@ mod tests {
         assert_eq!(route_of(&["reindex-threads"]), Route::Reindex);
         assert_eq!(route_of(&["inspect", "--db", "x"]), Route::Offline);
         assert_eq!(route_of(&["benchmark"]), Route::Offline);
+        assert_eq!(route_of(&["cloud", "token", "set"]), Route::Offline);
         assert_eq!(route_of(&["maintenance", "vacuum"]), Route::Offline);
         assert_eq!(route_of(&["maintenance"]), Route::Offline);
         assert_eq!(route_of(&["eval", "clean", "--dry-run"]), Route::Offline);

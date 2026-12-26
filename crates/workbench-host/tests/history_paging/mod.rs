@@ -1,6 +1,7 @@
 use super::*;
 mod discord_reports;
 mod structured;
+mod submission;
 use workbench_host::queries::HistoryRoute;
 
 fn append(f: &Fixture, text: &str) {

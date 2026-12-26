@@ -40,6 +40,7 @@ use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
     FeatureRequest, Visibility,
 };
+use crate::core_client::click_ops::{ClickOps, Settle, Stage};
 use crate::core_client::run_tabs::RunPane;
 use crate::model::conversation_plan::{PlanState, ReadFailure, ReadKind};
 use crate::panes::conversation_plan::{PlanBand, PlanPanelAction};
@@ -93,10 +94,10 @@ enum Pending {
         target: RunRef,
         agents: bool,
     },
-    /// A command; `run` is the row it was pressed on, which shows its failure.
+    /// A command; `stop` is the row whose Stop it is, with the number of that press.
     Command {
         label: &'static str,
-        run: Option<RunId>,
+        stop: Option<(RunId, u64)>,
     },
     Btw {
         thread: ThreadId,
@@ -176,8 +177,9 @@ pub struct ExecutionFeature {
     execution: Option<ThreadExecution>,
     /// Whether `execution` may still be of the root before the one that just appeared.
     note_hold: NoteHold,
-    /// Why the last Stop of a run failed, shown on that run's card.
-    stop_failures: BTreeMap<RunId, String>,
+    /// The pressed Stops of runs, shown on their rows until the runs read after the answer
+    /// settle them.
+    stops: ClickOps<RunId, ()>,
     runs_stale: bool,
     execution_stale: bool,
     more_requested: bool,
@@ -766,11 +768,28 @@ impl ExecutionFeature {
         &mut self,
         ctx: &mut FeatureContext<'_>,
         label: &'static str,
-        run: Option<RunId>,
+        stop: Option<(RunId, u64)>,
         command: Command,
     ) {
-        let tag = self.tag(Pending::Command { label, run });
+        let tag = self.tag(Pending::Command { label, stop });
         ctx.command(tag, command);
+    }
+
+    /// The runs were just read: a Stop of a run that can no longer be stopped is done.
+    fn settle_stops(&mut self) {
+        let runs = &self.runs;
+        // A read finished while the list is still stale was begun before what made it so, which
+        // may be the lost reply: only one begun after can say that nothing happened.
+        let fresh = !self.runs_stale;
+        self.stops.settle(
+            |id, op| match runs.iter().find(|run| &run.summary.id == id) {
+                Some(run) if !card::is_stoppable(run) => Settle::Done,
+                Some(_) if fresh && matches!(op.stage, Stage::Unknown(_)) => {
+                    Settle::NotConfirmed("Stop not confirmed: the run is still running".to_owned())
+                }
+                _ => Settle::Keep,
+            },
+        );
     }
 
     fn draw_path(&mut self, ui: &mut egui::Ui) {
@@ -903,7 +922,7 @@ impl ExecutionFeature {
                                 .get(id.as_str())
                                 .and_then(|run| run.idle_compact_due_at),
                         },
-                        self.stop_failures.get(id).map(String::as_str),
+                        &self.stops,
                     );
                     if in_view {
                         visible.insert(id.clone());
@@ -944,8 +963,11 @@ impl ExecutionFeature {
         }
         self.agent_actions.extend(lane_action);
         if let Some(run) = stop {
-            self.stop_failures.remove(&run);
-            self.command(ctx, "Stop run", Some(run.clone()), stop_run(thread, run));
+            self.stops.press(run.clone(), ());
+            let press = self.stops.send(&run).map(|seq| (run.clone(), seq));
+            self.command(ctx, "Stop run", press, stop_run(thread, run));
+            // This frame is drawn again, so that it shows the button as waiting.
+            ui.ctx().request_discard("show the run as stopping");
         }
         match tail_action {
             TailAction::Reveal => self.window.reveal(pitch),
@@ -1100,6 +1122,11 @@ impl Feature for ExecutionFeature {
         self.execution_stale = self.thread.is_some();
         self.plan.restart_reads();
         self.open_pane = None;
+        // The state is read again: an accepted Stop has nothing left to wait for.
+        self.stops.settle(|_, op| match op.stage {
+            Stage::Accepted(_) => Settle::Done,
+            _ => Settle::Keep,
+        });
         // A name not read yet is asked for again from the new session.
         let names = &self.names;
         self.asked_names.retain(|run| names.contains_key(run));
@@ -1214,6 +1241,7 @@ impl Feature for ExecutionFeature {
                     {
                         self.runs_failure = None;
                     }
+                    self.settle_stops();
                 }
             }
             (
@@ -1309,23 +1337,28 @@ impl Feature for ExecutionFeature {
                     self.pending.insert(tag, Pending::QueuedWithdraw);
                 }
             }
-            (Pending::Command { run, .. }, FeatureReply::Command(Ok(_))) => {
-                if let Some(run) = run {
-                    self.stop_failures.remove(&run);
+            (Pending::Command { stop, .. }, FeatureReply::Command(Ok(_))) => {
+                if let Some((run, seq)) = stop {
+                    self.stops.accepted(&run, seq, 0);
                 }
                 self.runs_stale = true;
                 self.execution_stale = true;
             }
-            (Pending::Command { label, run }, FeatureReply::Command(Err(error))) => {
+            (Pending::Command { label, stop }, FeatureReply::Command(Err(error))) => {
                 let why = command_failure(label, &error);
                 tracing::warn!(%why, "a command of the Agents tab failed");
-                // A failure with a row to show it on is an icon there; without one, only the log.
-                if let Some(run) = &run {
-                    self.stop_failures.insert(run.clone(), why);
+                // A Stop says why on its row; a failure without a row is only logged.
+                if let Some((run, seq)) = &stop {
+                    if error.outcome_unknown {
+                        self.stops.unknown(run, *seq, 0);
+                    } else {
+                        let note = format!("Not stopped: {}", error.message);
+                        self.stops.refused(run, *seq, Some(note));
+                    }
                 }
                 if error.outcome_unknown {
                     // The resolved reply for this tag follows after the reconnect.
-                    self.pending.insert(tag, Pending::Command { label, run });
+                    self.pending.insert(tag, Pending::Command { label, stop });
                 }
                 self.runs_stale = true;
                 self.execution_stale = true;

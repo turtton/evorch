@@ -1051,6 +1051,14 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                 value.provider_type.as_str()
             ));
         }
+        if let Some(CredentialRefConfig::Keyring { account, .. }) = &value.management_credential
+            && crate::is_cloud_account(account)
+        {
+            return Err(format!(
+                "management_credential must not name a keychain account starting with {:?}; those hold cloud provider tokens",
+                crate::CLOUD_ACCOUNT_PREFIX
+            ));
+        }
         if let Some(problem) = value
             .backend
             .as_ref()
@@ -1122,6 +1130,14 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
         {
             return Err(format!(
                 "credential must not name a keychain account starting with {MANAGEMENT_ACCOUNT_PREFIX:?}; those hold Management keys"
+            ));
+        }
+        if let CredentialRefConfig::Keyring { account, .. } = &credential
+            && crate::is_cloud_account(account)
+        {
+            return Err(format!(
+                "credential must not name a keychain account starting with {:?}; those hold cloud provider tokens",
+                crate::CLOUD_ACCOUNT_PREFIX
             ));
         }
         // api_protocol が省略された場合のみ、種別ごとの既定プロトコルを適用する。

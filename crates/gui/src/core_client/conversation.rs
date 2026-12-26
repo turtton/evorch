@@ -15,6 +15,7 @@ use workbench_protocol::{commands::*, ids::*, views::*};
 
 use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
+use super::click_ops;
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
     THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
@@ -47,8 +48,8 @@ use crate::theme::icons;
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{
-    accessible, empty_state, fill_label, ghost, icon_button, icon_text, labeled, metric_detailed,
-    pane_root, soft_frame,
+    accessible, empty_state, fill_label, ghost, hidden_text, icon_button, icon_text, labeled,
+    metric_detailed, pane_root, pending_button, soft_frame,
 };
 
 mod btw;
@@ -1250,10 +1251,11 @@ fn header(
                             let label = stop_run_label(stop);
                             // Named by what it stops, so a press that began on the item of another
                             // run or scope is not a click of this one.
+                            let waiting = click_ops::shown(ui.ctx()).stopping(stop);
                             let item = ui
                                 .push_id(stop_target(stop), |ui| {
                                     ui.add_enabled(
-                                        !io.sync_shown,
+                                        !io.sync_shown && !waiting,
                                         egui::Button::new(icons::with_icon(icons::STOP, label)),
                                     )
                                 })
@@ -1262,6 +1264,7 @@ fn header(
                             if item.clicked() {
                                 effects.push(Effect::send(stop_action(stop)));
                                 ui.close();
+                                ui.ctx().request_discard("show the button as waiting");
                             }
                         }
                         if !room_for_context {
@@ -1674,16 +1677,29 @@ fn approval_card(
                     }
                 }
             }
+            let target = click_ops::Target::Approval(approval.id.clone());
             ui.horizontal_wrapped(|ui| {
-                for (label, decision) in [
-                    ("Approve", ApprovalDecision::Approve),
-                    ("Reject", ApprovalDecision::Deny),
+                let waiting = click_ops::shown(ui.ctx()).pending(&target);
+                for (label, kind, decision) in [
+                    ("Approve", click_ops::Kind::Approve, ApprovalDecision::Approve),
+                    ("Reject", click_ops::Kind::Reject, ApprovalDecision::Deny),
                 ] {
-                    let enabled = (decision == ApprovalDecision::Deny || input.is_some())
+                    if waiting == Some(kind) {
+                        let button = egui::Button::new(hidden_text(label));
+                        pending_button(ui, button, kind.progress());
+                        continue;
+                    }
+                    // While one of the two waits, the other is off too.
+                    let enabled = waiting.is_none()
+                        && (decision == ApprovalDecision::Deny || input.is_some())
                         && !crate::core_client::changes_off(ui.ctx());
                     if ui
                         .add_enabled(enabled, egui::Button::new(label))
-                        .on_disabled_hover_text("Read the full input first")
+                        .on_disabled_hover_text(if waiting.is_some() {
+                            "Waiting for the core"
+                        } else {
+                            "Read the full input first"
+                        })
                         .clicked()
                     {
                         effects.push(Effect::send(command(Command::Approvals(
@@ -1694,9 +1710,11 @@ fn approval_card(
                                 decision,
                             }),
                         ))));
+                        ui.ctx().request_discard("show the button as waiting");
                     }
                 }
             });
+            click_ops::lines(ui, &[target]);
         });
     });
 }

@@ -1,8 +1,7 @@
 //! Local cold-start coordination. This is deliberately separate from the wire
 //! client: GUI/CLI integration belongs to later PRs. The shared crash budget
-//! (`budget`) gates every cold start. On Windows it only connects to a running
-//! core: it starts no process and has no core binary or crash budget (#1954).
-#[cfg(unix)]
+//! (`budget`) gates every cold start. On Windows the core is started with
+//! `LaunchGuard::spawn_core`, the one process start of the client side (#1954).
 pub mod budget;
 /// On aarch64-darwin the probe, the targets and the connect-only diagnostics (ADR 0054 step 4);
 /// the exec itself and the self-description entry arrive with step 5.
@@ -15,20 +14,21 @@ pub mod successor;
 #[cfg(unix)]
 pub mod update_paths;
 
-#[cfg(unix)]
 pub use budget::{BudgetError, CRASH_BUDGET_LIMIT, CRASH_BUDGET_WINDOW, CrashBudget};
 
-#[cfg(unix)]
-use core_instance::LaunchGuard;
-use core_instance::{ConfigIdentity, InstanceError, validate_socket};
+use core_instance::{ConfigIdentity, InstanceError, LaunchGuard, validate_socket};
+#[cfg(windows)]
+use core_instance::{CoreChild, CoreExecutable};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 #[cfg(unix)]
 use std::{
-    fs,
     os::unix::fs::MetadataExt,
-    path::Path,
     process::{Child, Command, Stdio},
 };
-use std::{io, path::PathBuf, time::Duration};
 #[cfg(unix)]
 use workbench_client::UnixTransport;
 use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
@@ -44,7 +44,6 @@ pub enum LaunchError {
     #[error(transparent)]
     Instance(#[from] InstanceError),
     /// Budget exhausted or ledger untrusted: needs a person, never retry.
-    #[cfg(unix)]
     #[error(transparent)]
     Budget(#[from] BudgetError),
     /// The running core speaks another version, identity or capability set.
@@ -67,7 +66,6 @@ pub enum LaunchError {
 impl LaunchError {
     /// The crash budget refused the start. Retrying cannot help until the
     /// reason (shown by Display) is dealt with.
-    #[cfg(unix)]
     pub fn is_budget_blocked(&self) -> bool {
         matches!(self, Self::Budget(_))
     }
@@ -100,9 +98,20 @@ impl std::fmt::Debug for EndpointRecordError {
 
 /// A sibling distribution binary or explicitly configured absolute executable.
 /// No PATH or current-working-directory lookup.
-#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct CoreBinary(PathBuf);
+/// Windows checks who can change the file and its directories, and checks and pins them
+/// again just before every start (see [`CoreExecutable`]).
+#[cfg(windows)]
+impl CoreBinary {
+    pub fn sibling() -> io::Result<Self> {
+        let current = std::env::current_exe()?;
+        Self::explicit(&current.with_file_name("evorch-core.exe"))
+    }
+    pub fn explicit(path: &Path) -> io::Result<Self> {
+        Ok(Self(CoreExecutable::open(path)?.path().to_owned()))
+    }
+}
 #[cfg(unix)]
 impl CoreBinary {
     pub fn sibling() -> io::Result<Self> {
@@ -179,32 +188,24 @@ pub enum Probe {
 
 pub struct Launcher {
     config: ConfigIdentity,
-    #[cfg(unix)]
     binary: CoreBinary,
     standard_socket: PathBuf,
     client: ClientConfig,
-    #[cfg(unix)]
     diagnostic_after: Duration,
 }
 impl Launcher {
     pub fn new(
         config: ConfigIdentity,
-        #[cfg(unix)] binary: CoreBinary,
+        binary: CoreBinary,
         client: ClientConfig,
     ) -> io::Result<Self> {
         let socket = config.default_socket()?;
-        Self::with_socket(
-            config,
-            #[cfg(unix)]
-            binary,
-            client,
-            socket,
-        )
+        Self::with_socket(config, binary, client, socket)
     }
     /// Explicit socket selection avoids mutating process environment in embedders.
     pub fn with_socket(
         config: ConfigIdentity,
-        #[cfg(unix)] binary: CoreBinary,
+        binary: CoreBinary,
         mut client: ClientConfig,
         standard_socket: PathBuf,
     ) -> io::Result<Self> {
@@ -212,11 +213,9 @@ impl Launcher {
         client.desired_core = Some(CoreIdentity::new(config.identity()).map_err(io::Error::other)?);
         Ok(Self {
             config,
-            #[cfg(unix)]
             binary,
             standard_socket,
             client,
-            #[cfg(unix)]
             diagnostic_after: Duration::from_secs(30),
         })
     }
@@ -237,22 +236,18 @@ impl Launcher {
         &self.config
     }
     /// The core this launcher starts when asked to start one.
-    #[cfg(unix)]
     pub fn binary(&self) -> &CoreBinary {
         &self.binary
     }
     /// A production diagnostic deadline, not a reason to force an owner out.
-    #[cfg(unix)]
     pub fn diagnostic_after(mut self, duration: Duration) -> Self {
         self.diagnostic_after = duration;
         self
     }
-    #[cfg(unix)]
     pub async fn connect_or_start(&self) -> Result<WorkbenchClient, LaunchError> {
         self.connect_or_start_observed(|_| ()).await
     }
     /// Instrumentation points also allow process tests to stop at exact phases.
-    #[cfg(unix)]
     pub async fn connect_or_start_observed(
         &self,
         observe: impl Fn(LaunchStage),
@@ -284,13 +279,11 @@ impl Launcher {
             .map_err(|_| LaunchError::NotReady)?
     }
     /// Connect once, retaining the selected endpoint for subordinate data readers.
-    #[cfg(unix)]
     pub async fn connect_or_start_with_endpoint(&self) -> Result<ConnectedCore, LaunchError> {
         self.connect_or_start_with_endpoint_observed(|_| ()).await
     }
     /// [`Self::connect_or_start_with_endpoint`] that reports each stage, for a
     /// client that shows the launch. The same stage is reported on every poll.
-    #[cfg(unix)]
     pub async fn connect_or_start_with_endpoint_observed(
         &self,
         observe: impl Fn(LaunchStage),
@@ -299,7 +292,6 @@ impl Launcher {
             .await
             .map_err(|_| LaunchError::NotReady)?
     }
-    #[cfg(unix)]
     async fn connect(&self) -> Result<Option<ConnectedCore>, LaunchError> {
         Ok(match self.probe().await? {
             Probe::Connected(connected) => Some(connected),
@@ -459,6 +451,49 @@ impl Launcher {
         admitted?;
         Ok(binary)
     }
+    /// An endpoint record left while the lifetime lock is free is what a core that died
+    /// without dropping its `Instance` leaves (a clean exit removes it).
+    #[cfg(windows)]
+    fn stale_record(&self) -> Result<bool, LaunchError> {
+        Ok(self.config.read_record()?.is_some())
+    }
+    #[cfg(windows)]
+    fn remove_record(&self) -> Result<(), LaunchError> {
+        match fs::remove_file(self.config.record_path()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    /// The Windows form of the Unix function above; the returned executable stays pinned
+    /// until the caller has started it.
+    #[cfg(windows)]
+    fn prepare_spawn(
+        &self,
+        launch: &LaunchGuard,
+        binary: &CoreBinary,
+        count_stale_as_crash: bool,
+    ) -> Result<CoreExecutable, LaunchError> {
+        let core = CoreExecutable::open(&binary.0)?;
+        // Recorded before its evidence is removed, as on Unix.
+        let stale = self.stale_record()?;
+        let admitted = CrashBudget::admit_start(launch, count_stale_as_crash && stale);
+        if stale && !matches!(admitted, Err(BudgetError::Ledger { .. })) {
+            self.remove_record()?;
+        }
+        admitted?;
+        Ok(core)
+    }
+    #[cfg(unix)]
+    fn start(&self, launch: &LaunchGuard) -> Result<Spawned, LaunchError> {
+        // Revalidate immediately before spawn, including directory permissions.
+        let binary = self.prepare_spawn(launch, &self.binary, true)?;
+        Ok(Reap(Some(launch.spawn(self.core_command(&binary))?)))
+    }
+    #[cfg(windows)]
+    fn start(&self, launch: &LaunchGuard) -> Result<Spawned, LaunchError> {
+        let core = self.prepare_spawn(launch, &self.binary, true)?;
+        Ok(launch.spawn_core(&core)?)
+    }
     #[cfg(unix)]
     fn core_command(&self, binary: &CoreBinary) -> Command {
         let mut command = Command::new(&binary.0);
@@ -471,21 +506,22 @@ impl Launcher {
         command
     }
     /// A core this launcher spawned exited before it was seen ready.
-    #[cfg(unix)]
     fn record_crash(&self, launch: &LaunchGuard) -> Result<(), LaunchError> {
         // Persist the crash first. If that fails, say so (a record that
         // cannot be written must not read as "no crash"), and keep the
         // socket evidence for the next decision.
         CrashBudget::record_failed_start(launch)?;
+        #[cfg(unix)]
         remove_sockets(&self.stale_sockets()?)?;
+        #[cfg(windows)]
+        self.remove_record()?;
         Ok(())
     }
-    #[cfg(unix)]
     async fn run(&self, observe: &impl Fn(LaunchStage)) -> Result<ConnectedCore, LaunchError> {
         if let Some(client) = self.connect().await? {
             return Ok(client);
         }
-        // flock/filesystem changes have no portable async notification source.
+        // Lock and filesystem changes have no portable async notification source.
         // Polling is production coordination; tests synchronize via observe/IPC.
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -500,7 +536,7 @@ impl Launcher {
             }
             tick.tick().await;
         };
-        let mut child = None;
+        let mut child: Option<Spawned> = None;
         let mut attempted_spawn = false;
         loop {
             if let Some(client) = self.connect().await? {
@@ -510,11 +546,9 @@ impl Launcher {
             if !attempted_spawn {
                 if launch.lifetime_available()? {
                     observe(LaunchStage::BeforeSpawn);
-                    // Revalidate immediately before spawn, including directory permissions.
-                    let binary = self.prepare_spawn(&launch, &self.binary, true)?;
-                    let spawned = launch.spawn(self.core_command(&binary))?;
+                    let spawned = self.start(&launch)?;
                     observe(LaunchStage::Spawned(spawned.id()));
-                    child = Some(Reap(Some(spawned)));
+                    child = Some(spawned);
                     attempted_spawn = true;
                 } else {
                     // A disconnected owner may release lifetime later. Probe
@@ -523,7 +557,7 @@ impl Launcher {
                 }
             }
             if let Some(c) = child.as_mut()
-                && let Some(status) = c.0.as_mut().expect("owned child").try_wait()?
+                && let Some(status) = c.try_wait()?
             {
                 if status.code() != Some(2) {
                     self.record_crash(&launch)?;
@@ -549,9 +583,24 @@ fn remove_sockets(sockets: &[PathBuf]) -> Result<(), LaunchError> {
     }
     Ok(())
 }
+/// The core this launcher started. On Windows dropping it only closes the process handle.
+#[cfg(unix)]
+type Spawned = Reap;
+#[cfg(windows)]
+type Spawned = CoreChild;
+
 // Reap without tying the lifetime of a successfully launched core to its client.
 #[cfg(unix)]
 struct Reap(Option<Child>);
+#[cfg(unix)]
+impl Reap {
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("owned child").id()
+    }
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.0.as_mut().expect("owned child").try_wait()
+    }
+}
 #[cfg(unix)]
 impl Drop for Reap {
     fn drop(&mut self) {

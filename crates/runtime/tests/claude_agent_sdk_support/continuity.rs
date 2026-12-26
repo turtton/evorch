@@ -195,7 +195,15 @@ pub fn host_continuity_broken(previous: &Recorded, next: &Recorded) -> Option<St
 /// the mock's cache, derived from the input it received, reused all of `previous` but the
 /// 32-token tolerance of the cache gate.
 pub fn assert_next_turn_reuses(previous: &Recorded, next: &Recorded) {
-    assert_eq!(host_continuity_broken(previous, next), None);
+    assert_next_turn_reuses_with(previous, next, &[HOST_INSTRUCTIONS.to_owned()]);
+}
+
+/// [`assert_next_turn_reuses`] for a run whose host instructions are `instructions`.
+pub fn assert_next_turn_reuses_with(previous: &Recorded, next: &Recorded, instructions: &[String]) {
+    assert_eq!(
+        host_continuity_broken_with(previous, next, instructions),
+        None
+    );
     let allowed = 32 * super::mock::BYTES_PER_TOKEN;
     assert!(
         next.cached_bytes + allowed >= previous.prompt_bytes,

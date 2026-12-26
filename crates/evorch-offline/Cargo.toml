@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 agents = { path = "../agents" }
 async-trait = { workspace = true }
+cloud = { path = "../cloud" }
 config = { path = "../config" }
 core-instance = { path = "../core-instance" }
 eval = { path = "../eval" }

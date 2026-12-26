@@ -60,8 +60,8 @@ pub use error::ConfigError;
 pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, discord_binding_defining_files, inspect_includes,
-    project_cpu_limit, project_main_config_path, project_role_profile, role_profile_defining_files,
-    user_config_dir, user_main_config_path,
+    project_cloud_config, project_cpu_limit, project_main_config_path, project_role_profile,
+    role_profile_defining_files, user_config_dir, user_main_config_path,
 };
 pub use main_file_identity::MainFileIdentity;
 pub use presets::{PresetOrigin, PresetStore};
@@ -119,6 +119,10 @@ pub use types::{
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_PLATFORM_SUPPORTED, RUN_JS_SCOPE_ROLES,
     RunJsConfig, ToolsConfig, validate_run_js_scope,
+};
+pub use types::{
+    CLOUD_ACCOUNT_PREFIX, CloudAtCap, CloudConfig, CloudProviderKind, EffectiveCloudSettings,
+    ProjectCloudConfig, is_cloud_account, project_cloud_settings,
 };
 pub use types::{
     ChainPurpose, DaybreakAccess, ModelAttributes, ModelSpeed, chain_kind_problems,

@@ -1,0 +1,32 @@
+[package]
+name = "cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The provider boundary of cloud lanes (ADR 0056): the common contract, the provider token and the local test provider."
+
+[lib]
+name = "cloud"
+
+[features]
+# The local test provider. It is not isolation; only tests enable it, and no configuration
+# can select it.
+test-support = []
+
+[dependencies]
+async-trait = { workspace = true }
+config = { path = "../config" }
+sandbox = { path = "../sandbox" }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+cloud = { path = ".", features = ["test-support"] }
+libc = "0.2"
+secret-guard = { path = "../secret-guard" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true }

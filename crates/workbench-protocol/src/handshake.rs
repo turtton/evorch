@@ -175,6 +175,7 @@ impl ProtocolVersion {
     /// Version 72 adds `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LeadAttentionPage`,
     /// `LaneDetail::attention_unreadable` and `LaneSummary::{latest_report_seq, latest_report_preview}`, which an
     /// earlier peer cannot decode (it denies unknown fields and variants).
+    /// Version 73 adds `CommittedMessage::submission_id`, which an earlier peer cannot decode (it denies unknown fields).
     /// Version 74 adds `MessageRole::AgentInput` and `CommittedMessage::agent_input` (`AgentInputView`), which an
     /// earlier peer cannot decode (it denies unknown variants and fields).
     pub const CURRENT: Self = Self(74);

@@ -258,6 +258,8 @@ pub(crate) struct LoopState {
     idle_settled: Option<idle_compaction::Settled>,
     /// One harness episode per execution incarnation, never per model report.
     lane_failure_episode: String,
+    /// Why a lane input did not continue this finished lane root; its lead's report says so.
+    lane_failure: Option<crate::sdk_finished::LaneContinuationFailure>,
     pub(crate) thread_id: Option<String>,
     /// Registration of this run's files with the core's file-touch registry; dropping it
     /// unregisters the run and discards its pending notices.
@@ -420,6 +422,7 @@ impl LoopState {
             wake_adoption: None,
             idle_settled: None,
             lane_failure_episode: providers::RequestTurnContext::unattributed(false).prompt_id,
+            lane_failure: None,
             thread_id: None,
             file_touch: None,
             turn: task.turn.clone(),
@@ -1452,14 +1455,19 @@ pub(crate) async fn run_agent(
             // consumes, so the first request after restoring never presents a
             // stale in-progress item as current work.
             state.reconcile_finished_turn();
-            if !state
-                .wait_for_input_boundary_as(
-                    true,
-                    InputWait::RestoredTurn {
-                        observed: restored_turn_observed,
-                    },
-                )
-                .await
+            // A woken finished lane root has one receiver of its input: its summary.
+            let summary_receives = state
+                .sdk_finished
+                .is_some_and(|plan| plan.lane == crate::sdk_finished::LaneAccept::OnReceipt);
+            if !summary_receives
+                && !state
+                    .wait_for_input_boundary_as(
+                        true,
+                        InputWait::RestoredTurn {
+                            observed: restored_turn_observed,
+                        },
+                    )
+                    .await
             {
                 return;
             }

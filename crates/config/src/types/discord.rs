@@ -364,6 +364,12 @@ impl DiscordBinding {
                 "must be a keyring account of ASCII letters, digits, '-' or '_', not starting with '__'",
             ));
         }
+        if crate::is_cloud_account(&self.credential.account) {
+            return Err(invalid(
+                format!("{path}.credential.account"),
+                "must not be a cloud provider token account (\"evorch-cloud-\" prefix)",
+            ));
+        }
         if self.enabled && !self.content_disclosure_confirmed {
             return Err(invalid(
                 format!("{path}.content_disclosure_confirmed"),

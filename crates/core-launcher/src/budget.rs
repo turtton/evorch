@@ -8,8 +8,9 @@
 //! the winner's core instead of starting another one.
 //!
 //! What counts is evidence of an unclean death, not a start:
-//! - a socket left behind while the lifetime lock is free (a clean exit drops
-//!   `Instance`, which removes it; SIGKILL, abort and OOM do not), and
+//! - a socket (Windows: an endpoint record) left behind while the lifetime lock is
+//!   free (a clean exit drops `Instance`, which removes it; SIGKILL, abort, OOM and
+//!   process termination do not), and
 //! - a core the launcher spawned that exited (other than `AlreadyRunning`,
 //!   exit 2) before the launcher saw it ready.
 //!
@@ -20,11 +21,15 @@
 use core_instance::LaunchGuard;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(unix)]
+use std::{
+    fs::{File, OpenOptions},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
 /// Crashes allowed per [`CRASH_BUDGET_WINDOW`] and config directory. Reaching
@@ -215,16 +220,27 @@ impl Store {
         self.anomaly(format!("{what}: {e}"))
     }
     fn load(&self) -> Result<Ledger, BudgetError> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&self.path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ledger::empty()),
+        #[cfg(unix)]
+        let file = {
+            let file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&self.path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ledger::empty()),
+                Err(e) => return Err(self.io("cannot open", e)),
+            };
+            self.check(&file)?;
+            file
+        };
+        // Refuses a reparse point, another owner or access list, and hard links.
+        #[cfg(windows)]
+        let file = match core_instance::open_private_file(&self.path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(Ledger::empty()),
             Err(e) => return Err(self.io("cannot open", e)),
         };
-        self.check(&file)?;
         let mut data = Vec::new();
         file.take(MAX_LEDGER_BYTES + 1)
             .read_to_end(&mut data)
@@ -237,6 +253,7 @@ impl Store {
         ledger.validate().map_err(|r| self.anomaly(r))?;
         Ok(ledger)
     }
+    #[cfg(unix)]
     fn check(&self, file: &File) -> Result<(), BudgetError> {
         let m = file.metadata().map_err(|e| self.io("cannot stat", e))?;
         let p = fs::symlink_metadata(&self.path).map_err(|e| self.io("cannot stat", e))?;
@@ -261,16 +278,22 @@ impl Store {
             Err(e) => return Err(self.io("cannot clear temporary file", e)),
         }
         let write = || -> io::Result<()> {
+            #[cfg(unix)]
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&tmp)?;
+            #[cfg(windows)]
+            let mut f = core_instance::create_private_file(&tmp)?;
             f.write_all(&serde_json::to_vec(ledger).map_err(io::Error::other)?)?;
             f.sync_all()?;
             fs::rename(&tmp, &self.path)?;
-            File::open(&self.dir)?.sync_all()
+            // Windows has no directory sync through the standard library.
+            #[cfg(unix)]
+            File::open(&self.dir)?.sync_all()?;
+            Ok(())
         };
         write().map_err(|e| {
             let _ = fs::remove_file(&tmp);

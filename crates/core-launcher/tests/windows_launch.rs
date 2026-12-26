@@ -7,10 +7,10 @@
 //! A step that fails kills its child and reports the child's status and stderr.
 #![cfg(windows)]
 use core_instance::{ConfigIdentity, PipeListener, bind_private_socket};
-use core_launcher::{ConnectedCore, Launcher};
+use core_launcher::{ConnectedCore, CoreBinary, Launcher};
 use std::{
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -91,6 +91,8 @@ struct Rig {
     events: Arc<Events>,
     /// The task answering the control pipe; a step fails if it ends.
     control: JoinHandle<()>,
+    /// The harness, copied to where a launcher trusts it.
+    core: PathBuf,
     _temp: tempfile::TempDir,
 }
 
@@ -106,10 +108,14 @@ impl Rig {
         let listener = bind_private_socket(Path::new(&control)).expect("bind control pipe");
         let events = Arc::new(Events::default());
         let control = tokio::spawn(answer(listener, events.clone()));
+        let core = temp.path().join("bin").join("evorch-core.exe");
+        std::fs::create_dir(temp.path().join("bin")).expect("binary directory");
+        std::fs::copy(HARNESS, &core).expect("copy the harness");
         Self {
             config,
             events,
             control,
+            core,
             _temp: temp,
         }
     }
@@ -123,7 +129,8 @@ impl Rig {
                 revision: None,
             },
         );
-        Launcher::new(self.config.clone(), client).expect("launcher")
+        let binary = CoreBinary::explicit(&self.core).expect("trusted harness");
+        Launcher::new(self.config.clone(), binary, client).expect("launcher")
     }
 }
 
@@ -140,7 +147,7 @@ struct Proc {
 
 impl Proc {
     fn harness(label: &'static str, rig: &Rig, extra: &[&str]) -> Self {
-        let mut child = Command::new(HARNESS)
+        let mut child = Command::new(&rig.core)
             .arg("--config-dir")
             .arg(rig.config.config_dir())
             .args(extra)
@@ -307,8 +314,10 @@ async fn one_core_is_started_shared_exclusive_and_replaced_after_a_crash() {
         .read_record()
         .expect("read the endpoint record")
         .expect("the successor published a record");
-    let pipe = rig.config.default_socket().expect("product pipe name");
-    assert_eq!((record.epoch, record.socket), (epoch(&next), pipe));
+    assert_eq!(
+        (record.epoch, record.socket),
+        (epoch(&next), next.endpoint.clone())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -336,4 +345,7 @@ async fn the_server_verifies_a_client_of_another_process_after_its_hello() {
         .await;
     serde_json::from_slice::<serde_json::Value>(&hello).expect("the hello is JSON");
     workbench_authority::verify_unix_peer(&pipe).expect("peer verification");
+    // Ended before the pipe closes: a client that loses it would go on to start a core.
+    client.child.start_kill().expect("kill the client");
+    client.child.wait().await.expect("reap the client");
 }

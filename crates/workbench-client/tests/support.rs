@@ -275,6 +275,7 @@ pub fn big_event(id: &str, cursor: EventCursor, bytes: usize) -> EventEnvelope {
                     text: "x".repeat(bytes),
                 },
                 tool: None,
+                submission_id: None,
                 context_len: None,
                 compaction: None,
                 reminder: None,

@@ -81,13 +81,17 @@ impl LegacyScanner {
             self.initial_receipts.insert(input.run_id.clone());
         }
         if let Some(value) = input.text {
-            return self.message(
+            let raw = self.message(
                 &input.run_id,
                 MessageRole::User,
                 vec![(value, false)],
                 false,
                 false,
             );
+            return raw.map(|raw| RawMessage {
+                submission_id: Some(input.prompt_id),
+                ..raw
+            });
         }
         let index = self.positions.entry(input.run_id.clone()).or_default();
         let raw = RawMessage {
@@ -95,6 +99,7 @@ impl LegacyScanner {
             index: *index,
             role: MessageRole::User,
             parts: vec![],
+            submission_id: Some(input.prompt_id.clone()),
             input: Some(InputBody {
                 id: input.prompt_id,
                 bytes: input.text_bytes,
@@ -183,6 +188,7 @@ impl LegacyScanner {
             role,
             parts,
             input: None,
+            submission_id: None,
             tool,
             presentation,
             context_len: None,
@@ -359,6 +365,7 @@ fn fixed_digest_matches_vector_oracle_at_parts_boundaries() {
                         role,
                         parts: m.parts,
                         input: None,
+                        submission_id: None,
                         tool: None,
                         presentation: None,
                         context_len: None,

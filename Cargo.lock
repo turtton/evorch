@@ -1228,6 +1228,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cloud",
+ "config",
+ "libc",
+ "sandbox",
+ "secret-guard",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1476,6 +1494,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "uuid",
  "windows-security",
  "windows-sys 0.61.2",
 ]
@@ -2452,6 +2471,7 @@ version = "0.1.0"
 dependencies = [
  "agents",
  "async-trait",
+ "cloud",
  "config",
  "core-instance",
  "eval",

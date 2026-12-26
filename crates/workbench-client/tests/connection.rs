@@ -814,6 +814,7 @@ fn history_message(text: String) -> workbench_protocol::views::CommittedMessage 
         role: MessageRole::Assistant,
         content: MessageContent::Inline { text },
         tool: None,
+        submission_id: None,
         context_len: None,
         compaction: None,
         reminder: None,

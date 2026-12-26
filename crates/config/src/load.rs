@@ -3,7 +3,8 @@
 //! レイヤーの優先順位 (低い順):
 //! 組み込み既定値 < ユーザ層 < プロジェクト層 < 環境変数層 < CLI 上書き。
 //! プロジェクト層は `role_profile` と `sandbox.cpu_limit` を設定でき、
-//! それ以外のキーは警告して無視する。
+//! それ以外のキーは警告して無視する。`[cloud]` だけはマージせず、
+//! [`project_cloud_config`] が個別に読んで判定する (ADR 0056)。
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -40,6 +41,7 @@ const TRUSTED_SECTIONS: &[&str] = &[
     "issue_submission",
     "discord",
     "federation",
+    "cloud",
 ];
 
 /// [`Config::load`] の読み込みオプション。
@@ -462,6 +464,7 @@ impl Config {
         diag.shape::<crate::ToolsConfig>(&trusted["tools"], "tools")?;
         diag.shape::<crate::PullRequestsConfig>(&trusted["pull_requests"], "pull_requests")?;
         diag.shape::<crate::FederationConfig>(&trusted["federation"], "federation")?;
+        let cloud = diag.check(normalize_cloud(&trusted["cloud"]))?;
         let trusted_core: crate::CoreConfig = trusted["core"]
             .clone()
             .try_into()
@@ -556,6 +559,7 @@ impl Config {
         merged["issue_submission"] = issue_submission;
         merged["discord"] = discord;
         merged["federation"] = trusted["federation"].clone();
+        merged["cloud"] = cloud;
         diag.check(crate::strict::validate_strict(&merged))?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
@@ -577,6 +581,7 @@ impl Config {
         diag.check(config.pull_requests.validate())?;
         diag.check(config.sandbox.validate())?;
         diag.check(config.federation.validate())?;
+        diag.check(config.cloud.validate())?;
         diag.check(config.compaction.idle.validate())?;
         diag.check(config.validate_model_tool_descriptions())?;
         diag.check(config.validate_sdk_fallback())?;
@@ -629,6 +634,23 @@ fn normalize_issue_submission(section: &toml::Value) -> Result<toml::Value, Conf
     })?;
     toml::Value::try_from(settings)
         .map_err(|_| crate::save::invalid_field("issue_submission", "cannot normalize settings"))
+}
+
+/// The parser echoes the offending value, which may be a pasted token; say only that the
+/// shape is wrong.
+fn normalize_cloud(section: &toml::Value) -> Result<toml::Value, ConfigError> {
+    let wrong_shape = || {
+        crate::save::invalid_field(
+            "cloud",
+            "settings have the wrong shape; check the types of the cloud keys",
+        )
+    };
+    // Serde would also read the struct positionally from an array.
+    if !section.is_table() {
+        return Err(wrong_shape());
+    }
+    let settings: crate::CloudConfig = section.clone().try_into().map_err(|_| wrong_shape())?;
+    toml::Value::try_from(settings).map_err(|_| wrong_shape())
 }
 
 /// 組み込み既定値レイヤー (最も優先度が低い) を構築する。
@@ -918,6 +940,9 @@ fn merge_project_layer(
         // The project's migration side table is not part of the global config.
         let mut value = layer.value;
         if let Some(table) = value.as_table_mut() {
+            // `[cloud]` is never merged: it is read and judged on its own, so that a mistake in
+            // it disables cloud lanes for this project only (see `project_cloud_config`).
+            table.remove("cloud");
             match table.remove("sandbox") {
                 Some(toml::Value::Table(mut sandbox)) => {
                     if let Some(value) = sandbox.remove("cpu_limit") {
@@ -971,6 +996,39 @@ pub fn project_cpu_limit(project_dir: &Path) -> Result<Option<NonZeroU32>, Confi
         &BTreeMap::new(),
         &mut FileSource::default(),
     )
+}
+
+/// Reads only the project's `[cloud]` section. A project without one has not opted in.
+///
+/// # Errors
+/// Returns project file I/O, syntax and migration errors, and a `[cloud]` section with an
+/// unknown or credential-like key or a value of the wrong type.
+pub fn project_cloud_config(project_dir: &Path) -> Result<crate::ProjectCloudConfig, ConfigError> {
+    let path = project_main_config_path(project_dir);
+    let Some(mut layer) = read_file_migrated(&path, &BTreeMap::new(), &mut FileSource::default())?
+    else {
+        return Ok(crate::ProjectCloudConfig::default());
+    };
+    let Some(section) = layer
+        .value
+        .as_table_mut()
+        .and_then(|table| table.remove("cloud"))
+    else {
+        return Ok(crate::ProjectCloudConfig::default());
+    };
+    let wrong_shape = || {
+        crate::save::invalid_field(
+            "cloud",
+            "settings have the wrong shape; check the types of the cloud keys",
+        )
+    };
+    // Serde would also read the struct positionally from an array, opting in without
+    // `enabled`.
+    let table = section.as_table().ok_or_else(wrong_shape)?;
+    crate::strict::validate_cloud_keys(table, crate::strict::PROJECT_CLOUD_KEYS)?;
+    section
+        .try_into()
+        .map_err(|_: toml::de::Error| wrong_shape())
 }
 
 /// プロジェクト層が選択しているロール構成プロファイル名を返す。
