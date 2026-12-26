@@ -1255,3 +1255,382 @@ fn reasoning_history_is_the_accepted_row_with_or_without_stored_fragments() {
             .collect::<Vec<_>>()
     );
 }
+
+fn labels(items: &[CommittedMessage]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|message| {
+            message
+                .tool
+                .as_ref()
+                .map_or_else(|| super::super::inline(message), |tool| &tool.call_id)
+        })
+        .collect()
+}
+
+fn paged(f: &Fixture, direction: HistoryDirection, limit: u32) -> Vec<CommittedMessage> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    loop {
+        let Query::Conversation(ConversationQuery::ReadCommittedHistory(mut q)) =
+            history(PageRequest { cursor, limit })
+        else {
+            panic!()
+        };
+        q.direction = direction;
+        let QueryReply::Conversation(ConversationReply::CommittedHistory(page)) = f.query(
+            Query::Conversation(ConversationQuery::ReadCommittedHistory(q)),
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            f.host.projection().history_route(),
+            Some(HistoryRoute::Indexed)
+        );
+        if direction == HistoryDirection::Backward {
+            items.splice(0..0, page.items);
+        } else {
+            items.extend(page.items);
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return items;
+        }
+    }
+}
+
+/// The rows a subscription holds now, as `MessageCommitted` published them.
+fn streamed(sub: &mut workbench_host::subscriptions::Subscription) -> Vec<CommittedMessage> {
+    use std::future::Future;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut rows = Vec::new();
+    while let std::task::Poll::Ready(Some(event)) = std::pin::pin!(sub.recv()).poll(&mut cx) {
+        match event.event {
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                rows.push(message);
+            }
+            UiEvent::Conversation(ConversationEvent::HistoryInvalidated { .. })
+            | UiEvent::Projection(ProjectionEvent::ResyncRequired { .. }) => {
+                panic!("nothing was published before the rows")
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+// P1 to P3 (#2089). Given: inputs accepted around running tool calls in every shape, a
+//        reminder, and a child run writing right behind a completion an input follows
+// When: the history is read from the index from both ends and one row at a time, live, from
+//       the dirtied index's legacy route and after a rebuild
+// Then: every route puts each input behind the calls that were running when it was accepted
+#[test]
+fn inputs_accepted_during_tool_calls_follow_them_on_every_route() {
+    let f = current_thread_fixture();
+    let sql = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    sql.execute(
+        "INSERT INTO thread_runs(thread_id,run_id,root_run_id,depth) VALUES ('thread-1','run-2','run-1',1)",
+        [],
+    )
+    .unwrap();
+    f.store
+        .handle()
+        .upsert_run_context(&storage::RunContextRecord {
+            run_id: "run-2".into(),
+            role: "worker".into(),
+            name: "child".into(),
+            parent_run_id: Some("run-1".into()),
+            config_json: "{}".into(),
+            messages_json: "[]".into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "done".into(),
+            restorable: false,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        })
+        .unwrap();
+    let mut sub = f.subscribe();
+    let clock = std::cell::Cell::new(0_u64);
+    let tick = || {
+        clock.set(clock.get() + 10);
+        clock.get()
+    };
+    let start = |call: &str| {
+        call_started(&f, tick(), call);
+    };
+    let done = |call: &str| {
+        call_completed(&f, tick(), call);
+    };
+    let input = |id: &str| delivered(&f, id, tick() as i64);
+    let say = |text: &str| {
+        said(&f, tick(), text);
+    };
+
+    start("A1");
+    input("i1");
+    done("A1");
+    for text in ["child-one", "child-two"] {
+        saved_event(&f, tick(), answer("run-2", text));
+    }
+    say("end-1");
+
+    start("A2");
+    input("i2a");
+    done("A2");
+    input("i2b");
+    say("x2");
+    start("B2");
+    done("B2");
+    say("end-2");
+
+    start("A3");
+    start("C3");
+    input("i3");
+    done("A3");
+    done("C3");
+    say("end-3");
+
+    start("A4");
+    input("i4");
+    start("C4");
+    done("A4");
+    done("C4");
+    say("end-4");
+
+    start("A5");
+    input("i5");
+    start("B5");
+    done("A5");
+    say("end-5");
+
+    start("A6");
+    input("i6a");
+    start("B6");
+    input("i6b");
+    done("A6");
+    done("B6");
+    say("end-6");
+
+    start("A7");
+    done("A7");
+    input("i7");
+    start("B7");
+    done("B7");
+    say("end-7");
+
+    start("compact");
+    input("i8");
+    saved_event(
+        &f,
+        tick(),
+        ProviderEvent::RequestFailed {
+            cursor_transport: None,
+            request_id: "r".into(),
+            provider: "anthropic".into(),
+            profile: None,
+            protocol: "p".into(),
+            model: "m".into(),
+            streaming: true,
+            duration_ms: 1,
+            failure: ProviderFailureKind::Timeout,
+            run_id: Some("run-1".into()),
+            purpose: None,
+            detail: None,
+        },
+    );
+    saved_event(
+        &f,
+        tick(),
+        LifecycleEvent::AgentRunStateChanged {
+            run_id: "run-1".into(),
+            from: AgentRunPhase::Running,
+            to: AgentRunPhase::Waiting,
+            reason: None,
+            waiting: None,
+        },
+    );
+    saved_event(
+        &f,
+        tick(),
+        compacted_with(
+            "run-1",
+            "operation",
+            "checkpoint",
+            "summary",
+            event_bus::CompactionReason::Agent,
+            100,
+        ),
+    );
+    done("compact");
+    say("end-8");
+
+    input("i9");
+    done("X9");
+    say("end-9");
+
+    start("A10");
+    delivered(&f, "i10", clock.get() as i64 + 10);
+    done("A10");
+    say("end-10");
+
+    start("A11");
+    let due = tick() as i64;
+    sql.execute(
+        "INSERT INTO reminders (id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creation_key,time_spec,state,delivered_at_ns,receiver_run_id,wake_kind)
+         VALUES ('due',?1,'thread-1',0,0,'due','human','due','test','delivered',?2,'run-1','running')",
+        rusqlite::params![common::project().as_str(), due],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO host_input_receipts (prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,provenance_json)
+         VALUES ('harness-notice:reminder:due','run-1','run-1','','delivered',?1,?1,?2)",
+        rusqlite::params![
+            due,
+            serde_json::json!({"kind":"reminder","notification_id":"reminder:due",
+                "destination_thread_id":"thread-1"})
+            .to_string()
+        ],
+    )
+    .unwrap();
+    input("i11");
+    done("A11");
+    say("end-11");
+
+    start("orphan");
+    start("B12");
+    input("i12");
+    done("B12");
+    saved_event(
+        &f,
+        tick(),
+        MessageEvent::ReasoningCompleted {
+            run_id: "run-1".into(),
+            text: "end-12".into(),
+        },
+    );
+
+    // Still running at the end: the second input has no place yet and stays behind.
+    start("A13");
+    input("i13a");
+    start("B13");
+    input("i13b");
+    done("A13");
+
+    let expected = [
+        "A1",
+        "i1",
+        "child-one",
+        "child-two",
+        "end-1", //
+        "A2",
+        "i2a",
+        "i2b",
+        "x2",
+        "B2",
+        "end-2", //
+        "A3",
+        "C3",
+        "i3",
+        "end-3", //
+        "A4",
+        "i4",
+        "C4",
+        "end-4", //
+        "A5",
+        "i5",
+        "end-5", //
+        "A6",
+        "i6a",
+        "B6",
+        "i6b",
+        "end-6", //
+        "A7",
+        "i7",
+        "B7",
+        "end-7", //
+        "Request to anthropic (m) failed: timeout",
+        "summary",
+        "compact",
+        "i8",
+        "end-8", //
+        "i9",
+        "X9",
+        "end-9", //
+        "A10",
+        "i10",
+        "end-10", //
+        "A11",
+        "due",
+        "i11",
+        "end-11", //
+        "B12",
+        "i12",
+        "end-12", //
+        "A13",
+        "i13a",
+        "i13b",
+    ];
+    f.host.projection().refresh().unwrap();
+    let live = streamed(&mut sub);
+    let indexed = read_all(&f, HistoryDirection::Forward, true);
+    assert_eq!(labels(&indexed), expected);
+    assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
+    for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+        assert_eq!(paged(&f, direction, 1), indexed);
+    }
+    // Reminders are not published as committed messages.
+    let published: Vec<_> = indexed
+        .iter()
+        .filter(|m| m.role != MessageRole::Reminder)
+        .cloned()
+        .collect();
+    assert_eq!(live, published);
+    dirty(&f);
+    assert_eq!(read_all(&f, HistoryDirection::Forward, false), indexed);
+    assert_eq!(read_all(&f, HistoryDirection::Backward, false), indexed);
+    rebuild(&f);
+    assert_eq!(read_all(&f, HistoryDirection::Forward, true), indexed);
+    assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
+}
+
+// U4b (#2089). A compressed tool start places an input the same way on every route.
+#[test]
+fn a_compressed_tool_start_places_the_input_on_every_route() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    let start = serde_json::to_vec(&event_bus::EventKind::from(started(
+        "call",
+        "shell",
+        serde_json::json!({"command": "a".repeat(32 * 1024)}),
+    )))
+    .unwrap();
+    let start = zstd::stream::encode_all(start.as_slice(), 1).unwrap();
+    rusqlite::Connection::open(f.dir.path().join("host.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO events(schema_version,run_id,kind,subkind,wall_clock_ns,monotonic_ns,payload) VALUES (1,'run-1','Tool','ToolStarted',10,0,?1)",
+            [start],
+        )
+        .unwrap();
+    delivered(&f, "in", 15);
+    call_completed(&f, 20, "call");
+    f.host.projection().refresh().unwrap();
+    // Each read registers its own id for the deferred input, so rows compare by what they are.
+    let order = |items: &[CommittedMessage]| {
+        items
+            .iter()
+            .map(|m| (m.index.get(), m.role))
+            .collect::<Vec<_>>()
+    };
+    let expected = [(0, MessageRole::Tool), (1, MessageRole::User)];
+    assert_eq!(order(&streamed(&mut sub)), expected);
+    rebuild(&f);
+    let indexed = read_all(&f, HistoryDirection::Forward, true);
+    assert_eq!(order(&indexed), expected);
+    assert!(tool(&indexed[0]).input.is_some());
+    dirty(&f);
+    assert_eq!(
+        order(&read_all(&f, HistoryDirection::Forward, false)),
+        expected
+    );
+}

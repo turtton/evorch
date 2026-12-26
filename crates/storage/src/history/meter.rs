@@ -13,6 +13,8 @@ pub struct HistoryCounts {
     pub receipt_headers: u64,
     pub fingerprint_bytes: u64,
     pub merge_candidates: u64,
+    /// Tool call steps read to place inputs.
+    pub span_steps: u64,
     pub vm_steps: u64,
     pub fullscan_steps: u64,
     pub sorts: u64,

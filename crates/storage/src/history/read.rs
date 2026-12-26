@@ -1,11 +1,14 @@
 //! Snapshot-bound header seeks and page-local descriptor restoration.
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{Role, index, meter};
+use super::{Role, index, meter, spans};
 use crate::{Database, StorageError};
 
 fn invalid() -> StorageError {
@@ -311,6 +314,151 @@ const INPUTS: &str = "SELECT prompt_id,CASE WHEN octet_length(text)<=16384 THEN 
     AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
     ORDER BY accepted_at_ns,prompt_id";
 
+// `source` names the start a completion matched; only `ToolCompleted` rows use it.
+macro_rules! cuts {
+    ($window:literal) => {
+        concat!(
+            "SELECT c.event_id,c.after_count,e.kind,e.subkind,s.event_id
+             FROM history_event_cuts c CROSS JOIN events e ON e.id=c.event_id
+             LEFT JOIN history_message_sources s
+             ON s.run_id=c.run_id AND s.output_event_id=c.event_id AND s.part_index=1
+             WHERE c.run_id=?1 AND ",
+            $window
+        )
+    };
+}
+pub(super) const CUTS_BEFORE: &str =
+    cuts!("c.event_id>?2 AND c.event_id<?3 ORDER BY c.event_id DESC");
+pub(super) const CUTS_FROM: &str = cuts!("c.event_id>=?2 AND c.event_id<=?3 ORDER BY c.event_id");
+pub(super) const CUT_KIND: &str = "SELECT kind,subkind FROM events WHERE id=?1";
+
+/// A row of the model's output, at which no tool call of its run is still running.
+fn is_response(kind: &str, subkind: &str) -> bool {
+    kind == "Message"
+        && matches!(
+            subkind,
+            "MessageCompleted" | "ReasoningCompleted" | "FinalResultPublished" | "MessagePart"
+        )
+}
+
+/// The cuts of one run around the rows that inputs precede, read until no tool call is
+/// open. Ranges never overlap, and inputs that share one are placed by binary search.
+struct Range {
+    end: i64,
+    spans: spans::Spans,
+    /// Messages emitted through each completion.
+    after: BTreeMap<i64, u64>,
+}
+
+struct Cut {
+    id: i64,
+    after: u64,
+    response: bool,
+    step: Option<spans::Step>,
+}
+impl Cut {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let id = row.get(0)?;
+        let kind: String = row.get(2)?;
+        let subkind: String = row.get(3)?;
+        let step = match (kind.as_str(), subkind.as_str()) {
+            ("Tool", "ToolStarted") => Some(spans::Step::Start(id)),
+            ("Tool", "ToolCompleted") => row.get::<_, Option<i64>>(4)?.map(spans::Step::Done),
+            _ => None,
+        };
+        Ok(Self {
+            id,
+            after: row.get(1)?,
+            response: is_response(&kind, &subkind),
+            step,
+        })
+    }
+}
+
+fn is_response_row(conn: &Connection, id: i64) -> Result<bool, StorageError> {
+    let mut statement = conn.prepare_cached(CUT_KIND)?;
+    let response = statement.query_row([id], |r| {
+        Ok(is_response(
+            &r.get::<_, String>(0)?,
+            &r.get::<_, String>(1)?,
+        ))
+    })?;
+    meter::statement(conn, &statement);
+    Ok(response)
+}
+
+/// Reads back from `e` to the previous response, but not past `floor`, and on until no
+/// call is open, a response ends the calls still open, or `high_water`.
+fn read_range(
+    conn: &Connection,
+    run: &str,
+    floor: i64,
+    e: i64,
+    high_water: i64,
+) -> Result<Range, StorageError> {
+    let mut before = Vec::new();
+    {
+        let mut statement = conn.prepare_cached(CUTS_BEFORE)?;
+        {
+            let mut rows = statement.query(params![run, floor, e])?;
+            while let Some(row) = rows.next()? {
+                let cut = Cut::read(row)?;
+                meter::record(conn, |c| c.cut_headers += 1);
+                if cut.response {
+                    break;
+                }
+                before.push(cut);
+            }
+        }
+        meter::statement(conn, &statement);
+    }
+    let mut steps = Vec::new();
+    let mut open = BTreeSet::new();
+    let mut after = BTreeMap::new();
+    let mut dead = BTreeSet::new();
+    let mut end = e;
+    let mut take = |cut: Cut, open: &mut BTreeSet<i64>| {
+        let Some(step) = cut.step else { return };
+        match step {
+            spans::Step::Start(start) => {
+                open.insert(start);
+            }
+            spans::Step::Done(start) => {
+                open.remove(&start);
+                after.insert(cut.id, cut.after);
+            }
+        }
+        steps.push((cut.id, step));
+    };
+    for cut in before.into_iter().rev() {
+        take(cut, &mut open);
+    }
+    {
+        let mut statement = conn.prepare_cached(CUTS_FROM)?;
+        {
+            let mut rows = statement.query(params![run, e, high_water])?;
+            while let Some(row) = rows.next()? {
+                let cut = Cut::read(row)?;
+                meter::record(conn, |c| c.cut_headers += 1);
+                end = cut.id;
+                if cut.response {
+                    dead = std::mem::take(&mut open);
+                    break;
+                }
+                take(cut, &mut open);
+                if open.is_empty() {
+                    break;
+                }
+            }
+        }
+        meter::statement(conn, &statement);
+    }
+    let mut visited = 0;
+    let spans = spans::Spans::build(&steps, &dead, &mut visited);
+    meter::record(conn, |c| c.span_steps += visited);
+    Ok(Range { end, spans, after })
+}
+
 fn inputs(
     conn: &Connection,
     run: &str,
@@ -323,6 +471,9 @@ fn inputs(
     let mut statement = conn.prepare_cached(INPUTS)?;
     let mut result = Vec::new();
     let mut suppress = false;
+    let mut range: Option<Range> = None;
+    // Where the previous input went: the row it precedes and the messages before it.
+    let mut previous: Option<(Option<i64>, u64)> = None;
     {
         let mut rows = statement.query([run])?;
         while let Some(row) = rows.next()? {
@@ -370,12 +521,40 @@ fn inputs(
                 })?;
                 meter::statement(conn, &seek);
                 meter::record(conn, |c| c.cut_headers += 1);
-                Some(anchor)
+                let e = anchor.0;
+                if range.as_ref().is_none_or(|r| e > r.end) && !is_response_row(conn, e)? {
+                    let floor = range.as_ref().map_or(i64::MIN, |r| r.end);
+                    range = Some(read_range(conn, run, floor, e, high_water)?);
+                }
+                Some(
+                    match range
+                        .as_ref()
+                        .filter(|r| e <= r.end)
+                        .map(|r| (r, r.spans.place(e)))
+                    {
+                        // No row can follow the last id.
+                        Some((r, spans::Place::After(c))) if c < i64::MAX => {
+                            (c + 1, *r.after.get(&c).ok_or_else(invalid)?)
+                        }
+                        _ => anchor,
+                    },
+                )
             } else {
                 None
             };
-            let index = anchor
-                .map_or(cut.map_or(0, |c| c.1), |a| a.1)
+            let (anchor, before) = match anchor {
+                Some((id, before)) => (Some(id), before),
+                None => (None, cut.map_or(0, |c| c.1)),
+            };
+            // Inputs keep their acceptance order: none goes ahead of the one before it.
+            let (anchor, before) = match previous {
+                Some((last, count)) if last.unwrap_or(i64::MAX) > anchor.unwrap_or(i64::MAX) => {
+                    (last, count)
+                }
+                _ => (anchor, before),
+            };
+            previous = Some((anchor, before));
+            let index = before
                 .checked_add(result.len() as u64)
                 .ok_or_else(invalid)?;
             let descriptor = Descriptor {
@@ -410,7 +589,7 @@ fn inputs(
             result.push(Input {
                 id,
                 at,
-                anchor: anchor.map(|a| a.0),
+                anchor,
                 index,
                 bytes,
                 encoded_len: encoded_size(&descriptor)?,

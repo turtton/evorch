@@ -8,7 +8,11 @@ use std::time::Duration;
 use web_time::Instant;
 
 use egui_kittest::{Harness, kittest::Queryable};
-use workbench_protocol::namespaces::execution::ToolActivityStatus;
+use workbench_protocol::{
+    events::{EventCursor, EventEnvelope, UiEvent},
+    namespaces::{ConversationEvent, execution::ToolActivityStatus},
+    wire::{InstanceEpoch, Sequence},
+};
 
 use super::tests::{State, body, committed, history, inline, tool_row};
 use super::*;
@@ -328,6 +332,44 @@ fn a_call_with_a_committed_row_has_no_live_card() {
     assert_eq!(harness.query_all_by_label("summary 0").count(), 1);
     assert!(harness.query_by_label("Succeeded").is_none());
     harness.get_by_label("Running");
+}
+
+// Given: a running call
+// When: its row arrives, then the row of a message the core accepted while it ran, which the
+//       core numbers behind it (#2089)
+// Then: the live card gives way, and the message is drawn below the call
+#[test]
+fn a_message_accepted_during_a_call_is_drawn_below_its_committed_row() {
+    let mut cache = history(Vec::new());
+    cache.at(EventCursor {
+        core_epoch: InstanceEpoch(1),
+        sequence: Sequence(0),
+    });
+    start(&mut cache, 0, "run_js", None, 0);
+    let mut harness = harness(cache);
+    harness.run_steps(3);
+    harness.get_by_label("Running");
+
+    let rows = [
+        tool_row("r", 0, serde_json::json!({}), inline("done")),
+        committed("r", 1, "user", "while it ran"),
+    ];
+    for (sequence, message) in (1..).zip(rows) {
+        assert!(harness.state_mut().cache.event(EventEnvelope {
+            subscription_id: SubscriptionId::new("sub").unwrap(),
+            cursor: EventCursor {
+                core_epoch: InstanceEpoch(1),
+                sequence: Sequence(sequence),
+            },
+            event: UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),
+            caused_by_request_id: None,
+        }));
+        harness.run_steps(3);
+    }
+    assert!(harness.query_by_label("Running").is_none());
+    let call = harness.get_by_label("1 tool call").rect();
+    let message = harness.get_by_label("You: while it ran").rect();
+    assert!(call.max.y <= message.min.y, "{call:?} {message:?}");
 }
 
 // Given: committed and live calls that succeeded, failed and were interrupted

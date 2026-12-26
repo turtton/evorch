@@ -4,7 +4,7 @@ use crate::{
     Database, HardLimits,
     repo::event::{EventAccounting, append_event},
 };
-use event_bus::{Event, EventKind, LifecycleEvent, MessageEvent};
+use event_bus::{Event, EventKind, LifecycleEvent, MessageEvent, ToolEvent};
 use rusqlite::params;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -42,6 +42,52 @@ fn answer(db: &Database, at: u64, text: &str) -> i64 {
             text: text.into(),
         },
     )
+}
+fn started(db: &Database, at: u64, call: &str) -> i64 {
+    event(
+        db,
+        at,
+        ToolEvent::ToolStarted {
+            tool_name: "shell".into(),
+            call_id: call.into(),
+            input: None,
+            run_id: Some("run".into()),
+            parent_call_id: None,
+        },
+    )
+}
+fn completion(call: &str) -> ToolEvent {
+    ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: call.into(),
+        is_error: false,
+        output: Some(call.into()),
+        detail: None,
+        run_id: Some("run".into()),
+        parent_call_id: None,
+    }
+}
+fn completed(db: &Database, at: u64, call: &str) -> i64 {
+    event(db, at, completion(call))
+}
+/// Every row of the thread as of `high_water`, the same from both ends.
+fn rows(db: &Database, high_water: i64) -> Vec<(u64, Role, String)> {
+    let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+    let [forward, backward] = [Direction::Forward, Direction::Backward].map(|direction| {
+        words(
+            prepared(&snapshot, high_water, direction)
+                .page(direction, None, 99, 768 * 1024)
+                .unwrap(),
+        )
+    });
+    assert_eq!(forward, backward);
+    forward
+}
+fn tool_row(index: u64, call: &str) -> (u64, Role, String) {
+    (index, Role::Tool, call.into())
+}
+fn user_row(index: u64, text: &str) -> (u64, Role, String) {
+    (index, Role::User, text.into())
 }
 fn receipt(db: &Database, id: &str, seq: i64, at: i64, status: &str, text: &str) {
     db.conn.execute(
@@ -410,6 +456,145 @@ fn large_inputs_keep_only_references_and_do_not_read_full_bodies() {
     );
     assert!(page.items[1].parts.is_empty());
     assert_eq!(bodies.counts(), Default::default());
+}
+
+#[test]
+fn an_input_follows_a_completion_at_the_last_event_id_only_where_a_row_can() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db);
+    started(&db, 10, "call");
+    receipt(&db, "input", 1, 15, "delivered", "input");
+    let kind = EventKind::from(completion("call"));
+    let payload = serde_json::to_string(&kind).unwrap();
+    db.conn.execute("INSERT INTO events(id,schema_version,monotonic_ns,wall_clock_ns,kind,subkind,run_id,payload) VALUES (9223372036854775807,1,0,2000,'Tool','ToolCompleted','run',?1)",[payload]).unwrap();
+    super::index::append_hook(
+        &db.conn,
+        i64::MAX,
+        2000,
+        super::index::Representation::Original(&kind),
+    );
+    assert_eq!(
+        rows(&db, i64::MAX),
+        [user_row(0, "input"), tool_row(1, "call")]
+    );
+}
+
+#[test]
+fn nonmonotonic_clocks_place_an_input_by_the_calls_running_before_its_row() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db);
+    started(&db, 30, "a");
+    receipt(&db, "input", 1, 25, "delivered", "input");
+    // Stamped before the acceptance, but written after the row the input precedes.
+    started(&db, 5, "b");
+    completed(&db, 8, "a");
+    completed(&db, 40, "b");
+    answer(&db, 20, "answer");
+    // The input precedes the start of `a`, where nothing was running.
+    assert_eq!(
+        rows(&db, i64::MAX),
+        [
+            user_row(0, "input"),
+            tool_row(1, "a"),
+            tool_row(2, "b"),
+            (3, Role::Assistant, "answer".into())
+        ]
+    );
+}
+
+#[test]
+fn an_unfinished_placement_never_puts_an_input_before_an_earlier_one() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db);
+    started(&db, 10, "a");
+    receipt(&db, "one", 1, 15, "delivered", "one");
+    started(&db, 16, "b");
+    receipt(&db, "two", 2, 17, "delivered", "two");
+    let done_a = completed(&db, 20, "a");
+    // `two` also waits for `b`, so it has no place yet and stays behind `one`.
+    assert_eq!(
+        rows(&db, done_a),
+        [tool_row(0, "a"), user_row(1, "one"), user_row(2, "two")]
+    );
+    {
+        let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+        let page = prepared(&snapshot, done_a, Direction::Forward)
+            .page(Direction::Forward, None, 2, 768 * 1024)
+            .unwrap();
+        // Both inputs precede the row after the completion.
+        assert_eq!(page.next.unwrap().0, done_a + 1);
+    }
+    completed(&db, 25, "b");
+    assert_eq!(
+        rows(&db, i64::MAX),
+        [
+            tool_row(0, "a"),
+            user_row(1, "one"),
+            tool_row(2, "b"),
+            user_row(3, "two")
+        ]
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn inputs_of_one_long_call_read_its_steps_once() {
+    let mut steps = vec![];
+    for inputs in [1, 10, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig {
+            db_path: dir.path().join("span.db"),
+            ..Default::default()
+        };
+        let db = Database::open(&config).unwrap();
+        scope(&db);
+        started(&db, 1, "long");
+        for i in 0..100_i64 {
+            let call = format!("sibling{i}");
+            let at = 1000 + 10 * i;
+            started(&db, at as u64, &call);
+            completed(&db, at as u64 + 5, &call);
+            if i < inputs {
+                receipt(&db, &call, i, at + 2, "delivered", "input");
+            }
+        }
+        completed(&db, 5000, "long");
+        let meter = crate::test_support::meter_history(&db);
+        let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+        prepared(&snapshot, snapshot.latest, Direction::Forward);
+        steps.push(meter.counts().span_steps);
+    }
+    assert_eq!(steps, [202, 202, 202]);
+}
+
+#[test]
+fn placement_query_plans_seek_every_table() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db);
+    answer(&db, 10, "answer");
+    let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        db.conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let id = 0i64;
+    for plans in [
+        plan(CUTS_BEFORE, &[&"run", &id, &i64::MAX]),
+        plan(CUTS_FROM, &[&"run", &id, &i64::MAX]),
+        plan(CUT_KIND, &[&id]),
+    ] {
+        assert!(plans.iter().any(|p| p.contains("SEARCH")), "{plans:?}");
+        assert!(
+            plans
+                .iter()
+                .all(|p| !p.contains("SCAN") && !p.contains("TEMP B-TREE")),
+            "{plans:?}"
+        );
+    }
 }
 
 #[test]
