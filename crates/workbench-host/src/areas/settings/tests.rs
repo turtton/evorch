@@ -11,7 +11,7 @@ const A: &str = "version = 3\n";
 const B: &str = "version = 3\n# B\n";
 const C: &str = "version = 3\n# C\n";
 
-struct NoModel;
+pub(super) struct NoModel;
 
 #[async_trait::async_trait]
 impl AgentModel for NoModel {

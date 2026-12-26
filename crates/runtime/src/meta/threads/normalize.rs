@@ -361,6 +361,7 @@ mod tests {
                 vec![
                     ContentBlock::Reasoning {
                         text: "reasoning-hidden".into(),
+                        replay: None,
                     },
                     ContentBlock::Anthropic {
                         block: json!({"type":"thinking", "thinking":"anthropic-hidden", "signature":"signature-hidden"}),

@@ -32,9 +32,9 @@ pub use lane::{
     LANE_OBJECTIVE_MAX_BYTES, LANE_QUESTION_REFS_MAX, LANE_REASON_CODE_MAX_BYTES,
     LANE_REF_MAX_BYTES, LANE_REPORT_MAX_BYTES, LANE_SUMMARY_MAX_BYTES,
     LANE_WORKSPACE_FIELD_MAX_BYTES, LANE_WORKSPACE_MAX_BYTES, LANE_WORKSPACE_NOTES_MAX_BYTES,
-    LaneBrief, LaneInput, LaneInputKind, LanePolicy, LaneReport, LaneReportInput,
-    LaneReportProducer, LaneScope, LaneStatus, LaneValidationError, LaneValidationKind,
-    LaneWorkspaceDeclaration,
+    LaneArtifactRef, LaneBrief, LaneInput, LaneInputKind, LanePolicy, LaneReport,
+    LaneReportArtifactRef, LaneReportInput, LaneReportProducer, LaneScope, LaneStatus,
+    LaneValidationError, LaneValidationKind, LaneWorkspaceDeclaration,
 };
 pub mod orchestrator;
 pub mod otel;

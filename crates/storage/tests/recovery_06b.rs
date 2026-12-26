@@ -663,7 +663,6 @@ fn human_continue_evidence_bundle_rolls_back_when_the_release_revision_changed()
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn startup_evidence_is_bound_to_both_leases_and_keeps_them_shared() {
     use std::time::Duration;

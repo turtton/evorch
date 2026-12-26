@@ -143,13 +143,13 @@ impl HostBackend {
     pub fn install_update(&self, service: Arc<crate::restart::public::UpdateService>) {
         let _ = self.update.set(service);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn with_cold_startup_fence(self) -> Self {
         self.closing.store(true, Ordering::SeqCst);
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn finish_cold_startup(&self) {
         self.closing.store(false, Ordering::SeqCst);
     }

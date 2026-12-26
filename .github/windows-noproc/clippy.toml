@@ -1,0 +1,11 @@
+# Windows product targets of the lower crates start no process (D-NOPROC, #1954).
+# Read only by the windows-lower-layers job through CLIPPY_CONF_DIR.
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "D-NOPROC" },
+  { path = "std::process::Command::spawn", reason = "D-NOPROC" },
+  { path = "std::process::Command::output", reason = "D-NOPROC" },
+  { path = "std::process::Command::status", reason = "D-NOPROC" },
+  { path = "tokio::process::Command::new", reason = "D-NOPROC", allow-invalid = true },
+  { path = "windows_sys::Win32::System::Threading::CreateProcessW", reason = "D-NOPROC", allow-invalid = true },
+  { path = "windows_sys::Win32::System::Threading::CreateProcessAsUserW", reason = "D-NOPROC", allow-invalid = true },
+]

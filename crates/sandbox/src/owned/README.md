@@ -130,6 +130,7 @@ none is an unclassified Linux product-core owner entry.
 | L29 `core-instance/src/handoff.rs` | **Intentional exclusion**: exec of self, no child created. |
 | L30–31 `process-guard/src/{helper,guard}.rs` | Guard implementation: pinned helper std spawn and target fork/exec, not an owner bypass. PTY's portable-pty pair only allocates terminals; target spawn is guard-controlled. |
 | `sandbox/src/{process,session}.rs`, `owned/{unix,pty_unix}.rs` | Private non-Linux backend only, not compiled on Linux; no new D-7 guarantee. `OwnedCommand` stores std Command as a description, with non-Linux-only raw conversion. |
+| `sandbox/src/owned/refused.rs` | Windows (#1954): the same owner signatures, but every start is refused (D-NOPROC), so no child and no owner value exists. |
 | L32 `process-guard/build.rs` | Build-time `rustc -V`, not a running product child. |
 | L33 tests/support/examples/harness and cfg(test) code | Test controllers/fixtures only, including core `product_exec`, restart GuardLost, lifecycle/idle, storage tests and js-worker summary tests. Not product ownership. |
 | L34 `scripts/measure-renderer/src/helper.rs` | Measurement-only raw spawn, outside product core. |

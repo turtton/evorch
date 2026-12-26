@@ -104,10 +104,14 @@ rustix = { version = "1", features = ["process"] }
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 libc = "0.2"
 browser = { path = "../browser" }
 test-socket-dir = { path = "../test-socket-dir" }
+eval = { path = "../eval" }
 model = { path = "../model" }
 storage = { path = "../storage", features = ["test-support"] }
 runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support", "test-support"] }

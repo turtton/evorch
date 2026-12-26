@@ -808,7 +808,8 @@ async fn report_and_detach_commit_orders_cannot_save_under_the_new_management() 
             .storage
             .handle()
             .lane_reports(&lane.lane_id, 0, 20)
-            .unwrap();
+            .unwrap()
+            .reports;
         assert_eq!(reports.len(), usize::from(report_first));
         assert!(reports.iter().all(|r| r.management_revision == 1));
         assert!(
@@ -943,6 +944,7 @@ async fn report_rejects_replaced_root() {
             .handle()
             .lane_reports(&lane.lane_id, 0, 20)
             .unwrap()
+            .reports
             .is_empty()
     );
     shutdown(&f, &[lead, lane.root_run_id]).await;

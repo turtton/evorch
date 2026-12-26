@@ -10,6 +10,7 @@ use egui::{RichText, Ui};
 use workbench_protocol::namespaces::diagnostics::ThreadUsage;
 use workbench_protocol::namespaces::execution::{GoalPhase, GoalView};
 use workbench_protocol::namespaces::{ApprovalsCommand, ConversationCommand, ExecutionCommand};
+use workbench_protocol::wire::InstanceEpoch;
 use workbench_protocol::{commands::*, ids::*, views::*};
 
 use super::branches::{BranchView, Branching};
@@ -94,6 +95,8 @@ pub struct ConversationPane {
     review_dialog: Option<ThreadId>,
     /// The new conversation whose first message waits for the project's sandbox review default.
     review_send_waiting: Option<review::WaitingSend>,
+    /// The desktop's send between the pass that took it and the pass that queues it.
+    pub(super) held: Option<HeldSend>,
     /// The question groups shown here and in the Questions tab: drafts, the question in
     /// front of each group and what was sent.
     pub(super) questions: super::questions::QuestionsState,
@@ -144,6 +147,7 @@ impl Default for ConversationPane {
             draft_reviews: Default::default(),
             review_dialog: None,
             review_send_waiting: None,
+            held: None,
             questions: Default::default(),
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
@@ -263,6 +267,79 @@ impl ConversationPane {
     }
 }
 
+/// A desktop message between the pass that took it from the composer and the next one, which
+/// queues it: the actor cannot answer it before the pass that draws its bubble, because it is
+/// queued only while that pass holds the shared lock.
+pub(super) struct HeldSend {
+    pub(super) thread: ThreadId,
+    pub(super) text: String,
+    pub(super) submission: String,
+    pub(super) reattach: Reattach,
+    pub(super) action: Action,
+    pub(super) capture: Capture,
+}
+
+/// What a held send was made against. A send whose context changed is not sent.
+pub(super) struct Capture {
+    pub(super) projection: u64,
+    pub(super) epoch: Option<InstanceEpoch>,
+    /// The cut was being replaced when it was made.
+    pub(super) syncing: bool,
+    /// The draft's revision once the message was taken out of it.
+    pub(super) revision: u64,
+    /// The attachment IDs of the command.
+    pub(super) files: Vec<AttachmentId>,
+}
+
+impl HeldSend {
+    /// Moves the message out of `draft`, once: its words and its reattach note now belong to the
+    /// held send, and the composer is empty. `context` is the projection, the core epoch and
+    /// whether the cut is being replaced.
+    pub(super) fn take(
+        draft: &mut Draft,
+        thread: ThreadId,
+        submission: String,
+        action: Action,
+        (projection, epoch, syncing): (u64, Option<InstanceEpoch>, bool),
+        files: Vec<AttachmentId>,
+    ) -> Self {
+        let text = std::mem::take(&mut draft.text);
+        let reattach = std::mem::take(&mut draft.reattach);
+        draft.clear();
+        Self {
+            thread,
+            text,
+            submission,
+            reattach,
+            action,
+            capture: Capture {
+                projection,
+                epoch,
+                syncing,
+                revision: draft.revision,
+                files,
+            },
+        }
+    }
+}
+
+/// The IDs of the files of `thread` that are ready to be sent with a message.
+pub(super) fn ready_files(
+    attachment_drafts: &BTreeMap<String, Vec<ClientAttachmentDraft>>,
+    thread: &str,
+) -> Vec<AttachmentId> {
+    attachment_drafts
+        .get(thread)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            file.reference
+                .as_ref()
+                .map(|reference| reference.id.clone())
+        })
+        .collect()
+}
+
 pub struct ConversationIo<'a> {
     pub cache: &'a Cache,
     pub held_transcript: Option<&'a Cache>,
@@ -292,6 +369,9 @@ pub struct ConversationIo<'a> {
     pub branching: &'a Branching,
     /// What the Web shows of the messages it sent and the core has not taken in yet.
     pub web_outbox: &'a super::web_shell::outbox::Outbox,
+    /// The projection and the core epoch this frame is drawn from (see [`Capture`]).
+    pub projection: u64,
+    pub epoch: Option<InstanceEpoch>,
     /// What the latest settled Continue or message of each thread came to (see `Shared`).
     pub continue_outcomes: &'a BTreeMap<String, (u64, Option<String>)>,
     /// The cut on screen is being replaced: the transcript asks for nothing (no body, no
@@ -1426,9 +1506,15 @@ fn thread_transcript(
         .get(thread.as_str())
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let held = pane
+        .held
+        .as_ref()
+        .filter(|held| held.thread == *thread)
+        .map(|held| held.text.as_str());
     let waiting = waiting_on_question
         || !approvals.is_empty()
         || !notices.is_empty()
+        || held.is_some()
         || io.web_outbox.of_thread(thread).next().is_some();
     // While older pages exist, the thread may have messages that are not read yet.
     let older = io
@@ -1496,7 +1582,11 @@ fn thread_transcript(
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
             }
-            super::web_shell::outbox::show(ui, io.web_outbox, thread, effects);
+            if io.web_outbox.desktop() {
+                super::web_shell::outbox::show_desktop(ui, io.web_outbox, thread, held, effects);
+            } else {
+                super::web_shell::outbox::show(ui, io.web_outbox, thread, effects);
+            }
         },
         effects,
         io.held_transcript.is_some(),
@@ -2785,6 +2875,8 @@ mod tests {
             now: Instant::now(),
             branching: &branching,
             web_outbox: &Default::default(),
+            projection: 0,
+            epoch: None,
             continue_outcomes: &Default::default(),
             syncing: false,
             sync_shown: false,
@@ -2871,6 +2963,8 @@ mod tests {
                         now: Instant::now(),
                         branching: &branching,
                         web_outbox: &Default::default(),
+                        projection: 0,
+                        epoch: None,
                         continue_outcomes: &outcomes,
                         syncing: false,
                         sync_shown: false,
@@ -2946,6 +3040,8 @@ mod tests {
                         now: Instant::now(),
                         branching: &branching,
                         web_outbox: &Default::default(),
+                        projection: 0,
+                        epoch: None,
                         continue_outcomes: &Default::default(),
                         syncing: false,
                         sync_shown: false,

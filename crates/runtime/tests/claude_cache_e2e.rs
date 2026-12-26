@@ -507,6 +507,7 @@ async fn exercise(effort: Option<&str>) {
                     &format!("source {index}"),
                     &tools::SearchOptions {
                         max_results: Some(1),
+                        ..Default::default()
                     },
                 )
                 .await

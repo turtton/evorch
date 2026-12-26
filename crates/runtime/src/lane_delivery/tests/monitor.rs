@@ -305,6 +305,7 @@ async fn silent_done_wakes_once_despite_three_different_working_reports_and_rest
                 .handle()
                 .lane_reports(&lane.lane_id, 0, 20)
                 .unwrap()
+                .reports
                 .last()
                 .unwrap()
                 .summary,
@@ -704,6 +705,7 @@ async fn resolved_claim_is_obsolete_not_a_synthetic_restore_failure() {
             .handle()
             .lane_reports(&lane.lane_id, 0, 20)
             .unwrap()
+            .reports
             .last()
             .unwrap()
             .status,
@@ -882,7 +884,8 @@ async fn ready_and_done_after_the_last_nudge_fence_do_not_append_failed() {
         .storage
         .handle()
         .lane_reports(&lane.lane_id, 0, 20)
-        .unwrap();
+        .unwrap()
+        .reports;
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].status, LaneStatus::Ready);
     assert_eq!(f.receipts(), 0);
@@ -1142,7 +1145,8 @@ async fn ready_after_failure_observation_wins_the_synthetic_failed_commit_cas() 
         .storage
         .handle()
         .lane_reports(&lane.lane_id, 0, 20)
-        .unwrap();
+        .unwrap()
+        .reports;
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].status, LaneStatus::Ready);
     for run in [lead, lane.root_run_id] {
@@ -1488,6 +1492,7 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
                     .handle()
                     .lane_reports(&lane.lane_id, 0, 20)
                     .unwrap()
+                    .reports
                     .into_iter()
                     .filter(|r| r.status == LaneStatus::Failed)
                     .collect();
@@ -1536,7 +1541,8 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
                 f.storage
                     .handle()
                     .lane_reports(&lane.lane_id, ready_seq - 1, 1)
-                    .unwrap()[0]
+                    .unwrap()
+                    .reports[0]
                     .status,
                 LaneStatus::Ready
             );

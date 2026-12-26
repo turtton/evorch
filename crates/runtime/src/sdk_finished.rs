@@ -1,6 +1,6 @@
 //! The continuation of a root run that had finished (Done, Error or Stopped) after the Claude
-//! Agent SDK backend answered it, when its user sends it a message (ADR 0048, host summary
-//! boundary of a finished run).
+//! Agent SDK backend answered it, or before any answer to its first SDK request was adopted,
+//! when its user sends it a message (ADR 0048, host summary boundary of a finished run).
 //!
 //! The run's SDK session ended with it. What continues it is one host summary that starts a new
 //! session, made from the host's own record of the run. This module holds what that needs to
@@ -32,6 +32,9 @@ pub(crate) struct FinishedPlan {
     pub(crate) unknown: bool,
     /// The last point (messages, System excluded) the host proved a turn complete.
     pub(crate) completed: Option<usize>,
+    /// No answer to the run's first SDK request was adopted into its history: there is no
+    /// settled history, only input that may already have been processed.
+    pub(crate) unanswered_first: bool,
 }
 
 #[must_use]
@@ -172,6 +175,37 @@ pub(crate) fn raw_from(messages: &[Message], carry: usize) -> usize {
     carry.max(after_assistant).max(after_result)
 }
 
+/// The raw range of the history a finished run's checkpoint takes input from: from
+/// [`carry_start`] to the start of the current input ([`raw_from`]), which stays raw after it.
+/// A run whose first request got no adopted answer keeps only its first input raw: a checkpoint
+/// cannot be empty, so everything after that input is inside it.
+#[must_use]
+pub(crate) fn bounds(
+    messages: &[Message],
+    checkpoint_end: Option<usize>,
+    plan: &FinishedPlan,
+) -> (usize, usize) {
+    let carry = carry_start(messages, checkpoint_end, plan.completed);
+    let end = if plan.unanswered_first {
+        messages.len()
+    } else {
+        raw_from(messages, carry)
+    };
+    (carry, end)
+}
+
+/// Whether the history holds user input the new session has not answered, in the raw tail or,
+/// for a run whose first request got no adopted answer, after its first input.
+#[must_use]
+pub(crate) fn delivers_input(
+    messages: &[Message],
+    checkpoint_end: Option<usize>,
+    plan: &FinishedPlan,
+) -> bool {
+    let (carry, end) = bounds(messages, checkpoint_end, plan);
+    input_follows(messages, if plan.unanswered_first { carry } else { end })
+}
+
 /// Whether the history holds user input from `raw_from` on: what the new session is given as
 /// its current input.
 #[must_use]
@@ -246,11 +280,12 @@ pub(crate) fn no_input_follows(run: &str) -> String {
     )
 }
 
-/// The messages since the run's last confirmed point do not fit one host summary.
+/// The first request of the new session would not fit the context window, even with the host
+/// notices of the summary given by reference.
 #[must_use]
-pub(crate) fn does_not_fit(run: &str, bytes: usize, calls: usize, limit: usize) -> String {
+pub(crate) fn does_not_fit(run: &str, tokens: u64, window: u64) -> String {
     format!(
-        "{run} could not be continued on the Claude Agent SDK backend: the messages since its last confirmed point ({bytes} bytes, {calls} recorded calls) do not fit one host summary (limit {limit}), so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
+        "{run} could not be continued on the Claude Agent SDK backend: the first request of its new session is estimated at {tokens} tokens, which does not fit the context window of {window} tokens, so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
     )
 }
 

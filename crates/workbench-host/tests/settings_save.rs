@@ -302,6 +302,12 @@ async fn two_saves_of_one_revision_end_as_one_success_and_one_stale() {
         .unwrap();
     let first = f.settings.wait_operation(&op("first")).await.unwrap();
     let second = f.settings.wait_operation(&op("second")).await.unwrap();
+    // The one that lost wrote nothing, so it names no revision.
+    for view in [&first, &second] {
+        if view.operation.state != OperationState::Ready {
+            assert_eq!(view.revision, None);
+        }
+    }
     let mut states = [first.operation.state, second.operation.state];
     states.sort_by_key(|state| format!("{state:?}"));
     assert_eq!(
@@ -323,7 +329,9 @@ async fn two_saves_of_one_revision_end_as_one_success_and_one_stale() {
     );
     let snapshot = f.snapshot();
     assert_eq!(snapshot.providers.len(), 1);
-    assert!(snapshot.pending_apply());
+    // The one that won applied itself; the stale one reloaded nothing.
+    assert!(!snapshot.pending_apply());
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -344,7 +352,7 @@ async fn the_same_operation_id_is_answered_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_save_is_not_applied_until_the_models_are_reloaded() {
+async fn a_save_is_applied_by_the_save_itself() {
     let mut f = Fixture::new("version = 3\n");
     let revision = f.snapshot().revision;
     let saved = f
@@ -354,10 +362,12 @@ async fn a_save_is_not_applied_until_the_models_are_reloaded() {
         )
         .await;
     assert_eq!(saved, OperationState::Ready);
-    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 1);
     let snapshot = f.snapshot();
-    assert!(snapshot.pending_apply());
+    assert!(!snapshot.pending_apply());
+    assert_eq!(snapshot.applied_revision, Some(snapshot.revision));
 
+    // An explicit reload (a "Try again") of an applied file still recomposes it.
     let reloaded = f
         .finish(
             "reload-1",
@@ -367,7 +377,7 @@ async fn a_save_is_not_applied_until_the_models_are_reloaded() {
         )
         .await;
     assert_eq!(reloaded, OperationState::Ready);
-    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 2);
     let snapshot = f.snapshot();
     assert!(!snapshot.pending_apply());
     assert_eq!(snapshot.applied_revision, Some(snapshot.revision));
@@ -521,6 +531,8 @@ async fn a_stalled_reload_stops_no_client_but_the_saves_wait_for_it() {
         );
     }
     assert!(f.file().contains("[providers.one]"));
+    // The reload ran, then the save applied itself.
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 2);
 }
 
 /// A hook that fails may already have replaced some of the models (the startup
@@ -535,26 +547,22 @@ async fn a_failed_reload_leaves_the_applied_state_unknown_until_one_succeeds() {
     let first = f.snapshot().revision;
     assert_eq!(f.snapshot().applied_revision.as_ref(), Some(&first));
 
-    // B is saved and the reload fails part-way.
+    // B is saved and the reload it starts fails part-way: the file is kept, and the save says
+    // which revision it wrote.
     let changed = format!("{base}# B\n");
-    assert_eq!(
-        f.save_document("save-b", &changed).await,
-        OperationState::Ready
-    );
     f.reload.fail.store(true, Ordering::SeqCst);
     assert_eq!(
-        f.finish(
-            "reload-1",
-            SettingsCommand::ReloadModels(ReloadModels {
-                operation_id: op("reload-1")
-            }),
-        )
-        .await,
+        f.save_document("save-b", &changed).await,
         OperationState::Failed {
             code: ErrorCode::Internal
         }
     );
+    assert_eq!(f.file(), changed);
     let snapshot = f.snapshot();
+    assert_eq!(
+        f.settings.operation(&op("save-b")).unwrap().revision,
+        Some(snapshot.revision.clone())
+    );
     assert_eq!(snapshot.applied_revision, None);
     assert_eq!(
         snapshot.apply_failure.as_deref(),
@@ -563,10 +571,12 @@ async fn a_failed_reload_leaves_the_applied_state_unknown_until_one_succeeds() {
     assert!(snapshot.pending_apply());
 
     // A is put back: its hash is the one that was applied before, and is still
-    // not shown as applied, because the models are a mixture.
+    // not shown as applied, because the models are a mixture (its own reload fails too).
     assert_eq!(
         f.save_document("save-a", &base).await,
-        OperationState::Ready
+        OperationState::Failed {
+            code: ErrorCode::Internal
+        }
     );
     let snapshot = f.snapshot();
     assert_eq!(snapshot.revision, first);
@@ -574,7 +584,7 @@ async fn a_failed_reload_leaves_the_applied_state_unknown_until_one_succeeds() {
     assert!(snapshot.pending_apply());
     assert!(snapshot.apply_failure.is_some());
     assert_eq!(
-        last_announced(&mut events, 3).await,
+        last_announced(&mut events, 2).await,
         Some((first.clone(), None))
     );
 
@@ -655,7 +665,7 @@ fn subscribe(f: &Fixture) -> workbench_host::subscriptions::Subscription {
 
 /// A save cannot land while the hook composes: what the hook composed from is
 /// the file whose revision is marked applied, the hook runs once, and the saves
-/// that waited then run on top (A, then B written during the reload, then A
+/// that waited then run on top and apply themselves (A, then B written during the reload, then A
 /// again: the revision alone could not tell the first A from the last).
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_hook_composed_is_what_is_marked_applied_whatever_is_saved_meanwhile() {
@@ -680,25 +690,29 @@ async fn what_the_hook_composed_is_what_is_marked_applied_whatever_is_saved_mean
     *f.reload.held.lock().unwrap() = false;
     f.reload.released.notify_all();
     f.settings.wait_operation(&op("reload-1")).await.unwrap();
-
-    // Composed once, from the file as it was when the reload began, and that
-    // is the revision it marked applied.
-    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(*f.reload.composed.lock().unwrap(), vec![base.clone()]);
     f.settings.wait_operation(&op("save-b")).await.unwrap();
+
+    // The first reload composed the file as it was when it began, and the save that waited
+    // for it was composed after it, by its own apply: the hook never saw B mid-reload.
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *f.reload.composed.lock().unwrap(),
+        vec![base.clone(), changed.clone()]
+    );
     let snapshot = f.snapshot();
     assert_eq!(f.file(), changed);
     assert_ne!(snapshot.revision, first);
-    assert_eq!(
-        snapshot.applied_revision.as_ref(),
-        Some(&first),
-        "B was never composed"
-    );
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
 
     // Back to A: the saved file is what was composed, and is shown applied.
     assert_eq!(
         f.save_document("save-a", &base).await,
         OperationState::Ready
+    );
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *f.reload.composed.lock().unwrap(),
+        vec![base.clone(), changed.clone(), base.clone()]
     );
     let snapshot = f.snapshot();
     assert_eq!(snapshot.revision, first);
@@ -1006,7 +1020,7 @@ fn applied(f: &Fixture) -> bool {
 /// The footer switch is saved with the provider in one write, defaults to on for a
 /// subscription kind, and is not a model change: it must not leave a reload waiting.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() {
+async fn a_quota_only_save_needs_no_reload_but_a_model_change_reloads() {
     let mut f = Fixture::new(QUOTA_FILE);
     let view = |f: &Fixture| {
         f.snapshot()
@@ -1045,7 +1059,8 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
     let snapshot = f.snapshot();
     assert_eq!(snapshot.applied_revision, Some(snapshot.revision.clone()));
 
-    // A save that also changes the models is waiting for a reload, as before.
+    // A save that also changes the models applies itself with a reload.
+    let calls = f.reload.calls.load(Ordering::SeqCst);
     let revision = f.snapshot().revision;
     let mut changed = codex(Some(false));
     if let ProviderInput::Codex { models, .. } = &mut changed {
@@ -1055,14 +1070,44 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
         .finish("quota-2", edit_provider("quota-2", revision, changed))
         .await;
     assert_eq!(state, OperationState::Ready);
-    assert!(f.snapshot().pending_apply());
+    assert!(applied(&f));
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), calls + 1);
 
-    // And a quota-only save on top of a pending one does not make it applied.
+    // A state that is not applied, because a save's reload failed: a quota-only save on top of
+    // it does not make it applied by itself, it reloads (and fails here too).
+    f.reload.fail.store(true, Ordering::SeqCst);
+    let revision = f.snapshot().revision;
+    let grown = |show_quota| {
+        let mut grown = codex(show_quota);
+        if let ProviderInput::Codex { models, .. } = &mut grown {
+            models.push(model("gpt-5.5", true));
+            models.push(model("gpt-5.6", true));
+        }
+        grown
+    };
+    let unapplied = grown(Some(false));
+    let state = f
+        .finish("quota-3", edit_provider("quota-3", revision, unapplied))
+        .await;
+    assert_eq!(
+        state,
+        OperationState::Failed {
+            code: ErrorCode::Internal
+        }
+    );
+    assert!(f.snapshot().pending_apply());
+    let calls = f.reload.calls.load(Ordering::SeqCst);
     let revision = f.snapshot().revision;
     let state = f
-        .finish("quota-3", edit_provider("quota-3", revision, codex(None)))
+        .finish("quota-4", edit_provider("quota-4", revision, grown(None)))
         .await;
-    assert_eq!(state, OperationState::Ready);
+    assert_eq!(
+        state,
+        OperationState::Failed {
+            code: ErrorCode::Internal
+        }
+    );
+    assert_eq!(f.reload.calls.load(Ordering::SeqCst), calls + 1);
     assert!(
         f.snapshot().pending_apply(),
         "an unapplied model change stays pending"
@@ -1071,6 +1116,18 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
         !f.file().contains("show_quota"),
         "None writes the default, no key"
     );
+
+    // Once the reload works, the same kind of save applies the whole file.
+    f.reload.fail.store(false, Ordering::SeqCst);
+    let revision = f.snapshot().revision;
+    let state = f
+        .finish(
+            "quota-5",
+            edit_provider("quota-5", revision, grown(Some(true))),
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready);
+    assert!(applied(&f));
 }
 
 /// A kind that has no quota to show never turns the switch on, whatever was written.
@@ -1519,7 +1576,7 @@ fn with_limit(limit: Option<u32>) -> ProviderInput {
 
 /// The request cap is saved with the provider in one write, read back from the snapshot, removed
 /// by saving none, and refused (writing nothing) when it is not positive. It changes what the
-/// runs use, so a save of it waits for a reload.
+/// runs use, so a save of it applies itself with a reload.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_request_cap_is_written_read_back_and_removed() {
     let mut f = Fixture::new(&format!("version = 3\n{PROVIDER}"));
@@ -1543,7 +1600,7 @@ async fn the_request_cap_is_written_read_back_and_removed() {
             edit_provider("cap-1", revision, with_limit(Some(4))),
         )
         .await;
-    // Then: the key is in the file, the snapshot reports it and the runs still wait for a reload
+    // Then: the key is in the file, the snapshot reports it and the save applied it with a reload
     assert_eq!(state, OperationState::Ready);
     assert!(
         f.file().contains("max_concurrent_requests = 4"),
@@ -1551,7 +1608,7 @@ async fn the_request_cap_is_written_read_back_and_removed() {
         f.file()
     );
     assert_eq!(local_view(&f).max_concurrent_requests, Some(4));
-    assert!(f.snapshot().pending_apply());
+    assert!(!f.snapshot().pending_apply());
 
     // When: it is not positive
     let revision = f.snapshot().revision;
@@ -1590,6 +1647,9 @@ mod resident_limit;
 
 #[path = "settings_save/stop_rule.rs"]
 mod stop_rule;
+
+#[path = "settings_save/auto_apply.rs"]
+mod auto_apply;
 
 #[path = "settings_save/openrouter.rs"]
 mod openrouter;

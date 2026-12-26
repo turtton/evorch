@@ -430,7 +430,7 @@ fn report_items<T>(
         .artifact_refs
         .into_iter()
         .take(4)
-        .map(|s| preview(&s))
+        .map(|s| preview(&s.display_text()))
         .collect();
     Ok(admit(LaneAttentionSource::Report, flags, convert, entry)
         .into_iter()

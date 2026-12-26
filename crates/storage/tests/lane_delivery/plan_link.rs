@@ -1224,3 +1224,6 @@ fn a_used_up_resume_notice_is_no_failure_for_the_leaf_and_the_reminder() {
     assert!(!terminal(&f));
     assert_eq!(lane_record(&f).latest_report_seq, notice.report_seq);
 }
+
+#[path = "plan_link_read.rs"]
+mod plan_link_read;

@@ -9,6 +9,7 @@
 
 mod hosted_web_search;
 mod network_guard;
+mod plain_http;
 mod search_providers;
 mod web_fetch_e2e;
 mod web_fetch_executor;

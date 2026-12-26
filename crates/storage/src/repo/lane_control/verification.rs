@@ -60,11 +60,8 @@ pub(crate) fn target(
 ) -> Result<LaneVerificationTarget, StorageError> {
     let l = lane(conn, lane_id)?;
     managed(conn, lane_id, l.management_revision, None)?;
-    let report =
-        crate::repo::lanes::reports(conn, lane_id, l.latest_report_seq.saturating_sub(1), 1)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| err(LaneOperationError::StaleReady))?;
+    let report = crate::repo::lanes::report_at(conn, lane_id, l.latest_report_seq)?
+        .ok_or_else(|| err(LaneOperationError::StaleReady))?;
     target_of(conn, &l, &report)?.ok_or_else(|| err(LaneOperationError::StaleReady))
 }
 fn compare(conn: &Connection, expected: &LaneVerificationTarget) -> Result<(), StorageError> {
@@ -321,11 +318,7 @@ fn latest_report(conn: &Connection, l: &LaneRecord) -> Result<Option<LaneReport>
     if l.latest_report_seq == 0 {
         return Ok(None);
     }
-    Ok(
-        crate::repo::lanes::reports(conn, &l.lane_id, l.latest_report_seq - 1, 1)?
-            .into_iter()
-            .next(),
-    )
+    crate::repo::lanes::report_at(conn, &l.lane_id, l.latest_report_seq)
 }
 /// A Reviewer that ended without a complete submission (failed, cancelled, or finished
 /// without submitting) leaves its verification Incomplete, so the lane is not shown as

@@ -8,6 +8,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use workbench_host::areas::{Areas, execution::ExecutionArea, lanes::LanesArea};
+use workbench_host::projects::StaticProjects;
 use workbench_host::{CommandHost, commands::CommandService};
 
 fn areas(runtime: &AgentRuntime) -> Areas {
@@ -16,6 +17,17 @@ fn areas(runtime: &AgentRuntime) -> Areas {
         lanes: LanesArea::with_runtime(runtime.clone()),
         ..Areas::default()
     }
+}
+/// The command host of `runtime`, with the sidebar file the fixture wrote in `dir`.
+fn host_for(runtime: &AgentRuntime, dir: &std::path::Path) -> CommandHost {
+    let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
+    service.bind_lane_delivery();
+    CommandHost::new(service)
+        .with_lane_sidebar_path(
+            dir.join("sidebar.json"),
+            workbench_host::archive_grace::ArchiveGrace::immediate(),
+        )
+        .with_areas(areas(runtime))
 }
 use workbench_protocol::commands::{Command, CommandDisposition, StopRun};
 use workbench_protocol::envelope::Provenance;
@@ -130,14 +142,7 @@ impl Fixture {
             r#"{"version":2,"families":[]}"#,
         )
         .unwrap();
-        let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
-        service.bind_lane_delivery();
-        let host = CommandHost::new(service)
-            .with_lane_sidebar_path(
-                dir.path().join("sidebar.json"),
-                workbench_host::archive_grace::ArchiveGrace::immediate(),
-            )
-            .with_areas(areas(&runtime));
+        let host = host_for(&runtime, dir.path());
         Self {
             dir,
             storage,
@@ -431,6 +436,154 @@ fn a_stop_names_one_thread_and_never_reaches_a_run_of_another() {
         phase_of(started[1].as_str()),
         Some(event_bus::AgentRunPhase::Running | event_bus::AgentRunPhase::Pending)
     ));
+}
+
+fn stop_run(
+    f: &mut Fixture,
+    thread: &str,
+    run: RunId,
+) -> Result<workbench_protocol::commands::CommandReply, workbench_protocol::errors::WorkbenchError>
+{
+    f.host.handle_command(
+        Command::Execution(ExecutionCommand::StopRun(StopRun {
+            thread: ThreadId::new(thread).unwrap(),
+            run: run_ref(&run),
+        })),
+        common::web(),
+    )
+}
+
+fn is_live(f: &Fixture, run: RunId) -> bool {
+    matches!(
+        f.runtime.inspect_agent(run).unwrap().phase,
+        event_bus::AgentRunPhase::Pending
+            | event_bus::AgentRunPhase::Running
+            | event_bus::AgentRunPhase::Waiting
+    )
+}
+
+/// A worker under `root`, held in its model call.
+async fn lane_worker(f: &Fixture, root: RunId) -> RunId {
+    let worker = f
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "lane worker",
+            RunConfig {
+                project_root: Some(f.dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.model.reached.notified().await;
+    worker
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stop_reaches_a_live_run_under_an_unbound_lane_root_and_nothing_outside_it() {
+    let mut f = Fixture::new(2).await;
+    let (thread0, root0) = (f.lanes[0].thread_id.clone(), f.lanes[0].root_run_id);
+    let (thread1, root1) = (f.lanes[1].thread_id.clone(), f.lanes[1].root_run_id);
+    let worker0 = lane_worker(&f, root0).await;
+    let worker1 = lane_worker(&f, root1).await;
+
+    // A conversation of another project.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = f
+        .runtime
+        .delegate_chat(
+            "elsewhere",
+            Role::Orchestrator,
+            "another project".into(),
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                project_root: Some(other_dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.model.reached.notified().await;
+    f.storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "elsewhere".to_owned(),
+            project_id: Some("project-2".into()),
+            project_root: Some(other_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    f.host
+        .service_mut()
+        .bind_goal_context("elsewhere", "project-2", &other.to_string());
+
+    assert_eq!(
+        f.runtime.lane_continuation_root(&thread0).unwrap(),
+        Some(root0)
+    );
+    for thread in [&thread0, &thread1] {
+        assert!(f.host.service().bindings.root_of(thread).is_none());
+    }
+
+    let lead = f.lead;
+    for (thread, run) in [
+        (thread1.as_str(), worker0),
+        ("lead", worker0),
+        ("elsewhere", worker0),
+        (thread0.as_str(), other),
+        (thread0.as_str(), lead),
+        // The root itself is not below itself; StopChat is what stops it.
+        (thread0.as_str(), root0),
+    ] {
+        let refused = stop_run(&mut f, thread, run).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict, "{thread} {run}");
+    }
+    for run in [worker0, worker1, other, lead, root0, root1] {
+        assert!(is_live(&f, run), "{run}");
+    }
+
+    // A binding to another root is not bypassed by the lane ledger.
+    f.host
+        .service_mut()
+        .bind_goal_context(&thread1, "project-1", &lead.to_string());
+    let refused = stop_run(&mut f, &thread1, worker1).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(is_live(&f, worker1));
+
+    // A stopped lane root still owns its live descendants.
+    f.runtime.stop(root0, runtime::StopScope::SelfOnly).unwrap();
+    assert_eq!(
+        f.runtime.wait(root0).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    assert!(is_live(&f, worker0));
+    assert_eq!(
+        f.runtime.lane_continuation_root(&thread0).unwrap(),
+        Some(root0)
+    );
+
+    stop_run(&mut f, &thread0, worker0).unwrap();
+    assert_eq!(
+        f.runtime.wait(worker0).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    for run in [worker1, other, lead, root1] {
+        assert!(is_live(&f, run), "{run}");
+    }
+    assert!(f.host.service().bindings.root_of(&thread0).is_none());
+
+    // The Stop can be repeated once the run is no longer live, by the same caller only.
+    stop_run(&mut f, &thread0, worker0).unwrap();
+    for thread in [thread1.as_str(), "lead"] {
+        let refused = stop_run(&mut f, thread, worker0).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict, "{thread}");
+    }
+
+    for run in [worker1, other, root1, lead] {
+        let _ = f.runtime.cancel(run);
+    }
 }
 
 #[tokio::test]
@@ -1085,6 +1238,7 @@ async fn the_lane_views_stop_showing_a_resume_notice_a_human_continuation_used_u
         handle
             .lane_reports(&lane.lane_id, 0, 50)
             .unwrap()
+            .reports
             .iter()
             .any(|r| r.reason_code.as_deref() == Some("activated_claim_requires_chat_resume")),
         "the history keeps the notice"
@@ -1092,11 +1246,20 @@ async fn the_lane_views_stop_showing_a_resume_notice_a_human_continuation_used_u
     f.stop().await;
 }
 
+/// A well-formed value of the wrong type: it does not decode as any reference.
+const MISMATCH: &str = r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#;
+
 /// One lane whose latest report no longer decodes must not take the other lanes of its lead out
 /// of the listing, the paging, the detail or the `LaneChanged` events (#1899): that lane alone is
 /// shown as unreadable, which is not "no report yet".
 #[tokio::test(flavor = "multi_thread")]
 async fn one_undecodable_latest_report_keeps_the_other_lanes_listed_announced_and_readable() {
+    for damage in ["not json", MISMATCH] {
+        keeps_the_other_lanes(damage).await;
+    }
+}
+
+async fn keeps_the_other_lanes(damage: &str) {
     use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventKind, LedgerEvent};
     let f = Fixture::new(3).await;
     let ids: Vec<String> = f.lanes.iter().map(|lane| lane.lane_id.clone()).collect();
@@ -1120,7 +1283,7 @@ async fn one_undecodable_latest_report_keeps_the_other_lanes_listed_announced_an
             "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
                  summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
              SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
-                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{broken}';
+                 '{damage}',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{broken}';
              UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{broken}';"
         ))
         .unwrap();
@@ -1251,6 +1414,286 @@ fn secret_shaped() -> String {
     format!("sk-{}", "abcdefghijklmnopqrstuvwxyz0123456789")
 }
 
+/// Runs `sql` on the stored reports the way another build's rows would differ: the immutability
+/// trigger is dropped and restored in the same transaction, never left off.
+fn damage_in_place(dir: &std::path::Path, sql: &str) {
+    let mut conn = rusqlite::Connection::open(dir.join("host.db")).unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let trigger: String = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.execute_batch("DROP TRIGGER lane_reports_immutable")
+        .unwrap();
+    tx.execute_batch(sql).unwrap();
+    tx.execute_batch(&trigger).unwrap();
+    tx.commit().unwrap();
+}
+
+fn report_input(
+    summary: &str,
+    refs: serde_json::Value,
+    question_refs: &[String],
+) -> event_bus::LaneReportInput {
+    serde_json::from_value(json!({
+        "status": "working", "summary": summary, "producer": "lane_agent",
+        "artifact_refs": refs, "question_refs": question_refs,
+    }))
+    .unwrap()
+}
+
+/// An earlier build's string references are shown as `text`, and typed ones as their own kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lane_detail_shows_typed_references_and_an_earlier_builds_strings_as_text() {
+    use workbench_protocol::namespaces::lanes::LaneReportRefView as View;
+    let f = Fixture::new(1).await;
+    let lane = f.lanes[0].lane_id.clone();
+    f.storage
+        .handle()
+        .append_lane_report(
+            &lane,
+            1,
+            report_input(
+                "typed",
+                json!([
+                    {"kind": "pull_request", "repo": "turtton/evorch", "number": 1930},
+                    {"kind": "path", "path": "out/report.html"},
+                ]),
+                &[],
+            ),
+            10,
+        )
+        .unwrap();
+    let typed = f.lane_detail(&lane).latest_report.unwrap().artifact_refs;
+    assert_eq!(
+        typed,
+        [
+            View::PullRequest {
+                repo: "turtton/evorch".into(),
+                number: 1930
+            },
+            View::Path {
+                path: "out/report.html".into()
+            },
+        ]
+    );
+    f.storage
+        .handle()
+        .append_lane_report(&lane, 1, report_input("later", json!([]), &[]), 20)
+        .unwrap();
+    damage_in_place(
+        f.dir.path(),
+        &format!(
+            "UPDATE lane_reports SET artifact_refs_json = '[\"artifact:one\",\"https://example.test/pull/1\"]' \
+             WHERE lane_id = '{lane}' AND report_seq = 2"
+        ),
+    );
+    let legacy = f.lane_detail(&lane).latest_report.unwrap().artifact_refs;
+    assert_eq!(
+        legacy,
+        [
+            View::Text {
+                text: "artifact:one".into()
+            },
+            View::Text {
+                text: "https://example.test/pull/1".into()
+            },
+        ]
+    );
+    let wire = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(wire[0], json!({"kind": "text", "text": "artifact:one"}));
+    f.stop().await;
+}
+
+/// A lane's reports that no longer decode are counted once each in the context of the group its
+/// questions form, the readable ones stay, and the group is still answered after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_group_with_unreadable_reports_shows_the_rest_and_is_answered_after_a_restart() {
+    use workbench_protocol::commands::{AnswerUserQuestionGroup, QuestionGroupAnswer};
+    use workbench_protocol::ids::{QuestionGroupId, QuestionId};
+    use workbench_protocol::namespaces::QuestionGroupContextQuery;
+    use workbench_protocol::namespaces::{QuestionsCommand, QuestionsQuery, QuestionsReply};
+    use workbench_protocol::queries::PendingQuery;
+    use workbench_protocol::views::QuestionTarget;
+
+    let mut f = Fixture::new(1).await;
+    let lane = f.lanes[0].lane_id.clone();
+    let root = f.lanes[0].root_run_id;
+    let revision = f.lane_detail(&lane).summary.management_revision.0;
+    let append = |seq: i64, question_refs: &[String]| {
+        f.storage
+            .handle()
+            .append_lane_report(
+                &lane,
+                revision,
+                report_input(
+                    &format!("report {seq}"),
+                    json!([{"kind": "path", "path": format!("out/{seq}.txt")}]),
+                    question_refs,
+                ),
+                // Reports before the questions are asked, then reports after them.
+                if seq <= 3 { seq } else { i64::MAX - 10 + seq },
+            )
+            .unwrap();
+    };
+    for seq in 1..=3 {
+        append(seq, &[]);
+    }
+    let prompts = (0..2)
+        .map(|index| event_bus::QuestionPrompt {
+            heading: format!("Topic {index}"),
+            body: format!("Which choice {index}?"),
+            options: Vec::new(),
+            blocking: true,
+        })
+        .collect();
+    let questions = match f
+        .runtime
+        .request_user_questions(root, "Decide together".into(), prompts)
+        .unwrap()
+    {
+        storage::lane_delivery::LaneQuestionCreated::Created(questions) => questions,
+        storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(_) => panic!("capacity"),
+    };
+    let group = questions[0].group_id.clone();
+    let asked = [questions[0].id.clone()];
+    for seq in 4..=6 {
+        append(seq, if seq == 6 { &asked } else { &[] });
+    }
+
+    f.host
+        .handle_command(
+            f.manage(0, "detach", revision, LaneManagementAction::Detach),
+            common::web(),
+        )
+        .unwrap();
+    let pending = |host: &CommandHost| match host
+        .handle_query(
+            &SessionId::new("wire").unwrap(),
+            &Query::Questions(QuestionsQuery::ListQuestions(PendingQuery {
+                thread: None,
+                pending_only: true,
+                page: PageRequest::default(),
+            })),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap()
+    {
+        QueryReply::Questions(QuestionsReply::Questions(page)) => page.items,
+        other => panic!("{other:?}"),
+    };
+    damage_in_place(
+        f.dir.path(),
+        &format!(
+            "UPDATE lane_reports SET artifact_refs_json = '[\"artifact:one\"]' WHERE lane_id='{lane}' AND report_seq=2;
+             UPDATE lane_reports SET artifact_refs_json = '{MISMATCH}' WHERE lane_id='{lane}' AND report_seq IN (3,6);
+             UPDATE lane_reports SET question_refs_json = 'not json' WHERE lane_id='{lane}' AND report_seq=5;"
+        ),
+    );
+
+    let Fixture {
+        dir,
+        storage,
+        runtime,
+        host,
+        model,
+        lead,
+        lanes,
+    } = f;
+    for lane in &lanes {
+        runtime.cancel(lane.root_run_id).unwrap();
+        runtime.wait(lane.root_run_id).await.unwrap();
+    }
+    runtime.cancel(lead).unwrap();
+    runtime.wait(lead).await.unwrap();
+    drop(host);
+    drop(runtime);
+    drop(model);
+    drop(storage);
+    let (runtime, _model, _storage) = common::runtime_with_held_model(dir.path());
+    let mut projects = StaticProjects::default();
+    projects.insert(&common::project(), dir.path().to_path_buf());
+    let mut host = host_for(&runtime, dir.path()).with_projects(projects);
+
+    let after = pending(&host);
+    assert_eq!(
+        after.len(),
+        2,
+        "the group is still pending after the restart"
+    );
+    assert!(
+        after.iter().all(|view| view.target == QuestionTarget::User),
+        "the detach routed the lane's questions to the user"
+    );
+    let context = match host
+        .handle_query(
+            &SessionId::new("wire").unwrap(),
+            &Query::Questions(QuestionsQuery::GetQuestionGroupContext(
+                QuestionGroupContextQuery {
+                    thread: after[0].requester.thread.clone(),
+                    group_id: QuestionGroupId::new(group.clone()).unwrap(),
+                },
+            )),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap()
+    {
+        QueryReply::Questions(QuestionsReply::GroupContext(context)) => context,
+        other => panic!("{other:?}"),
+    };
+    let seqs: BTreeSet<u64> = context.reports.iter().map(|r| r.seq.0).collect();
+    assert_eq!(seqs, BTreeSet::from([1, 2, 4]));
+    assert_eq!(context.unreadable_reports, 3);
+
+    let answers = after
+        .iter()
+        .map(|view| QuestionGroupAnswer {
+            question_id: QuestionId::new(view.id.as_str()).unwrap(),
+            question_revision: view.routing_revision,
+            answer: "go ahead".into(),
+        })
+        .collect();
+    let accepted = host
+        .handle_command(
+            Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+                AnswerUserQuestionGroup {
+                    thread: after[0].requester.thread.clone(),
+                    group_id: QuestionGroupId::new(group).unwrap(),
+                    answers,
+                },
+            )),
+            common::web(),
+        )
+        .unwrap();
+    assert_eq!(accepted.disposition, CommandDisposition::Accepted);
+    assert!(
+        pending(&host).is_empty(),
+        "the answered group is no longer pending"
+    );
+    // The lane's latest report is the unreadable #6: shown as such, not as an error.
+    match host
+        .handle_query(
+            &SessionId::new("wire").unwrap(),
+            &Query::Lanes(LanesQuery::GetLane {
+                lane_id: LaneId::new(&lane).unwrap(),
+            }),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap()
+    {
+        QueryReply::Lanes(LanesReply::Lane(detail)) => {
+            assert!(detail.summary.latest_report_unreadable);
+            assert!(detail.latest_report.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A lane row that does not decode is named in the reply's warning, not listed, and does not
 /// fail the listing of the lead's other lanes (#2002).
 mod unreadable_rows {
@@ -1289,6 +1732,36 @@ mod unreadable_rows {
             .iter()
             .flat_map(|warning| warning.lane_ids.iter().map(|id| id.as_str().to_owned()))
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_stop_is_refused_and_reaches_nothing_when_the_lane_ledger_cannot_be_read() {
+        let mut f = Fixture::new(1).await;
+        let (thread, root) = (f.lanes[0].thread_id.clone(), f.lanes[0].root_run_id);
+        let worker = lane_worker(&f, root).await;
+        assert!(f.host.service().bindings.root_of(&thread).is_none());
+        assert!(is_live(&f, worker));
+        f.break_brief(&f.lanes[0].lane_id, "not json");
+        assert!(matches!(
+            f.runtime.lane_continuation_root(&thread),
+            Err(error) if error.code != "lane_starting"
+        ));
+
+        let refused = stop_run(&mut f, &thread, worker).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::Internal, "{refused:?}");
+        assert!(is_live(&f, worker));
+        assert!(!f.runtime.graceful_stop_requested(worker));
+        // A run that is already stopping needs the ledger all the same.
+        f.runtime
+            .stop(worker, runtime::StopScope::SelfOnly)
+            .unwrap();
+        let refused = stop_run(&mut f, &thread, worker).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Internal, "{refused:?}");
+        // Not `Fixture::stop`: the broken ledger is not what that teardown is about.
+        for run in [worker, root, f.lead] {
+            let _ = f.runtime.cancel(run);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

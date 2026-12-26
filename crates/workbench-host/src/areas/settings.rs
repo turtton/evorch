@@ -6,10 +6,10 @@
 //! revision it read; the core compares that with the file inside one writer
 //! lock, together with the restart-target guard and the write, so two saves
 //! quoting the same revision end as one success and one `stale_revision`.
-//! *Saved* (the file) and *applied* (the models the runs use) are kept apart:
-//! a save does not touch what a run already sent, and
-//! `reload_models` recomposes the models the requests that follow use (the next
-//! request of a running conversation included).
+//! *Saved* (the file) and *applied* (the models the runs use) are kept apart,
+//! but a save of the user configuration applies itself: it recomposes the models
+//! the requests that follow use, as `reload_models` does (the next request of a
+//! running conversation included). What a run already sent is untouched.
 //!
 //! All file work runs on the blocking pool inside an operation task; the
 //! handlers only look at the table. The task keeps the restart permit its
@@ -25,6 +25,7 @@ pub(in crate::areas) mod operations;
 mod project_profile;
 pub mod provider_models;
 mod resident_limit;
+mod saved_apply;
 pub(in crate::areas) mod store;
 pub mod web_access;
 
@@ -757,6 +758,20 @@ impl Inner {
                     Err((failure, written)) => (Err(failure), written),
                 }
             }
+            command @ (SettingsCommand::SaveDocument(_)
+            | SettingsCommand::SaveProvider(_)
+            | SettingsCommand::SaveProviderRequestLimit(_)
+            | SettingsCommand::DeleteProvider(_)
+            | SettingsCommand::SaveRouting(_)
+            | SettingsCommand::DeleteRoute(_)
+            | SettingsCommand::SaveRoleBinding(_)
+            | SettingsCommand::CreateRoleProfile(_)
+            | SettingsCommand::DeleteRoleProfile(_)) => {
+                match self.save_and_apply(command, verified).await {
+                    Ok(done) => (Ok(done), None),
+                    Err((failure, written)) => (Err(failure), written),
+                }
+            }
             command => (self.execute(command, verified, project).await, None),
         };
         let ready = outcome.is_ok();
@@ -783,168 +798,22 @@ impl Inner {
                     message: None,
                 })
             }
-            SettingsCommand::SaveDocument(save) => {
-                let store = self.store.clone();
-                let guard = self.writer.clone().lock_owned().await;
-                let revision = Self::blocking(move || {
-                    let _writer = guard;
-                    store.save_document(&save.expected_revision, &save.text, verified.as_ref())
-                })
-                .await?
-                .map_err(Failure::from)?;
-                self.reread().await?;
-                Ok(Done {
-                    revision: Some(revision),
-                    message: None,
-                })
-            }
-            SettingsCommand::SaveProvider(mut save) => {
-                let store = self.store.clone();
-                // Held through the re-read: a reload (which needs this lock) cannot
-                // change what is applied between the write and the decision below.
-                let _writer = self.writer.clone().lock_owned().await;
-                let expected = save.expected_revision.clone();
-                // A sign-in made before the provider was saved is judged before anything is
-                // written, and made permanent after the provider is: a save that is refused or
-                // fails writes no sign-in, and a sign-in that cannot be kept leaves the provider
-                // saved and signed out.
-                let sign_in = save.sign_in.clone();
-                let name = save.provider.name().to_owned();
-                if sign_in.is_some() {
-                    // The keychain is not used for this provider: the account the form leaves
-                    // empty is the name.
-                    save.provider = with_empty_account_named(save.provider, &name);
-                }
-                self.check_rename_keeps_the_sign_in(&save).await?;
-                if let Some(login_id) = &sign_in {
-                    self.check_sign_in(&save, login_id).await?;
-                }
-                let saved = if save.api_key.is_some() || save.management_key.is_some() {
-                    self.save_provider_with_keys(*save).await?
-                } else {
-                    Self::blocking(move || {
-                        store.save_provider(
-                            &save.expected_revision,
-                            save.original_name.as_deref(),
-                            &save.provider,
-                        )
-                    })
-                    .await?
-                    .map_err(Failure::from)?
-                };
-                let message = match &sign_in {
-                    Some(login_id) => self.keep_sign_in(login_id, &name).await,
-                    None => None,
-                };
-                // A save that changes nothing the runs use (the quota switch) leaves
-                // them as applied as they were: no reload is waiting for it.
-                self.reread_applying(
-                    saved
-                        .models_unchanged
-                        .then(|| (expected, saved.revision.clone())),
-                )
-                .await?;
-                Ok(Done {
-                    revision: Some(saved.revision),
-                    message,
-                })
-            }
-            SettingsCommand::SaveProviderRequestLimit(save) => {
-                let store = self.store.clone();
-                let _writer = self.writer.clone().lock_owned().await;
-                let expected = save.expected_revision.clone();
-                let saved = Self::blocking(move || {
-                    store.save_request_limit(
-                        &save.expected_revision,
-                        &save.name,
-                        save.max_concurrent_requests,
-                    )
-                })
-                .await?
-                .map_err(Failure::from)?;
-                self.reread_applying(
-                    saved
-                        .models_unchanged
-                        .then(|| (expected, saved.revision.clone())),
-                )
-                .await?;
-                Ok(Done {
-                    revision: Some(saved.revision),
-                    message: None,
-                })
-            }
+            SettingsCommand::SaveDocument(_)
+            | SettingsCommand::SaveProvider(_)
+            | SettingsCommand::SaveProviderRequestLimit(_)
+            | SettingsCommand::DeleteProvider(_)
+            | SettingsCommand::SaveRouting(_)
+            | SettingsCommand::DeleteRoute(_)
+            | SettingsCommand::SaveRoleBinding(_)
+            | SettingsCommand::CreateRoleProfile(_)
+            | SettingsCommand::DeleteRoleProfile(_) => unreachable!("handled in run"),
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
             SettingsCommand::PrepareInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::SaveResidentSessionLimit(_) => unreachable!("handled in run"),
-            SettingsCommand::DeleteProvider(delete) => {
-                let store = self.store.clone();
-                let guard = self.writer.clone().lock_owned().await;
-                let revision = Self::blocking(move || {
-                    let _writer = guard;
-                    store.delete_provider(&delete.expected_revision, &delete.name)
-                })
-                .await?
-                .map_err(Failure::from)?;
-                self.reread().await?;
-                Ok(Done {
-                    revision: Some(revision),
-                    message: None,
-                })
-            }
             SettingsCommand::ReloadModels(_) => self.reload_models().await,
             SettingsCommand::SaveFeatureSettings(save) => {
                 self.save_feature_settings(save, verified).await
-            }
-            SettingsCommand::SaveRouting(save) => {
-                let expected = save.expected_revision.clone();
-                self.save_binding_edit(
-                    &expected,
-                    verified,
-                    vec![save.profile.clone()],
-                    move |text| bindings::save_routing_text(text, &save),
-                )
-                .await
-            }
-            SettingsCommand::DeleteRoute(delete) => {
-                let expected = delete.expected_revision.clone();
-                self.save_binding_edit(
-                    &expected,
-                    verified,
-                    vec![delete.profile.clone()],
-                    move |text| bindings::delete_route_text(text, &delete),
-                )
-                .await
-            }
-            SettingsCommand::SaveRoleBinding(save) => {
-                let expected = save.expected_revision.clone();
-                self.save_binding_edit(
-                    &expected,
-                    verified,
-                    vec![save.profile.clone()],
-                    move |text| bindings::save_role_text(text, &save),
-                )
-                .await
-            }
-            SettingsCommand::CreateRoleProfile(create) => {
-                let expected = create.expected_revision.clone();
-                self.save_binding_edit(
-                    &expected,
-                    verified,
-                    vec![create.name.trim().to_owned()],
-                    move |text| bindings::create_profile_text(text, &create),
-                )
-                .await
-            }
-            SettingsCommand::DeleteRoleProfile(delete) => {
-                let expected = delete.expected_revision.clone();
-                self.save_binding_edit(
-                    &expected,
-                    verified,
-                    vec![delete.name.clone()],
-                    move |text| bindings::delete_profile_text(text, &delete),
-                )
-                .await
             }
             SettingsCommand::SetProjectRoleProfile(set) => {
                 self.set_project_role_profile(set, project).await
@@ -1003,41 +872,6 @@ impl Inner {
         })
         .await?
         .map_err(Failure::from)?;
-        Ok(Done {
-            revision: Some(revision),
-            message: None,
-        })
-    }
-
-    /// One edit of the text of the file by a Routing, Agent roles or role profile command. It
-    /// takes the checks of every settings save and adds none: the writer lock, the revision,
-    /// the restart targets and the strict load of the layered result, then the re-read. It
-    /// does not apply anything.
-    async fn save_binding_edit(
-        &self,
-        expected: &SettingsRevision,
-        verified: Option<crate::issue_submission::VerifiedLocal>,
-        guarded_profiles: Vec<String>,
-        edit: impl FnOnce(&str) -> Result<String, SaveError> + Send + 'static,
-    ) -> Result<Done, Failure> {
-        let store = self.store.clone();
-        let guard = self.writer.clone().lock_owned().await;
-        let quoted = expected.clone();
-        let revision = Self::blocking(move || {
-            let _writer = guard;
-            store.save_edited(
-                &quoted,
-                verified.as_ref(),
-                |text, _| {
-                    store.refuse_included_profiles(text, &guarded_profiles)?;
-                    edit(text)
-                },
-                |_| Ok(()),
-            )
-        })
-        .await?
-        .map_err(Failure::from)?;
-        self.reread().await?;
         Ok(Done {
             revision: Some(revision),
             message: None,
@@ -1548,6 +1382,8 @@ impl Inner {
     }
 }
 
+#[cfg(test)]
+mod auto_apply_tests;
 #[cfg(test)]
 mod discord_tests;
 #[cfg(test)]

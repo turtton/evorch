@@ -20,6 +20,7 @@ fn profile(base_url: String) -> ProviderProfile {
         },
         models: vec!["claude-test".into()],
         default_model: "claude-test".into(),
+        reasoning_replay: Default::default(),
         edit_tool: Default::default(),
         new_run_backend: None,
         backend_explicit: false,

@@ -108,7 +108,7 @@ async fn lane_tools_pages_reports_and_restores_preserve_each_wire_prefix() {
     let mut events = through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
     let lane = open(&mut h, lead, "open-first", "first lane", &mut events).await;
     let second = open(&mut h, lead, "open-second", "second lane", &mut events).await;
-    input(&mut h,lane,"report milestone",vec![call("report-one","lane_report",json!({"status":"ready","summary":"first revision","artifact_refs":["artifact:one"]})),text_response("reported")],&mut events).await;
+    input(&mut h,lane,"report milestone",vec![call("report-one","lane_report",json!({"status":"ready","summary":"first revision","artifact_refs":[{"kind":"path","path":"artifact:one"}]})),text_response("reported")],&mut events).await;
     input(
         &mut h,
         lead,
@@ -124,7 +124,7 @@ async fn lane_tools_pages_reports_and_restores_preserve_each_wire_prefix() {
     assert_eq!(page_one["items"].as_array().unwrap().len(), 1);
     assert_eq!(page_one["has_more"], true);
     let cursor = page_one["next_cursor"].as_str().unwrap();
-    input(&mut h,lane,"new report revision",vec![call("report-two","lane_report",json!({"status":"failed","summary":"updated revision","artifact_refs":["artifact:two"]})),text_response("updated")],&mut events).await;
+    input(&mut h,lane,"new report revision",vec![call("report-two","lane_report",json!({"status":"failed","summary":"updated revision","artifact_refs":[{"kind":"path","path":"artifact:two"}]})),text_response("updated")],&mut events).await;
     input(
         &mut h,
         lead,

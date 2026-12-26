@@ -347,7 +347,7 @@ impl Harness {
 
 fn assert_approved(decision: EscalationDecision, context: &str) {
     match decision {
-        EscalationDecision::Approve => {}
+        EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => {}
         EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => {
             panic!("{context}: not approved: {reason}")
         }
@@ -567,12 +567,15 @@ async fn modes_that_do_not_review_never_refresh() {
         let file_decision = harness.decide_file().await;
 
         assert_eq!(
-            matches!(decision, EscalationDecision::Approve),
+            matches!(
+                decision,
+                EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox
+            ),
             approval != EscalationApproval::Off,
             "{approval:?}"
         );
         assert_eq!(
-            matches!(file_decision, EscalationDecision::Approve),
+            matches!(file_decision, EscalationDecision::ApproveWithoutSandbox),
             approval == EscalationApproval::Yolo,
             "{approval:?} (the user answers one request only)"
         );

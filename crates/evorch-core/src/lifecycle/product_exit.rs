@@ -6,6 +6,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+/// The entry's blocked shutdown signals, kept for the planned exec.
+#[cfg(target_os = "linux")]
+pub type EntryMask = core_instance::handoff::BlockedShutdownSignals;
+/// The entry's blocked shutdown signals, kept for the planned exec.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub type EntryMask = super::signals::BlockedShutdownSignals;
+
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
 pub struct ProductOptions {
     config_dir: PathBuf,
@@ -37,16 +44,16 @@ impl ProductOptions {
 /// environment from these references only when the owned loop accepts a command.
 pub struct ProductExitContext {
     instance: Arc<core_instance::Instance>,
-    mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
+    mask: Arc<EntryMask>,
     signals: OperatorSignals,
     control: ControlDrainHandle,
     options: ProductOptions,
-    description: OnceLock<core_launcher::handoff::HandoffDescription>,
+    description: OnceLock<core_launcher::handoff_description::HandoffDescription>,
 }
 impl ProductExitContext {
     pub fn new(
         instance: Arc<core_instance::Instance>,
-        mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
+        mask: Arc<EntryMask>,
         signals: OperatorSignals,
         control: ControlDrainHandle,
         options: ProductOptions,
@@ -63,7 +70,7 @@ impl ProductExitContext {
     pub fn instance(&self) -> &Arc<core_instance::Instance> {
         &self.instance
     }
-    pub fn mask(&self) -> &Arc<core_instance::handoff::BlockedShutdownSignals> {
+    pub fn mask(&self) -> &Arc<EntryMask> {
         &self.mask
     }
     pub fn signals(&self) -> &OperatorSignals {
@@ -79,7 +86,7 @@ impl ProductExitContext {
     pub(crate) fn description(
         &self,
     ) -> Result<
-        &core_launcher::handoff::HandoffDescription,
+        &core_launcher::handoff_description::HandoffDescription,
         workbench_host::bootstrap::BootstrapError,
     > {
         if let Some(description) = self.description.get() {

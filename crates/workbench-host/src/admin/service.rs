@@ -364,12 +364,12 @@ impl AdminService {
             let _ = tx.send(Ok(AdminAccepted { receipt }));
             return Ok(rx);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         return Err(failure(
             ErrorCode::UnsupportedCapability,
-            "management effects require Linux",
+            "management effects require Linux or an Apple Silicon Mac",
         ));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             let request_slot = self
                 .requests

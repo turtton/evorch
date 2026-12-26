@@ -60,6 +60,12 @@ mod transcript;
 /// projection reads it from what the projection produced).
 #[cfg(feature = "test-support")]
 pub use transcript::read_image::image_path as read_image_path;
+
+/// Where the conversation log was drawn in the last pass, for the end-to-end tests.
+#[cfg(feature = "test-support")]
+pub fn conversation_log_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    conversation::layout_probe::rect(ctx, conversation::layout_probe::Slot::Log)
+}
 pub mod transcript_shell_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
@@ -136,8 +142,8 @@ pub struct Shared {
     /// files and sending state are keyed by that id like any thread's, so the first
     /// message needs no move. Kept while this window lives; never written to disk.
     pub new_conversations: BTreeMap<ProjectId, ThreadId>,
-    /// The bubbles of the messages a browser tab sent and the core has not taken in (the desktop
-    /// leaves it inactive).
+    /// The bubbles of the composer's messages the core has not taken in: a browser tab's, or
+    /// the desktop's (see [`web_shell::outbox::Outbox::desktop`]).
     pub web_outbox: web_shell::outbox::Outbox,
     pub sending: std::collections::BTreeSet<String>,
     pub loading_attachments: BTreeMap<String, usize>,
@@ -290,6 +296,67 @@ impl Shared {
             let draft = self.drafts.entry(thread.to_owned()).or_default();
             draft.text = text;
             draft.revision += 1;
+        }
+    }
+
+    /// The submission of `command` when it is a desktop message that waits in a bubble.
+    fn desktop_bubble(&self, command: &workbench_protocol::commands::Command) -> Option<String> {
+        web_message(command)
+            .map(|(_, _, submission)| submission)
+            .filter(|submission| self.web_outbox.has_desktop(submission))
+    }
+
+    /// Queues the send that was held for one pass (see `conversation::HeldSend`), unless what
+    /// it was made against has changed meanwhile. Either way it now waits in a bubble.
+    fn flush_held(&mut self, tx: &tokio::sync::mpsc::Sender<Action>, held: conversation::HeldSend) {
+        let conversation::HeldSend {
+            thread,
+            text,
+            submission,
+            reattach,
+            action,
+            capture,
+        } = held;
+        let id = thread.to_string();
+        self.web_outbox
+            .begin_desktop(thread, text, submission.clone(), reattach);
+        let changed_files = conversation::ready_files(&self.attachment_drafts, &id)
+            != capture.files
+            || self
+                .loading_attachments
+                .get(&id)
+                .is_some_and(|count| *count > 0);
+        let refusal = if capture.syncing
+            || self.syncing()
+            || self.projection != capture.projection
+            || self.cache.cursor().map(|cursor| cursor.core_epoch) != capture.epoch
+        {
+            Some((connection::HELD_REREAD, NOT_SENT_SYNCING.to_owned()))
+        } else if !self.connected {
+            Some((
+                connection::HELD_DISCONNECTED,
+                connection::NOT_SENT.to_owned(),
+            ))
+        } else {
+            let changed = if changed_files {
+                Some(connection::HELD_FILES_CHANGED)
+            } else if self
+                .drafts
+                .get(&id)
+                .is_none_or(|draft| draft.revision != capture.revision)
+            {
+                Some(connection::HELD_MESSAGE_CHANGED)
+            } else {
+                None
+            };
+            changed.map(|reason| (reason, format!("Not sent: {reason}")))
+        };
+        match refusal {
+            Some((reason, status)) => {
+                self.web_outbox.desktop_refused(&submission, reason);
+                self.status = status;
+            }
+            None => enqueue(tx, self, action),
         }
     }
 
@@ -768,11 +835,13 @@ impl CoreClientScreen {
         project: Option<ProjectId>,
         selected: Option<ThreadId>,
     ) -> Self {
-        shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .selected_thread
-            .clone_from(&selected);
+        {
+            let mut shared = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.selected_thread.clone_from(&selected);
+            shared.web_outbox.set_desktop(true);
+        }
         Self {
             shared,
             actions,
@@ -825,6 +894,11 @@ impl CoreClientScreen {
     pub fn with_web_shell(mut self, web: web_shell::WebShell) -> Self {
         self.dock = shell::web_default_dock();
         self.web = Some(web);
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .web_outbox
+            .set_desktop(false);
         self
     }
 
@@ -1608,6 +1682,11 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             draft: Some((thread, _)),
         } => {
             if !shared.can_send(thread) {
+                if let Some(submission) = shared.desktop_bubble(command) {
+                    shared
+                        .web_outbox
+                        .desktop_refused(&submission, connection::HELD_FILES_NOT_READY);
+                }
                 return;
             }
             shared.sending.insert(thread.clone());
@@ -1734,12 +1813,14 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 );
             }
             Action::Command {
+                command,
                 draft: Some((thread, _)),
-                ..
             } => {
                 shared.sending.remove(&thread);
                 if shared.web_outbox.is_active() {
                     shared.web_unsent(&thread, QUEUE_FULL);
+                } else if let Some(submission) = shared.desktop_bubble(&command) {
+                    shared.web_outbox.desktop_refused(&submission, QUEUE_FULL);
                 }
             }
             Action::Upload {
@@ -1908,6 +1989,10 @@ impl CoreClientScreen {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before anything else of this pass: the pass before drew it as sending.
+        if let Some(held) = self.conversation.held.take() {
+            shared.flush_held(&self.actions, held);
+        }
         if self.web.is_some() {
             self.conversation
                 .flush_web_composer(ui.ctx(), &mut shared.drafts);
@@ -2258,6 +2343,8 @@ impl CoreClientScreen {
                     now: wall_now,
                     branching: &s.branching,
                     web_outbox: &s.web_outbox,
+                    projection: s.projection,
+                    epoch: s.cache.cursor().map(|cursor| cursor.core_epoch),
                     continue_outcomes: &s.continue_outcomes,
                     syncing: syncing_now,
                     sync_shown,
@@ -2810,7 +2897,7 @@ fn web_message(
     }
 }
 
-/// What the person pressed on the bubble of a message the browser sent.
+/// What the person pressed on the bubble of a message.
 fn apply_outbox(
     actions: &tokio::sync::mpsc::Sender<Action>,
     shared: &mut Shared,
@@ -2842,6 +2929,8 @@ fn apply_outbox(
                     draft.text.push('\n');
                 }
                 draft.text.push_str(&entry.text);
+                draft.reattach.images = draft.reattach.images.saturating_add(entry.reattach.images);
+                draft.reattach.files = draft.reattach.files.saturating_add(entry.reattach.files);
                 draft.revision += 1;
                 web_shell::drafts::edited(&entry.thread, &draft.text);
                 web_shell::outbox::forget(&entry);

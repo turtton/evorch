@@ -20,7 +20,7 @@ use workbench_protocol::{
 pub(crate) use history::{Bodies, CommitScanner};
 pub use models::tool_sandbox;
 pub(crate) use models::*;
-pub(crate) use skips::ReadSkips;
+pub(crate) use skips::{ReadSkips, SkipKind};
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]

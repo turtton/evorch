@@ -287,7 +287,10 @@ async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_savin
     window.get_by_label("Save file").click();
     window.run_steps(4);
     until(&mut window, |w| {
-        shows(w, "Saved. Reload models to apply it.")
+        shows(
+            w,
+            "Saved. The model settings are applied to the running core.",
+        )
     })
     .await;
     assert_eq!(

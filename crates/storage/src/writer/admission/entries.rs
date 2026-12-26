@@ -158,10 +158,9 @@ fn every_public_writer_entry_has_an_archive_admission_route_or_reason() {
             } else if p.extension().is_some_and(|e| e == "rs") {
                 let m = methods(&std::fs::read_to_string(&p).unwrap());
                 if !m.is_empty() {
-                    out.insert(
-                        p.strip_prefix(root).unwrap().to_string_lossy().into_owned(),
-                        m,
-                    );
+                    // The catalog spells paths with `/` on every platform.
+                    let name = p.strip_prefix(root).unwrap().to_string_lossy();
+                    out.insert(name.replace('\\', "/"), m);
                 }
             }
         }

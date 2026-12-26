@@ -175,6 +175,48 @@ impl LaneSummary {
     }
 }
 
+/// Most artifact references a [`LaneReportView`] lists.
+pub const MAX_LANE_REPORT_REFS: usize = 8;
+/// Longest text of one [`LaneReportRefView`], in bytes.
+pub const MAX_LANE_REPORT_REF_BYTES: usize = 512;
+
+/// An artifact reference of a lane's report, as the lane reported it: a claim, never resolved,
+/// opened or fetched here (a later change resolves them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaneReportRefView {
+    Artifact {
+        id: String,
+    },
+    PullRequest {
+        repo: String,
+        #[serde(with = "crate::wire")]
+        number: u64,
+    },
+    Path {
+        path: String,
+    },
+    Url {
+        url: String,
+    },
+    /// Stored by an earlier version as a plain string; shown as text.
+    Text {
+        text: String,
+    },
+}
+
+impl LaneReportRefView {
+    fn texts(&self) -> [&str; 1] {
+        match self {
+            Self::Artifact { id } => [id],
+            Self::PullRequest { repo, .. } => [repo],
+            Self::Path { path } => [path],
+            Self::Url { url } => [url],
+            Self::Text { text } => [text],
+        }
+    }
+}
+
 /// The latest report of a lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +225,9 @@ pub struct LaneReportView {
     pub status: LaneReportStatus,
     pub summary: String,
     pub needs_human: bool,
+    /// The references the lane reported, in order; at most [`MAX_LANE_REPORT_REFS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_refs: Vec<LaneReportRefView>,
     /// The management revision the lane had when it reported.
     pub management_revision: Revision,
     /// The brief revision the lane had *received* when it reported. A Ready
@@ -267,6 +312,16 @@ impl LaneDetail {
         self.summary.validate()?;
         if let Some(report) = &self.latest_report {
             check_bytes("summary", &report.summary, MAX_TITLE_BYTES, true)?;
+            check_count(
+                "artifact_refs",
+                report.artifact_refs.len(),
+                MAX_LANE_REPORT_REFS,
+            )?;
+            for reference in &report.artifact_refs {
+                for text in reference.texts() {
+                    check_bytes("artifact_refs", text, MAX_LANE_REPORT_REF_BYTES, false)?;
+                }
+            }
         }
         check_count("attention", self.attention.len(), MAX_LANE_DETAIL_ATTENTION)?;
         for item in &self.attention {

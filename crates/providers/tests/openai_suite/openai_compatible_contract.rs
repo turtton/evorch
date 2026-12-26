@@ -207,6 +207,7 @@ async fn stream_uses_openai_wire_contract() {
             content: vec![
                 ContentBlock::Reasoning {
                     text: "plain thought".into(),
+                    replay: None,
                 },
                 ContentBlock::ToolUse {
                     id: "call1".into(),

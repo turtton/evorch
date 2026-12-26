@@ -133,6 +133,11 @@ impl OwnedChild {
     pub fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
         self.child.kill_and_reap_blocking()
     }
+    /// Replaces the group wait of the retirement (ADR 0054 D2), so a test can make it fail.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_group_wait(&mut self, wait: crate::process::GroupWait) {
+        self.child.set_group_wait(wait);
+    }
 }
 #[derive(Debug)]
 pub struct OwnedSession {
@@ -187,5 +192,10 @@ impl OwnedSession {
     }
     pub fn output(self, input: Option<&[u8]>) -> io::Result<std::process::Output> {
         self.session.output(input)
+    }
+    /// Replaces the group wait of the retirement (ADR 0054 D2), so a test can make it fail.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_group_wait(&mut self, wait: crate::process::GroupWait) {
+        self.session.set_group_wait(wait);
     }
 }

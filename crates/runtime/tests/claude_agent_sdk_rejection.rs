@@ -518,7 +518,10 @@ async fn a_release_is_never_sent_to_another_model_than_the_one_that_holds_it() {
 // saved history ends in the pair, and a core that takes over refuses to continue it and sends
 // nothing.
 #[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(not(target_os = "linux"), ignore = "a clean stop needs Linux")]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "a clean stop needs Linux or aarch64-darwin"
+)]
 async fn a_clean_retirement_while_the_release_is_in_flight_sends_nothing_more() {
     let rig = Rig::start().await.with_storage();
     let mut events = rig.bus.subscribe();

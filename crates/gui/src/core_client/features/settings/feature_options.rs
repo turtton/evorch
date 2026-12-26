@@ -855,8 +855,7 @@ pub(in crate::core_client) const REVIEW_FALLBACK: &str =
     "Ask me when automatic review denies a call";
 pub(in crate::core_client) const REVIEW_FALLBACK_HELP: &str =
     "Only used in Auto mode. Your choice is kept when you switch modes.";
-pub(in crate::core_client) const YOLO_WARNING: &str =
-    "Yolo skips execution review. Independent safety checks still apply.";
+pub(in crate::core_client) const YOLO_WARNING: &str = "Yolo runs shell commands without the sandbox, and web_fetch and web_search without NetworkGuard's HTTPS and address checks, with no review. Tool policy Deny, size limits and credential checks still apply.";
 
 /// The short name of a mode, as the composer shows it.
 pub(in crate::core_client) fn review_mode_name(mode: SandboxEscalationMode) -> &'static str {

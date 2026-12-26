@@ -48,8 +48,10 @@ baseline and the candidate run under (the baseline is the user's configuration w
 is that with the candidate overlay merged over it): use it to fix the model under evaluation on both
 sides. A candidate must change something the baseline does not have; it cannot change a role's model
 together with a tool description, and one that changes a tool description is not accepted yet.
---approved-digest is set by eval_start: the run is refused if the sample, overlays, configuration or
-prompt presets no longer hash to the digest eval_start pinned at its start. --problem describes what went wrong in the thread and is judged as its own aspect.
+--approved-digest is set by eval_start: the core then runs the configuration eval_start checked, so
+saving or reloading it later does not change that run; the run is refused if the sample, overlays or
+prompt presets changed, or if the core no longer holds that start (after a restart) and the current
+configuration does not hash to the digest. --problem describes what went wrong in the thread and is judged as its own aspect.
 --verify runs a command in each replay's final workspace, without network, failing after
 --verify-timeout (default 600) s. The core reads its own database; there is no --db.
 The output is a directory of <user-config-dir>/eval, named by --output (a bare name, or an
@@ -62,7 +64,8 @@ with --keep-workspace, when one could not be removed (the job's warnings say whi
 did not stop in time and was dropped, or when the core itself was killed; `eval clean` removes them.
 Unless --no-report is given, the directory is then reported as by `eval report`.
 `eval report` reprices every run from one price table, judges each baseline/candidate pair
-in both orders (cached in <dir>/judgments; --rejudge asks again), and writes
+in both orders with the judge settings the evaluation kept in <dir>/pinned-judge.json, else the
+current ones (cached in <dir>/judgments; --rejudge asks again), and writes
 <dir>/report.json and <dir>/report.md. Several directories are also tabulated side by side.
 `eval report --checks-only` grades the runs against the thread's sample checks from their recorded
 evidence alone: no judge, simulator, verification command or provider is used, and report.json

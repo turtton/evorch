@@ -523,7 +523,8 @@ fn build_openai_compatible(
     .map_err(|error| RoutingError::InvalidProfile {
         reason: format!("openai-compatible client の構築に失敗しました: {error}"),
     })?
-    .with_profile(&profile.name);
+    .with_profile(&profile.name)
+    .with_reasoning_replay(profile.reasoning_replay.clone());
     Ok(Box::new(client))
 }
 
@@ -554,7 +555,8 @@ fn build_hosted_openai_compatible(
                 provider_type_label(profile.provider_type)
             ),
         })?
-        .with_profile(&profile.name);
+        .with_profile(&profile.name)
+        .with_reasoning_replay(profile.reasoning_replay.clone());
     Ok(Box::new(client))
 }
 

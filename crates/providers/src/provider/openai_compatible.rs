@@ -4,10 +4,12 @@ mod catalog;
 mod chat_completions;
 mod neuralwatt_search;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use config::ReasoningReplay;
 use event_bus::EventBus;
 
 use crate::auth::ProviderAuth;
@@ -150,6 +152,7 @@ impl OpenAiCompatibleClient {
                 profile: None,
                 output_limit_field,
                 headers: gateway.map_or(ChatHeaders::Generic, Gateway::headers),
+                reasoning_replay: BTreeMap::new(),
             })?,
             gateway,
             base_url,
@@ -160,6 +163,14 @@ impl OpenAiCompatibleClient {
     /// 観測イベントへ記録する provider profile を設定する。
     pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
         self.inner.profile = Some(profile.into());
+        self
+    }
+
+    /// Set the per-model `reasoning_replay` overrides. They decide what the reasoning this client
+    /// produces is marked with, and never change how existing reasoning is sent.
+    #[must_use]
+    pub fn with_reasoning_replay(mut self, overrides: BTreeMap<String, ReasoningReplay>) -> Self {
+        self.inner.reasoning_replay = overrides;
         self
     }
 }

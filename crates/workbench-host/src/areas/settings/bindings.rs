@@ -35,27 +35,8 @@ const MAX_VIEW_BYTES: usize = 512 * 1024;
 const DEFAULT_EFFORT_LEVELS: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Every role the screens edit: its settings address and the name it has as a route and as a
-/// category owner.
-const ROLES: [(&str, &str); 11] = [
-    ("orchestrator", "orchestrator"),
-    ("explorer", "explorer"),
-    ("worker", "worker"),
-    ("reviewer", "reviewer"),
-    ("roles.web_researcher", "web_researcher"),
-    ("roles.planner", "planner"),
-    ("roles.advisor", "advisor"),
-    ("roles.multimodal_looker", "multimodal_looker"),
-    ("roles.evaluator", "evaluator"),
-    ("roles.compactor", "compactor"),
-    ("roles.image_generator", "image_generator"),
-];
-
 fn role_key(address: &str) -> Option<&'static str> {
-    ROLES
-        .iter()
-        .find(|(known, _)| *known == address)
-        .map(|(_, key)| *key)
+    config::agent_roles::role_by_address(address).map(|entry| entry.key)
 }
 
 type RoleParts<'a> = (
@@ -389,9 +370,9 @@ fn view_of(
                 .accepts_route(candidates, &config.providers),
         })
         .collect();
-    let roles = ROLES
+    let roles = config::agent_roles::ROLES
         .iter()
-        .map(|(address, key)| {
+        .map(|config::agent_roles::AgentRole { address, key, .. }| {
             let (binding, categories) =
                 parts(&profile.agents, address).expect("every listed role has parts");
             let worker = (*address == "worker").then_some(&profile.agents.worker);

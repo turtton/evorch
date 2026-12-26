@@ -519,3 +519,165 @@ async fn startup_plan_pins_every_row_classification_in_order() {
     let again = f.runtime.recovery_plan().unwrap();
     assert_eq!(again, expected);
 }
+
+/// A provider input whose history holds one reasoning block with the given `replay` value
+/// (`None`: no key, as saved before the marker existed).
+fn provider_input_with_replay(run: RunId, replay: &Option<Value>) -> Value {
+    let mut input = serde_json::to_value(ProviderInput {
+        profile: "test".into(),
+        protocol: model::ApiProtocol::OpenAiCompletions,
+        edit_tool: config::EditToolConfig::Edit,
+        affinity_key: run.to_string(),
+        replay: None,
+        request: providers::ChatRequest {
+            sdk_boundary: None,
+            model: "test".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            output_schema: None,
+            observation: None,
+            responses_replay: None,
+            access_program: None,
+        },
+    })
+    .unwrap();
+    let mut reasoning = json!({"type": "reasoning", "text": "thought"});
+    if let Some(replay) = replay {
+        reasoning["replay"] = replay.clone();
+    }
+    input["request"]["messages"] = json!([
+        {"role": "user", "content": [{"type": "text", "text": "work"}]},
+        {"role": "assistant", "content": [reasoning, {"type": "text", "text": "answer"}]},
+    ]);
+    input
+}
+
+// K2. Given: one resume intent per saved form of a reasoning block's replay marker, and a
+// healthy intent beside them
+// When: the startup scan classifies every row
+// Then: an intent whose marker is well-formed, or whose key is absent as in a record saved before
+// the marker existed, is classified like any edited row (here a revision conflict) and is never
+// reported corrupt; every other form blocks that one run as `CorruptComponent`, in the manifest
+// pass and in the manifest-less pass; the healthy intent is still a recovery component.
+#[tokio::test]
+async fn a_malformed_replay_marker_blocks_only_the_intent_that_holds_it() {
+    let marker = json!({"model": "deepseek-v4-pro", "decision": "preserve"});
+    let cases: Vec<(&str, Option<Value>, bool)> = vec![
+        ("well_formed", Some(marker.clone()), true),
+        ("no_key", None, true),
+        ("null", Some(Value::Null), false),
+        ("bare_string", Some(json!("bogus")), false),
+        (
+            "array_form",
+            Some(json!(["deepseek-v4-pro", "preserve"])),
+            false,
+        ),
+        (
+            "enum_map_decision",
+            Some(json!({"model": "deepseek-v4-pro", "decision": {"preserve": null}})),
+            false,
+        ),
+        (
+            "unknown_decision",
+            Some(json!({"model": "deepseek-v4-pro", "decision": "keep"})),
+            false,
+        ),
+        ("no_model", Some(json!({"decision": "preserve"})), false),
+        (
+            "no_decision",
+            Some(json!({"model": "deepseek-v4-pro"})),
+            false,
+        ),
+        (
+            "extra_key",
+            Some(json!({"model": "deepseek-v4-pro", "decision": "preserve", "extra": 1})),
+            false,
+        ),
+        (
+            "numeric_model",
+            Some(json!({"model": 7, "decision": "preserve"})),
+            false,
+        ),
+    ];
+    let f = Fixture::new(0);
+    let healthy = f.start();
+    let runs: Vec<RunId> = cases.iter().map(|_| f.start()).collect();
+    let recipes: BTreeMap<RunId, RecoveryRecipe> = runs
+        .iter()
+        .chain([&healthy])
+        .map(|run| (*run, recipe()))
+        .collect();
+    let records = capture(&f, &recipes, || {}).await;
+    let mut manifests = BTreeMap::new();
+    for run in runs.iter().chain([&healthy]) {
+        let subset: Vec<_> = records
+            .iter()
+            .filter(|record| record.run_id == *run)
+            .cloned()
+            .collect();
+        assert_eq!(subset.len(), 1);
+        let ids = f
+            .runtime
+            .save_recovery_graph(&run.to_string(), &subset)
+            .unwrap();
+        manifests.insert(*run, ids[0].clone());
+    }
+    let conn = sql(&f);
+    for (run, (_, replay, _)) in runs.iter().zip(&cases) {
+        edit(&conn, *run, |v| {
+            v["provider_input"] = provider_input_with_replay(*run, replay)
+        });
+    }
+
+    let mut expected = RecoveryPlan::default();
+    let mut by_manifest: Vec<(&String, RunId, bool, bool)> = runs
+        .iter()
+        .zip(&cases)
+        .map(|(run, (_, _, valid))| (&manifests[run], *run, *valid, true))
+        .collect();
+    by_manifest.push((&manifests[&healthy], healthy, true, false));
+    by_manifest.sort_by(|a, b| a.0.cmp(b.0));
+    for (manifest, run, valid, edited) in by_manifest {
+        if !edited {
+            expected.components.push(RecoveryComponent {
+                manifest_id: manifest.clone(),
+                runs: vec![run],
+                required_authority: authority(),
+            });
+        } else if valid {
+            expected.report.skipped.push(outcome(
+                Some(manifest),
+                &[run],
+                RecoveryReason::IntentRevisionConflict,
+            ));
+        } else {
+            expected.report.blocked.push(outcome(
+                Some(manifest),
+                &[run],
+                RecoveryReason::CorruptComponent,
+            ));
+        }
+    }
+    let mut loose: Vec<(String, RunId)> = runs
+        .iter()
+        .zip(&cases)
+        .filter(|(_, (_, _, valid))| !valid)
+        .map(|(run, _)| (run.to_string(), *run))
+        .collect();
+    loose.sort();
+    for (_, run) in loose {
+        expected
+            .report
+            .blocked
+            .push(outcome(None, &[run], RecoveryReason::CorruptComponent));
+    }
+
+    let plan = f.runtime.recovery_plan().unwrap();
+    assert_eq!(plan, expected);
+    assert!(plan.report.recovered.is_empty());
+}

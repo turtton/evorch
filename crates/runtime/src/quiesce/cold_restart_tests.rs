@@ -116,7 +116,7 @@ impl ColdFixture {
             capture_id: format!("{id}-capture"),
             config_identity: self.instance.identity.clone(),
             old_epoch: 1,
-            old_build: core_instance::handoff::running_elf_identity().unwrap(),
+            old_build: core_instance::running_build_identity().unwrap(),
             purpose: RestartPurpose::CleanStop,
             handoff_version: core_instance::HANDOFF_FORMAT_VERSION,
             snapshot_version: 5,

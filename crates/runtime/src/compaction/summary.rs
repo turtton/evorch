@@ -1088,6 +1088,7 @@ mod tests {
                         },
                         ContentBlock::Reasoning {
                             text: "hidden".to_string(),
+                            replay: None,
                         },
                         ContentBlock::Text {
                             text: " second".to_string(),
@@ -1352,6 +1353,7 @@ mod tests {
                         },
                         ContentBlock::Reasoning {
                             text: "hidden".to_string(),
+                            replay: None,
                         },
                         ContentBlock::ToolUse {
                             id: "unexpected-tool".to_string(),

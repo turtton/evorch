@@ -367,6 +367,8 @@ fn receipt_digest_is_computed_after_secret_redaction() {
     assert!(!receipt.matches(&input));
 }
 
+// providers does not build on Windows yet (#1954).
+#[cfg(unix)]
 #[test]
 fn terminal_summary_text_omits_responses_native_items() {
     // Given: a final assistant message with a reasoning summary, a native item and text.
@@ -382,6 +384,7 @@ fn terminal_summary_text_omits_responses_native_items() {
         content: vec![
             providers::ContentBlock::Reasoning {
                 text: "summary only".into(),
+                replay: None,
             },
             providers::ContentBlock::ResponsesReasoning {
                 item: serde_json::json!({

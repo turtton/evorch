@@ -149,7 +149,9 @@ fn report(status: event_bus::LaneStatus) -> event_bus::LaneReportInput {
         summary: "artifact".into(),
         artifact_revision: None,
         failure_episode: None,
-        artifact_refs: vec!["artifact:seed".into()],
+        artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+            path: "artifact:seed".into(),
+        }],
         needs_human: false,
         question_refs: vec![],
         reason_code: None,

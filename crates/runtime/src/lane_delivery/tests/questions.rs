@@ -13,11 +13,15 @@ struct Hosts {
 #[test]
 fn answer_presentation_fits_the_claim_reserves() {
     use storage::lane_delivery::{
-        LANE_DELIVERY_HEADER_RESERVE_BYTES, LANE_USER_ANSWER_FRAME_RESERVE_BYTES,
+        LANE_DELIVERY_HEADER_RESERVE_BYTES, LANE_DELIVERY_PAGE_MAX, LANE_REPORT_DECODE_MARK,
+        LANE_USER_ANSWER_FRAME_RESERVE_BYTES,
     };
     const {
         assert!(
-            LANE_NOTICE_HEADER.len() + LANE_NUDGE_HEADER.len() + LANE_HANDOVER_HEADER.len()
+            LANE_NOTICE_HEADER.len()
+                + LANE_NUDGE_HEADER.len()
+                + LANE_HANDOVER_HEADER.len()
+                + LANE_REPORT_DECODE_MARK.len() * LANE_DELIVERY_PAGE_MAX
                 <= LANE_DELIVERY_HEADER_RESERVE_BYTES
         );
     }

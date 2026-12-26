@@ -43,7 +43,10 @@ fn plan_progress() -> Value {
     json!({"node_count":1,"leaf_count":1,"leaf_counts":{"pending":1,"in_progress":0,"completed":0,"blocked":0,"interrupted":0},"weighted_ppm":{"pending":1000000,"in_progress":0,"completed":0,"blocked":0,"interrupted":0}})
 }
 fn plan_node() -> Value {
-    json!({"task_id":"task-1","parent_id":null,"position":0,"depth":1,"title":"test","weight":1,"status":"pending","child_count":0,"progress_ppm":plan_progress()["weighted_ppm"]})
+    json!({"task_id":"task-1","parent_id":null,"position":0,"depth":1,"title":"test","weight":1,"status":"pending","child_count":0,"progress_ppm":plan_progress()["weighted_ppm"],"link":{"kind":"run","run":"run-1"}})
+}
+fn plan_lane_node() -> Value {
+    json!({"task_id":"task-2","parent_id":null,"position":1,"depth":1,"title":"lane","weight":1,"status":"in_progress","child_count":0,"progress_ppm":plan_progress()["weighted_ppm"],"link":{"kind":"lane","lane":"lane-1"}})
 }
 
 pub fn samples() -> AreaSamples {
@@ -107,10 +110,10 @@ pub fn samples() -> AreaSamples {
         ],
         query_replies: vec![
             de::<QueryReply>(
-                json!({"type":"execution","payload":{"type":"conversation_plan","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","updated_at_unix_ms":1_700_000_000_123i64,"progress":plan_progress()})}}),
+                json!({"type":"execution","payload":{"type":"conversation_plan","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","updated_at_unix_ms":1_700_000_000_123i64,"progress":plan_progress(),"lane_leaves":1})}}),
             ),
             de::<QueryReply>(
-                json!({"type":"execution","payload":{"type":"conversation_plan_tree","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","progress":plan_progress(),"nodes":[plan_node()],"next_cursor":null})}}),
+                json!({"type":"execution","payload":{"type":"conversation_plan_tree","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","progress":plan_progress(),"nodes":[plan_node(),plan_lane_node()],"next_cursor":null})}}),
             ),
             de::<QueryReply>(
                 json!({"type":"execution","payload":{"type":"conversation_plan_task","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","node":{"task_id":"task-1","parent_id":null,"position":0,"depth":1,"title":"test","description":"detail","result":"","blocker":"","weight":1,"status":"pending","child_ids":[],"progress_ppm":plan_progress()["weighted_ppm"]}})}}),

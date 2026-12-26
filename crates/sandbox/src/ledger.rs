@@ -50,9 +50,9 @@ pub use children::{
 };
 pub use workers::{JoinFailed, WorkerActivity, WorkerId, WorkerInfo, WorkerStats};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use crate::process::GroupChild;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use crate::process::ProcessGroup;
 
 /// Why a child or a worker could not be started through the ledger.
@@ -251,7 +251,7 @@ impl Admission<'_> {
     ///
     /// # Errors
     /// The spawn error of `GroupChild::spawn`.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn spawn_group(
         &self,
         kind: ChildKind,
@@ -262,7 +262,7 @@ impl Admission<'_> {
     }
 
     /// [`spawn_group`](Self::spawn_group) whose commit to execute goes through `gate`.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn spawn_group_gated(
         &self,
         kind: ChildKind,
@@ -282,7 +282,7 @@ impl Admission<'_> {
     /// The owner calls [`ChildEntry::reaped`] once it has
     /// reaped the leader; a dropped entry means the owner gave the child up
     /// without reaping it. `None` without a ledger.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn register_pty_group(
         &self,
         kind: ChildKind,
@@ -338,6 +338,7 @@ impl Admission<'_> {
     /// Typed PTY spawn under this admission. The same typed group/receipt as
     /// direct children is registered only after authenticated ExecOk.
     /// Call from a blocking thread; IO setup failures retain RAII ownership.
+    #[cfg(unix)]
     pub fn spawn_owned_pty(
         &self,
         kind: ChildKind,

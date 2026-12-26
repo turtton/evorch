@@ -53,6 +53,12 @@ fn detail() -> Value {
     json!({
         "summary": summary(),
         "latest_report": {"seq": "4", "status": "ready", "summary": "done", "needs_human": false,
+            "artifact_refs": [
+                {"kind": "artifact", "id": "artifact-0123456789abcdef0123456789abcdef"},
+                {"kind": "pull_request", "repo": "turtton/evorch", "number": "1930"},
+                {"kind": "path", "path": "out/report.html"},
+                {"kind": "url", "url": "https://example.test/pull/1"},
+                {"kind": "text", "text": "artifact:one"}],
             "management_revision": "3", "brief_revision": "1", "created_at": "1700000000001"},
         "ready": {"report_seq": "4", "brief_revision": "1", "brief_changed_since": true,
             "readiness": "unreviewed"},

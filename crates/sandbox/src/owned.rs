@@ -1,5 +1,6 @@
 //! Typed process ownership, including shell PTY (D-3a2 B3-05).
 //! Linux uses an authenticated process guard, regardless of ledger presence.
+//! Where there is no Unix launch (Windows) every start is refused, and there is no PTY.
 //! Raw group ownership is private to the non-Linux backend; none of these
 //! legacy capabilities can be imported by callers (including on Linux):
 //!
@@ -30,13 +31,15 @@
 mod command;
 #[cfg(target_os = "macos")]
 pub(crate) mod launcher;
+#[cfg(unix)]
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};
 #[cfg(target_os = "linux")]
 pub use process_guard::LaunchCleanupUnconfirmed;
+#[cfg(unix)]
 pub use pty::OwnedPtyCommand;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod pty_unix;
 use crate::{
     CommandSpec, Sandbox, SessionError,
@@ -45,7 +48,7 @@ use crate::{
 pub use command::OwnedCommand;
 #[cfg(target_os = "linux")]
 pub use process_guard::GuardRuntime;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub use pty_unix::{OwnedPtyChild, OwnedPtyMaster};
 use std::{io, process::Stdio};
 #[cfg(target_os = "linux")]
@@ -53,10 +56,16 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{OwnedChild, OwnedGroup, OwnedSession};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, target_os = "macos"))]
+mod retire_tests;
+#[cfg(all(unix, not(target_os = "linux")))]
 mod unix;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub use unix::{OwnedChild, OwnedGroup, OwnedSession};
+#[cfg(not(unix))]
+mod refused;
+#[cfg(not(unix))]
+pub use refused::{OwnedChild, OwnedGroup, OwnedSession};
 
 impl OwnedSession {
     /// Starts the command the supplied sandbox's policy path produces, with all

@@ -74,7 +74,7 @@ impl SandboxBoundary {
 }
 
 impl BoundarySnapshot {
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(all(test, unix), target_os = "macos"))]
     pub(crate) fn from_regions(regions: Vec<SnapshotRegion>) -> Self {
         Self {
             regions,
@@ -125,10 +125,14 @@ pub(crate) fn resolve_root(
     fixed_root: bool,
 ) -> Option<PathBuf> {
     match identity {
+        #[cfg(unix)]
         Some(identity) => std::fs::symlink_metadata(path)
             .ok()
             .filter(|metadata| identity.matches(metadata))
             .map(|_| path.to_owned()),
+        // A pinned identity cannot be verified here, and the root is not resolved by name.
+        #[cfg(not(unix))]
+        Some(_) => None,
         None if fixed_root => path
             .canonicalize()
             .ok()
@@ -138,5 +142,22 @@ pub(crate) fn resolve_root(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, not(unix)))]
+mod unverified_identity_tests {
+    use super::*;
+
+    // Given: a real directory / When: it is resolved as a pinned root / Then: it does not
+    // resolve, although the same path resolves without an identity.
+    #[test]
+    fn a_pinned_root_never_resolves() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_root(temp.path(), Some(RegionIdentity {}), false),
+            None
+        );
+        assert!(resolve_root(temp.path(), None, false).is_some());
+    }
+}

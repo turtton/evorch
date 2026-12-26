@@ -40,10 +40,11 @@ use workbench_protocol::lane_management::{
 use workbench_protocol::namespaces::lanes::{
     LaneArtifactRevisionKind, LaneArtifactRevisionView, LaneAttentionBrief, LaneAttentionTag,
     LaneClosePreview, LaneClosePreviewReady, LaneCurrentClose, LaneDeliveriesResumed,
-    LaneDeliveryView, LaneDetail, LanePage, LaneReadyView, LaneReportStatus, LaneReportView,
-    LaneStartState, LaneSummary, ListLanes, ListLeadAttention, MAX_CLOSE_PREVIEW_ARTIFACT_REFS,
-    MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES,
-    MAX_LANE_EVENT_THREADS, MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES,
+    LaneDeliveryView, LaneDetail, LanePage, LaneReadyView, LaneReportRefView, LaneReportStatus,
+    LaneReportView, LaneStartState, LaneSummary, ListLanes, ListLeadAttention,
+    MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES,
+    MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES,
+    MAX_LANE_REPORT_REFS, MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES,
     ResumeLaneDeliveries, UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
@@ -885,6 +886,12 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
         status: report_status(report.status),
         summary: text(&report.summary, 1024),
         needs_human: report.needs_human,
+        artifact_refs: report
+            .artifact_refs
+            .iter()
+            .take(MAX_LANE_REPORT_REFS)
+            .map(report_ref_view)
+            .collect(),
         management_revision: Revision(report.management_revision),
         brief_revision: Revision(report.brief_revision),
         created_at: millis(report.created_at_ns),
@@ -1010,7 +1017,7 @@ fn close_preview(
                 .artifact_refs
                 .iter()
                 .take(MAX_CLOSE_PREVIEW_ARTIFACT_REFS)
-                .map(|reference| text(reference, MAX_CLOSE_PREVIEW_ITEM_BYTES))
+                .map(|reference| text(&reference.display_text(), MAX_CLOSE_PREVIEW_ITEM_BYTES))
                 .collect(),
             artifact_ref_count: u32::try_from(ready.artifact_refs.len()).unwrap_or(u32::MAX),
         }),
@@ -1018,6 +1025,30 @@ fn close_preview(
         running,
         current_close: preview.current_close.as_ref().and_then(close_mark),
     })
+}
+
+/// A report reference as the lane reported it. It is shown, never opened, resolved or fetched.
+fn report_ref_view(reference: &event_bus::lane::LaneReportArtifactRef) -> LaneReportRefView {
+    use event_bus::lane::{LaneArtifactRef, LaneReportArtifactRef};
+    let shown = |value: &str| text(value, MAX_LANE_REPORT_REF_BYTES);
+    match reference {
+        LaneReportArtifactRef::Text(value) => LaneReportRefView::Text { text: shown(value) },
+        LaneReportArtifactRef::Typed(LaneArtifactRef::Artifact { id }) => {
+            LaneReportRefView::Artifact { id: shown(id) }
+        }
+        LaneReportArtifactRef::Typed(LaneArtifactRef::PullRequest { repo, number }) => {
+            LaneReportRefView::PullRequest {
+                repo: shown(repo),
+                number: *number,
+            }
+        }
+        LaneReportArtifactRef::Typed(LaneArtifactRef::Path { path }) => {
+            LaneReportRefView::Path { path: shown(path) }
+        }
+        LaneReportArtifactRef::Typed(LaneArtifactRef::Url { url }) => {
+            LaneReportRefView::Url { url: shown(url) }
+        }
+    }
 }
 
 fn refusal(code: &str) -> WorkbenchError {

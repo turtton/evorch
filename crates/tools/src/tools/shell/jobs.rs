@@ -539,6 +539,13 @@ impl JobRegistry {
                 if !job.running() {
                     return Err(invalid("cannot write stdin to a finished shell job"));
                 }
+                // Jobs are shared with forks of this shell's executor, so a confined
+                // one could otherwise type into a host job it could never start.
+                if ctx.host_access_denied && job.escalated.is_some() {
+                    return Ok(ToolResult::error(
+                        "confined executor cannot send input to a host job",
+                    ));
+                }
                 // Approval for launching a program is not approval for arbitrary
                 // future commands fed to an unsandboxed interactive interpreter.
                 if let Some(escalated) = &job.escalated {
@@ -562,7 +569,8 @@ impl JobRegistry {
                         )
                         .await;
                     match decision {
-                        EscalationDecision::Approve => {}
+                        EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => {
+                        }
                         EscalationDecision::Shutdown(shutdown) => return Err(shutdown.into()),
                         decision @ (EscalationDecision::Deny { .. }
                         | EscalationDecision::Suspended { .. }) => {

@@ -160,6 +160,24 @@ fn sse_frame(value: Value) -> String {
     )
 }
 
+/// An additional Chat Completions tool call in the same assistant message.
+#[derive(Debug, Clone)]
+struct ExtraToolCall {
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl ExtraToolCall {
+    fn chat_call(&self) -> Value {
+        json!({
+            "index": self.index, "id": self.id, "type": "function",
+            "function": {"name": self.name, "arguments": self.arguments}
+        })
+    }
+}
+
 /// An owned, deterministic response script with no transport or clock dependency.
 #[derive(Debug, Clone)]
 pub struct ScriptedResponse {
@@ -170,6 +188,8 @@ pub struct ScriptedResponse {
     fragments: Vec<String>,
     kind: ResponseKind,
     reasoning: Vec<ReasoningItem>,
+    chat_reasoning: Vec<String>,
+    extra_tool_calls: Vec<ExtraToolCall>,
     text_output_index: usize,
     prompt_tokens: u64,
     completion_tokens: u32,
@@ -178,6 +198,40 @@ pub struct ScriptedResponse {
 }
 
 impl ScriptedResponse {
+    /// Streams Chat Completions `delta.reasoning_content` fragments before any content or tool call
+    /// (non-streaming: `message.reasoning_content`). Chat Completions only: rendering the script as
+    /// Responses panics, so a test cannot silently assert on a reasoning that never reached the wire.
+    #[must_use]
+    pub fn with_chat_reasoning(
+        mut self,
+        fragments: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.chat_reasoning = fragments
+            .into_iter()
+            .map(|fragment| fragment.as_ref().to_owned())
+            .collect();
+        self
+    }
+
+    /// Adds another Chat Completions tool call to the same assistant message, with its complete
+    /// JSON `arguments`. Chat Completions only; rendering as Responses panics.
+    #[must_use]
+    pub fn with_extra_tool_call(
+        mut self,
+        index: usize,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Self {
+        self.extra_tool_calls.push(ExtraToolCall {
+            index,
+            id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        });
+        self
+    }
+
     /// Adds a Responses reasoning output item; call repeatedly for several items.
     ///
     /// Give each item an output index distinct from the other items and from the
@@ -223,6 +277,8 @@ impl ScriptedResponse {
                 .collect(),
             kind: ResponseKind::Text,
             reasoning: Vec::new(),
+            chat_reasoning: Vec::new(),
+            extra_tool_calls: Vec::new(),
             text_output_index: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -373,6 +429,22 @@ impl ScriptedResponse {
         }
         let count = self.fragments.len().max(1);
         let mut frames = Vec::with_capacity(count + 2);
+        for (position, fragment) in self.chat_reasoning.iter().enumerate() {
+            let mut delta = json!({"reasoning_content": fragment});
+            if position == 0 {
+                delta["role"] = json!("assistant");
+            }
+            let mut chunk = self.envelope("chat.completion.chunk");
+            chunk["choices"] = json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+            frames.push(format!("data: {chunk}\n\n"));
+        }
+        for call in &self.extra_tool_calls {
+            let mut chunk = self.envelope("chat.completion.chunk");
+            chunk["choices"] = json!([{
+                "index": 0, "delta": {"tool_calls": [call.chat_call()]}, "finish_reason": null
+            }]);
+            frames.push(format!("data: {chunk}\n\n"));
+        }
         for position in 0..count {
             let fragment = self.fragments.get(position).map_or("", String::as_str);
             let mut delta = match &self.kind {
@@ -427,6 +499,10 @@ impl ScriptedResponse {
     /// Reasoning items ([`Self::with_reasoning`]) and the text or call stream in
     /// output-index order, each completing before the next begins.
     pub fn responses_frames(&self) -> Vec<String> {
+        assert!(
+            self.chat_reasoning.is_empty() && self.extra_tool_calls.is_empty(),
+            "with_chat_reasoning / with_extra_tool_call are Chat Completions only"
+        );
         let frame = sse_frame;
         let mut frames = vec![frame(json!({
             "type": "response.created",
@@ -571,6 +647,31 @@ impl ScriptedResponse {
                 }]
             }),
         };
+        let mut message = message;
+        if !self.chat_reasoning.is_empty() {
+            message["reasoning_content"] = json!(self.chat_reasoning.concat());
+        }
+        if !self.extra_tool_calls.is_empty() {
+            let mut calls: Vec<(usize, Value)> = message["tool_calls"]
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .cloned()
+                        .map(|call| (self.main_call_index(), call))
+                        .collect()
+                })
+                .unwrap_or_default();
+            calls.extend(self.extra_tool_calls.iter().map(|call| {
+                (
+                    call.index,
+                    json!({"id": call.id, "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments}}),
+                )
+            }));
+            calls.sort_by_key(|(index, _)| *index);
+            message["tool_calls"] = Value::Array(calls.into_iter().map(|(_, call)| call).collect());
+        }
         let mut response = self.envelope("chat.completion");
         response["choices"] = json!([{
             "index": 0, "message": message, "finish_reason": self.finish_reason()
@@ -579,7 +680,19 @@ impl ScriptedResponse {
         response
     }
 
-    const fn finish_reason(&self) -> &'static str {
+    fn main_call_index(&self) -> usize {
+        match &self.kind {
+            ResponseKind::ToolCall { index, .. } | ResponseKind::CustomToolCall { index, .. } => {
+                *index
+            }
+            _ => 0,
+        }
+    }
+
+    fn finish_reason(&self) -> &'static str {
+        if !self.extra_tool_calls.is_empty() {
+            return "tool_calls";
+        }
         match &self.kind {
             ResponseKind::Text
             | ResponseKind::Failed { .. }

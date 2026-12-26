@@ -95,7 +95,10 @@ async fn cancel_and_status_overtake_a_held_general_request_on_the_same_connectio
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "management effects require Linux or an Apple Silicon Mac"
+)]
 async fn a_peer_uid_verified_local_connection_is_a_human_desktop_or_cli_administrator() {
     let mut core = Core::start(true).await;
     for (name, claimed, surface) in [
@@ -439,7 +442,10 @@ async fn without_a_registered_leaf_every_management_request_is_unsupported_befor
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "management effects require Linux or an Apple Silicon Mac"
+)]
 async fn projection_cursor_invalidation_does_not_invalidate_management_cas() {
     let mut core = Core::start(true).await;
     core.host.lock().unwrap().projection().invalidate();

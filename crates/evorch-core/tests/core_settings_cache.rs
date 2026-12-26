@@ -463,18 +463,22 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
     );
     let saved = std::fs::read_to_string(user.join("config.toml")).unwrap();
     assert!(saved.contains(&second_url), "{saved}");
-    let reload = OperationId::new("reload-models").unwrap();
-    assert_eq!(
-        settle(
-            &core,
-            &reload,
-            SettingsCommand::ReloadModels(ReloadModels {
-                operation_id: reload.clone(),
-            }),
+    // The save applied itself: no reload (a Try again) is needed before the next turn.
+    let pending = match core
+        .host
+        .lock()
+        .unwrap()
+        .handle_query(
+            &SessionId::new("settings-cache").unwrap(),
+            &Query::Settings(SettingsQuery::GetSettingsSnapshot {}),
+            &workbench_host::provenance::local_desktop(),
         )
-        .await,
-        OperationState::Ready
-    );
+        .unwrap()
+    {
+        QueryReply::Settings(SettingsReply::Settings(snapshot)) => snapshot.pending_apply(),
+        other => panic!("{other:?}"),
+    };
+    assert!(!pending, "the save applies the provider itself");
 
     // The next two turns of the same run go to the replacement.
     second.enqueue(vec![cache::answer()]);
@@ -1010,13 +1014,11 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         .await,
         OperationState::Ready
     );
-    // Saved, not applied: the running core still holds what it applied before the saves.
+    // Saved and applied by the saves themselves: the running core holds what the last one wrote.
     let after = snapshot(&core);
-    assert_eq!(after.applied_revision, applied);
-    assert!(
-        after.pending_apply(),
-        "the saves wait for an explicit reload"
-    );
+    assert_ne!(after.applied_revision, applied);
+    assert_eq!(after.applied_revision, Some(after.revision.clone()));
+    assert!(!after.pending_apply(), "the saves apply themselves");
 
     mock.enqueue([answer("after-saves")]);
     core.runtime

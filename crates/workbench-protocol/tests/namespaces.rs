@@ -563,6 +563,13 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 68 added the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
 // `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which a version 67 peer cannot encode or decode, so a
 // version 68 client refuses a version 67 core at the handshake.
+// Version 69 applies every settings save of the user configuration to the running core, so a version 69
+// client refuses a version 68 core, which leaves that to `reload_models`, at the handshake.
+// Version 70 adds typed lane report references and unreadable-report context, so a version 70 client
+// refuses a version 69 core at the handshake.
+// Version 71 added `PlanNodeView::link`, `PlanSummary::lane_leaves` and a 48 KiB bound for the conversation plan
+// tree page, which a version 70 peer cannot decode or refuses (its bound is 16 KiB), so a version 71 client refuses a version
+// 70 core at the handshake.
 // Version 72 added `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LaneDetail::attention_unreadable` and
 // `LaneSummary::latest_report_seq` and `latest_report_preview`, which a version 71 or earlier peer cannot decode, so a
 // version 72 client refuses an earlier core at the handshake.

@@ -640,7 +640,8 @@ async fn a_cancel_of_a_started_lane_interrupts_its_leaf_and_a_resume_of_the_same
         .storage
         .handle()
         .lane_reports(&lane.lane_id, 0, 10)
-        .unwrap();
+        .unwrap()
+        .reports;
     let last = report.last().unwrap();
     assert_eq!(
         (last.status, last.producer, last.reason_code.as_deref()),
@@ -918,5 +919,200 @@ async fn the_leaf_id_a_lane_was_opened_with_never_reaches_the_lane_or_another_le
     );
     f.cancel(lead).await;
     f.cancel(other).await;
+    f.cancel(lane.root_run_id).await;
+}
+
+fn lane_ids(read: &storage::conversation_plan::PlanTreeWithLinks) -> Vec<(String, String)> {
+    let mut lanes: Vec<_> = read
+        .links
+        .value
+        .iter()
+        .filter_map(|link| match &link.link {
+            storage::conversation_plan::CurrentPlanLink::Lane { lane_id } => {
+                Some((link.task_id.clone(), lane_id.clone()))
+            }
+            storage::conversation_plan::CurrentPlanLink::Delegate { .. } => None,
+        })
+        .collect();
+    lanes.sort();
+    lanes
+}
+
+fn complete(f: &Fixture, thread: &str, tasks: &[String]) {
+    f.storage
+        .handle()
+        .update_conversation_plan(PlanUpdate {
+            thread_id: thread.into(),
+            expected_revision: f.revision(thread),
+            source_run_id: None,
+            operations: tasks
+                .iter()
+                .map(|task| PlanOperation::Update {
+                    task: TaskRef::Id(task.clone()),
+                    title: None,
+                    description: None,
+                    result: None,
+                    blocker: None,
+                    weight: None,
+                    status: Some(PlanTaskStatus::Completed),
+                })
+                .collect(),
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn each_plan_reports_its_own_counts_and_links_and_never_another_threads() {
+    use storage::conversation_plan::{
+        CurrentPlanLink, PlanLinkBind, PlanLinkKind, PlanLinkSource, PlanLinkTarget,
+    };
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let lead_done = [
+        f.add_leaf("lead", "done one"),
+        f.add_leaf("lead", "done two"),
+    ];
+    complete(&f, "lead", &lead_done);
+    let mut lanes = Vec::new();
+    for n in 0..4 {
+        let lane = f
+            .open_planned(lead, &format!("lane-{n}"), brief(), None)
+            .unwrap();
+        f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+        lanes.push(lane);
+    }
+    // The lane threads have plans of their own, with counts that differ from the lead's.
+    let (x, y) = (lanes[0].thread_id.clone(), lanes[1].thread_id.clone());
+    let x_tasks: Vec<_> = (0..3).map(|n| f.add_leaf(&x, &format!("x{n}"))).collect();
+    complete(&f, &x, &x_tasks[..1]);
+    f.storage
+        .handle()
+        .bind_conversation_plan_link(PlanLinkBind {
+            thread_id: x.clone(),
+            source: PlanLinkSource {
+                kind: PlanLinkKind::Delegate,
+                source_id: "run-of-x".into(),
+                parent_run_id: None,
+                generation: 0,
+            },
+            target: PlanLinkTarget::Existing {
+                task_id: x_tasks[2].clone(),
+            },
+            initial_status: PlanTaskStatus::Pending,
+            stamp: 0,
+        })
+        .unwrap();
+    let y_tasks: Vec<_> = (0..5).map(|n| f.add_leaf(&y, &format!("y{n}"))).collect();
+    complete(&f, &y, &y_tasks[..4]);
+
+    let counts = |read: &storage::conversation_plan::PlanSummaryWithLinks| {
+        let lane_links = read
+            .links
+            .value
+            .iter()
+            .filter(|l| matches!(l.link, CurrentPlanLink::Lane { .. }))
+            .count();
+        (
+            read.summary.progress.leaf_count,
+            read.summary.progress.leaf_counts.completed,
+            lane_links,
+            read.links.value.len() - lane_links,
+        )
+    };
+    let read = |thread: &str| {
+        f.runtime
+            .conversation_plan_summary_with_links(thread)
+            .unwrap()
+    };
+    assert_eq!(counts(&read("lead")), (6, 2, 4, 0));
+    assert_eq!(counts(&read(&x)), (3, 1, 0, 1));
+    assert_eq!(counts(&read(&y)), (5, 4, 0, 0));
+    let x_links = read(&x).links.value;
+    assert_eq!(x_links[0].task_id, x_tasks[2]);
+    assert_eq!(
+        x_links[0].link,
+        CurrentPlanLink::Delegate {
+            run_id: "run-of-x".into()
+        }
+    );
+
+    let tree = f
+        .runtime
+        .conversation_plan_tree_with_links("lead", None, None)
+        .unwrap();
+    let mut expected: Vec<_> = tree
+        .page
+        .nodes
+        .iter()
+        .filter(|node| !lead_done.contains(&node.task_id))
+        .map(|node| node.task_id.clone())
+        .zip(lanes.iter().map(|lane| lane.lane_id.clone()))
+        .collect();
+    expected.sort();
+    assert_eq!(lane_ids(&tree), expected);
+    assert_eq!(expected.len(), 4);
+    for lane in &lanes {
+        f.cancel(lane.root_run_id).await;
+    }
+    f.cancel(lead).await;
+}
+
+#[tokio::test]
+async fn a_detached_lane_leaves_the_read_at_once_and_a_reattach_does_not_bring_it_back() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let lane = f.open_planned(lead, "to-detach", brief(), None).unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    let links = |f: &Fixture| {
+        f.runtime
+            .conversation_plan_summary_with_links("lead")
+            .unwrap()
+            .links
+    };
+    assert_eq!(links(&f).value.len(), 1);
+    let request = |operation_id: &str, revision: u64, action| LaneManagementRequest {
+        operation_id: operation_id.into(),
+        lane_id: lane.lane_id.clone(),
+        expected_management_revision: revision,
+        action,
+    };
+    f.runtime
+        .detach_lane(
+            LaneManagementContext::User(LaneHumanContext),
+            request(
+                "detach",
+                1,
+                storage::lane_management::LaneManagementAction::Detach,
+            ),
+        )
+        .unwrap();
+    assert_eq!(links(&f).value, vec![]);
+
+    rusqlite::Connection::open(f._dir.path().join("lanes.db"))
+        .unwrap()
+        .execute(
+            "UPDATE threads SET project_id='same-project' WHERE thread_id IN ('lead', ?1)",
+            [&lane.thread_id],
+        )
+        .unwrap();
+    f.runtime
+        .reattach_lane(
+            LaneHumanContext,
+            request(
+                "reattach",
+                2,
+                storage::lane_management::LaneManagementAction::Reattach {
+                    lead_thread_id: "lead".into(),
+                    expected_lead_root_run_id: lead.to_string(),
+                },
+            ),
+            crate::lane_management::LaneAttachGuard {
+                pinned: false,
+                archived: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(links(&f).value, vec![]);
+    f.cancel(lead).await;
     f.cancel(lane.root_run_id).await;
 }

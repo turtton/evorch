@@ -2,7 +2,7 @@
 //! restart to a new epoch, old cursors, no core running, Ctrl-C, confirmations
 //! and conflicts. The tests wait on what the core saw or the CLI printed,
 //! never on time; the 120 second window runs on the paused clock.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
 #[path = "restart_admin/fake_core.rs"]
 mod fake_core;

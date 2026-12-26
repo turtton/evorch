@@ -61,18 +61,18 @@ async fn open_with_model(
     host
 }
 fn signals() -> OperatorSignals {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     {
         OperatorSignals::new(crate::signal_test_entry::mask()).unwrap()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     {
         OperatorSignals::new().unwrap()
     }
 }
 
 async fn masked_child() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     if std::env::var_os("EVORCH_MASKED_TEST_CHILD").is_none() {
         // The existing entry constructor installs the signal mask before
         // libtest/Tokio create threads, just as the production core does.

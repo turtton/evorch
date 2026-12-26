@@ -340,9 +340,9 @@ impl ToolExecutor {
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;
         match decision {
-            EscalationDecision::Approve => Ok(FileScope::Bounded(AuthorizedFileTargets::new(
-                bound, regions,
-            ))),
+            EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => Ok(
+                FileScope::Bounded(AuthorizedFileTargets::new(bound, regions)),
+            ),
             EscalationDecision::Shutdown(shutdown) => Err(shutdown.into()),
             decision @ (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }) => {
                 let (reason, guidance) = decision.denial().expect("denial");

@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use config::{EvalBudgetConfig, RoleBindingConfig};
 use event_bus::{Event, EventKind, LifecycleEvent, MessageEvent, ToolEvent};
@@ -36,9 +36,41 @@ struct RecordingHost {
     watch_refusal: Mutex<Option<String>>,
     reloads: AtomicUsize,
     reload_failure: Mutex<Option<String>>,
+    /// The lock a host's settings saves are made under, as the production host shares it.
+    writer: Arc<tokio::sync::Mutex<()>>,
+    /// Whether `writer` was held while the models were reloaded.
+    held_in_reload: std::sync::atomic::AtomicBool,
+    /// Why a run is not one this host owns.
+    run_refusal: Mutex<Option<String>>,
+    /// How often the start check asked for credentials.
+    model_accesses: AtomicUsize,
+    /// The environment holds no API key.
+    keyless: AtomicBool,
 }
 
 impl EvaluatorHost for RecordingHost {
+    fn authorize_run(&self, _run_id: &str) -> Result<(), String> {
+        self.run_refusal.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
+
+    fn model_access(&self) -> Option<ModelAccess> {
+        self.model_accesses.fetch_add(1, Ordering::SeqCst);
+        let keys = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+        let keys = keys
+            .into_iter()
+            .filter(|_| !self.keyless.load(Ordering::SeqCst))
+            .map(|key| (key, "fixture-secret"));
+        Some(ModelAccess {
+            credentials: Arc::new(
+                sandbox::credential::FileCredentialStore::open(
+                    self.eval_dir.with_file_name("credentials"),
+                )
+                .unwrap(),
+            ),
+            env: Arc::new(routing::MapEnv::from_iter(keys)),
+        })
+    }
+
     fn deliver_notice(&self, run_id: &str, notice: &str) -> Result<String, String> {
         let _ = self.notices.send((run_id.to_owned(), notice.to_owned()));
         Ok(format!("{run_id}-root"))
@@ -72,11 +104,17 @@ impl EvaluatorHost for RecordingHost {
 
     fn reload_config(&self) -> Result<(), String> {
         self.reloads.fetch_add(1, Ordering::SeqCst);
+        self.held_in_reload
+            .store(self.writer.try_lock().is_err(), Ordering::SeqCst);
         self.reload_failure
             .lock()
             .unwrap()
             .clone()
             .map_or(Ok(()), Err)
+    }
+
+    fn config_writer(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        Some(self.writer.clone())
     }
 }
 
@@ -107,6 +145,11 @@ impl Fixture {
             watch_refusal: Mutex::new(None),
             reloads: AtomicUsize::new(0),
             reload_failure: Mutex::new(None),
+            writer: Arc::default(),
+            held_in_reload: std::sync::atomic::AtomicBool::new(false),
+            run_refusal: Mutex::new(None),
+            model_accesses: AtomicUsize::new(0),
+            keyless: AtomicBool::new(false),
         });
         let (tools, monitor, service) = tools_with_service(EvaluatorContext {
             database: recorded.config.db_path.clone(),

@@ -99,6 +99,7 @@ fn routing_profile_errors_translate() {
         credential: CredentialRef::Env { var: "KEY".into() },
         models: vec![],
         default_model: "m".into(),
+        reasoning_replay: Default::default(),
         edit_tool: config::EditToolSelection::default(),
         new_run_backend: None,
         backend_explicit: false,

@@ -43,7 +43,7 @@ struct ReportArgs {
     artifact_revision: Option<ArtifactRevision>,
     summary: String,
     #[serde(default)]
-    artifact_refs: Vec<String>,
+    artifact_refs: Vec<event_bus::LaneArtifactRef>,
     #[serde(default)]
     needs_human: bool,
     #[serde(default)]
@@ -695,6 +695,15 @@ fn object(
 fn strings() -> Value {
     json!({"type":"array","items":{"type":"string"}})
 }
+/// The typed references of `lane_report`: four kinds, each a closed object. Counts, lengths and the
+/// syntax of each value are checked by `LaneReportInput::validate`.
+fn artifact_refs_schema() -> Value {
+    json!({"type":"array","items":{"oneOf":[
+        {"type":"object","properties":{"kind":{"const":"artifact"},"id":{"type":"string"}},"required":["kind","id"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"pull_request"},"repo":{"type":"string"},"number":{"type":"integer","minimum":1}},"required":["kind","repo","number"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"path"},"path":{"type":"string"}},"required":["kind","path"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"url"},"url":{"type":"string"}},"required":["kind","url"],"additionalProperties":false}]}})
+}
 /// The brief a lane receives, shared by lane_open and lane_revise_brief.
 pub(super) fn brief_schema() -> Value {
     json!({"type":"object","properties":{
@@ -723,8 +732,8 @@ pub(super) fn list_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn report_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Append this lane root's bounded structured report (summary <=1 KiB, whole report <=4 KiB, at most 8 artifact refs). ready is an unverified claim, not completion/close. Important reports enter the durable delivery outbox; delivery requires a bound host. artifact_revision, when given, is an immutable commit SHA or SHA-256. For a ready report, pinning one (full commit SHA, PR URL or artifact file in artifact_refs) is recommended, never required: the lead closes on its own judgement and keeps what you reported; if you cannot pin an artifact, say what and why in the summary. Failed episodes are assigned by runtime, not caller. Detached lanes do not report to a lead.",
-        json!({"status":{"enum":["working","waiting","blocked","ready","failed"]},"summary":{"type":"string"},"artifact_refs":strings(),"artifact_revision":{"type":"object","properties":{"kind":{"enum":["commit_sha","sha256"]},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false},"needs_human":{"type":"boolean"},"question_refs":strings(),"reason_code":{"type":"string"}}),
+        "Append this lane root's bounded structured report (summary <=1 KiB, whole report <=4 KiB, at most 8 artifact refs, each an object of kind artifact {id}, pull_request {repo, number}, path {path} or url {url}; a ref is a claim, not permission, and is never opened or fetched). ready is an unverified claim, not completion/close. Important reports enter the durable delivery outbox; delivery requires a bound host. artifact_revision, when given, is an immutable commit SHA or SHA-256. For a ready report, pinning one (full commit SHA, a pull_request ref, or the SHA-256 of the single path ref in artifact_refs) is recommended, never required: the lead closes on its own judgement and keeps what you reported; if you cannot pin an artifact, say what and why in the summary. Failed episodes are assigned by runtime, not caller. Detached lanes do not report to a lead.",
+        json!({"status":{"enum":["working","waiting","blocked","ready","failed"]},"summary":{"type":"string"},"artifact_refs":artifact_refs_schema(),"artifact_revision":{"type":"object","properties":{"kind":{"enum":["commit_sha","sha256"]},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false},"needs_human":{"type":"boolean"},"question_refs":strings(),"reason_code":{"type":"string"}}),
         &["status", "summary"],
     )
 }
@@ -833,7 +842,9 @@ mod observation_tests {
         r.summary = "new summary".into();
         r.report_seq += 1;
         r.created_at_ns += 1;
-        r.artifact_refs = vec!["renamed:artifact".into()];
+        r.artifact_refs = vec![event_bus::LaneReportArtifactRef::Text(
+            "renamed:artifact".into(),
+        )];
         r.reason_code = Some("new prose".into());
         r.question_refs = vec!["a".into(), "b".into(), "a".into()];
         r.artifact_revision = Some(ArtifactRevision::Sha256("A".repeat(64)));

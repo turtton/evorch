@@ -735,6 +735,11 @@ impl Mock {
         self.state.lock().unwrap().messages_failure = Some(failure);
     }
 
+    /// Answers Messages requests normally again after [`Mock::fail_messages`].
+    pub fn stop_failing_messages(&self) {
+        self.state.lock().unwrap().messages_failure = None;
+    }
+
     /// Answers every request that offers the CLI's `StructuredOutput` tool with a call of it
     /// carrying `answer`.
     pub fn structured_answer(&self, answer: Value) {

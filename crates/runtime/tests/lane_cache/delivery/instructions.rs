@@ -489,6 +489,7 @@ fn report_revisions(n: &NudgeFixture) -> Vec<u64> {
         .handle()
         .lane_reports(&n.observation.lane_id, 0, 20)
         .unwrap()
+        .reports
         .iter()
         .map(|report| report.brief_revision)
         .collect()

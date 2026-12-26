@@ -20,5 +20,6 @@ mod openai_contract;
 mod openai_output_limits;
 mod openai_sse_failures;
 mod openai_timeouts;
+mod reasoning_replay_marks;
 mod verify_connectivity;
 mod video_read;

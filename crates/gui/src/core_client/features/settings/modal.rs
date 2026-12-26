@@ -64,27 +64,27 @@ impl ModalJob {
     pub(super) fn notice(&self) -> String {
         match self {
             Self::Routes(routes) => match routes.as_slice() {
-                [route] => format!("Route '{}' saved. Reload models to apply it.", route.name),
+                [route] => format!("Route '{}' saved. Applied to the running core.", route.name),
                 routes => format!(
-                    "{} routes saved. Reload models to apply them.",
+                    "{} routes saved. Applied to the running core.",
                     routes.len()
                 ),
             },
             Self::RouteDeleted(name) => {
-                format!("Route '{name}' deleted. Reload models to apply it.")
+                format!("Route '{name}' deleted. Applied to the running core.")
             }
             Self::Role(address) => {
                 let label = ROLES
                     .iter()
                     .find(|role| role.address == *address)
                     .map_or(*address, |role| role.label);
-                format!("{label} saved. Reload models to apply it.")
+                format!("{label} saved. Applied to the running core.")
             }
             Self::Created(name) => {
-                format!("Role profile '{name}' created. Reload models to apply it.")
+                format!("Role profile '{name}' created. Applied to the running core.")
             }
             Self::Deleted(name) => {
-                format!("Role profile '{name}' deleted. Reload models to apply it.")
+                format!("Role profile '{name}' deleted. Applied to the running core.")
             }
         }
     }
@@ -259,6 +259,9 @@ pub(super) struct Modal {
 struct Awaiting {
     job: ModalJob,
     wrote: Option<SettingsRevision>,
+    /// The text that says the save was written but not applied; the confirmation shows it
+    /// instead of the notice of a save that applied.
+    unapplied: Option<String>,
 }
 
 fn query_profile(name: &str) -> Option<String> {
@@ -415,7 +418,7 @@ impl Modal {
                 } else {
                     self.adopt(Some(&awaiting.job), bindings.clone());
                 }
-                return Some(awaiting.job.notice());
+                return Some(awaiting.unapplied.unwrap_or_else(|| awaiting.job.notice()));
             }
             self.unconfirm(awaiting.job, bindings);
             return Some(String::new());
@@ -698,7 +701,12 @@ impl Modal {
 
     /// A save reached Ready: the screens hold still until the first read asked after it.
     /// `wrote`: the revision of the file the save wrote, when the core said which.
-    pub(super) fn saved(&mut self, job: &ModalJob, wrote: Option<SettingsRevision>) {
+    pub(super) fn saved(
+        &mut self,
+        job: &ModalJob,
+        wrote: Option<SettingsRevision>,
+        unapplied: Option<String>,
+    ) {
         match job {
             ModalJob::Created(name) => self.reseed_to = Some(query_profile(name)),
             ModalJob::Deleted(_) => self.reseed_to = Some(None),
@@ -707,6 +715,7 @@ impl Modal {
         self.awaiting = Some(Awaiting {
             job: job.clone(),
             wrote,
+            unapplied,
         });
         self.want_current();
     }

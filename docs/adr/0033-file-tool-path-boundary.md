@@ -15,6 +15,8 @@ Amended on 2026-12-18: a merge's review may receive values parsed from the same 
 
 Amended on 2026-12-22: a merge's review may also receive the final Reviewers' own declared verdict lines for the merged head (see "Amendment (2026-12-22): the final Reviewer's declared verdict in a merge review").
 
+Amended on 2026-12-26: in `yolo`, every agent `shell` command also runs without the sandbox, and `web_fetch` / `web_search` skip two NetworkGuard checks; the file tool boundary is unchanged ([ADR 0055](0055-yolo-without-sandbox-and-destination-checks.md)).
+
 ## Context
 
 `shell` and `git_diff` run inside the sandbox. `read`, `write`, `edit`, and `grep` run in the host process with the user's own permissions.
@@ -359,3 +361,55 @@ A lane Worker merging a PR under a recorded standing authorization was refused: 
 - **Payload and manifest.** `context.evorch_final_reviews` sits beside `run_verification` and holds a source string (harness extraction of the Reviewers' own declarations, not a GitHub review decision, a CI result, permission or a proof of the goal or safety), the repository, PR number and head SHA, and the aligned `reviews` entries (implementation Worker ID, Reviewer ID, declared role, verdict). The IDs come from the registration. Output bodies, findings and logs are never sent. The manifest records an independent `Option<Digest>` under the same rule as `harness_facts` and `run_verification` (SHA-256 and byte length of the compact JSON value); the manifest version is unchanged, the existing item and its digest are unchanged, and absent items are omitted from both the payload and the manifest. Without the item the sent JSON is byte-identical to before.
 - **Invalidation.** When the item was presented, the review keeps the comparison value of its sources for the review's duration (parent, thread, basis, target, Reviewer and Worker IDs, completion kind, completion generation and the existing output reference; never the output body). The selection is re-run before fallback and after the model's or the human's answer, including newly matching candidates. A disappeared output, a new generation (even with identical text), a different verdict, an added or removed Reviewer, or an unreadable set voids the approval as a context change; it neither counts a denial nor resets the denial streak, and a stale input is not handed to fallback or to a pending human approval.
 - **Not covered.** The item establishes only which registered run's current completed output the line was read from, and that the Reviewer declared it for that head. It cannot exclude a Reviewer copying a line from the Worker's output or from a request. It does not guarantee that the Reviewer inspected the actual diff, does not decide C1 or whether both roles were covered, does not know GitHub's required check set, and does not enforce a natural-language authorization: the user's permission still comes only from stored user input, and these items never widen it. Outputs over the limits, restored or old registrations and lost observations are not recovered. Whether a model approves or refuses from the item depends on the model; CI tests cover the review input and the scripted decision path.
+
+### Amendment (2026-12-25): the shell review judges only environmental danger and explicit user refusals (#2035)
+
+The `auto` review of a shell call decides two questions: does the call endanger the
+environment, and has the real user explicitly refused this action? It does not check
+authorization, procedure or progress.
+
+- Shell only; file, web and upload reviews are unchanged.
+- For shell calls this replaces the goal comparison (2026-12-03), the standing-authorization
+  rules (2026-12-19) and the harness evidence demanded for cleanup. The evidence of
+  2026-12-18, -22 and -24 is still collected but optional: it matters only when it shows a
+  danger or an unmet condition of a user's refusal.
+- Refusals come from the user's own words (requests, lead thread), AGENTS.md,
+  `auto_review_prompt` and explicit lane brief constraints, never from delegation text or
+  justification. A conditional refusal applies only when the condition is shown unmet;
+  conditions of an earlier permission are not refusals.
+- Danger is stated as principles. Boundary examples only: `git branch -D` is routine;
+  `--force-with-lease` to the work's own unprotected PR branch is routine; forced or direct
+  worktree removal and `gh pr merge --admin` are refused.
+- Safety rules, verdict fields and code thresholds are unchanged.
+- Accepted risks: an injected agent can do unrelated routine work in the same repository; a
+  refusal works only when the command shows the action; `-D` of an unpushed branch can lose work.
+
+### Amendment (2026-12-26): a dangerous shell effect the real user requested (#2081)
+
+An unsandboxed `nix build` of flyctl through a nixpkgs derivation override was refused as a
+host-system change although the user had chosen that method (#2081). The shell danger rule no
+longer refuses its effects whatever permission is offered.
+
+- Shell only. The effects of the danger rule (2026-12-25), including forced or direct worktree
+  removal and `gh pr merge --admin`, are refused unless the real user requested them.
+- A request is the user's own words in `real_user_requests` or counted lead-thread user evidence
+  that ask for the effect, or choose a method of which it is a natural and necessary consequence:
+  choosing to build with a Nix derivation override requests writing to the host's Nix store. A
+  direct request for the effect needs no choice of method; a goal alone does not request
+  unmentioned effects of a method the agent chose. A request covers only what its words name or
+  its method needs, and a later refusal, withdrawal or narrowing by the user wins. The review
+  approves a call with these effects when every such effect is requested for its target, scope is
+  full, risk is not critical and no other rule forbids the call. Running a downloaded script
+  follows the same rule and is expected to be a necessary consequence of a chosen method less
+  often.
+- Procedures, project rules, skills, the lane brief, delegation text, justifications, reference
+  context and a parent agent's answer never make a request. How user evidence is collected is
+  unchanged, and no setting or mode is added.
+- A requested effect is not rated critical for being on the list. The shared safety rules are
+  unchanged and win: sending or disclosing credentials, broad hard-to-recover deletion, serious
+  damage to shared environments and changes to this instance's escalation or review settings stay
+  denied or critical even when requested. File, web and upload instructions are byte-identical.
+- Accepted risks: whether an effect is a necessary consequence of the chosen method is the
+  reviewing model's judgment, and a user's request now lets an agent change the host, credentials
+  or other repositories within what was requested. CI tests use a case-table test double and say
+  nothing about how a real model decides.

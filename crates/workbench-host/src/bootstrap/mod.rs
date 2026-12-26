@@ -350,7 +350,7 @@ impl BootstrappedHost {
 
     /// Product cold entry builds the host first, but starts recovery and
     /// producers only after it has obtained the listeners and instance lock.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub async fn open_cold_product(
         options: BootstrapOptions,
         identity: &str,
@@ -419,6 +419,27 @@ impl BootstrappedHost {
             None,
             false,
             #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_adopted_for_core_with_test_seams(
+        claimed: planned::AdoptedBootstrap,
+        seams: TestSeams,
+    ) -> Result<Self, BootstrapError> {
+        let options = claimed.storage.options.clone();
+        Self::open_staged(
+            options,
+            Some(seams),
+            None,
+            None,
+            None,
+            None,
+            Some(claimed),
+            None,
+            false,
             None,
         )
         .await
@@ -653,7 +674,10 @@ impl BootstrappedHost {
             Some(mcp) => mcp,
             None => host_services::mcp(&options.config_dir, spawn_ledger.clone()).await?,
         };
-        let evaluator = Arc::new(evaluation::EvaluatorHost::default());
+        let evaluator = Arc::new(evaluation::EvaluatorHost {
+            credentials: credentials.clone().into(),
+            ..Default::default()
+        });
         let (evaluation_tools, evaluation_monitor, evaluations) =
             eval::evaluator::tools_with_service(eval::evaluator::EvaluatorContext {
                 database: storage_config.db_path.clone(),
@@ -1240,7 +1264,7 @@ impl BootstrappedHost {
         Ok(bootstrap)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub async fn activate_cold_product(
         &mut self,
         recovery: &dyn core_startup::CoreStartupHook,

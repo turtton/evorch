@@ -13,6 +13,8 @@ mod continue_refusal_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod data;
 #[cfg(test)]
+mod desktop_bubble_tests;
+#[cfg(test)]
 mod detail_dispatch_tests;
 mod history;
 // The Browser pane's HTML read is of the desktop (ADR 0045 K5).
@@ -322,6 +324,9 @@ impl Pending {
                 } else {
                     state.web_outbox.refused(thread, &error.message);
                 }
+                if let Some(submission) = submission {
+                    state.web_outbox.desktop_refused(submission, &error.message);
+                }
             }
             Self::Branch { thread } => state.branching.failed(thread, error.message),
             Self::Upload { thread, id, .. } => {
@@ -344,6 +349,12 @@ impl Pending {
 pub(crate) const CONNECTING: &str = "Connecting to the core…";
 pub(crate) const NOT_SENT: &str =
     "Not sent: the core is disconnected. Your input is kept while reconnection continues.";
+/// Why a desktop bubble says its message was not sent, when the window itself held it back.
+pub(crate) const HELD_REREAD: &str = "the session was read again before it went out";
+pub(crate) const HELD_DISCONNECTED: &str = "the core is disconnected";
+pub(crate) const HELD_FILES_CHANGED: &str = "its files changed before it went out";
+pub(crate) const HELD_MESSAGE_CHANGED: &str = "the message changed before it went out";
+pub(crate) const HELD_FILES_NOT_READY: &str = "its files are not ready";
 
 const SNAPSHOT_BUFFER_EVENTS: usize = 256;
 const SNAPSHOT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
@@ -1877,6 +1888,13 @@ async fn send_command(
                     s.sending.remove(thread);
                     s.web_outbox.unconfirmed(thread, &request_id);
                 }
+                if let Pending::Command {
+                    submission: Some(submission),
+                    ..
+                } = &pending
+                {
+                    s.web_outbox.desktop_unconfirmed(submission, &request_id);
+                }
                 if let Pending::Upload { thread, id, .. } = &pending
                     && let Some(draft) = s
                         .attachment_drafts
@@ -1975,10 +1993,14 @@ async fn accepted(
                 elsewhere,
                 continues,
                 issued,
+                submission,
                 ..
             } => {
                 if let Some(thread) = continues {
                     s.settle_continue(&thread, issued, None);
+                }
+                if let Some(submission) = submission {
+                    s.web_outbox.desktop_settled(&submission);
                 }
                 (draft, takes_files, elsewhere)
             }
@@ -2501,11 +2523,19 @@ pub(super) fn refuse_in(s: &mut Shared, action: Action) {
                 observation.is_some(),
             ),
             Action::Command {
+                command,
                 draft: Some((thread, _)),
-                ..
             } => {
                 s.sending.remove(&thread);
                 s.web_unsent(&thread, not_sent);
+                if let Some(submission) = s.desktop_bubble(&command) {
+                    let why = if s.syncing() {
+                        HELD_REREAD
+                    } else {
+                        HELD_DISCONNECTED
+                    };
+                    s.web_outbox.desktop_refused(&submission, why);
+                }
             }
             Action::Command { command, .. } => {
                 if let Some(thread) = super::branches::target_of_command(&command) {

@@ -86,7 +86,8 @@ async fn empty_deltas_are_noops_and_reasoning_alone_has_no_ttft() {
     assert_eq!(
         response.message.content,
         [ContentBlock::Reasoning {
-            text: "thinking".into()
+            text: "thinking".into(),
+            replay: None,
         }]
     );
 }

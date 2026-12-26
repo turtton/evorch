@@ -118,7 +118,10 @@ enum Retirement {
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "linux"), ignore = "a clean stop needs Linux")]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "a clean stop needs Linux or aarch64-darwin"
+)]
 async fn a_clean_retirement_leaves_the_unstarted_launch_to_the_clean_stop() {
     for retirement in [
         Retirement::WhileAdmitting,

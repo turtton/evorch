@@ -1,4 +1,5 @@
 //! Exact replay and observational snapshots must agree on opaque native fields.
+#![cfg(unix)] // providers, whose canonical message these use, does not build on Windows yet (#1954).
 use serde_json::{Value, json};
 use storage::{
     Database, RunContextRecord, Storage, StorageConfig, resume_intent::ResumeIntentRecord,

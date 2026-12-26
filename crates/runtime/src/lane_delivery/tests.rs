@@ -29,6 +29,7 @@ mod sdk_finished;
 mod setup_required;
 mod stalled;
 mod stop_before_ack;
+mod typed_refs;
 mod unreadable_report;
 
 fn observe_gate(f: &Fixture, run: RunId) -> impl FnOnce(&Fixture, &str) {
@@ -135,7 +136,8 @@ async fn delayed_report_hook_cannot_reset_newer_progress_or_wake_count() {
         .storage
         .handle()
         .lane_reports(&lane.lane_id, 0, 1)
-        .unwrap()[0]
+        .unwrap()
+        .reports[0]
         .clone();
     f.report(&lane, Some(2), LaneStatus::Ready);
     let current = f
@@ -514,7 +516,9 @@ impl Fixture {
                 event_bus::LaneReportInput {
                     status,
                     summary: "artifact details".repeat(60),
-                    artifact_refs: vec!["artifact:result".into()],
+                    artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                        path: "artifact:result".into(),
+                    }],
                     artifact_revision: rev
                         .map(|r| event_bus::lane::ArtifactRevision::CommitSha(format!("{r:040x}"))),
                     failure_episode: None,
