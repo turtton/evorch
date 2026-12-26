@@ -603,6 +603,80 @@ pub fn paint_spinner(ui: &Ui, rect: egui::Rect, color: Option<Color32>) {
     ));
 }
 
+/// The diameter of the spinner that stands in for a button's label, where the button has room.
+const BUTTON_SPINNER_MAX: f32 = 16.0;
+/// Its arc never gets shorter than this, so it never looks like a dot.
+const BUTTON_SPINNER_MIN_SWEEP: f64 = 90.0;
+
+/// The label of a button that waits: it takes the same room and shows nothing.
+pub fn hidden_text(label: &str) -> egui::RichText {
+    egui::RichText::new(label).color(Color32::TRANSPARENT)
+}
+
+/// Draws `button`, built as the idle one with its label [`hidden_text`], off and with a spinner
+/// named `progress` inside it: the button keeps its size.
+#[track_caller]
+pub fn pending_button(ui: &mut Ui, button: Button<'_>, progress: &str) -> Response {
+    let response = ui.add_enabled(false, button);
+    button_spinner(ui, &response, progress);
+    response.on_disabled_hover_text(progress)
+}
+
+/// A spinner inside `over`, which keeps its place and size.
+#[track_caller]
+pub fn button_spinner(ui: &Ui, over: &Response, progress: &str) {
+    let room = over.rect.height().min(over.rect.width());
+    let rect = egui::Rect::from_center_size(
+        over.rect.center(),
+        egui::Vec2::splat((room - 4.0).min(BUTTON_SPINNER_MAX)),
+    );
+    ui.interact(rect, over.id.with("spinner"), Sense::hover())
+        .widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, progress));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(SPINNER_FRAME);
+    let time = ui.input(|input| input.time);
+    let start = time * std::f64::consts::TAU;
+    let sweep = (BUTTON_SPINNER_MIN_SWEEP + 150.0 * time.sin().abs()).to_radians();
+    let radius = rect.width() / 2.0 - 1.0;
+    let arc = (0..=16)
+        .map(|step| {
+            let (sin, cos) = (start + sweep * f64::from(step) / 16.0).sin_cos();
+            rect.center() + radius * egui::vec2(cos as f32, sin as f32)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(
+        arc,
+        Stroke::new(2.0, ui.visuals().strong_text_color()),
+    ));
+}
+
+/// A line that says why a press did nothing, or that its outcome is not known.
+pub fn status_line(ui: &mut Ui, text: &str) -> Response {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(palette().WARNING_FG)).wrap())
+}
+
+/// [`status_line`]s under a button inside a scroll area, which may be at its lower edge: when
+/// what they say changes, they are brought into view, once. `id` names the place.
+pub fn status_lines_in_view(ui: &mut Ui, id: egui::Id, lines: &[&str]) {
+    let mut last = None;
+    for text in lines {
+        last = Some(status_line(ui, text));
+    }
+    let said = lines.join("\n");
+    let before = ui.data_mut(|data| {
+        let before = data.get_temp::<String>(id);
+        data.insert_temp(id, said.clone());
+        before
+    });
+    if before.unwrap_or_default() != said
+        && let Some(line) = last
+    {
+        line.scroll_to_me(None);
+    }
+}
+
 /// egui paints a selected button's label and selected text in `selection.stroke`; where
 /// that equals the selection fill, the label vanishes, so it takes the accent's foreground.
 /// Graphite avoids that case by setting its selection stroke to the accent foreground.

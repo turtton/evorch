@@ -134,6 +134,7 @@ mod tests {
             content: MessageContent::Inline {
                 text: "durable".into(),
             },
+            submission_id: None,
             context_len: None,
             tool: None,
             presentation: None,

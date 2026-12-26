@@ -1527,6 +1527,7 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
                     "runtime_failed",
                     true,
                     None,
+                    None,
                 )
                 .unwrap();
             assert_eq!(

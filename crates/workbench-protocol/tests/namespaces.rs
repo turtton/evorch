@@ -573,9 +573,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 72 added `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LaneDetail::attention_unreadable` and
 // `LaneSummary::latest_report_seq` and `latest_report_preview`, which a version 71 or earlier peer cannot decode, so a
 // version 72 client refuses an earlier core at the handshake.
+// Version 73 adds `CommittedMessage::submission_id`, so a version 73 client refuses a version 72 core at the
+// handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(72));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(73));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -649,6 +651,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(69),
         ProtocolVersion(70),
         ProtocolVersion(71),
+        ProtocolVersion(72),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

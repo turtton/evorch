@@ -7,7 +7,10 @@ use crate::core_client::{
     cache::Cache,
     features::{FeatureAction, FeatureFrame, FeatureRequest, FeatureView, Selection},
 };
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::{Value, json};
 use workbench_protocol::ids::ProjectId;
 
@@ -1334,27 +1337,9 @@ fn stop_names_the_shown_thread_and_the_one_run_clicked() {
         sent[0].tag,
         FeatureReply::Command(Err(failure(error))),
     );
-    assert!(
-        screen
-            .query_by_label_contains("Any Stop already applied remains in effect")
-            .is_none(),
-        "the failure is not a line of text in the list"
-    );
-    screen.get_by_label("Stop failed").hover();
-    screen.run_steps(8);
+    screen.run_steps(2);
+    screen.get_by_label_contains("Not stopped: ");
     screen.get_by_label_contains("Any Stop already applied remains in effect");
-    let failures = &screen
-        .state_mut()
-        .feature
-        .as_execution_mut()
-        .unwrap()
-        .stop_failures;
-    assert!(
-        failures
-            .get(&RunId::new("run-a").unwrap())
-            .is_some_and(|why| why.contains("Any Stop already applied remains in effect")),
-        "the icon's hover text tells what the core said"
-    );
     assert!(
         asked(&mut screen)
             .iter()
@@ -1630,27 +1615,32 @@ fn a_changed_thread_starts_over_and_a_reset_asks_again_without_losing_tags() {
 }
 
 #[test]
-fn an_unknown_command_outcome_is_shown_and_never_resent() {
+fn an_unknown_command_outcome_is_kept_waiting_and_never_resent() {
     let mut feature = ExecutionFeature::default();
     let run = RunId::new("run-a").unwrap();
+    feature.stops.press(run.clone(), ());
+    let seq = feature.stops.send(&run).unwrap();
     let tag = feature.tag(Pending::Command {
         label: "Stop run",
-        run: Some(run.clone()),
+        stop: Some((run.clone(), seq)),
     });
     feature.reply(
         tag,
         FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
     );
-    assert_eq!(
-        feature.stop_failures.get(&run).map(String::as_str),
-        Some("Stop run: outcome unknown (not resent) — connection lost")
-    );
+    assert!(matches!(
+        feature.stops.get(&run).map(|op| op.stage),
+        Some(Stage::Unknown(_))
+    ));
     assert!(
         feature.pending.contains_key(&tag),
         "the resolved reply is awaited"
     );
     feature.reply(tag, ok_command());
-    assert!(feature.stop_failures.is_empty());
+    assert!(matches!(
+        feature.stops.get(&run).map(|op| op.stage),
+        Some(Stage::Accepted(_))
+    ));
     assert!(!feature.pending.contains_key(&tag));
 }
 
@@ -2894,4 +2884,137 @@ fn the_runs_of_every_known_role_are_listed_under_their_role_name() {
         screen.get_by_label(&format!("{name} · Running"));
     }
     assert!(screen.query_by_label_contains("other").is_none());
+}
+
+fn pointer_click(screen: &mut Harness<'_, Screen>, label: &str) {
+    let pos = screen.get_by_label(label).rect().center();
+    screen.event(egui::Event::PointerMoved(pos));
+    screen.run_steps(1);
+    for pressed in [true, false] {
+        screen.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(1);
+    }
+}
+
+fn run_a(lifecycle: &str) -> FeatureReply {
+    runs_reply(vec![run("run-a", None, lifecycle, "live", 0)], false)
+}
+
+/// One active run whose Stop was pressed and confirmed, at the frame that took the confirming
+/// click: the tag of the command and the idle button's place.
+fn stopping() -> (Harness<'static, Screen>, u64, egui::Rect) {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(&mut screen, runs_tag(&first), run_a("active"));
+    asked(&mut screen);
+    let idle = screen.get_by_label("Stop").rect();
+    pointer_click(&mut screen, "Stop");
+    screen.run_steps(1);
+    assert_eq!(screen.get_by_label("Confirm?").rect(), idle);
+    assert!(screen.query_by_label("Stopping…").is_none());
+    pointer_click(&mut screen, "Confirm?");
+
+    let spinner = screen.get_by_label("Stopping…").rect();
+    assert!(idle.contains_rect(spinner), "{spinner:?} in {idle:?}");
+    assert_eq!(screen.get_by_label("Stop").rect(), idle);
+    assert!(screen.get_by_label("Stop").accesskit_node().is_disabled());
+    let commands: Vec<_> = asked(&mut screen)
+        .into_iter()
+        .filter(|action| matches!(action.request, FeatureRequest::Command(_)))
+        .collect();
+    let [command] = &commands[..] else {
+        panic!("one Stop for one confirmed press: {commands:?}");
+    };
+    (screen, command.tag, idle)
+}
+
+fn no_command(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
+    let asked = asked(screen);
+    assert!(
+        asked
+            .iter()
+            .all(|action| matches!(action.request, FeatureRequest::Query(_))),
+        "nothing is sent again: {asked:?}"
+    );
+    asked
+}
+
+#[test]
+fn a_refused_run_stop_says_why_and_can_be_pressed_again() {
+    let (mut screen, tag, idle) = stopping();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Command(Err(FeatureError::new("the run is busy"))),
+    );
+    screen.get_by_label("Not stopped: the run is busy");
+    assert!(screen.query_by_label("Stopping…").is_none());
+    assert_eq!(screen.get_by_label("Stop").rect(), idle);
+    assert!(!screen.get_by_label("Stop").accesskit_node().is_disabled());
+    no_command(&mut screen);
+}
+
+#[test]
+fn a_lost_run_stop_waits_until_the_runs_are_read_again() {
+    let (mut screen, tag, idle) = stopping();
+    screen.state_mut().feature.reply(
+        tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+    let reads = no_command(&mut screen);
+    screen.get_by_label("Stop unconfirmed… Reading the latest state.");
+    screen.get_by_label("Stopping…");
+    assert_eq!(screen.get_by_label("Stop").rect(), idle);
+
+    answer(&mut screen, runs_tag(&reads), run_a("active"));
+
+    screen.get_by_label("Stop not confirmed: the run is still running");
+    assert!(screen.query_by_label("Stopping…").is_none());
+    assert_eq!(screen.get_by_label("Stop").rect(), idle);
+    assert!(!screen.get_by_label("Stop").accesskit_node().is_disabled());
+    no_command(&mut screen);
+}
+
+// Given: a read of the runs already out when the reply of a Stop is lost
+// When: that older read is answered, then the one made after the loss
+// Then: only the newer one says that nothing was stopped
+#[test]
+fn a_read_begun_before_the_reply_was_lost_does_not_settle_the_stop() {
+    let (mut screen, tag, _) = stopping();
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let older = no_command(&mut screen);
+    screen.state_mut().feature.reply(
+        tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+
+    answer(&mut screen, runs_tag(&older), run_a("active"));
+
+    screen.get_by_label("Stop unconfirmed… Reading the latest state.");
+    let newer = no_command(&mut screen);
+    answer(&mut screen, runs_tag(&newer), run_a("active"));
+    screen.get_by_label("Stop not confirmed: the run is still running");
+}
+
+#[test]
+fn an_accepted_run_stop_waits_until_the_run_is_over() {
+    let (mut screen, tag, _) = stopping();
+    screen.state_mut().feature.reply(tag, ok_command());
+    let reads = no_command(&mut screen);
+    screen.get_by_label("Stopping…");
+
+    answer(&mut screen, runs_tag(&reads), run_a("terminal"));
+
+    assert!(screen.query_by_label("Stopping…").is_none());
+    assert!(screen.query_by_label("Stop").is_none());
 }

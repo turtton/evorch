@@ -1,0 +1,51 @@
+# Signal mask changes allowed by scripts/check-signal-mask.sh (ADR 0054, gap 2).
+# One entry per line: path<TAB>exact trimmed source line. The reason precedes each group.
+# Every entry must leave SIGINT and SIGTERM blocked in the core process: it restores a mask that
+# blocks them, touches another signal only, or runs in a child or another program.
+
+# The management CLI process (not the core) clears the mask of the program it execs.
+crates/evorch/src/cli/offline.rs	libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+
+# The probe supervisor on macOS: same as the Linux supervisor.
+crates/core-launcher/src/handoff/supervisor/darwin.rs	let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &all, std::ptr::null_mut()) };
+crates/core-launcher/src/handoff/supervisor/darwin.rs	libc::pthread_sigmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut());
+crates/core-launcher/src/handoff/supervisor/darwin.rs	unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut()) };
+crates/core-launcher/src/handoff/supervisor/darwin.rs	libc::sigprocmask(libc::SIG_SETMASK, original_mask, std::ptr::null_mut());
+
+# The probe supervisor: blocks every signal around the fork, restores the original (core) mask in the parent, and resets the mask only in the forked candidate before its exec.
+crates/core-launcher/src/handoff/supervisor/linux.rs	let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &all, std::ptr::null_mut()) };
+crates/core-launcher/src/handoff/supervisor/linux.rs	libc::pthread_sigmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut());
+crates/core-launcher/src/handoff/supervisor/linux.rs	unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut()) };
+crates/core-launcher/src/handoff/supervisor/linux.rs	libc::sigprocmask(libc::SIG_SETMASK, original_mask, std::ptr::null_mut());
+
+# The extern declaration; every call in this file blocks or reads.
+crates/evorch-core/src/lifecycle/shutdown_watchdog/sys/linux.rs	fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
+
+# The pre_exec hook of an ordinary owned child: unblocks the shutdown signals in the child only, so tools stay stoppable.
+crates/sandbox/src/process.rs	if libc::sigprocmask(libc::SIG_UNBLOCK, &shutdown, std::ptr::null_mut()) != 0 {
+
+# The separate process-guard helper clears the mask of its own child before exec.
+crates/process-guard/src/guard.rs	if libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) < 0 {
+
+# The Linux exec handoff restores the mask it saved before a failed exec.
+crates/core-instance/src/handoff.rs	let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) };
+
+# The macOS exec sets the successor's mask (POSIX_SPAWN_SETSIGMASK) to the inbox mask.
+crates/core-instance/src/platform/darwin/exec.rs	| libc::POSIX_SPAWN_SETSIGMASK
+crates/core-instance/src/platform/darwin/exec.rs	cvt_code(unsafe { libc::posix_spawnattr_setsigmask(&mut attributes.0, mask) })?;
+
+# The physical-adopt deadline unblocks SIGALRM only.
+crates/core-instance/src/platform/darwin/deadline.rs	super::cvt_code(unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, ptr::null_mut()) })?;
+
+# The Linux physical-adopt deadline: a wrapper, unblocking its timer signal only, restoring the saved mask, and its unit tests.
+crates/core-instance/src/handoff_physical_deadline.rs	let error = unsafe { libc::pthread_sigmask(how, set, old) };
+crates/core-instance/src/handoff_physical_deadline.rs	mask(libc::SIG_SETMASK, &previous_mask, std::ptr::null_mut())?;
+crates/core-instance/src/handoff_physical_deadline.rs	mask(libc::SIG_SETMASK, &previous_mask, std::ptr::null_mut())
+crates/core-instance/src/handoff_physical_deadline.rs	if let Err(error) = mask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) {
+crates/core-instance/src/handoff_physical_deadline.rs	mask(libc::SIG_SETMASK, &self.previous_mask, std::ptr::null_mut())
+crates/core-instance/src/handoff_physical_deadline.rs	libc::SIG_UNBLOCK
+crates/core-instance/src/handoff_physical_deadline.rs	mask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()).unwrap();
+
+# The boot deadline thread sets the mask its creator saved (which blocks the shutdown signals).
+crates/core-instance/src/handoff_boot.rs	libc::pthread_sigmask(
+crates/core-instance/src/handoff_boot.rs	libc::SIG_SETMASK,

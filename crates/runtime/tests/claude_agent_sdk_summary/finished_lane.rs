@@ -1,0 +1,1191 @@
+//! A lane root that finished on the Claude Agent SDK backend is continued in place by a lane
+//! input of its lead (ADR 0048, case (5)): the real runtime, run store, lane delivery and receive
+//! loop against the pinned bundle and the input-derived mock. The test drives every delivery
+//! (`lane_delivery_test_control`); no test here waits on a clock for a result.
+use super::finished_continuation::{error_reason, occurrences, press_continue_on};
+use super::*;
+use crate::support::single_question::SingleQuestion as _;
+use claude_agent_sdk_support::finished_continuation::{
+    Start, assert_continued_with, requests_with,
+};
+use runtime::lane_delivery::{
+    FinishedLaneBoundary, LaneDeliveryHost, LaneDeliveryOutcome, LaneDeliveryTarget,
+};
+use runtime::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
+use runtime::{Role, RunConfig};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+};
+use storage::lane_delivery::{
+    LaneDeliveryNack, LaneDestinationAction, LaneGroupAction, LaneGroupMutation, LaneRecoveryState,
+    QuestionRequester,
+};
+use tokio::sync::Notify;
+
+/// What tells the lead's requests from the lane root's: each one's first input carries its own.
+const LEAD_TOKEN: &str = "lead-token-7f3a";
+const LANE_TOKEN: &str = "lane-token-9c1e";
+const LEAD_THREAD: &str = "finished-lane-lead";
+/// More than one claim lease and any recovery delay.
+const STEP_NS: i64 = 60_000_000_000;
+
+const STOP_UNCONFIRMED: &str = "Lane root not continued: its old Claude Agent SDK processes are not confirmed stopped, so nothing was sent; your input stays in its conversation. Once they are gone, press Continue on the lane's root (empty composer), or send the input again.";
+const NOT_RECEIVED: &str = "Lane root not continued: the input it was woken for was not received, so nothing was sent. An input still pending is delivered again; otherwise send it again.";
+const AWAITS_INPUT: &str = "lane_wake_awaits_explicit_input";
+
+#[derive(Default)]
+struct Host {
+    targets: Mutex<HashMap<String, LaneDeliveryTarget>>,
+    now: AtomicI64,
+}
+
+impl LaneDeliveryHost for Host {
+    fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        self.targets
+            .lock()
+            .unwrap()
+            .get(thread)
+            .cloned()
+            .ok_or(LaneDeliveryNack::UnknownThread)
+    }
+
+    fn now_ns(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+/// A pause of the woken loop at a boundary, armed for one pass.
+#[derive(Default)]
+struct Pause {
+    armed: AtomicBool,
+    reached: Notify,
+    release: Notify,
+}
+
+#[derive(Default)]
+struct Gate {
+    restored: Pause,
+    received: Pause,
+}
+
+impl Gate {
+    fn at(&self, boundary: FinishedLaneBoundary) -> &Pause {
+        match boundary {
+            FinishedLaneBoundary::FinishedLaneRestored => &self.restored,
+            FinishedLaneBoundary::FinishedLaneReceived => &self.received,
+        }
+    }
+
+    fn arm(&self, boundary: FinishedLaneBoundary) {
+        self.at(boundary).armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn reached(&self, boundary: FinishedLaneBoundary) {
+        self.at(boundary).reached.notified().await;
+    }
+
+    fn release(&self, boundary: FinishedLaneBoundary) {
+        self.at(boundary).release.notify_one();
+    }
+
+    fn install(self: &Arc<Self>, runtime: &runtime::AgentRuntime) {
+        let gate = self.clone();
+        runtime.set_finished_lane_probe(move |_, boundary| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                let pause = gate.at(boundary);
+                if pause.armed.swap(false, Ordering::SeqCst) {
+                    pause.reached.notify_one();
+                    pause.release.notified().await;
+                }
+            })
+        });
+    }
+}
+
+struct Lane {
+    rig: Rig,
+    lead: RunId,
+    lane_id: String,
+    thread: String,
+    root: RunId,
+    host: Arc<Host>,
+    gate: Arc<Gate>,
+}
+
+fn authority() -> RunConfig {
+    RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    }
+}
+
+fn brief(objective: String) -> event_bus::LaneBrief {
+    event_bus::LaneBrief {
+        verification_requirements: Default::default(),
+        objective,
+        inputs: vec![],
+        deliverables: vec!["artifact".into()],
+        acceptance_criteria: vec!["review".into()],
+        constraints: vec![],
+        workspace: Default::default(),
+        report_policy: event_bus::LanePolicy::Attached,
+    }
+}
+
+/// A live lead and its lane root, which answered its brief once and waits.
+async fn waiting_lane() -> Lane {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    rig.runtime.lane_delivery_test_control(true, None);
+    let gate = Arc::new(Gate::default());
+    gate.install(&rig.runtime);
+    let mut events = rig.bus.subscribe();
+    let lead = rig.chat_as(
+        Role::Orchestrator,
+        LEAD_THREAD,
+        &format!("{LEAD_TOKEN} opening"),
+    );
+    until_phase(&mut events, lead, AgentRunPhase::Waiting).await;
+    let host = Arc::new(Host::default());
+    host.now.store(1_000, Ordering::SeqCst);
+    host.targets.lock().unwrap().insert(
+        LEAD_THREAD.into(),
+        LaneDeliveryTarget {
+            root_run_id: lead,
+            generation: 1,
+            authority: authority(),
+        },
+    );
+    assert!(
+        rig.runtime.bind_lane_delivery_host(host.clone()).is_none(),
+        "a manual drive starts no worker"
+    );
+    let mut events = rig.bus.subscribe();
+    let opened = rig
+        .runtime
+        .open_lane(
+            lead,
+            "finished-lane",
+            brief(format!("{LANE_TOKEN} do the lane work")),
+        )
+        .unwrap();
+    let root = opened.root_run_id;
+    until_phase(&mut events, root, AgentRunPhase::Waiting).await;
+    let (_, generation) = rig
+        .runtime
+        .lane_thread_binding(&opened.thread_id)
+        .unwrap()
+        .unwrap();
+    host.targets.lock().unwrap().insert(
+        opened.thread_id.clone(),
+        LaneDeliveryTarget {
+            root_run_id: root,
+            generation,
+            authority: authority(),
+        },
+    );
+    Lane {
+        rig,
+        lead,
+        lane_id: opened.lane_id,
+        thread: opened.thread_id,
+        root,
+        host,
+        gate,
+    }
+}
+
+/// A lane root that ended with `finish`, its SDK session released. The host recorded no proof
+/// that its last turn was complete.
+async fn finished_lane() -> Lane {
+    let lane = waiting_lane().await;
+    let mut events = lane.rig.bus.subscribe();
+    lane.rig
+        .runtime
+        .send_message(
+            lane.root,
+            r#"[call-tool:finish:{"result":"lane done"}]"#.into(),
+        )
+        .unwrap();
+    until_phase(&mut events, lane.root, AgentRunPhase::Done).await;
+    lane.rig.runtime.wait(lane.root).await.unwrap();
+    sdk::wait_retired().await;
+    lane
+}
+
+/// Rewrites the saved record of the finished lane root into one that ends with its first
+/// completed text turn, with the host's proof of that completion.
+fn end_with_completed_turn(lane: &Lane) {
+    let mut record = stored(&lane.rig, lane.root);
+    let mut messages: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+    let answer = messages
+        .iter()
+        .position(|message| message["role"] == "assistant")
+        .expect("the first turn was answered");
+    messages.truncate(answer + 1);
+    let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
+    config["completed_turn_end"] = json!(messages.len());
+    record.config_json = config.to_string();
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.host_inputs_json = "[]".into();
+    lane.rig
+        .db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+}
+
+impl Lane {
+    fn store(&self) -> storage::StorageHandle {
+        self.rig.db.as_ref().unwrap().handle()
+    }
+
+    fn record(&self) -> storage::lanes::LaneRecord {
+        self.store().lane(&self.lane_id).unwrap().unwrap()
+    }
+
+    fn instruct(&self, operation: &str, action: LaneInstructionAction) -> String {
+        let before = self.pending_ids();
+        let lane = self.record();
+        self.rig
+            .runtime
+            .send_lane_instruction(
+                self.lead,
+                LaneInstructionRequest {
+                    operation_id: operation.into(),
+                    lane_id: self.lane_id.clone(),
+                    expected_management_revision: lane.management_revision,
+                    expected_brief_revision: lane.brief_revision,
+                    action,
+                },
+            )
+            .unwrap();
+        let mut added: Vec<String> = self
+            .pending_ids()
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        assert_eq!(added.len(), 1, "one notice for the instruction");
+        added.remove(0)
+    }
+
+    /// The lead's `lane_send`; the ID of its notice.
+    fn supplement(&self, operation: &str, message: &str) -> String {
+        self.instruct(
+            operation,
+            LaneInstructionAction::Supplement {
+                message: message.into(),
+            },
+        )
+    }
+
+    /// The notices of the lane's thread that no run has received.
+    fn pending_ids(&self) -> Vec<String> {
+        self.store()
+            .lane_inbox(self.thread.clone(), String::new())
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.notification_id)
+            .filter(|id| self.receipts(id) == 0)
+            .collect()
+    }
+
+    /// Delivered lane receipts of the notice `id`.
+    fn receipts(&self, id: &str) -> usize {
+        self.store()
+            .host_input_receipts(&[format!("lane-notification:{id}")])
+            .unwrap()
+            .into_iter()
+            .filter(|receipt| receipt.status == storage::HostInputStatus::Delivered)
+            .count()
+    }
+
+    fn lane_requests(&self) -> usize {
+        requests_with(&self.rig, LANE_TOKEN).len()
+    }
+
+    fn assert_lead_not_asked(&self) {
+        assert_eq!(requests_with(&self.rig, LEAD_TOKEN).len(), 1);
+    }
+
+    fn start(&self) -> Start {
+        Start::of_with(&self.rig, self.root, LANE_TOKEN)
+    }
+
+    async fn drive(&self) -> LaneDeliveryOutcome {
+        self.rig
+            .runtime
+            .drive_lane_deliveries(&self.thread)
+            .await
+            .unwrap()
+    }
+
+    /// One drive on its own task, for a loop that the gate pauses.
+    fn spawn_drive(&self) -> tokio::task::JoinHandle<LaneDeliveryOutcome> {
+        let runtime = self.rig.runtime.clone();
+        let thread = self.thread.clone();
+        tokio::spawn(async move { runtime.drive_lane_deliveries(&thread).await.unwrap() })
+    }
+
+    /// Drives a delivery that wakes the finished root and waits for its first turn.
+    async fn deliver(&self, notifications: usize) {
+        let mut events = self.rig.bus.subscribe();
+        assert_eq!(
+            self.drive().await,
+            LaneDeliveryOutcome::Delivered { notifications }
+        );
+        until_phase(&mut events, self.root, AgentRunPhase::Waiting).await;
+    }
+
+    /// Drives a delivery whose continuation is refused after the input is received; the reason.
+    async fn deliver_refused(&self) -> String {
+        let mut events = self.rig.bus.subscribe();
+        assert_eq!(
+            self.drive().await,
+            LaneDeliveryOutcome::Delivered { notifications: 1 }
+        );
+        let reason = error_reason(&mut events, self.root).await;
+        sdk::wait_retired().await;
+        reason
+    }
+
+    async fn assert_continued(&self, start: &Start, unknown: bool) -> Vec<String> {
+        let mut events = self.rig.bus.subscribe();
+        let texts = assert_continued_with(
+            LANE_TOKEN,
+            &self.rig,
+            &self.rig.runtime,
+            &mut events,
+            self.root,
+            start,
+            unknown,
+        )
+        .await;
+        self.assert_lead_not_asked();
+        texts
+    }
+
+    /// The host texts of the root's latest request.
+    fn latest_wire(&self) -> String {
+        requests_with(&self.rig, LANE_TOKEN)
+            .last()
+            .expect("a request")
+            .body["messages"]
+            .to_string()
+    }
+
+    fn latest_report(&self) -> Option<event_bus::LaneReport> {
+        self.store()
+            .lane_reports(&self.lane_id, 0, 50)
+            .unwrap()
+            .reports
+            .pop()
+    }
+
+    fn assert_report(&self, summary: &str) {
+        let report = self.latest_report().expect("a report");
+        assert_eq!(report.summary, format!("{summary} (run {})", self.root));
+        assert_eq!(report.status, event_bus::LaneStatus::Failed);
+    }
+
+    fn pending(&self) -> sdk::PendingView {
+        sdk::pending_of(&self.root.to_string())
+            .unwrap()
+            .expect("the continuation is marked")
+    }
+
+    fn advance(&self) {
+        self.host.now.fetch_add(STEP_NS, Ordering::SeqCst);
+    }
+
+    /// Moves the launch record of the root's last SDK process away, so that its stop cannot be
+    /// confirmed. The lead's records are not touched.
+    fn take_launch_record(&self) -> (PathBuf, Vec<u8>) {
+        let root = self.root.to_string();
+        let launch = self
+            .rig
+            .run_dirs()
+            .into_iter()
+            .map(|dir| dir.join("launch.json"))
+            .find(|launch| {
+                std::fs::read(launch)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|record| record["run_id"] == root.as_str())
+            })
+            .expect("the root keeps its launch record when it ends");
+        let bytes = std::fs::read(&launch).unwrap();
+        std::fs::remove_file(&launch).unwrap();
+        (launch, bytes)
+    }
+
+    /// The lane root's own question, as `ask_user` would have stored it.
+    fn ask(&self, binding: event_bus::lane::LaneDeliveryBinding) -> event_bus::UserQuestion {
+        let root = self.root.to_string();
+        let question = event_bus::UserQuestion::new_single(
+            "finishedlanequestion",
+            &root,
+            &root,
+            "lane",
+            "which scope?",
+            vec![],
+            false,
+        );
+        let id = question.id.clone();
+        self.store()
+            .create_lane_question(
+                self.lane_id.clone(),
+                question,
+                QuestionRequester {
+                    run_id: root.clone(),
+                    root_run_id: root,
+                    thread_id: self.thread.clone(),
+                },
+                binding,
+                100,
+            )
+            .unwrap();
+        self.rig.runtime.user_question(&id).unwrap().unwrap()
+    }
+
+    /// The lead answers its queued question, or hands it to the user.
+    fn decide(&self, question: &event_bus::UserQuestion, action: LaneGroupAction) {
+        let queued = self
+            .store()
+            .lane_questions(LEAD_THREAD.into(), None)
+            .unwrap()
+            .questions
+            .into_iter()
+            .find(|queued| queued.id == question.id)
+            .expect("the lead's queue holds the question");
+        self.store()
+            .mutate_lane_question_group(LaneGroupMutation {
+                lane_id: self.lane_id.clone(),
+                group_id: queued.group_id,
+                lead_thread_id: LEAD_THREAD.into(),
+                expected_management_revision: queued.management_revision.unwrap(),
+                expected_routing_revision: queued.routing_revision,
+                operation_id: "decide".into(),
+                action,
+                at_ns: 100,
+            })
+            .unwrap();
+    }
+}
+
+// Given: a finished lane root (ended by `finish`) on the SDK backend and its live lead
+// When: the lead sends a supplement and the delivery is driven
+// Then: the same run is continued from one host summary; the input arrives once, with one lane
+//       receipt; the next turn reuses the prefix; a second drive does nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_supplement_continues_a_finished_sdk_lane_root_once() {
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+    let sent = lane.lane_requests();
+    assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(lane.lane_requests(), sent);
+    lane.assert_lead_not_asked();
+}
+
+// Given: the same, with a saved record that ends a turn the host proved complete
+// When: the lead sends a supplement
+// Then: the input is received once, by the summary's own step, and no mark of a possible
+//       duplicate rides with it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_supplement_continues_a_finished_lane_root_with_a_completed_turn_record() {
+    let lane = finished_lane().await;
+    end_with_completed_turn(&lane);
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    assert_eq!(
+        lane.receipts(&id),
+        0,
+        "the restored turn's wait did not receive the input"
+    );
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+
+    let texts = lane.assert_continued(&start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: a finished lane root
+// When: the lead revises the brief and sends nothing else
+// Then: the root is continued and the revision arrives once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_revision_alone_wakes_a_finished_lane_root() {
+    let lane = finished_lane().await;
+    let id = lane.instruct(
+        "r1",
+        LaneInstructionAction::ReviseBrief {
+            brief: brief(format!("{LANE_TOKEN} REVISED-OBJECTIVE")),
+        },
+    );
+    let start = lane.start();
+
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "REVISED-OBJECTIVE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+async fn answered_question_continues(by_user: bool) {
+    let lane = finished_lane().await;
+    let question = lane.ask(event_bus::lane::LaneDeliveryBinding::Bound);
+    if by_user {
+        lane.decide(&question, LaneGroupAction::RouteToUser { note: None });
+        lane.rig
+            .runtime
+            .answer_user_question(&question.id, "ANSWER-TEXT scope B")
+            .unwrap();
+    } else {
+        lane.decide(
+            &question,
+            LaneGroupAction::Answer {
+                answers: vec![(question.id.clone(), "ANSWER-TEXT scope A".into())],
+                origin: event_bus::AnswerOrigin::LaneLead {
+                    run_id: lane.lead.to_string(),
+                    thread_id: LEAD_THREAD.into(),
+                },
+            },
+        );
+    }
+    let [id] = <[String; 1]>::try_from(lane.pending_ids()).expect("the answer notice");
+    let start = lane.start();
+
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "ANSWER-TEXT"), 1, "{texts:?}");
+    assert_eq!(
+        lane.latest_wire().matches("ANSWER-TEXT").count(),
+        1,
+        "the next turn does not add the answer again"
+    );
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: a finished lane root with a question of its own
+// When: its lead answers it
+// Then: the root is continued and the answer is in the first request exactly once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_answer_continues_a_finished_lane_root() {
+    answered_question_continues(false).await;
+}
+
+// Given: a finished lane root with a question of its own that the lead handed to the user
+// When: the user answers it
+// Then: the root is continued and the answer is in the first request exactly once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_answer_via_the_lead_continues_a_finished_lane_root() {
+    answered_question_continues(true).await;
+}
+
+// Given: a finished lane root whose old SDK processes cannot be confirmed stopped
+// When: the lead sends a supplement, and the user then presses Continue on the root
+// Then: the input is received but nothing is sent; the run ends with the way on, the lead gets
+//       the fixed reason; Continue delivers the input once
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_stop_reports_a_fixed_reason_and_continue_delivers_the_input_once() {
+    let lane = finished_lane().await;
+    lane.take_launch_record();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+
+    let reason = lane.deliver_refused().await;
+
+    assert!(reason.contains(sdk::STOP_UNCONFIRMED_TAG), "{reason}");
+    assert!(
+        reason.contains("press Continue with an empty composer on the root"),
+        "{reason}"
+    );
+    assert_eq!(lane.lane_requests(), start.before, "nothing was sent");
+    assert_eq!(lane.receipts(&id), 1);
+    let pending = lane.pending();
+    assert_eq!(pending.input.prompt_id, format!("lane-notification:{id}"));
+    let refusal = pending.refusal.expect("the refusal is numbered");
+    lane.assert_report(STOP_UNCONFIRMED);
+
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        press_continue_on(&lane.rig.runtime, lane.root),
+        Some(refusal)
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+}
+
+/// The refusal of the first supplement, with the stop then confirmable again: the mark and the
+/// start of the continuation.
+async fn refused_then_confirmable() -> (Lane, Start, String, sdk::PendingView) {
+    let lane = finished_lane().await;
+    let (launch, bytes) = lane.take_launch_record();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.deliver_refused().await;
+    assert_eq!(lane.lane_requests(), start.before, "nothing was sent");
+    std::fs::write(launch, bytes).unwrap();
+    let pending = lane.pending();
+    assert!(pending.refusal.is_some());
+    (lane, start, id, pending)
+}
+
+// Given: a finished lane root whose continuation was refused, and whose stop can be confirmed
+//        again later
+// When: deliveries run with no new input of the lead, and then the lead sends another
+// Then: the root is not woken and nothing counts as a recovery failure; the new input continues
+//       it and both inputs arrive once each
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_resend_continues_a_lane_root_that_waited_for_an_explicit_input() {
+    let (lane, start, first, refused) = refused_then_confirmable().await;
+
+    for _ in 0..4 {
+        lane.advance();
+        assert_eq!(lane.drive().await, LaneDeliveryOutcome::Empty);
+    }
+    let episode = lane
+        .store()
+        .active_lane_recovery(lane.thread.clone())
+        .unwrap();
+    assert!(episode.is_none_or(
+        |episode| episode.attempts == 0 && episode.state != LaneRecoveryState::Suppressed
+    ));
+    assert_eq!(lane.pending(), refused);
+    assert_eq!(lane.lane_requests(), start.before);
+    assert_eq!(lane.receipts(&first), 1);
+
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    lane.deliver(1).await;
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
+}
+
+// Given: a lane root that waits for an explicit input, and an answer of the user to a question
+//        the lead never handed over
+// When: that answer's notice is delivered again and again, and then the lead sends a supplement
+// Then: each delivery is refused without counting, without a new report and with a diagnostic;
+//       the supplement carries the answer along, each once
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrouted_user_answer_neither_wakes_nor_counts_against_a_waiting_lane_root() {
+    let (lane, start, first, refused) = refused_then_confirmable().await;
+    let question = lane.ask(event_bus::lane::LaneDeliveryBinding::Unbound);
+    lane.rig
+        .runtime
+        .answer_user_question(&question.id, "ANSWER-TEXT unrouted")
+        .unwrap();
+    let answered = lane
+        .rig
+        .runtime
+        .user_question(&question.id)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        answered.answer_origin,
+        Some(event_bus::AnswerOrigin::Host { .. })
+    ));
+    assert!(
+        !lane
+            .store()
+            .lane_question_routing(question.id.clone())
+            .unwrap()
+            .unwrap()
+            .routed_by_lead
+    );
+    let [answer] = <[String; 1]>::try_from(lane.pending_ids()).expect("the answer notice");
+    let report_seq = lane.latest_report().unwrap().report_seq;
+
+    for _ in 0..4 {
+        lane.advance();
+        let mut events = lane.rig.bus.subscribe();
+        assert_eq!(
+            lane.drive().await,
+            LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+        );
+        let (seen, lag) = events.drain_pending_snapshot_counting_lag();
+        assert_eq!(lag, 0);
+        assert!(
+            seen.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Diagnostic(diagnostic) if diagnostic.code == AWAITS_INPUT
+            )),
+            "{seen:?}"
+        );
+        let episode = lane
+            .store()
+            .active_lane_recovery(lane.thread.clone())
+            .unwrap()
+            .expect("the claim's episode");
+        assert_eq!(episode.attempts, 0);
+        assert_eq!(episode.state, LaneRecoveryState::Retryable);
+        assert_eq!(episode.failure_report_ref, None);
+        assert_eq!(lane.latest_report().unwrap().report_seq, report_seq);
+        assert_eq!(lane.lane_requests(), start.before);
+        assert_eq!(lane.receipts(&answer), 0);
+        assert_eq!(lane.pending(), refused);
+        assert_eq!(lane.pending_ids(), std::slice::from_ref(&answer));
+    }
+
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    lane.deliver(2).await;
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "ANSWER-TEXT"), 1, "{texts:?}");
+    assert_eq!(
+        (
+            lane.receipts(&first),
+            lane.receipts(&answer),
+            lane.receipts(&second)
+        ),
+        (1, 1, 1)
+    );
+}
+
+// Given: a finished lane root whose old processes stay unconfirmed
+// When: the lead sends an input, then another, and the user presses Continue
+// Then: the second is refused again under a new number; Continue delivers both once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_without_a_confirmable_stop_is_refused_again_then_continue_delivers_both() {
+    let lane = finished_lane().await;
+    lane.take_launch_record();
+    lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.deliver_refused().await;
+    let first = lane.pending().refusal.expect("numbered");
+
+    lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    let reason = lane.deliver_refused().await;
+
+    assert!(reason.contains(sdk::STOP_UNCONFIRMED_TAG), "{reason}");
+    let second = lane.pending().refusal.expect("numbered");
+    assert_ne!(first, second);
+    assert_eq!(lane.lane_requests(), start.before);
+    lane.assert_report(STOP_UNCONFIRMED);
+
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        press_continue_on(&lane.rig.runtime, lane.root),
+        Some(second)
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+}
+
+/// The core stops while the drive of `lane` waits on a paused loop: that task and its loop never
+/// go on. The returned process is the next core, with the same storage and delivery host.
+async fn restart(lane: &Lane, drive: tokio::task::JoinHandle<LaneDeliveryOutcome>) -> Process {
+    drive.abort();
+    let _ = drive.await;
+    lane.rig.restart_sdk_host();
+    let process = lane.rig.next_process(false);
+    process.runtime.lane_delivery_test_control(true, None);
+    assert!(
+        process
+            .runtime
+            .bind_lane_delivery_host(lane.host.clone())
+            .is_none()
+    );
+    lane.advance();
+    process
+}
+
+async fn drive_on(process: &Process, lane: &Lane) -> LaneDeliveryOutcome {
+    lane.advance();
+    process
+        .runtime
+        .drive_lane_deliveries(&lane.thread)
+        .await
+        .unwrap()
+}
+
+/// Delivers on the next core and checks the one continuation it makes; `unknown` when no proof
+/// of a completed turn goes with it.
+async fn continue_on(process: &Process, lane: &Lane, start: &Start, unknown: bool) -> Vec<String> {
+    let mut events = process.bus.subscribe();
+    assert_eq!(
+        drive_on(process, lane).await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    assert_continued_with(
+        LANE_TOKEN,
+        &lane.rig,
+        &process.runtime,
+        &mut events,
+        lane.root,
+        start,
+        unknown,
+    )
+    .await
+}
+
+// Given: a woken lane root whose core stops before the input is received, its last turn unproven
+// When: the next core delivers twice
+// Then: the first delivery ends in Error with the input unreceived and nothing sent; the second
+//       receives it and continues the root
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_receipt_delivers_the_input_again() {
+    let lane = finished_lane().await;
+    // A root that ended without a turn anything calls complete.
+    let mut record = stored(&lane.rig, lane.root);
+    record.terminal_phase = "Error".into();
+    lane.store().upsert_run_context(&record).unwrap();
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    let record = stored(&lane.rig, lane.root);
+    let config: Value = serde_json::from_str(&record.config_json).unwrap();
+    assert_eq!(record.terminal_phase, "Checkpoint");
+    assert!(config["completed_turn_end"].is_null(), "{config}");
+
+    let process = restart(&lane, drive).await;
+    let mut events = process.bus.subscribe();
+    drive_on(&process, &lane).await;
+    error_reason(&mut events, lane.root).await;
+    assert_eq!(lane.receipts(&id), 0);
+    assert_eq!(lane.lane_requests(), start.before);
+
+    let texts = continue_on(&process, &lane, &start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: the same stop with a record that ends a proven turn
+// When: the next core delivers, scans with no new input, and the lead sends again
+// Then: the restored turn takes the input and the run ends in Error with nothing sent; the scan
+//       does nothing; the next input continues the root with both
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_receipt_of_a_completed_turn_keeps_the_input_for_the_next() {
+    let lane = finished_lane().await;
+    end_with_completed_turn(&lane);
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    let record = stored(&lane.rig, lane.root);
+    let config: Value = serde_json::from_str(&record.config_json).unwrap();
+    let messages: Vec<Value> = serde_json::from_str(&record.messages_json).unwrap();
+    assert_eq!(record.terminal_phase, "Checkpoint");
+    assert_eq!(config["completed_turn_end"], json!(messages.len()));
+    assert_eq!(messages.last().unwrap()["role"], "assistant");
+
+    let process = restart(&lane, drive).await;
+    let mut events = process.bus.subscribe();
+    drive_on(&process, &lane).await;
+    error_reason(&mut events, lane.root).await;
+    assert_eq!(lane.receipts(&first), 1);
+    assert_eq!(lane.lane_requests(), start.before);
+    assert_eq!(drive_on(&process, &lane).await, LaneDeliveryOutcome::Empty);
+
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    let texts = continue_on(&process, &lane, &start, false).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
+}
+
+// Given: a woken lane root whose core stops after the receipt and before the summary
+// When: the next core recovers, and the lead sends again
+// Then: the recovery ends in Error with nothing sent and no second receipt; the next input
+//       continues the root with both
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_the_receipt_keeps_the_input_for_the_next() {
+    let lane = finished_lane().await;
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneReceived);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneReceived)
+        .await;
+    assert_eq!(lane.receipts(&first), 1);
+
+    let process = restart(&lane, drive).await;
+    let mut events = process.bus.subscribe();
+    drive_on(&process, &lane).await;
+    error_reason(&mut events, lane.root).await;
+    assert_eq!(lane.receipts(&first), 1);
+    assert_eq!(lane.lane_requests(), start.before);
+
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    let texts = continue_on(&process, &lane, &start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!((lane.receipts(&first), lane.receipts(&second)), (1, 1));
+}
+
+/// A claim lease that ends while its loop is still paused.
+const SHORT_LEASE_NS: i64 = 100_000_000;
+
+/// Drives a delivery whose claim expires while the loop is paused before the receipt.
+async fn expire_claim_at_restored(lane: &Lane) {
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    lane.rig
+        .runtime
+        .lane_delivery_test_control(true, Some(SHORT_LEASE_NS));
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::BindingConflict)
+    );
+    lane.rig.runtime.lane_delivery_test_control(true, None);
+}
+
+// Given: a lane root that waits after a refusal, and a resend whose claim expires before the
+//        loop receives it, with no other claim
+// When: the loop goes on, and the user presses Continue
+// Then: nothing is received or sent and the lead is told so; the mark and its number stand;
+//       Continue delivers the first input, and the new one arrives once later
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_claim_is_not_received_and_leaves_the_refused_input_to_continue() {
+    let lane = finished_lane().await;
+    lane.take_launch_record();
+    let first = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.deliver_refused().await;
+    let refused = lane.pending();
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+
+    expire_claim_at_restored(&lane).await;
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    error_reason(&mut events, lane.root).await;
+    sdk::wait_retired().await;
+
+    lane.assert_report(NOT_RECEIVED);
+    assert_eq!(lane.pending(), refused);
+    assert_eq!(lane.receipts(&second), 0);
+    assert_eq!(lane.lane_requests(), start.before);
+
+    let mut events = lane.rig.bus.subscribe();
+    assert_eq!(
+        press_continue_on(&lane.rig.runtime, lane.root),
+        refused.refusal
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 0, "{texts:?}");
+    assert_eq!(lane.receipts(&first), 1);
+
+    let mut events = lane.rig.bus.subscribe();
+    lane.advance();
+    assert_eq!(
+        lane.drive().await,
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    assert_eq!(lane.latest_wire().matches("SUPPLEMENT-TWO").count(), 1);
+    assert_eq!(lane.receipts(&second), 1);
+}
+
+// Given: a resend whose claim A expires before the loop receives, and whose notice is claimed
+//        again (claim B) while the same loop is still paused
+// When: the loop goes on
+// Then: A commits and confirms nothing; B's commit, mark and result are its own; one summary
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaimed_input_is_received_under_the_claim_that_holds_it() {
+    let (lane, start, first, refused) = refused_then_confirmable().await;
+    let second = lane.supplement("s2", "SUPPLEMENT-TWO again");
+    lane.advance();
+    let report_seq = lane.latest_report().unwrap().report_seq;
+
+    expire_claim_at_restored(&lane).await;
+    // A has ended, B is not registered.
+    assert_eq!(lane.receipts(&second), 0);
+    assert_eq!(lane.pending(), refused);
+    assert_eq!(lane.latest_report().unwrap().report_seq, report_seq);
+
+    lane.advance();
+    // One poll registers B with the live root: it runs up to the wait for the loop's receipt.
+    let mut claim_b = Box::pin(lane.rig.runtime.drive_lane_deliveries(&lane.thread));
+    assert!(futures_util::poll!(claim_b.as_mut()).is_pending());
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneReceived);
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneReceived)
+        .await;
+    assert_eq!(lane.receipts(&second), 1);
+    let completed = lane.pending();
+    assert_eq!(
+        completed.input.prompt_id,
+        format!("lane-notification:{second}")
+    );
+    assert!(!completed.input.text_digest.is_empty());
+
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneReceived);
+    assert_eq!(
+        claim_b.await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    assert_eq!(lane.receipts(&second), 1);
+    assert_eq!(lane.latest_report().unwrap().report_seq, report_seq);
+    let episode = lane
+        .store()
+        .active_lane_recovery(lane.thread.clone())
+        .unwrap();
+    assert!(episode.is_none_or(|episode| episode.attempts == 0));
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-TWO"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&first), 1);
+}
+
+// Given: a woken lane root paused before the receipt
+// When: the destination moves to a new epoch
+// Then: the old claim receives nothing and the lead is told so; the next claim continues the
+//       root with the input once
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_epoch_change_before_the_receipt_delivers_on_the_next_claim() {
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    let destination = lane
+        .store()
+        .lane_delivery_destination(lane.thread.clone())
+        .unwrap()
+        .unwrap();
+    lane.store()
+        .bind_lane_delivery_destination(
+            lane.thread.clone(),
+            destination.epoch,
+            destination.owner.unwrap(),
+            LaneDestinationAction::Bind,
+        )
+        .unwrap();
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    error_reason(&mut events, lane.root).await;
+    drive.await.unwrap();
+    sdk::wait_retired().await;
+    lane.assert_report(NOT_RECEIVED);
+    assert_eq!(lane.receipts(&id), 0);
+    assert_eq!(lane.lane_requests(), start.before);
+
+    lane.advance();
+    lane.deliver(1).await;
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}
+
+// Given: a woken lane root paused before the receipt
+// When: a person closes the lane
+// Then: the delivery goes on: the input arrives once, and an instruction leaves the close
+//       standing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_before_the_receipt_does_not_stop_the_delivery() {
+    let lane = finished_lane().await;
+    let id = lane.supplement("s1", "SUPPLEMENT-ONE keep going");
+    let start = lane.start();
+    lane.gate.arm(FinishedLaneBoundary::FinishedLaneRestored);
+    let drive = lane.spawn_drive();
+    lane.gate
+        .reached(FinishedLaneBoundary::FinishedLaneRestored)
+        .await;
+    let listed = || {
+        lane.store()
+            .lane_list(storage::lanes::LaneListRequest {
+                lead_thread_id: LEAD_THREAD.into(),
+                policy: None,
+                cursor: None,
+                limit: 10,
+                include_closed: true,
+            })
+            .unwrap()
+            .items
+            .remove(0)
+    };
+    lane.rig
+        .runtime
+        .close_lane_from_host(
+            runtime::lane_management::LaneHumanContext,
+            runtime::lane_close::HumanLaneCloseRequest {
+                lane_id: lane.lane_id.clone(),
+                ready_seq: None,
+                expected_management_revision: listed().management_revision,
+                expected_request_revision: listed().request_revision,
+                discard: true,
+                note: "done with it".into(),
+                surface: "test".into(),
+                client_id: None,
+            },
+        )
+        .unwrap();
+    let mut events = lane.rig.bus.subscribe();
+    lane.gate
+        .release(FinishedLaneBoundary::FinishedLaneRestored);
+    assert_eq!(
+        drive.await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    until_phase(&mut events, lane.root, AgentRunPhase::Waiting).await;
+    // Before the follow-up turn below: a message of the user does reopen the lane.
+    assert!(listed().closed, "an instruction does not reopen the lane");
+
+    let texts = lane.assert_continued(&start, true).await;
+    assert_eq!(occurrences(&texts, "SUPPLEMENT-ONE"), 1, "{texts:?}");
+    assert_eq!(lane.receipts(&id), 1);
+}

@@ -8,12 +8,13 @@ use workbench_protocol::views::{QuestionContextPlacement, QuestionContextReport}
 
 use super::{GroupState, MAX_ANSWER_BYTES, QuestionGroup, QuestionsState, valid_answer};
 use crate::core_client::cache::{Cache, QuestionContext};
+use crate::core_client::click_ops::{self, Kind};
 use crate::core_client::connection::Action;
 use crate::core_client::shell::{CoreTab, Effect};
 use crate::panes::transcript_widgets::request_card;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
-use crate::theme::widgets::ghost;
+use crate::theme::widgets::{ghost, hidden_text, pending_button};
 
 /// What a card needs to know besides the group.
 pub(in crate::core_client) struct CardView<'a> {
@@ -560,7 +561,14 @@ fn send_row(
 ) {
     let size = group.members.len();
     let filled = state.filled(group);
-    let sent = state.sent.contains_key(group.id.as_str());
+    let target = click_ops::Target::Answer(group.id.clone());
+    let clicks = click_ops::shown(ui.ctx());
+    let waiting = clicks.pending(&target).is_some();
+    // A send the core refused, or one not confirmed, can be made again.
+    if !waiting && clicks.note(&target).is_some() {
+        state.sent.remove(group.id.as_str());
+    }
+    let sent = waiting || state.sent.contains_key(group.id.as_str());
     // The open question is answered but others are not: the way on is the next unanswered
     // question, not a Send that is refused.
     if !sent && let Some(next) = next_unanswered(state, group, active) {
@@ -591,19 +599,22 @@ fn send_row(
     } else {
         None
     };
+    let label = if size == 1 {
+        "Send answer"
+    } else {
+        "Send answers"
+    };
     ui.horizontal_wrapped(|ui| {
-        let button = ui
-            .add_enabled(
-                reason.is_none(),
-                egui::Button::new(if size == 1 {
-                    "Send answer"
-                } else {
-                    "Send answers"
-                }),
-            )
-            .on_disabled_hover_text(reason.as_deref().unwrap_or_default());
+        let button = if waiting {
+            let button = egui::Button::new(hidden_text(label));
+            pending_button(ui, button, Kind::Answer.progress())
+        } else {
+            ui.add_enabled(reason.is_none(), egui::Button::new(label))
+                .on_disabled_hover_text(reason.as_deref().unwrap_or_default())
+        };
         ui.label(muted(format!("{filled}/{size} answers ready")));
         if button.clicked() && reason.is_none() {
+            ui.ctx().request_discard("show the button as waiting");
             let projection = state.projection;
             // Refused by the send while the cut is replaced: not recorded as sent, so the
             // answers can go again.
@@ -631,6 +642,7 @@ fn send_row(
             }));
         }
     });
+    click_ops::lines_in_view(ui, &target);
 }
 
 /// The lane's reports around the group: those from before it was asked above the question,

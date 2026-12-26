@@ -158,6 +158,7 @@ fn fixture_for_runtime(
         wake_adoption: None,
         idle_settled: None,
         lane_failure_episode: "test-execution".into(),
+        lane_failure: None,
         meta_call_id: None,
         thread_id: None,
         file_touch: None,

@@ -9,6 +9,8 @@ mod catch_up_serve_tests;
 #[cfg(test)]
 mod catch_up_tests;
 #[cfg(test)]
+pub(super) mod click_support;
+#[cfg(test)]
 mod continue_refusal_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod data;
@@ -69,6 +71,7 @@ use super::{
     Shared,
     attachments::ExpectedUploadReply,
     cache::{Cache, RunGeneration},
+    click_ops::Click,
     features::{FeatureAction, FeatureError, FeatureId, FeatureReply, FeatureRequest, HeldReply},
 };
 
@@ -251,6 +254,8 @@ enum Pending {
         explicit_continue: bool,
         /// The order the desktop issued it in (see `Shared::settle_continue`); `0` when unused.
         issued: u64,
+        /// The pressed button that waits for this command (see `click_ops`).
+        click: Option<Click>,
     },
     Upload {
         thread: String,
@@ -293,6 +298,12 @@ impl Pending {
     }
 
     fn rejected_with(&self, state: &mut Shared, error: FeatureError) {
+        if let Self::Command {
+            click: Some(click), ..
+        } = self
+        {
+            state.clicks.rejected(click, &error.message);
+        }
         if let Self::Command {
             continues: Some(thread),
             explicit_continue: true,
@@ -1868,8 +1879,9 @@ async fn send_command(
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
     command: Command,
-    pending: Pending,
+    mut pending: Pending,
 ) -> bool {
+    pending.watch(&command, shared);
     // A new command settles the notice of the last refused Stop.
     update(shared, ctx, |s| s.stop_notice = None);
     match client.command(command).await {
@@ -1908,6 +1920,12 @@ async fn send_command(
                 s.status = format!(
                     "Outcome unknown: {request_id}. Its receipt is checked after reconnecting."
                 );
+                if let Pending::Command {
+                    click: Some(click), ..
+                } = &pending
+                {
+                    s.clicks.lost(click, s.projection);
+                }
                 if let Pending::Feature { feature, tag } = &pending {
                     s.features.reply(
                         *feature,
@@ -1986,6 +2004,12 @@ async fn accepted(
     let mut discarded = Vec::new();
     update(shared, ctx, |s| {
         let mut reply_error = None;
+        if let Pending::Command {
+            click: Some(click), ..
+        } = &pending
+        {
+            s.clicks.answered(click, s.projection);
+        }
         let (draft, takes_files, elsewhere) = match pending {
             Pending::Command {
                 draft,
@@ -2137,6 +2161,7 @@ impl Pending {
             continues,
             explicit_continue,
             issued: 0,
+            click: None,
         }
     }
 
@@ -2165,6 +2190,20 @@ impl Pending {
         } else {
             *issued = s.next_continue_issue();
         }
+    }
+}
+
+impl Pending {
+    /// Ties the command to the button that was pressed for it.
+    fn watch(&mut self, command: &Command, shared: &Arc<Mutex<Shared>>) {
+        let Self::Command { click, .. } = self else {
+            return;
+        };
+        *click = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clicks
+            .dispatch(command);
     }
 }
 
@@ -2506,6 +2545,9 @@ fn install(
 /// [`refuse_while_disconnected`] on a state that is already locked.
 pub(super) fn refuse_in(s: &mut Shared, action: Action) {
     let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
+    if let Action::Command { command, .. } = &action {
+        s.clicks.unsent(command);
+    }
     // A cut that is being replaced is not a lost connection: the person is told only that it was not sent.
     let (not_sent, reason) = if s.syncing() {
         (super::NOT_SENT_SYNCING, super::NOT_SENT_SYNCING)

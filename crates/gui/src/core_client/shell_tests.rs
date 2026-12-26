@@ -3891,6 +3891,7 @@ mod band;
 mod band_eval;
 mod band_modes;
 mod branching;
+mod click_feedback;
 mod close_confirm;
 mod compact_tabs;
 mod composer;

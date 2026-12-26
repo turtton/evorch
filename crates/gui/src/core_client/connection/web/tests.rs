@@ -1308,6 +1308,7 @@ fn plain_pending() -> Pending {
         explicit_continue: false,
         issued: 0,
         stop: false,
+        click: None,
     }
 }
 

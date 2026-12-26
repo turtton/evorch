@@ -19,7 +19,7 @@ use workbench_protocol::ids::ThreadId;
 
 use crate::theme::icons;
 use crate::theme::tokens::*;
-use crate::theme::widgets::accessible;
+use crate::theme::widgets::{accessible, button_spinner};
 
 /// After a message is sent, the button stays off for this long. Queue turns into Stop as soon as
 /// the draft is empty, so a second press of a double tap must not stop the run.
@@ -266,25 +266,37 @@ pub(super) fn round_button(
         .on_disabled_hover_text(tooltip)
 }
 
-/// The button of the composer for `primary`, as the desktop and the Web's canvas draw it.
+/// The button of the composer for `primary`, as the desktop and the Web's canvas draw it. While
+/// `waiting` names what it waits for, it is off and shows a spinner instead of its picture.
 pub(super) fn show(
     ui: &mut Ui,
     primary: Primary,
-    enabled: bool,
+    (enabled, waiting): (bool, Option<&str>),
     side: f32,
     target: &str,
 ) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        round_button(
-            ui,
-            side,
-            (primary.glyph(), primary.label(), &primary.tooltip()),
-            (enabled, primary.stops(), true),
-            primary.badge(),
-            target,
-        )
-    })
-    .inner
+    let tooltip = waiting.map_or_else(|| primary.tooltip(), str::to_owned);
+    let glyph = if waiting.is_some() {
+        ""
+    } else {
+        primary.glyph()
+    };
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            round_button(
+                ui,
+                side,
+                (glyph, primary.label(), &tooltip),
+                (enabled, primary.stops(), true),
+                primary.badge().filter(|_| waiting.is_none()),
+                target,
+            )
+        })
+        .inner;
+    if let Some(progress) = waiting {
+        button_spinner(ui, &response, progress);
+    }
+    response
 }
 
 #[cfg(test)]

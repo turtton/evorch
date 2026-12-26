@@ -384,13 +384,18 @@ impl LoopState {
     /// Nothing is sent here and no call is dispatched.
     ///
     /// A summary that cannot be made leaves the history as it was and ends the run with the
-    /// reason, the input staying in its history.
+    /// reason, the input staying in its history. For a lane root that a lane input woke, that
+    /// input is received first.
     async fn summarize_finished_run(&mut self) -> bool {
         use crate::sdk_finished as finished;
         let Some(plan) = self.sdk_finished.take() else {
             return true;
         };
         let run = self.task.run_id.to_string();
+        let lane = plan.lane == finished::LaneAccept::OnReceipt;
+        if lane && !self.accept_finished_lane_input(plan).await {
+            return false;
+        }
         let held = match plan.redo {
             None => matches!(
                 providers::provider::claude_agent_sdk::pending_of(&run),
@@ -402,9 +407,10 @@ impl LoopState {
             ),
         };
         if !held {
-            self.finish_error(finished::inconsistent(
+            let reason = finished::inconsistent(
                 "the record of its continuation is not the one this request goes on over",
-            ));
+            );
+            self.refuse_finished_continuation(lane, &reason.clone(), reason);
             return false;
         }
         let checkpoint_end = self
@@ -412,7 +418,8 @@ impl LoopState {
             .latest_checkpoint()
             .map(|checkpoint| checkpoint.range.1);
         if !finished::delivers_input(&self.context.messages, checkpoint_end, &plan) {
-            self.finish_error(finished::no_input_follows(&run));
+            let reason = finished::no_input_follows(&run);
+            self.refuse_finished_continuation(lane, &reason.clone(), reason);
             return false;
         }
         // A redo summarizes only the history the started boundary's record proves, and says so
@@ -454,17 +461,22 @@ impl LoopState {
             self.finish_interrupted(kind);
             return false;
         }
-        let reason = match error {
-            crate::compaction::CompactionError::Finished(reason) => reason,
+        let (shown, reason) = match error {
+            crate::compaction::CompactionError::Finished(reason) => (reason.clone(), reason),
             other if self.task.parent.is_some() => {
                 let shown = other.to_string();
-                finished::refused_child_summary(&run, &shown, stop_refusal_guidance(&shown, false))
+                let reason = finished::refused_child_summary(
+                    &run,
+                    &shown,
+                    stop_refusal_guidance(&shown, false),
+                );
+                (shown, reason)
             }
             other => {
                 let shown = other.to_string();
                 let unconfirmed =
                     shown.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG);
-                match plan.redo {
+                let reason = match plan.redo {
                     Some(_) => finished::refused_redo(&run, &shown, unconfirmed),
                     None => finished::refused_summary(
                         &run,
@@ -472,11 +484,103 @@ impl LoopState {
                         stop_refusal_guidance(&shown, true),
                         unconfirmed,
                     ),
-                }
+                };
+                (shown, reason)
             }
         };
-        self.finish_error(reason);
+        self.refuse_finished_continuation(lane, &shown, reason);
         false
+    }
+
+    /// Ends a finished run whose continuation was refused because of `error`, with `reason`.
+    /// For a lane input (`lane`), which has been received by now, the run and its lead are told
+    /// that it was and what to do about it.
+    fn refuse_finished_continuation(&mut self, lane: bool, error: &str, reason: String) {
+        use crate::sdk_finished as finished;
+        if !lane {
+            self.finish_error(reason);
+            return;
+        }
+        self.lane_failure = Some(finished::LaneContinuationFailure::classify(true, error));
+        self.finish_error(finished::refused_lane_input(
+            &self.task.run_id.to_string(),
+            error,
+            stop_refusal_guidance(error, true),
+        ));
+    }
+
+    /// Receives the lane input that woke this finished lane root, completes the run's pending
+    /// mark with it and proves the receipt. Nothing has been sent when it fails.
+    async fn accept_finished_lane_input(
+        &mut self,
+        plan: crate::sdk_finished::FinishedPlan,
+    ) -> bool {
+        use crate::sdk_finished as finished;
+        let run = self.task.run_id.to_string();
+        #[cfg(feature = "recovery-test-support")]
+        if let Some(runtime) = self.runtime() {
+            runtime
+                .finished_lane_probe(
+                    self.task.run_id,
+                    crate::lane_delivery::FinishedLaneBoundary::FinishedLaneRestored,
+                )
+                .await;
+        }
+        let Some(input) = self.receive_finished_lane_input() else {
+            self.lane_failure = Some(finished::LaneContinuationFailure::NotReceived);
+            self.finish_error(finished::lane_input_not_received(&run));
+            return false;
+        };
+        if let Err(detail) = self.complete_lane_mark(&input, plan) {
+            let reason = finished::inconsistent(&detail);
+            self.refuse_finished_continuation(true, &reason.clone(), reason);
+            return false;
+        }
+        #[cfg(feature = "recovery-test-support")]
+        if let Some(runtime) = self.runtime() {
+            runtime
+                .finished_lane_probe(
+                    self.task.run_id,
+                    crate::lane_delivery::FinishedLaneBoundary::FinishedLaneReceived,
+                )
+                .await;
+        }
+        true
+    }
+
+    /// Records the received lane `input` as the accepted input of the run's continuation, and
+    /// checks that its receipt and its place in the history are what the mark says.
+    fn complete_lane_mark(
+        &self,
+        input: &providers::provider::claude_agent_sdk::AcceptedInput,
+        plan: crate::sdk_finished::FinishedPlan,
+    ) -> Result<(), String> {
+        use crate::sdk_finished as finished;
+        let run = self.task.run_id.to_string();
+        providers::provider::claude_agent_sdk::accept_input(
+            &run,
+            input.clone(),
+            plan.unknown,
+            plan.completed,
+        )?;
+        let (Some(runtime), Some(thread)) = (self.runtime(), self.thread_id.as_deref()) else {
+            return Err("the run has no thread to prove its lane input on".to_owned());
+        };
+        let carry = finished::carry_start(
+            &self.context.messages,
+            self.context
+                .latest_checkpoint()
+                .map(|checkpoint| checkpoint.range.1),
+            plan.completed,
+        );
+        let raw_from = finished::raw_from(&self.context.messages, carry);
+        let received = runtime
+            .lane_input_proven(&run, thread, input)
+            .map_err(|error| format!("its lane receipt cannot be read: {error}"))?;
+        if !received || !finished::input_in_place(&self.context.messages, input, raw_from) {
+            return Err("its received lane input cannot be proved".to_owned());
+        }
+        Ok(())
     }
 
     /// A run restarted out of a sealed tool wait whose session was the SDK's: the wait has ended

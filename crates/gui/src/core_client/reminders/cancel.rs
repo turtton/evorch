@@ -79,13 +79,13 @@ impl Cancels {
         self.open.contains_key(target)
     }
 
-    /// What a row shows in place of its Cancel button.
-    pub(super) fn mark(&self, target: &Target, row: &ReminderId) -> Option<&'static str> {
+    /// Whether the Cancel of `row` waits, and if so whether its reply was lost.
+    pub(super) fn waiting(&self, target: &Target, row: &ReminderId) -> Option<bool> {
         let cancel = self.open.get(target).filter(|c| &c.row == row)?;
-        Some(match cancel.stage {
-            Stage::Checking { unknown: true, .. } => "Cancel unconfirmed…",
-            _ => "Cancelling…",
-        })
+        Some(matches!(
+            cancel.stage,
+            Stage::Checking { unknown: true, .. }
+        ))
     }
 
     pub(super) fn note(&self, target: &Target) -> Option<&str> {

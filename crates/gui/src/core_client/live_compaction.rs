@@ -294,6 +294,7 @@ mod tests {
                 text: "text".into(),
             },
             tool: None,
+            submission_id: None,
             context_len: None,
             compaction: operation.map(|operation| CompactionView {
                 origin: CompactionOrigin::Manual,

@@ -175,7 +175,8 @@ impl ProtocolVersion {
     /// Version 72 adds `LanesQuery::ListLeadAttention`, `LanesReply::LeadAttention`, `LeadAttentionPage`,
     /// `LaneDetail::attention_unreadable` and `LaneSummary::{latest_report_seq, latest_report_preview}`, which an
     /// earlier peer cannot decode (it denies unknown fields and variants).
-    pub const CURRENT: Self = Self(72);
+    /// Version 73 adds `CommittedMessage::submission_id`, which an earlier peer cannot decode (it denies unknown fields).
+    pub const CURRENT: Self = Self(73);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

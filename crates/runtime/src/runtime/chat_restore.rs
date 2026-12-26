@@ -781,6 +781,7 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(ResumeFence::confirms_explicitly),
                 },
+                ChatContinuation::Wake => super::child_renewal::FinishedEntry::Wake,
                 _ => super::child_renewal::FinishedEntry::Delivery,
             };
             use super::child_renewal::RootContinuation;

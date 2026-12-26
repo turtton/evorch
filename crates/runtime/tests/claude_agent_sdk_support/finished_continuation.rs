@@ -1,6 +1,7 @@
 //! What every E2E of a finished root's continuation checks of the new session's first request
 //! and of the turn after it (the summary and the restart binaries).
-use super::continuity::{assert_next_turn_reuses, host_first_input_texts};
+use super::continuity::{assert_next_turn_reuses_with, host_first_input_texts, instruction_blocks};
+use super::mock::Recorded;
 use super::no_boundary::{binding_of, stored_checkpoints, stored_messages};
 use super::tool_catalog::{
     assert_session_catalog, assert_wire_carries, mcp_tools, tool_use_ids, wire_catalog,
@@ -22,6 +23,14 @@ pub struct WireCall {
     position: Option<usize>,
 }
 
+/// The requests whose input holds `filter`: those of one run, where a rig has more than one.
+/// Every request for an empty filter.
+pub fn requests_with(rig: &Rig, filter: &str) -> Vec<Recorded> {
+    let mut requests = rig.mock.requests();
+    requests.retain(|request| request.body["messages"].to_string().contains(filter));
+    requests
+}
+
 /// What a continuation starts from: the requests the model has had, the checkpoints saved and
 /// the calls the fixture's history holds. Taken before the message is sent.
 pub struct Start {
@@ -40,7 +49,11 @@ impl Start {
     }
 
     pub fn of(rig: &Rig, run: RunId) -> Self {
-        let requests = rig.mock.requests();
+        Self::of_with(rig, run, "")
+    }
+
+    pub fn of_with(rig: &Rig, run: RunId, filter: &str) -> Self {
+        let requests = requests_with(rig, filter);
         let calls = wire_calls(&stored_messages(rig, run));
         // The wire's own call IDs are the host's: every call a request carried is in the history
         // under the same ID.
@@ -174,8 +187,21 @@ pub async fn assert_continued(
     start: &Start,
     unknown: bool,
 ) -> Vec<String> {
+    assert_continued_with("", rig, runtime, events, run, start, unknown).await
+}
+
+/// [`assert_continued`] over the requests [`requests_with`] `filter` names.
+pub async fn assert_continued_with(
+    filter: &str,
+    rig: &Rig,
+    runtime: &runtime::AgentRuntime,
+    events: &mut event_bus::EventReceiver,
+    run: RunId,
+    start: &Start,
+    unknown: bool,
+) -> Vec<String> {
     let before = start.before;
-    let requests = rig.mock.requests();
+    let requests = requests_with(rig, filter);
     assert_eq!(requests.len(), before + 1, "B is the only request");
     let b = &requests[before];
     assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
@@ -220,9 +246,17 @@ pub async fn assert_continued(
         .send_message(run, "the next normal turn".into())
         .unwrap();
     until_phase(events, run, AgentRunPhase::Waiting).await;
-    let requests = rig.mock.requests();
+    let requests = requests_with(rig, filter);
     let (b, n) = (&requests[before], &requests[before + 1]);
-    assert_next_turn_reuses(b, n);
+    // The run's own instructions, which a lane root does not share with the fixture's chats.
+    let instructions = instruction_blocks(&requests[before - 1]);
+    assert_eq!(instructions.len(), 1, "{instructions:?}");
+    assert_eq!(
+        instruction_blocks(b),
+        instructions,
+        "the boundary keeps the run's instructions"
+    );
+    assert_next_turn_reuses_with(b, n, &instructions);
     assert_wire_carries(n, &listed);
     texts
 }
