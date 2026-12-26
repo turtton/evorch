@@ -323,6 +323,36 @@ fn the_end_of_a_woken_lane_root_says_whether_its_input_was_received() {
     }
 }
 
+// Given: the refusals a parent gets for its finished child
+// When: they are read
+// Then: each says why and how the parent goes on, and none points at the root's Continue
+#[test]
+fn a_childs_refusals_send_the_parent_back_and_never_to_continue() {
+    let unconfirmed = child_stop_unconfirmed("run-9", "cause=not_recorded: no record.");
+    for needle in [
+        "run-9",
+        "cause=not_recorded",
+        "Nothing was sent",
+        "Send it again from this parent",
+        "start a new run",
+    ] {
+        assert!(unconfirmed.contains(needle), "{needle}: {unconfirmed}");
+    }
+    let refused = refused_child_summary("run-9", "the stage refused", " Guidance.");
+    for needle in [
+        "the stage refused",
+        " Guidance.",
+        "parent's message stays",
+        "nothing was sent for it",
+    ] {
+        assert!(refused.contains(needle), "{needle}: {refused}");
+    }
+    for reason in [unconfirmed, refused] {
+        assert!(!reason.contains("Continue"), "{reason}");
+        assert!(!reason.contains("root"), "{reason}");
+    }
+}
+
 fn plan(unanswered_first: bool) -> FinishedPlan {
     FinishedPlan {
         phase: FinishedPhase::Error,

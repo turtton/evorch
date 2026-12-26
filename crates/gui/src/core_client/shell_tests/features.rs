@@ -559,7 +559,7 @@ fn the_sandbox_review_is_a_global_default_saved_with_the_other_features() {
         screen.harness.get_by_label_contains("1 unsaved change");
         screen
             .harness
-            .get_by_label_contains("Yolo skips execution review");
+            .get_by_label_contains("Yolo runs shell commands without the sandbox");
         screen.capture(&format!("features-sandbox-review-{tag}"));
         screen.harness.get_by_label("Discard").click();
         screen.harness.run_steps(4);

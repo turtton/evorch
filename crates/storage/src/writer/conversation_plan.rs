@@ -4,7 +4,8 @@ use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::conversation_plan::{
     PlanApplied, PlanHistoryPage, PlanLinkBind, PlanLinkKind, PlanLinkProjection, PlanLinkView,
-    PlanReminderDetail, PlanReminderRead, PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
+    PlanReminderDetail, PlanReminderRead, PlanSummary, PlanSummaryWithLinks, PlanTaskRead,
+    PlanTreePage, PlanTreeWithLinks, PlanUpdate,
 };
 use crate::repo::conversation_plan::{self as repo, WriteRequest};
 
@@ -202,6 +203,20 @@ impl StorageHandle {
         self.lane_job(false, move |conn| repo::summary(conn, &thread))
     }
 
+    /// [`Self::conversation_plan_summary`] and the links the thread's plan currently has,
+    /// read in one snapshot. A link whose row, lane or receipts cannot be read is left out and
+    /// counted; one that has ended is left out without being counted.
+    ///
+    /// # Errors
+    /// `Tombstoned`, a database error or a closed writer.
+    pub fn conversation_plan_summary_with_links(
+        &self,
+        thread_id: &str,
+    ) -> Result<PlanSummaryWithLinks, StorageError> {
+        let thread = thread_id.to_owned();
+        self.lane_job(false, move |conn| repo::summary_with_links(conn, &thread))
+    }
+
     /// The marker of the plan the runtime's reminder compares from one request to the next, with its
     /// open leaves and what follows them when `detail` is set. One read, no plan text.
     ///
@@ -233,6 +248,24 @@ impl StorageHandle {
         let (thread, cursor) = (thread_id.to_owned(), cursor.map(str::to_owned));
         self.lane_job(false, move |conn| {
             repo::tree_page(conn, &thread, cursor.as_deref(), limit)
+        })
+    }
+
+    /// [`Self::conversation_plan_tree`] and the links the thread's plan currently has, read
+    /// in one snapshot (one page, one transaction). A link whose row, lane or receipts cannot
+    /// be read is left out and counted; one that has ended is left out without being counted.
+    ///
+    /// # Errors
+    /// As [`Self::conversation_plan_tree`], and a database error.
+    pub fn conversation_plan_tree_with_links(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<PlanTreeWithLinks, StorageError> {
+        let (thread, cursor) = (thread_id.to_owned(), cursor.map(str::to_owned));
+        self.lane_job(false, move |conn| {
+            repo::tree_page_with_links(conn, &thread, cursor.as_deref(), limit)
         })
     }
 

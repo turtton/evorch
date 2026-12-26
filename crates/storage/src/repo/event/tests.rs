@@ -266,7 +266,8 @@ fn rejected_event_does_not_advance_accounting() {
 fn day_start_floors_to_utc_midnight_and_rejects_overflow() {
     // Given: UTC 二日目の途中と i64 範囲外の壁時計
     let second_day = UNIX_EPOCH + Duration::from_nanos(NANOS_PER_DAY as u64 + 7);
-    let overflow = UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64 + 1);
+    // Windows の SystemTime は 100ns 刻みなので、範囲外は 100ns 超過で表す。
+    let overflow = UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64 + 100);
 
     // When: 日の開始を算出する
     let start = accounting::day_start_ns(second_day).unwrap();

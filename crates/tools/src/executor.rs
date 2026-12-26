@@ -14,7 +14,7 @@ use sandbox::{
 };
 
 use crate::error::ToolError;
-use crate::network_guard::NetworkGuardError;
+use crate::network_guard::{DestinationChecks, NetworkGuardError};
 use crate::origin::derive_content_origin;
 use crate::post_edit::{PostEditHook, PostEditInput, PostEditOutcome};
 use crate::result::{RetryInterruption, ToolResult};
@@ -136,6 +136,13 @@ pub struct ToolExecutionContext {
     /// reading it as text. Like `video` it reaches only a plain `read`; every other call, a
     /// `run_js` program's included, reads as before. Not compared by `PartialEq`.
     pub refuse_video: bool,
+    /// Set for a call of an executor confined by [`ToolExecutor::deny_host_access`]; the
+    /// executor overwrites it on every call. Not compared by `PartialEq`.
+    pub host_access_denied: bool,
+    /// Which destinations `web_fetch` and `web_search` refuse. Only
+    /// [`PreparedToolCall::with_web_destination_checks`] can relax it; every other entry
+    /// point of the executor puts it back to `Enforced`. Not compared by `PartialEq`.
+    pub web_destination_checks: DestinationChecks,
 }
 
 pub use crate::tools::browser::BrowserUploadApproval;
@@ -1077,6 +1084,7 @@ impl ToolExecutor {
         }
         let ctx = ToolExecutionContext {
             call_id: Some(call_id.into()),
+            web_destination_checks: DestinationChecks::Enforced,
             ..ctx.clone()
         };
         self.execute_inner(&ctx, tool_name, call_id, args, None, None)
@@ -1201,10 +1209,18 @@ impl ToolExecutor {
                 }
             }
         }
+        let host_access_denied = self
+            .host_access_denied
+            .load(std::sync::atomic::Ordering::SeqCst);
         let call_ctx = ToolExecutionContext {
             file_scope,
             video: video_for_call(ctx, tool_name),
             refuse_video: refuse_video_for_call(ctx, tool_name),
+            host_access_denied,
+            web_destination_checks: match tool_name {
+                "web_fetch" | "web_search" if !host_access_denied => ctx.web_destination_checks,
+                _ => DestinationChecks::Enforced,
+            },
             ..ctx.clone()
         };
         let ctx = &call_ctx;

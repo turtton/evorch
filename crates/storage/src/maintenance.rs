@@ -33,3 +33,5 @@ pub(crate) fn invalid(message: impl Into<String>) -> crate::StorageError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;

@@ -53,7 +53,7 @@ fn chat_with_two_calls(rig: &Rig) -> RunId {
 /// the result (`history_read` counts the text, call and result blocks of the messages but the
 /// System one). Read from the host's own stored history, which names a call by the ID the old
 /// session's wire gave it, not from the checkpoint under test.
-struct WireCall {
+pub(super) struct WireCall {
     id: String,
     name: String,
     /// The first line of the result the host stored for the call.
@@ -84,50 +84,7 @@ impl Start {
 
     pub(super) fn of_with(rig: &Rig, run: RunId, filter: &str) -> Self {
         let requests = requests_with(rig, filter);
-        let raw = stored_messages(rig, run);
-        let mut calls: Vec<WireCall> = Vec::new();
-        let mut offset = 0;
-        let mut results: Vec<(String, String, usize)> = Vec::new();
-        for message in raw.iter().filter(|message| message["role"] != "system") {
-            for block in message["content"].as_array().into_iter().flatten() {
-                match block["type"].as_str() {
-                    Some("tool_use") => calls.push(WireCall {
-                        id: block["id"].as_str().unwrap().to_owned(),
-                        name: block["name"].as_str().unwrap().to_owned(),
-                        result: None,
-                        position: None,
-                    }),
-                    Some("tool_result") => {
-                        let text = match &block["content"] {
-                            Value::String(text) => text.clone(),
-                            parts => parts
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|part| part["text"].as_str())
-                                .collect(),
-                        };
-                        let first = text.lines().next().unwrap_or_default().to_owned();
-                        results.push((
-                            block["tool_call_id"].as_str().unwrap().to_owned(),
-                            first,
-                            offset,
-                        ));
-                    }
-                    _ => {}
-                }
-                offset += usize::from(matches!(
-                    block["type"].as_str(),
-                    Some("text" | "tool_use" | "tool_result")
-                ));
-            }
-        }
-        for call in &mut calls {
-            if let Some((_, text, at)) = results.iter().find(|(id, ..)| *id == call.id) {
-                call.result = Some(text.clone());
-                call.position = Some(*at);
-            }
-        }
+        let calls = wire_calls(&stored_messages(rig, run));
         // The wire's own call IDs are the host's: every call a request carried is in the history
         // under the same ID.
         for request in &requests {
@@ -146,10 +103,58 @@ impl Start {
     }
 }
 
+/// The calls of a stored history, each with what it got back.
+pub(super) fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
+    let mut calls: Vec<WireCall> = Vec::new();
+    let mut offset = 0;
+    let mut results: Vec<(String, String, usize)> = Vec::new();
+    for message in raw.iter().filter(|message| message["role"] != "system") {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => calls.push(WireCall {
+                    id: block["id"].as_str().unwrap().to_owned(),
+                    name: block["name"].as_str().unwrap().to_owned(),
+                    result: None,
+                    position: None,
+                }),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        parts => parts
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect(),
+                    };
+                    let first = text.lines().next().unwrap_or_default().to_owned();
+                    results.push((
+                        block["tool_call_id"].as_str().unwrap().to_owned(),
+                        first,
+                        offset,
+                    ));
+                }
+                _ => {}
+            }
+            offset += usize::from(matches!(
+                block["type"].as_str(),
+                Some("text" | "tool_use" | "tool_result")
+            ));
+        }
+    }
+    for call in &mut calls {
+        if let Some((_, text, at)) = results.iter().find(|(id, ..)| *id == call.id) {
+            call.result = Some(text.clone());
+            call.position = Some(*at);
+        }
+    }
+    calls
+}
+
 /// The checkpoint text shows each call the fixture made once, by the ID the old session's wire
 /// gave it, with the result's class and the original position of the result and the
 /// result's own text; a fixture that made no call leaves no record of one.
-fn assert_calls_recorded(text: &str, calls: &[WireCall]) {
+pub(super) fn assert_calls_recorded(text: &str, calls: &[WireCall]) {
     assert_eq!(
         text.matches("呼出し=\"").count(),
         calls.len(),

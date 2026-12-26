@@ -6,6 +6,8 @@ Proposed. The direction was agreed with the user: JS only, no npm, and decide ad
 
 A prototype was merged into main with the feature **off by default**. The evaluation has been completed (two stages). Its conclusion is that the feature should **stay off by default** for now. A GUI switch in the Agent features settings is planned, and it is not merged yet.
 
+Amended on 2026-12-26: in `yolo`, a `shell` call made from `run_js` runs on the host; the `run_js` worker itself stays sandboxed ([ADR 0055](0055-yolo-without-sandbox-and-destination-checks.md)).
+
 ## Context
 
 Some agent tools (oh-my-pi, senpi) provide an `eval` tool that runs JS or Python code which can call the agent's own tools. Similar ideas exist in Cloudflare's Code Mode and Anthropic's "code execution with MCP": tools are exposed as a code API, and intermediate results are processed without returning to the context. Cloudflare runs such code in a sandbox that can reach only the tools passed in.

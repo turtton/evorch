@@ -432,6 +432,9 @@ pub const DIAGNOSTIC_SITE_PREFIX: &str = "site=";
 /// approved a request with neither automatic review nor a user prompt. It is
 /// distinct from the plain `approved` verdict of a reviewed approval.
 pub const ESCALATION_VERDICT_YOLO: &str = "approved without review (yolo mode)";
+/// Diagnostic of a shell start that asked for no escalation but runs unsandboxed.
+pub const ESCALATION_VERDICT_YOLO_UNSANDBOXED: &str =
+    "allowed to start without sandbox or review (yolo mode)";
 
 /// `ESCALATION_REVIEW` verdict recorded when the `auto` gate let a `gh` write to a
 /// repository the account owns run without asking the reviewing model (ADR 0033).

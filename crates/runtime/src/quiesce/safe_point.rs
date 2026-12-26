@@ -35,11 +35,8 @@ impl LoopState {
         let Some(runtime) = self.runtime() else {
             return SafePointOutcome::Continue;
         };
-        if self
-            .intent_activity_failed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            self.finish_error("durable intent persistence failed".into());
+        if let Some(cause) = self.intent_activity_failed.get().cloned() {
+            self.finish_persistence_error("durable intent persistence failed", cause);
             return SafePointOutcome::Exit;
         }
         if runtime.shared.quiesce.running() && self.acknowledge_restart_shell_results().is_ok() {

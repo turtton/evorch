@@ -11,7 +11,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, InvalidHeaderValue}
 use serde_json::{Value, json};
 
 use super::{SearchError, SearchOptions, SearchProvider, SearchResults, count_search_results};
-use crate::network_guard::{NetworkGuard, NetworkGuardError};
+use crate::network_guard::{DestinationChecks, NetworkGuard, NetworkGuardError};
 
 /// Responses API の単発リクエストを担う transport 境界。
 #[async_trait]
@@ -21,6 +21,16 @@ pub trait ResponsesTransport: Send + Sync {
     /// # Errors
     /// 非 2xx・timeout・通信失敗・JSON 解析失敗を [`SearchError`] に写像する。
     async fn create_response(&self, body: &Value) -> Result<Value, SearchError>;
+
+    /// [`ResponsesTransport::create_response`] with the caller's destination checks. A
+    /// transport that does not go through a [`NetworkGuard`] has none to apply.
+    async fn create_response_with(
+        &self,
+        body: &Value,
+        _checks: DestinationChecks,
+    ) -> Result<Value, SearchError> {
+        self.create_response(body).await
+    }
 }
 
 /// OpenAI 検索用の資格情報。token は Debug・ログ・metadata に公開しない。
@@ -75,9 +85,18 @@ impl NetworkGuardResponsesTransport {
 #[async_trait]
 impl ResponsesTransport for NetworkGuardResponsesTransport {
     async fn create_response(&self, body: &Value) -> Result<Value, SearchError> {
+        self.create_response_with(body, DestinationChecks::Enforced)
+            .await
+    }
+
+    async fn create_response_with(
+        &self,
+        body: &Value,
+        checks: DestinationChecks,
+    ) -> Result<Value, SearchError> {
         let response = self
             .guard
-            .post_json(&self.endpoint, self.headers.clone(), body)
+            .post_json_with(&self.endpoint, self.headers.clone(), body, checks)
             .await
             .map_err(map_guard_error)?;
         if !response.status.is_success() {
@@ -181,7 +200,7 @@ impl SearchProvider for OpenAiResponsesProvider {
     ) -> Result<SearchResults, SearchError> {
         let response = self
             .transport
-            .create_response(&self.request_body(query))
+            .create_response_with(&self.request_body(query), options.destination_checks)
             .await?;
         parse_response(&response, options)
     }
@@ -325,8 +344,14 @@ mod tests {
     #[test]
     fn bounds_citations_after_deduplication_and_accepts_uncited_answers() {
         for (max_results, count) in [(Some(0), 0), (Some(1), 1), (Some(10), 2), (None, 2)] {
-            let result =
-                parse_response(&response(), &SearchOptions { max_results }).expect("parse");
+            let result = parse_response(
+                &response(),
+                &SearchOptions {
+                    max_results,
+                    ..Default::default()
+                },
+            )
+            .expect("parse");
             assert_eq!(result.result_count, count);
             assert!(result.content.starts_with("Answer.\nMore."));
         }

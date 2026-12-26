@@ -157,8 +157,10 @@ buttons and a Reminders bell icon (accessible name and tooltip "Reminders"; draw
 the thread's reminders are readable), wrapping in the same order when narrow. The shield
 shows only the running global escalation mode ("Auto", "Ask me", "Deny", "Yolo") beside the
 glyph; its accessible name stays "Escalation: <mode>". Its popover offers
-Auto (review purpose and safety), Ask me, Deny, and a warning-marked Yolo (skip
-review and confirmation), plus an Auto-only "Ask me when automatic review denies
+Auto (review purpose and safety), Ask me, Deny, and a warning-marked Yolo (no
+review or confirmation; while it is selected a warning says shell runs without the
+sandbox and web_fetch and web_search without NetworkGuard's HTTPS and address
+checks), plus an Auto-only "Ask me when automatic review denies
 a call" toggle. Changes are saved globally before taking effect in all projects
 and threads. Stop halts the current run; a stopped run with
 live subagents shows Stop subagents for the subtree. Both tooltips name the scope.

@@ -293,6 +293,11 @@ impl PublicationToken {
     pub(crate) fn incarnation(&self) -> String {
         self.0.incarnation.to_string()
     }
+
+    /// Whether both are the fence of one execution: a replaced execution gets a new one.
+    pub(crate) fn same_execution(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn commit<T>(
         &self,
         publish: impl FnOnce() -> Result<T, String>,

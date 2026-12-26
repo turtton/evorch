@@ -2533,6 +2533,7 @@ impl AgentRuntime {
         reason: &str,
         follow_plan: bool,
         summary: Option<&'static str>,
+        cause: Option<&str>,
     ) -> Result<(), LaneError> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());
@@ -2567,10 +2568,7 @@ impl AgentRuntime {
             lane.management_revision,
             event_bus::LaneReportInput {
                 status: LaneStatus::Failed,
-                summary: summary.map_or_else(
-                    || "Runtime execution or recovery failed; inspect the run diagnostic.".into(),
-                    |fixed| format!("{fixed} (run {run})"),
-                ),
+                summary: harness_failure_summary(summary, cause, run),
                 artifact_refs: Vec::new(),
                 artifact_revision: None,
                 failure_episode: Some(format!("harness:{run}:{}:{episode}", lane.generation)),
@@ -2594,6 +2592,28 @@ impl AgentRuntime {
         }
         Ok(())
     }
+}
+
+/// The harness failure sentence (or the `fixed` one of a refused continuation, with its run),
+/// followed by as much of the run's storage error as a summary holds. The error is redacted so
+/// that the secret guard cannot refuse the report for it.
+fn harness_failure_summary(fixed: Option<&str>, cause: Option<&str>, run: RunId) -> String {
+    let mut summary = fixed.map_or_else(
+        || "Runtime execution or recovery failed; inspect the run diagnostic.".into(),
+        |fixed| format!("{fixed} (run {run})"),
+    );
+    if let Some(cause) = cause {
+        let redactor = secret_guard::SecretRedactor::from_env();
+        summary.push_str(" Cause: ");
+        summary.extend(
+            secret_guard::redact_text_to_fixed_point(&redactor, cause)
+                .text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c }),
+        );
+        summary.truncate(summary.floor_char_boundary(event_bus::LANE_SUMMARY_MAX_BYTES));
+    }
+    summary
 }
 
 impl crate::agent_loop::LoopState {

@@ -17,9 +17,12 @@ fn scope(db: &Database) {
         )
         .unwrap();
 }
+/// Windows `SystemTime` counts in steps of 100 ns, so the clocks below are multiples of it.
+const TICK: u64 = 100;
+
 fn event(db: &Database, at: u64, kind: impl Into<EventKind>) -> i64 {
     let mut event = Event::new(kind);
-    event.meta.wall_clock = UNIX_EPOCH + Duration::from_nanos(at);
+    event.meta.wall_clock = UNIX_EPOCH + Duration::from_nanos(at * TICK);
     append_event(
         &db.conn,
         None,
@@ -44,7 +47,7 @@ fn receipt(db: &Database, id: &str, seq: i64, at: i64, status: &str, text: &str)
     db.conn.execute(
         "INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,acceptance_seq)
          VALUES (?1,'run','run',?2,?3,?4,0,?5)",
-        params![id,text,status,at,seq],
+        params![id,text,status,at * TICK as i64,seq],
     ).unwrap();
 }
 fn prompt() -> LifecycleEvent {
@@ -236,14 +239,14 @@ fn freeze_is_append_stable_but_detects_receipt_replacement_and_hole_reuse() {
         let s = db.history_snapshot("thread", None).unwrap().unwrap();
         prepared(&s, h, Direction::Forward).freeze
     };
-    db.conn.execute("INSERT INTO events(id,schema_version,monotonic_ns,wall_clock_ns,kind,subkind,run_id,payload) VALUES (?1,1,0,20,'Message','MessageCompleted','new',?2)",params![h,payload]).unwrap();
+    db.conn.execute("INSERT INTO events(id,schema_version,monotonic_ns,wall_clock_ns,kind,subkind,run_id,payload) VALUES (?1,1,0,2000,'Message','MessageCompleted','new',?2)",params![h,payload]).unwrap();
     let stored = super::index::state(&db.conn, "new").unwrap().unwrap();
     assert_eq!(stored.phase, 2);
     assert_eq!(stored.generation, Some(0));
     super::index::append_hook(
         &db.conn,
         h,
-        20,
+        2000,
         super::index::Representation::Original(&serde_json::from_str(&payload).unwrap()),
     );
     let s = db.history_snapshot("thread", None).unwrap().unwrap();
@@ -296,11 +299,11 @@ fn legacy_order_of_trailing_input_at_maximum_event_id_is_preserved() {
         text: "answer".into(),
     });
     let payload = serde_json::to_string(&kind).unwrap();
-    db.conn.execute("INSERT INTO events(id,schema_version,monotonic_ns,wall_clock_ns,kind,subkind,run_id,payload) VALUES (9223372036854775807,1,0,10,'Message','MessageCompleted','run',?1)",[payload]).unwrap();
+    db.conn.execute("INSERT INTO events(id,schema_version,monotonic_ns,wall_clock_ns,kind,subkind,run_id,payload) VALUES (9223372036854775807,1,0,1000,'Message','MessageCompleted','run',?1)",[payload]).unwrap();
     super::index::append_hook(
         &db.conn,
         i64::MAX,
-        10,
+        1000,
         super::index::Representation::Original(&kind),
     );
     receipt(&db, "tail", 1, 20, "delivered", "tail");

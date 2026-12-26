@@ -2,7 +2,12 @@
 //! named pipe (#1954). New private directories have a protected DACL. Files and directories
 //! inside inherit it.
 #![cfg(windows)]
+mod files;
 mod private_file;
+pub use files::{
+    Disposition, FileId, ObjectInfo, available_space, exact_path, object_info, open_object,
+    open_private_file, plain_file_name, private_file, volume_serial,
+};
 pub use private_file::create_file;
 
 use std::{

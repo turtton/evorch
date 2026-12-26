@@ -621,11 +621,18 @@ pub(crate) fn close_lane_in(
             &l.thread_id,
         )?);
     }
-    // The lead is told whoever closed. The close wakes nothing else and stops nothing.
+    // A lead's own close is confirmed by its tool result, so it queues no notice to itself;
+    // a person's close and a remote lead's terminal journal row still do. The close wakes
+    // nothing else and stops nothing.
     let destination = l
         .lead_thread_id
         .clone()
         .ok_or_else(|| err(LaneOperationError::NotAttached))?;
+    if let LaneCloser::Lead { thread_id, .. } = &r.closer
+        && *thread_id == destination
+    {
+        return Ok(result);
+    }
     crate::repo::lane_delivery::enqueue(
         tx,
         LaneNotification {

@@ -405,7 +405,13 @@ fn backup_collision_and_insufficient_space_fail_before_payload_mutation() {
 #[test]
 fn cursor_null_unicode_and_unrelated_events_remain_semantically_unchanged() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("space #? 日本語.db");
+    // Windows names cannot hold `?`; the rest still needs escaping in the preview URI.
+    let name = if cfg!(windows) {
+        "space #% 日本語.db"
+    } else {
+        "space #? 日本語.db"
+    };
+    let path = dir.path().join(name);
     let mut cursor_null = event(Some("タイトル"), "completed", Some("結果"));
     if let event_bus::EventKind::Orchestrator(OrchestratorEvent::TaskProgressed {
         progress, ..

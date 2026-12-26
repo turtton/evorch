@@ -448,6 +448,15 @@ impl LoopState {
         }
         let (shown, reason) = match error {
             crate::compaction::CompactionError::Finished(reason) => (reason.clone(), reason),
+            other if self.task.parent.is_some() => {
+                let shown = other.to_string();
+                let reason = finished::refused_child_summary(
+                    &run,
+                    &shown,
+                    stop_refusal_guidance(&shown, false),
+                );
+                (shown, reason)
+            }
             other => {
                 let shown = other.to_string();
                 let reason = finished::refused_summary(

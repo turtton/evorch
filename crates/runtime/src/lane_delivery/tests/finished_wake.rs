@@ -336,6 +336,7 @@ async fn a_fixed_reason_is_stored_with_the_run_it_is_about() {
             "runtime_failed",
             false,
             Some("Why, and next."),
+            None,
         )
         .unwrap();
 

@@ -184,11 +184,13 @@ async fn follow_up_that_leaves_the_sdk_continues() {
     assert_eq!(stub.asked().len(), 1);
 }
 
-// Given: a finished child whose history the SDK backend answered in, and one that it did not
-// When: its parent asks whether it can be continued
-// Then: only the SDK child is not continuable, with a reason; sending to it is refused too
+// Given: a finished child whose history the SDK backend answered in and whose SDK session is
+//        gone, and one that it did not answer
+// When: its parent asks whether it can be continued, and each is restored as its parent's own
+//       send and as any other delivery
+// Then: both are continuable; only the parent's send restores the SDK child, from a host summary
 #[tokio::test]
-async fn finished_sdk_child_is_not_continuable_and_says_why() {
+async fn a_finished_sdk_child_is_continued_only_by_its_parents_send() {
     let (fixture, _) = fixture_with(|_, _| true);
     let parent = fixture.terminal().await;
     let spawn_child = || {
@@ -211,28 +213,33 @@ async fn finished_sdk_child_is_not_continuable_and_says_why() {
     save_pins(&fixture, sdk_child, sdk_answered());
     save_pins(&fixture, native_child, vec![pin("@backend", 0, "native")]);
 
-    let reason = fixture
-        .runtime
-        .continuation_availability(parent, sdk_child)
-        .unwrap_err();
-    assert!(reason.contains("Claude Agent SDK") && reason.contains("new run or thread"));
-    fixture
-        .runtime
-        .continuation_availability(parent, native_child)
-        .unwrap();
+    for child in [sdk_child, native_child] {
+        fixture
+            .runtime
+            .continuation_availability(parent, child)
+            .unwrap();
+    }
 
     let store = fixture.runtime.shared.run_store.get().unwrap();
-    let bundle = store.restore_bundle(sdk_child).unwrap().unwrap();
-    let descriptor: RunRestoreDescriptor =
-        serde_json::from_str(&bundle.record.config_json).unwrap();
-    let refusal = fixture.runtime.renewed_child_state(&bundle, &descriptor);
-    assert!(matches!(
-        refusal,
-        Err(RuntimeError::RunRestoreFailed {
-            reason: RunRestoreFailure::UnsupportedConfig(_),
-            ..
-        })
-    ));
+    for (child, basis) in [
+        (sdk_child, Some(crate::sdk_finished::Basis::Input)),
+        (native_child, None),
+    ] {
+        let bundle = store.restore_bundle(child).unwrap().unwrap();
+        let descriptor: RunRestoreDescriptor =
+            serde_json::from_str(&bundle.record.config_json).unwrap();
+        let (_, needed) = fixture
+            .runtime
+            .renew_child(
+                &bundle,
+                &descriptor,
+                crate::runtime::child_renewal::ChildEntry::ParentSend,
+            )
+            .unwrap();
+        assert_eq!(needed, basis, "{child}");
+        let other = fixture.runtime.renewed_child_state(&bundle, &descriptor);
+        assert_eq!(other.is_ok(), basis.is_none(), "{child}: {:?}", other.err());
+    }
 }
 
 fn chain_pin(profile: &str) -> crate::RoutePinRecord {
