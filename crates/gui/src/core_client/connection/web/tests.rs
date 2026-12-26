@@ -2729,6 +2729,71 @@ async fn resend_from_the_screen_posts_the_stored_message_and_settles_the_bubble(
     assert!(rig.outbox().is_empty(), "taken in: {:?}", rig.outbox());
 }
 
+// Given: a message of this page, answered at once, or lost and then sent again with Resend
+// When: the core takes it in
+// Then: its bubble waits for its row, and the Resend is over
+#[tokio::test]
+async fn a_reply_or_a_resend_leaves_the_bubble_waiting_for_its_row() {
+    use crate::core_client::web_shell::outbox::State;
+    for lost in [false, true] {
+        let adapter = Adapter::new();
+        let rig = Rig::start(adapter.clone());
+        rig.installed().await;
+        if lost {
+            adapter.inner().commands.push_back(network());
+        }
+        {
+            let mut shared = rig.screen.shared.lock().unwrap();
+            shared.web_outbox.activate();
+            shared
+                .web_outbox
+                .begin(tid("t1"), "words".to_owned(), Some("sub-1".into()));
+            shared.sending.insert("t1".into());
+        }
+        rig.actions
+            .send(Action::Command {
+                command: full_chat("t1", "sub-1", "words"),
+                draft: Some(("t1".into(), 1)),
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        if lost {
+            assert_eq!(rig.outbox(), [("words".to_owned(), State::Unconfirmed)]);
+            let posts = adapter.commands();
+            let request = {
+                let mut shared = rig.screen.shared.lock().unwrap();
+                let request = shared.web_outbox.entries()[0].request.clone().unwrap();
+                shared.web_outbox.resending(&request, true, None);
+                request
+            };
+            adapter
+                .inner()
+                .receipts
+                .push_back(Ok(CommandReceiptState::Unknown));
+            rig.actions
+                .send(Action::Web(
+                    crate::core_client::connection::WebAction::Resend(request),
+                ))
+                .await
+                .unwrap();
+            rig.until("the message is posted again", |rig| {
+                rig.adapter.commands() == posts + 1
+            })
+            .await;
+            rig.settle().await;
+        }
+        assert_eq!(
+            rig.outbox(),
+            [("words".to_owned(), State::Accepted)],
+            "lost: {lost}"
+        );
+        let shared = rig.screen.shared.lock().unwrap();
+        let entry = &shared.web_outbox.entries()[0];
+        assert!(entry.accepted_at.is_some() && !entry.busy);
+    }
+}
+
 // Given: a message the screen shows as sending, and the adapter refuses it before the backend
 //        sees it (413, no request id), or the reply is lost
 // When: the answer arrives

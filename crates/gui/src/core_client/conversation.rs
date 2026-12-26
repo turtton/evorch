@@ -52,6 +52,7 @@ use crate::theme::widgets::{
     metric_detailed, pane_root, pending_button, soft_frame,
 };
 
+mod body_place;
 mod btw;
 pub(super) mod compact_lane;
 mod composer;
@@ -381,6 +382,8 @@ pub struct ConversationIo<'a> {
     /// The replacement has lasted long enough to be shown: the controls that change state
     /// are drawn disabled.
     pub sync_shown: bool,
+    /// The moment this frame is judged at, for the deadline of a bubble.
+    pub(crate) frame_at: web_time::Instant,
 }
 
 impl ConversationIo<'_> {
@@ -765,6 +768,19 @@ pub fn show(
                             });
                     });
                 layout_probe::record(ui.ctx(), layout_probe::Slot::Band, band_panel.response.rect);
+                // The panel is placed by last pass's height, which clips a queue line that just
+                // appeared: its words would be drawn nowhere, as their bubble is already hidden.
+                let key = composer_id.with("progress-height");
+                let height = band_panel.response.rect.height();
+                let changed = ui.data_mut(|data| {
+                    let prior = data.get_temp::<f32>(key);
+                    data.insert_temp(key, height);
+                    prior.is_none_or(|prior| (prior - height).abs() > 0.5)
+                });
+                if changed {
+                    ui.ctx().request_discard("progress band height changed");
+                    ui.ctx().request_repaint();
+                }
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
@@ -1585,10 +1601,26 @@ fn thread_transcript(
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
             }
+            let place_of = |submission: &str| body_place::place(io, thread, submission);
             if io.web_outbox.desktop() {
-                super::web_shell::outbox::show_desktop(ui, io.web_outbox, thread, held, effects);
+                super::web_shell::outbox::show_desktop(
+                    ui,
+                    io.web_outbox,
+                    thread,
+                    held,
+                    &place_of,
+                    io.frame_at,
+                    effects,
+                );
             } else {
-                super::web_shell::outbox::show(ui, io.web_outbox, thread, effects);
+                super::web_shell::outbox::show(
+                    ui,
+                    io.web_outbox,
+                    thread,
+                    &place_of,
+                    io.frame_at,
+                    effects,
+                );
             }
         },
         effects,
@@ -1889,15 +1921,7 @@ fn queued_receipts<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a InputRece
     cache
         .receipts
         .values()
-        .filter(|r| {
-            &r.thread == thread
-                && matches!(
-                    r.state,
-                    InputReceiptState::Accepted
-                        | InputReceiptState::Dropped
-                        | InputReceiptState::Unknown
-                )
-        })
+        .filter(|r| queue::is_queued(r, thread))
         .collect()
 }
 
@@ -2898,6 +2922,7 @@ mod tests {
             continue_outcomes: &Default::default(),
             syncing: false,
             sync_shown: false,
+            frame_at: web_time::Instant::now(),
         };
         let mut harness = Harness::builder()
             .allow_missing_glyphs()
@@ -2986,6 +3011,7 @@ mod tests {
                         continue_outcomes: &outcomes,
                         syncing: false,
                         sync_shown: false,
+                        frame_at: web_time::Instant::now(),
                     };
                     let activity = Activity {
                         root_active,
@@ -3063,6 +3089,7 @@ mod tests {
                         continue_outcomes: &Default::default(),
                         syncing: false,
                         sync_shown: false,
+                        frame_at: web_time::Instant::now(),
                     };
                     let activity = activity(&cache, &thread, Some(&root));
                     let mut effects = Vec::new();

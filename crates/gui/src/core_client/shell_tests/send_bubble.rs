@@ -10,6 +10,8 @@ use super::composer::file;
 use super::*;
 use crate::core_client::conversation::{Reattach, layout_probe};
 
+mod row;
+
 const BUBBLE: &str = "Message not yet in the conversation";
 const RESTORE: &str = "Restore to composer";
 
@@ -259,7 +261,7 @@ fn nothing_is_queued_in_the_pass_that_handles_the_click() {
 }
 
 #[test]
-fn an_accepted_message_leaves_no_bubble_and_keeps_new_typing() {
+fn an_accepted_message_keeps_its_bubble_and_new_typing() {
     let mut screen = idle();
     type_message(&mut screen, "held words");
     click_frame(&mut screen, "Send");
@@ -267,11 +269,13 @@ fn an_accepted_message_leaves_no_bubble_and_keeps_new_typing() {
     let submission = submission(&screen);
     {
         let mut shared = screen.shared.lock().unwrap();
-        shared.web_outbox.desktop_settled(&submission);
+        shared
+            .web_outbox
+            .accepted(&submission, web_time::Instant::now());
         shared.sending.remove("thr-1");
     }
     screen.harness.run_steps(1);
-    assert_eq!(bubbles(&screen), 0);
+    assert!(bubble_shows(&screen, "held words"));
     assert_eq!(composer_text(&screen), "next");
 }
 

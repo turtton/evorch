@@ -114,6 +114,29 @@ pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
         || !composing::shown(cache, Scope::Thread(thread)).is_empty()
 }
 
+/// Whether this cut draws, in the view of `thread`, the row of the message sent as
+/// `submission` with its words: a row whose body is not read yet shows only that it is loading.
+pub(super) fn shows_submission(cache: &Cache, thread: &ThreadId, submission: &str) -> bool {
+    cache
+        .history
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .rev()
+        .any(|message| {
+            message.role == MessageRole::User
+                && message
+                    .submission_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == submission)
+                && cache.shows_in_thread(message)
+                && match &message.content {
+                    MessageContent::Inline { .. } => true,
+                    MessageContent::Body(body) => cache.bodies.contains_key(body.body_id.as_str()),
+                }
+        })
+}
+
 fn rows_match(
     cache: &Cache,
     thread: &ThreadId,

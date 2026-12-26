@@ -6,6 +6,7 @@ use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::{Activity, ConversationIo, ConversationPane, composer};
 use crate::core_client::shell::Effect;
+use crate::core_client::web_shell::outbox;
 use crate::panes::transcript_widgets::event_line;
 use crate::theme::icons;
 use crate::theme::text::{h2, h3};
@@ -86,11 +87,22 @@ pub(super) fn new_chat(
                             .as_ref()
                             .filter(|held| held.thread == *thread)
                             .map(|held| held.text.as_str());
-                        crate::core_client::web_shell::outbox::show_desktop(
+                        // Neither a transcript nor a queue is drawn on this screen.
+                        outbox::show_desktop(
                             ui,
                             io.web_outbox,
                             thread,
                             held,
+                            &|_| outbox::Place::Bubble,
+                            io.frame_at,
+                            effects,
+                        );
+                    } else if io.web_outbox.is_active() {
+                        outbox::show_new_conversation(
+                            ui,
+                            io.web_outbox,
+                            thread,
+                            io.frame_at,
                             effects,
                         );
                     }
