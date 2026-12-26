@@ -19,8 +19,9 @@ use secret_guard::{SecretRedactor, project_window};
 use serde_json::{Value, json};
 use tools::ToolResult;
 
-use super::{Shared, read_json};
+use super::{PendingRuns, Reservation, Shared, read_json};
 use crate::output;
+use crate::pins::PinnedRun;
 use crate::report::{self, Report};
 use crate::runner::{BASELINE, CANDIDATE};
 
@@ -70,22 +71,37 @@ pub(super) struct Launch {
     pub purpose: Purpose,
     pub repeat: u32,
     pub problem: String,
-    /// The inputs digest pinned at the start; the evaluation refuses to run on others.
-    pub approved_digest: String,
+    /// The configurations the evaluation runs on, held for its job; their
+    /// digest is the approval the process carries.
+    pub pinned: Box<PinnedRun>,
 }
 
-fn unused_dir(base: PathBuf) -> PathBuf {
-    if !base.exists() {
-        return base;
-    }
+/// The first of `base`, `base-2`, ... that is neither on disk nor held, with
+/// `pinned` held under it.
+fn reserve_dir(
+    base: PathBuf,
+    pending: &PendingRuns,
+    mut pinned: Box<PinnedRun>,
+) -> (PathBuf, Reservation) {
     let name = base
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    (2..)
-        .map(|n| base.with_file_name(format!("{name}-{n}")))
-        .find(|dir| !dir.exists())
-        .unwrap_or(base)
+    let mut number = 1_u32;
+    loop {
+        let candidate = match number {
+            1 => name.clone(),
+            n => format!("{name}-{n}"),
+        };
+        let dir = base.with_file_name(&candidate);
+        if !dir.exists() {
+            match pending.reserve(&candidate, pinned) {
+                Ok(reservation) => return (dir, reservation),
+                Err(returned) => pinned = returned,
+            }
+        }
+        number += 1;
+    }
 }
 
 fn group_id(now: SystemTime) -> Result<String, String> {
@@ -178,13 +194,16 @@ fn launch_with(
     };
     let mut members = Vec::new();
     let mut children = Vec::new();
+    let pending = shared.lifecycle.pending_runs();
     for (index, launch) in launches.into_iter().enumerate() {
+        let digest = launch.pinned.digest.clone();
+        let (output_dir, reservation) = reserve_dir(
+            output::default_dir(&context.user_config_dir, &launch.thread_id, now),
+            &pending,
+            launch.pinned,
+        );
         let mut member = Member {
-            dir: unused_dir(output::default_dir(
-                &context.user_config_dir,
-                &launch.thread_id,
-                now,
-            )),
+            dir: output_dir,
             thread_id: launch.thread_id,
             purpose: launch.purpose,
             repeat: launch.repeat,
@@ -201,7 +220,7 @@ fn launch_with(
             "--candidate".into(),
             candidate.clone().into(),
             "--approved-digest".into(),
-            launch.approved_digest.into(),
+            digest.into(),
             "--problem".into(),
             launch.problem.into(),
             "--repeat".into(),
@@ -218,8 +237,9 @@ fn launch_with(
         match spawn_child(&cli, &args, &member, ledger.as_ref()) {
             Ok(child) => {
                 member.pid = child.id();
-                children.push((members.len(), child));
+                children.push((members.len(), child, reservation));
             }
+            // Dropping the reservation here releases the name at once.
             Err(error) => {
                 member.exit = Some(Exit::now(
                     None,
@@ -260,14 +280,14 @@ fn launch_with(
         watch.activate();
         watch
     })));
-    for (index, child) in children {
+    for (index, child, reservation) in children {
         admission.tasks.push(tokio::spawn(watch(
             shared.context.clone(),
             shared.lifecycle.stop.subscribe(),
             Arc::clone(&record),
             Arc::clone(&group_watch),
             index,
-            child,
+            (child, reservation),
         )));
     }
     Ok(snapshot)
@@ -279,7 +299,7 @@ async fn watch(
     record: Arc<Mutex<GroupRecord>>,
     group_watch: Arc<Mutex<Option<runtime::EvaluationGroupWatch>>>,
     index: usize,
-    mut child: OwnedChild,
+    (mut child, reservation): (OwnedChild, Reservation),
 ) {
     let stop = async {
         loop {
@@ -311,6 +331,8 @@ async fn watch(
         record.save();
         record.finished_at.is_some().then(|| record.clone())
     };
+    // The process has ended: nothing can take what was held for it.
+    drop(reservation);
     let Some(finished) = finished else { return };
     let (notice, all_succeeded) = tokio::task::spawn_blocking(move || completion_notice(&finished))
         .await
@@ -673,6 +695,11 @@ mod projection_tests;
 mod lifecycle_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    fn pinned(thread_id: &str) -> Box<PinnedRun> {
+        let config = config::Config::default();
+        let inputs = crate::pins::collect_from(None, None, None, None, &config, None).unwrap();
+        Box::new(PinnedRun::new(thread_id.into(), inputs, config.clone(), config, None).unwrap())
+    }
     struct Host(AtomicUsize);
     impl crate::evaluator::EvaluatorHost for Host {
         fn deliver_notice(&self, _: &str, _: &str) -> Result<String, String> {
@@ -720,9 +747,14 @@ mod lifecycle_tests {
                     purpose: Purpose::Target,
                     repeat: 1,
                     problem: "test".into(),
-                    approved_digest: "digest".into(),
+                    pinned: pinned(thread_id),
                 })
                 .collect()
+        };
+        let pending = lifecycle.pending_runs();
+        let held = |member: &Member| {
+            let name = member.dir.file_name().unwrap().to_str().unwrap();
+            pending.reserve(name, pinned("probe")).is_err()
         };
         let mut count = 0;
         let group = launch_with(
@@ -748,9 +780,13 @@ mod lifecycle_tests {
         );
         assert!(group.members[0].exit.is_none());
         assert!(group.members[1].exit.is_some());
+        // The name of a process that runs is held; one that never started holds none.
+        assert!(held(&group.members[0]));
+        assert!(!held(&group.members[1]));
         lifecycle.shutdown().await.unwrap();
         lifecycle.wait_drained().await;
         assert!(!lifecycle.is_busy());
+        assert!(!held(&group.members[0]));
         let result = detail(&shared, &dir.path().join("eval"), &group.id).unwrap();
         let group: Value = serde_json::from_str(&result.content).expect("evaluation group JSON");
         assert!(!group["finished_at"].is_null());

@@ -41,9 +41,9 @@ evorch_error_cause_stringified	crates/eval/src/evaluator.rs	evaluator::parse	arg
 evorch_error_cause_stringified	crates/eval/src/judge.rs	judge::Judge::ask	other: JudgeError::Model(error.to_string()) [in closure > for attempt in 1..=ATTEMPTS (exits: break in arm Ok(Ok(response)) > arm Ok(value)) > arm Ok(Err(error))]	1
 evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::read_common	arg: EvalError::Common(format!("{}: {error}", path.display())) [in closure]	1
 evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::read_overlay	arg: EvalError::Overlay(format!("{}: {error}", path.display())) [in closure]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Comparison(error.to_string()) [in closure > closure #8]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Overlay(error.to_string()) [in closure > arm Some(value) > closure #9]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	other: EvalError::Common(error.to_string()) [in closure > closure #7 > arm Some(_)]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Comparison(error.to_string()) [in closure > closure #10]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Overlay(error.to_string()) [in closure > arm None #2 > closure #8 > closure #9]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	other: EvalError::Common(error.to_string()) [in closure > arm None #2 > closure #7 > arm Some(_)]	1
 evorch_error_cause_stringified	crates/eval/src/simulator.rs	simulator::UserSimulator::decide	other: SimulatorError::Model(error.to_string()) [in closure > for attempt in 1..=ATTEMPTS (exits: return in arm Ok(Ok(response)) > arm Ok(decision)) > arm Ok(Err(error))]	1
 evorch_error_cause_stringified	crates/evorch-core/src/restart/finalization.rs	restart::finalization::<impl restart::RestartCoordinator>::drive_finalization	arg: RuntimeError::Model { reason: e.to_string(), } [in closure > closure #9 > if let Some(session) = session.take(): else > closure #11]	1
 evorch_error_cause_stringified	crates/evorch-core/src/restart/preparing.rs	restart::preparing::<impl restart::RestartCoordinator>::observe_and_begin	arg: RuntimeError::Model { reason: e.to_string(), } [in closure > if let Some(recipes) = recipes: then > closure #4]	1
