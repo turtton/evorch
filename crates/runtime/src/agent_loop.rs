@@ -223,7 +223,9 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 }
 
 pub(crate) struct LoopState {
-    pub(crate) intent_activity_failed: std::sync::atomic::AtomicBool,
+    pub(crate) intent_activity_failed: std::sync::OnceLock<String>,
+    /// The storage error behind a failed durable write that ended the run, for the lane report.
+    persistence_failure: Option<String>,
     /// Whether this loop recorded a restart checkpoint itself. Any other checkpoint in its
     /// intent came with the capture that restored it.
     pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
@@ -427,7 +429,8 @@ impl LoopState {
             benchmark_replay: false,
             mcp_lease: None,
             clean_retired: false,
-            intent_activity_failed: std::sync::atomic::AtomicBool::new(false),
+            intent_activity_failed: std::sync::OnceLock::new(),
+            persistence_failure: None,
             recorded_restart_checkpoint: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
@@ -2137,7 +2140,7 @@ impl LoopState {
                 self.boundary_pending = false;
                 if let Err(error) = crate::restore::persist_checkpoint(self) {
                     self.boundary_pending = true;
-                    self.finish_error(format!("Cannot persist prepared provider input: {error}"));
+                    self.finish_persistence_error("Cannot persist prepared provider input", error);
                     return;
                 }
             }
@@ -2659,17 +2662,12 @@ impl LoopState {
             );
             self.publish_message_count();
             if has_tool_uses && let Err(error) = crate::restore::persist_tool_intent(self) {
-                self.finish_error(format!(
-                    "Cannot record tool intent before execution: {error}"
-                ));
+                self.finish_persistence_error("Cannot record tool intent before execution", error);
                 return;
             }
             self.activity(event_bus::RunActivity::Tools);
-            if self
-                .intent_activity_failed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                self.finish_error("durable intent persistence failed".into());
+            if let Some(cause) = self.intent_activity_failed.get().cloned() {
+                self.finish_persistence_error("durable intent persistence failed", cause);
                 return;
             }
             if rejection.is_none()
@@ -3439,6 +3437,18 @@ impl LoopState {
 
     pub(crate) fn finish_error(&mut self, reason: String) {
         let _ = self.transition(AgentRunPhase::Error, Some(reason));
+    }
+
+    /// [`Self::finish_error`] for a failed durable write: both the end reason and the lane
+    /// report carry the storage error.
+    pub(crate) fn finish_persistence_error(
+        &mut self,
+        context: &str,
+        cause: impl std::fmt::Display,
+    ) {
+        let cause = cause.to_string();
+        self.finish_error(format!("{context}: {cause}"));
+        self.persistence_failure.get_or_insert(cause);
     }
 
     /// Draws the batch that completed after an SDK checkpoint (A6) before the request that

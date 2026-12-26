@@ -267,9 +267,31 @@ async fn failed_terminal_snapshot_keeps_unobserved_handles_and_prior_uncertainty
         "failed final persistence must not discard unknown results"
     );
     assert_eq!(runtime.restore_diagnostics(run).unwrap().unwrap(), before);
-    assert!(support::drain_events(&mut events).await.iter().any(|event| {
+    let events = support::drain_events(&mut events).await;
+    assert!(events.iter().any(|event| {
         matches!(&event.kind, event_bus::EventKind::Diagnostic(d) if d.code == "ContextSnapshotFailed")
     }));
+    let reason = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if *run_id == run.to_string() => reason.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reason.contains("unobserved shell effects require a durable terminal snapshot"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&storage::StorageError::WriterClosed.to_string()),
+        "{reason}"
+    );
     drop(call);
 }
 
