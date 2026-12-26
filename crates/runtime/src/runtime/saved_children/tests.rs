@@ -592,3 +592,97 @@ async fn a_lost_snapshot_cas_does_not_publish_grandchildren() {
     );
     assert_eq!(observe(&fresh, parent, worker)["output_ref"], old_ref);
 }
+
+// Given: finished SDK children that were cancelled: one saved as an Error end, one that had
+//        finished Done before it was cancelled, seen both after a restart that restored only
+//        the parent and while still registered
+// When: the parent's current execution sends to each
+// Then: each is refused as cancelled (or as stopped by the operator) before the stop of its old
+//       session is looked at; nothing is registered or sent for it
+#[tokio::test]
+async fn a_cancelled_sdk_child_is_not_continued_by_its_parent() {
+    use crate::runtime::restore_delivery::tests::{SdkRoutedModel, sdk_answered_pins};
+    let f = Fixture::new();
+    let chat = || RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let model = Arc::new(SdkRoutedModel::default());
+    let old = f.runtime_with(model.clone());
+    let mut events = old.shared.bus.subscribe();
+    let parent = old
+        .delegate_chat("sdk-cancelled", Role::Orchestrator, "root".into(), chat())
+        .unwrap();
+    until_waiting(&mut events, parent).await;
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let run = child(&old, parent, Role::Worker, RunConfig::default()).await;
+        f.rewrite(run, |_, descriptor| {
+            descriptor["route_pins"] = serde_json::to_value(sdk_answered_pins()).unwrap();
+        });
+        children.push(run);
+    }
+    let [saved_error, done_then_cancelled, registered]: [RunId; 3] = children.try_into().unwrap();
+    f.rewrite(saved_error, |record, _| {
+        record.terminal_phase = "Error".into()
+    });
+    let mut row =
+        f.db.resume_intent(&saved_error.to_string())
+            .unwrap()
+            .unwrap();
+    let mut intent = ResumeIntent::decode(row.clone()).unwrap();
+    intent.stop_reason = Some(StopReason::Cancelled);
+    row.payload = serde_json::to_string(&intent).unwrap();
+    f.store
+        .handle()
+        .save_resume_intent(row.clone(), Some(row.incarnation.clone()))
+        .unwrap();
+    old.cancel(done_then_cancelled).unwrap();
+
+    let refused = |runtime: &AgentRuntime, run: RunId| {
+        let token = runtime.execution_snapshot(parent).unwrap().publication();
+        let requests = model.requests_of(run);
+        let result =
+            runtime.send_agent_message_as(parent, &token, run, AgentMessageKind::Send, "go", None);
+        assert_eq!(model.requests_of(run), requests, "nothing was sent");
+        match result {
+            Err(RuntimeError::RunRestoreFailed {
+                reason:
+                    crate::RunRestoreFailure::Cancelled | crate::RunRestoreFailure::StoppedByOperator,
+                ..
+            }) => {}
+            other => panic!("{run} must be refused as cancelled: {other:?}"),
+        }
+    };
+    old.cancel(registered).unwrap();
+    old.stop(registered, crate::StopScope::SelfOnly).unwrap();
+    refused(&old, registered);
+
+    old.stop(parent, crate::StopScope::SelfOnly).unwrap();
+    old.wait(parent).await.unwrap();
+    drop(old);
+    let fresh = f.runtime_with(model.clone());
+    fresh.resume_chat(parent, chat()).unwrap();
+    for run in [saved_error, done_then_cancelled] {
+        refused(&fresh, run);
+        assert!(
+            !lock_runs(&fresh.shared.runs).contains_key(&run),
+            "{run} is not registered"
+        );
+    }
+}
+
+async fn until_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
+    use event_bus::{EventKind, LifecycleEvent};
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+            && to == AgentRunPhase::Waiting
+        {
+            return;
+        }
+    }
+}
