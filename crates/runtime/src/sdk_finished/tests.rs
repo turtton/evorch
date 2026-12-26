@@ -323,6 +323,78 @@ fn the_end_of_a_woken_lane_root_says_whether_its_input_was_received() {
     }
 }
 
+fn checkpoint(id: &str) -> CompactionCheckpoint {
+    CompactionCheckpoint {
+        id: id.into(),
+        summary: user(id),
+        range: (1, 2),
+        protects_history: false,
+        sdk_projection: None,
+    }
+}
+
+// Given: the checkpoints of a run
+// When: the place of a started boundary's checkpoint is asked
+// Then: the latest is given, one the host did not commit is none, and one a later checkpoint
+//       follows is refused
+#[test]
+fn the_checkpoint_of_a_started_boundary_is_the_latest_or_none() {
+    let saved = [checkpoint("first"), checkpoint("second")];
+    assert_eq!(aborted_checkpoint(&saved, "second"), Ok(Some(1)));
+    assert_eq!(aborted_checkpoint(&saved, "third"), Ok(None));
+    assert_eq!(aborted_checkpoint(&[], "first"), Ok(None));
+    assert!(aborted_checkpoint(&saved, "first").is_err());
+}
+
+// Given: a context with two checkpoints
+// When: the latest is set aside from a working copy, a new one applied and the set-aside one put
+//       back
+// Then: only the latest can be set aside, and it stands before the new one
+#[test]
+fn a_set_aside_checkpoint_is_put_back_before_the_new_one() {
+    let mut context = AgentContext::new(crate::RunId::new(1), crate::Role::Worker);
+    for text in ["purpose", "answer", "input"] {
+        context.push_user(text);
+    }
+    context.apply_checkpoint(checkpoint("first"));
+    context.apply_checkpoint(checkpoint("aborted"));
+    let mut copy = context.clone();
+    assert_eq!(copy.set_aside_checkpoint(0), None);
+    let aside = copy.set_aside_checkpoint(1).unwrap();
+    assert_eq!(copy.latest_checkpoint().unwrap().id, "first");
+    copy.apply_checkpoint(checkpoint("new"));
+    copy.reinstate_before_latest(aside);
+    let ids: Vec<&str> = copy
+        .checkpoints()
+        .iter()
+        .map(|checkpoint| checkpoint.id.as_str())
+        .collect();
+    assert_eq!(ids, ["first", "aborted", "new"]);
+    assert_eq!(context.latest_checkpoint().unwrap().id, "aborted");
+}
+
+// Given: the words a refused redo says
+// When: the stop is unconfirmed, and when it fails for any other reason
+// Then: only the first says the record is unchanged and to press Continue, and neither asks for
+//       a message; the second claims nothing about the record or another try
+#[test]
+fn a_refused_redo_claims_an_unchanged_record_only_for_an_unconfirmed_stop() {
+    let stop = refused_redo("run", "stop_unconfirmed", true);
+    assert!(stop.contains("record is unchanged"), "{stop}");
+    assert!(
+        stop.contains("press Continue with an empty composer on the root"),
+        "{stop}"
+    );
+    assert!(!stop.contains("send a message again"), "{stop}");
+    assert!(stop.contains("Nothing was sent"), "{stop}");
+    let other = refused_redo("run", "the projection does not fit", false);
+    assert!(other.contains("the projection does not fit"), "{other}");
+    assert!(other.contains("Nothing was sent"), "{other}");
+    assert!(other.contains("no tool was run again"), "{other}");
+    assert!(!other.contains("unchanged"), "{other}");
+    assert!(!other.contains("Continue"), "{other}");
+}
+
 // Given: the refusals a parent gets for its finished child
 // When: they are read
 // Then: each says why and how the parent goes on, and none points at the root's Continue
@@ -359,6 +431,7 @@ fn plan(unanswered_first: bool) -> FinishedPlan {
         unknown: true,
         completed: None,
         lane: LaneAccept::None,
+        redo: None,
         unanswered_first,
     }
 }

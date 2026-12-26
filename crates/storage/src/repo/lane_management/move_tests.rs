@@ -310,6 +310,54 @@ fn a_move_hands_the_leads_questions_to_the_new_lead_and_keeps_the_users() {
     .unwrap();
 }
 
+// Given: a lane whose lead has a two-question group
+// When: the lane moves to "target"
+// Then: the new lead gets one notice naming the group's first member, the old lead none
+#[test]
+fn a_move_hands_a_group_to_the_new_lead_with_one_notice() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let prompt = |n: &str| QuestionPrompt {
+        heading: n.into(),
+        body: n.into(),
+        options: vec![],
+        blocking: true,
+    };
+    crate::repo::lane_delivery::create_questions(
+        f.c(),
+        "lane",
+        UserQuestion::new_group(
+            "grp",
+            "run",
+            "run",
+            "chat",
+            "t",
+            0,
+            vec![prompt("a"), prompt("b")],
+        ),
+        QuestionRequester {
+            run_id: "run".into(),
+            root_run_id: "run".into(),
+            thread_id: "thread".into(),
+        },
+        LaneDeliveryBinding::Bound,
+        2,
+    )
+    .unwrap();
+
+    f.mv("move", 1, "target");
+
+    assert!(f.notices("lead", "question").is_empty());
+    let notices = f.notices("target", "question");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].kind,
+        LaneNotificationKind::Question {
+            question_id: "question-grp-0".into(),
+            routing_revision: 2,
+        }
+    );
+}
+
 // Given: a question the move handed to the new lead with a notice of its own
 // When: the lane reports waiting on it, then on a question nobody knows
 // Then: only the second report queues a milestone for the new lead

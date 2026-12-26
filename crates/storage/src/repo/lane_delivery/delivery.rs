@@ -545,7 +545,10 @@ impl OutboxNotice for LaneNotification {
         conn: &Connection,
         destination: &str,
     ) -> Result<usize, StorageError> {
-        super::user_answers::presentation_reservation(conn, destination, self)
+        Ok(
+            super::user_answers::presentation_reservation(conn, destination, self)?
+                + super::question_groups::presentation_reservation(conn, destination, self)?,
+        )
     }
     fn provenance(&self) -> crate::HostInputProvenance {
         crate::HostInputProvenance::LaneNotification {

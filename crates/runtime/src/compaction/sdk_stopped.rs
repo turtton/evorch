@@ -91,17 +91,51 @@ pub(crate) fn classify(run: &str, record: &Record, committed: impl Fn(&str) -> b
             None if committed(&held.checkpoint) => Class::Clear,
             None => Class::Recover(held.clone()),
         },
+        // The mark of a finished run's continuation is readable and says what can be done.
+        Err(error @ UnsentError::FinishedUnsettled { .. }) => Class::Stop(error.to_string()),
         Err(error) => Class::Stop(format!(
             "{run} cannot go on: the record of its stopped Claude Agent SDK summary boundary cannot be read ({error}); nothing was sent and the records are left as they are."
         )),
     }
 }
 
+/// Why a finished run's started continuation can never be redone, when it cannot: the run has a
+/// checkpoint (`compacted`) and no answer at all (`unanswered`), which the first-request gate
+/// refuses, so the promise of a redo that its mark's own refusal makes would not hold.
+pub(crate) fn never_redone(
+    run: &str,
+    record: &Record,
+    compacted: bool,
+    unanswered: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    (matches!(record, Err(UnsentError::FinishedUnsettled { .. }))
+        && compacted
+        && matches!(
+            providers::provider::claude_agent_sdk::staged_of(run),
+            Ok(Some(staged)) if !staged.redone
+        )
+        && unanswered())
+    .then_some(crate::sdk_finished::UNANSWERED_NOT_REDONE)
+}
+
+/// How the run of `state` stands against its stopped boundary, from its own records, history and
+/// checkpoints.
+pub(crate) fn standing(state: &LoopState) -> Class {
+    let run = state.task.run_id.to_string();
+    let held = record(&run);
+    let compacted = !state.context.checkpoints().is_empty();
+    let unanswered = || crate::restore::holds_no_answer(&state.context.messages);
+    if let Some(reason) = never_redone(&run, &held, compacted, unanswered) {
+        return Class::Stop(reason.into());
+    }
+    classify(&run, &held, |id| committed(state, id))
+}
+
 /// The reason an ordinary request of the run must not be made, with the run's own records and
 /// checkpoints: its boundary is to be completed first, or cannot be.
 pub(crate) fn stopping_reason(state: &LoopState) -> Option<String> {
     let run = state.task.run_id.to_string();
-    match classify(&run, &record(&run), |id| committed(state, id)) {
+    match standing(state) {
         Class::Clear => None,
         Class::Recover(held) => Some(held_message(&run, &held)),
         Class::Stop(reason) => Some(reason),

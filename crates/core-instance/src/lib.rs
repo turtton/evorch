@@ -7,7 +7,8 @@ pub mod handoff;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    PipeListener, bind_private_socket, connect_pipe, validate_endpoint_path, validate_socket,
+    CoreChild, CoreExecutable, PipeListener, bind_private_socket, connect_pipe,
+    create_private_file, open_private_file, validate_endpoint_path, validate_socket,
 };
 #[cfg(windows)]
 use windows::{lock, probe_shared};
@@ -266,7 +267,7 @@ impl ConfigIdentity {
             return Ok(None);
         }
         #[cfg(windows)]
-        if r.socket != self.default_socket()? {
+        if windows::pipe_identity(&r.socket) != Some(self.identity.as_str()) {
             return Err(unsafe_path());
         }
         #[cfg(unix)]
@@ -371,8 +372,6 @@ pub struct EndpointRecord {
 /// No Clone: release is close, NEVER LOCK_UN (the child shares this OFD).
 pub struct LaunchGuard {
     config: ConfigIdentity,
-    // Windows: held only; closing it releases the election.
-    #[cfg_attr(windows, allow(dead_code))]
     file: File,
 }
 impl LaunchGuard {
@@ -477,7 +476,14 @@ impl Instance {
     pub fn acquire(launch: &LaunchGuard, ipc_parent: &Path) -> Result<Self, InstanceError> {
         let config = launch.config.clone();
         let lifetime = lock(&config.lifetime_path())?;
+        #[cfg(unix)]
         let socket = config.socket(ipc_parent)?;
+        // A pipe name has no parent directory; each generation listens on its own.
+        #[cfg(windows)]
+        let socket = {
+            let _ = ipc_parent;
+            windows::generation_socket(&config.identity)
+        };
         // A previous owner may have used another XDG_RUNTIME_DIR.
         #[cfg(unix)]
         if let Some(record) = config.read_record()? {

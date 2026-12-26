@@ -107,7 +107,87 @@ pub struct ObserveLaneStall {
     pub at_ns: i64,
 }
 
+/// Most lanes one [`crate::Database::lead_attention_groups`] page examines.
+pub const LEAD_ATTENTION_PAGE_LANES: usize = 64;
+/// A page stops after the lane that brings its listed items to this many or more.
+pub const LEAD_ATTENTION_PAGE_ITEM_TARGET: usize = 16;
+/// Most items one lane's group lists.
+pub const LANE_ATTENTION_GROUP_ITEMS: usize = 16;
+
+/// A source of a lane's attention items. Declaration order is the sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LaneAttentionSource {
+    /// The lane record itself.
+    Lane,
+    Questions,
+    Report,
+    Capacity,
+    WakeGuard,
+    Delivery,
+    Stall,
+}
+
+/// What one lane needs from its lead, derived in one snapshot. Every source is isolated: one
+/// that cannot be read or converted is named in `unreadable`, and the rest is still listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneAttentionGroup<T> {
+    pub lane_id: String,
+    /// `None` only when the lane record, and its revision column, cannot be read.
+    pub management_revision: Option<u64>,
+    /// At most [`LANE_ATTENTION_GROUP_ITEMS`], newest first, then by item id.
+    pub items: Vec<T>,
+    /// A readable item of the lane is not listed.
+    pub more: bool,
+    pub unreadable: std::collections::BTreeSet<LaneAttentionSource>,
+    /// The review state of the lane's Ready, derived before the cut.
+    pub readiness: Option<LaneReadyState>,
+    /// Notices held for the lane's lead destination, derived before the cut.
+    pub stop_pending: Option<u64>,
+}
+
+/// One page of a lead's lanes, in lane id order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadAttentionRead<T> {
+    pub groups: Vec<LaneAttentionGroup<T>>,
+    /// Examined lanes that have no group: their record cannot be read and their id may not be
+    /// named. Counted in the page, never listed; a walk over damaged lanes may count more
+    /// than [`LEAD_ATTENTION_PAGE_LANES`].
+    pub unlisted: u32,
+    /// The raw id of the last lane with a group, when more lanes follow the page. A lane
+    /// without a group is never named here.
+    pub next_after: Option<String>,
+}
+
 impl crate::Database {
+    /// The attention groups of one page of a lead's lanes, in one read snapshot: lanes in id
+    /// order after `after`, at most [`LEAD_ATTENTION_PAGE_LANES`], stopping once the listed
+    /// items reach [`LEAD_ATTENTION_PAGE_ITEM_TARGET`]. `convert` maps a stored item to the
+    /// caller's form; an item it rejects is unreadable, not an error.
+    ///
+    /// # Errors
+    /// SQLite failures; a stored value that cannot be decoded is isolated per source.
+    pub fn lead_attention_groups<T>(
+        &self,
+        lead_thread_id: &str,
+        after: Option<&str>,
+        convert: &dyn Fn(&LaneAttentionItem) -> Option<T>,
+    ) -> Result<LeadAttentionRead<T>, crate::StorageError> {
+        crate::repo::lane_control::lead_groups(&self.conn, lead_thread_id, after, convert)
+    }
+
+    /// The attention group of one lane, in one read snapshot (it joins the caller's); `None`
+    /// when the lane has no live lead the attention read model is defined for.
+    ///
+    /// # Errors
+    /// SQLite failures; a stored value that cannot be decoded is isolated per source.
+    pub fn lane_attention_group<T>(
+        &self,
+        lane_id: &str,
+        convert: &dyn Fn(&LaneAttentionItem) -> Option<T>,
+    ) -> Result<Option<LaneAttentionGroup<T>>, crate::StorageError> {
+        crate::repo::lane_control::lane_group(&self.conn, lane_id, convert)
+    }
+
     /// The lane attention list of one lead, derived from the ledger. Read only: it
     /// marks nothing as seen and appends no input.
     ///

@@ -460,8 +460,35 @@ keep every suite and every test of this ADR and of ADR 0053 D5. What changed:
 - #2115 fixes the two SDK cases that failed `macos-seatbelt` (a lifecycle event missed by a late
   subscription, and the 201-turn effort measurement cut by the 180-second runner timeout).
 
-The times after these changes are not measured yet; the per-job times of the first `main` run
-that includes both PRs are recorded here against the figures above.
+Measured after both PRs, on `main` push runs (job times in minutes, every job passed):
+
+| Job | Before (median) | Cold, run 51951509787 | Warm, run 51971857788 |
+|---|---|---|---|
+| `macos-core-lifecycle` | 18.4 | 15.9 | 17.0 |
+| `macos-core-product` | 35.0 | 33.3 | 17.9 |
+| `macos-seatbelt` | 29.4 | 24.8 | 17.7 |
+| Runner minutes for a run that needs all three | about 83 | 74.0 | 52.6 |
+
+The cold run was the first writer of the `darwin-release` sccache archive (2 hits, 811 misses).
+Its product Rust cache also started empty, because the debuginfo variables changed the cache key;
+its seal step still took 20.1 minutes against 24.1. In the warm run both caches were restored, and
+the seal step took 9.8 minutes. Between the two runs `main` added suites to `macos-core-lifecycle`
+and `macos-seatbelt`; the compile step of `macos-core-lifecycle` took about 12 to 13 minutes in
+both. The jobs of the warm run still waited 69 to 78 minutes for a macOS slot. The
+`darwin-release` directory is near its limit (298 to 301 MiB against 320 MiB).
+sccache keeps it under that limit by evicting the least recently used entries, so a larger build
+loses hits instead of failing; if the hit rate of the seal step drops, raise the limit and the
+reservation of `darwin-release` in `scripts/sccache-ci.sh`.
+
+**The macOS jobs start after the cheap Linux gates (2026-12-27, owner decision B2).** All three
+macOS jobs need `lint`, `quick-checks` and `scope-gate`. On a pull request they run only when all
+three succeeded; a `main` push runs them whatever those gates report. This is the ADR 0053 D5
+amendment: the wall-time condition of owner decision 7 is counted from the end of those gates.
+The owner also considered collapsing the macOS jobs of `main` pushes with job-level concurrency
+(B4) and dropped it. The workflow-level concurrency group already lets only one `main` run execute
+and replaces a waiting `main` run with the newest one, so job-level concurrency would never see two
+`main` runs at once. A `main` push keeps running all three macOS jobs, apart from a run that a newer
+push replaces while it waits.
 
 The one addition to `macos-seatbelt` is the SDK restart suite above, which needs the darwin bundle
 that only that job builds. It is one more test binary of `runtime` with the `recovery-test-support`

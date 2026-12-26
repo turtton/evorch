@@ -61,6 +61,7 @@ pub(crate) fn forward(
     let lead = crate::repo::federation::answering_lead(&tx, &l)?
         .ok_or_else(|| err(LaneOperationError::NotAttached))?;
     let mut routes = Vec::with_capacity(members.len());
+    let mut named = Vec::with_capacity(members.len());
     for mut q in members {
         let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM run_contexts WHERE run_id=?1 AND parent_run_id=?2 AND run_id NOT IN (SELECT run_id FROM run_tombstones))",params![q.run_id,r.caller_root],|row|row.get(0))?;
         if !owned || q.root_run_id != r.caller_root {
@@ -101,24 +102,30 @@ pub(crate) fn forward(
             "UPDATE user_questions SET payload=?2 WHERE id=?1 AND answered=0 AND cancelled=0",
             params![q.id, json(&q)?],
         )?;
-        crate::repo::lane_delivery::enqueue(
-            &tx,
-            LaneNotification {
-                notification_id: String::new(),
-                lane_id: l.lane_id.clone(),
-                management_revision: l.management_revision,
-                source_thread_id: l.thread_id.clone(),
-                destination_thread_id: lead.clone(),
-                kind: LaneNotificationKind::Question {
-                    question_id: q.id.clone(),
-                    routing_revision: 1,
-                },
-                report_seq: None,
-                created_at_ns: r.at_ns,
-            },
-        )?;
+        named.push((q.id, q.group_index));
         routes.push(route);
     }
+    let named: Vec<_> = named
+        .iter()
+        .map(|(question_id, index)| (question_id.as_str(), *index))
+        .collect();
+    crate::repo::lane_delivery::enqueue_question_group(
+        &tx,
+        &LaneNotification {
+            notification_id: String::new(),
+            lane_id: l.lane_id.clone(),
+            management_revision: l.management_revision,
+            source_thread_id: l.thread_id.clone(),
+            destination_thread_id: lead.clone(),
+            kind: LaneNotificationKind::Question {
+                question_id: String::new(),
+                routing_revision: 1,
+            },
+            report_seq: None,
+            created_at_ns: r.at_ns,
+        },
+        &named,
+    )?;
     tx.execute("INSERT INTO lane_forward_receipts(caller_root,operation_id,lane_id,question_id,request_json,result_json) VALUES (?1,?2,?3,?4,?5,?6)",params![r.caller_root,r.operation_id,l.lane_id,routes[0].question_id,request,json(&routes)?])?;
     tx.commit()?;
     Ok(routes)

@@ -32,7 +32,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "rt", "net", "io-util", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 rustix = { version = "1", features = ["event"] }
@@ -43,4 +46,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", 
 test-socket-dir = { path = "../test-socket-dir" }
 
 [target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 workbench-authority = { path = "../workbench-authority" }

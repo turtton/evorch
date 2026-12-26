@@ -580,6 +580,21 @@ impl AgentContext {
         self.checkpoints.push(checkpoint);
     }
 
+    /// Takes the checkpoint at `index` off a working copy of the context, if it is the latest one:
+    /// what a redo summarizes is the history the interrupted boundary was started from. The
+    /// run's own context and its saved record keep the checkpoint.
+    pub(crate) fn set_aside_checkpoint(&mut self, index: usize) -> Option<CompactionCheckpoint> {
+        (index + 1 == self.checkpoints.len())
+            .then(|| self.checkpoints.pop())
+            .flatten()
+    }
+
+    /// Puts a set-aside checkpoint back before the one applied since.
+    pub(crate) fn reinstate_before_latest(&mut self, checkpoint: CompactionCheckpoint) {
+        let at = self.checkpoints.len().saturating_sub(1);
+        self.checkpoints.insert(at, checkpoint);
+    }
+
     /// 最後に適用された圧縮チェックポイントを返す。
     #[must_use]
     pub fn latest_checkpoint(&self) -> Option<&CompactionCheckpoint> {

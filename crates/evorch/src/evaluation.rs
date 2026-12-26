@@ -741,7 +741,6 @@ mod tests {
         let root = temp.path().join("eval");
         std::fs::create_dir_all(root.join("run-a")).unwrap();
         std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("link")).unwrap();
 
         // Then: a name and a path of the root's own directory both give the name.
         assert_eq!(target_name(&root, Path::new("run-a")).unwrap(), "run-a");
@@ -750,16 +749,27 @@ mod tests {
             target_name(&root, &root.join("not-yet")).unwrap(),
             "not-yet"
         );
-        // A path that reaches the root through a link is the same directory.
-        let through = temp.path().join("through");
-        std::os::unix::fs::symlink(&root, &through).unwrap();
-        assert_eq!(target_name(&root, &through.join("run-a")).unwrap(), "run-a");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("link")).unwrap();
+            // A path that reaches the root through a link is the same directory.
+            let through = temp.path().join("through");
+            std::os::unix::fs::symlink(&root, &through).unwrap();
+            assert_eq!(target_name(&root, &through.join("run-a")).unwrap(), "run-a");
+            // A link at the end, and a path through a link out of the root, are refused.
+            for refused in [root.join("link"), root.join("link").join("inside")] {
+                assert!(
+                    target_name(&root, &refused).is_err(),
+                    "{} must be refused",
+                    refused.display()
+                );
+            }
+        }
 
-        // And what is outside the root, a link at the end, a nested path or an
-        // unnameable one is refused before anything is sent.
+        // And what is outside the root, a nested path or an unnameable one is refused
+        // before anything is sent.
         for refused in [
             temp.path().join("elsewhere"),
-            root.join("link"),
             root.join("run-a").join("deeper"),
             // `..` anywhere, even where it would lead back into the root.
             root.join("..").join("eval").join("run-a"),
@@ -767,8 +777,6 @@ mod tests {
             PathBuf::from("../run-a"),
             // A relative path is a name or nothing.
             PathBuf::from("sub/run-a"),
-            // A directory that is a link out of the root, and a path through it.
-            root.join("link").join("inside"),
             temp.path().join("elsewhere").join("run-a"),
             root.join(".groups"),
             root.join("bad name"),
@@ -810,6 +818,17 @@ mod tests {
         }
     }
 
+    /// `names` below `/cfg/eval`, spelled as this platform joins them.
+    fn under(names: &[&str]) -> String {
+        let mut path = PathBuf::from("/cfg/eval");
+        path.extend(names);
+        path.display().to_string()
+    }
+
+    fn report_line(name: &str) -> String {
+        format!("Report in {}", under(&[name, "report.md"]))
+    }
+
     #[test]
     fn a_finished_run_says_where_its_results_and_report_are() {
         let mut view = job(OperationState::Ready, EvaluationJobKind::Run);
@@ -817,8 +836,9 @@ mod tests {
         view.reports = vec!["out".into()];
         view.warnings = vec!["workspace x was not removed".into()];
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap();
-        assert!(text.starts_with("Results in /cfg/eval/out\n"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        let results = format!("Results in {}\n", under(&["out"]));
+        assert!(text.starts_with(&results), "{text}");
+        assert!(text.contains(&report_line("out")), "{text}");
         assert!(
             text.contains("warning: workspace x was not removed"),
             "{text}"
@@ -842,8 +862,9 @@ mod tests {
         view.reports = vec!["out".into()];
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
         assert!(text.starts_with("evaluation preflight failed"), "{text}");
-        assert!(text.contains("unknown; look at /cfg/eval/out"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        let unknown = format!("unknown; look at {}", under(&["out"]));
+        assert!(text.contains(&unknown), "{text}");
+        assert!(text.contains(&report_line("out")), "{text}");
 
         view.effect = EvaluationJobEffect::Partial;
         view.operation.state = OperationState::Cancelled {
@@ -852,10 +873,8 @@ mod tests {
         view.message = None;
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
         assert!(text.starts_with("the evaluation was cancelled"), "{text}");
-        assert!(
-            text.contains("written so far stay in /cfg/eval/out"),
-            "{text}"
-        );
+        let partial = format!("written so far stay in {}", under(&["out"]));
+        assert!(text.contains(&partial), "{text}");
     }
 
     #[test]
@@ -870,7 +889,11 @@ mod tests {
         let text = render_report(&view, Path::new("/cfg/eval"), false).unwrap();
         assert_eq!(
             text,
-            "Report in /cfg/eval/a/report.md\nReport in /cfg/eval/b/report.md\n| thread | a | b |"
+            format!(
+                "{}\n{}\n| thread | a | b |",
+                report_line("a"),
+                report_line("b")
+            )
         );
     }
 
@@ -884,9 +907,12 @@ mod tests {
             truncated: false,
         });
         let text = render_report(&view, Path::new("/cfg/eval"), true).unwrap();
+        let graded = under(&["a"]);
         assert_eq!(
             text,
-            "Checks graded in /cfg/eval/a\nthread-1 (checks pinned at the start): checks-abc.md"
+            format!(
+                "Checks graded in {graded}\nthread-1 (checks pinned at the start): checks-abc.md"
+            )
         );
     }
 

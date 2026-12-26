@@ -2,11 +2,12 @@
 //! input of its lead (ADR 0048, case (5)): the real runtime, run store, lane delivery and receive
 //! loop against the pinned bundle and the input-derived mock. The test drives every delivery
 //! (`lane_delivery_test_control`); no test here waits on a clock for a result.
-use super::finished_continuation::{
-    Start, assert_continued_with, error_reason, occurrences, press_continue_on, requests_with,
-};
+use super::finished_continuation::{error_reason, occurrences, press_continue_on};
 use super::*;
 use crate::support::single_question::SingleQuestion as _;
+use claude_agent_sdk_support::finished_continuation::{
+    Start, assert_continued_with, requests_with,
+};
 use runtime::lane_delivery::{
     FinishedLaneBoundary, LaneDeliveryHost, LaneDeliveryOutcome, LaneDeliveryTarget,
 };

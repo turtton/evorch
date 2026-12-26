@@ -100,6 +100,184 @@ fn answer_input(q: &UserQuestion, operation: &str, action: Value) -> Value {
         "routing_revision":q.routing_revision,"operation_id":operation,"action":action})
 }
 #[tokio::test]
+async fn a_question_group_notice_is_appended_once_and_keeps_the_chat_prefix() {
+    question_group_wire_prefix(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn a_question_group_notice_is_appended_once_and_keeps_the_responses_affinity() {
+    question_group_wire_prefix(Wire::Responses).await;
+}
+
+/// The group line is new input of one request: everything sent before it stays as it was,
+/// and the next turn reuses the prefix that now holds it.
+async fn question_group_wire_prefix(wire: Wire) {
+    const BODY: &str = "group-body-marker";
+    let mut h = harness_with_wire(
+        wire,
+        vec![text_response("lead idle")],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("lane-question-group.db"),
+        ..Default::default()
+    };
+    let db = storage::Storage::open(config.clone()).unwrap();
+    h.runtime = h
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, db.handle()).unwrap());
+    let lead = h
+        .runtime
+        .delegate_chat(
+            "lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut events = through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
+    let lane = open(&mut h, lead, "open", "group cache lane", &mut events).await;
+    let host = Arc::new(Host {
+        target: runtime::lane_delivery::LaneDeliveryTarget {
+            root_run_id: lead,
+            generation: 1,
+            authority: RunConfig {
+                conversation: true,
+                ..Default::default()
+            },
+        },
+        held: std::sync::atomic::AtomicBool::new(true),
+    });
+    h.runtime
+        .bind_lane_delivery_host(host.clone())
+        .unwrap()
+        .abort();
+    input(
+        &mut h,
+        lane,
+        "ask the managing lead",
+        vec![
+            call(
+                "group",
+                "ask_user",
+                json!({"title":"group","questions":[
+                    {"heading":"first","body":BODY,"blocking":false},
+                    {"heading":"second","body":"second body","options":["a","b"],"blocking":false},
+                ]}),
+            ),
+            text_response("asked"),
+        ],
+        &mut events,
+    )
+    .await;
+    let asked = result(&h, "group");
+    assert_eq!(asked["questions"].as_array().unwrap().len(), 2);
+    let before_notice = lead_requests(&h, wire).len();
+    h.mock.enqueue(vec![text_response("received the group")]);
+    host.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.runtime.drive_pending_lane_deliveries().await.unwrap();
+    events.extend(through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await);
+    input(
+        &mut h,
+        lead,
+        "ordinary followup",
+        vec![text_response("still stable")],
+        &mut events,
+    )
+    .await;
+
+    let requests = lead_requests(&h, wire);
+    assert_eq!(requests.len(), before_notice + 2);
+    for pair in requests.windows(2) {
+        assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+    }
+    if matches!(wire, Wire::Responses) {
+        assert!(
+            requests
+                .iter()
+                .all(|r| r["prompt_cache_key"] == lead.to_string())
+        );
+    }
+    let history_key = if matches!(wire, Wire::Responses) {
+        "input"
+    } else {
+        "messages"
+    };
+    let history = requests.last().unwrap()[history_key].as_array().unwrap();
+    let notices: Vec<&str> = history
+        .iter()
+        .filter_map(|m| {
+            m["content"]
+                .as_str()
+                .or_else(|| m["content"][0]["text"].as_str())
+        })
+        .filter(|text| text.starts_with("[Agent-authored lane notifications;"))
+        .collect();
+    assert_eq!(notices.len(), 1);
+    let lines: Vec<Value> = notices[0]
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // Asking is itself a lane input, so the batch may carry other notices too.
+    let references: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i]["kind"]["kind"] == "question")
+        .collect();
+    assert_eq!(references.len(), 1, "{lines:?}");
+    let group = &lines[references[0] + 1]["question_group"];
+    assert_eq!(group["questions"][1]["options"], json!(["a", "b"]));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.get("question_group").is_some())
+            .count(),
+        1
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| line["notification"]["kind"]["kind"] != "question")
+    );
+    assert_eq!(
+        requests.last().unwrap().to_string().matches(BODY).count(),
+        1
+    );
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == &lead.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            EventKind::Diagnostic(d) if d.code == "CacheRegression" => panic!("{d:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), requests.len());
+    for pair in usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert!(pair[1].1 >= pair[0].0);
+    }
+    for run in [lane, lead] {
+        h.runtime.cancel(run).unwrap();
+        h.runtime.wait(run).await.unwrap();
+    }
+    assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+#[tokio::test]
 async fn attached_questions_list_answer_and_user_reroute_preserve_lead_cache_prefix() {
     rerouted_answer_wire_prefix(Wire::ChatCompletions).await;
 }

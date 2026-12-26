@@ -223,6 +223,17 @@ impl StorageHandle {
             crate::repo::lane_delivery::unreceived_user_answers(conn, &claim, now_ns)
         })
     }
+    /// The presentation line of each unread question notice that stands for its group, for
+    /// this exact live claim. A missing entry is delivered by reference only.
+    pub fn lane_delivery_unreceived_question_groups(
+        &self,
+        claim: LaneDeliveryClaim,
+        now_ns: i64,
+    ) -> Result<std::collections::HashMap<String, String>, StorageError> {
+        self.lane_job(false, move |conn| {
+            crate::repo::lane_delivery::unreceived_question_groups(conn, &claim, now_ns)
+        })
+    }
     /// Bounded recovery scan for startup, ownership acquisition or user-input redrive.
     pub fn pending_lane_delivery_destinations(
         &self,

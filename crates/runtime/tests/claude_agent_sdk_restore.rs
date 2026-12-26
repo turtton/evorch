@@ -11,6 +11,8 @@
 //! No test here waits on a clock: each one waits for an event (a phase, an approval
 //! request, the ledger accounting for its children).
 mod claude_agent_sdk_support;
+#[path = "module_fix_delegate_fixture/swap_model.rs"]
+mod swap_model;
 
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
@@ -19,6 +21,10 @@ use providers::provider::claude_agent_sdk as sdk;
 use runtime::RunId;
 use sandbox::approval::{ApprovalDecision, ApprovalProvenance};
 use serde_json::Value;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// The counting tolerance of ADR 0048, in the mock's unit (see the cache suite).
 const TOLERANCE_TOKENS: usize = 32;
@@ -1537,6 +1543,212 @@ async fn a_finished_child_whose_copy_holds_a_credential_keeps_no_copy() {
         rig.copy_dirs()
     );
     stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+/// The disk has no room for a terminal snapshot; the checkpoints before it were saved.
+fn refuse_terminal_snapshots(rig: &Rig) {
+    snapshot_db(rig)
+        .execute_batch(
+            "CREATE TRIGGER full_disk_insert BEFORE INSERT ON run_contexts \
+               WHEN NEW.terminal_phase <> 'Checkpoint' \
+               BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END; \
+             CREATE TRIGGER full_disk_update BEFORE UPDATE ON run_contexts \
+               WHEN NEW.terminal_phase <> 'Checkpoint' \
+               BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+}
+
+fn free_the_disk(rig: &Rig) {
+    snapshot_db(rig)
+        .execute_batch("DROP TRIGGER full_disk_insert; DROP TRIGGER full_disk_update;")
+        .unwrap();
+}
+
+fn snapshot_db(rig: &Rig) -> rusqlite::Connection {
+    rusqlite::Connection::open(rig.dir.path().join("sdk-e2e.db")).unwrap()
+}
+
+/// The SDK's transcript files of a run's copy, with their contents.
+fn transcripts(copy: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![copy.join("config")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                found.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn snapshot_failed(events: &[Event], run: RunId) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::CONTEXT_SNAPSHOT_FAILED
+                    && diagnostic.run_id.as_deref() == Some(run.to_string().as_str())
+        )
+    })
+}
+
+/// The run's processes and resident slot are gone, its record and transcript copy are not.
+fn assert_record_kept(rig: &Rig, run: RunId) -> std::path::PathBuf {
+    assert_eq!(sdk::live_sessions(), 0);
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+    assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
+    let copy = rig.copy_of(run).expect("the session record is kept");
+    assert!(
+        !transcripts(&copy).is_empty(),
+        "the transcript copy is kept"
+    );
+    copy
+}
+
+/// The configuration the chat was started with, as the host passes it to continue the run.
+fn chat_config() -> runtime::RunConfig {
+    runtime::RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        model_preference: Some(runtime::ModelPreference {
+            profile: PROFILE.into(),
+            model: Some(MODEL.into()),
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        }),
+        ..Default::default()
+    }
+}
+
+async fn an_unsaved_run_continues_from_its_record(restart: bool) {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let prompt = format!(
+        "{} [call-tool:{READ}:{{\"path\":\"a.txt\"}}]",
+        opening("AAAA-1111")
+    );
+    let run = rig.chat("sdk-unsaved", &prompt);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    assert_eq!(rig.executed.count(), 1);
+    let session = binding_of(&rig.copy_of(run).expect("a copy exists"))["session_id"].clone();
+    let sent = rig.mock.requests();
+
+    refuse_terminal_snapshots(&rig);
+    let mut stopping = rig.bus.subscribe();
+    stop(&rig, &mut events, run).await;
+    rig.settle().await;
+    assert!(snapshot_failed(
+        &stopping.drain_pending_snapshot_counting_lag().0,
+        run
+    ));
+    let copy = assert_record_kept(&rig, run);
+    assert_eq!(binding_of(&copy)["session_id"], session);
+    free_the_disk(&rig);
+
+    let (runtime, bus) = if restart {
+        rig.restart_sdk_host();
+        let next = rig.next_process(false);
+        (next.runtime, next.bus)
+    } else {
+        (rig.runtime.clone(), rig.bus.clone())
+    };
+    let mut later = bus.subscribe();
+    runtime
+        .continue_goal(run, "second question".into(), chat_config())
+        .unwrap();
+    until_phase(&mut later, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent.len() + 1, "one request for the turn");
+    let (before, next) = (&sent[sent.len() - 1], &requests[sent.len()]);
+    assert_eq!(
+        claude_agent_sdk_support::continuity::host_continuity_broken(before, next),
+        None
+    );
+    assert!(
+        reuses_previous_input(before, next),
+        "the kept session reused {} of {} input bytes",
+        next.cached_bytes,
+        before.prompt_bytes
+    );
+    assert_eq!(binding_of(&copy)["session_id"], session, "the same session");
+    assert_eq!(
+        rig.executed.count(),
+        1,
+        "the finished call was not run again"
+    );
+
+    // With the snapshot saved the end reclaims the record as it always did.
+    runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(&mut later, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
+// Given: a chat the SDK answered with a finished tool call, and a disk that cannot take the
+//        run's terminal snapshot
+// When: the run ends, and its user sends it a message
+// Then: its processes are gone but its session record and transcript copy are kept; the message
+//       resumes the same SDK session, reusing its input, and the call is not run again; the next
+//       end, whose snapshot is saved, removes the record
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsaved_terminal_snapshot_keeps_the_session_record_for_the_next_message() {
+    an_unsaved_run_continues_from_its_record(false).await;
+}
+
+// Given: the same run
+// When: the core restarts and the message arrives in the new process
+// Then: as above: the run is not refused for a missing session record
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsaved_terminal_snapshot_keeps_the_session_record_across_a_restart() {
+    an_unsaved_run_continues_from_its_record(true).await;
+}
+
+// Given: a chat the SDK answered in, whose run task panics at its next request: nothing of the
+//        run is saved on that path
+// When: the run ends in error
+// Then: its processes are gone and its session record and transcript copy are kept; deleting
+//       its thread removes them
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicked_run_keeps_its_session_record_until_its_thread_is_deleted() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let swap: swap_model::Swap = {
+        let armed = armed.clone();
+        Arc::new(move |tools| {
+            assert!(!armed.load(Ordering::SeqCst), "injected model panic");
+            tools.to_vec()
+        })
+    };
+    let rig = Rig::start_observing_mcp_wrapped(
+        move |inner| swap_model::DelegateSwapModel::wrap(inner, Some(swap)),
+        prompts(),
+    )
+    .await
+    .with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-panic", &opening("AAAA-1111"));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let before = transcripts(&rig.copy_of(run).expect("a copy exists"));
+
+    armed.store(true, Ordering::SeqCst);
+    rig.runtime
+        .send_message(run, "second question".into())
+        .unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+    let copy = assert_record_kept(&rig, run);
+    assert_eq!(transcripts(&copy), before);
+
+    sdk::forget_run(&run.to_string());
     rig.settle().await;
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
 }

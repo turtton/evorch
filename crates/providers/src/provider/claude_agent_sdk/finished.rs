@@ -13,9 +13,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
+use crate::sdk_boundary::RedoEvidence;
+
 use super::{
     hub,
-    intent::{FinishedMark, FinishedStage, Intent},
+    intent::{self, FinishedMark, FinishedStage, Intent},
     store::RunDir,
 };
 
@@ -119,6 +121,95 @@ pub fn pending_of(run_id: &str) -> Result<Option<PendingView>, String> {
     }))
 }
 
+/// A staged mark (a continuation that was started and never taken over), as the host reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedView {
+    pub input: AcceptedInput,
+    /// The last point (messages, System excluded) the host proved a turn complete.
+    pub completed: Option<usize>,
+    pub boundary_id: String,
+    /// The checkpoint the started boundary names: the host may or may not have committed it.
+    pub checkpoint: String,
+    /// The continuation was already redone once, and is not redone again.
+    pub redone: bool,
+    /// What the mark refuses every other entry with.
+    pub refusal: String,
+    /// The digest of the bytes this view was read from.
+    pub evidence: RedoEvidence,
+}
+
+/// The staged mark of `run_id`, if the run holds one of its own and no session record. Nothing
+/// is changed.
+///
+/// # Errors
+/// The session record or the mark cannot be read.
+pub fn staged_of(run_id: &str) -> Result<Option<StagedView>, String> {
+    let dir = run_dir_of(run_id)?;
+    if dir.read().map_err(|refusal| refusal.to_string())?.is_some() {
+        return Ok(None);
+    }
+    let Some((intent, evidence)) = dir
+        .read_intent_evidence()
+        .map_err(|refusal| refusal.to_string())?
+    else {
+        return Ok(None);
+    };
+    let refusal = intent::finished_refusal(&intent).to_string();
+    let own = intent.run_id == run_id;
+    Ok(intent
+        .finished
+        .filter(|mark| own && mark.stage == FinishedStage::Staged)
+        .map(|mark| StagedView {
+            input: mark.input,
+            completed: mark.completed,
+            boundary_id: intent.boundary_id,
+            checkpoint: intent.key.checkpoint,
+            redone: mark.redo_of.is_some(),
+            refusal,
+            evidence,
+        }))
+}
+
+fn visible(messages: &[crate::Message]) -> Vec<&crate::Message> {
+    messages
+        .iter()
+        .filter(|message| message.role != crate::Role::System)
+        .collect()
+}
+
+/// Proves, before a redo of the started continuation of `run_id` summarizes anything, that the
+/// host's history is the one the boundary was started from. `evidence` is the record the host
+/// read its input from, `checkpoint` the boundary's checkpoint, `before` the visible history
+/// without that checkpoint and `after` the visible history with it, when it was committed.
+/// Nothing is changed.
+///
+/// # Errors
+/// The record is not that one any more, the run holds a session record, or the history is not
+/// the boundary's.
+pub fn verify_staged_redo(
+    run_id: &str,
+    evidence: RedoEvidence,
+    checkpoint: &str,
+    before: &[crate::Message],
+    after: Option<&[crate::Message]>,
+) -> Result<(), String> {
+    let dir = run_dir_of(run_id)?;
+    if dir.read().map_err(|refusal| refusal.to_string())?.is_some() {
+        return Err("the run holds a session record".to_owned());
+    }
+    let intent =
+        intent::owned_staged(&dir, run_id, evidence).map_err(|refusal| refusal.to_string())?;
+    let before = visible(before);
+    let after = after.map(visible);
+    if !intent::verify_redo(&intent, checkpoint, &before, after.as_deref()) {
+        return Err(
+            "the record of the started boundary does not match the history it is redone from"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Records, durably and before the host writes anything for the input, that `input` was
 /// accepted for the finished run `run_id`. A pending mark of the run is taken up again: the
 /// input replaces its input, the proof of completion it holds is kept, and its refusal is not
@@ -146,6 +237,7 @@ pub fn accept_input(
             refusal: None,
             unknown,
             completed,
+            redo_of: None,
         },
     );
     dir.write_intent(&intent)
@@ -170,6 +262,7 @@ pub fn write_finished_mark_for_tests(
         refusal: None,
         unknown: false,
         completed: None,
+        redo_of: None,
     };
     let pending = Intent::finished_pending(run_id, mark);
     let intent = match staged {

@@ -3,7 +3,10 @@
 use crate::{
     handshake::{Capability, WireLimits},
     ids::{PageCursor, RunId, ThreadId},
-    lane_attention::{LaneAttentionAction, LaneId, LaneReadyState},
+    lane_attention::{
+        LaneAttentionAction, LaneAttentionCursor, LaneAttentionSource, LaneId, LaneReadyState,
+        LeadAttentionPage, sources_are_sorted,
+    },
     lane_management::{
         CloseLane, LaneCloseRecordKind, LaneCloseResult, LaneManagementPolicy,
         LaneManagementResult, LaneManagementState, ManageLane, ManagedLanePolicy,
@@ -33,6 +36,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "list_lanes",
     "get_lane",
     "get_lane_close_preview",
+    "list_lead_attention",
 ];
 pub const EVENT_TYPES: &[&str] = &["lane_changed"];
 
@@ -115,6 +119,14 @@ pub struct LaneSummary {
     /// affected. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub latest_report_unreadable: bool,
+    /// The sequence of the latest report; absent when there is no report, after a dismissed
+    /// resume notice, and when the report is unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_report_seq: Option<Sequence>,
+    /// The start of that report's summary (at most 256 bytes, cut on a character boundary);
+    /// present exactly when `latest_report_seq` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_report_preview: Option<String>,
     /// The close that stands now; absent when none, once a Report lifted it, and for a
     /// detached lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +135,9 @@ pub struct LaneSummary {
     pub revision: Revision,
 }
 
+/// Longest `latest_report_preview`, in bytes.
+pub const MAX_LATEST_REPORT_PREVIEW_BYTES: usize = 256;
+
 impl LaneSummary {
     pub fn validate(&self) -> Result<(), ValidationError> {
         check_bytes(
@@ -130,7 +145,33 @@ impl LaneSummary {
             &self.objective_preview,
             MAX_TITLE_BYTES,
             true,
-        )
+        )?;
+        if let Some(preview) = &self.latest_report_preview {
+            check_bytes(
+                "latest_report_preview",
+                preview,
+                MAX_LATEST_REPORT_PREVIEW_BYTES,
+                true,
+            )?;
+        }
+        let inconsistent = |reason| ValidationError::Inconsistent {
+            field: "latest_report_seq",
+            reason,
+        };
+        if self.latest_report_seq.is_some() != self.latest_report_status.is_some() {
+            return Err(inconsistent(
+                "the report sequence and status are present together",
+            ));
+        }
+        if self.latest_report_preview.is_some() != self.latest_report_seq.is_some() {
+            return Err(inconsistent(
+                "the report preview and sequence are present together",
+            ));
+        }
+        if self.latest_report_unreadable && self.latest_report_seq.is_some() {
+            return Err(inconsistent("an unreadable report has no sequence"));
+        }
+        Ok(())
     }
 }
 
@@ -258,6 +299,12 @@ pub struct LaneDetail {
     pub ready: Option<LaneReadyView>,
     pub delivery: LaneDeliveryView,
     pub attention: Vec<LaneAttentionBrief>,
+    /// Sources of this lane's attention, or of this detail's auxiliary reads (the current
+    /// close → `report`, the lead's delivery destination → `delivery`), that could not be
+    /// read. The value depending on it is absent; everything else is complete. Sorted and
+    /// unique; omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attention_unreadable: Vec<LaneAttentionSource>,
 }
 
 impl LaneDetail {
@@ -279,6 +326,12 @@ impl LaneDetail {
         check_count("attention", self.attention.len(), MAX_LANE_DETAIL_ATTENTION)?;
         for item in &self.attention {
             check_bytes("summary", &item.summary, MAX_TITLE_BYTES, true)?;
+        }
+        if !sources_are_sorted(&self.attention_unreadable) {
+            return Err(ValidationError::Inconsistent {
+                field: "attention_unreadable",
+                reason: "sources must be sorted and unique",
+            });
         }
         Ok(())
     }
@@ -410,6 +463,17 @@ pub struct ListLanes {
     pub page: PageRequest,
 }
 
+/// One page of the attention of every lane a lead manages (the reply is
+/// [`LanesReply::LeadAttention`]). Start without `after` and continue with the page's
+/// `next_after`; a cursor of another lead, or one this core did not issue, is a `conflict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListLeadAttention {
+    pub lead_thread: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<LaneAttentionCursor>,
+}
+
 /// Deliver the notices held for a lane's lead again. A human action; both
 /// expectations are checked under the current state, so a request made against
 /// an older lead, root run or management revision is refused.
@@ -494,6 +558,7 @@ pub enum LanesQuery {
     GetLaneClosePreview {
         lane_id: LaneId,
     },
+    ListLeadAttention(ListLeadAttention),
 }
 
 impl LanesQuery {
@@ -506,7 +571,8 @@ impl LanesQuery {
             Self::GetLaneManagement { .. }
             | Self::GetThreadLaneManagement { .. }
             | Self::GetLane { .. }
-            | Self::GetLaneClosePreview { .. } => Ok(()),
+            | Self::GetLaneClosePreview { .. }
+            | Self::ListLeadAttention(_) => Ok(()),
             Self::ListLanes(q) => q.page.validate(),
         }
     }
@@ -573,6 +639,7 @@ pub enum LanesReply {
     Lanes(LanePage),
     Lane(Box<LaneDetail>),
     LaneClosePreview(Box<LaneClosePreview>),
+    LeadAttention(Box<LeadAttentionPage>),
 }
 
 impl LanesReply {
@@ -582,6 +649,7 @@ impl LanesReply {
             Self::Lanes(page) => page.validate(),
             Self::Lane(lane) => lane.validate(),
             Self::LaneClosePreview(preview) => preview.validate(),
+            Self::LeadAttention(page) => page.validate(),
         }
     }
 }

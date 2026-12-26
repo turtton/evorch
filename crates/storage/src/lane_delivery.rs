@@ -22,6 +22,14 @@ pub const LANE_DELIVERY_HEADER_RESERVE_BYTES: usize = 1024;
 pub const LANE_REPORT_DECODE_MARK: &str = r#","report_err":"decode""#;
 /// Per forwarded user answer: presentation overhead excluding the raw text.
 pub const LANE_USER_ANSWER_FRAME_RESERVE_BYTES: usize = 128;
+/// Longest line that presents a question group with its notice.
+pub const LANE_QUESTION_GROUP_PRESENTATION_MAX_BYTES: usize = 10 * 1024;
+// A claim of that line alone (with its newline, the largest notice payload and the framing of
+// the reference list) always fits a page.
+const _: () = assert!(
+    LANE_QUESTION_GROUP_PRESENTATION_MAX_BYTES + 1 + 4096 + 16
+        <= LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
+);
 pub const LANE_NO_PROGRESS_LIMIT: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

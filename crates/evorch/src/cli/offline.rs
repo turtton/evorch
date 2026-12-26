@@ -12,6 +12,7 @@
 //! name and no embedded copy to fall back to. A helper that is missing or cannot be started
 //! is said on stderr with exit code 1.
 
+#[cfg(any(unix, test))]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -19,6 +20,7 @@ use std::process::ExitCode;
 pub const HELPER_NAME: &str = "evorch-offline";
 
 /// The helper beside `current`, if it is a file.
+#[cfg(any(unix, test))]
 fn helper_beside(current: &Path) -> Result<PathBuf, String> {
     let name = format!("{HELPER_NAME}{}", std::env::consts::EXE_SUFFIX);
     let helper = current.with_file_name(&name);

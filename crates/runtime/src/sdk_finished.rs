@@ -11,20 +11,23 @@
 //! that keep the run from being started another way live in the provider; the entry points are
 //! in `runtime::chat_restore`; the summary itself is `compaction::compact_finished`.
 
-use providers::provider::claude_agent_sdk::AcceptedInput;
-use providers::sdk_boundary::FinishedPhase;
+use providers::provider::claude_agent_sdk::{AcceptedInput, verify_staged_redo};
+use providers::sdk_boundary::{FinishedPhase, RedoEvidence};
 use providers::{ContentBlock, Message, Role};
 
 use crate::restore::{conversation_end, conversation_len};
+use crate::{AgentContext, CompactionCheckpoint};
 
 /// What lets a finished run continue: the message its user sent, the user's explicit
-/// confirmation (Continue with an empty composer) of the stop that refused such an input, or a
-/// lane delivery that carries an input of the lane root's lead.
+/// confirmation (Continue with an empty composer) of the stop that refused such a message,
+/// that Continue on a continuation that was started and never taken over, which it redoes, or
+/// a lane delivery that carries an input of the lane root's lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basis {
     Input,
     Confirmed(u64),
     Lane,
+    Redo,
 }
 
 /// Whether the loop of a continued run receives a lane input before its summary.
@@ -32,6 +35,16 @@ pub(crate) enum Basis {
 pub(crate) enum LaneAccept {
     None,
     OnReceipt,
+}
+
+/// The one redo of a started continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RedoPlan {
+    /// The place, among the run's checkpoints, of the one the started boundary committed, if
+    /// it committed it: the latest one.
+    pub(crate) aborted: Option<usize>,
+    /// The record the run's input was verified against.
+    pub(crate) evidence: RedoEvidence,
 }
 
 /// What the loop of a continued finished run takes with it to its summary.
@@ -43,6 +56,7 @@ pub(crate) struct FinishedPlan {
     /// The last point (messages, System excluded) the host proved a turn complete.
     pub(crate) completed: Option<usize>,
     pub(crate) lane: LaneAccept,
+    pub(crate) redo: Option<RedoPlan>,
     /// No answer to the run's first SDK request was adopted into its history: there is no
     /// settled history, only input that may already have been processed.
     pub(crate) unanswered_first: bool,
@@ -113,6 +127,47 @@ pub(crate) fn refused_lane_input(run: &str, error: &str, guidance: &str) -> Stri
 pub(crate) fn lane_input_not_received(run: &str) -> String {
     format!(
         "{run} was not continued on the Claude Agent SDK backend: the lane input it was woken for was not received, so nothing was sent and no tool was run again. An input still pending is delivered again; otherwise the lead sends it again."
+    )
+}
+
+/// Where the checkpoint `id` of a started boundary is among the run's `checkpoints`: `None`
+/// if the host did not commit it.
+///
+/// # Errors
+/// A later checkpoint follows it, so the history it was made over is not the run's any more.
+pub(crate) fn aborted_checkpoint(
+    checkpoints: &[CompactionCheckpoint],
+    id: &str,
+) -> Result<Option<usize>, &'static str> {
+    match checkpoints
+        .iter()
+        .position(|checkpoint| checkpoint.id == id)
+    {
+        None => Ok(None),
+        Some(index) if index + 1 == checkpoints.len() => Ok(Some(index)),
+        Some(_) => Err("a later checkpoint follows the one of the started boundary"),
+    }
+}
+
+/// Proves that `context` is the history the started boundary of `run` was made over: the view
+/// before its checkpoint and, if the host committed it, the view with it. Nothing is changed.
+///
+/// # Errors
+/// Why it is not.
+pub(crate) fn verify_redo(context: &AgentContext, run: &str, redo: RedoPlan) -> Result<(), String> {
+    let Some(index) = redo.aborted else {
+        return verify_staged_redo(run, redo.evidence, "", &context.visible_messages(), None);
+    };
+    let mut without = context.clone();
+    let checkpoint = without
+        .set_aside_checkpoint(index)
+        .ok_or("the checkpoint of the started boundary is not the latest one")?;
+    verify_staged_redo(
+        run,
+        redo.evidence,
+        &checkpoint.id,
+        &without.visible_messages(),
+        Some(&context.visible_messages()),
     )
 }
 
@@ -321,6 +376,29 @@ const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend an
 /// an input of a lane root's lead nor, for a child, a send of its parent (another lane wake, a
 /// retained wait, a report held for a child): its SDK session ended with it.
 pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
+
+/// A restore refused over a continuation that was started and never taken over, on a finished
+/// record: only the user's Continue on the root goes on.
+pub(crate) const STAGED_REFUSED: &str = "this run's continuation was started, but its new Claude Agent SDK session never took the run over; this request was not accepted and nothing was sent. Press Continue with an empty composer on the root: it redoes the continuation once from the host's own record, after confirming that the old processes are gone (its input is marked as a possible duplicate)";
+
+/// The same, for a run with no adopted answer to its first SDK request whose started
+/// continuation the host committed: the first-request gate refuses it, so no Continue redoes it.
+pub(crate) const UNANSWERED_NOT_REDONE: &str = "this run's continuation was started, but its new Claude Agent SDK session never took the run over, and it cannot be redone: no answer to the run's first SDK request is in its history and the host already committed the continuation's checkpoint. Nothing was done now: no session or summary was started, nothing was sent to the model and no tool was run again. Start a new run or thread (its history stays readable)";
+
+/// The redo of a started continuation was refused. Only a refusal for an unconfirmed stop is
+/// known to have left the record as it was.
+#[must_use]
+pub(crate) fn refused_redo(run: &str, error: &str, unconfirmed: bool) -> String {
+    if unconfirmed {
+        format!(
+            "{run} was not redone: the old session's stop could not be confirmed ({error}). Nothing was sent and no tool was run again; the started continuation's record is unchanged, and a message is not accepted for it. Once the old processes are gone, press Continue with an empty composer on the root to redo it."
+        )
+    } else {
+        format!(
+            "{run} was not redone on the Claude Agent SDK backend ({error}). Nothing was sent for it and no tool was run again."
+        )
+    }
+}
 
 /// The same, while the end of the run's session is still being carried out.
 pub(crate) const RELEASING: &str = "this run was served by the Claude Agent SDK backend and has just finished; its SDK session is still being released, and nothing was sent. Send the message again in a moment, or start a new run or thread";

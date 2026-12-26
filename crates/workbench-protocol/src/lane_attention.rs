@@ -31,6 +31,16 @@ pub const MAX_LANE_ATTENTION_REF_BYTES: usize = 512;
 pub const MAX_LANE_ATTENTION_ACTIONS: usize = 8;
 /// Longest page cursor, in bytes.
 pub const MAX_LANE_ATTENTION_CURSOR_BYTES: usize = 512;
+/// Most lanes one [`LeadAttentionPage`] examines.
+pub const MAX_LEAD_ATTENTION_LANES: usize = 64;
+/// Most items one [`LaneAttentionGroup`] lists.
+pub const MAX_LANE_ATTENTION_GROUP_ITEMS: usize = 16;
+/// A [`LeadAttentionPage`] stops after the lane that brings its listed items to this many or more.
+pub const LEAD_ATTENTION_PAGE_ITEM_TARGET: usize = 16;
+/// Most items one [`LeadAttentionPage`] lists: the target, less one, plus the last lane's full group.
+pub const MAX_LEAD_ATTENTION_PAGE_ITEMS: usize = 2 * LEAD_ATTENTION_PAGE_ITEM_TARGET - 1;
+/// Longest serialized [`LeadAttentionPage`], in bytes.
+pub const LEAD_ATTENTION_PAGE_WIRE_MAX_BYTES: usize = 256 * 1024;
 
 macro_rules! lane_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -93,8 +103,10 @@ lane_id!(
     LaneAttentionSnapshot
 );
 
-/// Opaque position in a lane attention listing. Valid only for the same filter
-/// and snapshot; the core answers a stale one with `stale_cursor`.
+/// Opaque position in a lane attention listing. On [`LaneAttentionPage`] it is bound to the
+/// filter and snapshot, and the core answers a stale one with `stale_cursor`. On
+/// [`LeadAttentionPage`] it is a keyset position bound to one lead, valid across snapshots
+/// and restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct LaneAttentionCursor(String);
@@ -325,3 +337,137 @@ impl LaneAttentionPage {
 }
 
 const _: () = assert!(MAX_ID_BYTES >= 64, "a snapshot digest must fit an id");
+
+/// A source of a lane's attention. Declaration order is the order of `unreadable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneAttentionSource {
+    /// The lane record itself.
+    Lane,
+    Questions,
+    Report,
+    Capacity,
+    WakeGuard,
+    Delivery,
+    Stall,
+}
+
+/// Whether `sources` is strictly ascending: sorted, without a duplicate.
+pub(crate) fn sources_are_sorted(sources: &[LaneAttentionSource]) -> bool {
+    sources.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// What one lane needs from its lead, from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneAttentionGroup {
+    pub lane: LaneId,
+    /// Absent only when the lane record itself is unreadable (then `items` is empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_revision: Option<Revision>,
+    /// Newest first, then by item id.
+    pub items: Vec<LaneAttentionItem>,
+    /// A readable item of this lane is not listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// Sources, or rows of them, that could not be read or converted. Readable items of
+    /// every source, these included, are still listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<LaneAttentionSource>,
+}
+
+impl LaneAttentionGroup {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("items", self.items.len(), MAX_LANE_ATTENTION_GROUP_ITEMS)?;
+        if self.more && self.items.len() != MAX_LANE_ATTENTION_GROUP_ITEMS {
+            return Err(ValidationError::Inconsistent {
+                field: "more",
+                reason: "a group that is not full has nothing more",
+            });
+        }
+        if !sources_are_sorted(&self.unreadable) {
+            return Err(ValidationError::Inconsistent {
+                field: "unreadable",
+                reason: "sources must be sorted and unique",
+            });
+        }
+        if self.management_revision.is_none()
+            && (!self.items.is_empty() || !self.unreadable.contains(&LaneAttentionSource::Lane))
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "management_revision",
+                reason: "only an unreadable lane record has no revision, and no items",
+            });
+        }
+        for item in &self.items {
+            if item.lane != self.lane || Some(item.management_revision) != self.management_revision
+            {
+                return Err(ValidationError::Inconsistent {
+                    field: "items",
+                    reason: "an item belongs to another lane or management relation",
+                });
+            }
+            item.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// One page of the lanes a lead manages, each with what it needs, from one snapshot. A walk
+/// continues with `next_after` until it is absent; pages are not one snapshot together.
+///
+/// Each examined lane has exactly one group (possibly empty) or counts in `unlisted`. A lane
+/// with neither was not examined: its state is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadAttentionPage {
+    /// Lane ascending (byte order).
+    pub groups: Vec<LaneAttentionGroup>,
+    /// Examined lanes whose id cannot be carried on the wire; they have no group.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unlisted: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<LaneAttentionCursor>,
+}
+
+impl LeadAttentionPage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count(
+            "groups",
+            self.groups
+                .len()
+                .saturating_add(usize::try_from(self.unlisted).unwrap_or(usize::MAX)),
+            MAX_LEAD_ATTENTION_LANES,
+        )?;
+        if !self
+            .groups
+            .windows(2)
+            .all(|pair| pair[0].lane < pair[1].lane)
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "groups",
+                reason: "lanes must be strictly ascending",
+            });
+        }
+        let items = self.groups.iter().map(|group| group.items.len()).sum();
+        check_count("items", items, MAX_LEAD_ATTENTION_PAGE_ITEMS)?;
+        self.groups
+            .iter()
+            .try_for_each(LaneAttentionGroup::validate)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| ValidationError::InvalidChars {
+            field: "lead_attention_page",
+        })?;
+        if bytes.len() > LEAD_ATTENTION_PAGE_WIRE_MAX_BYTES {
+            return Err(ValidationError::TooLong {
+                field: "lead_attention_page",
+                max: LEAD_ATTENTION_PAGE_WIRE_MAX_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        Ok(())
+    }
+}

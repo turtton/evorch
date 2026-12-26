@@ -33,6 +33,54 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Pool directories live outside the repository and are not removed with a worktree; delete them by hand (`rm -rf ~/.cargo/targets/<dir>`) when they grow large, but never while in use.
 - Unqualified `cargo clean` deletes the shared build directory without locking; do not run it during concurrent builds. Use `cargo clean -p <pkg>` for package-scoped cleanup.
 
+## Disk guard
+
+`scripts/disk-guard.sh` watches the file system of the shared Cargo pool from the host and reports private Cargo pools left in evorch scratch directories. It never removes anything it watches.
+
+- **Free space** (`evorch-disk-guard-space.timer`, every minute): warns below 200 GiB, critical below 100 GiB, for `~/.cargo/targets` (and `/var/tmp` when it is on another file system).
+- **Private pools** (`evorch-disk-guard-scan.timer`, every 15 minutes): reports each pool with build output in `/var/tmp/evo-<uid>-*`, with its size. A `scan incomplete` line means part of a scratch directory could not be read.
+- It only detects. Growth between two runs, or by builds that are already running, is not prevented.
+- Inside a sandbox, `df /` shows a tmpfs; use `df -BG ~/.cargo/targets`.
+
+### Install and uninstall
+
+Run these on the host. Install from a verified copy of a commit on `origin/main`, never from a working tree (a sandboxed run can edit it). `M` is the squash merge commit, `H` the reviewed PR head, and `D` the SHA-256 of `scripts/disk-guard.sh` recorded on the PR:
+
+```sh
+work=$(mktemp -d "$HOME/.cache/disk-guard-install.XXXXXXXX")  # not writable from a sandbox
+git clone https://github.com/turtton/evorch.git "$work/repo"
+cd "$work/repo"
+git show "$M:scripts/disk-guard.sh" >"$work/disk-guard.sh"
+echo "$D  $work/disk-guard.sh" | sha256sum -c - &&
+    bash "$work/disk-guard.sh" install --commit "$M" --review-head "$H" --sha256 "$D"
+```
+
+`install` copies the script to `~/.local/libexec/evorch/disk-guard.sh`, writes its record (`disk-guard.install`, next to the copy) and four units in `~/.config/systemd/user/`, then enables both timers. It changes nothing if a file it does not own is in the way. The installed copy changes only when `install` is run again.
+
+```sh
+~/.local/libexec/evorch/disk-guard.sh uninstall
+```
+
+`uninstall` stops and removes only what it can prove is its own; it lists anything else and exits 2.
+
+### Reading the journal
+
+```sh
+systemctl --user list-timers 'evorch-disk-guard-*'
+journalctl --user -u evorch-disk-guard-space --since -5min
+journalctl --user -u evorch-disk-guard-scan -o json  # PRIORITY and MESSAGE
+```
+
+`PRIORITY` is 6 for ok, 4 for a warning or a private pool, 2 for critical, and 3 for a failure. Desktop notifications are sent only when `notify-send` is on the `PATH` of the systemd user manager; otherwise the journal is the only report.
+
+### Check before a build (`turtton/cargo`)
+
+From `v0.103.0-9-turtton.7`, the fork also checks free space on the build directory's file system before a build. The threshold is `build.gc.min-free` (`CARGO_BUILD_GC_MIN_FREE`), by default the smaller of 5% of the disk and 100 GiB. Below it the build warns; below half of it the build does not start. Nothing is removed, the check also applies with `gc.enabled = false`, and `none` turns it off. The `turtton-cargo` input in `flake.nix` must be at that tag or newer for evorch's dev shell to have the check.
+
+### Deployment record
+
+- 2026-12-26: merged ([#2082](https://github.com/turtton/evorch/pull/2082)), **not installed**. `M` = `9fd0af6154cd9d40d107277edad56ea2b7dbb1f8`, `H` = `37f89a4e3a39b7ce335d3b87cdfb1a1b5f1b4d08`, `D` = `a3af5d0cd03d6061b5d7f0b9143a6dd94925593a5d7092d18d2bcffe7503985a` (checked against `M`). Installed paths, their SHA-256 and the run checks are to be added after the install.
+
 ## CEF builds
 
 - `gui` links no CEF; `evorch-renderer` and `browser-cef` (its `cef` feature) do, so cargo builds of them need the CEF distribution.

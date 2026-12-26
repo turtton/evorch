@@ -1,4 +1,5 @@
-# Windows product targets of the lower crates start no process (D-NOPROC, #1954).
+# Windows product targets of the lower crates and evorch start no process (D-NOPROC, #1954).
+# The one exception is the evorch-core launch in LaunchGuard::spawn_core (core-instance).
 # Read only by the windows-lower-layers job through CLIPPY_CONF_DIR.
 disallowed-methods = [
   { path = "std::process::Command::new", reason = "D-NOPROC" },

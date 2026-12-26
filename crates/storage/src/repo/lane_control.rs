@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 mod attention;
+#[cfg(test)]
+mod attention_tests;
 mod episode;
 mod forward;
 mod verification;
@@ -71,12 +73,9 @@ fn managed(
     crate::repo::pull_requests::tombstone_check(conn, current)?;
     Ok(l)
 }
+pub(crate) const REQUEST_REVISION: &str = "SELECT request_revision FROM lanes WHERE lane_id=?1";
 pub(crate) fn request_revision(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
-    Ok(conn.query_row(
-        "SELECT request_revision FROM lanes WHERE lane_id=?1",
-        [lane_id],
-        |r| r.get(0),
-    )?)
+    Ok(conn.query_row(REQUEST_REVISION, [lane_id], |r| r.get(0))?)
 }
 pub(crate) fn progress_anchor(
     conn: &Connection,

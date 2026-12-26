@@ -16,6 +16,9 @@
 use std::io::Write as _;
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+
+use crate::sdk_boundary::RedoEvidence;
 
 use super::{
     convert,
@@ -212,6 +215,11 @@ pub(super) struct FinishedMark {
     pub unknown: bool,
     /// The last point (number of messages, System excluded) the host proved a turn complete.
     pub completed: Option<usize>,
+    /// The boundary this one redoes: a staged mark that carries it is never redone again. Only
+    /// a staged mark carries it. A build that does not know the field reads the mark as any
+    /// staged one, and no build rewrites a staged mark, so the field is not lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_of: Option<String>,
 }
 
 impl Intent {
@@ -275,6 +283,20 @@ impl Intent {
     pub(super) fn finished_staged(&self, boundary_id: &str, key: IntentKey) -> Option<Self> {
         let mut mark = self.finished.clone()?;
         mark.stage = FinishedStage::Staged;
+        let mut staged = Self::finished_pending(&self.run_id, mark);
+        staged.boundary_id = boundary_id.to_owned();
+        staged.key = key;
+        Some(staged)
+    }
+
+    /// This staged mark, started again as the boundary `boundary_id` over `key`. `None` for a
+    /// mark that is not staged or that is itself a redo: a continuation is redone once.
+    pub(super) fn redo_staged(&self, boundary_id: &str, key: IntentKey) -> Option<Self> {
+        let mut mark = self.finished.clone()?;
+        if mark.stage != FinishedStage::Staged || mark.redo_of.is_some() {
+            return None;
+        }
+        mark.redo_of = Some(self.boundary_id.clone());
         let mut staged = Self::finished_pending(&self.run_id, mark);
         staged.boundary_id = boundary_id.to_owned();
         staged.key = key;
@@ -363,9 +385,11 @@ pub(super) enum IntentRefusal {
         boundary_id: String,
         checkpoint: String,
     },
-    #[error("{}", finished_unsettled(*.stage, .boundary_id, .checkpoint))]
+    #[error("{}", finished_unsettled(*.stage, *.redone, .boundary_id, .checkpoint))]
     FinishedUnsettled {
         stage: FinishedStage,
+        /// The mark is of a continuation that was already started again once.
+        redone: bool,
         boundary_id: String,
         checkpoint: String,
     },
@@ -373,10 +397,18 @@ pub(super) enum IntentRefusal {
 
 /// What a run that holds the mark of a finished run's continuation is told: a started boundary
 /// whose outcome nothing proves, or an accepted input that never reached its session.
-fn finished_unsettled(stage: FinishedStage, boundary_id: &str, checkpoint: &str) -> String {
+fn finished_unsettled(
+    stage: FinishedStage,
+    redone: bool,
+    boundary_id: &str,
+    checkpoint: &str,
+) -> String {
     match stage {
+        FinishedStage::Staged if redone => format!(
+            "the continuation boundary {boundary_id} (checkpoint {checkpoint}) of this finished run was already started again once by Continue, and its new Claude Agent SDK session never took the run over either; the run is not started afresh or summarized again, and nothing was sent. Start a new run or thread (its history stays readable)"
+        ),
         FinishedStage::Staged => format!(
-            "the continuation boundary {boundary_id} (checkpoint {checkpoint}) of this finished run was started, and evorch cannot tell whether the host committed it, but its new Claude Agent SDK session never took the run over; the run is not started afresh or summarized again, and nothing was sent. Start a new run or thread (its history stays readable)"
+            "the continuation boundary {boundary_id} (checkpoint {checkpoint}) of this finished run was started, but its new Claude Agent SDK session never took the run over, and evorch cannot tell whether the host committed it. Nothing was done now: no session or summary was started and nothing was sent to the model. Press Continue with an empty composer on the root once more: that Continue redoes this continuation once from the host's own record, after confirming that the old processes are gone (its input is marked as a possible duplicate). A message is not accepted until then"
         ),
         FinishedStage::Pending => "a continuation of this finished run was accepted but has not reached its new Claude Agent SDK session (the core stopped or the continuation failed), so no SDK session of this run is started any other way and nothing was sent. Send a message to the thread's root conversation to continue it (it is checked again), or start a new run or thread".to_owned(),
     }
@@ -403,12 +435,8 @@ impl RunDir {
         let Some((intent, _)) = self.parse_intent()? else {
             return Ok(None);
         };
-        if let Some(mark) = &intent.finished {
-            return Err(IntentRefusal::FinishedUnsettled {
-                stage: mark.stage,
-                boundary_id: intent.boundary_id,
-                checkpoint: intent.key.checkpoint,
-            });
+        if intent.finished.is_some() {
+            return Err(finished_refusal(&intent));
         }
         self.checked_intent(intent)
     }
@@ -422,6 +450,29 @@ impl RunDir {
         let Some((intent, shown)) = self.parse_intent()? else {
             return Ok(None);
         };
+        self.shaped_intent(intent, shown)
+    }
+
+    /// [`Self::read_intent_raw`] and the digest of the very bytes it was read from: what a
+    /// redo of a started continuation is verified against, and checked again against.
+    pub(super) fn read_intent_evidence(
+        &self,
+    ) -> Result<Option<(Intent, RedoEvidence)>, IntentRefusal> {
+        let Some((bytes, shown)) = self.intent_bytes()? else {
+            return Ok(None);
+        };
+        let evidence = RedoEvidence(sha2::Sha256::digest(&bytes).into());
+        let intent = parse_bytes(&bytes, &shown)?;
+        Ok(self
+            .shaped_intent(intent, shown)?
+            .map(|intent| (intent, evidence)))
+    }
+
+    fn shaped_intent(
+        &self,
+        intent: Intent,
+        shown: String,
+    ) -> Result<Option<Intent>, IntentRefusal> {
         let Some(mark) = &intent.finished else {
             return self.checked_intent(intent);
         };
@@ -434,6 +485,7 @@ impl RunDir {
         let shaped = match mark.stage {
             FinishedStage::Pending => {
                 no_session
+                    && mark.redo_of.is_none()
                     && intent.boundary_id.is_empty()
                     && key.checkpoint.is_empty()
                     && key.cut == 0
@@ -460,38 +512,25 @@ impl RunDir {
 
     /// The record as stored: its format is read first, and nothing else is checked.
     pub(super) fn parse_intent(&self) -> Result<Option<(Intent, String)>, IntentRefusal> {
+        let Some((bytes, shown)) = self.intent_bytes()? else {
+            return Ok(None);
+        };
+        let intent = parse_bytes(&bytes, &shown)?;
+        Ok(Some((intent, shown)))
+    }
+
+    /// The stored bytes of the record and the path they are shown under.
+    fn intent_bytes(&self) -> Result<Option<(Vec<u8>, String)>, IntentRefusal> {
         let path = self.intent_path();
         let shown = path.display().to_string();
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(IntentRefusal::Unreadable {
-                    path: shown,
-                    source: Cause::new(error),
-                });
-            }
-        };
-        let unparsable = |error: serde_json::Error| IntentRefusal::Unparsable {
-            path: shown.clone(),
-            source: Cause::new(error),
-        };
-        // The format is read before anything else: a record of another format is told apart
-        // from a broken one even when its fields differ from this format's.
-        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(unparsable)?;
-        let found = raw
-            .get("format")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|format| u32::try_from(format).ok());
-        if let Some(found) = found.filter(|found| *found != INTENT_FORMAT) {
-            return Err(IntentRefusal::OtherFormat {
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some((bytes, shown))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(IntentRefusal::Unreadable {
                 path: shown,
-                found,
-                expected: INTENT_FORMAT,
-            });
+                source: Cause::new(error),
+            }),
         }
-        let intent: Intent = serde_json::from_value(raw).map_err(unparsable)?;
-        Ok(Some((intent, shown)))
     }
 
     fn checked_intent(&self, intent: Intent) -> Result<Option<Intent>, IntentRefusal> {
@@ -538,6 +577,28 @@ impl RunDir {
             _ => Ok(()),
         }
     }
+}
+
+fn parse_bytes(bytes: &[u8], shown: &str) -> Result<Intent, IntentRefusal> {
+    let unparsable = |error: serde_json::Error| IntentRefusal::Unparsable {
+        path: shown.to_owned(),
+        source: Cause::new(error),
+    };
+    // The format is read before anything else: a record of another format is told apart from a
+    // broken one even when its fields differ from this format's.
+    let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(unparsable)?;
+    let found = raw
+        .get("format")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|format| u32::try_from(format).ok());
+    if let Some(found) = found.filter(|found| *found != INTENT_FORMAT) {
+        return Err(IntentRefusal::OtherFormat {
+            path: shown.to_owned(),
+            found,
+            expected: INTENT_FORMAT,
+        });
+    }
+    serde_json::from_value(raw).map_err(unparsable)
 }
 
 /// What one look at a recorded process finds. Three outcomes, never two: it runs, it does not
@@ -805,6 +866,69 @@ pub(super) fn owned_pending(run_dir: &RunDir, run_id: &str) -> Result<Intent, In
     }
 }
 
+/// The started continuation of the finished run `run_id` that its one redo goes on over: the
+/// very record (`evidence`) the host verified its history against, staged, of this run, and not
+/// itself a redo.
+///
+/// # Errors
+/// See [`IntentRefusal`].
+pub(super) fn owned_staged(
+    run_dir: &RunDir,
+    run_id: &str,
+    evidence: RedoEvidence,
+) -> Result<Intent, IntentRefusal> {
+    let mismatch = |detail: &str| IntentRefusal::Mismatch {
+        held: String::new(),
+        detail: detail.to_owned(),
+    };
+    let (intent, read) = run_dir
+        .read_intent_evidence()?
+        .ok_or_else(|| mismatch("the finished run holds no started continuation to redo"))?;
+    let Some(mark) = &intent.finished else {
+        return Err(mismatch(
+            "the run holds a boundary record that is not a continuation of a finished run",
+        ));
+    };
+    if mark.stage != FinishedStage::Staged || intent.run_id != run_id {
+        return Err(mismatch(
+            "the record is not the started continuation of this run",
+        ));
+    }
+    if mark.redo_of.is_some() {
+        return Err(finished_refusal(&intent));
+    }
+    if read != evidence {
+        return Err(mismatch(
+            "the record changed since the history was verified against it",
+        ));
+    }
+    Ok(intent)
+}
+
+/// Whether the host's history is the one the started boundary of `intent` was made over. `v0`
+/// is the visible conversation (System excluded) the boundary was started from; `v1` is what its
+/// committed checkpoint (`checkpoint`) made of it, absent if it was not committed. Unlike
+/// [`IntentKey::covers`], nothing may follow either: a redo summarizes exactly that history.
+pub(super) fn verify_redo(
+    intent: &Intent,
+    checkpoint: &str,
+    v0: &[&crate::Message],
+    v1: Option<&[&crate::Message]>,
+) -> bool {
+    let key = &intent.key;
+    let is = |messages: &[&crate::Message], len: usize, digest: &str| {
+        messages.len() == len && digest_of(messages) == digest
+    };
+    if !is(v0, key.cut, &key.before_digest) {
+        return false;
+    }
+    match v1 {
+        Some(v1) => key.checkpoint == checkpoint && is(v1, key.after_len, &key.after_digest),
+        // A history that already is the boundary's projection holds the checkpoint.
+        None => !is(v0, key.after_len, &key.after_digest),
+    }
+}
+
 /// A candidate that is no boundary's goes on only over no mark of a finished run's continuation,
 /// in either stage. A record that cannot be read or parsed is a refusal too.
 ///
@@ -818,12 +942,16 @@ pub(super) fn refuse_finished(run_dir: &RunDir) -> Result<(), IntentRefusal> {
 }
 
 /// What the mark of a finished run's continuation refuses with.
-fn finished_refusal(intent: &Intent) -> IntentRefusal {
+pub(super) fn finished_refusal(intent: &Intent) -> IntentRefusal {
     IntentRefusal::FinishedUnsettled {
         stage: intent
             .finished
             .as_ref()
             .map_or(FinishedStage::Staged, |mark| mark.stage),
+        redone: intent
+            .finished
+            .as_ref()
+            .is_some_and(|mark| mark.redo_of.is_some()),
         boundary_id: intent.boundary_id.clone(),
         checkpoint: intent.key.checkpoint.clone(),
     }
@@ -1186,6 +1314,8 @@ pub(super) struct IntentGuard {
     /// handed to the host, which may have committed the checkpoint, so nothing proves the
     /// boundary was not started and the mark must stay (see [`Self::arm`]).
     armed: bool,
+    /// What an unarmed guard of a redo writes back: the started mark it replaced.
+    revert: Option<Intent>,
 }
 
 impl IntentGuard {
@@ -1198,7 +1328,14 @@ impl IntentGuard {
             gone,
             done: false,
             armed: false,
+            revert: None,
         }
+    }
+
+    /// A redo that fails before its candidate is armed leaves the mark as it found it.
+    pub(super) fn reverting_to(mut self, original: Intent) -> Self {
+        self.revert = Some(original);
+        self
     }
 
     /// The candidate of this boundary is complete and handed on. From here a guard of a finished
@@ -1248,15 +1385,17 @@ impl Drop for IntentGuard {
             // the accepted input is what remains, and it goes back to being pending. Once armed,
             // the host may have committed the boundary, and the staged mark stays.
             if !self.armed {
-                let pending = Intent::finished_pending(
-                    &self.intent.run_id,
-                    FinishedMark {
-                        stage: FinishedStage::Pending,
-                        ..mark.clone()
-                    },
-                );
-                if let Err(error) = self.run_dir.write_intent(&pending) {
-                    tracing::warn!(%error, "the pending mark of a finished run could not be restored");
+                let restored = self.revert.take().unwrap_or_else(|| {
+                    Intent::finished_pending(
+                        &self.intent.run_id,
+                        FinishedMark {
+                            stage: FinishedStage::Pending,
+                            ..mark.clone()
+                        },
+                    )
+                });
+                if let Err(error) = self.run_dir.write_intent(&restored) {
+                    tracing::warn!(%error, "the earlier mark of a finished run could not be restored");
                 }
             }
             return;

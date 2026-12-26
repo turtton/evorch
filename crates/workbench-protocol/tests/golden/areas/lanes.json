@@ -41,6 +41,16 @@
     },
     "type": "lanes"
   },
+  "query/lanes/list_lead_attention": {
+    "payload": {
+      "payload": {
+        "after": "la1.AAAAAAAAAAAAAAAA",
+        "lead_thread": "thread-1"
+      },
+      "type": "list_lead_attention"
+    },
+    "type": "lanes"
+  },
   "query_reply/lanes/lane": {
     "payload": {
       "payload": {
@@ -54,6 +64,9 @@
             "summary": "held",
             "tag": "stop_pending"
           }
+        ],
+        "attention_unreadable": [
+          "delivery"
         ],
         "delivery": {
           "held": true,
@@ -107,6 +120,8 @@
           "generation": "1",
           "lane_id": "lane-1",
           "last_activity_at": "1700000000000",
+          "latest_report_preview": "done",
+          "latest_report_seq": "4",
           "latest_report_status": "ready",
           "lead_thread_id": "thread-1",
           "management_revision": "3",
@@ -172,6 +187,8 @@
             "generation": "1",
             "lane_id": "lane-1",
             "last_activity_at": "1700000000000",
+            "latest_report_preview": "done",
+            "latest_report_seq": "4",
             "latest_report_status": "ready",
             "lead_thread_id": "thread-1",
             "management_revision": "3",
@@ -210,6 +227,33 @@
     },
     "type": "lanes"
   },
+  "query_reply/lanes/lead_attention": {
+    "payload": {
+      "payload": {
+        "groups": [
+          {
+            "items": [],
+            "lane": "lane-1",
+            "management_revision": "3",
+            "unreadable": [
+              "stall"
+            ]
+          },
+          {
+            "items": [],
+            "lane": "lane-2",
+            "unreadable": [
+              "lane"
+            ]
+          }
+        ],
+        "next_after": "la1.AAAAAAAAAAAAAAAAbGFuZS0y",
+        "unlisted": 1
+      },
+      "type": "lead_attention"
+    },
+    "type": "lanes"
+  },
   "ui_event/lanes/lane_changed": {
     "payload": {
       "payload": {
@@ -223,6 +267,8 @@
           "generation": "1",
           "lane_id": "lane-1",
           "last_activity_at": "1700000000000",
+          "latest_report_preview": "done",
+          "latest_report_seq": "4",
           "latest_report_status": "ready",
           "lead_thread_id": "thread-1",
           "management_revision": "3",

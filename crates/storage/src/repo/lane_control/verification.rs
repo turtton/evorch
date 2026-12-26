@@ -11,6 +11,49 @@ pub(crate) fn current_close(
     let payload: Option<String> = conn.query_row("SELECT c.payload FROM lanes l JOIN lane_closes c ON c.close_id=l.current_close_id WHERE l.lane_id=?1 AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)", [lane_id], |row| row.get(0)).optional()?;
     payload.as_deref().map(parse).transpose()
 }
+/// The verification target of `report` as the lane stands, from records the caller already
+/// read: `Ok(None)` unless the lane is managed under a live lead and thread, and `report` is
+/// its latest report, a Ready of the current management and brief. Only database failures are
+/// errors.
+pub(crate) fn target_of(
+    conn: &Connection,
+    l: &LaneRecord,
+    report: &LaneReport,
+) -> Result<Option<LaneVerificationTarget>, StorageError> {
+    let Some(lead) = l
+        .lead_thread_id
+        .as_deref()
+        .filter(|_| l.policy.is_managed())
+    else {
+        return Ok(None);
+    };
+    if report.report_seq != l.latest_report_seq
+        || report.status != LaneStatus::Ready
+        || report.management_revision != l.management_revision
+        || report.brief_revision != l.brief_revision
+    {
+        return Ok(None);
+    }
+    let tombstoned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id IN (?1,?2))",
+        [lead, l.thread_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if tombstoned {
+        return Ok(None);
+    }
+    Ok(Some(LaneVerificationTarget {
+        lane_id: l.lane_id.clone(),
+        management_revision: l.management_revision,
+        brief_revision: l.brief_revision,
+        ready_seq: report.report_seq,
+        request_revision: request_revision(conn, &l.lane_id)?,
+        artifact_fingerprint: report
+            .artifact_revision
+            .as_ref()
+            .and_then(ArtifactRevision::fingerprint),
+    }))
+}
 pub(crate) fn target(
     conn: &Connection,
     lane_id: &str,
@@ -19,27 +62,7 @@ pub(crate) fn target(
     managed(conn, lane_id, l.management_revision, None)?;
     let report = crate::repo::lanes::report_at(conn, lane_id, l.latest_report_seq)?
         .ok_or_else(|| err(LaneOperationError::StaleReady))?;
-    if report.status != LaneStatus::Ready
-        || report.management_revision != l.management_revision
-        || report.brief_revision != l.brief_revision
-    {
-        return Err(err(LaneOperationError::StaleReady));
-    }
-    Ok(LaneVerificationTarget {
-        lane_id: l.lane_id,
-        management_revision: l.management_revision,
-        brief_revision: l.brief_revision,
-        ready_seq: report.report_seq,
-        request_revision: conn.query_row(
-            "SELECT request_revision FROM lanes WHERE lane_id=?1",
-            [lane_id],
-            |r| r.get(0),
-        )?,
-        artifact_fingerprint: report
-            .artifact_revision
-            .as_ref()
-            .and_then(ArtifactRevision::fingerprint),
-    })
+    target_of(conn, &l, &report)?.ok_or_else(|| err(LaneOperationError::StaleReady))
 }
 fn compare(conn: &Connection, expected: &LaneVerificationTarget) -> Result<(), StorageError> {
     managed(conn, &expected.lane_id, expected.management_revision, None)?;
@@ -345,6 +368,9 @@ pub(crate) fn close_context(
         ready_brief_revision: ready.map(|r| r.brief_revision),
     })
 }
+/// The terminal phase of a verification's Reviewer run.
+pub(crate) const REVIEWER_PHASE: &str =
+    "SELECT terminal_phase FROM run_contexts WHERE run_id=?1 AND role='Reviewer'";
 /// What a verification's durable state means now. A Reviewer that already ended is not
 /// "under way" even when the termination was never written back (a crash between the
 /// run's final snapshot and the update), so this reads the run's own record. It only
@@ -360,11 +386,7 @@ pub(crate) fn derived_state(
         return Ok(v.state);
     }
     let phase: Option<String> = conn
-        .query_row(
-            "SELECT terminal_phase FROM run_contexts WHERE run_id=?1 AND role='Reviewer'",
-            [&v.reviewer_run_id],
-            |r| r.get(0),
-        )
+        .query_row(REVIEWER_PHASE, [&v.reviewer_run_id], |r| r.get(0))
         .optional()?;
     Ok(match (phase.as_deref(), v.state, v.submission.is_some()) {
         (Some("Done"), LaneVerificationState::Submitted, true) => LaneVerificationState::Completed,
@@ -685,7 +707,7 @@ pub(crate) fn close_preview(
     };
     let readiness = ready
         .as_ref()
-        .map(|report| ready_readiness(conn, lane_id, report))
+        .map(|report| ready_readiness(conn, &lane, report))
         .transpose()?;
     let open_question_count = open_question_count(conn, &lane)?;
     Ok(LaneClosePreview {

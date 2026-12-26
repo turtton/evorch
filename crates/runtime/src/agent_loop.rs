@@ -1753,9 +1753,7 @@ impl LoopState {
             let mut just_recovered = false;
             {
                 use compaction::sdk_stopped::{self as stopped, Class, Recovery};
-                let run = self.task.run_id.to_string();
-                let record = stopped::record(&run);
-                match stopped::classify(&run, &record, |id| stopped::committed(self, id)) {
+                match stopped::standing(self) {
                     Class::Clear => {}
                     Class::Stop(reason) => {
                         self.finish_error(reason);

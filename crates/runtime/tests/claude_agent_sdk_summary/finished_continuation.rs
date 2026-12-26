@@ -4,16 +4,17 @@
 //! bundle in the product sandbox and the offline loopback mock, whose cache is derived from the
 //! input it receives. No test here waits on a clock: each one waits for an event.
 use super::*;
+use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
 use claude_agent_sdk_support::no_boundary::stored;
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
 use runtime::{Role, RuntimeError, StopScope};
 
-fn continue_with(rig: &Rig, run: RunId, text: &str) -> Result<RunId, RuntimeError> {
+pub(super) fn continue_with(rig: &Rig, run: RunId, text: &str) -> Result<RunId, RuntimeError> {
     rig.runtime.continue_goal(run, text.into(), run_config())
 }
 
 /// The root chat run, answered once with a tool call, then stopped and fully released.
-async fn stopped_chat() -> (Rig, event_bus::EventReceiver, RunId) {
+pub(super) async fn stopped_chat() -> (Rig, event_bus::EventReceiver, RunId) {
     let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     let run = rig.chat("sdk-finished", GOAL);
@@ -47,254 +48,6 @@ fn chat_with_two_calls(rig: &Rig) -> RunId {
             },
         )
         .expect("the chat starts")
-}
-
-/// A call the fixture's history holds, with what it got back and where the host's records put
-/// the result (`history_read` counts the text, call and result blocks of the messages but the
-/// System one). Read from the host's own stored history, which names a call by the ID the old
-/// session's wire gave it, not from the checkpoint under test.
-pub(super) struct WireCall {
-    id: String,
-    name: String,
-    /// The first line of the result the host stored for the call.
-    result: Option<String>,
-    position: Option<usize>,
-}
-
-/// The requests whose input holds `filter`: those of one run, where a rig has more than one.
-/// Every request for an empty filter.
-pub(super) fn requests_with(rig: &Rig, filter: &str) -> Vec<Recorded> {
-    let mut requests = rig.mock.requests();
-    requests.retain(|request| request.body["messages"].to_string().contains(filter));
-    requests
-}
-
-/// What a continuation starts from: the requests the model has had, the checkpoints saved and
-/// the calls the fixture's history holds. Taken before the message is sent.
-pub(super) struct Start {
-    pub(super) before: usize,
-    pub(super) checkpoints: usize,
-    calls: Vec<WireCall>,
-}
-
-impl Start {
-    fn of(rig: &Rig, run: RunId) -> Self {
-        Self::of_with(rig, run, "")
-    }
-
-    pub(super) fn of_with(rig: &Rig, run: RunId, filter: &str) -> Self {
-        let requests = requests_with(rig, filter);
-        let calls = wire_calls(&stored_messages(rig, run));
-        // The wire's own call IDs are the host's: every call a request carried is in the history
-        // under the same ID.
-        for request in &requests {
-            for id in tool_use_ids(request) {
-                assert!(
-                    calls.iter().any(|call| call.id == id),
-                    "{id} is a call of the history"
-                );
-            }
-        }
-        Self {
-            before: requests.len(),
-            checkpoints: stored_checkpoints(rig, run).len(),
-            calls,
-        }
-    }
-}
-
-/// The calls of a stored history, each with what it got back.
-pub(super) fn wire_calls(raw: &[Value]) -> Vec<WireCall> {
-    let mut calls: Vec<WireCall> = Vec::new();
-    let mut offset = 0;
-    let mut results: Vec<(String, String, usize)> = Vec::new();
-    for message in raw.iter().filter(|message| message["role"] != "system") {
-        for block in message["content"].as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("tool_use") => calls.push(WireCall {
-                    id: block["id"].as_str().unwrap().to_owned(),
-                    name: block["name"].as_str().unwrap().to_owned(),
-                    result: None,
-                    position: None,
-                }),
-                Some("tool_result") => {
-                    let text = match &block["content"] {
-                        Value::String(text) => text.clone(),
-                        parts => parts
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|part| part["text"].as_str())
-                            .collect(),
-                    };
-                    let first = text.lines().next().unwrap_or_default().to_owned();
-                    results.push((
-                        block["tool_call_id"].as_str().unwrap().to_owned(),
-                        first,
-                        offset,
-                    ));
-                }
-                _ => {}
-            }
-            offset += usize::from(matches!(
-                block["type"].as_str(),
-                Some("text" | "tool_use" | "tool_result")
-            ));
-        }
-    }
-    for call in &mut calls {
-        if let Some((_, text, at)) = results.iter().find(|(id, ..)| *id == call.id) {
-            call.result = Some(text.clone());
-            call.position = Some(*at);
-        }
-    }
-    calls
-}
-
-/// The checkpoint text shows each call the fixture made once, by the ID the old session's wire
-/// gave it, with the result's class and the original position of the result and the
-/// result's own text; a fixture that made no call leaves no record of one.
-pub(super) fn assert_calls_recorded(text: &str, calls: &[WireCall]) {
-    assert_eq!(
-        text.matches("呼出し=\"").count(),
-        calls.len(),
-        "one record for each call of the fixture: {text}"
-    );
-    for call in calls {
-        let key = format!("呼出し=\"{}\"", call.id);
-        assert_eq!(text.matches(&key).count(), 1, "{key} once: {text}");
-        let row = text.lines().find(|line| line.contains(&key)).unwrap();
-        assert!(row.contains(&format!("名前=\"{}\"", call.name)), "{row}");
-        if let (Some(result), Some(position)) = (&call.result, call.position) {
-            assert!(row.contains("結果=completed"), "{row}");
-            assert!(
-                row.contains(&format!(
-                    "原本=history_read(source=self, offset={position})"
-                )),
-                "{row}"
-            );
-            if row.starts_with("### ") {
-                assert!(text.contains(&format!("> {result}")), "{text}");
-            }
-        }
-    }
-    if let Some(latest) = calls.iter().rev().find(|call| call.result.is_some()) {
-        let key = format!("呼出し=\"{}\"", latest.id);
-        let row = text.lines().find(|line| line.contains(&key)).unwrap();
-        assert!(
-            row.starts_with("### "),
-            "the latest batch is drawn with its result: {row}"
-        );
-    }
-}
-
-/// The host's tool specs of the run's last request, as the runtime holds them.
-fn host_tools_in(runtime: &runtime::AgentRuntime, run: RunId) -> Vec<providers::ToolSpec> {
-    runtime
-        .resume_intents()
-        .unwrap()
-        .into_iter()
-        .find(|intent| intent.run_id == run)
-        .and_then(|intent| intent.provider_input)
-        .expect("the run's last provider input is held")
-        .request
-        .tools
-}
-
-/// The first request of the continued run's new session (B) and what is checked of it by every
-/// test of a continuation: one user input and nothing else, no tool call or result of the
-/// history on the wire, each of the fixture's calls recorded once with its ID, result and
-/// position, the tool catalog the host has now (the real MCP listing of the new session and
-/// the wire, each against the host's specs), one more checkpoint, one boundary of the finished
-/// kind with the finding `unknown` says (and none otherwise), no mark left of the
-/// continuation, and the next normal turn keeping what the host owns and reusing B's input.
-/// Returns B's host texts.
-async fn assert_continued(
-    rig: &Rig,
-    runtime: &runtime::AgentRuntime,
-    events: &mut event_bus::EventReceiver,
-    run: RunId,
-    start: &Start,
-    unknown: bool,
-) -> Vec<String> {
-    assert_continued_with("", rig, runtime, events, run, start, unknown).await
-}
-
-/// [`assert_continued`] over the requests [`requests_with`] `filter` names.
-pub(super) async fn assert_continued_with(
-    filter: &str,
-    rig: &Rig,
-    runtime: &runtime::AgentRuntime,
-    events: &mut event_bus::EventReceiver,
-    run: RunId,
-    start: &Start,
-    unknown: bool,
-) -> Vec<String> {
-    let before = start.before;
-    let requests = requests_with(rig, filter);
-    assert_eq!(requests.len(), before + 1, "B is the only request");
-    let b = &requests[before];
-    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
-    let wire = serde_json::to_string(&b.body["messages"]).unwrap();
-    assert!(
-        !wire.contains("tool_use") && !wire.contains("tool_result"),
-        "no call or result of the history reaches the new session: {wire}"
-    );
-    assert_eq!(
-        wire_catalog(&requests[before - 1]),
-        wire_catalog(b),
-        "the CLI sends the host's catalog on both sides of the boundary"
-    );
-    assert_eq!(stored_checkpoints(rig, run).len(), start.checkpoints + 1);
-    let texts = host_texts(b);
-    assert_calls_recorded(&texts.join("\n"), &start.calls);
-    let copy = rig.copy_of(run).unwrap();
-    let binding = binding_of(&copy);
-    assert_eq!(binding["transition"]["method"], "host_summary");
-    assert_eq!(
-        binding["transition"]["reasons"],
-        json!(["finished", "compaction"])
-    );
-    assert_eq!(
-        binding["transition"]["finding"],
-        if unknown {
-            json!("last_request_unknown")
-        } else {
-            Value::Null
-        },
-        "the finding says whether the last request is unknown"
-    );
-    assert_eq!(binding["pending"], json!([]));
-    assert!(
-        !copy.join("intent.json").exists(),
-        "no mark of the continuation is left once the new session took the run over"
-    );
-    let listed = mcp_tools(&host_tools_in(runtime, run));
-    assert!(listed.len() > 4, "the host tools and the runtime's own");
-    assert_session_catalog(&copy, binding["session_id"].as_str().unwrap(), &listed, b);
-    runtime
-        .send_message(run, "the next normal turn".into())
-        .unwrap();
-    until_phase(events, run, AgentRunPhase::Waiting).await;
-    let requests = requests_with(rig, filter);
-    let (b, n) = (&requests[before], &requests[before + 1]);
-    // The run's own instructions, which a lane root does not share with the fixture's chats.
-    let instructions = instruction_blocks(&requests[before - 1]);
-    assert_eq!(instructions.len(), 1, "{instructions:?}");
-    assert_eq!(
-        instruction_blocks(b),
-        instructions,
-        "the boundary keeps the run's instructions"
-    );
-    assert_eq!(host_continuity_broken_with(b, n, &instructions), None);
-    assert!(
-        reuses_previous_input(b, n),
-        "N reused {} of {} bytes",
-        n.cached_bytes,
-        b.prompt_bytes
-    );
-    assert_wire_carries(n, &listed);
-    texts
 }
 
 /// Keeps the unknown-outcome case under the shared boundary, MCP-catalog and follow-up cache gate.
@@ -563,50 +316,9 @@ fn marked_input() -> sdk::AcceptedInput {
     }
 }
 
-fn intent_bytes(rig: &Rig) -> Vec<u8> {
+pub(super) fn intent_bytes(rig: &Rig) -> Vec<u8> {
     let [dir] = rig.run_dirs().try_into().expect("one run dir");
     std::fs::read(dir.join("intent.json")).expect("the mark is on disk")
-}
-
-// Given: a stopped SDK root whose continuation was started (a staged mark) but whose new session
-//        never took the run over, so that nothing says whether the host committed the boundary
-// When: its user sends a message, presses Continue, or resumes it
-// Then: each is refused with a reason, nothing is sent and the mark is the bytes it was; the run
-//       is neither started afresh nor summarized again
-#[tokio::test(flavor = "multi_thread")]
-async fn a_staged_mark_refuses_every_entry_and_stays_as_it_was() {
-    let (rig, _, run) = stopped_chat().await;
-    let [dir] = rig.run_dirs().try_into().expect("one run dir");
-    std::fs::create_dir_all(&dir).unwrap();
-    sdk::write_finished_mark_for_tests(
-        &run.to_string(),
-        Some(("boundary-planted", "ckpt-planted")),
-        marked_input(),
-    )
-    .unwrap();
-    let marked = intent_bytes(&rig);
-    let before = rig.mock.requests().len();
-
-    let refused = continue_with(&rig, run, "carry on");
-    let Err(runtime::RuntimeError::RunRestoreFailed {
-        reason: runtime::RunRestoreFailure::UnsupportedConfig(reason),
-        ..
-    }) = refused
-    else {
-        panic!("a message must be refused over a staged mark: {refused:?}");
-    };
-    assert!(reason.contains("was started"), "{reason}");
-    assert!(reason.contains("nothing was sent"), "{reason}");
-    let pressed = rig.runtime.resume_chat_observed(
-        run,
-        run_config(),
-        rig.runtime.observe_chat_resume(run).confirming_stop(),
-    );
-    assert!(pressed.is_err(), "Continue is refused too: {pressed:?}");
-    let resumed = rig.runtime.resume_chat(run, run_config());
-    assert!(resumed.is_err(), "a plain resume is refused: {resumed:?}");
-    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
-    assert_eq!(intent_bytes(&rig), marked, "the mark is untouched");
 }
 
 // Given: a stopped SDK root that accepted a message (a pending mark) and whose core stopped
@@ -1054,7 +766,7 @@ pub(super) fn assert_no_adopted_answer(rig: &Rig, run: RunId) {
 
 /// A root chat whose first SDK request was sent and got no answer: its processes died while the
 /// model held the request, and the run ended in Error.
-async fn unanswered_root() -> (Rig, event_bus::EventReceiver, RunId) {
+pub(super) async fn unanswered_root() -> (Rig, event_bus::EventReceiver, RunId) {
     let rig = Rig::start_observing_mcp().await.with_storage();
     let mut events = rig.bus.subscribe();
     rig.mock.hold_response(1);

@@ -418,7 +418,7 @@ fn detaching_the_lane_ends_the_relationship_with_one_terminal_row() {
 fn a_remote_leads_waiting_report_still_journals_its_milestone() {
     let c = Cluster::new();
     let lane = c.open(PEER, "fed-lane-1", "open-1");
-    let group = c.ask(&lane, "w", 2);
+    let group = c.ask(&lane, "w", 3);
     c.h()
         .append_lane_report_with_delivery(
             lane.clone(),
@@ -437,7 +437,15 @@ fn a_remote_leads_waiting_report_still_journals_its_milestone() {
             5,
         )
         .unwrap();
-    assert_eq!(kinds(&c.rows(PEER)), ["question", "question", "milestone"]);
+    assert_eq!(
+        kinds(&c.rows(PEER)),
+        ["question", "question", "question", "milestone"]
+    );
+    let outbox: u64 = c
+        .sql()
+        .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outbox, 0);
 }
 
 fn responder_of(c: &Cluster, question: &UserQuestion) -> event_bus::lane::QuestionResponder {

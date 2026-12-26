@@ -1033,7 +1033,7 @@ mod tests {
             "cfg",
         ])
         .unwrap();
-        assert_eq!(args.project_root, PathBuf::from("/work"));
+        assert_eq!(args.project_root, std::path::absolute("/work").unwrap());
         assert_eq!(args.role, InvocationRole::Reviewer);
         assert_eq!(args.thread.unwrap().as_str(), "thread-1");
         assert!(args.no_wait);
