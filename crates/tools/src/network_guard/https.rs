@@ -2,21 +2,26 @@ use reqwest::Url;
 
 use super::NetworkGuardError;
 
-pub(crate) fn upgrade_to_https(url: &str) -> Result<Url, NetworkGuardError> {
-    let mut parsed =
+/// Parses an `http` or `https` URL and refuses every other scheme.
+pub(super) fn parse_http(url: &str) -> Result<Url, NetworkGuardError> {
+    let parsed =
         Url::parse(url).map_err(|error| NetworkGuardError::InvalidUrl(error.to_string()))?;
     match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" => {
-            parsed
-                .set_scheme("https")
-                .map_err(|()| NetworkGuardError::NotHttpsAfterUpgrade)?;
-            Ok(parsed)
-        }
+        "https" | "http" => Ok(parsed),
         scheme => Err(NetworkGuardError::NotHttpScheme {
             scheme: scheme.to_owned(),
         }),
     }
+}
+
+pub(crate) fn upgrade_to_https(url: &str) -> Result<Url, NetworkGuardError> {
+    let mut parsed = parse_http(url)?;
+    if parsed.scheme() == "http" {
+        parsed
+            .set_scheme("https")
+            .map_err(|()| NetworkGuardError::NotHttpsAfterUpgrade)?;
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]

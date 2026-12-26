@@ -597,7 +597,10 @@ async fn yolo_approves_shell_and_file_access_without_review_or_prompt() {
             } else {
                 gate.decide(&context(), "pwd", "inspect").await
             };
-            assert!(matches!(decision, EscalationDecision::Approve));
+            assert!(matches!(
+                decision,
+                EscalationDecision::ApproveWithoutSandbox
+            ));
             assert!(model.observed().await.is_empty());
 
             // Everything the gate emitted precedes this sentinel on the same bus.

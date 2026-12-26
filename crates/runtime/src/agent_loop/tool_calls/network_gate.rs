@@ -432,6 +432,28 @@ pub(super) fn web_dispatch_current(
     })
 }
 
+/// The destination checks of one `web_fetch` or `web_search` dispatch: only yolo relaxes
+/// them. A reviewed call follows the snapshot it was allowed under; a call allowed by tool
+/// policy or by the user reads the thread's settings now, after any approval wait.
+/// Unreadable settings keep the checks.
+pub(super) fn web_destination_checks(
+    runtime: Option<&crate::AgentRuntime>,
+    thread: Option<&str>,
+    reviewed: Option<EscalationSnapshot>,
+) -> tools::DestinationChecks {
+    let mode = match reviewed {
+        Some(snapshot) => Some(snapshot.mode),
+        None => runtime
+            .and_then(|runtime| runtime.effective_sandbox_review(thread))
+            .map(|(mode, _)| mode),
+    };
+    if mode == Some(EscalationApproval::Yolo) {
+        tools::DestinationChecks::LimitsOnly
+    } else {
+        tools::DestinationChecks::Enforced
+    }
+}
+
 pub(super) fn stale_web_dispatch(
     bus: &event_bus::EventBus,
     run_id: &str,

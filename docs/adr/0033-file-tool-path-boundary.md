@@ -15,6 +15,8 @@ Amended on 2026-12-18: a merge's review may receive values parsed from the same 
 
 Amended on 2026-12-22: a merge's review may also receive the final Reviewers' own declared verdict lines for the merged head (see "Amendment (2026-12-22): the final Reviewer's declared verdict in a merge review").
 
+Amended on 2026-12-26: in `yolo`, every agent `shell` command also runs without the sandbox, and `web_fetch` / `web_search` skip two NetworkGuard checks; the file tool boundary is unchanged ([ADR 0055](0055-yolo-without-sandbox-and-destination-checks.md)).
+
 ## Context
 
 `shell` and `git_diff` run inside the sandbox. `read`, `write`, `edit`, and `grep` run in the host process with the user's own permissions.

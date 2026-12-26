@@ -98,3 +98,92 @@ fn denied_escalation_never_reaches_host() {
             .block_on(scenario(false));
     }
 }
+
+/// One isolated shell call of a run under `mode`, against a marker in the host's `/tmp` and a
+/// loopback listener of the host. Returns whether the command read the marker and whether it
+/// reached the listener.
+async fn isolated_reach(mode: config::EscalationApproval) -> (bool, bool) {
+    let workspace =
+        tempfile::tempdir_in(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+            .expect("workspace");
+    let sandbox = platform::detect_at(&workspace.path().canonicalize().unwrap());
+    let bus = Arc::new(EventBus::new(64));
+    let executor = Arc::new(ToolExecutor::with_standard_tools(bus.clone(), sandbox));
+    // The script is empty: a review or any other model request would fail the call.
+    let model = Arc::new(support::ScriptedModel::new([]));
+    let runtime = AgentRuntime::new(bus, executor.clone(), model);
+    runtime.set_sandbox_escalation(mode, false);
+    executor.set_shell_escalation(
+        runtime.shell_escalation_gate(),
+        sandbox::composition::unsandboxed(),
+    );
+    let marker = tempfile::NamedTempFile::new_in("/tmp").expect("host marker");
+    std::fs::write(marker.path(), "host-escalation-marker").expect("marker");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let command = format!(
+        "cat '{}'; perl -MIO::Socket::INET -e 'IO::Socket::INET->new(PeerAddr => \"127.0.0.1\", PeerPort => {}, Proto => \"tcp\"); print \"tried\"'",
+        marker.path().display(),
+        listener.local_addr().expect("address").port(),
+    );
+    let ctx = ToolExecutionContext {
+        run_id: "run".into(),
+        ..Default::default()
+    };
+    let result = executor
+        .execute(&ctx, "shell", "call", json!({"command":command}))
+        .await
+        .expect("shell");
+    assert!(
+        result.content.contains("tried"),
+        "the client must try the listener: {}",
+        result.content
+    );
+    // The command has exited, so a connection it made is already queued.
+    let reached = match listener.accept() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("{error}"),
+    };
+    (result.content.contains("host-escalation-marker"), reached)
+}
+
+// Given: yolo / When: a command asks for no escalation
+// Then: it reads the host's /tmp and reaches the host's loopback
+#[test]
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
+fn yolo_isolated_shell_reaches_host_tmp_marker_and_loopback() {
+    if platform::in_child(
+        "yolo_isolated_shell_reaches_host_tmp_marker_and_loopback",
+        &[],
+    ) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                assert_eq!(
+                    isolated_reach(config::EscalationApproval::Yolo).await,
+                    (true, true)
+                );
+            });
+    }
+}
+
+// Given: any other mode / When: the same command runs
+// Then: the sandbox hides both
+#[test]
+#[ignore = "needs the platform sandbox backend; re-execs with EVORCH_SANDBOX_CHILD"]
+fn non_yolo_isolated_shell_reaches_neither_marker_nor_host_loopback() {
+    if platform::in_child(
+        "non_yolo_isolated_shell_reaches_neither_marker_nor_host_loopback",
+        &[],
+    ) {
+        use config::EscalationApproval::{Auto, Off, User};
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                for mode in [Auto, User, Off] {
+                    assert_eq!(isolated_reach(mode).await, (false, false), "{mode:?}");
+                }
+            });
+    }
+}
