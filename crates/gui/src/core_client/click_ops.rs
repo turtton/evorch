@@ -54,6 +54,8 @@ pub(crate) enum Settle {
 pub(crate) struct ClickOps<K, D> {
     open: BTreeMap<K, Op<D>>,
     notes: BTreeMap<K, String>,
+    /// The number of the latest press of each target: only its replies change the note.
+    latest: BTreeMap<K, u64>,
     last: u64,
 }
 
@@ -62,6 +64,7 @@ impl<K, D> Default for ClickOps<K, D> {
         Self {
             open: BTreeMap::new(),
             notes: BTreeMap::new(),
+            latest: BTreeMap::new(),
             last: 0,
         }
     }
@@ -71,6 +74,7 @@ impl<K: Ord + Clone, D> ClickOps<K, D> {
     pub(crate) fn press(&mut self, key: K, data: D) {
         self.notes.remove(&key);
         self.last += 1;
+        self.latest.insert(key.clone(), self.last);
         self.open.insert(
             key,
             Op {
@@ -94,11 +98,17 @@ impl<K: Ord + Clone, D> ClickOps<K, D> {
         self.open.get_mut(key).filter(|op| op.seq == seq)
     }
 
+    /// Whether a newer press was made on `key` since the one numbered `seq`.
+    fn superseded(&self, key: &K, seq: u64) -> bool {
+        self.latest.get(key) != Some(&seq)
+    }
+
     pub(crate) fn accepted(&mut self, key: &K, seq: u64, mark: u64) {
-        match self.open.get_mut(key) {
-            Some(op) if op.seq == seq => op.stage = Stage::Accepted(mark),
-            Some(_) => return,
-            None => {}
+        if self.superseded(key, seq) {
+            return;
+        }
+        if let Some(op) = self.current(key, seq) {
+            op.stage = Stage::Accepted(mark);
         }
         // A read may have said nothing happened before this answer came.
         self.notes.remove(key);
@@ -110,12 +120,13 @@ impl<K: Ord + Clone, D> ClickOps<K, D> {
         }
     }
 
-    /// The core refused the press numbered `seq`. A refusal that comes late is still told, and
-    /// does not touch a newer press.
+    /// The core refused the press numbered `seq`. A refusal that comes late is still told,
+    /// unless a newer press was made on the target.
     pub(crate) fn refused(&mut self, key: &K, seq: u64, note: Option<String>) {
-        if self.current(key, seq).is_some() {
-            self.open.remove(key);
+        if self.superseded(key, seq) {
+            return;
         }
+        self.open.remove(key);
         if let Some(note) = note {
             self.notes.insert(key.clone(), note);
         }
@@ -474,4 +485,53 @@ pub(crate) fn lines_in_view(ui: &mut Ui, target: &Target) {
     let id = ui.scope_id().with("click-lines");
     let lines: Vec<&str> = said(&clicks, target).collect();
     status_lines_in_view(ui, id, &lines);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A press of the one target whose reply was lost, settled by a read as not confirmed.
+    fn unconfirmed(ops: &mut ClickOps<(), ()>) -> u64 {
+        ops.press((), ());
+        let seq = ops.send(&()).unwrap();
+        ops.unknown(&(), seq, 0);
+        ops.settle(|_, _| Settle::NotConfirmed("not confirmed".to_owned()));
+        seq
+    }
+
+    // Given: a press whose reply is still to come, and no newer press on its target
+    // When: the refusal arrives late
+    // Then: it is told
+    #[test]
+    fn a_late_refusal_is_told_until_the_target_is_pressed_again() {
+        let mut ops = ClickOps::default();
+        let older = unconfirmed(&mut ops);
+
+        ops.refused(&(), older, Some("older".to_owned()));
+
+        assert_eq!(ops.note(&()), Some("older"));
+    }
+
+    // Given: a newer press on the same target, waiting and then refused
+    // When: the older press is answered late, either way
+    // Then: the newer press and its line stay as they are
+    #[test]
+    fn a_late_reply_does_not_touch_a_newer_press_or_its_line() {
+        let mut ops = ClickOps::default();
+        let older = unconfirmed(&mut ops);
+        ops.press((), ());
+        let newer = ops.send(&()).unwrap();
+
+        ops.refused(&(), older, Some("older".to_owned()));
+        ops.accepted(&(), older, 1);
+        assert_eq!(ops.get(&()).map(|op| op.stage), Some(Stage::Sent));
+        assert_eq!(ops.note(&()), None);
+
+        ops.refused(&(), newer, Some("newer".to_owned()));
+        ops.refused(&(), older, Some("older".to_owned()));
+        assert_eq!(ops.note(&()), Some("newer"));
+        ops.accepted(&(), older, 1);
+        assert_eq!(ops.note(&()), Some("newer"));
+    }
 }
