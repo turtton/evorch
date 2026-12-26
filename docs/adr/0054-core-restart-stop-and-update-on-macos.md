@@ -416,6 +416,24 @@ changes the job records it again. If it would exceed the critical path: narrow t
 `release-expiry`-style single-build pattern. The repository is public, so macOS minutes are not
 billed; the cost is the macOS concurrency limit, which two macOS jobs per run stay within.
 
+**Step 3d: a third macOS job, `macos-core-product`** (approved by the owner with PR #2069). The
+measured release product did not fit: in `macos-core-lifecycle` the web UI and the release build
+alone took about 25 minutes without a cache, and the job hit its 45-minute timeout. The sealed
+darwin product, the real `evorch` CLI and the tests that need them (the CLI against the product
+core, and from step 3d-2 the cold cache scenarios of `public_restart_cache.rs`) therefore run in
+`macos-core-product`, in parallel with `macos-core-lifecycle`. It builds the web UI and the product
+on the runner (`scripts/build-web-ui.sh`, then `scripts/product-artifact.sh build`) and checks
+that the product is a thin arm64 Mach-O (`lipo`). Its path filter is `macos-core-lifecycle`'s plus
+the web UI scripts; it has its own Rust cache key (saved on `main` pushes only) and joins the
+aggregate `ci` check with the same skip rule. Measured in run 51830260183 (PR #2069, no cache):
+`macos-core-product` 34m20s (web UI and release build and seal 26m40s, CLI 45s, test build and run
+6m24s), `macos-core-lifecycle` 27m, `macos-seatbelt` 36m28s, against a Linux critical path of
+31m27s (`tests (runtime 3/5)`). So without a cache the product job is about 3 minutes over the
+critical path, which a pull request that changes `Cargo.lock` meets; with the cache that `main`
+saves it is expected to fit, and the later steps record the warm time. Its timeout is 60 minutes, as
+for the Linux `product-artifact` job. With three macOS jobs per run, two overlapping runs need six
+macOS runners, one more than the concurrency limit, so one of them can queue.
+
 The one addition to `macos-seatbelt` is the SDK restart suite above, which needs the darwin bundle
 that only that job builds. It is one more test binary of `runtime` with the `recovery-test-support`
 feature that the job already compiles for its runtime SDK suites, so the expected addition is about
@@ -515,6 +533,8 @@ Decided by the owner on 2026-12-25, accepting each recommendation of the proposa
 7. **CI.** A second parallel macOS job under the ADR 0053 wall-time condition, required through the
    aggregate `ci` check for its paths, rather than more steps in `macos-seatbelt`: **yes**,
    because `macos-seatbelt` has only about 2 to 9 minutes left before it becomes the critical path.
+   Amended at step 3d: the sealed darwin product and its tests run in a third parallel job,
+   `macos-core-product` (see [CI](#ci)), approved by the owner.
 8. **The Update preset on macOS.** The GUI's only built-in Update preset builds `#evorch-gui-cef`
    (`update/preset.rs`), which `flake.nix` exports on x86_64-linux only (`isCefSystem`); on
    aarch64-darwin the flake has no GUI package at all. Hide that preset on macOS in step 6 and let
@@ -530,7 +550,7 @@ Decided by the owner on 2026-12-25, accepting each recommendation of the proposa
   commands, at the macOS guarantee level of ADR 0052 and ADR 0053.
 - The exec boundary, signals and watchdog gain a second platform implementation; their contracts and
   formats stay single.
-- CI gains a second macOS job.
+- CI gains two macOS jobs, `macos-core-lifecycle` and `macos-core-product`.
 - ADR 0052's "Related Linux-only gaps" entry for management, planned restart, clean stop and updates
   is resolved on aarch64-darwin once step 6 is done; the owned-repo probe stays listed.
 

@@ -684,6 +684,8 @@ storage（238 GB-月、枠は Adventurer 50 / Veteran 100 / Hero 150 GB-月）�
 
 ## 12. k8s（案 (ii)）S0 前提確認の結果
 
+> **Status (2026-12-26): paused.** The k8s / cluster-lane path (case (ii), S0–S2a, #1763) is paused by user decision. The local homelab k8s cluster cannot currently handle Rust builds: the earlier attempt in #1737 pressured node memory and I/O and affected Longhorn (see 12.7). The PoC resources are being removed: namespace `evorch` on the shared homelab cluster (there was no evorch-dedicated cluster, only a namespace), Flux-managed from `turtton/infra` `clusters/main/apps/evorch/`. S2b (work-tree transfer) is not started and is paused. The cloud direction moves to the Sprites 2 PoC.
+
 実施 2026-12-10 UTC、evorch main `d148a9c345e24d10ae508d9dd7341ec34ad6618f`（nix で `evorch-core` と `claude-agent-sdk-bridge` をビルド。bridge 0.3.329、bwrap 0.11.2）、cluster `admin@homelab`、node **toliworker-3**（計画の toliworker-1 から変更。理由は §12.3 冒頭と 12.5）。生データは repo 外（`$S0/out`）に置き、ここへ要約した後に削除した。cluster に作ったものは `evorch-s0`（Namespace、ResourceQuota、Pod、PVC `s0-longhorn` 30Gi と、それに応じて自動作成された PV と Longhorn volume）だけで、実行後にすべて削除した（確認結果は 12.5）。
 
 ### 12.1 環境
