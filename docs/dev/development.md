@@ -112,3 +112,5 @@ atticadm make-token --sub ci-pr --validity 1y --pull evorch --push evorch
 Register them as the repository secrets `ATTIC_TOKEN` (main) and `ATTIC_PR_TOKEN` (PR).
 
 attic cannot revoke a single token (it has no revocation list). Revoking means rotating the server's JWT signing secret, which invalidates every token it issued.
+
+<!-- temporary: verifies that a docs-only pull request skips the macOS CI jobs (#2094) -->
