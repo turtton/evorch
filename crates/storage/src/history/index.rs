@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) const FORMAT_VERSION: i64 = 1;
-pub(crate) const REDUCER_VERSION: i64 = 8;
+pub(crate) const REDUCER_VERSION: i64 = 9;
 pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 8 * 1024 * 1024;
 
 fn invalid() -> StorageError {
@@ -299,7 +299,13 @@ pub(crate) fn prepare_budgeted(
                 start = input;
             }
         }
-        let mut message = next.reducer.observe(kind, tokenized, &mut None, start);
+        let resolved = super::rows::parentless_prompt_run(kind)
+            .map(|run| super::provenance::initial_prompt(conn, run))
+            .transpose()?
+            .flatten();
+        let mut message = next
+            .reducer
+            .observe(kind, tokenized, &mut None, start, resolved);
         if let Some(tool) = message.as_mut().and_then(|m| m.tool.as_mut()) {
             tool.duration_ms = duration;
         }
@@ -356,6 +362,8 @@ struct EncodedMessage<'a> {
     context_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compaction: &'a Option<super::CompactionRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_input: &'a Option<event_bus::PresentedInput>,
 }
 fn encoded_len(run: &str, message: &super::Message) -> Result<usize, StorageError> {
     let role = message.role.as_str();
@@ -382,6 +390,7 @@ fn encoded_len(run: &str, message: &super::Message) -> Result<usize, StorageErro
             presentation: &message.presentation,
             context_len: message.context_len,
             compaction: &message.compaction,
+            agent_input: &message.agent_input,
         },
     )
     .map_err(|e| StorageError::Serialization(e.to_string()))?;

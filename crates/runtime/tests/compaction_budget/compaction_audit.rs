@@ -601,6 +601,7 @@ async fn raw_transcript_reconstructs_in_order() {
             EventKind::Lifecycle(_)
             | EventKind::Ledger(_)
             | EventKind::Message(MessageEvent::ReasoningDelta { .. })
+            | EventKind::Message(MessageEvent::InputPresented { .. })
             | EventKind::Message(MessageEvent::FinalResultPublished { .. })
             | EventKind::Message(MessageEvent::ToolCallDelta { .. })
             | EventKind::Message(MessageEvent::StreamRetried { .. })

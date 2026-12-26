@@ -6,6 +6,7 @@ use std::{collections::VecDeque, sync::Mutex};
 use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     ids::*,
+    lane_attention::LaneId,
     limits::{MAX_NAME_BYTES, MAX_TITLE_BYTES},
     queries::{ReadBody, ReadCommittedHistory},
     views::*,
@@ -253,6 +254,9 @@ impl Bodies {
             reminder,
             tool,
             presentation,
+            agent_input: raw
+                .agent_input
+                .map(|input| Box::new(agent_input_view(input))),
         }))
     }
     pub fn changes(
@@ -553,6 +557,7 @@ fn message_role(role: storage::history::Role) -> MessageRole {
         Role::TurnBoundary => MessageRole::TurnBoundary,
         Role::Compaction => MessageRole::Compaction,
         Role::Reminder => MessageRole::Reminder,
+        Role::AgentInput => MessageRole::AgentInput,
     }
 }
 
@@ -569,6 +574,7 @@ fn storage_role(role: MessageRole) -> storage::history::Role {
         MessageRole::TurnBoundary => Role::TurnBoundary,
         MessageRole::Compaction => Role::Compaction,
         MessageRole::Reminder => Role::Reminder,
+        MessageRole::AgentInput => Role::AgentInput,
     }
 }
 
@@ -635,6 +641,8 @@ struct RawMessage {
     reminder: Option<storage::reminders::Reminder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discord_report: Option<storage::host_input::DiscordReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_input: Option<event_bus::PresentedInput>,
 }
 impl RawMessage {
     /// What the row may weigh once it is a view: a presentation expands past the tokens it
@@ -673,6 +681,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
             compaction: value.compaction,
             reminder: value.reminder,
             discord_report: value.discord_report,
+            agent_input: value.agent_input,
         }
     }
 }
@@ -793,7 +802,7 @@ impl RunFold {
         row: &storage::DeferredRow,
         inputs: &mut std::collections::VecDeque<storage::host_input::DeliveredHostInput>,
         emit: &mut impl FnMut(Order, RawMessage, &Digest),
-    ) {
+    ) -> Result<(), storage::StorageError> {
         match row {
             storage::DeferredRow::Event(row) => self.row(db, row, inputs, emit),
             storage::DeferredRow::Failed(failure) => {
@@ -802,6 +811,7 @@ impl RunFold {
                     self.merge(failure.id, at, inputs, emit);
                     self.passed(failure.id, at);
                 }
+                Ok(())
             }
         }
     }
@@ -814,7 +824,7 @@ impl RunFold {
         row: &storage::DeferredStoredEvent,
         inputs: &mut std::collections::VecDeque<storage::host_input::DeliveredHostInput>,
         emit: &mut impl FnMut(Order, RawMessage, &Digest),
-    ) {
+    ) -> Result<(), storage::StorageError> {
         let at = wall_clock_ns(row.event.meta.wall_clock);
         self.merge(row.id, at, inputs, emit);
         // The model answers only after its calls: what still runs here never completes.
@@ -828,7 +838,7 @@ impl RunFold {
             at,
             &row.event.kind,
             row.format == storage::StoredFormat::Tokenized,
-        ) {
+        )? {
             let order = Order(row.id, true, 0, String::new());
             if self.held.is_empty() {
                 self.push(order, message, emit);
@@ -842,6 +852,7 @@ impl RunFold {
             self.log.clear();
         }
         self.passed(row.id, at);
+        Ok(())
     }
     fn passed(&mut self, id: i64, at: i64) {
         self.merge_max = self.merge_max.max(at);
@@ -1005,6 +1016,7 @@ impl RunFold {
             compaction: message.compaction,
             reminder: None,
             discord_report: None,
+            agent_input: message.agent_input,
         }
     }
     fn observe(
@@ -1014,7 +1026,7 @@ impl RunFold {
         at: i64,
         kind: &EventKind,
         tokenized: bool,
-    ) -> Option<RawMessage> {
+    ) -> Result<Option<RawMessage>, storage::StorageError> {
         let response = match kind {
             EventKind::Message(MessageEvent::MessagePart { response_id, .. }) => {
                 Some(response_id.clone())
@@ -1043,14 +1055,20 @@ impl RunFold {
                 start = db.tool_start_input(started).ok().flatten();
             }
         }
-        let mut message = self.reducer.observe(kind, tokenized, &mut pending, start);
+        let resolved = storage::history::rows::parentless_prompt_run(kind)
+            .map(|run| db.initial_prompt_source(run))
+            .transpose()?
+            .flatten();
+        let mut message = self
+            .reducer
+            .observe(kind, tokenized, &mut pending, start, resolved);
         if let Some(tool) = message.as_mut().and_then(|m| m.tool.as_mut()) {
             tool.duration_ms = duration;
         }
         if let Some((id, pending)) = response.zip(pending) {
             self.parts.insert(id, pending);
         }
-        message.map(|message| self.raw(message))
+        Ok(message.map(|message| self.raw(message)))
     }
     fn input(&mut self, input: storage::host_input::DeliveredHostInput) -> Option<RawMessage> {
         if let Some(reminder) = input.reminder {
@@ -1069,6 +1087,7 @@ impl RunFold {
                 compaction: None,
                 reminder: Some(reminder),
                 discord_report: None,
+                agent_input: None,
             });
         }
         if let Some(report) = input.discord_report {
@@ -1087,6 +1106,7 @@ impl RunFold {
                 compaction: None,
                 reminder: None,
                 discord_report: Some(report),
+                agent_input: None,
             });
         }
         if input.first_in_run {
@@ -1117,6 +1137,7 @@ impl RunFold {
             compaction: None,
             reminder: None,
             discord_report: None,
+            agent_input: None,
         };
         self.reducer.next += 1;
         Some(raw)
@@ -1202,17 +1223,21 @@ fn fold_run(
     let mut fold = RunFold::new(run);
     let mut inputs = by_acceptance(inputs);
     let mut failed = false;
+    let mut folding = Ok(());
     db.for_each_committed_event_of_run(run, through, |row| {
         let of_run = match &row {
             storage::DeferredRow::Event(_) => true,
             storage::DeferredRow::Failed(failed) => failed.run_id.as_deref() == Some(run),
         };
         if of_run && foldable(&row) {
-            fold.take(db, &row, &mut inputs, &mut emit);
+            if folding.is_ok() {
+                folding = fold.take(db, &row, &mut inputs, &mut emit);
+            }
         } else {
             failed = true;
         }
     })?;
+    folding?;
     Ok((!failed).then(|| {
         fold.settle(&mut emit);
         (fold, inputs)
@@ -1599,6 +1624,7 @@ impl CommitScanner {
         }
         let mut woken = BTreeMap::<&str, Vec<storage::DeferredRow>>::new();
         let mut refold = BTreeSet::<&str>::new();
+        let mut folding = Ok(());
         let newest = db.for_each_committed_event_after(&ranged, floor, through, |row| {
             let run = match &row {
                 storage::DeferredRow::Event(row) => row
@@ -1630,10 +1656,13 @@ impl CommitScanner {
                 return;
             }
             let fold = staged.entry(run).or_insert_with(|| self.hot(run).clone());
-            fold.take(db, &row, pending.get_mut(run).unwrap(), &mut |o, m, c| {
-                collector.emit(o, m, c)
-            });
+            if folding.is_ok() {
+                folding = fold.take(db, &row, pending.get_mut(run).unwrap(), &mut |o, m, c| {
+                    collector.emit(o, m, c)
+                });
+            }
         })?;
+        folding?;
         woken.retain(|run, _| !unreadable.contains(run));
         doubtful.retain(|run, _| refold.contains(run) && !unreadable.contains(run));
         for (run, inputs) in with_texts(db, doubtful)? {
@@ -1684,7 +1713,7 @@ impl CommitScanner {
                 collector.resume(run, published, (fold.reducer.next, fold.chain));
                 for row in rows {
                     if row_id(&row) > fold.last_id {
-                        fold.take(db, &row, &mut rest, &mut |o, m, c| collector.emit(o, m, c));
+                        fold.take(db, &row, &mut rest, &mut |o, m, c| collector.emit(o, m, c))?;
                     }
                 }
             }
@@ -1832,12 +1861,52 @@ fn committed_messages(
 }
 
 #[cfg(test)]
+mod agent_input_tests;
+#[cfg(test)]
 mod paging_tests;
 mod presentation;
 #[cfg(test)]
 mod quarantine_tests;
 #[cfg(test)]
 mod tests;
+
+/// The source of an agent input as a client may see it: an id the protocol cannot carry is
+/// left out, and the writer's short texts are masked and cut like other history.
+fn agent_input_view(input: event_bus::PresentedInput) -> AgentInputView {
+    use event_bus::PresentedInputKind as Stored;
+    let line = |value: Option<String>, max: usize| {
+        value
+            .map(|value| Bodies::shown(&value, max, true))
+            .filter(|value| !value.is_empty())
+    };
+    AgentInputView {
+        kind: match input.kind {
+            Stored::TaskPrompt => AgentInputKind::TaskPrompt,
+            Stored::LaneBrief => AgentInputKind::LaneBrief,
+            Stored::Handoff => AgentInputKind::Handoff,
+            Stored::Send => AgentInputKind::Send,
+            Stored::Reply => AgentInputKind::Reply,
+            Stored::Steering => AgentInputKind::Steering,
+            Stored::CompletionNotice => AgentInputKind::CompletionNotice,
+            Stored::QuestionNotice => AgentInputKind::QuestionNotice,
+            Stored::ParentAnswer => AgentInputKind::ParentAnswer,
+            Stored::LaneAnswer => AgentInputKind::LaneAnswer,
+            Stored::LaneNotification => AgentInputKind::LaneNotification,
+            Stored::WorkspaceUpdate => AgentInputKind::WorkspaceUpdate,
+            Stored::HarnessNotice => AgentInputKind::HarnessNotice,
+            Stored::Other => AgentInputKind::Other,
+        },
+        topic: line(input.topic, MAX_NAME_BYTES),
+        summary: line(input.summary, MAX_TITLE_BYTES),
+        sender_run: input.sender_run_id.and_then(|id| RunId::new(id).ok()),
+        sender_thread: input.sender_thread_id.and_then(|id| ThreadId::new(id).ok()),
+        lane: input.lane_id.and_then(|id| LaneId::new(id).ok()),
+        item_id: input
+            .item_id
+            .filter(|id| !id.is_empty() && id.len() <= MAX_NAME_BYTES),
+        truncated_from_bytes: input.truncated_from_bytes.map(ByteOffset),
+    }
+}
 
 fn compaction_view(row: storage::history::CompactionRow) -> CompactionView {
     use storage::history::CompactionOrigin as Stored;

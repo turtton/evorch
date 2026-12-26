@@ -12,7 +12,8 @@ use crate::StorageError;
 use crate::thread_retention::TombstoneSet;
 
 /// The `(kind, subkind)` pairs of the rows a transcript is built from.
-pub const COMMITTED_SUBKINDS: [(&str, &str); 14] = [
+pub const COMMITTED_SUBKINDS: [(&str, &str); 15] = [
+    ("Message", "InputPresented"),
     ("Message", "MessageCompleted"),
     ("Message", "ReasoningCompleted"),
     ("Message", "FinalResultPublished"),
@@ -49,7 +50,7 @@ pub(crate) const IDS_UNCONVERTED_BETWEEN_SQL: &str =
 // every committed row of every run through the kind/subkind index instead.
 pub(crate) const IDS_COMMITTED_OF_RUN_SQL: &str = "SELECT id FROM events \
      WHERE run_id = ?1 AND id <= ?2 AND CASE +kind \
-     WHEN 'Message' THEN +subkind IN ('MessageCompleted', 'ReasoningCompleted', 'FinalResultPublished', 'MessagePart') \
+     WHEN 'Message' THEN +subkind IN ('InputPresented', 'MessageCompleted', 'ReasoningCompleted', 'FinalResultPublished', 'MessagePart') \
      WHEN 'Lifecycle' THEN +subkind IN ('TaskPromptPublished', 'AgentRunStateChanged', 'TurnCompleted') \
      WHEN 'Tool' THEN +subkind IN ('ToolStarted', 'ToolCompleted', 'ArtifactsPresented') \
      WHEN 'Provider' THEN +subkind IN ('RequestFailed', 'CooldownStarted', 'FallbackTriggered') \
