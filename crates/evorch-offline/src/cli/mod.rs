@@ -1,9 +1,10 @@
 //! Where a command line goes: the same words the `evorch` CLI was given (without the program
-//! name). The CLI only hands over command lines of these four commands; anything else is
+//! name). The CLI only hands over command lines of these five commands; anything else is
 //! the usage of the command it names.
 use std::process::ExitCode;
 
 pub mod benchmark;
+pub mod cloud;
 pub mod eval;
 pub mod inspect;
 pub mod maintenance;
@@ -17,6 +18,8 @@ pub enum Route {
     Maintenance,
     Inspect,
     Benchmark,
+    /// `evorch cloud ...`
+    Cloud,
     /// Not a command of this tool.
     Unknown,
 }
@@ -25,6 +28,7 @@ pub enum Route {
 pub fn route(argv: &[String]) -> Route {
     match argv.first().map(String::as_str) {
         Some("benchmark") => Route::Benchmark,
+        Some("cloud") => Route::Cloud,
         Some("maintenance") => Route::Maintenance,
         Some("inspect") => Route::Inspect,
         Some("eval") if argv.get(1).map(String::as_str) == Some("clean") => Route::EvalClean,
@@ -39,10 +43,11 @@ pub fn dispatch(argv: Vec<String>) -> ExitCode {
         Route::Maintenance => maintenance::main(argv),
         Route::Inspect => inspect::main(argv),
         Route::Benchmark => benchmark::main(argv),
+        Route::Cloud => cloud::main(argv),
         Route::Unknown => {
             eprintln!(
-                "evorch-offline runs `evorch maintenance`, `inspect`, `eval clean` and `benchmark`; \
-                 it is started by `evorch`, not by hand"
+                "evorch-offline runs `evorch maintenance`, `inspect`, `eval clean`, `benchmark` \
+                 and `cloud`; it is started by `evorch`, not by hand"
             );
             ExitCode::from(1)
         }
@@ -89,6 +94,7 @@ mod tests {
         assert_eq!(route_of(&["eval", "clean", "--dry-run"]), Route::EvalClean);
         assert_eq!(route_of(&["inspect", "--db", "x"]), Route::Inspect);
         assert_eq!(route_of(&["benchmark"]), Route::Benchmark);
+        assert_eq!(route_of(&["cloud", "token", "status"]), Route::Cloud);
         assert_eq!(route_of(&["maintenance", "vacuum"]), Route::Maintenance);
         assert_eq!(route_of(&["maintenance"]), Route::Maintenance);
         // The core's commands are not this tool's.

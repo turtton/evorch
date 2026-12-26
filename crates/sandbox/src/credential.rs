@@ -153,6 +153,39 @@ fn open_default_from<T: CredentialStore + 'static>(
     }
 }
 
+/// Whether a secret is stored under `key` where [`open_default`] on `dir` would look for it,
+/// without creating or changing anything: the OS keyring is only read, and without one the
+/// credential file is read if it exists.
+pub fn secret_exists(dir: impl AsRef<Path>, key: &str) -> Result<bool, CredentialError> {
+    #[cfg(all(feature = "keychain", unix))]
+    match crate::KeyringCredentialStore::probe() {
+        Ok(store) => return Ok(store.get(key)?.is_some()),
+        Err(error) => {
+            tracing::info!(%error, "資格情報サービスを利用できないためファイルを参照します")
+        }
+    }
+    file_secret_exists(dir, key)
+}
+
+/// The credential file part of [`secret_exists`]: reads `dir/credentials.json`, and answers
+/// `false` when the directory or the file does not exist.
+pub fn file_secret_exists(dir: impl AsRef<Path>, key: &str) -> Result<bool, CredentialError> {
+    let bytes = match std::fs::read(dir.as_ref().join("credentials.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(CredentialError::Io {
+                detail: error.to_string(),
+            });
+        }
+    };
+    let values: HashMap<String, String> =
+        serde_json::from_slice(&bytes).map_err(|error| CredentialError::Malformed {
+            detail: error.to_string(),
+        })?;
+    Ok(values.contains_key(key))
+}
+
 /// [`open_keychain_only`] whose worker asks `gate` right before every call to the OS keyring (the
 /// opening probe included); `false` ends that call as a cancelled request.
 #[cfg(all(feature = "keychain", unix))]
@@ -264,6 +297,26 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    // Given: ファイルなし / key なし / key あり / When: 存在確認 / Then: 何も作らず答える
+    #[test]
+    fn file_secret_exists_reads_without_creating_anything() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("credentials");
+        assert!(!file_secret_exists(&dir, "token").unwrap());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        assert!(!file_secret_exists(&dir, "token").unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let store = FileCredentialStore::open(&dir).unwrap();
+        assert!(!file_secret_exists(&dir, "token").unwrap());
+        store
+            .set("token", &Secret::from("secret".to_owned()))
+            .unwrap();
+        assert!(file_secret_exists(&dir, "token").unwrap());
+        assert!(!file_secret_exists(&dir, "other").unwrap());
+    }
 
     #[test]
     fn keychain_failure_never_falls_back_to_file() {

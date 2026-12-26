@@ -58,6 +58,17 @@
         "max_tool_calls": 1000
       }
     },
+    "cloud": {
+      "description": "Cloud lanes (ADR 0056). Trusted user configuration only; a project may only narrow it.",
+      "$ref": "#/$defs/CloudConfig",
+      "default": {
+        "at_cap": "queue",
+        "budget_warn_percent": 80,
+        "max_environments": 4,
+        "monthly_budget_usd": 100,
+        "provider": "fly"
+      }
+    },
     "comment_checker": {
       "description": "External comment check after a successful Write/Edit.",
       "$ref": "#/$defs/CommentCheckerConfig",
@@ -942,6 +953,70 @@
           "description": "Move on to the next entry (pool).",
           "type": "string",
           "const": "next-pool"
+        }
+      ]
+    },
+    "CloudAtCap": {
+      "description": "What a wake does when the environment cap is reached.",
+      "type": "string",
+      "enum": [
+        "queue",
+        "refuse"
+      ]
+    },
+    "CloudConfig": {
+      "description": "The user's cloud settings.",
+      "type": "object",
+      "properties": {
+        "at_cap": {
+          "description": "What a wake does at the cap.",
+          "$ref": "#/$defs/CloudAtCap",
+          "default": "queue"
+        },
+        "budget_warn_percent": {
+          "description": "Share of the budget, in percent (1 to 100), at which the user is warned.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 80,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "max_environments": {
+          "description": "Most environments that run at the same time (at least 1).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 4,
+          "minimum": 0
+        },
+        "monthly_budget_usd": {
+          "description": "Monthly budget in US dollars.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 100,
+          "minimum": 0
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProviderKind",
+          "default": "fly"
+        },
+        "region": {
+          "description": "Region to create environments in (`[a-z0-9-]`, at most 32 characters). Unset leaves\nthe choice to the provider.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CloudProviderKind": {
+      "description": "A cloud provider.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "fly"
+          ]
         }
       ]
     },

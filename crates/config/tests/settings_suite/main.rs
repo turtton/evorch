@@ -8,6 +8,7 @@ mod adr0046_category_migration;
 mod advisor_compatibility;
 mod browser_tools;
 mod budget;
+mod cloud;
 mod comment_checker;
 mod core;
 mod edit_tool;

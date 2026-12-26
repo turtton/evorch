@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod budget;
+pub mod cloud;
 pub mod comment_checker;
 pub mod compaction;
 pub mod core;
@@ -40,6 +41,10 @@ pub use agents::{
     RoleBindingConfig, WorkerBindingConfig, WorkerCategoryBindingConfig,
 };
 pub use budget::BudgetConfig;
+pub use cloud::{
+    CLOUD_ACCOUNT_PREFIX, CloudAtCap, CloudConfig, CloudProviderKind, EffectiveCloudSettings,
+    ProjectCloudConfig, is_cloud_account, project_cloud_settings,
+};
 pub use comment_checker::CommentCheckerConfig;
 pub use compaction::{CompactionConfig, SummarizerKind};
 pub use core::{
@@ -183,6 +188,8 @@ pub struct Config {
     pub auto_review_prompt_source: Option<crate::main_file_identity::MainFileIdentity>,
     /// Core federation (ADR 0050). Trusted user configuration only, and off by default.
     pub federation: FederationConfig,
+    /// Cloud lanes (ADR 0056). Trusted user configuration only; a project may only narrow it.
+    pub cloud: CloudConfig,
 }
 
 impl Default for Config {
@@ -218,6 +225,7 @@ impl Default for Config {
             discord_closed: Vec::new(),
             auto_review_prompt_source: None,
             federation: FederationConfig::default(),
+            cloud: CloudConfig::default(),
         }
     }
 }
