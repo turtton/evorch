@@ -4,10 +4,15 @@ use super::structured::read_all;
 use super::*;
 use event_bus::{EventKind, LifecycleEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message};
+use runtime::quiesce::ProviderInput;
 use runtime::{AgentInvocationContext, Role, RunConfig, RuntimeError};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use workbench_protocol::namespaces::ConversationCommand;
+
+mod retained_wait;
 
 fn submission(message: &CommittedMessage) -> Option<&str> {
     message.submission_id.as_ref().map(SubmissionId::as_str)
@@ -153,7 +158,13 @@ struct Call {
 }
 
 /// Answers an agent request only when the test releases it.
-struct GatedModel(mpsc::UnboundedSender<Call>);
+struct GatedModel {
+    calls: mpsc::UnboundedSender<Call>,
+    /// The next answer calls the `wait` tool instead of ending the turn.
+    wait_next: Arc<AtomicBool>,
+    /// The last request of each run, which a restart checkpoint records.
+    inputs: Mutex<BTreeMap<String, ProviderInput>>,
+}
 
 #[async_trait::async_trait]
 impl runtime::AgentModel for GatedModel {
@@ -161,26 +172,41 @@ impl runtime::AgentModel for GatedModel {
         &self,
         context: &AgentInvocationContext,
         _: Role,
-        _: &[Message],
-        _: &[providers::ToolSpec],
+        messages: &[Message],
+        tools: &[providers::ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
         if context.purpose == event_bus::RequestPurpose::Agent {
+            self.inputs.lock().unwrap().insert(
+                context.run_id.clone(),
+                provider_input(&context.run_id, messages, tools),
+            );
             let (release, released) = oneshot::channel();
             let call = Call {
                 run: context.run_id.clone(),
                 release,
             };
-            if self.0.send(call).is_ok() && released.await.is_ok() {
+            if self.calls.send(call).is_ok() && released.await.is_ok() {
+                let (block, finish_reason) = if self.wait_next.swap(false, Ordering::SeqCst) {
+                    let wait = ContentBlock::ToolUse {
+                        id: "wait".into(),
+                        name: "wait".into(),
+                        input: serde_json::json!({}),
+                    };
+                    (wait, FinishReason::ToolUse)
+                } else {
+                    let done = ContentBlock::Text {
+                        text: "done".into(),
+                    };
+                    (done, FinishReason::Stop)
+                };
                 return Ok(ChatResponse {
                     message: Message {
                         role: providers::Role::Assistant,
-                        content: vec![ContentBlock::Text {
-                            text: "done".into(),
-                        }],
+                        content: vec![block],
                     },
                     usage: Default::default(),
                     usage_reported: true,
-                    finish_reason: FinishReason::Stop,
+                    finish_reason,
                 });
             }
         }
@@ -189,6 +215,45 @@ impl runtime::AgentModel for GatedModel {
 
     fn selected_model(&self, role: Role, _: Option<&str>) -> String {
         format!("test-{}", role.name().to_lowercase())
+    }
+
+    fn checkpoint_provider_input(&self, run_id: &str) -> Option<ProviderInput> {
+        self.inputs.lock().unwrap().get(run_id).cloned()
+    }
+
+    fn validate_checkpoint_compatibility(
+        &self,
+        _: &AgentInvocationContext,
+        _: Role,
+        _: &[runtime::RoutePinRecord],
+        _: Option<&ProviderInput>,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+}
+
+fn provider_input(run: &str, messages: &[Message], tools: &[providers::ToolSpec]) -> ProviderInput {
+    ProviderInput {
+        profile: "test".into(),
+        protocol: model::ApiProtocol::OpenAiCompletions,
+        edit_tool: config::EditToolConfig::Edit,
+        affinity_key: run.into(),
+        replay: None,
+        request: providers::ChatRequest {
+            sdk_boundary: None,
+            model: "test".into(),
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+            tool_choice: None,
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            output_schema: None,
+            observation: None,
+            responses_replay: None,
+            access_program: None,
+        },
     }
 }
 
@@ -207,6 +272,7 @@ struct Live {
     /// Requests of other runs than the one waited for, left unanswered.
     held: Vec<Call>,
     sub: workbench_host::subscriptions::Subscription,
+    wait_next: Arc<AtomicBool>,
 }
 
 impl Live {
@@ -236,10 +302,15 @@ impl Live {
         let bus = Arc::new(event_bus::EventBus::new(1024));
         let events = bus.subscribe_for_storage();
         let (sender, calls) = mpsc::unbounded_channel();
+        let wait_next = Arc::new(AtomicBool::new(false));
         let runtime = AgentRuntime::new(
             bus.clone(),
             Arc::new(tools::ToolExecutor::new(bus)),
-            Arc::new(GatedModel(sender)),
+            Arc::new(GatedModel {
+                calls: sender,
+                wait_next: wait_next.clone(),
+                inputs: Mutex::default(),
+            }),
         )
         .with_run_store(
             runtime::RunStore::open(&Self::config(dir.path()), store.handle()).unwrap(),
@@ -264,6 +335,7 @@ impl Live {
             calls,
             held: Vec::new(),
             sub,
+            wait_next,
         }
     }
 
