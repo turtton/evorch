@@ -88,7 +88,7 @@ expect fail "an unknown scope" "$central" --scope nonsense --files-from "$work/f
 # I-14: pr14 owns the storage's management module and its tests, and nothing else
 # of the storage; the writer stays central to no one but an integration PR.
 files crates/storage/src/management.rs crates/storage/tests/management_cas.rs \
-  crates/workbench-host/tests/management_cas_parity.rs crates/workbench-host/src/areas/memory.rs
+  crates/workbench-host/tests/commands_suite/management_cas_parity.rs crates/workbench-host/src/areas/memory.rs
 expect ok "pr14 owns the management module and its tests" "$central" --scope pr14 --files-from "$work/files"
 files crates/storage/src/writer.rs
 expect fail "pr14 does not own the writer" "$central" --scope pr14 --files-from "$work/files"

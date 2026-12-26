@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 description = "Core-side command handling for the evorch workbench protocol (ADR 0045)."
 
 # The core side of the workbench protocol: it owns the command services that the
@@ -59,10 +60,88 @@ toml = { workspace = true }
 # Test-only entry points for the in-process adapter's tests.
 test-support = ["runtime/recovery-test-support", "runtime/idle-test-support"]
 
+# Every integration test target is listed here; scripts/test-layout.txt and
+# scripts/check-test-layout.py keep the list closed (autotests stays off).
+[[test]]
+name = "admin_contracts"
+path = "tests/admin_contracts.rs"
+
+[[test]]
+name = "agent_observation_lifecycle"
+path = "tests/agent_observation_lifecycle.rs"
+
+[[test]]
+name = "claude_sdk_setup"
+path = "tests/claude_sdk_setup.rs"
+
+[[test]]
+name = "claude_sdk_sign_in"
+path = "tests/claude_sdk_sign_in.rs"
+
+[[test]]
+name = "commands_suite"
+path = "tests/commands_suite/main.rs"
+
+[[test]]
+name = "conversation_plan_reads"
+path = "tests/conversation_plan_reads.rs"
+
+[[test]]
+name = "conversation_suite"
+path = "tests/conversation_suite/main.rs"
+
+[[test]]
+name = "host_diagnostics_suite"
+path = "tests/host_diagnostics_suite/main.rs"
+
+[[test]]
+name = "host_maintenance_suite"
+path = "tests/host_maintenance_suite/main.rs"
+
+[[test]]
+name = "host_settings_suite"
+path = "tests/host_settings_suite/main.rs"
+
+[[test]]
+name = "ledger_suite"
+path = "tests/ledger_suite/main.rs"
+
+[[test]]
+name = "lifecycle_suite"
+path = "tests/lifecycle_suite/main.rs"
+
+[[test]]
+name = "owned_graphs_admin"
+path = "tests/owned_graphs_admin.rs"
+
 [[test]]
 name = "q2_disposal_retention"
 path = "tests/q2_disposal_retention.rs"
 harness = false
+
+[[test]]
+name = "quarantine_admin"
+path = "tests/quarantine_admin.rs"
+
+[[test]]
+name = "queries_suite"
+path = "tests/queries_suite/main.rs"
+
+[[test]]
+name = "reads_suite"
+path = "tests/reads_suite/main.rs"
+
+[[test]]
+name = "recovery_disposal"
+path = "tests/recovery_disposal.rs"
+
+[[test]]
+name = "settings_save"
+path = "tests/settings_save.rs"
+
+[[test]]
+name = "workspace_suite"
+path = "tests/workspace_suite/main.rs"
 
 [dev-dependencies]
 mock-openai = { path = "../mock-openai" }
