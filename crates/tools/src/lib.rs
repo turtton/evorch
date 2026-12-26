@@ -41,8 +41,8 @@ pub use error::ToolError;
 pub use executor::{ToolExecutionContext, ToolExecutor};
 pub use file_observation::{FileAccess, FileAccessObserver};
 pub use network_guard::{
-    DnsResolver, GuardedResponse, MAX_REDIRECTS, MAX_RESPONSE_BYTES, NetworkGuard,
-    NetworkGuardError,
+    DestinationChecks, DnsResolver, GuardedResponse, MAX_REDIRECTS, MAX_RESPONSE_BYTES,
+    NetworkGuard, NetworkGuardError,
 };
 pub use origin::{ContentOrigin, derive_content_origin};
 pub use result::{CutOffTold, Progress, RuntimeOnly, ToolImage, ToolResult, ToolVideo};

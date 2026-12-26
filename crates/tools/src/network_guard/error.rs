@@ -5,7 +5,7 @@ use std::net::IpAddr;
 pub enum NetworkGuardError {
     /// URL を解析できない。
     #[error("URL を解析できません: {0}")]
-    InvalidUrl(String),
+    InvalidUrl(#[source] url::ParseError),
     /// HTTP(S) 以外の scheme。
     #[error("HTTP(S) 以外の URL scheme は許可されていません: {scheme}")]
     NotHttpScheme { scheme: String },

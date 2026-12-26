@@ -215,7 +215,8 @@ This includes pipes, PTYs, background processes, execution through `run_js`, and
 within the same core.
 The project slot of a replay is shared with the project it was recorded from, not with the working clone.
 It does not apply to the core itself, to `unsandboxed`
-(including yolo approval), the GUI terminal, MCP, LSP, git, or the browser.
+calls, to any shell command in `yolo` (which runs on the host), the GUI terminal, MCP, LSP, git,
+or the browser.
 This is neither a fixed allocation nor a reservation of CPU; even when several shells run at the
 same time, the limit applies to their **total**.
 
@@ -777,18 +778,21 @@ If the role has `web_search` and the tool policy is auto-allow, the search runs.
 | `auto` (default) | The reviewer decides. Approval of serious Web risks goes to the user's confirmation; ordinary refusals and review errors do not run |
 | `user` | The user's confirmation every time. An upload shows the origin of the receiving frame, the file name and the size |
 | `off` | Refused every time. New URLs cannot be opened with `browser_navigate`, but searches and click / back / forward on an open page are outside this setting |
-| `yolo` | No reviewer and no user confirmation. The sandbox, NetworkGuard, the upload boundary, the 32 MiB limit, the known-credential check, the file input confirmation and so on stay in effect |
+| `yolo` | No reviewer and no user confirmation. Agent shell commands run on the host, without the sandbox or its CPU quota, and `web_fetch` / `web_search` skip NetworkGuard's HTTPS forcing and link-local / CGNAT / fe80 blocking (ADR 0055). The browser and MCP network checks, the upload boundary, the 32 MiB limit, the known-credential check, the file input confirmation and so on stay in effect |
 
 For shell calls the reviewer judges only environmental danger and actions you explicitly refused; file, web and upload reviews also compare the call with the task goal.
 
 Even with `yolo`, a tool policy `Deny` is refused, and `Ask` in the Web/MCP scope stays a user confirmation.
 The persistent approval of MCP servers, starting evaluations and applying settings, and the user's own answers to `ask_user` are also independent.
-NetworkGuard keeps allowing loopback / RFC1918, and with `yolo` the reviewer does not stop such destinations or sending files that the request did not ask for. For WebResearcher, which has no shell, this becomes a new unreviewed sending path. Thread replay in evaluations keeps `off`, and only `web_fetch` specified internally by the runner gets the automatic URL review.
+In a `yolo` run, `web_fetch` and `web_search` skip those two NetworkGuard checks on every route (review, policy `Ask`, auto-allow), decided from the call's settings after any approval wait: plain HTTP, link-local addresses (cloud metadata included), CGNAT and `fe80::/10` are reachable. The `http`/`https` scheme restriction, DNS pinning, the redirect, body size and time limits and not using environment proxies remain. The browser proxy and the MCP guard are unchanged, and other modes, eval replay and benchmarks keep the full guard.
+NetworkGuard allows loopback / RFC1918 in every mode, and with `yolo` the reviewer does not stop such destinations or sending files that the request did not ask for. For WebResearcher, which has no shell, this becomes a new unreviewed sending path. Thread replay in evaluations keeps `off`, and only `web_fetch` specified internally by the runner gets the automatic URL review.
 Each decision is recorded in a diagnostic event with the run ID, the call ID, the arguments and the source of the decision.
 
 Network access of `shell` is requested with the command's `sandbox_access = "network"`.
 The default `isolated` isolates the network. `network` keeps the filesystem isolation and allows network access for that command only, and `unsandboxed` removes both isolations.
 The latter two need a non-empty reason, and the decision in the table above applies per call.
+
+In `yolo`, every agent shell command runs on the host with the environment of the core, without the sandbox, whatever its `sandbox_access`, commands started from `run_js` included; `network` and `unsandboxed` still need a reason. A run confined to its own scratch (the Planner) stays in its sandbox, helper processes (`git_diff`, LSP, the comment checker, video, the `run_js` worker) stay sandboxed, and a run still needs its sandbox to start. A job started on the host keeps running after the mode changes; its stdin and close are judged by the mode in effect then.
 
 Under `auto`, a `gh pr merge <n> --<method> --match-head-commit <sha>` review can see the same run's own preceding `gh pr view <n> --json …` and `gh pr checks <n>` results when they are run as two separate, plain calls just before the merge, with no other shell call in between (ADR 0033, amendment 2026-12-18).
 

@@ -2,6 +2,7 @@
 //! reviewed through the shared escalation gate (ADR 0033).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use event_bus::{EventBus, EventKind};
@@ -1876,4 +1877,150 @@ async fn a_confined_run_refuses_every_escalation_without_a_review() {
         .unwrap();
     assert!(!shell.is_error, "{}", shell.content);
     assert!(marker.exists(), "an isolated shell call still runs");
+}
+
+/// Runs commands directly and counts the starts it was asked to wrap.
+struct CountingSandbox {
+    wraps: AtomicUsize,
+}
+
+impl sandbox::Sandbox for CountingSandbox {
+    fn wrap(
+        &self,
+        spec: sandbox::CommandSpec,
+    ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
+        self.wraps.fetch_add(1, Ordering::SeqCst);
+        DirectSandbox::new_unchecked().wrap(spec)
+    }
+}
+
+/// A yolo gate: every shell start runs unsandboxed and every input is approved.
+#[derive(Default)]
+struct YoloGate {
+    reviews: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ShellEscalationGate for YoloGate {
+    fn runs_without_sandbox(&self, _: &ToolExecutionContext) -> bool {
+        true
+    }
+
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        self.reviews.fetch_add(1, Ordering::SeqCst);
+        EscalationDecision::ApproveWithoutSandbox
+    }
+}
+
+struct YoloShell {
+    executor: ToolExecutor,
+    gate: Arc<YoloGate>,
+    run: Arc<CountingSandbox>,
+    host: Arc<CountingSandbox>,
+}
+
+fn yolo_shell() -> YoloShell {
+    let counting = || {
+        Arc::new(CountingSandbox {
+            wraps: AtomicUsize::new(0),
+        })
+    };
+    let (run, host) = (counting(), counting());
+    let executor = ToolExecutor::with_standard_tools_in(
+        Arc::new(EventBus::new(256)),
+        run.clone(),
+        Some(std::env::temp_dir()),
+    );
+    let gate = Arc::new(YoloGate::default());
+    executor.set_shell_escalation(gate.clone(), host.clone());
+    YoloShell {
+        executor,
+        gate,
+        run,
+        host,
+    }
+}
+
+impl YoloShell {
+    fn wraps(&self) -> (usize, usize) {
+        (
+            self.run.wraps.load(Ordering::SeqCst),
+            self.host.wraps.load(Ordering::SeqCst),
+        )
+    }
+}
+
+async fn shell_call(executor: &ToolExecutor, args: serde_json::Value) -> tools::ToolResult {
+    executor
+        .execute(&context(), "shell", "shell", args)
+        .await
+        .expect("shell result")
+}
+
+// Given: a gate in yolo and executors that are, or are not, confined by deny_host_access
+// When: each runs an isolated command, and a confined fork types into its origin's host job
+// Then: only the unconfined executor leaves the sandbox, and the fork's input and close are
+//       refused without asking the gate and never reach the job
+#[tokio::test]
+async fn confinement_beats_a_yolo_gate_per_executor() {
+    let command = json!({"command": "true"});
+    // Confined after the gate was set.
+    let confined = yolo_shell();
+    confined.executor.deny_host_access();
+    shell_call(&confined.executor, command.clone()).await;
+    assert_eq!(confined.wraps(), (1, 0));
+    // A gate set after the confinement changes nothing for this executor.
+    confined
+        .executor
+        .set_shell_escalation(confined.gate.clone(), confined.host.clone());
+    shell_call(&confined.executor, command.clone()).await;
+    assert_eq!(confined.wraps(), (2, 0));
+
+    // A fork shares the shell and its gate, but not the confinement.
+    let shared = yolo_shell();
+    let fork = shared.executor.fork_with_run_tools([]).unwrap();
+    fork.deny_host_access();
+    shell_call(&fork, command.clone()).await;
+    assert_eq!(shared.wraps(), (1, 0));
+    shell_call(&shared.executor, command).await;
+    assert_eq!(shared.wraps(), (1, 1));
+
+    let started = shell_call(&shared.executor, json!({"command": "cat", "yield_ms": 0})).await;
+    let job_id = started.detail.as_ref().unwrap()["shell_job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let input = json!({"action": "stdin", "job_id": job_id, "input": "from-fork\n"});
+    let close = json!({"action": "stdin", "job_id": job_id, "close_stdin": true});
+    for args in [input, close.clone()] {
+        let refused = shell_call(&fork, args).await;
+        assert!(refused.is_error);
+        assert_eq!(
+            refused.content,
+            "confined executor cannot send input to a host job"
+        );
+    }
+    assert_eq!(shared.gate.reviews.load(Ordering::SeqCst), 0);
+
+    let sent = shell_call(
+        &shared.executor,
+        json!({"action": "stdin", "job_id": job_id, "input": "from-owner\n"}),
+    )
+    .await;
+    assert!(!sent.is_error, "{}", sent.content);
+    let closed = shell_call(&shared.executor, close).await;
+    assert!(!closed.is_error, "{}", closed.content);
+    let whole = shell_call(
+        &shared.executor,
+        json!({"action": "poll", "job_id": job_id, "cursor": 0}),
+    )
+    .await;
+    assert!(whole.content.contains("from-owner"), "{}", whole.content);
+    assert!(!whole.content.contains("from-fork"), "{}", whole.content);
+    assert_eq!(
+        whole.detail.as_ref().unwrap()["shell_job"]["exit_code"],
+        0,
+        "{}",
+        whole.content
+    );
 }

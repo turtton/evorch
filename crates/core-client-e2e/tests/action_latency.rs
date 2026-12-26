@@ -23,11 +23,13 @@ use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::commands::Command;
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::namespaces::conversation::{ReminderTiming, ScheduleReminder};
-use workbench_protocol::views::RunPhase;
+use workbench_protocol::views::{MessageContent, MessageRole, RunPhase};
 use workbench_protocol::wire::UnixMillis;
 
 const TRIALS: usize = 20;
 const FRAME: f32 = 1.0 / 60.0;
+/// The accessible name of the bubble a sent message waits in.
+const BUBBLE: &str = "Message not yet in the conversation";
 
 struct Instantly;
 
@@ -68,7 +70,7 @@ impl runtime::SandboxFactory for Unisolated {
 }
 
 type Screen = Harness<'static>;
-type Seen = fn(&Screen, &str) -> bool;
+type Seen<'a> = &'a dyn Fn(&Screen, &str) -> bool;
 
 /// When each state was first drawn after the release of a click, and in which frame.
 type Sample = Vec<(Duration, u32)>;
@@ -164,7 +166,14 @@ impl Desktop {
     }
 
     /// Clicks `button` and times each of `states` from the release. The last one ends it.
-    async fn time(&mut self, button: &str, subject: &str, states: &[Seen]) -> Sample {
+    /// `each` sees every frame drawn from the release on, with its number.
+    async fn time(
+        &mut self,
+        button: &str,
+        subject: &str,
+        states: &[Seen<'_>],
+        mut each: impl FnMut(&Screen, u32),
+    ) -> Sample {
         // A popup that has just grown moves once more before the button can be aimed at.
         self.harness.run_steps(5);
         let at = self.harness.get_by_label(button).rect().center();
@@ -186,6 +195,7 @@ impl Desktop {
             notification.as_mut().enable();
             self.harness.step();
             let now = start.elapsed();
+            each(&self.harness, frame);
             for (state, first) in states.iter().zip(&mut seen) {
                 if first.is_none() && state(&self.harness, subject) {
                     *first = Some((now, frame));
@@ -230,13 +240,42 @@ fn send_off(screen: &Screen, _: &str) -> bool {
     off(screen, "Queue")
 }
 
-fn message_confirmed(screen: &Screen, text: &str) -> bool {
-    drawn(screen, text)
-        && screen
-            .get_by_label("Message")
-            .accesskit_node()
-            .value()
-            .is_none_or(|value| value.is_empty())
+fn bubble_shows(screen: &Screen, text: &str) -> bool {
+    screen
+        .query_all_by_label(BUBBLE)
+        .any(|bubble| bubble.query_all_by_label_contains(text).next().is_some())
+}
+
+fn drawn_outside_bubbles(screen: &Screen, text: &str) -> bool {
+    let in_bubbles: usize = screen
+        .query_all_by_label(BUBBLE)
+        .map(|bubble| bubble.query_all_by_label_contains(text).count())
+        .sum();
+    screen.query_all_by_label_contains(text).count() > in_bubbles
+}
+
+fn composer_holds(screen: &Screen, text: &str) -> bool {
+    screen
+        .get_by_label("Message")
+        .accesskit_node()
+        .value()
+        .is_some_and(|value| value.contains(text))
+}
+
+/// The message's committed row is in the transcript, and the composer no longer holds it.
+fn message_confirmed(shared: &Mutex<Shared>, screen: &Screen, text: &str) -> bool {
+    let committed = shared
+        .lock()
+        .unwrap()
+        .cache
+        .history
+        .values()
+        .flatten()
+        .any(|row| {
+            row.role == MessageRole::User
+                && matches!(&row.content, MessageContent::Inline { text: row } if row == text)
+        });
+    committed && drawn_outside_bubbles(screen, text) && !composer_holds(screen, text)
 }
 
 fn report(operation: &str, names: &[&str], samples: &[Sample]) {
@@ -337,8 +376,13 @@ async fn click_to_frame_latency() {
     // Chat sends go to an ordinary thread. Its root stays, waiting for the person, after a
     // turn, so the composer's button is named Queue; it sends the same chat message.
     desktop.new_thread(false).await;
-    let states: [Seen; 2] = [send_off, message_confirmed];
+    let shared_rows = desktop.shared.clone();
+    let confirmed =
+        move |screen: &Screen, text: &str| message_confirmed(&shared_rows, screen, text);
+    let states: [Seen; 2] = [&send_off, &confirmed];
     let mut sends = Vec::new();
+    let mut bubbles_in_click_frame = 0;
+    let mut gaps = Vec::new();
     for trial in 0..TRIALS {
         eprintln!("send trial {trial}");
         desktop.until(Desktop::idle).await;
@@ -347,7 +391,30 @@ async fn click_to_frame_latency() {
         desktop.harness.run_steps(2);
         desktop.harness.get_by_label("Message").type_text(&text);
         desktop.until(|d| !off(&d.harness, "Queue")).await;
-        sends.push(desktop.time("Queue", &text, &states).await);
+        let mut bubble_in_click_frame = false;
+        let mut gap_frames = 0;
+        let sample = desktop
+            .time("Queue", &text, &states, |screen, frame| {
+                let bubble = bubble_shows(screen, &text);
+                bubble_in_click_frame |= frame == 1 && bubble;
+                // The composer holds the words until the core accepts them, where there is no
+                // bubble to take them: a frame that shows them nowhere is in the gap after that.
+                if !bubble
+                    && !drawn_outside_bubbles(screen, &text)
+                    && !composer_holds(screen, &text)
+                {
+                    gap_frames += 1;
+                }
+            })
+            .await;
+        eprintln!(
+            "SEND trial {trial} | bubble_in_click_frame {bubble_in_click_frame} | gap_frames {gap_frames} | send_off_ms {:.1} | click_to_row_ms {:.1}",
+            sample[0].0.as_secs_f64() * 1000.0,
+            sample[1].0.as_secs_f64() * 1000.0,
+        );
+        bubbles_in_click_frame += usize::from(bubble_in_click_frame);
+        gaps.push(gap_frames);
+        sends.push(sample);
     }
 
     // Reminders are cancelled in a second thread: only an Orchestrator can schedule them.
@@ -377,7 +444,7 @@ async fn click_to_frame_latency() {
     desktop.until(|d| d.shows("Reminders")).await;
     desktop.harness.get_by_label("Reminders").click();
     desktop.harness.run_steps(3);
-    let states: [Seen; 3] = [cancel_off, row_marked, cancel_confirmed];
+    let states: [Seen; 3] = [&cancel_off, &row_marked, &cancel_confirmed];
     let mut cancels = Vec::new();
     for trial in 0..TRIALS {
         eprintln!("cancel trial {trial}");
@@ -404,7 +471,7 @@ async fn click_to_frame_latency() {
         desktop
             .until(|d| d.shows(&body) && !off(&d.harness, "Cancel"))
             .await;
-        cancels.push(desktop.time("Cancel", &body, &states).await);
+        cancels.push(desktop.time("Cancel", &body, &states, |_, _| ()).await);
     }
 
     report(
@@ -420,8 +487,16 @@ async fn click_to_frame_latency() {
         "chat send, idle thread",
         &[
             "send button off",
-            "confirmed (in transcript, composer empty)",
+            "confirmed (committed row drawn, composer empty)",
         ],
         &sends,
+    );
+    gaps.sort_unstable();
+    eprintln!(
+        "LATENCY chat send, idle thread | bubble in the click frame {bubbles_in_click_frame}/{TRIALS} | frames showing the message nowhere: median {} range {}..{} | n={}",
+        gaps[gaps.len() / 2],
+        gaps[0],
+        gaps[gaps.len() - 1],
+        gaps.len()
     );
 }

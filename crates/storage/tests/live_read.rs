@@ -5,6 +5,7 @@
 //! The writer is this test binary run again with `LIVE_READ_WRITER` set (see
 //! [`writer_process`]): a reader in the writer's own process would share the writer's
 //! mapping of the `-shm` file instead of opening it.
+#![cfg(unix)] // Live reads are refused on other platforms.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};

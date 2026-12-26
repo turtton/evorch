@@ -9,6 +9,8 @@ use reqwest::{
     redirect,
 };
 
+#[cfg(test)]
+mod destination_tests;
 mod dns;
 mod error;
 mod https;
@@ -20,6 +22,7 @@ pub mod stream;
 pub use dns::DnsResolver;
 use dns::{HickoryResolver, PinningResolver};
 pub use error::NetworkGuardError;
+use https::parse_http;
 pub(crate) use https::upgrade_to_https;
 use ip_policy::IpPolicy;
 
@@ -30,6 +33,43 @@ pub const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Which destinations one guarded request refuses. Chosen per request: the guard keeps no
+/// relaxed state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationChecks {
+    /// HTTPS on every hop (plain HTTP is upgraded), and no link-local, CGNAT or `fe80::/10`
+    /// address.
+    #[default]
+    Enforced,
+    /// Plain HTTP and those addresses are allowed. The `http`/`https` scheme restriction, DNS
+    /// pinning, redirect limits, body size limits, timeouts and `no_proxy` still apply.
+    LimitsOnly,
+}
+
+impl DestinationChecks {
+    fn refuses(self, policy: &IpPolicy, addr: std::net::IpAddr) -> bool {
+        match self {
+            Self::Enforced => policy.is_blocked(addr),
+            Self::LimitsOnly => false,
+        }
+    }
+
+    /// The URL a hop requests for `url`.
+    fn request_url(self, url: &str) -> Result<Url, NetworkGuardError> {
+        match self {
+            Self::Enforced => upgrade_to_https(url),
+            Self::LimitsOnly => parse_http(url),
+        }
+    }
+
+    fn check_scheme(self, url: &Url) -> Result<(), NetworkGuardError> {
+        match self {
+            Self::Enforced => ensure_https(url),
+            Self::LimitsOnly => parse_http(url.as_str()).map(drop),
+        }
+    }
+}
 
 /// NetworkGuard が検証済み本文として返す HTTP 応答。
 #[derive(Debug)]
@@ -120,7 +160,17 @@ impl NetworkGuard {
     /// URL・DNS・IP・HTTPS・redirect・本文サイズのいずれかの検査または通信に失敗した場合、
     /// 対応する [`NetworkGuardError`] を返す。
     pub async fn get(&self, url: &str) -> Result<GuardedResponse, NetworkGuardError> {
-        self.guarded_request(url, OutgoingRequest::Get).await
+        self.get_with(url, DestinationChecks::Enforced).await
+    }
+
+    /// [`NetworkGuard::get`] with the destination checks of this one request.
+    pub(crate) async fn get_with(
+        &self,
+        url: &str,
+        checks: DestinationChecks,
+    ) -> Result<GuardedResponse, NetworkGuardError> {
+        self.guarded_request(url, OutgoingRequest::Get, checks)
+            .await
     }
 
     /// URL に JSON body を POST する。
@@ -143,7 +193,19 @@ impl NetworkGuard {
         headers: HeaderMap,
         body: &serde_json::Value,
     ) -> Result<GuardedResponse, NetworkGuardError> {
-        self.guarded_request(url, OutgoingRequest::PostJson { headers, body })
+        self.post_json_with(url, headers, body, DestinationChecks::Enforced)
+            .await
+    }
+
+    /// [`NetworkGuard::post_json`] with the destination checks of this one request.
+    pub(crate) async fn post_json_with(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        body: &serde_json::Value,
+        checks: DestinationChecks,
+    ) -> Result<GuardedResponse, NetworkGuardError> {
+        self.guarded_request(url, OutgoingRequest::PostJson { headers, body }, checks)
             .await
     }
 
@@ -186,6 +248,7 @@ impl NetworkGuard {
         &self,
         url: &str,
         request: OutgoingRequest<'_>,
+        checks: DestinationChecks,
     ) -> Result<GuardedResponse, NetworkGuardError> {
         let pinning = Arc::new(PinningResolver::new(self.resolver.clone()));
         let adapter = Arc::new(ReqwestPinningResolver {
@@ -202,15 +265,15 @@ impl NetworkGuard {
             builder = builder.add_root_certificate(certificate);
         }
         let client = builder.build()?;
-        let mut current = upgrade_to_https(url)?;
+        let mut current = checks.request_url(url)?;
         let mut redirects = 0_u32;
 
         loop {
-            ensure_https(&current)?;
+            checks.check_scheme(&current)?;
             let host = current.host_str().ok_or(NetworkGuardError::MissingHost)?;
             let addrs = pinning.resolve(host).await?;
             for addr in addrs {
-                if self.policy.is_blocked(addr) {
+                if checks.refuses(&self.policy, addr) {
                     // 初回接続 (hop 0) は BlockedIp、redirect 先 (hop 1 以降) は RedirectBlocked。
                     if redirects == 0 {
                         return Err(NetworkGuardError::BlockedIp { addr });
@@ -240,7 +303,7 @@ impl NetworkGuard {
                         if redirects == MAX_REDIRECTS {
                             return Err(NetworkGuardError::TooManyRedirects);
                         }
-                        current = redirect_target(&current, response.headers())?;
+                        current = redirect_target(&current, response.headers(), checks)?;
                         redirects += 1;
                         continue;
                     }
@@ -322,7 +385,11 @@ const fn is_redirect(status: StatusCode) -> bool {
     )
 }
 
-fn redirect_target(current: &Url, headers: &HeaderMap) -> Result<Url, NetworkGuardError> {
+fn redirect_target(
+    current: &Url,
+    headers: &HeaderMap,
+    checks: DestinationChecks,
+) -> Result<Url, NetworkGuardError> {
     let location = headers
         .get(LOCATION)
         .ok_or_else(|| {
@@ -333,7 +400,7 @@ fn redirect_target(current: &Url, headers: &HeaderMap) -> Result<Url, NetworkGua
     let target = current
         .join(location)
         .map_err(|error| NetworkGuardError::RedirectLocationInvalid(error.to_string()))?;
-    upgrade_to_https(target.as_str())
+    checks.request_url(target.as_str())
 }
 
 struct ReqwestPinningResolver {

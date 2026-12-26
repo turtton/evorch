@@ -2,6 +2,7 @@
 mod boundaries;
 mod history_guard;
 pub(super) mod link;
+mod read_golden;
 mod reminder;
 mod switch;
 mod writer;

@@ -27,7 +27,10 @@ impl StorageHandle {
         &self,
         scope: DiagnosticCleanupScope,
     ) -> Result<DiagnosticCleanupSummary, StorageError> {
-        let conn = Connection::open_with_flags(&self.2.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = Connection::open_with_flags(
+            crate::db::checked_db_path(&self.2.db_path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut summary = diagnostic::preview(&conn, scope)?;
         summary.requires_full_vacuum =

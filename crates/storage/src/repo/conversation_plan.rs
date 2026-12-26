@@ -18,8 +18,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::conversation_plan::{
     Node, PLAN_HISTORY_DEFAULT_ENTRIES, PLAN_HISTORY_MAX_ENTRIES, PLAN_PAGE_DEFAULT_NODES,
     PLAN_PAGE_MAX_BYTES, PLAN_PAGE_MAX_NODES, PlanApplied, PlanHistoryEntry, PlanHistoryPage,
-    PlanLeafCounts, PlanNodeDetail, PlanNodeView, PlanOperation, PlanRejection, PlanSummary,
-    PlanTaskRead, PlanTree, PlanTreePage, PlanUpdate, operation_texts, plan_id_for_thread,
+    PlanLeafCounts, PlanNodeDetail, PlanNodeLinkRead, PlanNodeView, PlanOperation, PlanRejection,
+    PlanSummary, PlanSummaryWithLinks, PlanTaskRead, PlanTree, PlanTreePage, PlanTreeWithLinks,
+    PlanUpdate, operation_texts, plan_id_for_thread,
 };
 use crate::entity::SecretGuard;
 use crate::lenient::{Lenient, Skipped};
@@ -28,6 +29,8 @@ use crate::{HardLimits, StorageError};
 
 mod links;
 mod reminder;
+#[cfg(test)]
+mod snapshot_tests;
 pub(crate) use links::{
     active_links_of_kind, check_link_target, create_lane_linked, links_of_thread,
 };
@@ -618,8 +621,34 @@ fn leaf_counts(
 
 pub(crate) fn summary(conn: &Connection, thread_id: &str) -> Result<PlanSummary, StorageError> {
     let tx = read_tx(conn)?;
-    ensure_live_thread(&tx, thread_id)?;
-    Ok(match plan_row(&tx, thread_id)? {
+    summary_in(&tx, thread_id)
+}
+
+/// [`summary`] and the current links of its plan, read in one snapshot: unreadable link rows
+/// are left out and counted.
+pub(crate) fn summary_with_links(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<PlanSummaryWithLinks, StorageError> {
+    let tx = read_tx(conn)?;
+    let summary = summary_in(&tx, thread_id)?;
+    let links = match &summary.plan_id {
+        Some(plan_id) => links::current_links_in(&tx, thread_id, plan_id)?,
+        None => no_links(),
+    };
+    Ok(PlanSummaryWithLinks { summary, links })
+}
+
+fn no_links() -> Lenient<Vec<PlanNodeLinkRead>> {
+    Lenient {
+        value: Vec::new(),
+        skipped: 0,
+    }
+}
+
+fn summary_in(tx: &Connection, thread_id: &str) -> Result<PlanSummary, StorageError> {
+    ensure_live_thread(tx, thread_id)?;
+    Ok(match plan_row(tx, thread_id)? {
         None => PlanSummary {
             thread_id: thread_id.to_owned(),
             plan_id: None,
@@ -629,7 +658,7 @@ pub(crate) fn summary(conn: &Connection, thread_id: &str) -> Result<PlanSummary,
         },
         Some(row) => PlanSummary {
             thread_id: thread_id.to_owned(),
-            progress: progress_of(&tx, &row.plan_id)?,
+            progress: progress_of(tx, &row.plan_id)?,
             plan_id: Some(row.plan_id),
             revision: row.revision,
             updated_at_unix_ms: Some(row.updated_ns.div_euclid(1_000_000)),
@@ -667,8 +696,34 @@ pub(crate) fn tree_page(
     limit: Option<u32>,
 ) -> Result<PlanTreePage, StorageError> {
     let tx = read_tx(conn)?;
-    ensure_live_thread(&tx, thread_id)?;
-    let Some(row) = plan_row(&tx, thread_id)? else {
+    tree_page_in(&tx, thread_id, cursor, limit)
+}
+
+/// [`tree_page`] and the current links of its plan, read in one snapshot: unreadable link
+/// rows are left out and counted.
+pub(crate) fn tree_page_with_links(
+    conn: &Connection,
+    thread_id: &str,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+) -> Result<PlanTreeWithLinks, StorageError> {
+    let tx = read_tx(conn)?;
+    let page = tree_page_in(&tx, thread_id, cursor, limit)?;
+    let links = match &page.plan_id {
+        Some(plan_id) => links::current_links_in(&tx, thread_id, plan_id)?,
+        None => no_links(),
+    };
+    Ok(PlanTreeWithLinks { page, links })
+}
+
+fn tree_page_in(
+    tx: &Connection,
+    thread_id: &str,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+) -> Result<PlanTreePage, StorageError> {
+    ensure_live_thread(tx, thread_id)?;
+    let Some(row) = plan_row(tx, thread_id)? else {
         if cursor.is_some() {
             return Err(reject(PlanRejection::InvalidCursor));
         }
@@ -733,7 +788,7 @@ pub(crate) fn tree_page(
     drop(rows);
     drop(statement);
     Ok(PlanTreePage {
-        progress: progress_of(&tx, &row.plan_id)?,
+        progress: progress_of(tx, &row.plan_id)?,
         plan_id: Some(row.plan_id),
         revision: row.revision,
         nodes,

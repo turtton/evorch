@@ -14,7 +14,7 @@ use scraper::Selector;
 use serde::Deserialize;
 
 use crate::error::ToolError;
-use crate::network_guard::{GuardedResponse, NetworkGuard, NetworkGuardError};
+use crate::network_guard::{DestinationChecks, GuardedResponse, NetworkGuard, NetworkGuardError};
 use crate::result::{ProducerRedactions, ToolResult};
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 
@@ -50,6 +50,40 @@ impl WebFetch {
     pub fn with_guard(guard: Arc<NetworkGuard>) -> Self {
         Self { guard }
     }
+
+    async fn fetch(
+        &self,
+        args: serde_json::Value,
+        checks: DestinationChecks,
+    ) -> Result<ToolResult, ToolError> {
+        #[cfg_attr(
+            dylint_lib = "evorch_lints",
+            allow(
+                evorch_error_cause_stringified,
+                reason = "ToolError exposes argument errors as final detail text"
+            )
+        )]
+        let args: WebFetchArgs = serde_json::from_value(args).map_err(|error| {
+            // error-boundary: presentation — ToolError detail is the final argument error text
+            ToolError::InvalidArgs {
+                detail: format!("web_fetch の引数を解析できませんでした: {error}"),
+            }
+        })?;
+        if let Some(selector) = args.selector.as_deref()
+            && let Err(error) = Selector::parse(selector)
+        {
+            return Ok(ToolResult::error(format!("invalid selector: {error}")));
+        }
+
+        let response = match self.guard.get_with(&args.url, checks).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(ToolResult::error(error.to_string())
+                    .with_detail(metadata::error_metadata(&args.url, &error)));
+            }
+        };
+        Ok(process_response(&args, response))
+    }
 }
 
 #[async_trait::async_trait]
@@ -84,24 +118,15 @@ impl Tool for WebFetch {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        let args: WebFetchArgs =
-            serde_json::from_value(args).map_err(|error| ToolError::InvalidArgs {
-                detail: format!("web_fetch の引数を解析できませんでした: {error}"),
-            })?;
-        if let Some(selector) = args.selector.as_deref()
-            && let Err(error) = Selector::parse(selector)
-        {
-            return Ok(ToolResult::error(format!("invalid selector: {error}")));
-        }
+        self.fetch(args, DestinationChecks::Enforced).await
+    }
 
-        let response = match self.guard.get(&args.url).await {
-            Ok(response) => response,
-            Err(error) => {
-                return Ok(ToolResult::error(error.to_string())
-                    .with_detail(metadata::error_metadata(&args.url, &error)));
-            }
-        };
-        Ok(process_response(&args, response))
+    async fn execute_with_context(
+        &self,
+        ctx: &crate::ToolExecutionContext,
+        args: serde_json::Value,
+    ) -> Result<ToolResult, ToolError> {
+        self.fetch(args, ctx.web_destination_checks).await
     }
 }
 

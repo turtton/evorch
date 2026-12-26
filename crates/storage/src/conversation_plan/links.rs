@@ -213,6 +213,37 @@ pub enum ProjectionGuard {
     End,
 }
 
+/// The source a leaf currently follows, as a plan read reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CurrentPlanLink {
+    /// A run the plan's thread delegated (its run ID).
+    Delegate { run_id: String },
+    /// A lane the thread currently manages (its lane ID).
+    Lane { lane_id: String },
+}
+
+/// An active link of a plan read: the leaf and the source it follows now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanNodeLinkRead {
+    pub task_id: String,
+    pub link: CurrentPlanLink,
+}
+
+/// A tree page and the current links of the plan, read in one snapshot. Links whose row is
+/// unreadable are left out and counted in `links.skipped`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanTreeWithLinks {
+    pub page: super::PlanTreePage,
+    pub links: crate::lenient::Lenient<Vec<PlanNodeLinkRead>>,
+}
+
+/// A plan summary and the current links of the plan, read in one snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanSummaryWithLinks {
+    pub summary: super::PlanSummary,
+    pub links: crate::lenient::Lenient<Vec<PlanNodeLinkRead>>,
+}
+
 /// A notice of the state a source is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanLinkProjection {

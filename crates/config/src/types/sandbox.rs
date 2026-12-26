@@ -14,8 +14,11 @@ pub enum EscalationApproval {
     User,
     Off,
     /// Skips execution review for shell escalation, out-of-boundary file operations,
-    /// web_fetch, browser_navigate, and browser_upload_file. Sandbox, network,
-    /// and upload checks remain active, as do independent consent requirements.
+    /// web_fetch, browser_navigate, and browser_upload_file. Agent shell commands run
+    /// without the sandbox or its CPU quota, and web_fetch and web_search without
+    /// NetworkGuard's HTTPS and link-local/CGNAT/fe80 address checks. Tool policy Deny,
+    /// the browser and MCP network checks, upload checks, size limits, credential checks
+    /// and independent consent requirements remain.
     Yolo,
 }
 

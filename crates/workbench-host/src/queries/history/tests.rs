@@ -265,13 +265,13 @@ impl Rng {
     }
 }
 
-fn append(store: &storage::Storage, clock: i64, kind: impl Into<EventKind>) {
+pub(super) fn append(store: &storage::Storage, clock: i64, kind: impl Into<EventKind>) {
     let mut event = event_bus::Event::new(kind);
     event.meta.wall_clock = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(clock as u64);
     store.handle().append_event(None, &event).unwrap();
 }
 
-fn receipt(
+pub(super) fn receipt(
     store: &storage::Storage,
     run: &str,
     id: &str,
@@ -1116,7 +1116,9 @@ fn placing_waiting_inputs_at_a_response_reads_the_log_once() {
         let delivered = t.db.delivered_host_input_history("run").unwrap();
         assert_eq!(delivered.len(), inputs);
         let through = t.db.last_event_id().unwrap();
-        let (fold, rest) = fold_run(&t.db, "run", through, delivered, |_, _, _| {}).unwrap();
+        let (fold, rest) = fold_run(&t.db, "run", through, delivered, |_, _, _| {})
+            .unwrap()
+            .unwrap();
         assert!(rest.is_empty() && !fold.provisional);
         assert_eq!(fold.span_steps, 1 + 2 * calls.len() as u64);
     }

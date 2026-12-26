@@ -151,7 +151,9 @@ fn answer_row(
 
 fn describe(decision: &EscalationDecision) -> String {
     match decision {
-        EscalationDecision::Approve => "approved".into(),
+        EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => {
+            "approved".into()
+        }
         EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => {
             reason.clone()
         }
