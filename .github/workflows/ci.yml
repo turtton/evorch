@@ -151,6 +151,13 @@ jobs:
         run: scripts/tests/test_run_contract_tests.sh
       - name: Harness runner and doctest coverage
         run: python3 scripts/tests/test_check_harness.py
+      # The crates of scripts/test-layout.txt keep their integration tests in
+      # the listed targets: a new file under tests/ must join a suite or be
+      # listed with its reason.
+      - name: Integration test layout
+        run: |
+          scripts/tests/test_check_test_layout.sh
+          scripts/check-test-layout.py
       # The consumer side of the product artifact: the wait for the producer job
       # (mock GitHub API, virtual clock, no network) and how the consumer jobs and
       # the tests matrix are wired to it and to scripts/ci-test-groups.json; the
