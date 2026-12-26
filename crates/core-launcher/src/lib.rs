@@ -4,15 +4,10 @@
 //! core: it starts no process and has no core binary or crash budget (#1954).
 #[cfg(unix)]
 pub mod budget;
-#[cfg(target_os = "linux")]
+/// On aarch64-darwin the probe, the targets and the connect-only diagnostics (ADR 0054 step 4);
+/// the exec itself and the self-description entry arrive with step 5.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod handoff;
-/// On aarch64-darwin only the connect-only diagnostics that the management CLI needs (ADR 0054
-/// step 3): the planned-restart probe and targets arrive with step 4.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub mod handoff {
-    #[path = "../handoff_diagnostics.rs"]
-    pub mod diagnostics;
-}
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod handoff_description;
 #[cfg(unix)]
