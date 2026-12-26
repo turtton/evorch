@@ -13,7 +13,7 @@ use std::time::Instant;
 use serde::Deserialize;
 
 use crate::error::ToolError;
-use crate::network_guard::{NetworkGuard, NetworkGuardError};
+use crate::network_guard::{DestinationChecks, NetworkGuard, NetworkGuardError};
 use crate::result::ToolResult;
 use crate::search::{
     ExaKeylessProvider, OpenAiResponsesProvider, OpenAiSearchCredential, SearchError,
@@ -213,18 +213,27 @@ impl Tool for WebSearch {
             &*self.primary,
             &*self.fallback,
             self.credential_status(),
+            DestinationChecks::Enforced,
         )
         .await
     }
 
     async fn execute_with_search_provider(
         &self,
-        _ctx: &crate::ToolExecutionContext,
+        ctx: &crate::ToolExecutionContext,
         args: serde_json::Value,
         search_provider: Option<&dyn SearchProvider>,
     ) -> Result<ToolResult, ToolError> {
         let Some(primary) = search_provider else {
-            return self.execute(args).await;
+            return self
+                .execute_search(
+                    args,
+                    &*self.primary,
+                    &*self.fallback,
+                    self.credential_status(),
+                    ctx.web_destination_checks,
+                )
+                .await;
         };
         let fallback: Arc<dyn SearchProvider> = match &self.hosted_fallback {
             Some(fallback) => Arc::clone(fallback),
@@ -234,8 +243,14 @@ impl Tool for WebSearch {
                 })?,
             ))),
         };
-        self.execute_search(args, primary, &*fallback, CREDENTIAL_STATUS_KEYED)
-            .await
+        self.execute_search(
+            args,
+            primary,
+            &*fallback,
+            CREDENTIAL_STATUS_KEYED,
+            ctx.web_destination_checks,
+        )
+        .await
     }
 }
 
@@ -246,6 +261,7 @@ impl WebSearch {
         primary: &dyn SearchProvider,
         fallback: &dyn SearchProvider,
         credential_status: &'static str,
+        destination_checks: DestinationChecks,
     ) -> Result<ToolResult, ToolError> {
         // Executor 経由では schema 検証済み。直接呼び出しの防御として serde で
         // 境界パースし、不適合は InvalidArgs にする。
@@ -256,6 +272,7 @@ impl WebSearch {
         let started = Instant::now();
         let options = SearchOptions {
             max_results: args.max_results,
+            destination_checks,
         };
 
         let flight = match primary.search(&args.query, &options).await {

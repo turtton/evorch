@@ -1137,3 +1137,238 @@ async fn a_pinned_environment_cannot_start_an_interactive_job() {
         .expect_err("a pinned environment is not applied to a PTY");
     assert!(matches!(error, ToolError::InvalidArgs { .. }), "{error:?}");
 }
+
+/// A sandbox that counts what it is asked for and never starts anything.
+struct Probe {
+    name: &'static str,
+    wraps: std::sync::atomic::AtomicUsize,
+    network_builds: std::sync::atomic::AtomicUsize,
+    network: Option<Arc<Probe>>,
+}
+impl Probe {
+    fn new(name: &'static str, network: Option<Arc<Probe>>) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            wraps: Default::default(),
+            network_builds: Default::default(),
+            network,
+        })
+    }
+    fn wraps(&self) -> usize {
+        self.wraps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl Sandbox for Probe {
+    fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, sandbox::SandboxError> {
+        self.wraps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(sandbox::SandboxError::Unavailable {
+            detail: self.name.into(),
+        })
+    }
+    fn with_network_access(&self) -> Result<Arc<dyn Sandbox>, sandbox::SandboxError> {
+        self.network_builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match &self.network {
+            Some(network) => Ok(network.clone()),
+            None => Err(sandbox::SandboxError::Unavailable {
+                detail: "no network variant".into(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Verdict {
+    Approve,
+    WithoutSandbox,
+    Deny,
+}
+
+struct ModeGate {
+    yolo: std::sync::atomic::AtomicBool,
+    verdict: std::sync::Mutex<Verdict>,
+    reviews: std::sync::Mutex<Vec<(ShellAccess, bool)>>,
+}
+impl ModeGate {
+    fn new(yolo: bool, verdict: Verdict) -> Arc<Self> {
+        Arc::new(Self {
+            yolo: yolo.into(),
+            verdict: verdict.into(),
+            reviews: Default::default(),
+        })
+    }
+}
+#[async_trait::async_trait]
+impl ShellEscalationGate for ModeGate {
+    fn runs_without_sandbox(&self, _: &ToolExecutionContext) -> bool {
+        self.yolo.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn decide_execution(
+        &self,
+        ctx: &ToolExecutionContext,
+        command: &str,
+        justification: &str,
+        execution: crate::tools::shell_escalation::ShellExecutionContext<'_>,
+    ) -> EscalationDecision {
+        self.reviews.lock().unwrap().push((
+            execution.access,
+            matches!(
+                execution.operation,
+                crate::tools::shell_escalation::ShellOperation::StdinOrClose
+            ),
+        ));
+        self.decide(ctx, command, justification).await
+    }
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        match *self.verdict.lock().unwrap() {
+            Verdict::Approve => EscalationDecision::Approve,
+            Verdict::WithoutSandbox => EscalationDecision::ApproveWithoutSandbox,
+            Verdict::Deny => EscalationDecision::Deny {
+                reason: "input review denied".into(),
+            },
+        }
+    }
+}
+
+fn cpu_placement() -> sandbox::ShellCpuPlacement {
+    Arc::new(sandbox::ShellCpuBudget::new(
+        &"0".repeat(64),
+        None,
+        Arc::new(|_: &std::path::Path| None),
+        sandbox::SpawnLedger::new(),
+    ))
+    .for_project(None)
+}
+
+/// Starts `args` under a CPU quota and returns which probe was asked to wrap it.
+async fn wrapping_probe(shell: &Shell, args: Value) -> String {
+    match shell
+        .execute_with_cpu(&context("owner"), args, Some(cpu_placement()))
+        .await
+    {
+        Err(ToolError::SandboxUnavailable { detail }) => detail,
+        other => panic!("expected the probe's refusal: {other:?}"),
+    }
+}
+
+fn placements(shell: &Shell) -> Vec<bool> {
+    shell.placements.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn yolo_starts_run_on_the_host_without_cpu_placement() {
+    // Given a run sandbox with no network variant.
+    let run = Probe::new("run", None);
+    let host = Probe::new("host", None);
+    let shell = Shell::new(run.clone());
+    shell.set_shell_escalation(ModeGate::new(true, Verdict::WithoutSandbox), host.clone());
+
+    for args in [
+        json!({"command":"true"}),
+        json!({"command":"true", "sandbox_access":"network", "justification":"test"}),
+        json!({"command":"true", "sandbox_access":"unsandboxed", "justification":"test"}),
+    ] {
+        assert!(wrapping_probe(&shell, args).await.contains("host"));
+    }
+
+    assert_eq!(host.wraps(), 3);
+    assert_eq!(run.wraps(), 0);
+    assert_eq!(
+        run.network_builds.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(placements(&shell), [false, false, false]);
+
+    // An ordinary approval of network access still builds and uses the network variant.
+    let network = Probe::new("network", None);
+    let run = Probe::new("run", Some(network.clone()));
+    let shell = Shell::new(run.clone());
+    shell.set_shell_escalation(ModeGate::new(false, Verdict::Approve), host.clone());
+    let wrapped = wrapping_probe(
+        &shell,
+        json!({"command":"true", "sandbox_access":"network", "justification":"test"}),
+    )
+    .await;
+    assert!(wrapped.contains("network"), "{wrapped}");
+    assert_eq!(network.wraps(), 1);
+    assert_eq!(placements(&shell), [true]);
+}
+
+#[tokio::test]
+async fn without_yolo_isolated_uses_the_run_sandbox_with_cpu_placement() {
+    let run = Probe::new("run", None);
+    let host = Probe::new("host", None);
+    let shell = Shell::new(run.clone());
+    let gate = ModeGate::new(false, Verdict::Deny);
+    shell.set_shell_escalation(gate.clone(), host.clone());
+
+    assert!(
+        wrapping_probe(&shell, json!({"command":"true"}))
+            .await
+            .contains("run")
+    );
+
+    assert_eq!((run.wraps(), host.wraps()), (1, 0));
+    assert_eq!(placements(&shell), [true]);
+    assert!(gate.reviews.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_access_still_needs_a_justification_in_yolo() {
+    let run = Probe::new("run", None);
+    let host = Probe::new("host", None);
+    let shell = Shell::new(run.clone());
+    shell.set_shell_escalation(ModeGate::new(true, Verdict::WithoutSandbox), host.clone());
+
+    for access in ["network", "unsandboxed"] {
+        let result = invoke(
+            &shell,
+            "owner",
+            json!({"command":"true", "sandbox_access":access, "justification":" "}),
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(result.content.contains("justification is required"));
+    }
+
+    assert_eq!((run.wraps(), host.wraps()), (0, 0));
+}
+
+#[tokio::test]
+async fn yolo_started_job_stdin_follows_the_gate_at_that_time() {
+    // Given a host job started in yolo, which asked no review.
+    let shell = Shell::new(Probe::new("run", None));
+    let gate = ModeGate::new(true, Verdict::Deny);
+    shell.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+    let start = invoke(
+        &shell,
+        "owner",
+        json!({"command":"IFS= read -r line; printf 'got:%s\\n' \"$line\"", "yield_ms":0}),
+    )
+    .await;
+    assert_eq!(job(&start)["status"], "running");
+    assert!(gate.reviews.lock().unwrap().is_empty());
+
+    // When the mode stops being yolo, the gate of that time judges stdin.
+    gate.yolo.store(false, std::sync::atomic::Ordering::SeqCst);
+    let input = json!({"action":"stdin", "job_id":id(&start), "input":"hello\n"});
+    let denied = invoke(&shell, "owner", input.clone()).await;
+    assert!(denied.is_error);
+    assert!(denied.content.contains("input review denied"));
+
+    *gate.verdict.lock().unwrap() = Verdict::Approve;
+    let accepted = invoke(&shell, "owner", input).await;
+    assert!(!accepted.is_error, "{}", accepted.content);
+    finish(&shell, "owner", &id(&start), 0).await;
+    let whole = invoke(
+        &shell,
+        "owner",
+        json!({"action":"poll", "job_id":id(&start), "cursor":0}),
+    )
+    .await;
+    assert!(whole.content.contains("got:hello"), "{}", whole.content);
+    assert_eq!(
+        *gate.reviews.lock().unwrap(),
+        [(ShellAccess::Host, true), (ShellAccess::Host, true)]
+    );
+}

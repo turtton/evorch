@@ -10,6 +10,8 @@ Agent SDK child) moved to a separate ADR that extends ADR 0048 (owner decision).
 The owner has decided the guarantee level (macOS is an explicitly weaker level than Linux), loopback,
 escaped descendants, Homebrew prefixes and the validation gate; see [Owner decisions](#owner-decisions).
 
+Amended on 2026-12-26: in `yolo`, every agent `shell` command runs on the host, without Seatbelt ([ADR 0055](0055-yolo-without-sandbox-and-destination-checks.md)).
+
 ## Context
 
 A configured core cannot run tools on macOS. `ExecutionComponents::production_owned`

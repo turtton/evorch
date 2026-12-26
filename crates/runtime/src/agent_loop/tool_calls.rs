@@ -828,6 +828,9 @@ impl LoopState {
             // run refuses a video `read` the model makes, with a reason.
             video: video_access.clone().filter(|_| self.video.declared),
             refuse_video: !self.video.declared && !self.video.benchmark,
+            // The executor sets both on every call.
+            host_access_denied: false,
+            web_destination_checks: tools::DestinationChecks::Enforced,
         };
         if self.stop_for_run_js_unconfirmed() {
             return false;
@@ -1260,6 +1263,7 @@ impl LoopState {
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
                     let run_id = ctx.run_id.clone();
+                    let thread_id = ctx.thread_id.clone();
                     let parent_call_id = ctx.parent_call_id.clone();
                     let runtime = self.runtime();
                     let owner = self.task.run_id;
@@ -1288,12 +1292,22 @@ impl LoopState {
                                     }
                                     // A later call in this batch may have waited for review
                                     // after this call was allowed. Discard that stale grant.
-                                    if let Some(web) = web
-                                        && !network_gate::web_dispatch_current(runtime.as_ref(), web.escalation)
-                                    {
-                                        return ReadyCall::Rejected(network_gate::stale_web_dispatch(
-                                            &bus, &run_id, &name, &id, &input,
-                                        ));
+                                    let mut call = call;
+                                    if let Some(web) = web {
+                                        if !network_gate::web_dispatch_current(runtime.as_ref(), web.escalation) {
+                                            return ReadyCall::Rejected(network_gate::stale_web_dispatch(
+                                                &bus, &run_id, &name, &id, &input,
+                                            ));
+                                        }
+                                        if matches!(name.as_str(), "web_fetch" | "web_search") {
+                                            call = call.with_web_destination_checks(
+                                                network_gate::web_destination_checks(
+                                                    runtime.as_ref(),
+                                                    thread_id.as_deref(),
+                                                    web.escalation,
+                                                ),
+                                            );
+                                        }
                                     }
                                     match call.execute().await {
                                     Ok(result) => ReadyCall::Executed(result),
