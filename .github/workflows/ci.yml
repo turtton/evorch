@@ -1971,6 +1971,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: never
+      # The crates of this job, one per line: a later unit adds its line here only.
+      # renderer-ipc, test-socket-dir and process-guard are still empty on Windows.
+      # browser-cef is compiled without `cef`, and its tests do not run here.
+      WINDOWS_CRATES: >-
+        windows-security
+        core-instance
+        core-launcher
+        workbench-authority
+        workbench-client
+        workbench-protocol
+        sandbox
+        renderer-ipc
+        test-socket-dir
+        browser-cef
+        process-guard
     steps:
       # The image checks out CRLF by default; the protocol goldens compare LF.
       - run: git config --global core.autocrlf false
@@ -1983,22 +1998,24 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Clippy (all targets)
-        run: >-
-          cargo clippy --locked --keep-going --all-targets
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol
-          -p sandbox -- -D warnings
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          cargo clippy --locked --keep-going --all-targets "${crates[@]/#/--package=}" -- -D warnings
       # Own target dir: the lint config must not mix with the cached results above.
       - name: No process start in the Windows product targets (D-NOPROC)
         if: ${{ !cancelled() }}
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
           CARGO_TARGET_DIR: target/windows-noproc
-        run: >-
-          cargo clippy --locked --keep-going --lib
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol
-          -p sandbox -- -D warnings
+        # Not process-guard: clippy also lints its build script, which starts rustc on the
+        # build host, and its library is empty on Windows.
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          packages=()
+          for crate in "${crates[@]}"; do
+            [[ $crate == process-guard ]] || packages+=("--package=$crate")
+          done
+          cargo clippy --locked --keep-going --lib "${packages[@]}" -- -D warnings
       - name: Both cross-process launch cases are present
         if: ${{ !cancelled() }}
         run: |
@@ -2008,11 +2025,10 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
-        run: >-
-          cargo nextest run --locked --no-tests fail
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol
-          -p sandbox --features sandbox/keychain
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \
+            --features sandbox/keychain -E 'not package(browser-cef)'
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`

@@ -1,4 +1,5 @@
 //! The real server against a peer that says things the real client never would.
+#![cfg(unix)]
 
 mod common;
 

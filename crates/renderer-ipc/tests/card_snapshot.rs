@@ -1,6 +1,7 @@
 //! The card snapshot request: a one-shot picture whose answer is the backend's to give. The
 //! backend here reports through channels the test owns, so every outcome below is ordered by a
 //! message, not by a clock.
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
