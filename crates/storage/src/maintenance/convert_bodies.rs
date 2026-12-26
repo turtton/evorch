@@ -1,3 +1,10 @@
+#![cfg_attr(
+    windows,
+    allow(
+        clippy::result_large_err,
+        reason = "`PathBuf` is wider on Windows; the public failure type stays as it is"
+    )
+)]
 //! `evorch maintenance convert-bodies`: the one-time offline conversion of a database of
 //! version 33 to 39 (a run's whole conversation in `run_contexts.messages_json`; the
 //! migrations up to 39 are applied first, after the backup) to the current

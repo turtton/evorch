@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::invalid;
+use super::writer_leases::io;
 use crate::StorageError;
 
 const FILTER: &str = "kind = 'Orchestrator' AND json_valid(payload) AND json_extract(payload, '$.payload.kind') = 'TaskProgressed' AND json_type(payload, '$.payload.payload.progress.resume_cursor') IS NOT NULL";
@@ -284,10 +285,7 @@ impl RecoveryStartupComplete {
                 .root
                 .try_clone()
                 .map_err(|e| StorageError::Io(e.to_string()))?,
-            pin: self
-                .pin
-                .try_clone()
-                .map_err(|e| StorageError::Io(e.to_string()))?,
+            pin: self.pin.try_clone().map_err(io)?,
         })
     }
 
@@ -316,7 +314,6 @@ pub(super) fn same_lease(file: &File, path: &Path) -> Result<(), StorageError> {
     }
     #[cfg(windows)]
     {
-        let io = |error: std::io::Error| StorageError::Io(error.to_string());
         let held = windows_security::object_info(file).map_err(io)?;
         let (_, target) = windows_security::open_object(path).map_err(io)?;
         if held.id != target.id {
@@ -346,10 +343,7 @@ impl SharedLeases {
         Ok(RecoveryStartupComplete {
             db: self.db_lease()?,
             root: self.root_lease()?,
-            pin: self
-                .pin
-                .try_clone()
-                .map_err(|error| StorageError::Io(error.to_string()))?,
+            pin: self.pin.try_clone().map_err(io)?,
         })
     }
 
@@ -640,9 +634,7 @@ pub fn strip_task_progress_cursor(
         ));
     }
     summary.checkpoint_truncated = true;
-    summary.database_bytes_after = fs::metadata(path)
-        .map_err(|error| StorageError::Io(error.to_string()))?
-        .len();
+    summary.database_bytes_after = fs::metadata(path).map_err(io)?.len();
     Ok(summary)
 }
 
@@ -682,7 +674,7 @@ pub(super) fn check_new_backup(db: &Path, backup: &Path) -> Result<(), StorageEr
                     backup.display()
                 )));
             }
-            Err(error) => return Err(StorageError::Io(error.to_string())),
+            Err(error) => return Err(io(error)),
         }
         crate::db::check_sidecars(backup)?;
     }
@@ -703,7 +695,6 @@ pub(super) fn reserve_backup<'a>(
     db: &Path,
     backup: &'a Path,
 ) -> Result<ReservedBackup<'a>, StorageError> {
-    let io = |error: std::io::Error| StorageError::Io(error.to_string());
     #[cfg(windows)]
     {
         check_backup_name(db, backup)?;
@@ -751,7 +742,6 @@ impl ReservedBackup<'_> {
     /// Makes the verified copy durable. Windows first confirms that the name still refers to
     /// the reserved file.
     pub(super) fn sync(self) -> Result<(), StorageError> {
-        let io = |error: std::io::Error| StorageError::Io(error.to_string());
         #[cfg(windows)]
         {
             let (_, found) = windows_security::open_object(self.path).map_err(io)?;
@@ -818,7 +808,7 @@ pub(super) fn available_space(path: &Path) -> Result<u64, StorageError> {
     }
     #[cfg(windows)]
     {
-        windows_security::available_space(path).map_err(|error| StorageError::Io(error.to_string()))
+        windows_security::available_space(path).map_err(io)
     }
     #[cfg(not(any(unix, windows)))]
     {

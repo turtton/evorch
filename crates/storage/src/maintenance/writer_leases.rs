@@ -38,7 +38,7 @@ pub struct WriterLeases {
     db: DbWriterLease,
     root: Option<Arc<(File, File, PathBuf)>>,
 }
-fn io(error: std::io::Error) -> StorageError {
+pub(crate) fn io(error: std::io::Error) -> StorageError {
     StorageError::Io(error.to_string())
 }
 fn open(path: &Path) -> Result<File, StorageError> {

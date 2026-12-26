@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::writer_leases::{DbWriterLease, WriterLeases, exclusive_writer_proof};
 use super::*;
-use crate::{Database, Storage, StorageConfig, shared_with_wait, try_exclusive};
+use crate::{Database, Storage, StorageConfig, try_exclusive};
 
 const NO_SYMLINK: &str = "these tests need the right to create symbolic links";
 

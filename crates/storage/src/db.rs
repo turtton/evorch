@@ -164,8 +164,7 @@ pub(crate) fn checked_db_path(path: &Path) -> Result<PathBuf, StorageError> {
 pub(crate) fn checked_db(
     path: &Path,
 ) -> Result<Option<windows_security::ObjectInfo>, StorageError> {
-    let info =
-        windows_security::exact_path(path).map_err(|error| StorageError::Io(error.to_string()))?;
+    let info = windows_security::exact_path(path).map_err(crate::maintenance::writer_leases::io)?;
     if let Some(info) = info {
         require_single_file(path, info)?;
     }
@@ -339,8 +338,8 @@ mod tests {
 
     #[test]
     fn system_time_before_epoch_is_rejected() {
-        // Given: epoch より一ナノ秒前の時刻
-        let time = UNIX_EPOCH - Duration::from_nanos(1);
+        // Given: epoch より 100 ナノ秒（Windows の SystemTime の最小単位）前の時刻
+        let time = UNIX_EPOCH - Duration::from_nanos(100);
 
         // When: ナノ秒整数へ変換する
         let error = system_time_to_ns(time).expect_err("pre-epoch time must fail");

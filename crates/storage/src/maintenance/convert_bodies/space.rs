@@ -37,7 +37,7 @@ pub(super) fn place(directory: &Path) -> Result<Place<'_>, StorageError> {
     };
     #[cfg(windows)]
     let volume = windows_security::volume_serial(directory)
-        .map_err(|error| StorageError::Io(error.to_string()))?;
+        .map_err(crate::maintenance::writer_leases::io)?;
     #[cfg(not(any(unix, windows)))]
     let volume = 0;
     Ok(Place { directory, volume })
