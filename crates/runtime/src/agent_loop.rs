@@ -223,7 +223,9 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 }
 
 pub(crate) struct LoopState {
-    pub(crate) intent_activity_failed: std::sync::atomic::AtomicBool,
+    pub(crate) intent_activity_failed: std::sync::OnceLock<String>,
+    /// The storage error behind a failed durable write that ended the run, for the lane report.
+    persistence_failure: Option<String>,
     /// Whether this loop recorded a restart checkpoint itself. Any other checkpoint in its
     /// intent came with the capture that restored it.
     pub(crate) recorded_restart_checkpoint: std::sync::atomic::AtomicBool,
@@ -427,7 +429,8 @@ impl LoopState {
             benchmark_replay: false,
             mcp_lease: None,
             clean_retired: false,
-            intent_activity_failed: std::sync::atomic::AtomicBool::new(false),
+            intent_activity_failed: std::sync::OnceLock::new(),
+            persistence_failure: None,
             recorded_restart_checkpoint: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
@@ -2137,7 +2140,7 @@ impl LoopState {
                 self.boundary_pending = false;
                 if let Err(error) = crate::restore::persist_checkpoint(self) {
                     self.boundary_pending = true;
-                    self.finish_error(format!("Cannot persist prepared provider input: {error}"));
+                    self.finish_persistence_error("Cannot persist prepared provider input", error);
                     return;
                 }
             }
@@ -2659,17 +2662,12 @@ impl LoopState {
             );
             self.publish_message_count();
             if has_tool_uses && let Err(error) = crate::restore::persist_tool_intent(self) {
-                self.finish_error(format!(
-                    "Cannot record tool intent before execution: {error}"
-                ));
+                self.finish_persistence_error("Cannot record tool intent before execution", error);
                 return;
             }
             self.activity(event_bus::RunActivity::Tools);
-            if self
-                .intent_activity_failed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                self.finish_error("durable intent persistence failed".into());
+            if let Some(cause) = self.intent_activity_failed.get().cloned() {
+                self.finish_persistence_error("durable intent persistence failed", cause);
                 return;
             }
             if rejection.is_none()
@@ -2690,10 +2688,21 @@ impl LoopState {
             if !self.checkpoint_uninterrupted() {
                 return;
             }
-            let snapshot = match self.save_checkpoint() {
+            let mut write_error = None;
+            let snapshot = match self.save_checkpoint(&mut write_error) {
                 Ok(snapshot) => snapshot,
+                Err(error @ crate::restore::SnapshotError::AssistantReference(_)) => {
+                    self.finish_persistence_error(
+                        "Cannot persist required checkpoint state",
+                        error,
+                    );
+                    return;
+                }
                 Err(error) => {
-                    self.finish_error(format!("Cannot persist required checkpoint state: {error}"));
+                    self.finish_unsaved(
+                        &format!("Cannot persist required checkpoint state: {error}"),
+                        write_error,
+                    );
                     return;
                 }
             };
@@ -2704,7 +2713,7 @@ impl LoopState {
                     snapshot,
                     crate::checkpoint::SnapshotReference::RunContext { .. }
                 ) {
-                    self.finish_error(crate::sdk_rejection::NOT_SAVED.to_owned());
+                    self.finish_unsaved(crate::sdk_rejection::NOT_SAVED, write_error);
                     return;
                 }
                 self.release_next = true;
@@ -2716,7 +2725,7 @@ impl LoopState {
             {
                 // The answer to a release that is not confirmed saved ends the run: the saved
                 // history still ends in the pair, and only the terminal save can commit the answer.
-                self.finish_error(crate::sdk_rejection::RELEASE_NOT_SAVED.to_owned());
+                self.finish_unsaved(crate::sdk_rejection::RELEASE_NOT_SAVED, write_error);
                 return;
             }
             if continues {
@@ -3233,10 +3242,13 @@ impl LoopState {
         u64::try_from(crate::restore::conversation_len(&self.context.messages)).ok()
     }
 
+    /// `write_error` receives the error of a failed write that is only diagnosed here, for a
+    /// caller that ends the run because nothing was saved.
     fn save_checkpoint(
         &self,
+        write_error: &mut Option<String>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
-        let snapshot = self.save_checkpoint_reference()?;
+        let snapshot = self.save_checkpoint_reference(write_error)?;
         // A store-backed run must record unknown shell effects before another
         // round can proceed, including failed or skipped writes. A standalone
         // runtime without a run store has no durable checkpoint obligation.
@@ -3261,6 +3273,7 @@ impl LoopState {
 
     fn save_checkpoint_reference(
         &self,
+        write_error: &mut Option<String>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
         match crate::restore::persist_checkpoint(self) {
             Ok(snapshot) => {
@@ -3276,6 +3289,7 @@ impl LoopState {
             Err(error) => {
                 tracing::warn!(run_id = %self.task.run_id, %error, "context checkpoint failed");
                 self.snapshot_diagnostic(&error);
+                *write_error = Some(error.to_string());
                 Ok(crate::checkpoint::SnapshotReference::none(
                     crate::checkpoint::SnapshotNoneReason::WriteFailed,
                 ))
@@ -3439,6 +3453,27 @@ impl LoopState {
 
     pub(crate) fn finish_error(&mut self, reason: String) {
         let _ = self.transition(AgentRunPhase::Error, Some(reason));
+    }
+
+    /// [`Self::finish_error`] for a failed durable write: both the end reason and the lane
+    /// report carry the storage error.
+    pub(crate) fn finish_persistence_error(
+        &mut self,
+        context: &str,
+        cause: impl std::fmt::Display,
+    ) {
+        let cause = cause.to_string();
+        self.finish_error(format!("{context}: {cause}"));
+        self.persistence_failure.get_or_insert(cause);
+    }
+
+    /// Ends a run that cannot go on without a save: with [`Self::finish_persistence_error`]
+    /// when a write failed, and with `reason` alone when none was made.
+    fn finish_unsaved(&mut self, reason: &str, write_error: Option<String>) {
+        match write_error {
+            Some(cause) => self.finish_persistence_error(reason, cause),
+            None => self.finish_error(reason.to_owned()),
+        }
     }
 
     /// Draws the batch that completed after an SDK checkpoint (A6) before the request that

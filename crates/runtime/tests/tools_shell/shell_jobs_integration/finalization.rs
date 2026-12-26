@@ -267,9 +267,31 @@ async fn failed_terminal_snapshot_keeps_unobserved_handles_and_prior_uncertainty
         "failed final persistence must not discard unknown results"
     );
     assert_eq!(runtime.restore_diagnostics(run).unwrap().unwrap(), before);
-    assert!(support::drain_events(&mut events).await.iter().any(|event| {
+    let events = support::drain_events(&mut events).await;
+    assert!(events.iter().any(|event| {
         matches!(&event.kind, event_bus::EventKind::Diagnostic(d) if d.code == "ContextSnapshotFailed")
     }));
+    let reason = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if *run_id == run.to_string() => reason.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reason.contains("unobserved shell effects require a durable terminal snapshot"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&storage::StorageError::WriterClosed.to_string()),
+        "{reason}"
+    );
     drop(call);
 }
 
@@ -414,6 +436,92 @@ async fn unrecorded_shell_round_retains_active_before_and_after_finalization() {
     assert_eq!(wait(&runtime, run).await, AgentRunPhase::Error);
     assert!(executor.has_unobserved_shell_jobs(&run.to_string()));
     assert!(!executor.has_running_shell_jobs(&run.to_string()));
+    assert!(
+        calls.try_recv().is_err(),
+        "no next model round after failed checkpoint"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_round_checkpoint_keeps_its_storage_error_when_shell_effects_end_the_run() {
+    test_support::isolated_state_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: dir.path().join("events.db"),
+        ..Default::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let mut events = bus.subscribe();
+    let (executed, mut executing) = mpsc::unbounded_channel();
+    let (started, mut draining) = mpsc::unbounded_channel();
+    let shell = Arc::new(GatedShell {
+        shell: tools::tools::Shell::new(Arc::new(sandbox::DirectSandbox::new_unchecked())),
+        after_execute: Some((executed, tokio::sync::Semaphore::new(0))),
+        drains: AtomicUsize::new(0),
+        started,
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let mut executor = ToolExecutor::new(bus.clone());
+    executor.register(shell.clone()).unwrap();
+    let executor = Arc::new(executor);
+    let (model, mut calls) = model();
+    let runtime = AgentRuntime::new(bus, executor.clone(), model)
+        .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
+    let run =
+        runtime.delegate_background(Role::Worker, "unknown effects".into(), RunConfig::default());
+    next(&mut calls).await.respond(tool_response(
+        "start",
+        "shell",
+        json!({"command":"read reply", "yield_ms":0}),
+    ));
+    executing.recv().await.unwrap();
+    // A real SQLITE_FULL for checkpoint writes only: the terminal snapshot is saved, so
+    // nothing after the round meets the error again.
+    rusqlite::Connection::open(&config.db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE full_probe(id INTEGER PRIMARY KEY AUTOINCREMENT);
+             INSERT INTO full_probe(id) VALUES(9223372036854775807);
+             CREATE TRIGGER disk_full BEFORE UPDATE ON run_contexts
+             WHEN NEW.terminal_phase = 'Checkpoint'
+             BEGIN INSERT INTO full_probe(id) VALUES(NULL); END;",
+        )
+        .unwrap();
+    shell.after_execute.as_ref().unwrap().1.add_permits(1);
+    draining.recv().await.unwrap();
+    shell.gate.add_permits(1);
+    assert_eq!(wait(&runtime, run).await, AgentRunPhase::Error);
+    let events = support::drain_events(&mut events).await;
+    let reason = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if *run_id == run.to_string() => reason.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reason.contains("unobserved shell effects require a durable checkpoint"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("SQLite error: database or disk is full"),
+        "{reason}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            matches!(&event.kind, event_bus::EventKind::Diagnostic(d)
+                if d.code == "ContextCheckpointSaved")
+        }),
+        "the terminal snapshot was saved"
+    );
     assert!(
         calls.try_recv().is_err(),
         "no next model round after failed checkpoint"
