@@ -2,16 +2,15 @@
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
 #[cfg(target_os = "linux")]
+use core_instance::handoff::{elf_identity, running_elf_identity};
 use core_instance::{
     Instance,
-    handoff::{
-        BlockedShutdownSignals, HandoffRecord, elf_identity, preflight_exec, running_elf_identity,
-    },
+    handoff::{BlockedShutdownSignals, HandoffRecord, preflight_exec},
 };
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "linux")]
-use std::{convert::Infallible, ffi::OsString};
 use std::{
+    convert::Infallible,
+    ffi::OsString,
     fs::File,
     future::Future,
     io::{self, Read},
@@ -225,8 +224,6 @@ impl HandoffTarget {
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
         let limits = limits.validate()?;
-        // The exec on aarch64-darwin, and its preflight, arrive with ADR 0054 step 5.
-        #[cfg(target_os = "linux")]
         preflight_exec()?;
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
@@ -290,7 +287,6 @@ impl HandoffTarget {
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is
     /// FailedClosed; retain Instance, never acquire again or retry automatically.
-    #[cfg(target_os = "linux")]
     pub unsafe fn exec(
         &self,
         instance: &Instance,

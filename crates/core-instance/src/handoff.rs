@@ -1,22 +1,33 @@
-//! Linux-only exec boundary. This module never opens a database or acquires a lock.
-//! Call entry inspection before initializing an executor, database, or producer.
-use crate::{ConfigIdentity, InheritedHandoffProof, Instance, reap_socket, regular, unsafe_path};
+//! The exec boundary of a planned restart, on Linux and aarch64-darwin (ADR 0054 D1). This
+//! module never opens a database or acquires a lock. Call entry inspection before initializing an
+//! executor, database, or producer. The record, the ticket's format and the entry options are
+//! shared; the inspection, adoption and exec of aarch64-darwin are in `handoff_darwin.rs`.
+use crate::{ConfigIdentity, InheritedHandoffProof, Instance, unsafe_path};
+#[cfg(target_os = "linux")]
+use crate::{reap_socket, regular};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
+use std::{convert::Infallible, ffi::OsString, fs, io, os::unix::fs::MetadataExt, path::Path};
+#[cfg(target_os = "linux")]
 use std::{
-    convert::Infallible,
-    ffi::{CString, OsString},
-    fs::{self, File},
-    io::{self, Read, Write},
+    ffi::CString,
+    fs::File,
+    io::{Read, Write},
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileExt, MetadataExt, PermissionsExt},
+            fs::{FileExt, PermissionsExt},
         },
     },
-    path::Path,
 };
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "handoff_darwin.rs"]
+mod darwin;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use darwin::{BlockedShutdownSignals, PreparedExec, preflight_exec};
 
 #[path = "handoff_boot.rs"]
 pub mod boot;
@@ -25,7 +36,9 @@ pub mod entry;
 #[path = "handoff_receipt.rs"]
 pub mod receipt;
 
+#[cfg(target_os = "linux")]
 const SEALS: i32 = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+#[cfg(target_os = "linux")]
 const TICKET_LIMIT: u64 = 8192;
 
 pub use crate::HANDOFF_FORMAT_VERSION;
@@ -84,6 +97,7 @@ impl Ticket {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Establish the shutdown-signal policy before creating the first thread.
 /// All later threads inherit this mask. Use only signalfd/sigwait, not handlers;
 /// stop the inbox reader under the final fence so it cannot consume a shutdown
@@ -91,12 +105,15 @@ impl Ticket {
 pub struct BlockedShutdownSignals {
     _private: (),
 }
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShutdownSignal {
     Interrupt,
     Terminate,
 }
+#[cfg(target_os = "linux")]
 pub struct ShutdownInbox(File);
+#[cfg(target_os = "linux")]
 impl BlockedShutdownSignals {
     pub fn at_entry() -> io::Result<Self> {
         if crate::platform::linux::thread_count()? != 1 {
@@ -149,6 +166,7 @@ impl BlockedShutdownSignals {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
 fn verify_thread_mask(status: io::Result<String>) -> io::Result<()> {
     let status = match status {
         Ok(status) => status,
@@ -184,16 +202,19 @@ fn verify_thread_mask(status: io::Result<String>) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
 impl AsRawFd for ShutdownInbox {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         self.0.as_raw_fd()
     }
 }
+#[cfg(target_os = "linux")]
 impl AsFd for ShutdownInbox {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
+#[cfg(target_os = "linux")]
 impl ShutdownInbox {
     /// Allocation-free, non-consuming final exec check. Errors prohibit exec.
     /// The stopped reader remains owned; pending signals survive a failed exec.
@@ -246,9 +267,15 @@ impl ShutdownInbox {
 /// Non-cloneable, owns exactly the two inherited descriptors. Inspection is
 /// deliberately separate so it can precede opening even the config directory.
 pub struct HandoffEntry {
-    lifetime: File,
+    lifetime: fs::File,
     ticket: Ticket,
 }
+impl HandoffEntry {
+    pub fn record(&self) -> &HandoffRecord {
+        &self.ticket.record
+    }
+}
+#[cfg(target_os = "linux")]
 impl HandoffEntry {
     /// # Safety
     /// Call at single-threaded process entry. Both descriptors must be exclusively
@@ -306,9 +333,6 @@ impl HandoffEntry {
         // ticket FD is consumed/closed here; it cannot leak into a second exec.
         Ok(Self { lifetime, ticket })
     }
-    pub fn record(&self) -> &HandoffRecord {
-        &self.ticket.record
-    }
 }
 
 impl Instance {
@@ -339,6 +363,7 @@ impl Instance {
     ) -> io::Result<(Self, InheritedHandoffProof)> {
         Self::adopt_handoff_inner(config, ipc_parent, entry, before_elf)
     }
+    #[cfg(target_os = "linux")]
     fn adopt_handoff_inner(
         config: &ConfigIdentity,
         ipc_parent: &Path,
@@ -410,6 +435,7 @@ impl Instance {
     /// M2 stage 9: all allocation, validation, proc scans, serialization and
     /// ticket I/O finish while the owner heartbeat is still running. No flags
     /// or signal dispositions are changed here.
+    #[cfg(target_os = "linux")]
     pub fn prepare_exec_handoff<'a>(
         &'a self,
         signals: &BlockedShutdownSignals,
@@ -481,6 +507,7 @@ impl Instance {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Owned heavy-preparation result, lifetime-bound to the lifetime lock. The
 /// backing strings, pointer arrays, sealed ticket and rollback FD inventory
 /// cannot disappear before the raw call. Preparing alone grants no exec right.
@@ -494,6 +521,7 @@ pub struct PreparedExec<'a> {
     ticket: File,
     flags: Vec<(i32, i32)>,
 }
+#[cfg(target_os = "linux")]
 impl PreparedExec<'_> {
     /// Minimal synchronous boundary: no proc scan, allocation, DB, hash, flush
     /// or await. Only the final integrator (D-3) may connect this to M2.
@@ -560,9 +588,11 @@ impl PreparedExec<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn running_elf_identity() -> io::Result<String> {
     elf_identity(Path::new("/proc/self/exe"))
 }
+#[cfg(target_os = "linux")]
 pub fn elf_identity(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut magic = [0; 4];
@@ -585,6 +615,7 @@ pub fn elf_identity(path: &Path) -> io::Result<String> {
     }
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
+#[cfg(target_os = "linux")]
 /// Preflight the fallback resources without changing flags. Actual CLOEXEC is
 /// applied only under the final spawn/FD fence.
 pub fn preflight_exec() -> io::Result<()> {
@@ -602,6 +633,7 @@ pub fn preflight_exec() -> io::Result<()> {
         )
     })
 }
+#[cfg(target_os = "linux")]
 fn sealed_ticket(ticket: &Ticket) -> io::Result<File> {
     let data = serde_json::to_vec(ticket)?;
     if data.len() as u64 > TICKET_LIMIT {
@@ -609,6 +641,7 @@ fn sealed_ticket(ticket: &Ticket) -> io::Result<File> {
     }
     seal_bytes(&data)
 }
+#[cfg(target_os = "linux")]
 fn seal_bytes(data: &[u8]) -> io::Result<File> {
     let fd = cvt(unsafe {
         libc::memfd_create(
@@ -622,9 +655,11 @@ fn seal_bytes(data: &[u8]) -> io::Result<File> {
     cvt(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) })?;
     Ok(f)
 }
+#[cfg(target_os = "linux")]
 fn cstring(s: &std::ffi::OsStr) -> io::Result<CString> {
     CString::new(s.as_bytes()).map_err(io::Error::other)
 }
+#[cfg(target_os = "linux")]
 fn pointers(items: &[CString]) -> Vec<*const libc::c_char> {
     items
         .iter()
@@ -632,6 +667,7 @@ fn pointers(items: &[CString]) -> Vec<*const libc::c_char> {
         .chain(std::iter::once(std::ptr::null()))
         .collect()
 }
+#[cfg(target_os = "linux")]
 fn cvt(value: i32) -> io::Result<i32> {
     if value < 0 {
         Err(io::Error::last_os_error())
@@ -639,9 +675,11 @@ fn cvt(value: i32) -> io::Result<i32> {
         Ok(value)
     }
 }
+#[cfg(target_os = "linux")]
 fn set_flags(fd: i32, flags: i32) -> io::Result<()> {
     cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) }).map(|_| ())
 }
+#[cfg(target_os = "linux")]
 fn cloexec_all(flags: &[(i32, i32)], fallback: bool) -> io::Result<()> {
     if !fallback {
         let result = unsafe {
@@ -672,6 +710,7 @@ fn cloexec_all(flags: &[(i32, i32)], fallback: bool) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn mask_now() -> io::Result<libc::sigset_t> {
     let mut set = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut set) };
@@ -680,6 +719,7 @@ fn mask_now() -> io::Result<libc::sigset_t> {
     }
     Ok(set)
 }
+#[cfg(target_os = "linux")]
 fn set_mask(mask: &libc::sigset_t) -> io::Result<()> {
     let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) };
     if rc != 0 {
@@ -688,7 +728,7 @@ fn set_mask(mask: &libc::sigset_t) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]

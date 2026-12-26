@@ -186,9 +186,7 @@ impl CaptureCheckedTarget {
     }
 }
 
-/// Call at entry before creating a runtime, DB, owner, socket or ordinary service. Linux only
-/// until ADR 0054 step 5 gives aarch64-darwin a self-description entry.
-#[cfg(target_os = "linux")]
+/// Call at entry before creating a runtime, DB, owner, socket or ordinary service.
 /// The description supplier is never evaluated for a normal boot.
 pub fn describe_at_entry(
     entry: &core_instance::handoff::entry::EntryOptions,
@@ -213,7 +211,7 @@ pub fn describe_at_entry(
     Ok(true)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
