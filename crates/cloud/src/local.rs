@@ -3,9 +3,10 @@
 //!
 //! **This is not isolation.** A command can reach everything this process can. It exists so
 //! that the provider contract can be tested, is compiled only with `test-support`, and no
-//! configuration can select it. Its state lives in the instance and is not restored.
+//! configuration can select it. Its state lives in the instance and is not restored: what an
+//! earlier instance left below the same root is never adopted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -53,7 +54,10 @@ struct Environment {
     /// The current generation. Ending it kills every exec that subscribed to it, and each
     /// holds its receiver until its process is reaped.
     running: watch::Sender<()>,
+    /// Checkpoints numbered so far, including any whose copy failed.
     checkpoints: u64,
+    /// Those whose copy completed, which alone can be forked.
+    completed: BTreeSet<CheckpointId>,
 }
 
 impl Environment {
@@ -62,6 +66,7 @@ impl Environment {
             state: EnvState::Awake,
             running: watch::channel(()).0,
             checkpoints: 0,
+            completed: BTreeSet::new(),
         }
     }
 }
@@ -147,12 +152,26 @@ impl LocalProvider {
         if self.lock().contains_key(&id) {
             return Err(CloudError::AlreadyExists { op });
         }
+        let (dir, checkpoints) = (self.environment_dir(&id), self.checkpoint_dir(&id));
+        let claimed = dir.clone();
+        blocking(op, move || claim(&claimed, &checkpoints))
+            .await
+            .map_err(|error| match error {
+                CloudError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
+                    CloudError::AlreadyExists { op }
+                }
+                other => other,
+            })?;
         let home = self.home(&id);
         blocking(op, move || {
-            if let Some(source) = source {
-                copy_tree(&source, &home)?;
+            let filled = source
+                .map_or(Ok(()), |source| copy_tree(&source, &home))
+                .and_then(|()| std::fs::create_dir_all(home.join("workspace")));
+            if filled.is_err() {
+                // Best effort: the name stays taken if this fails too.
+                let _ = remove_tree(&dir);
             }
-            std::fs::create_dir_all(home.join("workspace"))
+            filled
         })
         .await?;
         self.lock().insert(id.clone(), Environment::new());
@@ -197,6 +216,17 @@ async fn blocking(
         .map_err(io::Error::other)
         .and_then(|result| result)
         .map_err(|source| CloudError::Io { op, source })
+}
+
+/// Takes `dir` for a new environment, refusing an area that is already there.
+fn claim(dir: &Path, checkpoints: &Path) -> io::Result<()> {
+    if checkpoints.try_exists()? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(dir)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
@@ -245,19 +275,16 @@ impl CloudProvider for LocalProvider {
     ) -> Result<EnvironmentInfo, CloudError> {
         self.require(Capability::Fork)?;
         let _control = self.control.lock().await;
-        self.known(&from.environment, Op::Fork)?;
-        let number: u64 = from
-            .checkpoint
-            .as_str()
-            .strip_prefix("cp-")
-            .and_then(|number| number.parse().ok())
-            .ok_or(CloudError::NotFound { op: Op::Fork })?;
-        let source = self
-            .checkpoint_dir(&from.environment)
-            .join(format!("cp-{number}"));
-        if !source.is_dir() {
+        let completed = self
+            .lock()
+            .get(&from.environment)
+            .is_some_and(|environment| environment.completed.contains(&from.checkpoint));
+        if !completed {
             return Err(CloudError::NotFound { op: Op::Fork });
         }
+        let source = self
+            .checkpoint_dir(&from.environment)
+            .join(from.checkpoint.as_str());
         self.add(spec, Some(source), Op::Fork).await
     }
 
@@ -276,10 +303,13 @@ impl CloudProvider for LocalProvider {
             environment.checkpoints += 1;
             environment.checkpoints
         };
-        let id = format!("cp-{number}");
-        let (home, target) = (self.home(env), self.checkpoint_dir(env).join(&id));
+        let id = CheckpointId::new(format!("cp-{number}"));
+        let (home, target) = (self.home(env), self.checkpoint_dir(env).join(id.as_str()));
         blocking(Op::Checkpoint, move || copy_tree(&home, &target)).await?;
-        Ok(CheckpointId::new(id))
+        if let Some(environment) = self.lock().get_mut(env) {
+            environment.completed.insert(id.clone());
+        }
+        Ok(id)
     }
 
     async fn sleep(&self, env: &EnvironmentId) -> Result<(), CloudError> {

@@ -645,6 +645,10 @@ fn normalize_cloud(section: &toml::Value) -> Result<toml::Value, ConfigError> {
             "settings have the wrong shape; check the types of the cloud keys",
         )
     };
+    // Serde would also read the struct positionally from an array.
+    if !section.is_table() {
+        return Err(wrong_shape());
+    }
     let settings: crate::CloudConfig = section.clone().try_into().map_err(|_| wrong_shape())?;
     toml::Value::try_from(settings).map_err(|_| wrong_shape())
 }
@@ -1012,15 +1016,19 @@ pub fn project_cloud_config(project_dir: &Path) -> Result<crate::ProjectCloudCon
     else {
         return Ok(crate::ProjectCloudConfig::default());
     };
-    if let Some(table) = section.as_table() {
-        crate::strict::validate_cloud_keys(table, crate::strict::PROJECT_CLOUD_KEYS)?;
-    }
-    section.try_into().map_err(|_: toml::de::Error| {
+    let wrong_shape = || {
         crate::save::invalid_field(
             "cloud",
             "settings have the wrong shape; check the types of the cloud keys",
         )
-    })
+    };
+    // Serde would also read the struct positionally from an array, opting in without
+    // `enabled`.
+    let table = section.as_table().ok_or_else(wrong_shape)?;
+    crate::strict::validate_cloud_keys(table, crate::strict::PROJECT_CLOUD_KEYS)?;
+    section
+        .try_into()
+        .map_err(|_: toml::de::Error| wrong_shape())
 }
 
 /// プロジェクト層が選択しているロール構成プロファイル名を返す。

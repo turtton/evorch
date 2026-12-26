@@ -28,6 +28,8 @@ pub trait TokenCliHost {
     fn default_config_dir(&self) -> Option<PathBuf>;
     /// Excludes a core from `config_dir`.
     fn guard(&self, config_dir: &Path) -> Result<Self::Guard, InstanceError>;
+    /// The normalised directory `guard` protects, which may differ from the path it was given.
+    fn guarded_dir<'a>(&self, guard: &'a Self::Guard) -> &'a Path;
     fn open_store(&self, store_dir: &Path) -> Result<Arc<dyn CredentialStore>, CredentialError>;
     /// Whether `key` is stored, without creating or changing anything.
     fn secret_exists(&self, store_dir: &Path, key: &str) -> Result<bool, CredentialError>;
@@ -49,6 +51,10 @@ impl TokenCliHost for SystemHost {
 
     fn guard(&self, config_dir: &Path) -> Result<MaintenanceGuard, InstanceError> {
         MaintenanceGuard::acquire(config_dir)
+    }
+
+    fn guarded_dir<'a>(&self, guard: &'a MaintenanceGuard) -> &'a Path {
+        guard.config_dir()
     }
 
     fn open_store(&self, store_dir: &Path) -> Result<Arc<dyn CredentialStore>, CredentialError> {
@@ -110,11 +116,11 @@ pub fn run<H: TokenCliHost>(argv: &[String], host: &H) -> Result<&'static str, S
         .or_else(|| host.default_config_dir())
         .ok_or("cannot resolve the config directory; pass --config-dir")?;
     // The directory the core opens its credential store on.
-    let store_dir = config_dir.join("credentials");
-    let key = || {
-        host.identity(&config_dir)
+    let store_dir = |config_dir: &Path| config_dir.join("credentials");
+    let key = |config_dir: &Path| {
+        host.identity(config_dir)
             .map(|identity| token::key(ProviderKind::Fly, &identity))
-            .map_err(|error| directory_error(&config_dir, &error))
+            .map_err(|error| directory_error(config_dir, &error))
     };
     let store_error = |_| "the credential store failed".to_owned();
     match action {
@@ -125,7 +131,7 @@ pub fn run<H: TokenCliHost>(argv: &[String], host: &H) -> Result<&'static str, S
                 .map_err(|error| directory_error(&config_dir, &error))?;
             let set = exists
                 && host
-                    .secret_exists(&store_dir, &key()?)
+                    .secret_exists(&store_dir(&config_dir), &key(&config_dir)?)
                     .map_err(store_error)?;
             Ok(if set { "set" } else { "not-set" })
         }
@@ -135,18 +141,25 @@ pub fn run<H: TokenCliHost>(argv: &[String], host: &H) -> Result<&'static str, S
                     "refusing to read the token from a terminal, where it would be echoed\n{USAGE}"
                 ));
             }
-            let _guard = guard(host, &config_dir)?;
+            let guard = guard(host, &config_dir)?;
+            // From here only the guarded directory: the given path may be a link that moves.
+            let config_dir = host.guarded_dir(&guard);
             let token = read_token(host.stdin())?;
-            let key = key()?;
-            let store = host.open_store(&store_dir).map_err(store_error)?;
+            let key = key(config_dir)?;
+            let store = host
+                .open_store(&store_dir(config_dir))
+                .map_err(store_error)?;
             token::store(store.as_ref(), &key, &token)
                 .map_err(|_| "the credential store failed".to_owned())?;
             Ok("stored")
         }
         Action::Delete => {
-            let _guard = guard(host, &config_dir)?;
-            let key = key()?;
-            let store = host.open_store(&store_dir).map_err(store_error)?;
+            let guard = guard(host, &config_dir)?;
+            let config_dir = host.guarded_dir(&guard);
+            let key = key(config_dir)?;
+            let store = host
+                .open_store(&store_dir(config_dir))
+                .map_err(store_error)?;
             token::delete(store.as_ref(), &key)
                 .map_err(|_| "the credential store failed".to_owned())?;
             Ok("deleted")

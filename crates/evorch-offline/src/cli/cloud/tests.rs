@@ -27,6 +27,7 @@ struct Host {
     /// Writes (`set` or `delete`) that reached a store.
     writes: Arc<AtomicUsize>,
     read: Cell<bool>,
+    after_guard: Option<Hook>,
     after_exists: Option<Hook>,
     before_set: Option<Hook>,
 }
@@ -39,7 +40,15 @@ impl TokenCliHost for Host {
     }
 
     fn guard(&self, config_dir: &Path) -> Result<MaintenanceGuard, InstanceError> {
-        MaintenanceGuard::acquire(config_dir)
+        let guard = MaintenanceGuard::acquire(config_dir)?;
+        if let Some(hook) = &self.after_guard {
+            hook();
+        }
+        Ok(guard)
+    }
+
+    fn guarded_dir<'a>(&self, guard: &'a MaintenanceGuard) -> &'a Path {
+        SystemHost.guarded_dir(guard)
     }
 
     fn open_store(&self, store_dir: &Path) -> Result<Arc<dyn CredentialStore>, CredentialError> {
@@ -166,6 +175,38 @@ fn a_token_is_set_reported_and_deleted_in_the_cores_store() {
     }
     assert!(!stored(dir.path()).contains(TOKEN));
     assert_eq!(status(), "not-set");
+}
+
+/// The link is given, the guard takes the directory behind it, and then the link moves.
+#[test]
+fn a_link_moved_after_the_guard_does_not_redirect_set_or_delete() {
+    let (first, second, parent) = (config_dir(), config_dir(), config_dir());
+    let link = parent.path().join("link");
+    let point = |link: &Path, target: &Path| {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    };
+    let moving = |input: &str| {
+        let (link, target) = (link.clone(), second.path().to_owned());
+        Host {
+            input: input.to_owned(),
+            after_guard: Some(Arc::new(move || point(&link, &target))),
+            ..Host::default()
+        }
+    };
+    let status = |dir: &Path| run(&command("status", dir), &Host::default()).unwrap();
+
+    point(&link, first.path());
+    run(&command("set", &link), &moving(TOKEN)).unwrap();
+    assert_eq!(status(first.path()), "set");
+    assert_eq!(status(second.path()), "not-set");
+    assert!(!second.path().join("credentials").exists());
+
+    run(&command("set", second.path()), &setting()).unwrap();
+    point(&link, first.path());
+    run(&command("delete", &link), &moving("")).unwrap();
+    assert_eq!(status(first.path()), "not-set");
+    assert_eq!(status(second.path()), "set");
 }
 
 #[test]

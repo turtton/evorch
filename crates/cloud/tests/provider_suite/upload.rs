@@ -44,6 +44,8 @@ enum Fault {
     FloodingTransfer(Mutex<Option<DuplexStream>>),
     /// Publishes for real and replaces what it printed.
     ReplacePublishOutput(&'static [u8]),
+    /// `mv` renames and then reports a failure.
+    FailingAfterRename,
 }
 
 struct Faulty<'a> {
@@ -194,6 +196,11 @@ impl CloudProvider for Faulty<'_> {
                 assert_eq!(printed, b"published\n");
                 stream.stdout = Box::new(*replacement);
                 Ok(stream)
+            }
+            (Stage::Publish, Fault::FailingAfterRename) => {
+                let mut argv = spec.argv().to_vec();
+                argv[2] = format!("mv() {{ command mv \"$@\"; return 1; }}\n{}", argv[2]);
+                self.inner.exec(env, &ExecSpec::new(argv)?).await
             }
             _ => self.inner.exec(env, spec).await,
         }
@@ -368,6 +375,19 @@ async fn a_lost_publication_line_is_an_unknown_outcome() {
         );
         assert_eq!(shell(&harness.provider, &env, "cat file").await, content);
     }
+}
+
+#[tokio::test]
+async fn an_mv_that_fails_after_renaming_is_an_unknown_outcome() {
+    let harness = local();
+    let env = create(&harness.provider, "c3").await;
+    let provider = Faulty::new(&harness.provider, Fault::FailingAfterRename);
+    let result = upload(&provider, &env, "file", b"content").await;
+    assert!(
+        matches!(result, Err(CloudError::OutcomeUnknown { .. })),
+        "{result:?}"
+    );
+    assert_eq!(shell(&harness.provider, &env, "cat file").await, "content");
 }
 
 #[tokio::test]

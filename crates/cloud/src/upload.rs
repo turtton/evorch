@@ -14,11 +14,12 @@ use crate::{
 const STAGE: &str = r#"umask 077; d=$(dirname -- "$1"); mkdir -p -- "$d" && t=$(mktemp "$d/.evorch-upload.XXXXXXXXXX") && printf "%s\n" "$t" && cat > "$t" && sha256sum < "$t" | cut -c1-64"#;
 
 /// `$1`: temporary file, `$2`: digest, `$3`: octal mode, `$4`: destination. A `rejected` line
-/// is printed only on paths where nothing was renamed.
+/// is printed only on paths where nothing was renamed: a failed `mv` proves that only while
+/// the temporary file is still there.
 const PUBLISH: &str = r#"if [ -d "$4" ] && [ ! -L "$4" ]; then printf "rejected destination-not-file\n"; exit 3; fi
 if [ "$(sha256sum < "$1" | cut -c1-64)" != "$2" ]; then printf "rejected digest\n"; exit 3; fi
 chmod "$3" "$1" || { printf "rejected chmod\n"; exit 3; }
-if mv -fT -- "$1" "$4"; then printf "published\n"; else printf "rejected mv\n"; exit 3; fi"#;
+if mv -fT -- "$1" "$4"; then printf "published\n"; else [ -e "$1" ] && printf "rejected mv\n"; exit 3; fi"#;
 
 /// Longest accepted first line: the temporary file's path.
 const MAX_PATH_LINE: usize = 4096;

@@ -8,7 +8,7 @@ use cloud::{
 };
 use tokio::io::AsyncReadExt;
 
-use crate::{Harness, create, run, shell};
+use crate::{Harness, create, run};
 
 async fn state_of(provider: &dyn CloudProvider, env: &EnvironmentId) -> Option<EnvState> {
     let listed = provider.list().await.unwrap();
@@ -26,6 +26,24 @@ async fn long_running(provider: &dyn CloudProvider, env: &EnvironmentId) -> Exec
     stream.stdout.read_exact(&mut up).await.unwrap();
     assert_eq!(&up, b"up\n");
     stream
+}
+
+/// The output of a script. Its exit is required only of a provider that proves exits, so a
+/// caller confirms what the script did from the output or the state.
+async fn script(harness: &dyn Harness, env: &EnvironmentId, text: &str) -> String {
+    let (output, outcome) = run(harness.provider(), env, &["sh", "-c", text], b"").await;
+    if harness.expect().exits_proven {
+        assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
+    } else {
+        assert!(
+            matches!(
+                outcome,
+                ExecOutcome::Exited(0) | ExecOutcome::TransportEnded
+            ),
+            "{text}: {outcome:?}"
+        );
+    }
+    String::from_utf8(output).unwrap()
 }
 
 /// C1: a created environment is listed.
@@ -61,9 +79,11 @@ pub async fn fork_is_independent_of_later_changes(harness: &dyn Harness) {
         return;
     }
     let env = create(provider, "c4").await;
-    shell(provider, &env, "echo one > file").await;
+    let written = script(harness, &env, "echo one > file; cat file").await;
+    assert_eq!(written, "one\n");
     let checkpoint = provider.checkpoint(&env, Some("one")).await.unwrap();
-    shell(provider, &env, "echo two > file").await;
+    let written = script(harness, &env, "echo two > file; cat file").await;
+    assert_eq!(written, "two\n");
 
     let fork = provider
         .fork(
@@ -78,9 +98,10 @@ pub async fn fork_is_independent_of_later_changes(harness: &dyn Harness) {
         .await
         .unwrap()
         .id;
-    assert_eq!(shell(provider, &fork, "cat file").await, "one\n");
-    shell(provider, &fork, "echo three > file").await;
-    assert_eq!(shell(provider, &env, "cat file").await, "two\n");
+    assert_eq!(script(harness, &fork, "cat file").await, "one\n");
+    let written = script(harness, &fork, "echo three > file; cat file").await;
+    assert_eq!(written, "three\n");
+    assert_eq!(script(harness, &env, "cat file").await, "two\n");
 }
 
 /// C5: sleep and wake are reported by the list, and sleep ends what was running.
@@ -173,11 +194,16 @@ async fn assert_exec_never_exits(harness: &dyn Harness, env: &EnvironmentId) {
     }
 }
 
-/// C6: a destroyed environment is gone.
+/// C6: a destroyed environment is gone, and destroy ends what was running.
 pub async fn destroyed_environment_is_gone(harness: &dyn Harness) {
     let provider = harness.provider();
     let env = create(provider, "c6").await;
+    let mut stream = long_running(provider, &env).await;
     provider.destroy(&env).await.unwrap();
+    if harness.expect().kills_exec_on_sleep {
+        let outcome = stream.control.wait().await.unwrap();
+        assert_eq!(outcome, ExecOutcome::TransportEnded);
+    }
     assert_eq!(state_of(provider, &env).await, None);
     assert_control_operations_fail(harness, &env).await;
     assert_exec_never_exits(harness, &env).await;

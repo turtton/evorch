@@ -256,6 +256,39 @@ fn a_bad_project_section_disables_only_that_projects_cloud() {
     }
 }
 
+/// Read positionally, `[true]` would be `enabled = true`.
+#[test]
+fn a_cloud_section_that_is_not_a_table_is_refused() {
+    let project_value = "cloud = [true]";
+    let user_value = "cloud = [\"fly\", \"iad\", 500, 90, 20, \"queue\"]";
+    for value in [project_value, "cloud = []", "cloud = true"] {
+        let root = tempfile::tempdir().unwrap();
+        put(
+            &root.path().join("project/.agents/evorch/config.toml"),
+            &format!("{value}\n"),
+        );
+        for load in LOADS {
+            let config = load(&options(root.path())).unwrap();
+            assert_eq!(config.cloud, CloudConfig::default(), "{value}");
+            let error = project_cloud_settings(&config.cloud, &root.path().join("project"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("`cloud`"), "{value}: {error}");
+            assert!(error.contains("wrong shape"), "{value}: {error}");
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    put(
+        &root.path().join("user/config.toml"),
+        &format!("{user_value}\n"),
+    );
+    for load in LOADS {
+        let error = load(&options(root.path())).unwrap_err().to_string();
+        assert!(error.contains("`cloud`"), "{error}");
+        assert!(error.contains("wrong shape"), "{error}");
+    }
+}
+
 #[test]
 fn no_credential_reference_may_name_a_cloud_token_account() {
     let reference = |account: &str| {

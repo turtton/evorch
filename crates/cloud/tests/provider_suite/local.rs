@@ -2,13 +2,14 @@
 
 use cloud::local::{LocalOptions, LocalProvider};
 use cloud::{
-    Capabilities, CloudError, CloudProvider, ExecSpec, RelPath, SpendLimit, UsageEntry, UsageQuery,
+    Capabilities, CheckpointId, CheckpointRef, CloudError, CloudProvider, CreateSpec,
+    EnvironmentId, EnvironmentName, ExecSpec, RelPath, SpendLimit, UsageEntry, UsageQuery,
     UsageReport,
 };
 use std::time::SystemTime;
 
 use crate::contract;
-use crate::{Expect, Harness, create, run};
+use crate::{Expect, Harness, create, run, shell};
 
 pub struct Local {
     pub provider: LocalProvider,
@@ -149,6 +150,84 @@ async fn creating_an_existing_name_is_refused() {
         matches!(error, CloudError::AlreadyExists { .. }),
         "{error:?}"
     );
+}
+
+fn spec(name: &str) -> CreateSpec {
+    CreateSpec {
+        name: EnvironmentName::new(name).unwrap(),
+    }
+}
+
+fn first_checkpoint(env: &EnvironmentId) -> CheckpointRef {
+    CheckpointRef {
+        environment: env.clone(),
+        checkpoint: CheckpointId::new("cp-1"),
+    }
+}
+
+#[tokio::test]
+async fn a_reused_root_adopts_nothing_from_an_earlier_instance() {
+    let root = tempfile::tempdir().unwrap();
+    let earlier = LocalProvider::new(root.path(), LocalOptions::default());
+    let env = create(&earlier, "a").await;
+    shell(&earlier, &env, "echo earlier > file").await;
+    earlier.checkpoint(&env, None).await.unwrap();
+    drop(earlier);
+
+    let later = LocalProvider::new(root.path(), LocalOptions::default());
+    let refused = later.create(&spec("a")).await.unwrap_err();
+    assert!(
+        matches!(refused, CloudError::AlreadyExists { .. }),
+        "{refused:?}"
+    );
+    let refused = later
+        .fork(&first_checkpoint(&env), &spec("fork"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CloudError::NotFound { .. }),
+        "{refused:?}"
+    );
+    // Leftover checkpoints alone keep the name taken too.
+    std::fs::remove_dir_all(root.path().join("envs/a")).unwrap();
+    let refused = later.create(&spec("a")).await.unwrap_err();
+    assert!(
+        matches!(refused, CloudError::AlreadyExists { .. }),
+        "{refused:?}"
+    );
+    assert!(later.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_copy_leaves_no_checkpoint_or_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = LocalProvider::new(root.path(), LocalOptions::default());
+    let env = create(&provider, "a").await;
+    std::fs::write(provider.workspace(&env).join("file"), "content").unwrap();
+    // A directory where the copy has to write a file stops it part way.
+    let checkpoint = root.path().join("checkpoints/a/cp-1");
+    std::fs::create_dir_all(checkpoint.join("workspace/file")).unwrap();
+    let failed = provider.checkpoint(&env, None).await.unwrap_err();
+    assert!(matches!(failed, CloudError::Io { .. }), "{failed:?}");
+    let refused = provider
+        .fork(&first_checkpoint(&env), &spec("fork"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CloudError::NotFound { .. }),
+        "{refused:?}"
+    );
+
+    // A fork whose copy fails gives its name back.
+    let completed = provider.checkpoint(&env, None).await.unwrap();
+    std::fs::remove_dir_all(root.path().join("checkpoints/a").join(completed.as_str())).unwrap();
+    let from = CheckpointRef {
+        environment: env.clone(),
+        checkpoint: completed,
+    };
+    let failed = provider.fork(&from, &spec("fork")).await.unwrap_err();
+    assert!(matches!(failed, CloudError::Io { .. }), "{failed:?}");
+    create(&provider, "fork").await;
 }
 
 #[test]
