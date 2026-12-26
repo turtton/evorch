@@ -3,6 +3,8 @@
 //! wait under the conversation in a bubble that says where it is.
 //!
 //! - **Sending**: the request is under way.
+//! - **Accepted**: the core took the message in, and its row is not drawn yet. It looks as
+//!   Sending does; after [`ACCEPTED_BUBBLE_BOUND`] it says so and offers **Dismiss**.
 //! - **Unconfirmed**: no answer came, so whether the core took the message is not known. It is
 //!   never sent again by itself; **Resend** posts the very request that was sent, and only when the
 //!   core that took it answers and has no record of it (see `connection::web::link`).
@@ -11,8 +13,10 @@
 //! - **From another version**: a record this page cannot send again (it was made by a page that
 //!   spoke another protocol). Its words are shown, to copy; only **Dismiss** is left.
 //!
-//! The bubble of a message the core took in goes away; Dismiss and Restore to composer remove it
-//! too, and the record of it in storage.
+//! The words of a message are drawn in one place at a time (see [`Place`]): a bubble is hidden
+//! while its row or its queue line draws them. The bubble of a message the core took in goes away
+//! once its row is drawn, or it was withdrawn; Dismiss and Restore to composer remove it too, and
+//! the record of it in storage.
 //!
 //! The desktop keeps bubbles too, in its own mode (see [`Outbox::desktop`]): they are found by
 //! the submission of the message only, are drawn by [`show_desktop`], and are never saved.
@@ -20,10 +24,28 @@ use workbench_protocol::ids::{RequestId, ThreadId};
 
 use crate::core_client::conversation::Reattach;
 
+/// How long after the core took a message in its bubble says its row is not shown.
+pub(in crate::core_client) const ACCEPTED_BUBBLE_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Where a thread view draws the words of a message this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::core_client) enum Place {
+    /// Its committed row, words included.
+    Row,
+    /// The preview of its line in the queue.
+    Queue,
+    Bubble,
+    /// Nowhere: it was withdrawn.
+    Gone,
+}
+
 /// Where a message is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Sending,
+    /// The core took it in (see [`Entry::accepted_at`]).
+    Accepted,
     Unconfirmed,
     /// Refused for good, and why.
     NotSent(String),
@@ -54,14 +76,28 @@ pub struct Entry {
     /// What the composer still had to have attached again when the message was sent, given back
     /// by Restore to composer. Empty for the Web's entries.
     pub reattach: Reattach,
+    /// When the core was first known to have taken the message in.
+    pub accepted_at: Option<web_time::Instant>,
 }
 
-/// What the person pressed on a bubble.
+impl Entry {
+    fn accept(&mut self, now: web_time::Instant) {
+        self.state = State::Accepted;
+        self.accepted_at.get_or_insert(now);
+        self.busy = false;
+        self.note = None;
+    }
+}
+
+/// What the person pressed on a bubble, or what drawing the conversation found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
     Resend(u64),
     Restore(u64),
     Dismiss(u64),
+    /// The row of the message is drawn: the bubble is taken away, unless the pass that drew
+    /// it is discarded (see `CoreClientScreen::ui`).
+    Shown(u64),
 }
 
 #[derive(Debug, Default)]
@@ -150,14 +186,6 @@ impl Outbox {
         }
     }
 
-    /// The core accepted the message of `submission`: its bubble ends.
-    pub fn desktop_settled(&mut self, submission: &str) {
-        if self.desktop() {
-            self.entries
-                .retain(|entry| entry.submission.as_deref() != Some(submission));
-        }
-    }
-
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -189,6 +217,7 @@ impl Outbox {
             busy: false,
             note: None,
             reattach: Reattach::default(),
+            accepted_at: None,
         });
         self.next
     }
@@ -211,17 +240,33 @@ impl Outbox {
         })
     }
 
-    /// The core took the message of `thread` that was being put to it in.
-    pub fn settled(&mut self, thread: &str) {
-        self.entries.retain(|entry| {
-            !(entry.live && entry.thread.as_str() == thread && entry.state == State::Sending)
-        });
+    /// The core took the message of `submission` in. A bubble that waited for that now waits
+    /// for its row; one that said it was not sent goes away.
+    pub fn accepted(&mut self, submission: &str, now: web_time::Instant) {
+        let found = |entry: &Entry| entry.submission.as_deref() == Some(submission);
+        if let Some(at) = self.entries.iter().position(found) {
+            self.accept_at(at, now);
+        }
     }
 
-    /// The core took the request in.
-    pub fn settled_request(&mut self, request: &RequestId) {
-        self.entries
-            .retain(|entry| entry.request.as_ref() != Some(request));
+    /// The core took the request in. A record recovered from storage knows no submission, so
+    /// no row can be matched with it: its bubble ends.
+    pub fn accepted_request(&mut self, request: &RequestId, now: web_time::Instant) {
+        let found = |entry: &Entry| entry.request.as_ref() == Some(request);
+        if let Some(at) = self.entries.iter().position(found) {
+            self.accept_at(at, now);
+        }
+    }
+
+    fn accept_at(&mut self, at: usize, now: web_time::Instant) {
+        let entry = &mut self.entries[at];
+        match entry.state {
+            State::Sending | State::Unconfirmed if entry.submission.is_some() => entry.accept(now),
+            State::Accepted => {}
+            _ => {
+                self.entries.remove(at);
+            }
+        }
     }
 
     /// No answer came for the message of `thread`, which was sent as `request`.
@@ -265,7 +310,7 @@ impl Outbox {
         let at = self.entries.iter().position(|entry| {
             entry.live
                 && entry.thread.as_str() == thread
-                && entry.state != State::Foreign
+                && !matches!(entry.state, State::Foreign | State::Accepted)
                 && submission.is_none_or(|wanted| entry.submission.as_deref() == Some(wanted))
         })?;
         Some(self.entries.remove(at).text)
@@ -321,10 +366,11 @@ impl Outbox {
 }
 
 /// What a bubble says of where its message is.
-fn status(state: &State) -> (String, egui::Color32) {
+fn status(state: &State, overdue: bool) -> (String, egui::Color32) {
     let palette = crate::theme::tokens::palette();
     match state {
-        State::Sending => ("Sending…".to_owned(), palette.TEXT_MUTED),
+        State::Accepted if overdue => ("Sent — not shown yet".to_owned(), palette.TEXT_MUTED),
+        State::Sending | State::Accepted => ("Sending…".to_owned(), palette.TEXT_MUTED),
         State::Unconfirmed => (
             "Unconfirmed: no answer came, so it is not known whether the core has this message. \
              It is not sent again by itself."
@@ -341,15 +387,55 @@ fn status(state: &State) -> (String, egui::Color32) {
     }
 }
 
-/// Draws the bubbles of the messages in `entries`, under the conversation: the words, where the
+/// Whether the thread view draws a bubble for `entry`: not while its words are drawn
+/// elsewhere. A message the core took in is taken away once its row draws them, or it was
+/// withdrawn.
+fn in_bubble(
+    entry: &Entry,
+    place_of: &dyn Fn(&str) -> Place,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) -> bool {
+    use crate::core_client::shell::Effect;
+    let Some(submission) = entry.submission.as_deref() else {
+        return true;
+    };
+    if !matches!(entry.state, State::Sending | State::Accepted) {
+        return true;
+    }
+    let place = place_of(submission);
+    if entry.state == State::Accepted {
+        match place {
+            Place::Row => effects.push(Effect::Outbox(Intent::Shown(entry.id))),
+            Place::Gone => effects.push(Effect::Outbox(Intent::Dismiss(entry.id))),
+            Place::Queue | Place::Bubble => {}
+        }
+    }
+    place == Place::Bubble
+}
+
+/// Whether the deadline of the accepted message of `entry` passed; before it, the frame that
+/// reaches it is asked for.
+fn overdue(ui: &egui::Ui, entry: &Entry, frame_at: web_time::Instant) -> bool {
+    let Some(at) = entry.accepted_at else {
+        return false;
+    };
+    let left = (at + ACCEPTED_BUBBLE_BOUND).saturating_duration_since(frame_at);
+    if !left.is_zero() {
+        ui.ctx().request_repaint_after(left);
+    }
+    left.is_zero()
+}
+
+/// Draws the bubbles of the messages of `thread`, under the conversation: the words, where the
 /// message is, and what can be done about it. What is pressed goes to `effects`.
 pub(in crate::core_client) fn show(
     ui: &mut egui::Ui,
     outbox: &Outbox,
     thread: &ThreadId,
+    place_of: &dyn Fn(&str) -> Place,
+    frame_at: web_time::Instant,
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) {
-    use crate::core_client::shell::Effect;
     use crate::theme::tokens::*;
     let finger = crate::core_client::web_shell::coarse_pointer(ui.ctx());
     if outbox.unreadable() > 0 {
@@ -366,62 +452,98 @@ pub(in crate::core_client) fn show(
         );
     }
     for entry in outbox.of_thread(thread) {
-        let palette = palette();
-        ui.push_id(("web-outbox", entry.id), |ui| {
-            egui::Frame::new()
-                .fill(palette.SURFACE_RAISED)
-                .stroke(egui::Stroke::new(STATUS_STROKE, palette.BORDER))
-                .corner_radius(R_LG)
-                .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
-                    let (line, colour) = status(&entry.state);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
-                            .wrap(),
-                    );
-                    if let Some(note) = &entry.note {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(note)
-                                    .size(FONT_SMALL)
-                                    .color(palette.TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if finger {
-                            ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
-                        }
-                        let button = |ui: &mut egui::Ui, label: &str, enabled: bool| {
-                            ui.add_enabled(enabled, egui::Button::new(label)).clicked()
-                        };
-                        match entry.state {
-                            State::Sending => {}
-                            State::Unconfirmed => {
-                                if button(ui, "Resend", !entry.busy) {
-                                    effects.push(Effect::Outbox(Intent::Resend(entry.id)));
-                                }
-                            }
-                            State::NotSent(_) => {
-                                if button(ui, "Restore to composer", true) {
-                                    effects.push(Effect::Outbox(Intent::Restore(entry.id)));
-                                }
-                            }
-                            State::Foreign => {}
-                        }
-                        if button(ui, "Copy", true) {
-                            ui.ctx().copy_text(entry.text.clone());
-                        }
-                        if button(ui, "Dismiss", !entry.busy) {
-                            effects.push(Effect::Outbox(Intent::Dismiss(entry.id)));
-                        }
-                    });
-                });
-        });
+        if in_bubble(entry, place_of, effects) {
+            web_bubble(ui, entry, frame_at, finger, true, effects);
+        }
     }
+}
+
+/// The bubbles of the screen of a new conversation, which draws neither a transcript nor a
+/// queue: those of the messages on their way. A refused one gives its words back to the
+/// composer, so one that the core has not taken in offers no Dismiss.
+pub(in crate::core_client) fn show_new_conversation(
+    ui: &mut egui::Ui,
+    outbox: &Outbox,
+    thread: &ThreadId,
+    frame_at: web_time::Instant,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    let finger = crate::core_client::web_shell::coarse_pointer(ui.ctx());
+    for entry in outbox.of_thread(thread) {
+        if matches!(entry.state, State::Sending | State::Accepted) {
+            let dismiss = overdue(ui, entry, frame_at);
+            web_bubble(ui, entry, frame_at, finger, dismiss, effects);
+        }
+    }
+}
+
+/// One bubble of the page's; `dismiss` is whether it offers Dismiss.
+fn web_bubble(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    frame_at: web_time::Instant,
+    finger: bool,
+    dismiss: bool,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    use crate::core_client::shell::Effect;
+    use crate::theme::tokens::*;
+    let palette = palette();
+    let overdue = overdue(ui, entry, frame_at);
+    ui.push_id(("web-outbox", entry.id), |ui| {
+        egui::Frame::new()
+            .fill(palette.SURFACE_RAISED)
+            .stroke(egui::Stroke::new(STATUS_STROKE, palette.BORDER))
+            .corner_radius(R_LG)
+            .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
+                let (line, colour) = status(&entry.state, overdue);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
+                        .wrap(),
+                );
+                if let Some(note) = &entry.note {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(note)
+                                .size(FONT_SMALL)
+                                .color(palette.TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if finger {
+                        ui.spacing_mut().button_padding.y = (TOUCH_TARGET - FONT_BODY) / 2.0;
+                    }
+                    let button = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+                        ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+                    };
+                    match entry.state {
+                        State::Sending | State::Accepted => {}
+                        State::Unconfirmed => {
+                            if button(ui, "Resend", !entry.busy) {
+                                effects.push(Effect::Outbox(Intent::Resend(entry.id)));
+                            }
+                        }
+                        State::NotSent(_) => {
+                            if button(ui, "Restore to composer", true) {
+                                effects.push(Effect::Outbox(Intent::Restore(entry.id)));
+                            }
+                        }
+                        State::Foreign => {}
+                    }
+                    if button(ui, "Copy", true) {
+                        ui.ctx().copy_text(entry.text.clone());
+                    }
+                    if dismiss && button(ui, "Dismiss", !entry.busy) {
+                        effects.push(Effect::Outbox(Intent::Dismiss(entry.id)));
+                    }
+                });
+            });
+    });
 }
 
 /// The accessible name of a desktop bubble.
@@ -433,6 +555,8 @@ struct DesktopBubble<'a> {
     id: Option<u64>,
     text: &'a str,
     state: &'a State,
+    /// The core took the message in long ago (see [`overdue`]).
+    overdue: bool,
 }
 
 /// Draws the desktop's bubbles of `thread`, and the message `held` for it until the next pass.
@@ -445,22 +569,28 @@ pub(in crate::core_client) fn show_desktop(
     outbox: &Outbox,
     thread: &ThreadId,
     held: Option<&str>,
+    place_of: &dyn Fn(&str) -> Place,
+    frame_at: web_time::Instant,
     effects: &mut Vec<crate::core_client::shell::Effect>,
 ) {
-    let mut bubbles = outbox
-        .of_thread(thread)
-        .map(|entry| DesktopBubble {
-            id: Some(entry.id),
-            text: &entry.text,
-            state: &entry.state,
-        })
-        .chain(held.map(|text| DesktopBubble {
-            id: None,
-            text,
-            state: &State::Sending,
-        }))
-        .peekable();
-    if bubbles.peek().is_none() {
+    let mut bubbles = Vec::new();
+    for entry in outbox.of_thread(thread) {
+        if in_bubble(entry, place_of, effects) {
+            bubbles.push(DesktopBubble {
+                id: Some(entry.id),
+                text: &entry.text,
+                state: &entry.state,
+                overdue: overdue(ui, entry, frame_at),
+            });
+        }
+    }
+    bubbles.extend(held.map(|text| DesktopBubble {
+        id: None,
+        text,
+        state: &State::Sending,
+        overdue: false,
+    }));
+    if bubbles.is_empty() {
         return;
     }
     let area = egui::Rect::from_min_size(
@@ -508,7 +638,7 @@ fn desktop_bubble(
                 if *bubble.state != State::Unconfirmed && !bubble.text.is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(bubble.text)).wrap());
                 }
-                let (line, colour) = status(bubble.state);
+                let (line, colour) = status(bubble.state, bubble.overdue);
                 ui.add(
                     egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
                         .wrap(),
@@ -521,6 +651,12 @@ fn desktop_bubble(
                     }
                     if ui.button("Copy").clicked() {
                         ui.ctx().copy_text(bubble.text.to_owned());
+                    }
+                    if let Some(id) = bubble.id
+                        && bubble.overdue
+                        && ui.button("Dismiss").clicked()
+                    {
+                        effects.push(Effect::Outbox(Intent::Dismiss(id)));
                     }
                 });
             });
@@ -597,12 +733,11 @@ mod tests {
     }
 
     // Given: two waiting messages with the same words in one thread
-    // When: the second is unconfirmed, then settled, and the Web's by-thread methods run
+    // When: the second is unconfirmed, then accepted, and the Web's by-thread methods run
     // Then: only the entry of the submission changes
     #[test]
     fn desktop_methods_act_by_submission_only() {
         let mut outbox = desktop();
-        outbox.settled("t");
         outbox.refused("t", "no");
         assert_eq!(outbox.unsent("t", "no", true), None);
         outbox.unconfirmed("t", &request("r0"));
@@ -615,9 +750,11 @@ mod tests {
             states(&outbox),
             [("one", &State::Sending), ("two", &State::Unconfirmed)]
         );
-        outbox.desktop_settled("two");
-        assert_eq!(states(&outbox), [("one", &State::Sending)]);
-        assert!(outbox.has_desktop("one") && !outbox.has_desktop("two"));
+        outbox.accepted("two", web_time::Instant::now());
+        assert_eq!(
+            states(&outbox),
+            [("one", &State::Sending), ("two", &State::Accepted)]
+        );
     }
 
     #[test]
@@ -627,7 +764,6 @@ mod tests {
         assert!(!outbox.desktop() && !outbox.has_desktop("one"));
         outbox.desktop_unconfirmed("one", &request("r1"));
         outbox.desktop_refused("one", "no");
-        outbox.desktop_settled("two");
         assert_eq!(
             states(&outbox),
             [("one", &State::Sending), ("two", &State::Sending)]
@@ -651,5 +787,197 @@ mod tests {
         // Nor does a late lost reply make a refused message unconfirmed.
         outbox.desktop_unconfirmed("one", &request("r1"));
         assert_eq!(states(&outbox)[0].1, &State::NotSent("first".into()));
+    }
+
+    fn accepted_at(outbox: &Outbox) -> Vec<Option<web_time::Instant>> {
+        outbox.entries().iter().map(|e| e.accepted_at).collect()
+    }
+
+    // Given: a sending and an unconfirmed message
+    // When: the core is known to have taken them in, and this is heard again later
+    // Then: both wait for their rows since the first time, and no late failure moves them
+    #[test]
+    fn an_accepted_message_keeps_the_moment_of_its_first_accept() {
+        let mut outbox = desktop();
+        outbox.desktop_unconfirmed("two", &request("r2"));
+        let first = web_time::Instant::now();
+        let later = first + ACCEPTED_BUBBLE_BOUND;
+        outbox.accepted("one", first);
+        outbox.accepted_request(&request("r2"), first);
+        outbox.accepted("one", later);
+        outbox.accepted("two", later);
+        outbox.desktop_unconfirmed("one", &request("r1"));
+        outbox.desktop_refused("one", "late");
+        assert_eq!(
+            states(&outbox),
+            [("one", &State::Accepted), ("two", &State::Accepted)]
+        );
+        assert_eq!(accepted_at(&outbox), [Some(first), Some(first)]);
+    }
+
+    // Given: a refused message, one of another version and a record recovered from storage
+    // When: the core is found to have taken each in
+    // Then: each bubble ends, as no row can replace it
+    #[test]
+    fn an_accept_ends_a_bubble_that_waits_for_no_row() {
+        let mut outbox = desktop();
+        outbox.desktop_refused("one", "no");
+        let now = web_time::Instant::now();
+        outbox.accepted("one", now);
+        assert_eq!(states(&outbox), [("two", &State::Sending)]);
+
+        let mut outbox = Outbox::default();
+        outbox.activate();
+        outbox.recovered(thread(), "old".into(), request("r1"), State::Unconfirmed);
+        outbox.recovered(thread(), "older".into(), request("r2"), State::Foreign);
+        outbox.accepted_request(&request("r1"), now);
+        outbox.accepted_request(&request("r2"), now);
+        assert!(outbox.entries().is_empty());
+    }
+
+    // Given: a message of the page being sent again after a lost answer, and a newer one
+    // When: the core takes the first one in
+    // Then: that one alone is accepted, no longer busy, and the newer one can still come back
+    #[test]
+    fn a_web_accept_acts_on_its_own_message_and_ends_the_resend() {
+        let mut outbox = Outbox::default();
+        outbox.activate();
+        outbox.begin(thread(), "A".into(), Some("a".into()));
+        outbox.unconfirmed("t", &request("ra"));
+        outbox.resending(&request("ra"), true, Some("asked".into()));
+        outbox.begin(thread(), "B".into(), Some("b".into()));
+        outbox.accepted_request(&request("ra"), web_time::Instant::now());
+        assert_eq!(
+            states(&outbox),
+            [("a", &State::Accepted), ("b", &State::Sending)]
+        );
+        let first = &outbox.entries()[0];
+        assert!(!first.busy && first.note.is_none());
+        assert_eq!(outbox.take_waiting("t", None).as_deref(), Some("B"));
+        assert_eq!(outbox.take_waiting("t", Some("a")), None);
+    }
+
+    // Given: the bubbles that gain Dismiss at the deadline, in a wide and a phone-wide column
+    // Then: their buttons stay on one row and the bubble is as tall as before
+    #[test]
+    fn the_deadline_changes_no_height_of_a_bubble() {
+        use egui_kittest::kittest::Queryable;
+        for width in [1440.0, 360.0] {
+            for web in [false, true] {
+                let mut outbox = Outbox::default();
+                if web {
+                    outbox.activate();
+                    outbox.begin(thread(), "words".into(), Some("one".into()));
+                } else {
+                    outbox.set_desktop(true);
+                    outbox.begin_desktop(
+                        thread(),
+                        "words".into(),
+                        "one".into(),
+                        Reattach::default(),
+                    );
+                }
+                let accepted = web_time::Instant::now();
+                outbox.accepted("one", accepted);
+                let clock = std::rc::Rc::new(std::cell::Cell::new(accepted));
+                let frame_at = clock.clone();
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(width, 400.0))
+                    .build_ui(move |ui| {
+                        let (now, mut effects) = (frame_at.get(), Vec::new());
+                        if web {
+                            show_new_conversation(ui, &outbox, &thread(), now, &mut effects);
+                        } else {
+                            let bubble = |_: &str| Place::Bubble;
+                            let thread = thread();
+                            show_desktop(ui, &outbox, &thread, None, &bubble, now, &mut effects);
+                        }
+                    });
+                // The height from the words to the buttons, and where each button is.
+                let mut measure = |seconds| {
+                    clock.set(accepted + std::time::Duration::from_secs(seconds));
+                    harness.run_steps(2);
+                    let top = harness.get_by_label("words").rect().top();
+                    let copy = harness.get_by_label("Copy").rect();
+                    let dismiss = harness.query_by_label("Dismiss");
+                    (
+                        copy.bottom() - top,
+                        copy.center().y - top,
+                        dismiss.map(|node| node.rect().center().y - top),
+                    )
+                };
+                let (height, copy, dismiss) = measure(29);
+                assert_eq!(dismiss, None, "web {web}, {width}");
+                assert_eq!(
+                    measure(31),
+                    (height, copy, Some(copy)),
+                    "web {web}, {width}"
+                );
+            }
+        }
+    }
+
+    // Given: an accepted message a second before its deadline
+    // Then: the frame that reaches the deadline is asked for, or nothing would draw it
+    #[test]
+    fn the_frame_of_the_deadline_is_asked_for() {
+        let mut outbox = desktop();
+        let accepted = web_time::Instant::now();
+        outbox.accepted("one", accepted);
+        let ctx = egui::Context::default();
+        let second = std::time::Duration::from_secs(1);
+        let frame = |draw: &dyn Fn(&egui::Ui)| {
+            let mut output = ctx.run_ui(Default::default(), |ui| draw(ui));
+            // Nothing paints it.
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // A new context asks for frames of its own at first.
+        for _ in 0..3 {
+            frame(&|_| ());
+        }
+        let settled = frame(&|_| ());
+        assert!(settled > ACCEPTED_BUBBLE_BOUND, "{settled:?}");
+        let delay = frame(&|ui| {
+            assert!(!overdue(
+                ui,
+                &outbox.entries()[0],
+                accepted + ACCEPTED_BUBBLE_BOUND - second
+            ));
+        });
+        assert!(delay > second / 2 && delay <= second, "{delay:?}");
+    }
+
+    // Given: a waiting message and an accepted one
+    // When: the view finds their row drawn, or their withdrawal
+    // Then: the waiting one is only hidden; the accepted one leaves, and only the row's removal
+    //       depends on the pass being shown
+    #[test]
+    fn only_a_drawn_row_waits_for_a_shown_pass() {
+        use crate::core_client::shell::Effect;
+        use crate::core_client::waits_for_shown_pass;
+        let mut outbox = desktop();
+        outbox.accepted("two", web_time::Instant::now());
+        let [waiting, accepted] = outbox.entries() else {
+            panic!("two entries");
+        };
+        for (place, shown) in [(Place::Row, true), (Place::Gone, false)] {
+            let mut effects = Vec::new();
+            assert!(!in_bubble(waiting, &|_| place, &mut effects));
+            assert!(effects.is_empty());
+            assert!(!in_bubble(accepted, &|_| place, &mut effects));
+            let [effect] = effects.as_slice() else {
+                panic!("one effect for {place:?}");
+            };
+            match effect {
+                Effect::Outbox(Intent::Shown(id)) if shown => assert_eq!(*id, accepted.id),
+                Effect::Outbox(Intent::Dismiss(id)) if !shown => assert_eq!(*id, accepted.id),
+                _ => panic!("wrong effect for {place:?}"),
+            }
+            assert_eq!(waits_for_shown_pass(effect), shown);
+        }
+        for intent in [Intent::Dismiss(1), Intent::Restore(1), Intent::Resend(1)] {
+            assert!(!waits_for_shown_pass(&Effect::Outbox(intent)), "{intent:?}");
+        }
     }
 }
