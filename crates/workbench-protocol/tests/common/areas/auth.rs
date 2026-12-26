@@ -142,6 +142,21 @@ pub fn samples() -> AreaSamples {
                     project: ProjectId::new("project-1").unwrap(),
                 },
             )),
+            Command::Auth(AuthCommand::StoreCloudToken(StoreCloudToken {
+                operation_id: op("op-cloud-store"),
+                provider: CloudProvider::Fly,
+                value: SecretValue::new("placeholder-cloud-token"),
+            })),
+            Command::Auth(AuthCommand::RemoveCloudToken(RemoveCloudToken {
+                operation_id: op("op-cloud-remove"),
+                provider: CloudProvider::Fly,
+            })),
+            Command::Auth(AuthCommand::RefreshCloudCredential(
+                RefreshCloudCredential {
+                    operation_id: op("op-cloud-refresh"),
+                    provider: CloudProvider::Fly,
+                },
+            )),
         ],
         queries: vec![
             Query::Auth(AuthQuery::GetCredentialStatus {}),
@@ -154,6 +169,9 @@ pub fn samples() -> AreaSamples {
             Query::Auth(AuthQuery::ListAuthOperations {}),
             Query::Auth(AuthQuery::GetProjectDiscordCredential {
                 project: ProjectId::new("project-1").unwrap(),
+            }),
+            Query::Auth(AuthQuery::GetCloudCredential {
+                provider: CloudProvider::Fly,
             }),
         ],
         ui_events: vec![
@@ -174,6 +192,9 @@ pub fn samples() -> AreaSamples {
             UiEvent::Auth(AuthEvent::ProjectDiscordCredentialChanged {
                 project: ProjectId::new("project-1").unwrap(),
             }),
+            UiEvent::Auth(AuthEvent::CloudCredentialChanged {
+                provider: CloudProvider::Fly,
+            }),
         ],
         query_replies: vec![
             QueryReply::Auth(AuthReply::Status(status())),
@@ -189,6 +210,10 @@ pub fn samples() -> AreaSamples {
                     state: DiscordTokenState::Locked,
                 },
             )),
+            QueryReply::Auth(AuthReply::CloudCredential(CloudCredential {
+                provider: CloudProvider::Fly,
+                state: CloudTokenState::Set,
+            })),
             QueryReply::Auth(AuthReply::Operations {
                 operations: vec![
                     operation(OperationState::Ready, AuthOperationKind::SaveApiKey),

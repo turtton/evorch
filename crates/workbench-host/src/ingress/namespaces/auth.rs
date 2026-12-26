@@ -27,8 +27,18 @@ impl CommandHost {
             AuthCommand::RefreshProjectDiscordCredential(refresh) => Some(refresh.project.clone()),
             _ => None,
         };
+        let cloud = matches!(
+            command,
+            AuthCommand::StoreCloudToken(_)
+                | AuthCommand::RemoveCloudToken(_)
+                | AuthCommand::RefreshCloudCredential(_)
+        );
         let gate = self.service().restart_gate();
-        let submitted = if let Some(project) = discord_project {
+        let submitted = if cloud {
+            self.areas
+                .auth
+                .submit_cloud(command, verified, Some(restart))?
+        } else if let Some(project) = discord_project {
             // The root comes from the registered project, never from the client. Writing a bot
             // token to the keyring needs a live verified local human, judged here and again by
             // the area and right before the keyring is touched.
@@ -61,6 +71,7 @@ impl CommandHost {
         &self,
         _query: &Query,
         query: &AuthQuery,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
     ) -> Result<QueryReply, WorkbenchError> {
         let auth = &self.areas.auth;
         Ok(QueryReply::Auth(match query {
@@ -77,6 +88,10 @@ impl CommandHost {
                 AuthReply::ProjectDiscordCredential(
                     auth.project_discord_credential(project, &root)?,
                 )
+            }
+            // The only auth query that asks who reads it.
+            AuthQuery::GetCloudCredential { provider } => {
+                AuthReply::CloudCredential(auth.cloud_credential(*provider, verified)?)
             }
         }))
     }
@@ -96,7 +111,10 @@ impl CommandHost {
             | AuthCommand::StartLogin(_)
             | AuthCommand::StoreProjectDiscordToken(_)
             | AuthCommand::RemoveProjectDiscordToken(_)
-            | AuthCommand::RefreshProjectDiscordCredential(_) => CommandAccess::NewWork,
+            | AuthCommand::RefreshProjectDiscordCredential(_)
+            | AuthCommand::StoreCloudToken(_)
+            | AuthCommand::RemoveCloudToken(_)
+            | AuthCommand::RefreshCloudCredential(_) => CommandAccess::NewWork,
         }
     }
 }

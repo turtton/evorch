@@ -117,7 +117,11 @@ impl CommandHost {
             Query::Lifecycle(q) => self.lifecycle_query(query, q),
             Query::Projection(q) => self.projection_query(session, query, q),
             Query::Settings(q) => self.settings_query(query, q),
-            Query::Auth(q) => self.auth_query(query, q),
+            Query::Auth(q) => self.auth_query(
+                query,
+                q,
+                context.and_then(crate::issue_submission::verified_local),
+            ),
             Query::Mcp(q) => self.mcp_query(query, q),
             Query::Diagnostics(q) => self.diagnostics_query(q, context),
             Query::Memory(q) => self.memory_query(query, q),

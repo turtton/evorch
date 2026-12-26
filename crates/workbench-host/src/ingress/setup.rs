@@ -347,7 +347,10 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "cancel_login"
             | "store_project_discord_token"
             | "remove_project_discord_token"
-            | "refresh_project_discord_credential",
+            | "refresh_project_discord_credential"
+            | "store_cloud_token"
+            | "remove_cloud_token"
+            | "refresh_cloud_credential",
         ) => Some(false),
         (
             "browser",

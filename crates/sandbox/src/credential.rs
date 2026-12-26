@@ -43,6 +43,41 @@ pub trait CredentialStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError>;
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError>;
     fn delete(&self, key: &str) -> Result<(), CredentialError>;
+
+    /// [`Self::get`] for a caller whose right to it can end while the call waits: once `gate`
+    /// says `false` the store is not touched and the call ends as
+    /// [`CredentialError::KeychainCancelled`].
+    ///
+    /// This default asks `gate` once, before the call. A store that waits inside a call (a
+    /// queue, a lock, a reconnect) must override it and ask `gate` again after each wait, right
+    /// before the effect.
+    fn get_gated(&self, key: &str, gate: &KeyringGate) -> Result<Option<Secret>, CredentialError> {
+        if !gate() {
+            return Err(CredentialError::KeychainCancelled);
+        }
+        self.get(key)
+    }
+
+    /// [`Self::set`] under `gate`; see [`Self::get_gated`].
+    fn set_gated(
+        &self,
+        key: &str,
+        value: &Secret,
+        gate: &KeyringGate,
+    ) -> Result<(), CredentialError> {
+        if !gate() {
+            return Err(CredentialError::KeychainCancelled);
+        }
+        self.set(key, value)
+    }
+
+    /// [`Self::delete`] under `gate`; see [`Self::get_gated`].
+    fn delete_gated(&self, key: &str, gate: &KeyringGate) -> Result<(), CredentialError> {
+        if !gate() {
+            return Err(CredentialError::KeychainCancelled);
+        }
+        self.delete(key)
+    }
 }
 
 /// 権限を制限した JSON ファイルによる資格情報ストア。
@@ -105,27 +140,77 @@ impl FileCredentialStore {
             .map_err(|error| io_error(error.error))?;
         Ok(())
     }
-}
 
-impl CredentialStore for FileCredentialStore {
-    fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+    fn read(
+        &self,
+        key: &str,
+        gate: Option<&KeyringGate>,
+    ) -> Result<Option<Secret>, CredentialError> {
         let values = self.values.read().map_err(lock_error)?;
-        Ok(values.get(key).cloned().map(Secret::from))
+        ask(gate)?;
+        Ok(values.get(key).cloned().map(Secret))
     }
 
-    fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
+    /// Changes a copy, writes it, and only then lets memory see it: a failed write leaves both
+    /// as they were. `gate` is asked with the write lock held.
+    fn change(
+        &self,
+        gate: Option<&KeyringGate>,
+        change: impl FnOnce(&mut HashMap<String, String>),
+    ) -> Result<(), CredentialError> {
         let mut values = self.values.write().map_err(lock_error)?;
+        ask(gate)?;
         let mut next = values.clone();
-        next.insert(key.to_owned(), value.expose().to_owned());
+        change(&mut next);
         self.persist(&next)?;
         *values = next;
         Ok(())
     }
+}
+
+fn ask(gate: Option<&KeyringGate>) -> Result<(), CredentialError> {
+    match gate {
+        Some(gate) if !gate() => Err(CredentialError::KeychainCancelled),
+        _ => Ok(()),
+    }
+}
+
+impl CredentialStore for FileCredentialStore {
+    fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+        self.read(key, None)
+    }
+
+    fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
+        self.change(None, |values| {
+            values.insert(key.to_owned(), value.expose().to_owned());
+        })
+    }
 
     fn delete(&self, key: &str) -> Result<(), CredentialError> {
-        let mut values = self.values.write().map_err(lock_error)?;
-        values.remove(key);
-        self.persist(&values)
+        self.change(None, |values| {
+            values.remove(key);
+        })
+    }
+
+    fn get_gated(&self, key: &str, gate: &KeyringGate) -> Result<Option<Secret>, CredentialError> {
+        self.read(key, Some(gate))
+    }
+
+    fn set_gated(
+        &self,
+        key: &str,
+        value: &Secret,
+        gate: &KeyringGate,
+    ) -> Result<(), CredentialError> {
+        self.change(Some(gate), |values| {
+            values.insert(key.to_owned(), value.expose().to_owned());
+        })
+    }
+
+    fn delete_gated(&self, key: &str, gate: &KeyringGate) -> Result<(), CredentialError> {
+        self.change(Some(gate), |values| {
+            values.remove(key);
+        })
     }
 }
 
@@ -356,6 +441,91 @@ mod tests {
             assert_eq!(reader.get("new").expect("get"), None);
             assert_eq!(reader.get("existing").expect("get"), Some(previous.clone()));
         }
+    }
+
+    // Given: a file store holding a key / When: the three gated calls run under an open and then
+    // a closed gate / Then: the gate is asked with the store's lock held, a closed gate changes
+    // neither memory nor disk, and an ungated write of another thread is kept.
+    #[test]
+    fn gated_file_calls_ask_the_gate_under_the_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempdir().expect("temporary directory");
+        let store = Arc::new(FileCredentialStore::open(dir.path()).expect("store"));
+        let live = Arc::new(AtomicBool::new(true));
+        let asked_locked = Arc::new(AtomicUsize::new(0));
+        let gate: KeyringGate = {
+            let (store, live, asked_locked) = (store.clone(), live.clone(), asked_locked.clone());
+            Arc::new(move || {
+                // Held by the asking call, so no writer can get in between the answer and the
+                // effect.
+                assert!(store.values.try_write().is_err());
+                asked_locked.fetch_add(1, Ordering::SeqCst);
+                live.load(Ordering::SeqCst)
+            })
+        };
+        let value = Secret::from("kept-value".to_owned());
+
+        store.set_gated("token", &value, &gate).expect("set");
+        assert_eq!(
+            store.get_gated("token", &gate).expect("get"),
+            Some(value.clone())
+        );
+        store.delete_gated("token", &gate).expect("delete");
+        assert_eq!(store.get("token").expect("get"), None);
+        store.set_gated("token", &value, &gate).expect("set again");
+        assert_eq!(asked_locked.load(Ordering::SeqCst), 4);
+
+        live.store(false, Ordering::SeqCst);
+        let before = fs::read(dir.path().join("credentials.json")).expect("file");
+        let refused = [
+            store.set_gated("token", &Secret::from("late-value".to_owned()), &gate),
+            store.set_gated("new", &value, &gate),
+            store.delete_gated("token", &gate),
+            store.get_gated("token", &gate).map(|_| ()),
+        ];
+        for outcome in refused {
+            assert!(matches!(outcome, Err(CredentialError::KeychainCancelled)));
+        }
+        assert_eq!(asked_locked.load(Ordering::SeqCst), 8);
+        assert_eq!(store.get("token").expect("get"), Some(value.clone()));
+        assert_eq!(store.get("new").expect("get"), None);
+        assert_eq!(
+            fs::read(dir.path().join("credentials.json")).expect("file"),
+            before
+        );
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| store.set("other", &value))
+                .join()
+                .expect("thread")
+                .expect("an ungated write");
+        });
+        let reopened = FileCredentialStore::open(dir.path()).expect("reopen");
+        assert_eq!(reopened.get("other").expect("get"), Some(value.clone()));
+        assert_eq!(reopened.get("token").expect("get"), Some(value));
+    }
+
+    // Given: a persisted key and a directory that cannot be written / When: it is deleted, with
+    // and without a gate / Then: the delete fails and neither memory nor disk forgets the key.
+    #[test]
+    fn failed_delete_preserves_memory_and_disk() {
+        let parent = tempdir().expect("temporary directory");
+        let dir = parent.path().join("store");
+        let backup = parent.path().join("backup");
+        let store = FileCredentialStore::open(&dir).expect("store");
+        let value = Secret::from("previous".to_owned());
+        store.set("existing", &value).expect("seed");
+        fs::rename(&dir, &backup).expect("move store directory");
+        let gate: KeyringGate = Arc::new(|| true);
+        assert!(store.delete("existing").is_err());
+        assert!(store.delete_gated("existing", &gate).is_err());
+        fs::rename(&backup, &dir).expect("restore persisted directory");
+
+        assert_eq!(store.get("existing").expect("get"), Some(value.clone()));
+        store.set("another", &value).expect("another write");
+        let reopened = FileCredentialStore::open(&dir).expect("reopen");
+        assert_eq!(reopened.get("existing").expect("get"), Some(value));
     }
 
     // Given: 空のファイルストア / When: 設定・取得・削除 / Then: 値のライフサイクルが保存される

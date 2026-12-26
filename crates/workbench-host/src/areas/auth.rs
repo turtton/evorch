@@ -13,6 +13,7 @@
 //! restart or shutdown ends it as `Cancelled(Restart | Shutdown)` without
 //! waiting, and if the gate refuses at the exchange nothing is written.
 mod claude_sdk;
+mod cloud;
 mod discord;
 mod draft_sign_ins;
 mod login;
@@ -44,7 +45,7 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::auth::{
-        AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthStatus,
+        AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthStatus, CloudTokenState,
         CredentialFingerprint, CredentialSlot, CredentialState, LoginInputOutcome,
         LoginInputRejection, LoginMethod, LoginPhase, LoginView, MAX_OPERATIONS, MAX_SLOTS,
         SdkSlotSource, SdkSlotView,
@@ -153,6 +154,8 @@ struct Inner {
     claude_sdk: Arc<ClaudeSdk>,
     fingerprint_key: Arc<FingerprintKey>,
     state: Mutex<State>,
+    /// Orders the cloud token operations (see `cloud.rs`). Held on a blocking thread only.
+    cloud_lock: Mutex<()>,
 }
 
 struct State {
@@ -163,6 +166,8 @@ struct State {
     /// Logins accepted whose session is not built yet (the profile is being
     /// read and the flow prepared on the operation task).
     starting: HashMap<OperationId, Start>,
+    /// What the last cloud token operation learned.
+    cloud: CloudTokenState,
 }
 
 struct Start {
@@ -552,7 +557,9 @@ impl AuthArea {
                     profiles,
                     sessions: HashMap::new(),
                     starting: HashMap::new(),
+                    cloud: CloudTokenState::Unchecked,
                 }),
+                cloud_lock: Mutex::new(()),
             })),
         }
     }
@@ -661,6 +668,15 @@ impl AuthArea {
                 "a Discord token operation needs its project",
                 RetryAdvice::Never,
             )),
+            // As for Discord: they need the verified local human, so they come in through
+            // `submit_cloud`.
+            AuthCommand::StoreCloudToken(_)
+            | AuthCommand::RemoveCloudToken(_)
+            | AuthCommand::RefreshCloudCredential(_) => Err(error(
+                ErrorCode::InvalidRequest,
+                "a cloud token operation needs a verified local human",
+                RetryAdvice::Never,
+            )),
             AuthCommand::DeleteCredential(delete) => {
                 let mut shared = delete.shared_with;
                 shared.sort();
@@ -761,6 +777,8 @@ enum Work {
     },
     /// A Discord token operation of a registered project (see `discord.rs`).
     Discord(discord::DiscordWork),
+    /// A cloud provider token operation (see `cloud.rs`).
+    Cloud(cloud::CloudWork),
 }
 
 enum Settle {
@@ -914,9 +932,10 @@ impl Inner {
     }
 
     /// Runs `work`. A success may carry a fixed note the operation shows with its result.
-    async fn execute(&self, work: Work) -> Result<Option<&'static str>, Failure> {
+    async fn execute(self: &Arc<Self>, work: Work) -> Result<Option<&'static str>, Failure> {
         match work {
             Work::Discord(work) => return self.execute_discord(work).await.map(|()| None),
+            Work::Cloud(work) => return self.execute_cloud(work).await.map(|()| None),
             Work::Refresh => {}
             Work::Save { profile, value } => {
                 let (account, kind) = self.key_account(&profile).await?;
