@@ -1624,6 +1624,17 @@ jobs:
           --test planned_shutdown_watchdog_composition
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions,
+      # the Mach-O identity of CurrentElf and of a target, and this build refused as a
+      # planned-restart target before capture.
+      - name: Probe and targets on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION
+          --lib --test probe_darwin --test darwin_restart_target
+          -E '(package(=core-launcher) & ((kind(lib) & test(/^handoff::tests::/))
+          | binary(=probe_darwin)))
+          | (package(=evorch-core) & binary(=darwin_restart_target))'
+          --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
   # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical

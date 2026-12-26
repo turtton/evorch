@@ -1,6 +1,7 @@
 //! Target probing and revalidation. No runtime/storage dependency, target
 //! configuration, production request entry, or capability advertisement.
 use crate::CoreBinary;
+#[cfg(target_os = "linux")]
 use core_instance::{
     Instance,
     handoff::{
@@ -8,9 +9,9 @@ use core_instance::{
     },
 };
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::{convert::Infallible, ffi::OsString};
 use std::{
-    convert::Infallible,
-    ffi::OsString,
     fs::File,
     future::Future,
     io::{self, Read},
@@ -44,7 +45,7 @@ impl HandoffDescription {
             ));
         }
         let elf = CoreBinary::explicit(&self.elf_path)?;
-        if elf_identity(&elf.0)? != self.build_identity {
+        if target_identity(&elf.0)? != self.build_identity {
             return Err(changed());
         }
         Ok(())
@@ -114,6 +115,27 @@ fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "handoff target changed")
 }
 
+/// The identity of a restart or Update target's final image: an ELF on Linux, a thin arm64
+/// Mach-O on aarch64-darwin (ADR 0054 owner decision 6).
+#[cfg(target_os = "linux")]
+fn target_identity(path: &Path) -> io::Result<String> {
+    elf_identity(path)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn target_identity(path: &Path) -> io::Result<String> {
+    core_instance::platform::darwin::image::target_identity(path)
+}
+/// The identity of an image that can run here: an ELF on Linux, any Mach-O that runs on
+/// aarch64-darwin (thin or universal); only a target must be thin.
+#[cfg(target_os = "linux")]
+fn image_identity(path: &Path) -> io::Result<String> {
+    elf_identity(path)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn image_identity(path: &Path) -> io::Result<String> {
+    core_instance::platform::darwin::image::image_identity(&File::open(path)?)
+}
+
 /// ELF recorded at startup, not the wrapper used to start this process. A
 /// replaced/deleted path never silently resolves to a different current build.
 pub struct CurrentElf {
@@ -121,6 +143,7 @@ pub struct CurrentElf {
     fingerprint: Fingerprint,
 }
 impl CurrentElf {
+    #[cfg(target_os = "linux")]
     pub fn record() -> io::Result<Self> {
         let current = Self::record_path(&std::env::current_exe()?)?;
         let live = std::fs::metadata("/proc/self/exe")?;
@@ -132,9 +155,21 @@ impl CurrentElf {
         }
         Ok(current)
     }
+    /// The aarch64-darwin variant: the path of the image pinned at entry, which must still
+    /// name that image (the same device, inode and identity) when it is recorded.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn record() -> io::Result<Self> {
+        let running = core_instance::platform::darwin::image::running()?;
+        let current = Self::record_path(running.path())?;
+        running.revalidate(&current.path)?;
+        if format!("sha256:{}", current.fingerprint.digest) != running.identity() {
+            return Err(changed());
+        }
+        Ok(current)
+    }
     fn record_path(path: &Path) -> io::Result<Self> {
         let binary = CoreBinary::explicit(path)?;
-        elf_identity(&binary.0)?;
+        image_identity(&binary.0)?;
         Ok(Self {
             fingerprint: Fingerprint::read(&binary)?,
             path: binary.0,
@@ -190,6 +225,8 @@ impl HandoffTarget {
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
         let limits = limits.validate()?;
+        // The exec on aarch64-darwin, and its preflight, arrive with ADR 0054 step 5.
+        #[cfg(target_os = "linux")]
         preflight_exec()?;
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
@@ -253,6 +290,7 @@ impl HandoffTarget {
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is
     /// FailedClosed; retain Instance, never acquire again or retry automatically.
+    #[cfg(target_os = "linux")]
     pub unsafe fn exec(
         &self,
         instance: &Instance,
