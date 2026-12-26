@@ -914,3 +914,168 @@ Merged for S1: turtton/infra#224 (ACL, `tag:evorch`), #225 (the app), #226 (sysc
 - Cause (read in the code, not yet confirmed by a change): `ledger.reap_all_children()` of the clean stop has no time limit and waits for the *owner* to reap the leader; the owner of an idle SDK session (`Slot::Idle` in the hub, kept for a resume) is only reaped by `Session::retire_with`, which nothing calls at a clean stop. A fix is a product change (retire idle sessions at a clean stop, keep their copies, bound the reap), outlined in #1763. Until then a pod deletion or `core stop` with live SDK sessions leaves them for recovery by hand.
 
 **Known limits / out of scope.** From a `network` or `unsandboxed` shell of the pod the loopback Web API is reachable, as on a local machine (no extra authentication). The dev shell is not published (#1737). Test threads, `config.toml.pre-model` and `config.toml.pre-bundle-update` remain in the pod's home volume.
+
+## 13. Sprites 2 PoC 実測結果と推奨
+
+実施 2026-12-26 02:21〜03:53（UTC）。対象は Fly.io Sprites 2.0（2026-12-15 GA）、commit は §11 と同じ `e4a7163d50bd19b69d956b087ebafc3a9e36e155`。前回の結果は §11。§11.4 の「保留」は Sprites 1 についての判定で、Sprites 2 の判定は本節を優先する。
+
+### 13.1 結論
+
+**推奨: 「条件付き採用」（lane の build/test 実行環境として。agent loop はローカルのまま）。**
+
+- **32 GB / 16 vCPU では前回の問題が解消した。** cold build B は 244〜250 s（前回 3,132〜4,354 s、ローカル 346 s）。差分ビルドは葉 52〜55 s・中核 88〜93 s（前回 2,791・4,298 s、ローカル 61・135 s）。
+- **16 GB は今も不安定。** balloon が空きメモリを回収し、page cache の需要では戻らない。cold build B は 332〜674 s とばらつき、checkpoint から fork した直後の葉の差分は 691〜1,465 s かかった。
+- support テストは 16 GB の 2 台で **4,397 件すべて pass**（前回の失敗は再現せず。前回の原因は未特定のまま）。
+- 今回の実費は usage 記録の換算で約 $1.6（`fly billing` への反映は未確認）。
+
+**採用の条件**
+
+1. **RAM は 16 GB を超える指定にする**（20 GB と 32 GB で balloon が 0 なのを確認。16 GB 超は要求量の全量が稼働秒に課金される）。
+2. **常時稼働させない。** 32 GB を起こしたままにすると RAM だけで $0.70/h（900〜1,030 h/月で $630〜721）。auto-idle で寝かせ、長いジョブだけ lease を張る。
+3. lane の作業場所は **durable disk** にする（32 GB では ephemeral と同じ速さで、cold stop 後も残り、checkpoint/fork できる）。ephemeral は使い捨ての検証用。
+4. 長いジョブは detached で起動し、keep-awake lease の更新か `--no-auto-idle` を使う。cold stop（spend limit 到達を含む）でプロセスは消えるので、再実行できる形にする。
+5. Sprite ごとの spend limit と org の billing alert を併用する（spend limit は約 5 分間隔の判定で、cold storage は対象外）。
+
+### 13.2 条件と方法（§11 との違いを含む）
+
+| 項目 | 内容 |
+|---|---|
+| 環境 | image `s2-default`（Ubuntu 26.04.1、kernel 6.1.189-s2、Xeon 2.90 GHz）。region は公式 docs 上 `iad` のみ。org は Developer Plan |
+| CLI | `nix run nixpkgs#flyctl` は **v0.5.28** で、nixos-unstable と master も同じだった。公式 tag `v0.5.42`（commit `0981b87b`）を nixpkgs の derivation の override と Go 1.27.5 で build して使用（グローバルには入れていない） |
+| toolchain | rustc/cargo 1.99.0（upstream）、clang + mold 2.40.4、bubblewrap 0.11.1 |
+| 環境変数 | `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`、`RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=mold"`、`CARGO_BUILD_JOBS=<vCPU 数>`。`CARGO_INCREMENTAL` は未設定（incremental 有効。CI の実効値と同じかは未確認） |
+| build A | `cargo build --locked -p evorch --bin evorch -p evorch-js-worker --bin evorch-js-worker`（target を空にしてから。`cargo fetch` は事前に実施し、時間に含めない） |
+| build B | `scripts/ci-test-groups.json` の support の `-p`/`-F` で `cargo nextest list --list-type binaries-only`（target を空にしてから） |
+| 差分 | `crates/issue-report/src/lib.rs`（葉）/ `crates/event-bus/src/lib.rs`（中核）を `touch` して build B |
+| テスト | CI と同じ product artifact（release）を作り、`scripts/run-test-group.sh` で cache → io → remaining。**CI の「Core exec handoff and recovery proof fixtures」は実行していない** |
+| CPU 秒 | `sprite-workload` cgroup の `cpu.stat` `usage_usec` の差分（§11 と同じ指標） |
+| memory | 同 cgroup の `memory.current` を 2 s ごとに標本化（avg/peak）、`/proc/meminfo`、`/proc/vmstat` の balloon 計数 |
+| I/O | **`io.pressure` は測れない**（guest kernel に PSI が無い）。代わりに `/proc/stat` の iowait と `nbd0` の diskstats。iowait は `io.pressure full` とは別の指標で、値を直接比べられない |
+| disk | Sprite の root disk は 1 つで、durable か ephemeral を作成時に選ぶ。そのため「target の置き場所」の比較は **2 台の Sprite**（全ファイルがその disk）で行った |
+| 回数 | 各構成 1 回ずつ。比較対象のローカル値と §11 の値は §11.1 の既存値（再測定していない） |
+
+### 13.3 ビルドとテスト
+
+wall 秒（括弧内は CPU 秒）。
+
+| 指標 | §11 Sprites 1（8 CPU/16 GB） | ローカル 24 thread / taskset 4 | 16 GB 8 vCPU durable | 16 GB 8 vCPU ephemeral | 20 GB 16 vCPU ephemeral | 32 GB 16 vCPU ephemeral | 32 GB 16 vCPU durable |
+|---|---|---|---|---|---|---|---|
+| cold A | 108〜219（389〜434） | 116 / 118（300 / 261） | 90（320） | 82（305） | 68（325） | 65（325） | 64（315） |
+| cold B | 3,132〜4,354（2,232〜2,693） | 346 / 432（1,335 / 1,093） | **674**（1,768） | **332**（1,758） | **264**（1,894） | **244**（1,905） | **250**（1,859） |
+| no-op B | – | – | 6.3 | 3.3 | 2.1 | 1.6 | 10.0 |
+| 差分（葉） | 2,791 | 61 / 71 | 132（292） | 103（289） | 85（383） | 55（373） | 52（377） |
+| 差分（中核） | 4,298 | 135 / 163 | 186（477） | 135（457） | 118（568） | 88（641） | 93（589） |
+| テスト 3 suite | 約 400（約 1,600）、失敗あり | 約 106 / 約 295、全 pass | 371（1,243）、全 pass | 355（1,239）、全 pass | – | – | – |
+
+テストの内訳（durable / ephemeral の wall 秒）: cache 434 件 11.7 / 10.9、io 51 件 6.7 / 6.4、remaining 3,912 件 352 / 338。default 4,397 件で §11 の件数と一致。テストの並列度は nextest 既定の 4。テスト用の product artifact（release build）は 352 / 343 s、test inventory は 20 / 16 s。
+
+**主要な生値**（GB = 10^9 byte、avail = MemAvailable の最小、balloon = 平均）
+
+| 構成・step | iowait % | nbd 読 / 書 GB | cgroup peak GB | avail GB | balloon GB |
+|---|---:|---:|---:|---:|---:|
+| 16 durable cold A / B | 5.8 / **48.4** | 3.2 / 2.0、**98.5** / 28.3 | 3.7 / 9.8 | 0.42 / 0.61 | 12.0 / 10.5 |
+| 16 durable 葉 / 中核 | 55.9 / 52.9 | 19.7 / 14.3、27.8 / 19.9 | 9.8 / 9.8 | 4.2 / 3.2 | 6.6 / 6.6 |
+| 16 ephemeral cold A / B | 3.0 / 8.7 | 3.3 / 2.2、8.6 / 28.3 | 3.9 / 8.3 | 0.54 / 0.85 | 12.4 / 8.8 |
+| 16 ephemeral 葉 / 中核 | 44.7 / 35.6 | 20.7 / 15.0、25.6 / 19.9 | 8.3 / 8.3 | 3.3 / 3.4 | 8.1 / 8.3 |
+| 20 ephemeral cold B / 葉 / 中核 | 8.9 / 47.8 / 40.4 | 0.20 / 28.4、14.4 / 14.5、19.1 / 19.9 | 20.5 / 20.4 / 20.4 | 8.9 / 10.0 / 10.4 | 0 |
+| 32 ephemeral cold B / 葉 / 中核 | 6.0 / 29.0 / 30.4 | 0.18 / 28.4、0.05 / 11.2、3.9 / 16.5 | 33.0 | 21.1 / 22.7 / 21.8 | 0 |
+| 32 durable cold B / 葉 / 中核 | 7.9 / 31.7 / 33.8 | 0.17 / 27.9、0.05 / 10.1、4.9 / 16.2 | 33.2 | 21.4 / 21.6 / 21.9 | 0 |
+
+disk 使用量は §11 とほぼ同じ: `target/` 28.3 GB（cold B 後）〜34.4 GB（テスト後）、cargo-home 1.3 GB、clone 0.16 GB。root 全体はテスト後 43.5 GB。
+
+### 13.4 メモリ
+
+| 指定 RAM | MemTotal | アイドル時の balloon / MemAvailable |
+|---|---:|---|
+| 16 GB | 15.64 GiB（16.8 GB） | 起動直後は約 14.0 GB available。数分後には balloon が約 15 GB を回収し、available 0.8〜1.0 GB |
+| 20 GB | 19.55 GiB | 0 / 約 20 GB |
+| 32 GB | 31.37 GiB（33.7 GB） | 0 / 約 33 GB |
+
+page cache と匿名メモリの確認（`target/` の大きいファイルから 12 GB を 2 回読み、その後 1 GiB ずつ確保）:
+
+| | 16 GB（ephemeral） | 32 GB（ephemeral） |
+|---|---|---|
+| 読み込み 1 回目 / 2 回目 | 47.3 / 48.3 s | 47.2 / **5.0 s** |
+| 読み込み後の Cached | 0.8 GB（balloon 15.5 GB のまま） | 12.1 GB |
+| 匿名メモリの確保 | 13 GiB（試験の指定値）まで成功。数秒で balloon が戻る（2 GiB 目の確保は 3.3 s） | 24 GiB（試験の指定値）まで成功 |
+| 解放後 | 約 30 s で balloon 15.7 GB に戻る | 変化なし |
+
+- 前回の「16 GB のうち約 7〜8 GB しか見えない」は、**プロセスのメモリについては解消、page cache については 16 GB では解消していない。**
+- 「16 GB 以下は使用量課金なので balloon が空きを回収し、16 GB 超は要求量課金なので回収しない」という対応は**観測からの推定**で、公式の説明は確認していない。
+- 16 GB の結果のばらつき（durable の cold B は ephemeral の 2.0 倍、nbd 読み 98.5 GB 対 8.6 GB）は、balloon の大きさの違い（平均 10.5 対 8.8 GB）と合う。disk の種類の影響とは分離できていない。32 GB では disk の種類による差はほぼ無い。
+
+### 13.5 disk と I/O（16 GB の 2 台、fio）
+
+| 指標 | durable | ephemeral |
+|---|---:|---:|
+| seq write / read MiB/s（1 MiB、direct） | 271 / 257 | 277 / 277 |
+| 4 KiB randrw IOPS r / w | 1,447 / 1,457 | 11,918 / 11,921 |
+| 同 clat p99 ms r / w | 52 / 177 | 46 / 46 |
+| fdatasync p50 / p99 ms | 1.07 / 2.61 | 0.40 / 0.83 |
+
+guest からはどちらも `/dev/nbd0`（host 側へ接続）。storage write request は、full pipeline 1 回で durable 約 2.8 万、ephemeral 約 130。意図しないジョブの強制終了は起きなかった（観測は約 1.5 時間だけ。nbd の再マウントが起きたかは guest の log で確認していない）。
+
+### 13.6 長時間ジョブ、停止、復帰
+
+- **10 分超の detached 完走:** durable は `--no-auto-idle` で 32 分、ephemeral は 1 時間の keep-awake lease で 24 分、どちらも全 step が rc=0。§11 で必須だった guest 内の Tasks API heartbeat は使っていない。
+- **hold なし:** ephemeral で detached の heartbeat を起動して放置すると、30 s（既定の idle timeout）で warm stop になり、31 行でプロセスが終了した（VM は再起動していない）。durable ≤16 GB の suspend（メモリを保存）は未試験。
+- **cold stop（ephemeral、完走後）:** `stop --cold` 2.7 s、次の最初の exec 5.3 s（稼働中の exec は約 1.2 s。どちらも flyctl の時間を含む）。clone、`target/`、registry、apt で入れた mold、追加した toolchain がすべて消え、image の状態に戻った。
+- **cold stop（durable、差分ビルドの開始 60 s 後）:** stop 3.9 s、次の最初の exec 4.0 s。cargo/rustc は終了し、clone、`target/`、apt と toolchain は残った。同じ差分ビルドの再実行は rc=0、249 s（中断前の温まった状態では 186 s。page cache が空で nbd 読み 45 GB）。
+- 1 時間を超える idle からの復帰時間は測っていない。
+- 運用上の注意: `fly sprites exec --file`（v0.5.42）で送ったファイルは root 所有になり、`/home/sprite` 配下では mode 0600 で sprite ユーザーが読めなかった。`chown` してから使う。
+
+### 13.7 checkpoint と fork
+
+- テスト後の durable Sprite（disk 43.5 GB 使用）で checkpoint 作成 1.6 s、fork 3.3〜4.5 s、fork 直後の最初の exec 2.7〜5.6 s。
+- **checkpoint のサイズは表示されない**（`checkpoint info --json` は id、作成時刻、comment だけ）。usage API の保存量は稼働中に約 17 GiB まで増えた（disk 使用量より小さい）。cold stop 後の 10 分区間は 0 と表示され、checkpoint の課金サイズは確認できなかった。
+
+fork した Sprite の最初のビルド（build B、wall 秒。括弧内は nbd 読み GB）:
+
+| | no-op | 葉の差分 | 中核の差分 |
+|---|---:|---:|---:|
+| 元の Sprite（温まった状態、16 GB durable） | 6.3 | 132（20） | 186（28） |
+| fork → 16 GB ephemeral | 16.0 | 691（163） | 967（229） |
+| fork → 16 GB durable | 8.7 | 1,465（346） | 打ち切り（255 s 経過で 57） |
+| fork → 32 GB 16 vCPU durable（起動前に構成変更） | 13.2 | **113**（17） | **129**（16） |
+
+fork で再ビルドは起きず、cache はそのまま使える。最初の差分には遅延読み込みの分（32 GB で温まった Sprite の 52 s に対して 113 s）が乗る。16 GB の大幅な悪化は page cache 不足が主因。
+
+### 13.8 費用
+
+**設定:** org の billing alert $40（既存を再利用。実施後も未到達）。Sprite ごとの spend limit は 16 GB の 2 台が各 $6、16 GB の fork 2 台が各 $4、32 GB の 2 台が各 $6、32 GB の fork が $3、20 GB が $3（合計 $38）。作成した 8 台と checkpoint はすべて削除し、終了時の Sprite 一覧は 0 件。
+
+**実費:** `fly billing` は 03:52 時点で **$1.24（前回 §11 の PoC 分）のままで、今回分は未反映**。`fly sprites usage`（02:00〜03:52、記録は partial）を list price で換算すると次のとおり。
+
+| 項目 | 使用量 | USD |
+|---|---:|---:|
+| CPU | 8.93 CPU-h | 0.34 |
+| RAM | 39.97 GiB-h | 0.87 |
+| storage writes | 67,159 requests | 0.34 |
+| hot storage | 13.3 GiB-h | 0.01 |
+| cold（stored） | 17.1 GiB-h | 0.00 |
+| 合計 | | **約 1.56** |
+
+**月額の見積もり**（§11.3 と同じく 900〜1,030 lane 時/月、同時 7 lane、ローカルの Cargo 時間 18〜72 h）。追加の仮定: Sprite の稼働は Cargo 時間 × 1.2（起動と idle の端数）、CPU は Cargo 時間 × 3 core × 1.4（今回の Sprite/ローカルの CPU 秒比は約 1.3〜1.4）、durable の write request は full pipeline 並みの約 4.3 万/稼働時間（通常の作業より多いはずなので上限寄り）。テストは今回ローカルより約 3 倍遅く、テストの比率が高いと稼働時間は増える。
+
+**S1（build/test だけを Sprite で実行）:**
+
+| 内訳（低〜高） | 20 GB | 32 GB |
+|---|---:|---:|
+| RAM（22〜86 h） | $9.5〜37.8 | $15.1〜60.5 |
+| CPU（76〜302 CPU-h） | $2.9〜11.6 | $2.9〜11.6 |
+| **durable**: hot + writes | $5.2〜20.5 | $5.2〜20.5 |
+| **durable**: cold 7 環境 × 34 GB | $4.8 | $4.8 |
+| **durable 合計** | **$22〜75** | **$28〜97** |
+| **ephemeral 合計**（雛形 1 台の cold $0.7 を含む） | **$13〜50** | **$19〜73** |
+
+- close 後 7 日保持（約 66 環境を durable cold）なら、durable 合計に約 $40 を足す。
+- §11.3 の「全期間 hot」の条件（$117/月〜）は当てはまらない（公式 docs では hot storage は稼働中だけ課金）。
+- **S2（lane 時間中ずっと起こしておく）は 16 GB 超では使えない**: RAM だけで 20 GB は $394〜451、32 GB は $630〜721/月。auto-idle で寝かせれば S1 に近づく。
+- ephemeral は安いが、cold stop のたびに cache が消える。準備済み checkpoint から ephemeral を fork して使う形で、32 GB の ephemeral fork の初回ビルドは未測定。
+
+### 13.9 事前調査との差と未確認事項
+
+- **事前調査と合っていたこと:** 既定より大きいサイズの指定、ephemeral disk の cold reset、sequential write 約 250 MB/s、16 GB 超の要求量課金、checkpoint/fork。
+- **差・追加で分かったこと:** nixpkgs の flyctl は 0.5.28 で、要件の 0.5.34 に届かない（0.5.28 で動くかは試していない）。guest に PSI が無い。exec から見える `/sys/fs/cgroup` は workload の cgroup を含まない（cgroup2 を別に mount して読んだ）。16 GB では balloon が残る。
+- **未確認:** egress policy の強制とログ（今回は制限なしのまま。§11.1 の通信先の記録も再実施していない）。`fly billing` の今回分との突合。checkpoint と cold storage の課金サイズ。1 時間超の idle からの復帰。20〜32 GB の複数回・別の日の再現性。nbd 再マウントの有無。7 lane 同時。全 workspace の cache 容量。前回のテスト失敗の原因。日本からの操作遅延（region は `iad` のみ）。S2 の agent loop を Sprite に置く構成。
+- 生データと手順は PoC の作業ディレクトリ（repo 外の一時ディレクトリで、消える）。主要な値は本節に転記した。
