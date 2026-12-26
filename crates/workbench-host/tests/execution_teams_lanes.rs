@@ -255,6 +255,9 @@ fn page_request(limit: u32, cursor: Option<PageCursor>) -> PageRequest {
     PageRequest { cursor, limit }
 }
 
+#[path = "execution_teams_lanes/lead_attention.rs"]
+mod lead_attention;
+
 #[tokio::test]
 async fn a_live_run_and_its_saved_record_are_one_run_and_history_outlives_the_runtime() {
     let f = Fixture::new(1).await;
@@ -1373,6 +1376,44 @@ async fn keeps_the_other_lanes(damage: &str) {
     f.stop().await;
 }
 
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+/// An id the secret check refuses: a lane carrying it that cannot be read is never named.
+fn secret_shaped() -> String {
+    format!("sk-{}", "abcdefghijklmnopqrstuvwxyz0123456789")
+}
+
 /// Runs `sql` on the stored reports the way another build's rows would differ: the immutability
 /// trigger is dropped and restored in the same transaction, never left off.
 fn damage_in_place(dir: &std::path::Path, sql: &str) {
@@ -1657,45 +1698,7 @@ async fn a_question_group_with_unreadable_reports_shows_the_rest_and_is_answered
 /// fail the listing of the lead's other lanes (#2002).
 mod unreadable_rows {
     use super::*;
-    use std::io::Write;
     use workbench_protocol::namespaces::lanes::LanePage;
-
-    #[derive(Clone, Default)]
-    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl Write for Logs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-        type Writer = Logs;
-        fn make_writer(&'a self) -> Logs {
-            self.clone()
-        }
-    }
-    impl Logs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
-        let logs = Logs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
-    }
-
-    fn secret_shaped() -> String {
-        format!("sk-{}", "abcdefghijklmnopqrstuvwxyz0123456789")
-    }
 
     impl Fixture {
         fn break_brief(&self, lane_id: &str, text: &str) {

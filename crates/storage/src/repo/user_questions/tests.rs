@@ -139,3 +139,64 @@ fn for_run_ordered_numbers_questions_in_the_order_they_were_stored_across_runs()
     let other_run = for_run_ordered(conn, "run-b").unwrap();
     assert_eq!(other_run[0].0, orders[1], "one question, one order key");
 }
+
+fn set(conn: &Connection, nonce: &str, column: &str) {
+    // The column and the payload flag must agree (a trigger enforces it).
+    let payload = if column == "cancelled" {
+        ", payload=json_set(payload,'$.cancelled',json('true'))"
+    } else {
+        ""
+    };
+    conn.execute(
+        &format!("UPDATE user_questions SET {column}=1{payload} WHERE id=?1"),
+        [format!("question-{nonce}-0")],
+    )
+    .unwrap();
+}
+
+// Given: own and linked questions that are pending, answered or cancelled, one whose owner is
+//   tombstoned but has a live recipient, one with no live recipient, and one written before groups
+// When: the quota count of every run is taken with the statement of the index-only rewrite and
+//   with the statement it replaced
+// Then: they agree for every run, and the count is the set the quota is defined over
+#[test]
+fn requester_question_count_matches_the_statement_before_the_index_rewrite() {
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    for (nonce, run, root) in [
+        ("own", "run-a", "run-a"),
+        ("ownans", "run-a", "run-a"),
+        ("owncan", "run-a", "run-a"),
+        ("linked", "run-b", "run-b"),
+        ("linkedans", "run-b", "run-b"),
+        ("deadownerlive", "owner-gone", "owner-gone"),
+        ("deadownerdead", "owner-gone", "owner-gone"),
+    ] {
+        ask(conn, nonce, run, root);
+    }
+    set(conn, "ownans", "answered");
+    set(conn, "linkedans", "answered");
+    set(conn, "owncan", "cancelled");
+    link(conn, "linked", "run-a");
+    link(conn, "linkedans", "run-a");
+    link(conn, "deadownerlive", "run-a");
+    tombstone(conn, "owner-gone");
+    conn.execute(
+        "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload) \
+         VALUES ('legacy','run-a','run-a','root','{}')",
+        [],
+    )
+    .unwrap();
+    let count =
+        |sql: String, run: &str| -> u64 { conn.query_row(&sql, [run], |row| row.get(0)).unwrap() };
+    for run in ["run-a", "run-b", "run-c", "owner-gone", "nobody"] {
+        assert_eq!(
+            count(requester_question_count_sql(), run),
+            count(requester_question_count_sql_v121(), run),
+            "{run}"
+        );
+    }
+    assert_eq!(count(requester_question_count_sql(), "run-a"), 3);
+    assert_eq!(count(requester_question_count_sql(), "run-b"), 1);
+    assert_eq!(count(requester_question_count_sql(), "run-c"), 0);
+}
