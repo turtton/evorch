@@ -20,8 +20,11 @@ pub struct InheritedHandoffProof {
     successor_build: String,
 }
 impl InheritedHandoffProof {
-    // Production adoption is Linux-only; the shared proof stays portable.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    // Production adoption is Linux and aarch64-darwin only; the shared proof stays portable.
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
     // 07b-4a calls this only after validating the inherited descriptors.
     pub(crate) fn new(
         restart_id: String,

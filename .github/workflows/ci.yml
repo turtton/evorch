@@ -1652,6 +1652,15 @@ jobs:
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_launch_fd
           -E 'package(=evorch-core) & binary(=darwin_launch_fd)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 5 (D1): the planned-restart exec boundary of core-instance (prepare, the
+      # SETEXEC exec, entry inspection and adoption, the successor's refusals, the receipt) and the
+      # self-description entry of core-launcher.
+      - name: Planned-restart exec boundary on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib --test darwin_handoff
+          -E '(package(=core-instance) & binary(=darwin_handoff))
+          | (package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/))'
+          --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
   # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical
