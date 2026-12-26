@@ -795,6 +795,20 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// The target of a committed handoff waits for this: its source has not ended yet.
+    pub(crate) fn handoff_source_live(&self, receipt: &storage::handoffs::HandoffReceipt) -> bool {
+        receipt.source_run_id.parse::<RunId>().is_ok_and(|source| {
+            self.inspect_agent(source).is_ok_and(|source| {
+                matches!(
+                    source.phase,
+                    AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+                )
+            }) && self.execution_snapshot(source).is_ok_and(|execution| {
+                execution.publication().incarnation() == receipt.source_incarnation
+            })
+        })
+    }
+
     pub(crate) fn restore_committed_handoff(&self, target: RunId) -> Result<(), String> {
         let _retention_admission = self.retention_admission();
         let Some(store) = self.shared.run_store.get() else {
@@ -810,17 +824,7 @@ impl AgentRuntime {
         if !receipt.state.is_committed() {
             return Err("uncommitted handoff cannot start".into());
         }
-        if let Ok(source) = receipt.source_run_id.parse::<RunId>()
-            && self.inspect_agent(source).is_ok_and(|source| {
-                matches!(
-                    source.phase,
-                    AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
-                )
-            })
-            && self.execution_snapshot(source).is_ok_and(|execution| {
-                execution.publication().incarnation() == receipt.source_incarnation
-            })
-        {
+        if self.handoff_source_live(&receipt) {
             return Err("handoff source has not published its terminal boundary".into());
         }
         // Initial snapshots are a recovery seed, never the current state of an

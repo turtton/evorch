@@ -240,8 +240,11 @@ async fn committed_before_source_terminal_recovers_the_same_target_and_goal() {
                 .unwrap(),
             target
         );
-        assert!(runtime.recover_unstarted_lanes().is_err());
+        // The source has not ended: the target is deferred, which is no failure to report.
+        assert!(runtime.recover_unstarted_lanes().unwrap().is_empty());
         assert_eq!(model.target_calls.load(Ordering::SeqCst), 0);
+        let lane = db.handle().lane(&receipt.lane_id).unwrap().unwrap();
+        assert_eq!(lane.latest_report_seq, 0);
 
         // Abort the actual task without finalize: exactly the crash window after
         // commit and before the source terminal was published.

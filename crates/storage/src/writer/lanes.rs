@@ -8,7 +8,7 @@ use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::lanes::{
     LaneBrief, LaneCreation, LaneListPage, LaneListRequest, LaneRecord, LaneReport,
-    LaneReportAppended, LaneReportInput, LaneUpdate, NewLane,
+    LaneReportAppended, LaneReportInput, LaneUpdate, NewLane, UnreadableLanes,
 };
 
 /// A job for the writer thread.
@@ -371,5 +371,21 @@ impl StorageHandle {
     ) -> Result<Vec<LaneRecord>, StorageError> {
         let excluded = excluded_runs.clone();
         self.lane_read(move |conn| crate::repo::lanes::unstarted_excluding(conn, limit, &excluded))
+    }
+
+    /// [`Self::unstarted_lanes_excluding`] for recovery: a lane whose row does not decode is
+    /// left out, without using up `limit`, and named in the returned warning.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn unstarted_lanes_excluding_lenient(
+        &self,
+        limit: usize,
+        excluded_runs: &std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+        let excluded = excluded_runs.clone();
+        self.lane_read(move |conn| {
+            crate::repo::lanes::unstarted_excluding_lenient(conn, limit, &excluded)
+        })
     }
 }

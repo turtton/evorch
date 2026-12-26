@@ -288,19 +288,22 @@ pub(crate) fn managed_lanes_lenient(
     conn: &Connection,
     lead: &str,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
-    records_lenient(&mut conn.prepare(&managed_sql())?, [lead])
+    records_lenient(&mut conn.prepare(&managed_sql())?, [lead], usize::MAX)
 }
 
-/// Reads every row of `statement`; a row whose decoding fails with a data decode error is
-/// left out and noted, any other error is returned.
+/// Reads the rows of `statement` up to `limit` decoded lanes; a row whose decoding fails with
+/// a data decode error is left out and noted, any other error is returned.
 fn records_lenient(
     statement: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
+    limit: usize,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
     let mut rows = statement.query(params)?;
     let mut lanes = Vec::new();
     let mut unreadable = UnreadableLanes::default();
-    while let Some(row) = rows.next()? {
+    while lanes.len() < limit
+        && let Some(row) = rows.next()?
+    {
         match from_row(row) {
             Ok(lane) => lanes.push(lane),
             Err(error) => {
@@ -392,7 +395,7 @@ pub(crate) fn detached_lanes_for_lenient(
     conn: &Connection,
     lead: &str,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
-    records_lenient(&mut conn.prepare(&detached_sql())?, [lead])
+    records_lenient(&mut conn.prepare(&detached_sql())?, [lead], usize::MAX)
 }
 
 /// Identity lookup deliberately ignores current lead/policy: detached intents
@@ -440,17 +443,47 @@ pub(crate) fn unstarted_excluding(
     limit: usize,
     excluded_runs: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<LaneRecord>, StorageError> {
-    let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-    let excluded = serde_json::to_string(excluded_runs)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE generation = 0 AND start_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM lane_handoffs h WHERE h.lane_id=lanes.lane_id AND h.state IN ('preparing','prepared')) AND {LIVE} \
-         AND NOT EXISTS (SELECT 1 FROM json_each(?2) excluded WHERE excluded.value=lanes.root_run_id \
-             OR excluded.value=json_extract(lanes.start_seed,'$.run_id')) ORDER BY lane_id LIMIT ?1"
-    ))?;
+    let limit = i64::try_from(scan_limit(limit)).unwrap_or(200);
+    let excluded = excluded_json(excluded_runs)?;
+    let mut statement = conn.prepare(&format!("{} LIMIT ?2", unstarted_sql()))?;
     Ok(statement
-        .query_map(params![limit, excluded], from_row)?
+        .query_map(params![excluded, limit], from_row)?
         .collect::<Result<_, _>>()?)
+}
+
+/// [`unstarted_excluding`] that names a row that does not decode instead of failing on it.
+/// Such a row does not use up `limit`, so it cannot hide the lanes ordered after it.
+pub(crate) fn unstarted_excluding_lenient(
+    conn: &Connection,
+    limit: usize,
+    excluded_runs: &std::collections::BTreeSet<String>,
+) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+    records_lenient(
+        &mut conn.prepare(&unstarted_sql())?,
+        [excluded_json(excluded_runs)?],
+        scan_limit(limit),
+    )
+}
+
+fn scan_limit(limit: usize) -> usize {
+    limit.clamp(1, 200)
+}
+
+fn excluded_json(
+    excluded_runs: &std::collections::BTreeSet<String>,
+) -> Result<String, StorageError> {
+    serde_json::to_string(excluded_runs)
+        .map_err(|error| StorageError::Serialization(error.to_string()))
+}
+
+/// `?1` is the JSON array of excluded run IDs. A seed that is not JSON matches none of them
+/// (`json_extract` alone would fail the whole query on it).
+fn unstarted_sql() -> String {
+    format!(
+        "SELECT {COLUMNS} FROM lanes WHERE generation = 0 AND start_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM lane_handoffs h WHERE h.lane_id=lanes.lane_id AND h.state IN ('preparing','prepared')) AND {LIVE} \
+         AND NOT EXISTS (SELECT 1 FROM json_each(?1) excluded WHERE excluded.value=lanes.root_run_id \
+             OR excluded.value=CASE WHEN json_valid(lanes.start_seed) THEN json_extract(lanes.start_seed,'$.run_id') END) ORDER BY lane_id"
+    )
 }
 
 /// Reads report rows one by one: a row whose stored value does not decode is not an error of
