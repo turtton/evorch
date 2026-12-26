@@ -72,6 +72,7 @@
 
 - The provider token is a dedicated token in the core's CredentialStore. It is passed only to core-spawned provider processes and is never placed in the environment.
 - Settings exist at two levels: user (the user's configuration) and project (`.agents/evorch/config.toml`). A project setting may only narrow a user-level value. Widening is allowed only in user settings.
+- A project's monthly budget and environment cap add per-project ceilings on top of user-wide values. Each must be less than or equal to the corresponding user value; larger values are invalid configuration. U1 defines and validates these values; U3 and U4 apply them.
 - User settings: the provider, token state and region; the monthly budget and its warning level; the environment cap and its behaviour at the cap.
 - Consent: before the first cloud lane of a project, the core shows what will be sent, namely the lane's base commit and that commit's tracked files. The user consents once per project.
 
