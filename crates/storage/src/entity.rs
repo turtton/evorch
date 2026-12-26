@@ -282,9 +282,30 @@ impl SecretGuard {
                 })
             }
             EventKind::Message(MessageEvent::InputPresented { source, text, .. }) => {
-                let source = serde_json::to_string(source)
-                    .map_err(|error| StorageError::Serialization(error.to_string()))?;
-                self.check_text("event", "InputPresented.source", &source)?;
+                // Exhaustive, so that a new string field cannot be added unscanned.
+                let event_bus::PresentedInput {
+                    kind: _,
+                    topic,
+                    summary,
+                    sender_run_id,
+                    sender_thread_id,
+                    lane_id,
+                    item_id,
+                    truncated_from_bytes: _,
+                } = source;
+                for field in [
+                    topic,
+                    summary,
+                    sender_run_id,
+                    sender_thread_id,
+                    lane_id,
+                    item_id,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.check_text("event", "InputPresented.source", field)?;
+                }
                 self.check_text("event", "InputPresented.text", text)
             }
             EventKind::Message(MessageEvent::MessageCompleted { text, .. }) => {
