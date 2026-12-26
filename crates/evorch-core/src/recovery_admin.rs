@@ -11,6 +11,7 @@ use std::{
 use storage::recovery::{
     RecoveryClaimState,
     graph_control::{GraphControlRecord, GraphEffectKey},
+    owned_graphs::OwnedGraphSnapshot,
 };
 use workbench_host::bootstrap::{
     core_startup::{RecoveryAdminError, RecoveryAdminResult, RecoveryResumeRequest},
@@ -148,7 +149,15 @@ impl RecoveryAdminHandler for ExistingPreparedResume {
         request: RecoveryResumeRequest,
     ) -> RecoveryAdminResult {
         let observe = request.reservation.observation_readback();
-        let result = self.resume_observed(context, request);
+        let graph = match admit_resume(context, &request) {
+            Ok(graph) => graph,
+            Err(error) => {
+                // Nothing was written, so the GraphChange ticket can be read back.
+                let _ = observe();
+                return Err(error);
+            }
+        };
+        let result = self.resume_observed(context, request, graph);
         if !matches!(result, Err(RecoveryAdminError::Unavailable)) {
             let _ = observe();
         }
@@ -160,43 +169,9 @@ impl ExistingPreparedResume {
         &self,
         context: &RecoveryAdminContext,
         request: RecoveryResumeRequest,
+        graph: OwnedGraphSnapshot,
     ) -> RecoveryAdminResult {
         let runtime = &context.startup.runtime;
-        let graph = storage::Database::read_owned_graphs(&context.startup.storage, |db| {
-            let mut graphs = db
-                .owned_graph_snapshots()?
-                .into_iter()
-                .filter(|g| g.cas.manifest.manifest_id == request.manifest_id);
-            let graph = graphs
-                .next()
-                .ok_or_else(|| storage::StorageError::Io("missing resume graph".into()))?;
-            if graphs.next().is_some() {
-                return Err(storage::StorageError::Io("ambiguous resume graph".into()));
-            }
-            Ok(graph)
-        })
-        .map_err(|_| RecoveryAdminError::Unavailable)?;
-        let current = binding_for(&graph.cas, request.binding.graph.operation_id.clone())
-            .map_err(|_| RecoveryAdminError::Unavailable)?;
-        let thread_count = graph
-            .cas
-            .membership
-            .iter()
-            .filter_map(|member| member.thread_id.as_deref())
-            .collect::<BTreeSet<_>>()
-            .len();
-        if current != request.binding
-            || thread_count > 64
-            || request.effect.operation_id != current.graph.operation_id.as_str()
-            || graph.cas.phase != storage::recovery::restart::RestartPhase::Adopted
-            || !graph
-                .cas
-                .claim
-                .as_ref()
-                .is_some_and(|c| c.state == RecoveryClaimState::Prepared)
-        {
-            return Err(blocked(GraphProblemDetail::NeedsAttention));
-        }
         let reservation: ActivationReservation = request.reservation.into();
         let control = match runtime.begin_owned_graph_resume(&graph.cas, &reservation) {
             Ok(control) => control,
@@ -267,6 +242,47 @@ impl ExistingPreparedResume {
             }
         }
     }
+}
+fn admit_resume(
+    context: &RecoveryAdminContext,
+    request: &RecoveryResumeRequest,
+) -> Result<OwnedGraphSnapshot, RecoveryAdminError> {
+    let graph = storage::Database::read_owned_graphs(&context.startup.storage, |db| {
+        let mut graphs = db
+            .owned_graph_snapshots()?
+            .into_iter()
+            .filter(|g| g.cas.manifest.manifest_id == request.manifest_id);
+        let graph = graphs
+            .next()
+            .ok_or_else(|| storage::StorageError::Io("missing resume graph".into()))?;
+        if graphs.next().is_some() {
+            return Err(storage::StorageError::Io("ambiguous resume graph".into()));
+        }
+        Ok(graph)
+    })
+    .map_err(|_| RecoveryAdminError::Unavailable)?;
+    let current = binding_for(&graph.cas, request.binding.graph.operation_id.clone())
+        .map_err(|_| RecoveryAdminError::Unavailable)?;
+    let thread_count = graph
+        .cas
+        .membership
+        .iter()
+        .filter_map(|member| member.thread_id.as_deref())
+        .collect::<BTreeSet<_>>()
+        .len();
+    if current != request.binding
+        || thread_count > 64
+        || request.effect.operation_id != current.graph.operation_id.as_str()
+        || graph.cas.phase != storage::recovery::restart::RestartPhase::Adopted
+        || !graph
+            .cas
+            .claim
+            .as_ref()
+            .is_some_and(|c| c.state == RecoveryClaimState::Prepared)
+    {
+        return Err(blocked(GraphProblemDetail::NeedsAttention));
+    }
+    Ok(graph)
 }
 fn blocked(detail: GraphProblemDetail) -> RecoveryAdminError {
     RecoveryAdminError::Blocked {
