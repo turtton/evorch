@@ -434,6 +434,35 @@ saves it is expected to fit, and the later steps record the warm time. Its timeo
 for the Linux `product-artifact` job. With three macOS jobs per run, two overlapping runs need six
 macOS runners, one more than the concurrency limit, so one of them can queue.
 
+**Lighter macOS jobs (2026-12-26, PRs #2115 and #2116).** The concurrency limit became the
+bottleneck: from 2026-12-24 to 12-26 a waiting macOS job found five already running in 77% of
+samples, and the jobs spent their time compiling workspace crates (median job time of the
+successful runs: `macos-core-lifecycle` 18.4 minutes, `macos-core-product` 35.0, `macos-seatbelt`
+29.4, about 83 runner minutes for a run that needs all three; compiling against testing in one
+measured log of each: 22.8 against 1.5, 34.6 against 0.3, 19.5 against 16.7 minutes). The jobs
+keep every suite and every test of this ADR and of ADR 0053 D5. What changed:
+
+- Every test step of a job selects the same packages and features, so each crate is compiled once
+  per job instead of once per step. A step's filter now also names its package, since the
+  selection holds the libraries of several packages; the test names and modules it selects are
+  unchanged. The libraries are therefore compiled with the features of the whole selection (for
+  example `evorch-core/bootstrap-test-support` in `macos-core-lifecycle`), as the Linux `runtime`
+  group already compiles them, so a filter may also select a test that only such a feature
+  compiles.
+- `macos-core-product` needs `product-artifact` and takes its `web-ui-dist` instead of building the
+  wasm web UI on the runner; the darwin core still embeds the dist and is still checked to be a
+  thin arm64 Mach-O. Its release build uses sccache (purpose `darwin-release`, saved by `main`
+  pushes only) next to its Rust cache.
+- `macos-core-lifecycle` and `macos-seatbelt` have no Rust cache: it held only dependencies, and
+  the one cold `macos-core-lifecycle` run of that period (51897798179) compiled as long as the warm
+  ones.
+- The macOS debug builds have no debuginfo.
+- #2115 fixes the two SDK cases that failed `macos-seatbelt` (a lifecycle event missed by a late
+  subscription, and the 201-turn effort measurement cut by the 180-second runner timeout).
+
+The times after these changes are not measured yet; the per-job times of the first `main` run
+that includes both PRs are recorded here against the figures above.
+
 The one addition to `macos-seatbelt` is the SDK restart suite above, which needs the darwin bundle
 that only that job builds. It is one more test binary of `runtime` with the `recovery-test-support`
 feature that the job already compiles for its runtime SDK suites, so the expected addition is about

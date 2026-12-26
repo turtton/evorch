@@ -167,6 +167,8 @@ jobs:
       # failures, name collisions, timeout and interruption.
       - name: Reproduction wrapper regression tests
         run: scripts/tests/test_reproduce_under_limits.sh
+      - name: Disk guard
+        run: scripts/tests/test_disk_guard.sh
       # The sccache cache: the key, the server settings, the statistics and the
       # decision to save (mock sccache, rustc and gh), and which generations the
       # retirement may delete (fixtures in the shape of the cache listing API).
@@ -243,6 +245,12 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown --locked -- -D warnings
+      # A new feature request can make cargo compile storage and runtime once
+      # more, or reach a product build. `cargo tree` only: nothing is compiled.
+      - name: Test feature sets of storage and runtime
+        run: |
+          scripts/tests/test_check_build_variants.sh
+          scripts/check-build-variants.sh
 
   # The dylint lints (docs/dev/dylint.md): a pinned nightly, a driver and a lint
   # library that nothing else in CI shares. The toolchain comes from the flake's
@@ -966,7 +974,7 @@ jobs:
   # the only job that may delete caches (actions: write).
   sccache-prune:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [product-artifact, release-expiry, tests]
+    needs: [macos-core-product, product-artifact, release-expiry, tests]
     permissions:
       contents: read
       actions: write
@@ -1520,11 +1528,23 @@ jobs:
   # test-support. Later steps add their suites here. Pull requests run it when they touch the
   # paths of the ADR's filter; pushes to main always run it. Like macos-seatbelt (ADR 0053 owner
   # decision 5), the job must finish within the Linux critical path of the same run.
+  # Every step selects the same packages and features (LIFECYCLE_SELECTION), so Cargo resolves
+  # the features once and each crate is compiled once for the whole job; a step only picks its
+  # targets and its filter (each filter names its package, since the selection holds the
+  # libraries of all of them). No Rust cache: the job compiles mainly workspace crates, which the
+  # cache does not hold, and it measured no faster with it than without.
   macos-core-lifecycle:
     needs: macos-scope
     if: needs.macos-scope.outputs.run_lifecycle == 'true'
     runs-on: macos-26
     timeout-minutes: 45
+    env:
+      # No debuginfo in the debug test builds, as in windows-lower-layers.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      LIFECYCLE_SELECTION: >-
+        -p core-instance -p core-launcher -p evorch -p evorch-core -p runtime -p sandbox
+        -p test-support -p workbench-host --features evorch-core/bootstrap-test-support
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1534,93 +1554,112 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ runner.os }}-core-lifecycle-v1
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest
       # Each suite in its own step, so a missing or empty one fails on its own.
       - name: Exec boundary, build identity, signals and deadline on macOS
         run: >-
-          cargo nextest run --locked -p core-instance --test darwin_primitives
+          cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_primitives
+          -E 'package(=core-instance) & binary(=darwin_primitives)'
           --success-output immediate --no-tests fail
       - name: Darwin platform unit cases of core-instance
         run: >-
-          cargo nextest run --locked -p core-instance --lib
-          -E 'test(/^platform::darwin::/)'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=core-instance) & kind(lib) & test(/^platform::darwin::/)'
           --success-output immediate --no-tests fail
       - name: Learning-job origins on macOS
         run: >-
-          cargo nextest run --locked -p runtime --lib
-          -E 'test(/^learning_jobs::darwin::/)'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=runtime) & kind(lib) & test(/^learning_jobs::darwin::/)'
           --success-output immediate --no-tests fail
       - name: Darwin product-exec fixture
         run: >-
-          cargo nextest run --locked -p test-support --lib
-          -E 'test(/^darwin_family::/) | test(/^product_artifact::tests::only_a_thin_arm64_mach_o/)'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=test-support) & kind(lib) & (test(/^darwin_family::/)
+          | test(/^product_artifact::tests::only_a_thin_arm64_mach_o/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3 (D2): an ordinary owned child leaves the ledger as reaped only after
       # its killed group was confirmed empty, on every path that retires one.
       - name: Owned-child retirement on macOS
         run: >-
-          cargo nextest run --locked -p sandbox --lib
-          -E 'test(/^owned::retire_tests::/)'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=sandbox) & kind(lib) & test(/^owned::retire_tests::/)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3b: the clean stop, its signal reader and shutdown watchdog, and the
       # cold-boot proof on aarch64-darwin.
       - name: Clean stop, signal reader and shutdown watchdog on macOS
         run: >-
-          cargo nextest run --locked -p evorch-core --lib --bin evorch-core
-          -E 'test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib --bin evorch-core
+          -E 'package(=evorch-core) & (kind(lib) | kind(bin))
+          & (test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
           | test(/^recovery_service::/) | test(/^darwin_entry_tests::/)
-          | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/))'
+          | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/)))'
           --success-output immediate --no-tests fail
       - name: Cold-boot proof and handoff description on macOS
         run: >-
-          cargo nextest run --locked -p core-instance -p core-launcher --lib
-          -E 'test(/^cold_boot_proof::/) | test(/^handoff_description::/)'
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E '(package(=core-instance) | package(=core-launcher)) & kind(lib)
+          & (test(/^cold_boot_proof::/) | test(/^handoff_description::/))'
           --success-output immediate --no-tests fail
       - name: Clean cold boot and clean retirement in the runtime on macOS
         run: >-
-          cargo nextest run --locked -p runtime --lib
-          -E 'test(/^quiesce::cold_restart_tests::/)
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=runtime) & kind(lib) & (test(/^quiesce::cold_restart_tests::/)
           | test(/^quiesce::refusal_tests::a_clean_retirement_leaves_the_unstarted_launch_to_the_clean_stop$/)
           | test(/^sdk_rejection::loop_tests::the_fence_follows_stop_cancel_and_clean_retirement$/)
-          | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/)'
+          | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3c (D4, owner decision 5): management published on aarch64-darwin with the
       # status-only restart leaf and the clean-stop ingress; the effects gate, the management CLI
       # and its connect-only diagnostics.
       - name: Management on macOS
         run: >-
-          cargo nextest run --locked -p evorch-core -p evorch -p workbench-host -p core-launcher
+          cargo nextest run --locked $LIFECYCLE_SELECTION
           --lib --test public_restart_contracts --test restart_admin
-          -E '(package(evorch-core) & (test(/^admin_composition::/)
-          | test(/^restart::tests::public_stop::/) | binary(public_restart_contracts)))
-          | (package(evorch) & binary(restart_admin))
-          | (package(workbench-host) & (test(/^admin::/)
+          -E '(package(=evorch-core) & ((kind(lib) & (test(/^admin_composition::/)
+          | test(/^restart::tests::public_stop::/))) | binary(=public_restart_contracts)))
+          | (package(=evorch) & binary(=restart_admin))
+          | (package(=workbench-host) & kind(lib) & (test(/^admin::/)
           | test(/^ingress::namespaces::lifecycle::quarantine::/)))
-          | (package(core-launcher) & test(/^handoff::diagnostics::/))'
+          | (package(=core-launcher) & kind(lib) & test(/^handoff::diagnostics::/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3d: the clean-stop cells of the planned-shutdown watchdog composition; every
       # other cell needs a planned restart and stays Linux-only.
       - name: Clean-stop watchdog cells on macOS
         run: >-
-          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
+          cargo nextest run --locked $LIFECYCLE_SELECTION
           --test planned_shutdown_watchdog_composition
+          -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
   # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical
   # path of the same run (the release build alone takes about 20 minutes without a cache). The
   # path filter is macos-core-lifecycle's plus the web UI scripts.
+  # The web UI is the dist the Linux product-artifact job builds and uploads (`web-ui-dist`): the
+  # wasm is the same for every host, so the macOS runner only builds the darwin core around it.
+  # As in product-artifact, the dependencies come from the Rust cache and sccache serves the
+  # library crates of the release build from a runner-local archive (purpose darwin-release) that
+  # only a main push, on its first attempt and after every test of the job passed, saves.
   macos-core-product:
-    needs: macos-scope
+    needs: [macos-scope, product-artifact]
     if: needs.macos-scope.outputs.run_product == 'true'
     runs-on: macos-26
     timeout-minutes: 60
+    # The save decision lists this repository's caches (actions: read); nothing
+    # else is granted.
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # No debuginfo in the debug builds (the CLI and the test binaries), as in windows-lower-layers.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # The two test steps select the same packages and features, so the second compiles only its
+      # own test binary.
+      PRODUCT_TEST_SELECTION: >-
+        -p core-client-e2e -p evorch-core --features evorch-core/bootstrap-test-support
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1628,31 +1667,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os }}-core-product-v1
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - id: sccache
+        uses: ./.github/actions/sccache
+        with:
+          purpose: darwin-release
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest
-      # The CLI of the version of the `wasm-bindgen` crate in Cargo.lock (K7), for the web UI the
-      # sealed product embeds.
-      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          tool: wasm-bindgen@0.2.127
+          name: web-ui-dist
+          path: ${{ runner.temp }}/web-ui-dist
       # ADR 0054 step 3d: the sealed aarch64-darwin product, built as the product-artifact job
-      # builds the Linux one (web UI first, then the release core), and timed against the Linux
-      # critical path.
-      - name: Build the web UI and seal the darwin product
+      # builds the Linux one (the release core around the web UI dist), and timed against the
+      # Linux critical path.
+      - name: Seal the darwin product
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
           EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
         run: |
-          brew install brotli binaryen
           started=$SECONDS
-          scripts/build-web-ui.sh "$EVORCH_WEB_DIST" > /dev/null
-          web=$((SECONDS - started))
           scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > "$RUNNER_TEMP/product-env"
           grep -E '^EVORCH_PRODUCT_(CORE_EXE|MANIFEST)=' "$RUNNER_TEMP/product-env" >> "$GITHUB_ENV"
           # A restart or Update target must be a thin arm64 Mach-O (ADR 0054 owner decision 6).
@@ -1661,12 +1701,19 @@ jobs:
           {
             echo "### Darwin product artifact"
             echo
-            echo "web UI: $web s, build and seal: $((SECONDS - started - web)) s"
+            echo "build and seal: $((SECONDS - started)) s"
             echo
             echo '```json'
             cat "$RUNNER_TEMP/evorch-product/product-manifest.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # Right after the last build that uses sccache: the statistics, then the server stops.
+      - name: Record the sccache statistics and stop the server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
+        run: scripts/sccache-ci.sh finish darwin-release
       - name: Build the evorch CLI
         run: |
           cli=$(cargo build --locked -p evorch --bin evorch --message-format=json-render-diagnostics \
@@ -1677,15 +1724,29 @@ jobs:
       # ADR 0054 step 3d: the real evorch CLI against the running sealed product core.
       - name: The CLI against the sealed product core on macOS
         run: >-
-          cargo nextest run --locked -p core-client-e2e --test product_core_admin
+          cargo nextest run --locked $PRODUCT_TEST_SELECTION --test product_core_admin
+          -E 'package(=core-client-e2e) & binary(=product_core_admin)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3d: the cache contract across a clean stop and a cold start, the second with
       # the old-catalog predecessor build, through the darwin product-exec fixture.
       - name: Cold cache scenarios on macOS
         run: >-
-          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
-          --test public_restart_cache
+          cargo nextest run --locked $PRODUCT_TEST_SELECTION --test public_restart_cache
+          -E 'package(=evorch-core) & binary(=public_restart_cache)'
           --success-output immediate --no-tests fail
+      # A pull request only restored the archive above: it neither decides nor saves.
+      - name: Decide whether to save the sccache archive
+        id: sccache-gate
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sccache-ci.sh gate darwin-release >> "$GITHUB_OUTPUT"
+      - name: Save the sccache archive
+        if: ${{ steps.sccache-gate.outputs.save == 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.sccache.outputs.dir }}
+          key: ${{ steps.sccache.outputs.key }}
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
   # compiled profiles through /usr/bin/sandbox-exec. They are ignored elsewhere,
@@ -1699,11 +1760,28 @@ jobs:
   # `verified` only while every gate of this job passes on it (ADR 0053 D1).
   # Owner decision 5 of ADR 0053: the job must finish within the Linux critical
   # path of the same run.
+  # After the two sandbox-only steps, every integration-test step selects the same packages and
+  # features (SEATBELT_SELECTION), and the two library steps select providers and evorch-core
+  # with the same features spelled out (SEATBELT_LIB_SELECTION), so Cargo resolves the features
+  # once and each crate is compiled once; a step only picks its targets and its filter. No Rust
+  # cache, as in macos-core-lifecycle.
   macos-seatbelt:
     needs: macos-scope
     if: needs.macos-scope.outputs.run_seatbelt == 'true'
     runs-on: macos-26
     timeout-minutes: 45
+    env:
+      # No debuginfo in the debug test builds, as in windows-lower-layers.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # The features these packages resolve together; SEATBELT_LIB_SELECTION names them for its
+      # two packages so that they resolve the same (a feature missing here only costs a rebuild).
+      SEATBELT_FEATURES: >-
+        runtime/recovery-test-support,eval/test-support,routing/test-support,storage/goal-usage-test-support,storage/plan-write-gate,storage/unchecked-open,rusqlite/backup
+      SEATBELT_SELECTION: >-
+        -p evorch-core -p evorch-js-worker -p providers -p routing -p runtime -p sandbox -p tools
+        -p workbench-host
+      SEATBELT_LIB_SELECTION: -p evorch-core -p providers
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1713,10 +1791,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ${{ runner.os }}-seatbelt-v1
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest
@@ -1735,18 +1809,19 @@ jobs:
       # platform harness. The Cargo fork pool case needs Nix store binaries this runner lacks.
       - name: Shared sandbox suites against Seatbelt
         run: >-
-          cargo nextest run --locked -p sandbox -p tools -p runtime
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test shared_sandbox --test session --test composition_root --test exec_suite
           --test shell_escalation_sandboxed --test browser_upload_sandboxed
           --test allowed_directories --test thread_read_dirs
           --run-ignored only
-          -E '(binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | binary(=composition_root) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/))) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed) | binary(=allowed_directories) | (binary(=thread_read_dirs) & not test(/^withdrawing_a_system_directory/))'
+          -E '(package(=sandbox) | package(=tools) | package(=runtime)) & ((binary(=shared_sandbox) & not test(/cargo_fork_reuses_one_pool/)) | binary(=session) | binary(=composition_root) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/))) | binary(=shell_escalation_sandboxed) | binary(=browser_upload_sandboxed) | binary(=allowed_directories) | (binary(=thread_read_dirs) & not test(/^withdrawing_a_system_directory/)))'
           --success-output immediate --no-tests fail
       - name: run_js worker sandbox against Seatbelt
         run: >-
-          cargo nextest run --locked -p sandbox -p evorch-js-worker
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test minimal_sandbox --test run_js_e2e
           --run-ignored only
+          -E '(package(=sandbox) & binary(=minimal_sandbox)) | (package(=evorch-js-worker) & binary(=run_js_e2e))'
           --success-output immediate --no-tests fail
       # ADR 0053 D1/D5: the aarch64-darwin bridge bundle. Its check phase runs the bridge's
       # `node --test` suite; the build checks the SDK and CLI hashes against pin.json and builds
@@ -1769,28 +1844,34 @@ jobs:
       # restart check by the launcher's group (step 4c).
       - name: Claude Agent SDK unit cases on macOS
         run: >-
-          cargo nextest run --locked -p providers --lib
-          -E 'test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/) | test(/claude_agent_sdk::relay_area::/) | test(/claude_agent_sdk::child_area::/) | test(/the_macos_probe_sockets_fit/)'
+          cargo nextest run --locked $SEATBELT_LIB_SELECTION --features "$SEATBELT_FEATURES" --lib
+          -E 'package(=providers) & kind(lib) & (test(/claude_agent_sdk::bundle::/) | test(/claude_agent_sdk::alive::/) | test(/a_dead_cores_session_copies_are_removed/) | test(/claude_agent_sdk::session::probes::/) | test(/claude_agent_sdk::protocol::/) | test(/claude_agent_sdk::session::tree::/) | test(/claude_agent_sdk::intent::/) | test(/agent_sdk_run_tests/) | test(/claude_agent_sdk::relay_area::/) | test(/claude_agent_sdk::child_area::/) | test(/the_macos_probe_sockets_fit/))'
           --success-output immediate --no-tests fail
       # ADR 0053 step 6: with the platform switch on, a profile that chose the backend is built.
       - name: Claude Agent SDK platform switch on macOS
-        run: cargo nextest run --locked -p routing --test claude_backend_platform_switch --success-output immediate --no-tests fail
+        run: >-
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
+          --test claude_backend_platform_switch
+          -E 'package(=routing) & binary(=claude_backend_platform_switch)'
+          --success-output immediate --no-tests fail
       # ADR 0053 D3: the bridge's frame-first self-check on the bundle's own bridge and Node under
       # a test Seatbelt profile, with its negative controls.
       - name: Claude Agent SDK boundary self-check
         env:
           EVORCH_CLAUDE_CODE_DARWIN_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_darwin_boundary --run-ignored only
+          -E 'package(=providers) & binary(=claude_agent_sdk_darwin_boundary)'
           --success-output immediate --no-tests fail
       # ADR 0053 step 5: the product profile of the SDK child, run on the bundle's own Node.
       - name: Claude Agent SDK product profile
         env:
           EVORCH_CLAUDE_CODE_DARWIN_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p sandbox
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test seatbelt_agent_sdk --run-ignored only
+          -E 'package(=sandbox) & binary(=seatbelt_agent_sdk)'
           --success-output immediate --no-tests fail
       # ADR 0053 step 5b: the Seatbelt denials of the SDK steps below are measured (D3, Mach
       # services and the rest; D4, the exec allowlist) from this point.
@@ -1803,9 +1884,9 @@ jobs:
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_bridge --run-ignored only
-          -E 'not test(/^rejection::/)'
+          -E 'package(=providers) & binary(=claude_agent_sdk_bridge) & not test(/^rejection::/)'
           --success-output immediate --no-tests fail
       # ADR 0053 step 5b: the other provider suites on macOS, offline against the stand-in hosts:
       # the live profile launch, the sign-in and its check, staging, the resident limit, the stop
@@ -1814,11 +1895,12 @@ jobs:
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_profile --test claude_agent_sdk_sign_in
           --test claude_agent_sdk_staging --test claude_agent_sdk_resident_limit
           --test claude_agent_sdk_restart_stop --test claude_agent_sdk_diagnostics
           --test claude_agent_sdk_stage2 --run-ignored all
+          -E 'package(=providers)'
           --success-output immediate --no-tests fail
       # ADR 0053 step 6: the host's real-core suites, offline against the stand-in hosts: the
       # sign-in through the production command path and the Settings assistant on a managed
@@ -1827,8 +1909,9 @@ jobs:
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p workbench-host
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_sdk_setup --test claude_sdk_sign_in
+          -E 'package(=workbench-host)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3b: a clean stop on aarch64-darwin retires an idle SDK session (these
       # need the bundle; the rest of the clean-stop cases run in macos-core-lifecycle).
@@ -1836,15 +1919,16 @@ jobs:
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p evorch-core --lib
-          -E 'test(/^restart::tests::clean_stop::/) & test(/idle_sdk_session/)'
+          cargo nextest run --locked $SEATBELT_LIB_SELECTION --features "$SEATBELT_FEATURES" --lib
+          -E 'package(=evorch-core) & kind(lib) & test(/^restart::tests::clean_stop::/) & test(/idle_sdk_session/)'
           --success-output immediate --no-tests fail
       - name: Claude Agent SDK survivor test on macOS
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_survivor --run-ignored all --test-threads 1
+          -E 'package(=providers) & binary(=claude_agent_sdk_survivor)'
           --success-output immediate --no-tests fail
       # A measurement, not a gate: the operations Seatbelt denied to the bundle's Node and CLI
       # during the SDK steps, grouped. The suites' own probes are among them.
@@ -1867,9 +1951,9 @@ jobs:
         env:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-observed.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_bridge --run-ignored only
-          -E 'test(/^rejection::/)'
+          -E 'package(=providers) & binary(=claude_agent_sdk_bridge) & test(/^rejection::/)'
           --success-output immediate --no-tests fail
       # ADR 0053 step 6: the runtime paths the platform switch enables, offline against the mock:
       # a manual or automatic compaction and its first request (B), the snapshot that
@@ -1880,9 +1964,10 @@ jobs:
           EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
           EVORCH_CLAUDE_AGENT_SDK_MCP_OBSERVED_BUNDLE: ${{ steps.sdk-observed.outputs.bundle }}
         run: >-
-          cargo nextest run --locked -p runtime --features recovery-test-support
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_summary --test claude_agent_sdk_rejection
           --test claude_agent_sdk_unsent
+          -E 'package(=runtime)'
           --success-output never --no-tests fail
       # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt
       # profile, offline, synthetic tokens only.
@@ -1891,8 +1976,9 @@ jobs:
           EVORCH_CLAUDE_CODE_DARWIN_CLI: ${{ steps.sdk-bridge.outputs.cli }}
           EVORCH_CLAUDE_CODE_DARWIN_STANDIN: ${{ steps.sdk-bridge.outputs.standin }}
         run: >-
-          cargo nextest run --locked -p providers
+          cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_darwin_storage --run-ignored only
+          -E 'package(=providers) & binary(=claude_agent_sdk_darwin_storage)'
           --success-output immediate --no-tests fail
 
   # #1954 PR (i): the Windows lower layers (single instance, named pipe with peer
@@ -1919,6 +2005,7 @@ jobs:
         workbench-client
         workbench-protocol
         sandbox
+        storage
         renderer-ipc
         test-socket-dir
         browser-cef
@@ -1962,6 +2049,10 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
+        # storage accepts only a long-named database path; the runner's TEMP is a short name.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           read -ra crates <<<"$WINDOWS_CRATES"
           cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \

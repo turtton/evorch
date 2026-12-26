@@ -153,6 +153,7 @@ async fn message_restore_that_lost_to_a_newer_save_is_refused_without_registerin
     fixture.replace_at(cancellation::HookPoint::RestoreMessagePrepared);
     let result = fixture.runtime.prepare_delivery(
         fixture.root,
+        None,
         fixture.child,
         AgentMessageKind::Send,
         "resume".into(),

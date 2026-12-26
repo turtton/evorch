@@ -93,6 +93,7 @@ mod learning;
 pub mod learning_jobs;
 pub mod learning_progress;
 pub mod lenient;
+#[cfg(unix)]
 mod live_read;
 pub mod maintenance;
 pub mod management;

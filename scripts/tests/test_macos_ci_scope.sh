@@ -65,6 +65,9 @@ case_path "true true false" crates/evorch/src/cli/mod.rs
 case_path "true true false" scripts/product-artifact.sh
 case_path "false true false" scripts/build-web-ui.sh
 case_path "false true false" scripts/web-ui-check.sh
+case_path "false true false" scripts/sccache-ci.sh
+case_path "false true false" scripts/sccache-generations.sh
+case_path "false true false" .github/actions/sccache/action.yml
 case_path "false false true" crates/tools/src/lib.rs
 case_path "false false true" crates/providers/src/lib.rs
 case_path "false false true" sidecars/claude-agent-sdk/bridge.mjs

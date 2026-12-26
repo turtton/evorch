@@ -567,9 +567,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // client refuses a version 68 core, which leaves that to `reload_models`, at the handshake.
 // Version 70 adds typed lane report references and unreadable-report context, so a version 70 client
 // refuses a version 69 core at the handshake.
+// Version 71 added `PlanNodeView::link`, `PlanSummary::lane_leaves` and a 48 KiB bound for the conversation plan
+// tree page, which a version 70 peer cannot decode or refuses (its bound is 16 KiB), so a version 71 client refuses a version
+// 70 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(70));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(71));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -640,6 +643,8 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(66),
         ProtocolVersion(67),
         ProtocolVersion(68),
+        ProtocolVersion(69),
+        ProtocolVersion(70),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

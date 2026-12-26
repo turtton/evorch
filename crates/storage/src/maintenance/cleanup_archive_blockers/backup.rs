@@ -125,10 +125,10 @@ pub(super) fn ensure_backup(
     let parent = parent_of(&target).to_path_buf();
     let size = source_meta.len();
     require_space(&parent, size.saturating_add(HEADROOM_BYTES))?;
-    let source_parent = parent_of(source);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let source_parent = parent_of(source);
         if fs::metadata(&parent).map_err(io)?.dev()
             == fs::metadata(source_parent).map_err(io)?.dev()
         {

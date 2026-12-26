@@ -1,6 +1,25 @@
 use super::*;
 
 impl AgentRuntime {
+    /// Whether `token` is still the current, uninterrupted execution of the live run `parent`.
+    /// Judged under the caller's intents, admissions and runs locks, so that it is ordered
+    /// against a replacement of the execution and against a cancellation of the subtree.
+    pub(super) fn parent_execution_current(
+        parent: RunId,
+        token: &cancellation::PublicationToken,
+        intents: &HashMap<RunId, cancellation::SpawnIntent>,
+        admissions: &HashMap<RunId, admission::Admission>,
+        runs: &HashMap<RunId, RunEntry>,
+    ) -> bool {
+        cancellation::current_execution(parent, intents, admissions, runs).is_some_and(
+            |execution| {
+                execution.publication().same_execution(token)
+                    && !execution.cancelled()
+                    && !execution.cancel_tx.borrow().is_interrupted()
+            },
+        ) && runs.get(&parent).is_some_and(is_live)
+    }
+
     pub(super) fn authorize_restore(
         &self,
         runs: &HashMap<RunId, RunEntry>,

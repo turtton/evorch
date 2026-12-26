@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 use rusqlite::Connection;
@@ -8,6 +9,7 @@ use super::*;
 use crate::inspect::StorageSummaryOptions;
 use crate::{Storage, StorageConfig};
 
+#[cfg(unix)]
 const PROBE_DB: &str = "EVORCH_TEST_INSPECT_LOCK_PROBE_DB";
 const INSERT_EVENT: &str = "INSERT INTO events(session_id, schema_version, monotonic_ns, wall_clock_ns, kind, payload, subkind)
                             VALUES ('s', 1, 0, 0, 'Raw', '{}', 'Raw')";
@@ -39,7 +41,10 @@ fn create(dir: &TempDir) -> (PathBuf, Database) {
     db.conn
         .pragma_update(None, "wal_autocheckpoint", 0)
         .unwrap();
-    (path.canonicalize().unwrap(), db)
+    // Windows accepts only the spelling the temporary directory already has.
+    #[cfg(not(windows))]
+    let path = path.canonicalize().unwrap();
+    (path, db)
 }
 
 fn summary(inspected: &InspectedDatabase, path: &Path) -> serde_json::Value {
@@ -139,6 +144,7 @@ fn inspection_never_merges_a_nonempty_wal_into_the_database_file() {
 }
 
 /// Whether another process can take the database file exclusively right now.
+#[cfg(unix)]
 fn exclusive_lock_is_free(path: &Path) -> bool {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -159,6 +165,7 @@ fn exclusive_lock_is_free(path: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn lock_probe_child() {
     let Ok(path) = std::env::var(PROBE_DB) else {
@@ -174,6 +181,7 @@ fn lock_probe_child() {
     println!("ACK {}", if free { "free" } else { "busy" });
 }
 
+#[cfg(unix)] // POSIX locks belong to the process; Windows locks belong to the handle.
 #[test]
 fn inspecting_leaves_the_locks_other_connections_hold_in_this_process_alone() {
     let dir = TempDir::new().unwrap();

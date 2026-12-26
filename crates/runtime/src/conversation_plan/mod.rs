@@ -168,6 +168,25 @@ impl AgentRuntime {
         self.plan_store()?
             .conversation_plan_tree(thread, cursor, limit)
     }
+    /// [`Self::conversation_plan_summary`] with the leaf links the plan has now, in one snapshot.
+    /// For the host's plan views only; the model-facing readers keep the link-free reads.
+    pub fn conversation_plan_summary_with_links(
+        &self,
+        thread: &str,
+    ) -> Result<PlanSummaryWithLinks, StorageError> {
+        self.plan_store()?
+            .conversation_plan_summary_with_links(thread)
+    }
+    /// [`Self::conversation_plan_tree`] with the leaf links the plan has now, in one snapshot.
+    pub fn conversation_plan_tree_with_links(
+        &self,
+        thread: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<PlanTreeWithLinks, StorageError> {
+        self.plan_store()?
+            .conversation_plan_tree_with_links(thread, cursor, limit)
+    }
     pub fn conversation_plan_task(
         &self,
         thread: &str,

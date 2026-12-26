@@ -615,6 +615,7 @@ mod tests {
             revision: workbench_protocol::wire::Revision(0),
             progress: Default::default(),
             updated_at_unix_ms: None,
+            lane_leaves: 0,
         };
         let mut height = None;
         let mut harness = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
