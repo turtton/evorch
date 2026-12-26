@@ -2037,8 +2037,8 @@ jobs:
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
           CARGO_TARGET_DIR: target/windows-noproc
-          # The one exception is then an expectation: it fails if it covers no start.
-          RUSTFLAGS: --cfg evorch_noproc --check-cfg cfg(evorch_noproc)
+        # evorch_noproc makes the one exception an expectation: it fails if it covers no start.
+        # A clippy argument, not RUSTFLAGS: the workflows share one RUSTFLAGS value.
         # Not process-guard: clippy also lints its build script, which starts rustc on the
         # build host, and its library is empty on Windows.
         run: |
@@ -2047,8 +2047,9 @@ jobs:
           for crate in "${crates[@]}"; do
             [[ $crate == process-guard ]] || packages+=("--package=$crate")
           done
-          cargo clippy --locked --keep-going --lib "${packages[@]}" -- -D warnings
-          cargo clippy --locked --keep-going -p evorch --lib --bin evorch -- -D warnings
+          flags=(--cfg evorch_noproc -D warnings)
+          cargo clippy --locked --keep-going --lib "${packages[@]}" -- "${flags[@]}"
+          cargo clippy --locked --keep-going -p evorch --lib --bin evorch -- "${flags[@]}"
       # Without that cfg nothing allows the launch, and --force-warn reports every process
       # start, even one under an allow or expect: the launch must be the only one, and in
       # spawn_core. --no-deps keeps a crate from being counted again as evorch's dependency.
@@ -2092,16 +2093,21 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
-        # storage accepts only a long-named database path, and the runner's TEMP is a short
-        # name, so tests get the long name of the same directory. Not runner.temp: the
-        # launcher trusts no executable under it (NETWORK SERVICE owns the D: root).
+        # storage accepts only a long-named database path; the runner's TEMP is a short name.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        # The launcher trusts no executable under runner.temp (NETWORK SERVICE owns the D:
+        # root), so the cases that start or check one run first, under the system drive's
+        # directory. storage is far slower there, so everything else stays on runner.temp.
         run: |
-          TMP=$(cygpath -w -l "$LOCALAPPDATA/Temp")
-          export TMP TEMP="$TMP"
-          printf 'test temporary directory: %s\n' "$TMP"
           read -ra crates <<<"$WINDOWS_CRATES"
-          cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \
-            --features sandbox/keychain -E 'not package(browser-cef)'
+          run=(cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}"
+            --features sandbox/keychain)
+          trust='package(core-launcher) | (package(windows-security) & test(/^executable::/))'
+          temp=$(cygpath -w -l "$LOCALAPPDATA/Temp")
+          TMP=$temp TEMP=$temp "${run[@]}" -E "$trust"
+          "${run[@]}" -E "not package(browser-cef) & not ($trust)"
       - name: Tests (evorch)
         if: ${{ !cancelled() }}
         run: cargo nextest run --locked --no-tests fail -p evorch --lib --bins --tests
