@@ -1066,10 +1066,10 @@
             ''}
             # devShell 内だけ mold でリンクする(nix 外のビルドには影響しない)。
             # 呼び出し元の既存 RUSTFLAGS(sanitizer 等)は保持して追記する。
-            # リンカの指定(CI の mold 指定や別のリンカ)が既にあれば追記しない:
-            # RUSTFLAGS が1文字でも違うと同じソースを再び check / build する。
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               # evorch:mold-rustflags:begin (run by scripts/tests/test_ci_workflow_config.sh)
+              # リンカの指定(CI の mold 指定や別のリンカ)が既にあれば追記しない:
+              # RUSTFLAGS が1文字でも違うと同じソースを再び check / build する。
               case "''${RUSTFLAGS-}" in
                 *-fuse-ld=* | *--ld-path=*) ;;
                 *) export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C link-args=-fuse-ld=mold" ;;
