@@ -966,7 +966,7 @@ jobs:
   # the only job that may delete caches (actions: write).
   sccache-prune:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [product-artifact, release-expiry, tests]
+    needs: [macos-core-product, product-artifact, release-expiry, tests]
     permissions:
       contents: read
       actions: write
