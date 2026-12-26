@@ -489,6 +489,28 @@ pub(super) const fn retire_source_override(
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
 static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
+/// Runs whose host could not save their terminal history: a terminal end removes nothing of
+/// their directory (see [`keep_record`]).
+static KEPT_RECORDS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn kept_records() -> MutexGuard<'static, Option<std::collections::HashSet<String>>> {
+    KEPT_RECORDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a terminal end of `run_id` keeps its session record and transcript copy. The host
+/// says so before it ends the run: `true` when the run's terminal snapshot was not saved, so the
+/// record may be all that holds what the run did since the last save; `false` once a later one
+/// is. Processes, the resident slot and the scratch directories go with the end all the same,
+/// and deleting the run's thread removes the record. Held in memory, like the end itself.
+pub fn keep_record(run_id: &str, keep: bool) {
+    let mut kept = kept_records();
+    if keep {
+        kept.get_or_insert_with(Default::default)
+            .insert(run_id.to_owned());
+    } else if let Some(kept) = kept.as_mut() {
+        kept.remove(run_id);
+    }
+}
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -680,6 +702,7 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
         RESTART_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         // A new core holds no refusal of the one before it (its records stay on disk).
         super::stop::hold::clear_all();
+        kept_records().take();
         handed().take()
     };
     drop(released);
@@ -798,9 +821,15 @@ async fn remove_earlier_copies(record_dir: &RunDir, expected: &super::store::Bin
 /// Ends a run's directory like [`RunDir::reclaim`], except that a terminal end removes nothing
 /// while the run holds a refusal of an unconfirmed stop (see [`super::stop::hold`]): the records a
 /// retry needs stay until the run's session is started, its thread is deleted or the core ends.
-/// The one place that decides this, for every end of a run's directory.
+/// Nor does it remove anything of a run whose host could not save its terminal history (see
+/// [`keep_record`]). The one place that decides this, for every end of a run's directory.
 fn end_dir(dir: &RunDir, run_id: &str, end: End) -> std::io::Result<()> {
-    if end == End::Terminal && super::stop::hold::retains(run_id) {
+    let kept = || {
+        kept_records()
+            .as_ref()
+            .is_some_and(|kept| kept.contains(run_id))
+    };
+    if end == End::Terminal && (super::stop::hold::retains(run_id) || kept()) {
         return Ok(());
     }
     dir.reclaim(end)
@@ -2283,6 +2312,7 @@ pub fn saved_catalog_evidence(run_id: &str) -> Result<Option<SavedCatalogEvidenc
 pub fn forget_run(run_id: &str) {
     super::billing::forget(run_id);
     super::stop::hold::forget(run_id);
+    keep_record(run_id, false);
     {
         // Under the auxiliary table, as a request registers in it: one that registered before
         // is withdrawn below, and one that comes after finds the run deleted.

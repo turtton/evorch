@@ -70,10 +70,10 @@ pub use hub::{
     LaunchFailureNote, RecordProbeError, RunEnd, SavedCatalogEvidence, SessionRecord,
     StagedCandidate, StoppedBoundary, UnsentBoundary, UnsentError, acknowledge_first_response,
     attach_catalog_evidence, begin_restart_stop, catalog_evidence_wanted, close_unsent_boundary,
-    finish_run, forget_run, holds_session_record, install_host_services, live_sessions,
-    release_run, release_runs_confirmed, run_copy_dir, run_end_pending, saved_catalog_evidence,
-    session_record_of, stopped_boundary, suspend_all, take_launch_failure, unconfirmed_children,
-    unsent_boundary, wait_retired,
+    finish_run, forget_run, holds_session_record, install_host_services, keep_record,
+    live_sessions, release_run, release_runs_confirmed, run_copy_dir, run_end_pending,
+    saved_catalog_evidence, session_record_of, stopped_boundary, suspend_all, take_launch_failure,
+    unconfirmed_children, unsent_boundary, wait_retired,
 };
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
