@@ -43,10 +43,7 @@ pub struct RecoveryStartupReport {
 pub mod admin;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_cold;
-use admin::{
-    RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest,
-    UnsupportedRecoveryAdmin,
-};
+use admin::{RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest};
 
 #[derive(Clone)]
 pub struct RecoveryDiagnostics {
@@ -96,8 +93,13 @@ impl CoreStartupHook for CoreGraphRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, Arc::new(UnsupportedRecoveryAdmin), None)
+        start_recovery(inputs, services, product_resume(), None)
     }
+}
+/// The manual Resume of the product: an existing Prepared claim only, under the authority checks
+/// of [`crate::recovery_admin::ExistingPreparedResume`].
+fn product_resume() -> Arc<dyn RecoveryAdminHandler> {
+    Arc::new(crate::recovery_admin::ExistingPreparedResume::default())
 }
 /// Installs the leaf implementation without introducing a host-to-core dependency.
 pub struct CoreGraphRecoveryWithAdmin(Arc<dyn RecoveryAdminHandler>);
