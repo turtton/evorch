@@ -36,7 +36,7 @@ pub(super) struct SpriteRecord {
 impl SpriteRecord {
     /// A record with a name.
     pub(super) fn parse(value: Value) -> Option<Self> {
-        object::<Self>(value).filter(|record| !record.name.is_empty())
+        object::<Self>(value).filter(|record| !record.name.trim().is_empty())
     }
 
     /// The reference usage rows use.
