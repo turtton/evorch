@@ -76,7 +76,7 @@ case_path "true true true" Cargo.lock
 case_path "true true true" rust-toolchain.toml
 case_path "true true true" .github/workflows/ci.yml
 case_path "true true true" scripts/macos-ci-scope.sh
-case_path "true true true" scripts/tests/test_macos_ci_scope.sh
+case_path "false false false" scripts/tests/test_macos_ci_scope.sh
 
 # A rename out of a listed path still counts.
 new_repo rename crates/sandbox/src/lib.rs

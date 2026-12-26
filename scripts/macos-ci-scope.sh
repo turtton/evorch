@@ -12,8 +12,7 @@
 # decide answer `true`, so a skip is only ever the proven case.
 set -euo pipefail
 
-# The script and its test decide what runs, so they are in every job's paths.
-self='scripts/macos-ci-scope\.sh$|scripts/tests/test_macos_ci_scope\.sh$'
+self='scripts/macos-ci-scope\.sh$'
 # macos-core-lifecycle (ADR 0054), and macos-core-product on the web UI scripts too.
 core='crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
 lifecycle="^($core|scripts/product-artifact\.sh$|$self)"
