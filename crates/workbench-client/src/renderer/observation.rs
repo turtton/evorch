@@ -39,7 +39,7 @@ impl AgentFrameStream {
     }
 }
 async fn read_agent(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     scope: &ObservationScope,
     order: &mut SequenceGuard,
 ) -> Result<Option<AgentFrame>, DataClientError> {
@@ -74,7 +74,7 @@ async fn read_agent(
     Ok(Some(AgentFrame { start, rgba }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     fn start(tab: &str, sequence: u64) -> AgentFrameStart {
@@ -96,7 +96,7 @@ mod tests {
             total_bytes: 4,
         }
     }
-    async fn send_frame(stream: &mut UnixStream, start: AgentFrameStart) {
+    async fn send_frame(stream: &mut LocalStream, start: AgentFrameStart) {
         stream.write_all(&start.encode().unwrap()).await.unwrap();
         stream
             .write_all(

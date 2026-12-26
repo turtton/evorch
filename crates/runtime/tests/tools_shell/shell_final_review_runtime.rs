@@ -101,8 +101,10 @@ enum Purpose {
     },
 }
 
-/// A test model whose automatic review answers from the exact JSON payload it was sent: it
-/// approves a merge only when the payload itself carries the purpose, the matching final-review
+/// A test model stricter than the production instruction: the shell review does not require this
+/// evidence (#2035), so these tests only prove which evidence reaches the reviewer and that a
+/// refusal stops the merge. Its automatic review answers from the exact JSON payload it was sent:
+/// it approves a merge only when the payload itself carries the purpose, the matching final-review
 /// approvals for the pinned head, and an open, non-draft pull request with no failing or pending
 /// check. When a required check is named, it also needs that check listed as passing in the
 /// payload (#2019: `checks.required_checks`). Agent turns are scripted.

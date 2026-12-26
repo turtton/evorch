@@ -120,29 +120,6 @@ async fn wait_stage(core: &RestartCoordinator, stage: PreparationStage) {
     }
 }
 
-// A held blocking receive disables Tokio's idle auto-advance. Only explicit
-// advance() moves the test clock while this guard is alive.
-pub(super) struct ManualClock(Option<std::sync::mpsc::Sender<()>>);
-impl ManualClock {
-    pub(super) async fn pause() -> Self {
-        let (release, hold) = std::sync::mpsc::channel();
-        let (entered, observed) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            entered.send(()).unwrap();
-            let _ = hold.recv();
-        });
-        observed.await.unwrap();
-        tokio::time::pause();
-        Self(Some(release))
-    }
-}
-impl Drop for ManualClock {
-    fn drop(&mut self) {
-        drop(self.0.take());
-        tokio::time::resume();
-    }
-}
-
 #[tokio::test]
 async fn natural_deadline_and_force_deadline_keep_the_original_inflight_provider() {
     for interrupt_on_timeout in [false, true] {

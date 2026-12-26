@@ -285,7 +285,9 @@ impl Fixture {
                     failure_episode: None,
                     status: event_bus::LaneStatus::Ready,
                     summary: "ready".into(),
-                    artifact_refs: vec!["artifact.txt".into()],
+                    artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                        path: "artifact.txt".into(),
+                    }],
                     needs_human: false,
                     question_refs: vec![],
                     reason_code: None,
@@ -1420,7 +1422,9 @@ fn commit_fixture(f: &Fixture) -> (String, String) {
                 failure_episode: None,
                 status: event_bus::LaneStatus::Ready,
                 summary: "committed".into(),
-                artifact_refs: vec!["artifact.txt".into()],
+                artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                    path: "artifact.txt".into(),
+                }],
                 needs_human: false,
                 question_refs: vec![],
                 reason_code: None,
@@ -1515,7 +1519,9 @@ async fn a_brief_and_ready_update_between_the_lane_and_target_reads_is_rejected(
                         failure_episode: None,
                         status: event_bus::LaneStatus::Ready,
                         summary: "ready for the revised brief".into(),
-                        artifact_refs: vec!["artifact.txt".into()],
+                        artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                            path: "artifact.txt".into(),
+                        }],
                         needs_human: false,
                         question_refs: vec![],
                         reason_code: None,
@@ -1620,5 +1626,146 @@ async fn verify_still_starts_with_a_caveat_when_pr_refresh_times_out() {
     );
     service.shutdown();
     drop(gate);
+    f.cleanup().await;
+}
+
+/// A Ready for the lane that pins `artifact.txt`'s contents, with the references given.
+fn append_ready_with(f: &Fixture, refs: Vec<event_bus::LaneArtifactRef>) {
+    f.storage
+        .handle()
+        .append_lane_report_with_delivery(
+            f.lane.lane_id.clone(),
+            1,
+            event_bus::LaneReportInput {
+                artifact_revision: Some(ArtifactRevision::Sha256(format!(
+                    "{:x}",
+                    Sha256::digest(b"verified contents")
+                ))),
+                failure_episode: None,
+                status: event_bus::LaneStatus::Ready,
+                summary: "ready".into(),
+                artifact_refs: refs,
+                needs_human: false,
+                question_refs: vec![],
+                reason_code: None,
+                producer: event_bus::lane::LaneReportProducer::LaneAgent,
+            },
+            crate::run_store::review_time_ns(),
+        )
+        .unwrap();
+}
+
+/// Rewrites the stored references of report `seq` as another build would have written them. The
+/// immutability trigger is dropped and restored in one transaction, never left off.
+fn rewrite_refs_in_place(f: &Fixture, seq: u64, refs: &str) {
+    let mut conn = rusqlite::Connection::open(f.dir.path().join("lanes.db")).unwrap();
+    let tx = conn.transaction().unwrap();
+    let trigger: String = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.execute_batch("DROP TRIGGER lane_reports_immutable")
+        .unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE lane_reports SET artifact_refs_json=?2 WHERE report_seq=?1",
+            rusqlite::params![seq, refs],
+        )
+        .unwrap(),
+        1
+    );
+    tx.execute_batch(&trigger).unwrap();
+    tx.commit().unwrap();
+}
+
+fn changed(v: &LaneVerification) -> bool {
+    v.caveats.iter().any(|c| c.contains("artifact differs"))
+}
+fn unobserved(v: &LaneVerification) -> bool {
+    v.caveats
+        .iter()
+        .any(|c| c.contains("could not be observed"))
+}
+
+// Given: a Ready pinning a SHA-256, whose one reference an earlier build stored as a string
+// When: a review starts with the file as pinned, and again after it was edited
+// Then: the string is the file's path, exactly as a path reference is: no caveat, then "differs"
+#[tokio::test]
+async fn an_earlier_builds_string_reference_is_checked_as_the_path_it_names() {
+    let f = Fixture::new(Mode::Approve).await;
+    append_ready_with(
+        &f,
+        vec![event_bus::LaneArtifactRef::Path {
+            path: "artifact.txt".into(),
+        }],
+    );
+    rewrite_refs_in_place(&f, 2, r#"["artifact.txt"]"#);
+    let intact = f.verify().await;
+    assert!(
+        !changed(&intact) && !unobserved(&intact),
+        "{:?}",
+        intact.caveats
+    );
+    std::fs::write(f.dir.path().join("artifact.txt"), b"edited since the Ready").unwrap();
+    let edited = f.verify().await;
+    assert!(changed(&edited), "{:?}", edited.caveats);
+    f.cleanup().await;
+}
+
+// Given: a Ready pinning a SHA-256 whose one reference is a URL, an artifact or a pull request
+// When: a review starts, with a file the SHA-256 matches in the lane's directory
+// Then: no file is looked for: the review starts with the caveat that the artifact could not be
+//       observed, never a path made of the reference
+#[tokio::test]
+async fn a_reference_that_is_not_a_file_is_never_taken_for_one() {
+    use event_bus::LaneArtifactRef;
+    let f = Fixture::new(Mode::Approve).await;
+    for reference in [
+        LaneArtifactRef::Url {
+            url: "https://example.test/artifact.txt".into(),
+        },
+        LaneArtifactRef::Artifact {
+            id: format!("artifact-{}", "a".repeat(32)),
+        },
+        LaneArtifactRef::PullRequest {
+            repo: "owner/repo".into(),
+            number: 1,
+        },
+    ] {
+        append_ready_with(&f, vec![reference.clone()]);
+        let v = f.verify().await;
+        assert!(unobserved(&v), "{reference:?}: {:?}", v.caveats);
+        assert!(!changed(&v), "{reference:?}: {:?}", v.caveats);
+    }
+    f.cleanup().await;
+}
+
+// Given: the Ready a review would be about no longer decodes
+// When: the review is requested for it
+// Then: it is refused as a failure to read that report; no other report stands in for it
+#[tokio::test]
+async fn a_review_of_a_ready_that_cannot_be_decoded_is_refused_and_no_other_report_stands_in() {
+    let f = Fixture::new(Mode::Approve).await;
+    rewrite_refs_in_place(
+        &f,
+        1,
+        r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#,
+    );
+    let error = f
+        .runtime
+        .verify_lane(f.lead, &f.lane.lane_id, 1)
+        .await
+        .unwrap_err();
+    assert_ne!(error.code, "stale_ready", "{error:?}");
+    assert!(
+        f.storage
+            .handle()
+            .lane_report(&f.lane.lane_id, 1)
+            .unwrap_err()
+            .is_data_decode_error()
+    );
     f.cleanup().await;
 }

@@ -318,7 +318,8 @@ fn assert_partial(backend: Backend, response: &ChatResponse, reason: FinishReaso
         response.message.content,
         vec![
             ContentBlock::Reasoning {
-                text: "thinking".into()
+                text: "thinking".into(),
+                replay: None,
             },
             ContentBlock::Text {
                 text: "partial".into()

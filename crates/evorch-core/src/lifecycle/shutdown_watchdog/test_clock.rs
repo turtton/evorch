@@ -3,6 +3,7 @@
 //! evidence. In particular they do not fabricate a ShutdownInbox/private token.
 use super::state::{deadline_of, kind_of};
 use super::*;
+use std::os::fd::RawFd;
 use std::sync::{
     atomic::AtomicU64,
     mpsc::{Receiver, Sender},

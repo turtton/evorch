@@ -341,9 +341,7 @@ fn report_json(conn: &Connection, lane: &LaneRecord, seq: u64) -> Result<Value, 
     let report = if seq == 0 {
         None
     } else {
-        crate::repo::lanes::reports(conn, &lane.lane_id, seq - 1, 1)?
-            .into_iter()
-            .next()
+        crate::repo::lanes::report_at(conn, &lane.lane_id, seq)?
     };
     Ok(report.map_or(Value::Null, |r| {
         json!({

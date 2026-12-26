@@ -172,17 +172,21 @@ fn record_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<LaneRecord> {
     })
 }
 
+fn json_list<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Vec<T>> {
+    let text: String = row.get(index)?;
+    serde_json::from_str(&text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 fn report_from_row(row: &Row<'_>) -> rusqlite::Result<LaneReport> {
-    let json_list = |index: usize| -> rusqlite::Result<Vec<String>> {
-        let text: String = row.get(index)?;
-        serde_json::from_str(&text).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                index,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })
-    };
     let status: String = row.get(2)?;
     let producer: String = row.get(8)?;
     Ok(LaneReport {
@@ -203,9 +207,9 @@ fn report_from_row(row: &Row<'_>) -> rusqlite::Result<LaneReport> {
         report_seq: count(row, 1)?,
         status: LaneStatus::parse(&status).ok_or_else(|| column_error(2, "status"))?,
         summary: row.get(3)?,
-        artifact_refs: json_list(4)?,
+        artifact_refs: json_list(row, 4)?,
         needs_human: row.get::<_, i64>(5)? != 0,
-        question_refs: json_list(6)?,
+        question_refs: json_list(row, 6)?,
         reason_code: row.get(7)?,
         producer: LaneReportProducer::parse(&producer)
             .ok_or_else(|| column_error(8, "producer"))?,
@@ -449,22 +453,81 @@ pub(crate) fn unstarted_excluding(
         .collect::<Result<_, _>>()?)
 }
 
+/// Reads report rows one by one: a row whose stored value does not decode is not an error of
+/// the read but a report that cannot be read: its sequence is added to `unreadable` (once,
+/// however many reads find it) and logged. Any other failure, including a database or SQL
+/// error, fails the read.
+fn read_reports(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    unreadable: &mut std::collections::BTreeSet<u64>,
+    warning: &'static str,
+) -> Result<Vec<LaneReport>, StorageError> {
+    let mut statement = conn.prepare(sql)?;
+    let mut reports = Vec::new();
+    for row in statement.query_map(params, |row| Ok((count(row, 1)?, report_from_row(row))))? {
+        let (seq, decoded) = row?;
+        match decoded {
+            Ok(report) => reports.push(report),
+            Err(error) => {
+                let error = StorageError::from(error);
+                if !error.is_data_decode_error() {
+                    return Err(error);
+                }
+                if unreadable.insert(seq) {
+                    tracing::warn!(report_seq = seq, error = %error, "{warning}");
+                }
+            }
+        }
+    }
+    Ok(reports)
+}
+
 pub(crate) fn reports(
     conn: &Connection,
     lane_id: &str,
     after_seq: u64,
     limit: usize,
-) -> Result<Vec<LaneReport>, StorageError> {
+) -> Result<crate::lanes::LaneReportPage, StorageError> {
     let limit = i64::try_from(limit.clamp(1, LANE_REPORTS_PAGE_MAX)).unwrap_or(1);
     let after = to_i64(after_seq, "report sequence")?;
-    let mut statement = conn.prepare(&format!(
-        "SELECT {REPORT_COLUMNS} FROM lane_reports WHERE lane_id = ?1 AND report_seq > ?2 \
-         AND lane_id IN (SELECT lane_id FROM lanes WHERE {LIVE}) \
-         ORDER BY report_seq LIMIT ?3"
-    ))?;
-    Ok(statement
-        .query_map(params![lane_id, after, limit], report_from_row)?
-        .collect::<Result<_, _>>()?)
+    let mut unreadable = std::collections::BTreeSet::new();
+    let reports = read_reports(
+        conn,
+        &format!(
+            "SELECT {REPORT_COLUMNS} FROM lane_reports WHERE lane_id = ?1 AND report_seq > ?2 \
+             AND lane_id IN (SELECT lane_id FROM lanes WHERE {LIVE}) \
+             ORDER BY report_seq LIMIT ?3"
+        ),
+        &[&lane_id, &after, &limit],
+        &mut unreadable,
+        "lane report cannot be decoded; left out of the history page",
+    )?;
+    Ok(crate::lanes::LaneReportPage {
+        reports,
+        unreadable: unreadable.into_iter().collect(),
+    })
+}
+
+/// The report with exactly this sequence. A row that does not decode is an error, and no other
+/// report stands in for a missing one.
+pub(crate) fn report_at(
+    conn: &Connection,
+    lane_id: &str,
+    seq: u64,
+) -> Result<Option<LaneReport>, StorageError> {
+    let seq = to_i64(seq, "report sequence")?;
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {REPORT_COLUMNS} FROM lane_reports WHERE lane_id = ?1 AND report_seq = ?2 \
+                 AND lane_id IN (SELECT lane_id FROM lanes WHERE {LIVE})"
+            ),
+            params![lane_id, seq],
+            report_from_row,
+        )
+        .optional()?)
 }
 
 /// Counts the relation receipts of a lane and, apart, those it cannot classify.
@@ -969,7 +1032,12 @@ pub(crate) fn append_report_in_transaction(
         report_seq: seq,
         status: input.status,
         summary: input.summary.clone(),
-        artifact_refs: input.artifact_refs.clone(),
+        artifact_refs: input
+            .artifact_refs
+            .iter()
+            .cloned()
+            .map(event_bus::LaneReportArtifactRef::Typed)
+            .collect(),
         needs_human: input.needs_human,
         question_refs: input.question_refs.clone(),
         reason_code: input.reason_code.clone(),
@@ -1255,6 +1323,23 @@ fn item(
     })
 }
 
+/// The latest report of a cluster lane as its state carried it, completed with the fields the
+/// state leaves out.
+fn remote_report(
+    lane: &crate::federation_link::FedLane,
+    report: &serde_json::Value,
+) -> Result<LaneReport, serde_json::Error> {
+    let mut report = report.clone();
+    let Some(fields) = report.as_object_mut() else {
+        return Err(serde::de::Error::custom("a report that is not an object"));
+    };
+    fields.insert("lane_id".into(), serde_json::json!(lane.lane_id));
+    fields.insert("question_refs".into(), serde_json::json!([]));
+    fields.insert("producer".into(), serde_json::json!("lane_agent"));
+    fields.insert("created_at_ns".into(), serde_json::json!(lane.activity_ns));
+    serde_json::from_value(report)
+}
+
 /// A lane running on a cluster core as a listing entry: the cluster's own values from its last
 /// status read, and what the link is doing for it.
 fn remote_item(
@@ -1268,17 +1353,22 @@ fn remote_item(
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
     };
-    let latest_report = current
-        .get("latest_report")
-        .filter(|r| r.is_object())
-        .and_then(|report| {
-            let mut report = report.clone();
-            report["lane_id"] = serde_json::json!(lane.lane_id);
-            report["question_refs"] = serde_json::json!([]);
-            report["producer"] = serde_json::json!("lane_agent");
-            report["created_at_ns"] = serde_json::json!(lane.activity_ns);
-            serde_json::from_value(report).ok()
-        });
+    // A report the cluster sent that this build cannot decode (a form it does not know, or a
+    // value of another type) is unreadable, never "no report": only an absent or null one is that.
+    let (latest_report, report_undecodable) = match current.get("latest_report") {
+        None | Some(serde_json::Value::Null) => (None, false),
+        Some(report) => match remote_report(lane, report) {
+            Ok(report) => (Some(report), false),
+            Err(error) => {
+                tracing::warn!(
+                    lane_id = %lane.lane_id,
+                    %error,
+                    "cluster lane latest report cannot be decoded; listed as unreadable"
+                );
+                (None, true)
+            }
+        },
+    };
     let execution = crate::repo::federation_link::execution(conn, lane)?;
     Ok(LaneListItem {
         lane_id: lane.lane_id.clone(),
@@ -1296,10 +1386,11 @@ fn remote_item(
         last_activity_at_ns: lane.activity_ns,
         latest_report,
         // The mark the cluster put into the state it sent (#1899); absent or false is readable.
-        latest_report_unreadable: current
-            .get("latest_report_unreadable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+        latest_report_unreadable: report_undecodable
+            || current
+                .get("latest_report_unreadable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
         execution: Some(serde_json::to_value(execution).unwrap_or(serde_json::Value::Null)),
     })
 }
@@ -1841,10 +1932,16 @@ pub(crate) fn group_context(
     };
     let mut rows: std::collections::BTreeMap<u64, crate::lanes::QuestionContextRow> =
         std::collections::BTreeMap::new();
+    let mut unreadable = std::collections::BTreeSet::new();
     let mut collect = |sql: String, params: &[&dyn rusqlite::ToSql]| -> Result<(), StorageError> {
-        let mut statement = conn.prepare(&sql)?;
-        for report in statement.query_map(params, report_from_row)? {
-            let report = report?;
+        let found = read_reports(
+            conn,
+            &sql,
+            params,
+            &mut unreadable,
+            "lane report cannot be decoded; left out of the question context",
+        )?;
+        for report in found {
             let explicit = report
                 .question_refs
                 .iter()
@@ -1876,7 +1973,8 @@ pub(crate) fn group_context(
     collect(
         format!(
             "SELECT {REPORT_COLUMNS} FROM lane_reports r WHERE lane_id = ?1 AND EXISTS (\
-             SELECT 1 FROM json_each(r.question_refs_json) a JOIN json_each(?2) b ON a.value = b.value) \
+             SELECT 1 FROM json_each(CASE WHEN json_valid(r.question_refs_json) THEN r.question_refs_json ELSE '[]' END) a \
+             JOIN json_each(?2) b ON a.value = b.value) \
              ORDER BY report_seq DESC LIMIT ?3"
         ),
         &[&lane_id, &ids, &(GROUP_CONTEXT_SIDE * 2)],
@@ -1884,6 +1982,7 @@ pub(crate) fn group_context(
     Ok(Some(crate::lanes::QuestionGroupReports {
         lane_thread_id,
         reports: rows.into_values().collect(),
+        unreadable: unreadable.into_iter().collect(),
     }))
 }
 

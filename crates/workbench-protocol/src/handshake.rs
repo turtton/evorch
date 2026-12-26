@@ -155,18 +155,23 @@ impl ProtocolVersion {
     /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
     /// Version 65 adds `EvaluationGroupSummary::member_counts` and `EvaluationGroupSummary::trial_counts`, which an
     /// earlier peer cannot decode (it denies unknown fields).
-    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it
-    /// denies unknown fields).
+    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it denies
+    /// unknown fields).
     /// Version 67 adds `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
     /// `ProviderInput::OpenaiCompatible::supports_fast` (Custom providers offer Fast only when it is
     /// turned on), which an earlier peer cannot decode (it denies unknown fields).
     /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
     /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and variants).
+    /// Version 69 makes every settings save of the user configuration apply it to the running core;
+    /// an earlier core leaves that to `reload_models`, which a version 69 client offers only after a
+    /// failed apply.
+    /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
+    /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
+    /// fields).
     /// Version 71 adds `PlanNodeView::link` (`PlanNodeLink`) and `PlanSummary::lane_leaves` to the
     /// conversation plan views and raises the bound of a conversation plan tree page to 48 KiB,
-    /// which an earlier peer refuses (its bound is 16 KiB). (Provisional number: the final one is
-    /// assigned when this lands.)
+    /// which an earlier peer refuses (its bound is 16 KiB).
     pub const CURRENT: Self = Self(71);
 }
 

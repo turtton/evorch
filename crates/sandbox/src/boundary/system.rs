@@ -214,7 +214,7 @@ fn is_developer_dir(path: &Path) -> bool {
     path == Path::new(COMMAND_LINE_TOOLS) || in_bundle
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{PathAccess, SandboxBoundary};

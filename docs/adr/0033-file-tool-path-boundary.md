@@ -359,3 +359,25 @@ A lane Worker merging a PR under a recorded standing authorization was refused: 
 - **Payload and manifest.** `context.evorch_final_reviews` sits beside `run_verification` and holds a source string (harness extraction of the Reviewers' own declarations, not a GitHub review decision, a CI result, permission or a proof of the goal or safety), the repository, PR number and head SHA, and the aligned `reviews` entries (implementation Worker ID, Reviewer ID, declared role, verdict). The IDs come from the registration. Output bodies, findings and logs are never sent. The manifest records an independent `Option<Digest>` under the same rule as `harness_facts` and `run_verification` (SHA-256 and byte length of the compact JSON value); the manifest version is unchanged, the existing item and its digest are unchanged, and absent items are omitted from both the payload and the manifest. Without the item the sent JSON is byte-identical to before.
 - **Invalidation.** When the item was presented, the review keeps the comparison value of its sources for the review's duration (parent, thread, basis, target, Reviewer and Worker IDs, completion kind, completion generation and the existing output reference; never the output body). The selection is re-run before fallback and after the model's or the human's answer, including newly matching candidates. A disappeared output, a new generation (even with identical text), a different verdict, an added or removed Reviewer, or an unreadable set voids the approval as a context change; it neither counts a denial nor resets the denial streak, and a stale input is not handed to fallback or to a pending human approval.
 - **Not covered.** The item establishes only which registered run's current completed output the line was read from, and that the Reviewer declared it for that head. It cannot exclude a Reviewer copying a line from the Worker's output or from a request. It does not guarantee that the Reviewer inspected the actual diff, does not decide C1 or whether both roles were covered, does not know GitHub's required check set, and does not enforce a natural-language authorization: the user's permission still comes only from stored user input, and these items never widen it. Outputs over the limits, restored or old registrations and lost observations are not recovered. Whether a model approves or refuses from the item depends on the model; CI tests cover the review input and the scripted decision path.
+
+### Amendment (2026-12-25): the shell review judges only environmental danger and explicit user refusals (#2035)
+
+The `auto` review of a shell call decides two questions: does the call endanger the
+environment, and has the real user explicitly refused this action? It does not check
+authorization, procedure or progress.
+
+- Shell only; file, web and upload reviews are unchanged.
+- For shell calls this replaces the goal comparison (2026-12-03), the standing-authorization
+  rules (2026-12-19) and the harness evidence demanded for cleanup. The evidence of
+  2026-12-18, -22 and -24 is still collected but optional: it matters only when it shows a
+  danger or an unmet condition of a user's refusal.
+- Refusals come from the user's own words (requests, lead thread), AGENTS.md,
+  `auto_review_prompt` and explicit lane brief constraints, never from delegation text or
+  justification. A conditional refusal applies only when the condition is shown unmet;
+  conditions of an earlier permission are not refusals.
+- Danger is stated as principles. Boundary examples only: `git branch -D` is routine;
+  `--force-with-lease` to the work's own unprotected PR branch is routine; forced or direct
+  worktree removal and `gh pr merge --admin` are refused.
+- Safety rules, verdict fields and code thresholds are unchanged.
+- Accepted risks: an injected agent can do unrelated routine work in the same repository; a
+  refusal works only when the command shows the action; `-D` of an unpushed branch can lose work.

@@ -11,7 +11,7 @@ use std::{
     },
 };
 use workbench_host::{bootstrap::services::BackgroundServices, projects::StaticProjects};
-struct ParkedModel {
+pub(crate) struct ParkedModel {
     admissions: AtomicUsize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
@@ -107,6 +107,117 @@ async fn available_catalog(options: &BootstrapOptions) -> RecoveryCatalog {
     .unwrap();
     services.shutdown().await.unwrap();
     catalog
+}
+
+/// What [`prepared_planned_graph`] left behind.
+pub(crate) struct PreparedGraph {
+    pub(crate) manifest: String,
+    pub(crate) run: runtime::RunId,
+    pub(crate) model: Arc<ParkedModel>,
+}
+/// A planned successor that prepared a captured chat and stopped before activating it: the
+/// database, the trusted project at `project`, the thread binding and the project catalog stay
+/// in `options.config_dir` for the next core, and every handle here is closed again.
+pub(crate) async fn prepared_planned_graph(
+    options: &BootstrapOptions,
+    config: &storage::StorageConfig,
+    project: &std::path::Path,
+) -> PreparedGraph {
+    let leases = storage::shared_with_wait(
+        &config.db_path,
+        &options.ownership_root,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    let storage =
+        storage::Storage::open_with_lease(config.clone(), leases.db_lease().unwrap()).unwrap();
+    let writer = storage.handle();
+    let model = Arc::new(ParkedModel::default());
+    let source = runtime(config, &writer, model.clone());
+    let run = source
+        .delegate_chat(
+            "thread",
+            Role::Orchestrator,
+            "park".into(),
+            RunConfig {
+                project_root: Some(project.to_path_buf()),
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    model.entered.notified().await;
+    source.request_quiesce();
+    model.release.add_permits(1);
+    source.wait_quiesced().await.unwrap();
+    let fence = source.fence_dispatch_restart().await.unwrap();
+    source.drain_dispatch_tails(&fence).await.unwrap();
+    let records = source
+        .capture_recovery_records(
+            &fence,
+            &BTreeMap::from([(
+                run,
+                RecoveryRecipe {
+                    settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                    policy: ResumePolicy::CoreOwned,
+                    goal_id: None,
+                    lane: None,
+                    descriptor: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let manifests = source
+        .save_recovery_graph("manual-resume", &records)
+        .unwrap();
+    writer
+        .upsert_thread_runtime(&storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+            root_run_id: Some(run.to_string()),
+            chat_role: Some(Role::Orchestrator.name().into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut projects = StaticProjects::default();
+    projects.insert(
+        &workbench_protocol::ids::ProjectId::new("fixture-project").unwrap(),
+        project.to_path_buf(),
+    );
+    let catalog = available_catalog(options).await;
+    let successor = runtime(config, &writer, model.clone());
+    let coordinator = StartupCoordinator::new(
+        StartupInputs {
+            runtime: &successor,
+            storage: config,
+            writer: &writer,
+            options,
+            projects: &projects,
+        },
+        leases
+            .recovery_startup_complete(&config.db_path, &options.ownership_root)
+            .unwrap(),
+        catalog,
+    )
+    .unwrap();
+    coordinator.prepare(&manifests[0]).unwrap();
+    assert_eq!(
+        storage::Database::open(config)
+            .unwrap()
+            .recovery_claims()
+            .unwrap()[0]
+            .state,
+        RecoveryClaimState::Prepared
+    );
+    drop(coordinator);
+    drop((successor, source, storage, leases));
+    PreparedGraph {
+        manifest: manifests[0].clone(),
+        run,
+        model,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

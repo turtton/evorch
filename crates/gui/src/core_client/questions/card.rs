@@ -645,6 +645,20 @@ fn context_lines(
 ) {
     match context {
         Some(QuestionContext::Loaded(found)) => {
+            // Said once, on the side above the question, even when no report could be shown.
+            if !after && found.unreadable_reports > 0 {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} of the lane's reports could not be read",
+                            found.unreadable_reports
+                        ))
+                        .small()
+                        .color(palette().WARNING_FG),
+                    )
+                    .wrap(),
+                );
+            }
             let wanted = if after {
                 QuestionContextPlacement::After
             } else {

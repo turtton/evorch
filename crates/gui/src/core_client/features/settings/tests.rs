@@ -183,6 +183,20 @@ pub(super) fn loaded(applied: char) -> Harness<'static, Screen> {
     screen
 }
 
+/// A screen whose last apply failed, with Model Settings open: "Try again" is drawn there and
+/// nowhere else.
+pub(super) fn failed_apply() -> Harness<'static, Screen> {
+    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        first[0].tag,
+        snapshot_of('a', None, Some("the project did not load")),
+    );
+    open_modal(&mut screen, "Providers");
+    screen
+}
+
 pub(super) fn settings_command(
     action: &crate::core_client::features::FeatureAction,
 ) -> &SettingsCommand {
@@ -291,7 +305,7 @@ pub(super) fn type_into_document(screen: &mut Harness<'static, Screen>, text: &s
 #[test]
 fn what_is_saved_and_what_is_applied_are_shown_apart() {
     let screen = loaded('b');
-    screen.get_by_label("Saved settings are not applied to the running core yet.");
+    screen.get_by_label("The saved file is not applied to the running core: it changed outside Model Settings. Save a change or restart the core to apply it.");
     // The way to the model sections is the menu, not a button of this tab.
     for tab in ["Providers", "Routing", "Agent roles"] {
         assert!(screen.query_by_label(tab).is_none(), "{tab}");
@@ -300,6 +314,44 @@ fn what_is_saved_and_what_is_applied_are_shown_apart() {
 
     let screen = loaded('a');
     screen.get_by_label("Saved settings are applied.");
+}
+
+/// Whether a button or text with this label is drawn.
+fn shown(screen: &Harness<'static, Screen>, label: &str) -> bool {
+    screen.query_all_by_label_contains(label).next().is_some()
+}
+
+// Given: saves that apply themselves
+// When: the screens are drawn applied, saved-but-behind, and after an apply failed
+// Then: no Reload models button exists in any state; Try again is drawn once, in the Model
+//       Settings navigation, and only while the apply failed; the Config file tab says where it is
+#[test]
+fn reload_models_is_gone_and_try_again_is_only_in_model_settings_while_an_apply_failed() {
+    for saved in ['a', 'b'] {
+        let mut screen = loaded(saved);
+        assert!(!shown(&screen, "Reload models") && !shown(&screen, "Try again"));
+        for tab in ["Providers", "Routing", "Agent roles"] {
+            open_modal(&mut screen, tab);
+            assert!(
+                !shown(&screen, "Reload models") && !shown(&screen, "Try again"),
+                "{tab}"
+            );
+        }
+    }
+
+    let mut screen = failed_apply();
+    for tab in ["Providers", "Routing", "Agent roles"] {
+        open_modal(&mut screen, tab);
+        assert!(!shown(&screen, "Reload models"), "{tab}");
+        assert_eq!(screen.query_all_by_label("Try again").count(), 1, "{tab}");
+    }
+    screen.get_by_label("Close").click();
+    screen.run_steps(3);
+    assert!(!shown(&screen, "Reload models") && !screen.query_by_label("Try again").is_some());
+    assert!(shown(
+        &screen,
+        "Fix the cause and save again, or press Try again in Model Settings."
+    ));
 }
 
 /// A reload that failed part-way leaves the models a mixture: the screen says
@@ -315,7 +367,7 @@ fn an_unknown_applied_state_is_shown_with_its_reason_not_as_applied() {
         snapshot_of('a', None, Some("the project did not load")),
     );
     screen.get_by_label(
-        "The applied state is unknown (the last reload failed: the project did not load). Reload models.",
+        "Applying the saved settings to the running core failed: the project did not load. Fix the cause and save again, or press Try again in Model Settings.",
     );
     assert!(
         screen
@@ -324,7 +376,7 @@ fn an_unknown_applied_state_is_shown_with_its_reason_not_as_applied() {
     );
     assert!(
         screen
-            .query_by_label("Saved settings are not applied to the running core yet.")
+            .query_by_label("The saved file is not applied to the running core: it changed outside Model Settings. Save a change or restart the core to apply it.")
             .is_none()
     );
 }
@@ -426,7 +478,7 @@ fn a_refused_save_keeps_the_draft_and_says_why() {
 }
 
 #[test]
-fn a_finished_save_asks_for_the_reload_and_the_reload_reports_its_end() {
+fn a_save_is_applied_by_the_core_and_a_failed_apply_offers_try_again() {
     let mut screen = loaded('a');
     type_into_document(&mut screen, "# edited\n");
     screen.get_by_label("Save file").click();
@@ -443,9 +495,11 @@ fn a_finished_save_asks_for_the_reload_and_the_reload_reports_its_end() {
             OperationState::Ready,
         )),
     );
-    screen.get_by_label("Saved. Reload models to apply it.");
+    screen.get_by_label("Saved. The model settings are applied to the running core.");
 
-    screen.get_by_label("Reload models").click();
+    // A failed apply is the only time the screen offers a retry.
+    let mut screen = failed_apply();
+    screen.get_by_label("Try again").click();
     let sent = asked(&mut screen);
     let reload = sent
         .iter()
@@ -482,8 +536,8 @@ fn a_finished_save_asks_for_the_reload_and_the_reload_reports_its_end() {
 
 #[test]
 fn a_lost_reply_or_a_reconnect_asks_for_the_operation_and_does_not_resend() {
-    let mut screen = loaded('a');
-    screen.get_by_label("Reload models").click();
+    let mut screen = failed_apply();
+    screen.get_by_label("Try again").click();
     let sent = asked(&mut screen);
     let SettingsCommand::ReloadModels(reload) = settings_command(&sent[0]).clone() else {
         panic!("a reload was expected");
@@ -514,8 +568,8 @@ fn a_lost_reply_or_a_reconnect_asks_for_the_operation_and_does_not_resend() {
     );
 
     // A running operation survives a new snapshot as a question, not a command.
-    let mut screen = loaded('a');
-    screen.get_by_label("Reload models").click();
+    let mut screen = failed_apply();
+    screen.get_by_label("Try again").click();
     let sent = asked(&mut screen);
     answer(&mut screen, sent[0].tag, ok_command());
     screen.state_mut().feature.reset();
@@ -572,12 +626,6 @@ fn a_save_whose_end_was_lost_with_a_core_restart_is_unknown_and_keeps_the_draft(
             .is_some()
     );
     screen.get_by_role(Role::MultilineTextInput);
-    assert!(
-        !screen
-            .get_by_label("Reload models")
-            .accesskit_node()
-            .is_disabled()
-    );
     let again = asked(&mut screen);
     let snapshot_query = again
         .iter()
@@ -661,8 +709,8 @@ fn text_typed_while_a_save_runs_is_not_discarded_when_the_save_ends() {
 
 #[test]
 fn a_pending_reply_arriving_after_the_end_does_not_make_the_screen_busy_again() {
-    let mut screen = loaded('a');
-    screen.get_by_label("Reload models").click();
+    let mut screen = failed_apply();
+    screen.get_by_label("Try again").click();
     let sent = asked(&mut screen);
     let SettingsCommand::ReloadModels(reload) = settings_command(&sent[0]).clone() else {
         panic!("a reload was expected");
@@ -782,7 +830,7 @@ fn an_edited_provider_is_saved_with_its_revision_and_the_outcome_is_shown() {
     screen.run_steps(2);
     answer_with_written_snapshot(&mut screen);
     screen.run_steps(4);
-    screen.get_by_label("Provider settings updated. Reload models to apply them.");
+    screen.get_by_label("Provider settings saved and applied to the running core.");
     assert!(
         screen.get_by_label("Save").accesskit_node().is_disabled(),
         "the saved provider is open again as saved, with nothing to save"
@@ -1763,8 +1811,8 @@ fn closing_while_reconnecting_asks_before_dropping_edits() {
 // Then: the screen is not left busy, and the error is shown
 #[test]
 fn an_operation_that_cannot_be_asked_for_does_not_keep_the_screen_busy() {
-    let mut screen = loaded('a');
-    screen.get_by_label("Reload models").click();
+    let mut screen = failed_apply();
+    screen.get_by_label("Try again").click();
     let sent = asked(&mut screen);
     answer(
         &mut screen,
@@ -1785,7 +1833,7 @@ fn an_operation_that_cannot_be_asked_for_does_not_keep_the_screen_busy() {
     assert!(screen.query_by_label("Working…").is_none());
     assert!(
         !screen
-            .get_by_label("Reload models")
+            .get_by_label("Try again")
             .accesskit_node()
             .is_disabled()
     );
@@ -1797,13 +1845,13 @@ fn an_operation_that_cannot_be_asked_for_does_not_keep_the_screen_busy() {
     );
 }
 
-// Given: a reload that is running and no settings modal
+// Given: a re-read that is running and no settings modal
 // When: the footer menu asks for the Routing tab
 // Then: the modal opens on it
 #[test]
 fn the_footer_opens_the_modal_while_an_operation_runs() {
     let mut screen = loaded('a');
-    screen.get_by_label("Reload models").click();
+    screen.get_by_label("Re-read file").click();
     let sent = asked(&mut screen);
     answer(&mut screen, sent[0].tag, ok_command());
     screen.get_by_label("Working…");
@@ -4968,4 +5016,51 @@ fn switching_off_archiving_of_closed_lanes_saves_only_that_value() {
     assert_eq!(cleanup.auto_archive_after_days, 0);
     assert_eq!(cleanup.archived_delete_after_days, 0);
     assert!(save.changes.pull_requests.is_none());
+}
+
+// Given: a whole-file save whose file was written but whose apply failed
+// When: its end reaches the screen
+// Then: the draft is the saved file (nothing left to save, no stale conflict), and the status says
+//       the apply failed
+#[test]
+fn a_document_save_whose_apply_failed_is_kept_as_saved() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "# edited\n");
+    screen.get_by_label("Save file").click();
+    let sent = asked(&mut screen);
+    let SettingsCommand::SaveDocument(save) = settings_command(&sent[0]).clone() else {
+        panic!("a document save was expected");
+    };
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveDocument,
+            OperationState::Pending,
+        )),
+    );
+    let mut ended = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveDocument,
+        OperationState::Failed {
+            code: ErrorCode::Internal,
+        },
+    );
+    ended.revision = Some(revision('b'));
+    ended.message = Some("the project did not load".into());
+    screen.state_mut().feature.event(&completed(ended));
+    screen.run_steps(4);
+
+    assert!(shown(
+        &screen,
+        "Saved, but applying it to the running core failed: the project did not load"
+    ));
+    assert!(
+        screen
+            .get_by_label("Save file")
+            .accesskit_node()
+            .is_disabled(),
+        "the edit is the saved file: nothing is left to save"
+    );
 }

@@ -132,6 +132,7 @@ async fn planned_evaluator_handoff(setup: Setup) -> Restarted {
             executed: 0,
             next_process: &|rig| setup.successor(rig),
             change: &change,
+            lane: None,
         },
         Ack::Seen,
     )

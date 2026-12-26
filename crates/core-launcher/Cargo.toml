@@ -31,8 +31,16 @@ rustix = { version = "1", features = ["process"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "rt", "net", "io-util", "macros"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
-test-socket-dir = { path = "../test-socket-dir" }
 rustix = { version = "1", features = ["event"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "process", "test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+test-socket-dir = { path = "../test-socket-dir" }
+
+[target.'cfg(windows)'.dev-dependencies]
+workbench-authority = { path = "../workbench-authority" }

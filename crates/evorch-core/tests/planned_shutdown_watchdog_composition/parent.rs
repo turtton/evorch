@@ -1,12 +1,14 @@
+#[cfg(target_os = "linux")]
+use std::{io::Write, path::Path};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    io::{BufRead, BufReader, Read},
     process::{Command, Stdio},
 };
 #[allow(dead_code)]
 #[path = "../../shared-test-support/exec_fixture.rs"]
 mod exec_fixture;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "../planned_shutdown_watchdog/support.rs"]
 mod product;
 use product::Child;
@@ -20,7 +22,13 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
     let root = tempfile::tempdir()?;
     let sockets = test_socket_dir::SocketDir::new();
     std::fs::create_dir(sockets.path().join("ipc"))?;
+    #[cfg(target_os = "linux")]
     let exe = exec_fixture::stripped_copy(
+        &std::env::current_exe()?,
+        &root.path().join("composition-worker"),
+    );
+    #[cfg(target_os = "macos")]
+    let exe = exec_fixture::mach_o_copy(
         &std::env::current_exe()?,
         &root.path().join("composition-worker"),
     );
@@ -60,11 +68,13 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             child.0.stderr.take().unwrap().read_to_string(&mut stderr)?;
             return Err(format!("worker ended before checkpoint: {stderr}").into());
         }
+        #[cfg(target_os = "linux")]
         if line.starts_with("PREEXEC") {
             assert_watchdog_thread(child.0.id());
             child.0.stdin.as_mut().unwrap().write_all(b"exec\n")?;
             child.0.stdin.take();
         }
+        #[cfg(target_os = "linux")]
         if matches!(case, "product_exec" | "product_planned_idle")
             && serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
@@ -91,11 +101,41 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             break;
         }
     }
+    // Only the clean-stop cells run on macOS, and they end at CLEAN_STOP_FINISHED above.
+    #[cfg(not(target_os = "linux"))]
+    return Err(
+        format!("{case}: a planned-shutdown cell is Linux-only ({adopted}, {scratch:?})").into(),
+    );
+    #[cfg(target_os = "linux")]
+    blocked(
+        case,
+        child,
+        stdout,
+        root.path(),
+        sockets.path(),
+        adopted,
+        scratch,
+        product_case,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn blocked(
+    case: &str,
+    mut child: Child,
+    mut stdout: BufReader<std::process::ChildStdout>,
+    root: &Path,
+    sockets: &Path,
+    adopted: bool,
+    scratch: Option<std::path::PathBuf>,
+    product_case: bool,
+) -> Result<(), workbench_host::bootstrap::BootstrapError> {
     assert_eq!(adopted, case.starts_with("planned_"));
     let thread_root = if product_case {
-        sockets.path().join("evorch/threads")
+        sockets.join("evorch/threads")
     } else {
-        sockets.path().join("owners")
+        sockets.join("owners")
     };
     assert!(!thread_root.join("owners.db").exists());
     let pending_only = matches!(
@@ -111,7 +151,7 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         assert_ne!(stdout.read_line(&mut line)?, 0);
         assert_eq!(line, "SHUTDOWN_CLEANUP\n");
     }
-    let transaction_before = transaction(root.path());
+    let transaction_before = transaction(root);
     let status = child.0.wait()?;
     let mut stderr = String::new();
     child.0.stderr.take().unwrap().read_to_string(&mut stderr)?;
@@ -135,12 +175,12 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         assert_eq!(status.code(), Some(74), "{case}: {stderr}");
         assert!(stderr.contains("planned shutdown exceeded 10s"), "{stderr}");
         assert!(!thread_root.join("owners.db").exists());
-        assert_transaction_retained(transaction_before, transaction(root.path()));
+        assert_transaction_retained(transaction_before, transaction(root));
         assert_eq!(std::fs::read(&scratch)?, b"watchdog-retained");
     }
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
     if case == "product_after_expiry" {
-        cold_after_expiry(root.path(), sockets.path(), &scratch)?;
+        cold_after_expiry(root, sockets, &scratch)?;
     }
     println!(
         "{case}: exit {}; completion/expiry disposition checked",
@@ -149,6 +189,7 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn assert_watchdog_thread(pid: u32) {
     let mut found = false;
     for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
@@ -169,6 +210,7 @@ fn assert_watchdog_thread(pid: u32) {
     }
     assert!(found, "OS watchdog must exist before exec");
 }
+#[cfg(target_os = "linux")]
 fn product_success(
     case: &str,
     mut child: Child,
@@ -204,6 +246,7 @@ fn product_success(
     println!("{case}: raw exec / inherited FD and mask validation / actual planned entry / exit0");
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn cold_after_expiry(
     root: &Path,
     sockets: &Path,
@@ -236,6 +279,7 @@ fn cold_after_expiry(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn transaction(root: &Path) -> storage::recovery::restart::RestartTransaction {
     storage::Database::open(&storage::StorageConfig {
         db_path: root.join("config/evorch-events.db"),
@@ -247,6 +291,7 @@ fn transaction(root: &Path) -> storage::recovery::restart::RestartTransaction {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn assert_transaction_retained(
     mut before: storage::recovery::restart::RestartTransaction,
     after: storage::recovery::restart::RestartTransaction,

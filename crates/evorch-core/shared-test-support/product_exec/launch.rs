@@ -1,10 +1,11 @@
 //! The product process: the artifact started through its ordinary entry with
 //! `--config-dir`, in an isolated environment, observed from outside.
+#[cfg(target_os = "linux")]
+use super::observe::{self, FdInfo, ProcInfo};
 use super::{
     artifact::ProductArtifact,
     env::{Footprint, IsolatedEnv},
     names::ENV_RENDERER_HELPER,
-    observe::{self, FdInfo, ProcInfo},
     process::{LaunchSpec, ManagedProcess, Report, WaitError},
 };
 use std::{
@@ -30,6 +31,7 @@ pub struct Ready {
     pub web: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct Observation {
     pub pid: i32,
@@ -182,6 +184,7 @@ impl ProductProcess<'_> {
     }
 
     /// PID, image, children and descriptors right now.
+    #[cfg(target_os = "linux")]
     pub fn observe(&mut self) -> Observation {
         let pid = self.pid();
         let exe = observe::process(pid).and_then(|p| p.exe);

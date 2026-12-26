@@ -476,6 +476,7 @@ fn build_step(
             }),
             Some("thinking") => blocks.push(ContentBlock::Reasoning {
                 text: block["thinking"].as_str().unwrap_or_default().to_owned(),
+                replay: None,
             }),
             // Opaque provider state with nothing to show or replay to another wire.
             Some("redacted_thinking") => {}
@@ -1157,7 +1158,10 @@ mod tests {
         assert_eq!(
             step.response.message.content,
             [
-                ContentBlock::Reasoning { text: "hmm".into() },
+                ContentBlock::Reasoning {
+                    text: "hmm".into(),
+                    replay: None,
+                },
                 ContentBlock::Text {
                     text: "on it".into()
                 },

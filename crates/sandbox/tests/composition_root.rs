@@ -1,4 +1,5 @@
 //! 本番用コンポジションルートによる、プラットフォームのサンドボックスでの構築を検証します。
+#![cfg(unix)]
 
 #[path = "../shared-test-support/platform.rs"]
 mod platform;

@@ -2607,13 +2607,48 @@ impl crate::agent_loop::LoopState {
         {
             body.push_str(LANE_HANDOVER_HEADER);
         }
+        // The report of every notice that names one, read before the body is built so that a
+        // reference line can say its report cannot be decoded. Same order as `missing`; `None`
+        // for a notice with no report to read (a hand-over, or no report on the notice) or when
+        // the lane has no such row, `Err` for a row that does not decode (#1880).
+        let mut reports = Vec::with_capacity(missing.len());
+        for notice in &missing {
+            let read = match notice.report_seq {
+                Some(seq) if !matches!(notice.kind, LaneNotificationKind::Handover { .. }) => {
+                    match store.handle.lane_report(&notice.lane_id, seq) {
+                        Ok(report) => report.map(Ok),
+                        // Like an oversized detail: the reference line stays, flagged, and the
+                        // lane earns no collection credit for this report.
+                        Err(e) if e.is_data_decode_error() => {
+                            tracing::warn!(
+                                lane_id = %notice.lane_id,
+                                notification_id = %notice.notification_id,
+                                report_seq = seq,
+                                "lane report detail cannot be decoded; delivered by reference only"
+                            );
+                            Some(Err(()))
+                        }
+                        Err(_) => return Err(LaneDeliveryNack::StorageFailed),
+                    }
+                }
+                _ => None,
+            };
+            reports.push(read);
+        }
         // Claim reserved all references and required answer blocks first. Report
         // details can only use the remainder; references alone earn no credit. A report that
-        // cannot be decoded is omitted the same way (#1880).
-        for notice in &missing {
-            body.push_str(
-                &serde_json::to_string(notice).map_err(|_| LaneDeliveryNack::StorageFailed)?,
-            );
+        // cannot be decoded is omitted the same way, and its reference line says so; the
+        // flag fits the header reserve for every reference of a page.
+        for (notice, read) in missing.iter().zip(&reports) {
+            let mut line =
+                serde_json::to_string(notice).map_err(|_| LaneDeliveryNack::StorageFailed)?;
+            if matches!(read, Some(Err(()))) {
+                debug_assert!(line.ends_with('}'));
+                line.pop();
+                line.push_str(storage::lane_delivery::LANE_REPORT_DECODE_MARK);
+                line.push('}');
+            }
+            body.push_str(&line);
             body.push('\n');
             if matches!(notice.kind, LaneNotificationKind::UserAnswered { .. }) {
                 append_user_answer(
@@ -2623,36 +2658,19 @@ impl crate::agent_loop::LoopState {
             }
         }
         let mut observed = Vec::new();
-        for notice in &missing {
+        for (notice, read) in missing.iter().zip(&reports) {
             // A hand-over is its reference line: its short summary is already there.
             if matches!(notice.kind, LaneNotificationKind::Handover { .. }) {
                 continue;
             }
             let mut value = serde_json::json!({"notification":notice});
-            if let Some(seq) = notice.report_seq {
-                let reports =
-                    match store
-                        .handle
-                        .lane_reports(&notice.lane_id, seq.saturating_sub(1), 1)
-                    {
-                        Ok(reports) => reports,
-                        // Like an oversized detail: the reference line above stays and the
-                        // lane earns no collection credit for this report.
-                        Err(e) if e.is_data_decode_error() => {
-                            tracing::warn!(
-                                lane_id = %notice.lane_id,
-                                notification_id = %notice.notification_id,
-                                report_seq = seq,
-                                "lane report detail cannot be decoded; delivered by reference only"
-                            );
-                            continue;
-                        }
-                        Err(_) => return Err(LaneDeliveryNack::StorageFailed),
-                    };
-                if let Some(report) = reports.first().filter(|r| r.report_seq == seq) {
+            match read {
+                Some(Ok(report)) => {
                     value["report"] = serde_json::to_value(report)
                         .map_err(|_| LaneDeliveryNack::StorageFailed)?;
                 }
+                Some(Err(())) => continue,
+                None => {}
             }
             let line =
                 serde_json::to_string(&value).map_err(|_| LaneDeliveryNack::StorageFailed)?;

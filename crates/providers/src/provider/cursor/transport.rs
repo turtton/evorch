@@ -395,14 +395,17 @@ impl Run {
                             self.telemetry.note_reasoning();
                         }
                         match self.content.last_mut() {
-                            Some(ContentBlock::Reasoning { text: previous }) if reasoning => {
+                            Some(ContentBlock::Reasoning { text: previous, .. }) if reasoning => {
                                 previous.push_str(&text)
                             }
                             Some(ContentBlock::Text { text: previous }) if !reasoning => {
                                 previous.push_str(&text)
                             }
                             _ => self.content.push(if reasoning {
-                                ContentBlock::Reasoning { text: text.clone() }
+                                ContentBlock::Reasoning {
+                                    text: text.clone(),
+                                    replay: None,
+                                }
                             } else {
                                 ContentBlock::Text { text: text.clone() }
                             }),

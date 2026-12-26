@@ -7,12 +7,12 @@
 
 use crate::error::TransportError;
 use std::future::Future;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 use tokio::net::UnixStream;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use workbench_protocol::framing::{FrameDecoder, FramingError};
 use workbench_protocol::limits::DEFAULT_FRAME_BYTES;
@@ -64,14 +64,14 @@ fn io_failure(operation: &str, error: &std::io::Error, level: tracing::Level) ->
     TransportError::Disconnected
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 /// Frames over a Unix domain socket (desktop GUI and CLI to the core).
 #[derive(Debug)]
 pub struct UnixTransport {
     stream: UnixStream,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 impl UnixTransport {
     pub fn new(stream: UnixStream) -> Self {
         Self { stream }
@@ -97,20 +97,20 @@ impl UnixTransport {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct UnixSink {
     write: OwnedWriteHalf,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct UnixSource {
     read: OwnedReadHalf,
     decoder: FrameDecoder,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 impl Transport for UnixTransport {
     type Sink = UnixSink;
     type Source = UnixSource;
@@ -127,7 +127,7 @@ impl Transport for UnixTransport {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 impl FrameSink for UnixSink {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), TransportError> {
         self.write
@@ -141,7 +141,7 @@ impl FrameSink for UnixSink {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 impl FrameSource for UnixSource {
     async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         let mut chunk = [0u8; 16 * 1024];
@@ -264,7 +264,7 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static> FrameSource for StreamSou
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

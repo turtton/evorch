@@ -1,0 +1,166 @@
+//! Chat Completions `reasoning_content` replay: built-in table, per-block marker and send rule.
+//!
+//! A Chat Completions client records, on each [`ContentBlock::Reasoning`] it produces, which
+//! model generated it and whether that model's own reasoning is resent ([`ReplayMarker`]).
+//! The serializer later decides per block with `sends`, from the stored marker and the
+//! request's actual model only, so no switch hook is needed.
+
+use std::fmt;
+
+use config::ReasoningReplay;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::message::{ContentBlock, Message};
+
+/// Which model generated a reasoning block and whether that model's own reasoning is resent.
+///
+/// Persisted in run records. Only a JSON object is accepted when decoding; see the `Deserialize`
+/// implementation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayMarker {
+    /// Model ID of the request that generated the block.
+    pub model: String,
+    /// Decision recorded at generation time.
+    pub decision: ReasoningReplay,
+}
+
+const MARKER_FIELDS: &[&str] = &["model", "decision"];
+
+impl<'de> Deserialize<'de> for ReplayMarker {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Derived struct decoding also accepts a sequence, and a derived unit enum accepts a
+        // single-key map. A stored marker has exactly one shape, so only an object is read.
+        deserializer.deserialize_map(MarkerVisitor)
+    }
+}
+
+struct MarkerVisitor;
+
+impl<'de> Visitor<'de> for MarkerVisitor {
+    type Value = ReplayMarker;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a replay marker object with string `model` and `decision`")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut model: Option<String> = None;
+        let mut decision: Option<ReasoningReplay> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "model" => {
+                    if model.is_some() {
+                        return Err(de::Error::duplicate_field("model"));
+                    }
+                    model = Some(map.next_value::<String>()?);
+                }
+                "decision" => {
+                    if decision.is_some() {
+                        return Err(de::Error::duplicate_field("decision"));
+                    }
+                    let text = map.next_value::<String>()?;
+                    decision = Some(ReasoningReplay::from_config_str(&text).ok_or_else(|| {
+                        de::Error::invalid_value(
+                            de::Unexpected::Str(&text),
+                            &"`preserve` or `omit`",
+                        )
+                    })?);
+                }
+                other => return Err(de::Error::unknown_field(other, MARKER_FIELDS)),
+            }
+        }
+        Ok(ReplayMarker {
+            model: model.ok_or_else(|| de::Error::missing_field("model"))?,
+            decision: decision.ok_or_else(|| de::Error::missing_field("decision"))?,
+        })
+    }
+}
+
+/// `deserialize_with` for an optional marker: a missing key stays `None` through
+/// `#[serde(default)]`, while a present value (including `null`) must be a valid marker.
+pub(crate) fn deserialize_present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReplayMarker>, D::Error> {
+    ReplayMarker::deserialize(deserializer).map(Some)
+}
+
+struct Row {
+    /// Case-insensitive prefix of the last `/` segment of the model ID.
+    prefix: &'static str,
+    /// Whether this row is part of the rule that applies to reasoning of unknown or foreign origin.
+    /// Rows added later must not set this: it is the cross-model compatibility rule.
+    legacy: bool,
+}
+
+/// Built-in replay table. Adding a model is one row; models without a matching row omit.
+const REPLAY_TABLE: &[Row] = &[
+    Row {
+        prefix: "kimi",
+        legacy: true,
+    },
+    Row {
+        prefix: "moonshot",
+        legacy: true,
+    },
+    Row {
+        prefix: "deepseek",
+        legacy: false,
+    },
+];
+
+fn matching_row(model: &str) -> Option<&'static Row> {
+    let name = model.rsplit('/').next().unwrap_or_default();
+    REPLAY_TABLE.iter().find(|row| {
+        name.get(..row.prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(row.prefix))
+    })
+}
+
+/// The decision for reasoning `model` generates when nothing is configured.
+pub(crate) fn built_in(model: &str) -> ReasoningReplay {
+    if matching_row(model).is_some() {
+        ReasoningReplay::Preserve
+    } else {
+        ReasoningReplay::Omit
+    }
+}
+
+/// Whether `model` receives reasoning of unknown or foreign origin.
+pub fn legacy(model: &str) -> bool {
+    matching_row(model).is_some_and(|row| row.legacy)
+}
+
+/// The decision recorded for reasoning generated by `model`, given its configured override.
+pub(crate) fn decide(configured: Option<ReasoningReplay>, model: &str) -> ReasoningReplay {
+    configured.unwrap_or_else(|| built_in(model))
+}
+
+/// Whether a reasoning block is sent to `dest`. `dest_legacy` is `legacy(dest)`.
+///
+/// A block generated by the same model ID keeps its generation-time decision. Any other block
+/// (another model, or no marker) follows the legacy rule for the destination only.
+pub fn sends(marker: Option<&ReplayMarker>, dest: &str, dest_legacy: bool) -> bool {
+    match marker {
+        Some(marker) if marker.model == dest => marker.decision == ReasoningReplay::Preserve,
+        Some(_) | None => dest_legacy,
+    }
+}
+
+/// Mark the reasoning blocks of a response the client just produced. An existing marker is
+/// never rewritten.
+pub(crate) fn mark(message: &mut Message, model: &str, decision: ReasoningReplay) {
+    for block in &mut message.content {
+        if let ContentBlock::Reasoning { replay, .. } = block
+            && replay.is_none()
+        {
+            *replay = Some(ReplayMarker {
+                model: model.to_owned(),
+                decision,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

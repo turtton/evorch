@@ -19,7 +19,11 @@ fn stop_rejection(error: &runtime::RuntimeError) -> (RejectKind, String) {
             RejectKind::StopTargetChanged,
             STOP_TARGET_CHANGED.to_owned(),
         )
-    } else if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
+    } else if cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) && matches!(error, runtime::RuntimeError::RestartBusy)
+    {
         (RejectKind::StopUnconfirmed, STOP_UNCONFIRMED.to_owned())
     } else {
         (
@@ -33,24 +37,33 @@ fn stop_rejection(error: &runtime::RuntimeError) -> (RejectKind, String) {
 
 impl CommandService {
     pub(super) fn stop_run(&mut self, thread_id: String, run_id: String) -> Vec<HostEvent> {
-        let target = run_id.parse::<RunId>().ok();
-        let root = self
-            .bindings
-            .chat_runs
-            .get(&thread_id)
-            .or_else(|| self.bindings.goal_runs.get(&thread_id));
-        let Some(target) = target.filter(|target| {
-            root.is_some_and(|root| self.runtime.live_descendants(*root).contains(target))
-                || (self.runtime.graceful_stop_requested(*target)
-                    && self.runtime.thread_of_live_run(*target).as_deref()
-                        == Some(thread_id.as_str()))
-        }) else {
-            return vec![HostEvent::ChatNotice {
-                outcome: NoticeOutcome::NotApplied,
-                thread_id,
-                text: "The agent is no longer active in this conversation".into(),
-            }];
+        let Ok(target) = run_id.parse::<RunId>() else {
+            return Self::run_not_active(thread_id);
         };
+        let bound = self.bindings.root_of(&thread_id);
+        let held = bound.is_some_and(|root| self.runtime.live_descendants(root).contains(&target))
+            || (self.runtime.graceful_stop_requested(target)
+                && self.runtime.thread_of_live_run(target).as_deref() == Some(thread_id.as_str()));
+        if !held {
+            // A lane the runtime started has a root no host binding names; its ledger does.
+            // A binding to another root is refused here, never bypassed by the ledger.
+            if bound.is_some() {
+                return Self::run_not_active(thread_id);
+            }
+            match self.lane_root_holds(&thread_id, target) {
+                Ok(true) => {}
+                Ok(false) => return Self::run_not_active(thread_id),
+                Err(error) => {
+                    return vec![HostEvent::ChatRejected {
+                        kind: RejectKind::Failed,
+                        thread_id,
+                        reason: format!(
+                            "The lane's root could not be confirmed, so nothing was stopped: {error}"
+                        ),
+                    }];
+                }
+            }
+        }
         match self.stop_for_host(target, runtime::StopScope::SelfOnly) {
             Ok(()) => Vec::new(),
             Err(error) => {
@@ -62,6 +75,31 @@ impl CommandService {
                 }]
             }
         }
+    }
+
+    /// Whether `target` is a live descendant of the root the lane ledger names for `thread_id`,
+    /// a run the runtime confirms as that thread's lane root. Reads only: nothing is bound.
+    fn lane_root_holds(
+        &self,
+        thread_id: &str,
+        target: RunId,
+    ) -> Result<bool, runtime::lanes::LaneError> {
+        match self.runtime.lane_continuation_root(thread_id) {
+            Ok(Some(root)) => Ok(self.runtime.is_lane_root(thread_id, root)
+                && self.runtime.live_descendants(root).contains(&target)),
+            Ok(None) => Ok(false),
+            // A lane without a root yet has no run below it.
+            Err(error) if error.code == "lane_starting" => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn run_not_active(thread_id: String) -> Vec<HostEvent> {
+        vec![HostEvent::ChatNotice {
+            outcome: NoticeOutcome::NotApplied,
+            thread_id,
+            text: "The agent is no longer active in this conversation".into(),
+        }]
     }
 
     /// The operator's Stop of a conversation. The root and the scope the client showed must be

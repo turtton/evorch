@@ -382,6 +382,7 @@ fn terminal_summary_text_omits_responses_native_items() {
         content: vec![
             providers::ContentBlock::Reasoning {
                 text: "summary only".into(),
+                replay: None,
             },
             providers::ContentBlock::ResponsesReasoning {
                 item: serde_json::json!({

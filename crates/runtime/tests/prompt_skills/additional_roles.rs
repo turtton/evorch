@@ -166,6 +166,27 @@ async fn delegate_spawns_additional_roles_and_rejects_unknown_names() {
 }
 
 #[test]
+fn orchestrator_prompt_embeds_the_locked_key_triggers_once() {
+    let config = config::Config::default();
+    let catalog = runtime::prompt::build_catalog(&runtime::prompt::CatalogBuildInput {
+        config: &config,
+        user_presets_dir: None,
+        available_agents: &[],
+        available_skills: &[],
+    })
+    .expect("production catalog");
+    let orchestrator = catalog
+        .system_prompt_for(Role::Orchestrator, None, "generic")
+        .expect("Orchestrator prompt");
+    let golden = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/key_triggers_default.md"
+    ))
+    .expect("golden file");
+    assert_eq!(orchestrator.matches(&golden).count(), 1);
+}
+
+#[test]
 fn role_triggers_have_eight_entries_and_no_oracle_alias() {
     let triggers = runtime::prompt::default_role_triggers();
     assert_eq!(triggers.len(), 8);

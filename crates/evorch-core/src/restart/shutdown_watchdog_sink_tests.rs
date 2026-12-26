@@ -1,7 +1,8 @@
 //! Diagnostic/lifetime leaf units, not production-composition evidence.
 use super::test_clock::{self, TestClock};
+use libc::{close, fcntl, grantpt, posix_openpt, unlockpt};
 use std::{
-    ffi::{c_char, c_int},
+    ffi::c_char,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -11,42 +12,44 @@ use std::{
     process::{Child, Command, Stdio},
 };
 unsafe extern "C" {
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    fn close(fd: c_int) -> c_int;
-    fn posix_openpt(flags: c_int) -> c_int;
-    fn grantpt(fd: c_int) -> c_int;
-    fn unlockpt(fd: c_int) -> c_int;
-    fn ptsname_r(fd: c_int, name: *mut c_char, len: usize) -> c_int;
+    // glibc, and macOS since 13.4; the `libc` crate does not declare it for macOS.
+    fn ptsname_r(fd: libc::c_int, name: *mut c_char, len: usize) -> libc::c_int;
 }
+/// macOS also reports `FWASWRITTEN` (`<sys/fcntl.h>`), which the kernel sets once a description
+/// was written; it is not a flag anyone can set.
+const WAS_WRITTEN: i32 = if cfg!(target_os = "macos") {
+    0x10000
+} else {
+    0
+};
 fn flags(fd: &impl AsRawFd) -> i32 {
-    let flags = unsafe { fcntl(fd.as_raw_fd(), 3) };
+    let flags = unsafe { fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     assert!(flags >= 0);
-    flags
+    flags & !WAS_WRITTEN
 }
 fn nonblock(fd: &impl AsRawFd, enabled: bool) {
     let old = flags(fd);
-    let bit = if cfg!(any(
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6"
-    )) {
-        128
-    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-        0x4000
-    } else {
-        0x800
-    };
+    let bit = libc::O_NONBLOCK;
     assert_eq!(
         unsafe {
             fcntl(
                 fd.as_raw_fd(),
-                4,
+                libc::F_SETFL,
                 if enabled { old | bit } else { old & !bit },
             )
         },
         0
     );
+}
+/// Linux writes the diagnostic through a second description of a pipe and with MSG_DONTWAIT to a
+/// socket; macOS makes the shared description nonblocking just before `_exit(74)` instead.
+/// Nothing else may change.
+fn flags_after_expiry(before: i32) -> i32 {
+    if cfg!(target_os = "macos") {
+        before | libc::O_NONBLOCK
+    } else {
+        before
+    }
 }
 fn fill(writer: &mut (impl Write + AsRawFd)) {
     nonblock(writer, true);
@@ -115,7 +118,7 @@ fn diagnostic_pipe_full_and_disconnected_never_block_or_change_stderr_flags() {
             expired(&mut process);
             assert_eq!(
                 flags(&writer),
-                before,
+                flags_after_expiry(before),
                 "{kind}/{case} changed original OFD flags"
             );
             drop(writer);
@@ -146,7 +149,7 @@ fn diagnostic_socket_full_and_disconnected_never_block_or_sigpipe() {
             let stderr: std::os::fd::OwnedFd = writer.try_clone().unwrap().into();
             let mut process = child(kind, case, stderr.into());
             expired(&mut process);
-            assert_eq!(flags(&writer), before);
+            assert_eq!(flags(&writer), flags_after_expiry(before));
             drop(writer);
             if let Some(reader) = &mut reader {
                 let mut bytes = Vec::new();
@@ -173,7 +176,7 @@ fn omits_regular_tty_and_closed_stderr(kind: &str) {
     expired(&mut process);
     assert_eq!(file.metadata().unwrap().len(), 0);
     assert_eq!(flags(&file), before);
-    let fd = unsafe { posix_openpt(2 | 0x100 | 0x80000) };
+    let fd = unsafe { posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     assert!(fd >= 0, "posix_openpt: {}", io::Error::last_os_error());
     let mut master = unsafe { File::from_raw_fd(fd) };
     assert_eq!(unsafe { grantpt(fd) }, 0);

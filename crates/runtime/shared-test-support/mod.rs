@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod mock_openai;
+pub mod review_policy;
 pub mod single_question;
 pub use single_question::{AnswerOutcome, SingleQuestion, SingleStorageQuestion};
 
@@ -243,6 +244,7 @@ pub fn reasoning_response(
         vec![
             ContentBlock::Reasoning {
                 text: reasoning.into(),
+                replay: None,
             },
             ContentBlock::Text { text: text.into() },
         ],

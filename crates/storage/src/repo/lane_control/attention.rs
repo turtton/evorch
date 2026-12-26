@@ -211,7 +211,7 @@ pub(crate) fn lane_items(
                     .artifact_refs
                     .into_iter()
                     .take(4)
-                    .map(|s| preview(&s))
+                    .map(|s| preview(&s.display_text()))
                     .collect();
                 result.push(entry);
             }

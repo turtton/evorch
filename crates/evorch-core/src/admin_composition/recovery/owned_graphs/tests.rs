@@ -45,10 +45,20 @@ struct Installed {
     socket: PathBuf,
     stop: watch::Sender<bool>,
     server: tokio::task::JoinHandle<()>,
+    /// Only the darwin composition test drives the stop owner; elsewhere it only stays alive.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    driver: Option<crate::lifecycle::LifecycleDriver>,
 }
 impl Installed {
     /// With `recovery`, the host has run its cold recovery, as `main` does.
     async fn start(recovery: bool) -> (Self, Publication) {
+        Self::start_with(recovery, false).await
+    }
+    /// With `stop`, the composition also gets the lifecycle's clean-stop ingress, as `main` does.
+    async fn start_with(recovery: bool, stop: bool) -> (Self, Publication) {
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
         let options = BootstrapOptions {
@@ -68,7 +78,14 @@ impl Installed {
         let backend = Arc::new(HostBackend::new(boot.host.clone(), "q2-install".into()));
         let config = boot.composition.storage.clone();
         seed(&boot, &config, true);
-        let publication = install(&Inputs::new(&boot, &backend));
+        let driver = stop.then(|| crate::lifecycle::LifecycleDriver::new(&boot));
+        let inputs = Inputs::new(&boot, &backend);
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        let inputs = match &driver {
+            Some(driver) => inputs.with_stop(driver.stop_handle()),
+            None => inputs,
+        };
+        let publication = install(&inputs);
 
         let socket = dir.sockets().join("q2-install.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -81,6 +98,7 @@ impl Installed {
             socket,
             stop,
             server,
+            driver,
         };
         (core, publication)
     }
@@ -228,8 +246,20 @@ async fn an_installed_leaf_refuses_every_request_while_the_composition_is_incomp
     );
     let installed = core.boot.admin.installed_facades();
     assert!(installed.owned_graphs && installed.quarantine);
-    assert_eq!(installed.restart, cfg!(not(target_os = "linux")));
-    assert_eq!(installed.all(), cfg!(not(target_os = "linux")));
+    assert_eq!(
+        installed.restart,
+        cfg!(not(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )))
+    );
+    assert_eq!(
+        installed.all(),
+        cfg!(not(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )))
+    );
     assert!(!core.backend.hello().has(Capability::SafeRestart));
 
     let mut conn = Conn::open(&core.socket, "q2-install").await;
@@ -278,7 +308,10 @@ async fn an_installed_leaf_refuses_every_request_while_the_composition_is_incomp
 /// or Agent caller cannot release or resume it, and a verified local request
 /// reaches the facade, which refuses a cold graph.
 #[tokio::test]
-#[cfg_attr(not(target_os = "linux"), ignore = "management effects require Linux")]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    ignore = "management effects require Linux or an Apple Silicon Mac"
+)]
 async fn the_installed_leaf_serves_a_verified_local_client_and_refuses_web_and_agent() {
     let (core, _) = Installed::start(true).await;
     core.boot.admin.publish_for_test();
@@ -381,8 +414,8 @@ async fn a_host_that_has_not_run_recovery_leaves_the_leaf_unregistered() {
 /// A cold graph is discarded only when Q2's progress write has recorded every
 /// thread (#723): the discard leaves it partial and failed, and Q1 and Q2 both
 /// report it complete only after the last thread is written. Management effects
-/// run on Linux only, so the discard is not exercised elsewhere.
-#[cfg(target_os = "linux")]
+/// run on Linux and aarch64-darwin only, so the discard is not exercised elsewhere.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn a_cold_graph_is_complete_only_after_every_thread_is_recorded() {
     use super::super::support::{MANIFEST, TX};
@@ -485,7 +518,7 @@ async fn a_cold_graph_is_complete_only_after_every_thread_is_recorded() {
 /// can only be released. The binding its detail quotes (the live core epoch
 /// included, as the management query stamps every detail) is the very one the
 /// release is inspected against, and the release discards it durably.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn an_unsupported_graph_is_released_with_the_binding_its_detail_quoted() {
     use storage::{Database, admin_audit::AuditOutcome};
@@ -579,3 +612,10 @@ async fn an_unsupported_graph_is_released_with_the_binding_its_detail_quoted() {
 
     core.shutdown().await;
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "darwin_tests.rs"]
+mod darwin;
+
+#[path = "manual_resume_tests.rs"]
+mod manual_resume;

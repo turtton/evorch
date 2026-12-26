@@ -53,7 +53,7 @@ impl SnapshotDigest {
 /// and never shown.
 fn block_text(block: &ContentBlock) -> Option<String> {
     Some(match block {
-        ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.clone(),
+        ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => text.clone(),
         // Opaque provider state (redacted or signature-only reasoning, encrypted items) has no text
         // of its own; a label standing in for it is not a body.
         ContentBlock::ResponsesReasoning { .. } | ContentBlock::Compaction { .. } => return None,
@@ -214,7 +214,10 @@ mod tests {
                 block: serde_json::json!({"type": "redacted_thinking", "data": "x"}),
                 prefix_hash: None,
             },
-            ContentBlock::Reasoning { text: "two".into() },
+            ContentBlock::Reasoning {
+                text: "two".into(),
+                replay: None,
+            },
         ]);
         assert_eq!(message_text(&mixed), "one\n\ntwo");
     }

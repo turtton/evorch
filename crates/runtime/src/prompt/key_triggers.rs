@@ -49,26 +49,19 @@ pub fn render_key_triggers(sources: &[TriggerSource]) -> String {
     rendered
 }
 
-/// delegate できるロール (ADR 0002 の 9 ロールから root 専用の Orchestrator を除く
-/// 8 ロール、ADR 0044 §2) からデフォルトの keyTriggers を構築する。
+/// delegate できるロール (`config::agent_roles::delegable_roles`。root 専用の
+/// Orchestrator は含まない、ADR 0044 §2) からデフォルトの keyTriggers を構築する。
 ///
 /// 各エントリはロール名と担当目的だけを持ち、ツール定義は含めない。
 pub fn default_role_triggers() -> Vec<TriggerSource> {
-    const ROLES: [agents::Role; 8] = [
-        agents::Role::Explorer,
-        agents::Role::Worker,
-        agents::Role::Reviewer,
-        agents::Role::WebResearcher,
-        agents::Role::Planner,
-        agents::Role::Advisor,
-        agents::Role::MultimodalLooker,
-        agents::Role::Evaluator,
-    ];
-    ROLES
-        .iter()
-        .map(|role| TriggerSource {
-            name: role.name().to_owned(),
-            description: role_purpose(*role).to_owned(),
+    config::agent_roles::delegable_roles()
+        .map(|entry| {
+            let role = agents::Role::from_config_key(entry.key)
+                .expect("delegable roles are agents::Role keys");
+            TriggerSource {
+                name: role.name().to_owned(),
+                description: role_purpose(role).to_owned(),
+            }
         })
         .collect()
 }
@@ -217,6 +210,14 @@ mod tests {
         ];
 
         assert_eq!(render_key_triggers(&sources), render_key_triggers(&sources));
+    }
+
+    #[test]
+    fn default_key_triggers_bytes_are_locked() {
+        crate::golden::assert_golden(
+            "key_triggers_default.md",
+            &render_key_triggers(&default_role_triggers()),
+        );
     }
 
     // Given: delegate できる 8 ロール (Orchestrator は root 専用)

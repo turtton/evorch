@@ -1083,7 +1083,7 @@ fn settings_view(
             result: None,
         },
         kind: workbench_protocol::namespaces::settings::SettingsOperationKind::SaveProvider,
-        revision: Some(revision('b')),
+        revision: (state == OperationState::Ready).then(|| revision('b')),
         message: None,
     }
 }
@@ -1127,8 +1127,17 @@ fn save_and_sign_in() -> (Harness<'static, Screen>, OperationId, String) {
 /// Answers the settings read again after a save, and the credential status after the core read
 /// the providers again. Returns what else was asked (a sign-in start, for one).
 fn answer_new_snapshot(screen: &mut Harness<'static, Screen>, name: &str) -> Vec<FeatureAction> {
+    answer_new_snapshot_at(screen, name, 'b')
+}
+
+/// [`answer_new_snapshot`] with a file whose revision is `saved`.
+fn answer_new_snapshot_at(
+    screen: &mut Harness<'static, Screen>,
+    name: &str,
+    saved: char,
+) -> Vec<FeatureAction> {
     let queries = asked(screen);
-    answer_snapshot(screen, &queries, name);
+    answer_snapshot_at(screen, &queries, name, saved);
     answer_credential_reads(screen, &queries);
     screen.run_steps(4);
     settle(screen, &status_reply())
@@ -1136,6 +1145,15 @@ fn answer_new_snapshot(screen: &mut Harness<'static, Screen>, name: &str) -> Vec
 
 /// Answers the settings read among `queries` with the snapshot that holds the saved provider.
 fn answer_snapshot(screen: &mut Harness<'static, Screen>, queries: &[FeatureAction], name: &str) {
+    answer_snapshot_at(screen, queries, name, 'b');
+}
+
+fn answer_snapshot_at(
+    screen: &mut Harness<'static, Screen>,
+    queries: &[FeatureAction],
+    name: &str,
+    saved: char,
+) {
     let snapshot = queries
         .iter()
         .find(|a| {
@@ -1151,7 +1169,7 @@ fn answer_snapshot(screen: &mut Harness<'static, Screen>, queries: &[FeatureActi
         ProviderKind::AnthropicSubscription,
         keyring(name),
     ));
-    answer(screen, snapshot.tag, snapshot_reply(all, 'b'));
+    answer(screen, snapshot.tag, snapshot_reply(all, saved));
 }
 
 /// Answers the credential status reads and refreshes among `queries`.
@@ -1225,6 +1243,99 @@ fn a_refused_save_starts_no_login() {
     );
     screen.run_steps(4);
     assert!(sent_commands(&mut screen).is_empty());
+}
+
+fn no_login_started(screen: &mut Harness<'static, Screen>, sent: &[FeatureAction]) {
+    assert!(
+        sent.iter()
+            .all(|a| !matches!(a.request, FeatureRequest::Command(_)))
+    );
+    screen.run_steps(4);
+    assert!(sent_commands(screen).is_empty());
+}
+
+fn snapshot_changed() -> UiEvent {
+    UiEvent::Settings(
+        workbench_protocol::namespaces::settings::SettingsEvent::SettingsSnapshotChanged {
+            revision: revision('b'),
+            applied_revision: Some(revision('b')),
+        },
+    )
+}
+
+// Given: Save & sign in whose save worked at revision b
+// When: the snapshot that follows shows another revision (the file changed since), and the file
+//       is read again later at b
+// Then: no sign-in starts, neither then nor later: it is only for the file the save wrote
+#[test]
+fn a_snapshot_of_another_revision_never_starts_the_login() {
+    let (mut screen, id, name) = save_and_sign_in();
+    screen
+        .state_mut()
+        .feature
+        .event(&settings_ended(&id, OperationState::Ready));
+    screen.run_steps(4);
+    let sent = answer_new_snapshot_at(&mut screen, &name, 'c');
+    no_login_started(&mut screen, &sent);
+
+    screen.state_mut().feature.event(&snapshot_changed());
+    screen.run_steps(4);
+    let sent = answer_new_snapshot(&mut screen, &name);
+    no_login_started(&mut screen, &sent);
+}
+
+// Given: Save & sign in whose save ended stale after another process wrote the file (it names
+//        the revision it meant to write)
+// When: the settings are read again
+// Then: no sign-in starts
+#[test]
+fn a_stale_write_starts_no_login() {
+    let (mut screen, id, name) = save_and_sign_in();
+    let mut stale = settings_view(
+        &id,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision,
+        },
+    );
+    stale.revision = Some(revision('b'));
+    screen.state_mut().feature.event(&UiEvent::Settings(
+        workbench_protocol::namespaces::settings::SettingsEvent::SettingsOperationCompleted {
+            operation: stale,
+        },
+    ));
+    screen.run_steps(4);
+    let sent = answer_new_snapshot(&mut screen, &name);
+    no_login_started(&mut screen, &sent);
+}
+
+// Given: Save & sign in whose file was written but applying it failed
+// When: the snapshot that holds the written revision arrives
+// Then: the sign-in starts: the provider in the file is the one written, and signing in does not
+//       depend on the models being applied
+#[test]
+fn a_written_but_unapplied_save_still_starts_the_login() {
+    let (mut screen, id, name) = save_and_sign_in();
+    let mut unapplied = settings_view(
+        &id,
+        OperationState::Failed {
+            code: ErrorCode::Internal,
+        },
+    );
+    unapplied.revision = Some(revision('b'));
+    screen.state_mut().feature.event(&UiEvent::Settings(
+        workbench_protocol::namespaces::settings::SettingsEvent::SettingsOperationCompleted {
+            operation: unapplied,
+        },
+    ));
+    screen.run_steps(4);
+    let sent: Vec<_> = answer_new_snapshot(&mut screen, &name)
+        .into_iter()
+        .filter(|a| matches!(a.request, FeatureRequest::Command(_)))
+        .collect();
+    let [AuthCommand::StartLogin(start)] = commands(&sent)[..] else {
+        panic!("one login start was expected: {sent:?}");
+    };
+    assert_eq!(start.profile, name);
 }
 
 // Given: Save & sign in whose reply was lost

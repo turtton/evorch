@@ -1,8 +1,10 @@
 //! OpenAI Chat Completions 互換 API の HTTP 送受信を提供します。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use config::ReasoningReplay;
 use event_bus::EventBus;
 
 use crate::auth::ProviderAuth;
@@ -12,9 +14,10 @@ use crate::http::{
     UsageEmitter, build_http_client, build_http_client_without_redirects, map_request_error,
     map_response_error, redact_gateway_error,
 };
-use crate::message::{ChatRequest, ChatResponse};
+use crate::message::{ChatRequest, ChatResponse, Message};
 use crate::observe::AttemptObserver;
-use crate::stream::DeltaStream;
+use crate::reasoning_replay::{decide, mark};
+use crate::stream::{DeltaStream, StreamEvent};
 use crate::wire::openai::{
     WireChatRequest, WireChatResponse, WireUsage, from_wire_response, to_wire_request,
 };
@@ -101,6 +104,8 @@ pub(crate) struct ChatCompletionsConfig {
     pub(crate) profile: Option<String>,
     /// 通常 Chat に付ける provider 固有ヘッダー。
     pub(crate) headers: ChatHeaders,
+    /// モデル ID ごとの `reasoning_replay` 上書き。生成した応答の印にだけ効く。
+    pub(crate) reasoning_replay: BTreeMap<String, ReasoningReplay>,
 }
 
 /// OpenAI Chat Completions wire 形式の HTTP クライアント。
@@ -113,6 +118,7 @@ pub(crate) struct ChatCompletionsClient {
     timeout: Duration,
     event_bus: Option<Arc<EventBus>>,
     pub(crate) profile: Option<String>,
+    pub(crate) reasoning_replay: BTreeMap<String, ReasoningReplay>,
 }
 
 impl ChatCompletionsClient {
@@ -136,7 +142,15 @@ impl ChatCompletionsClient {
             event_bus: config.event_bus,
             profile: config.profile,
             headers: config.headers,
+            reasoning_replay: config.reasoning_replay,
         })
+    }
+
+    /// Record on the reasoning of a response this client produced which model generated it and
+    /// the decision in force now.
+    fn mark(&self, message: &mut Message, model: &str) {
+        let decision = decide(self.reasoning_replay.get(model).copied(), model);
+        mark(message, model, decision);
     }
 
     /// An error leaving a hosted gateway's route keeps its meaning but not its text.
@@ -249,6 +263,7 @@ impl ChatCompletionsClient {
                 observer.emit_failed(error);
             })?;
         response.usage_reported = !unreported;
+        self.mark(&mut response.message, &model);
         if response.usage_reported {
             UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
                 .emit_usage(&model, &response.usage);
@@ -317,7 +332,9 @@ impl ChatCompletionsClient {
             return Err(error);
         }
         let gateway = self.headers != ChatHeaders::Generic;
-        Ok(adapt_sse_stream_with_errors(
+        let decision = decide(self.reasoning_replay.get(&model).copied(), &model);
+        let marked_model = model.clone();
+        let stream = adapt_sse_stream_with_errors(
             response.bytes_stream().map(move |chunk| {
                 chunk.map_err(map_request_error).map_err(|error| {
                     if gateway {
@@ -331,6 +348,14 @@ impl ChatCompletionsClient {
             UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone()),
             model,
             observer,
-        ))
+        );
+        Ok(Box::pin(stream.map(move |event| {
+            event.map(|mut event| {
+                if let StreamEvent::Completed { response } = &mut event {
+                    mark(&mut response.message, &marked_model, decision);
+                }
+                event
+            })
+        })))
     }
 }

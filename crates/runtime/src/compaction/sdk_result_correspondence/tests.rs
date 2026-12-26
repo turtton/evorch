@@ -1403,6 +1403,7 @@ fn call(id: &'static str, name: &'static str, input: Value, body: impl ToString)
 fn history(calls: &[Call]) -> Vec<Message> {
     let mut uses = vec![ContentBlock::Reasoning {
         text: "thinking".into(),
+        replay: None,
     }];
     uses.extend(calls.iter().map(|c| ContentBlock::ToolUse {
         id: c.id.into(),

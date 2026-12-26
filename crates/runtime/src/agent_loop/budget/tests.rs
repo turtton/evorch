@@ -41,7 +41,9 @@ fn uncollected_presentation_requires_current_full_terminal_report_not_a_referenc
         summary: "artifact".into(),
         artifact_revision: None,
         failure_episode: None,
-        artifact_refs: vec!["artifact:one".into()],
+        artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+            path: "artifact:one".into(),
+        }],
         needs_human: false,
         question_refs: vec![],
         reason_code: None,
@@ -247,4 +249,80 @@ fn a_used_up_resume_notice_earns_no_presentation_credit() {
     );
     let later = serde_json::json!({"report": later}).to_string();
     assert!(presentation_is_current(&handle, "lead", "lane", &later).unwrap());
+}
+
+/// A Ready earns its collection credit from the report in the batch, whatever form the report's
+/// references are in: typed ones, and the plain strings an earlier build stored.
+#[test]
+fn a_ready_earns_its_presentation_credit_with_typed_or_earlier_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("refs.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config).unwrap();
+    let handle = storage.handle();
+    handle
+        .create_lane(storage::lanes::NewLane {
+            lane_id: "lane".into(),
+            thread_id: "thread-lane".into(),
+            origin_thread_id: "lead".into(),
+            origin_run_id: "root".into(),
+            creation_key: "key".into(),
+            brief: LaneBrief {
+                objective: "artifact".into(),
+                inputs: vec![],
+                deliverables: vec!["artifact".into()],
+                acceptance_criteria: vec!["review".into()],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: LanePolicy::Attached,
+                verification_requirements: Default::default(),
+            },
+            start_seed: "seed".into(),
+            project_id: None,
+            project_root: None,
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+    let ready = handle
+        .append_lane_report(
+            "lane",
+            1,
+            LaneReportInput {
+                status: LaneStatus::Ready,
+                summary: "artifact".into(),
+                artifact_revision: None,
+                failure_episode: None,
+                artifact_refs: vec![
+                    event_bus::LaneArtifactRef::PullRequest {
+                        repo: "turtton/evorch".into(),
+                        number: 1930,
+                    },
+                    event_bus::LaneArtifactRef::Path {
+                        path: "out/report.html".into(),
+                    },
+                ],
+                needs_human: false,
+                question_refs: vec![],
+                reason_code: None,
+                producer: LaneReportProducer::LaneAgent,
+            },
+            2,
+        )
+        .unwrap()
+        .report;
+    let mut earlier = ready.clone();
+    earlier.artifact_refs = vec![
+        event_bus::LaneReportArtifactRef::Text("artifact:one".into()),
+        event_bus::LaneReportArtifactRef::Text("https://example.test/pull/1".into()),
+    ];
+    for report in [ready, earlier] {
+        let delivery = format!(
+            "[Agent-authored notifications]\n{}\n",
+            serde_json::json!({"report": report})
+        );
+        assert!(presentation_is_current(&handle, "lead", "lane", &delivery).unwrap());
+    }
 }

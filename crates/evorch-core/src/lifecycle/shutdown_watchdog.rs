@@ -1,11 +1,14 @@
 //! Planned explicit shutdown, independent of Tokio through runtime destruction.
 //! Code 74 does NOT certify cleanup/lease release. Child-process guarantees are
 //! a separate follow-up: the expiry thread never locks or kills via a ledger.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::signals::ShutdownInbox;
+#[cfg(target_os = "linux")]
 use core_instance::handoff::ShutdownInbox;
 use std::{
     io,
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
     sync::{
@@ -17,6 +20,11 @@ use std::{
 };
 use tokio::runtime::Runtime;
 mod state;
+#[cfg(target_os = "linux")]
+#[path = "shutdown_watchdog/sys/linux.rs"]
+mod sys;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "shutdown_watchdog/sys/darwin.rs"]
 mod sys;
 #[cfg(test)]
 pub(crate) mod test_clock;
@@ -31,6 +39,12 @@ const HOOK: u8 = 1;
 const PUBLISHER: u8 = 2;
 const LIFECYCLE: u8 = 4;
 const WIRED: u8 = HOOK | PUBLISHER | LIFECYCLE;
+const PLANNED_DIAGNOSTIC: &[u8] =
+    b"evorch-core: planned shutdown exceeded 10s; exiting with code 74\n";
+// Does not claim a cause: it is not known whether a writer, a join or a drop stalled.
+const NORMAL_DIAGNOSTIC: &[u8] = b"evorch-core: shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed; exiting with code 74\n";
+// POSIX minimum PIPE_BUF: one write is atomic and never partially blocks.
+const _: () = assert!(PLANNED_DIAGNOSTIC.len() < 512 && NORMAL_DIAGNOSTIC.len() < 512);
 
 #[derive(Clone)]
 enum Clock {
@@ -140,15 +154,17 @@ impl Observer {
             self.0.notify();
         }
     }
-    pub(crate) fn before_read(&self, inbox: RawFd) {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn before_read(&self, inbox: std::os::fd::RawFd) {
         if sys::pending(inbox) {
             self.0.signal();
             self.0.notify();
         }
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn read_pending<T>(
         &self,
-        inbox: RawFd,
+        inbox: std::os::fd::RawFd,
         read: impl FnOnce() -> io::Result<Vec<T>>,
     ) -> io::Result<Vec<T>> {
         self.before_read(inbox);
@@ -156,6 +172,21 @@ impl Observer {
         // A signal can arrive AFTER the nonconsuming poll and be consumed by
         // this read. Publish that authoritative observation as well. Repeated
         // publication uses the same AcqRel RMW and never renews the deadline.
+        if matches!(&result, Ok(signals) if !signals.is_empty()) {
+            self.0.signal();
+            self.0.notify();
+        }
+        result
+    }
+    /// On aarch64-darwin the watchdog's own kqueue sees every delivery, so there is no
+    /// nonconsuming poll of the lifecycle's pipe before the read; a read that returns signals is
+    /// published as on Linux.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn read_pending<T>(
+        &self,
+        read: impl FnOnce() -> io::Result<Vec<T>>,
+    ) -> io::Result<Vec<T>> {
+        let result = read();
         if matches!(&result, Ok(signals) if !signals.is_empty()) {
             self.0.signal();
             self.0.notify();
@@ -187,13 +218,13 @@ struct Watchdog {
 }
 impl Watchdog {
     fn prepare(
-        inbox: &impl AsRawFd,
+        inbox: &impl sys::Watched,
         clock: Clock,
         #[cfg(test)] probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
     ) -> io::Result<Self> {
         // Before any new fd could reuse a closed stderr.
         let diagnostic = sys::Diagnostic::prepare();
-        let inbox = sys::duplicate(inbox.as_raw_fd())?;
+        let inbox = sys::duplicate(inbox.watched_fd())?;
         let (control, wake) = sys::wake_pair()?;
         let shared = Arc::new(Shared {
             deadline: Deadline::new(),
@@ -357,7 +388,7 @@ pub fn run_with_runtime<C, T, E: From<io::Error>>(
         entry,
     )
 }
-fn run<I: AsRawFd, C, T, E: From<io::Error>>(
+fn run<I: sys::Watched, C, T, E: From<io::Error>>(
     context: C,
     inbox: I,
     clock: Clock,

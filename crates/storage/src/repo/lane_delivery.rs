@@ -789,9 +789,7 @@ pub(crate) fn append_report_in_transaction(
             params![lane_id, expected_management_revision, episode], |r| r.get(0),
         ).optional()?;
         if let Some(seq) = seq {
-            let report = crate::repo::lanes::reports(tx, lane_id, seq - 1, 1)?
-                .into_iter()
-                .next()
+            let report = crate::repo::lanes::report_at(tx, lane_id, seq)?
                 .ok_or_else(|| conflict("missing_failure_report"))?;
             return Ok(crate::lanes::LaneReportAppended {
                 lane: current,

@@ -25,6 +25,8 @@ pub(super) struct PredecessorCatalog {
     pub planner_delegate: bool,
     pub lane_answer: bool,
     pub lane_close: bool,
+    /// The previous build's `lane_report`, whose `artifact_refs` were strings.
+    pub lane_report_refs: bool,
     pub lane_detach: bool,
     pub candidate_send: bool,
     /// The previous build's `delegate` before the `module-fix` category, for this model family.
@@ -83,6 +85,7 @@ impl PredecessorCatalog {
         // The build before this change already marked its tools; only a description differs.
         if self.lane_answer
             || self.lane_close
+            || self.lane_report_refs
             || self.lane_detach
             || self.candidate_send
             || self.module_fix.is_some()
@@ -185,6 +188,9 @@ impl PredecessorCatalog {
         }
         if self.lane_close {
             return super::lane_close_archive_description::old_tools(successor);
+        }
+        if self.lane_report_refs {
+            return super::lane_report_refs::old_tools(successor);
         }
         if self.lane_detach {
             return super::lane_detach_description::old_tools(successor);

@@ -59,7 +59,7 @@ fn rules_of(f: &Fixture, name: &str) -> (Option<u8>, Option<u32>) {
 // Given: a Codex profile, a kind whose quota used can be judged
 // When: a rule is saved, saved again unchanged, changed, refused out of range, and removed
 // Then: the key is written and read back, the same value writes nothing, an out-of-range value is
-//       refused writing nothing, and a changed rule waits for a reload like any other setting
+//       refused writing nothing, and a changed rule applies itself with a reload like any other setting
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quota_used_rule_is_written_read_back_and_removed() {
     let mut f = Fixture::new(QUOTA_FILE);
@@ -86,8 +86,8 @@ async fn a_quota_used_rule_is_written_read_back_and_removed() {
     );
     assert_eq!(rules_of(&f, "codex"), (Some(90), None));
     assert!(
-        f.snapshot().pending_apply(),
-        "the runs use the rule after a reload"
+        !f.snapshot().pending_apply(),
+        "the save applied the rule with a reload"
     );
 
     let written = f.file();

@@ -247,6 +247,22 @@ impl PinnedImage {
     }
 }
 
+static RUNNING: std::sync::OnceLock<PinnedImage> = std::sync::OnceLock::new();
+
+/// The running image of this process, pinned by the first call. The core's entry calls it while
+/// the process is still single-threaded, before anything could replace the path; every later call
+/// (the cold boot proof, the clean seal's build identity) returns that same pin.
+///
+/// # Errors
+/// The first pin failed (see [`PinnedImage::at_entry`]); a later call tries again.
+pub fn running() -> io::Result<&'static PinnedImage> {
+    if let Some(pinned) = RUNNING.get() {
+        return Ok(pinned);
+    }
+    let pinned = PinnedImage::at_entry()?;
+    Ok(RUNNING.get_or_init(|| pinned))
+}
+
 fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "the running image changed")
 }

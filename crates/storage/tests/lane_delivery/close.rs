@@ -600,7 +600,9 @@ fn the_largest_note_references_review_and_caveats_still_fit_the_close_record() {
     started(&f);
     let mut ready = report(LaneStatus::Ready);
     ready.artifact_refs = (0..LANE_ARTIFACT_REFS_MAX)
-        .map(|n| format!("{n}{}", "\"".repeat(150)))
+        .map(|n| event_bus::LaneArtifactRef::Path {
+            path: format!("{n}{}", "\"".repeat(150)),
+        })
         .collect();
     f.h().append_lane_report("lane-1", 1, ready, 3).unwrap();
     let mut r = begin(&f, 1);
@@ -1729,4 +1731,86 @@ fn a_close_records_the_pr_context_of_the_primary_link_only() {
     let context = f.h().close_lane(close_now(&f)).unwrap().pr_context.unwrap();
     assert_eq!(context.status, LanePrContextStatus::NoSnapshot);
     assert_eq!(context.evidence, None);
+}
+
+// Given: a Ready whose references are typed, and one an earlier build stored as strings
+// When: each is closed, and the typed close is retried
+// Then: the stored close carries the references as they were reported (objects, or the strings
+//       byte for byte), a retry returns the same record, and a close an earlier build stored
+//       still reads
+#[test]
+fn a_close_records_the_references_as_reported_and_an_earlier_close_still_reads() {
+    let f = Fixture::new();
+    started(&f);
+    let mut ready = report(LaneStatus::Ready);
+    ready.artifact_refs = vec![
+        LaneArtifactRef::PullRequest {
+            repo: "turtton/evorch".into(),
+            number: 1930,
+        },
+        LaneArtifactRef::Path {
+            path: "out/report.html".into(),
+        },
+    ];
+    f.h().append_lane_report("lane-1", 1, ready, 3).unwrap();
+    let request = close_now(&f);
+    let closed = f.h().close_lane(request.clone()).unwrap();
+    let raw = |f: &Fixture, close_id: &str| -> serde_json::Value {
+        serde_json::from_str(
+            &f.sql()
+                .query_row(
+                    "SELECT payload FROM lane_closes WHERE close_id=?1",
+                    [close_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let expected = serde_json::json!([
+        {"kind": "pull_request", "repo": "turtton/evorch", "number": 1930},
+        {"kind": "path", "path": "out/report.html"}
+    ]);
+    assert_eq!(raw(&f, &closed.close_id)["artifact_refs"], expected);
+    let again = f.h().close_lane(request).unwrap();
+    assert_eq!(again.outcome, LaneCloseOutcome::AlreadyClosed);
+    assert_eq!(again.artifact_refs, closed.artifact_refs);
+    assert_eq!(
+        serde_json::to_value(&again.artifact_refs).unwrap(),
+        expected
+    );
+
+    // A close an earlier build stored: strings, which are read as text.
+    let older = Fixture::new();
+    started(&older);
+    ready_without_artifact(&older);
+    let closed = older.h().close_lane(close_now(&older)).unwrap();
+    let mut stored = raw(&older, &closed.close_id);
+    stored["artifact_refs"] = serde_json::json!(["artifact:one", "https://example.test/pull/1"]);
+    let bytes = stored.to_string();
+    // The immutability trigger is dropped and restored in one transaction, as another build's
+    // row would have been written.
+    let mut conn = older.sql();
+    let tx = conn.transaction().unwrap();
+    let trigger: String = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='lane_close_immutable'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.execute_batch("DROP TRIGGER lane_close_immutable")
+        .unwrap();
+    tx.execute(
+        "UPDATE lane_closes SET payload=?2 WHERE close_id=?1",
+        rusqlite::params![closed.close_id, bytes],
+    )
+    .unwrap();
+    tx.execute_batch(&trigger).unwrap();
+    tx.commit().unwrap();
+    let read = payload(&older, &closed.close_id);
+    assert_eq!(
+        serde_json::to_string(&read.artifact_refs).unwrap(),
+        r#"["artifact:one","https://example.test/pull/1"]"#
+    );
 }

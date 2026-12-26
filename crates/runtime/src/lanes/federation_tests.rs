@@ -113,7 +113,15 @@ async fn a_peers_lane_starts_takes_an_instruction_once_and_closes() {
                 summary: "done".into(),
                 artifact_revision: None,
                 failure_episode: None,
-                artifact_refs: vec![],
+                artifact_refs: vec![
+                    event_bus::LaneArtifactRef::PullRequest {
+                        repo: "turtton/evorch".into(),
+                        number: 1930,
+                    },
+                    event_bus::LaneArtifactRef::Path {
+                        path: "out/report.html".into(),
+                    },
+                ],
                 needs_human: false,
                 question_refs: vec![],
                 reason_code: None,
@@ -141,6 +149,20 @@ async fn a_peers_lane_starts_takes_an_instruction_once_and_closes() {
         .unwrap();
     assert!(closed.applied, "{closed:?}");
     assert_eq!(kinds(&f, &instance), ["ready", "closed"]);
+    // The close of a Ready with typed references is applied and records them as reported.
+    let record = f
+        .storage
+        .handle()
+        .current_lane_close(lane_id.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&record.artifact_refs).unwrap(),
+        serde_json::json!([
+            {"kind": "pull_request", "repo": "turtton/evorch", "number": 1930},
+            {"kind": "path", "path": "out/report.html"}
+        ])
+    );
 }
 
 // Given: a cluster whose provider is not set up for the SDK backend

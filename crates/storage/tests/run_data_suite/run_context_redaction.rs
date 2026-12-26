@@ -252,6 +252,7 @@ mod responses_reasoning {
             content: vec![
                 ContentBlock::Reasoning {
                     text: SUMMARY.into(),
+                    replay: None,
                 },
                 ContentBlock::ResponsesReasoning {
                     item,
@@ -396,6 +397,7 @@ mod responses_reasoning {
         let mut message = assistant(item("gAAAAB3clean-ciphertext=="));
         message.content[0] = ContentBlock::Reasoning {
             text: format!("legacy {SECRET}"),
+            replay: None,
         };
         record.messages_json = serde_json::to_string(&[message.clone()]).unwrap();
         record.checkpoints_json = "[]".into();
@@ -409,7 +411,8 @@ mod responses_reasoning {
         assert_eq!(
             restored[0].content[0],
             ContentBlock::Reasoning {
-                text: "legacy [REDACTED:openai-style-key]".into()
+                text: "legacy [REDACTED:openai-style-key]".into(),
+                replay: None,
             }
         );
         assert_eq!(restored[0].content[1..], message.content[1..]);

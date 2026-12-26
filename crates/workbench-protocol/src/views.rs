@@ -411,6 +411,13 @@ pub struct QuestionContextReport {
 pub struct QuestionGroupContextView {
     pub group: QuestionGroupId,
     pub reports: Vec<QuestionContextReport>,
+    /// Reports of the lane that the context read found but cannot read, each counted once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_reports: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl QuestionGroupContextView {

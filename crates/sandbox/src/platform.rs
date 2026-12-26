@@ -2,7 +2,9 @@
 //!
 //! Linux uses bubblewrap and macOS uses Seatbelt, an explicitly weaker guarantee level. Every other
 //! platform has no backend and fails closed: detection returns [`SandboxError::Unavailable`]
-//! without starting anything, and there is no fallback to running unsandboxed.
+//! without starting anything, and there is no fallback to running unsandboxed. Without a Unix
+//! launch the typed owners and the preflight also refuse every process start, in one function
+//! here (D-NOPROC, #1954).
 //!
 //! Callers that need the Linux PID namespace (evaluation measurement, benchmarks) keep using
 //! [`crate::BwrapSandbox`] directly; they stay Linux-only.
@@ -82,6 +84,22 @@ pub fn detect_owned(
     }
 }
 
+/// The one decision whether a process may start where the typed owners have no Unix launch
+/// (#1954 D-NOPROC). There is no tool sandbox backend here ([`backend`] is `None`) and no mode
+/// admits an unsandboxed launch yet, so it always refuses.
+#[cfg(not(unix))]
+pub(crate) fn process_start(
+    program: &std::ffi::OsStr,
+) -> Result<std::convert::Infallible, SandboxError> {
+    Err(SandboxError::Unavailable {
+        detail: format!(
+            "no tool sandbox backend for {}; starting {} is refused (D-NOPROC)",
+            std::env::consts::OS,
+            program.to_string_lossy()
+        ),
+    })
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn unsupported() -> SandboxError {
     SandboxError::Unavailable {
@@ -108,10 +126,35 @@ mod tests {
         }
     }
 
+    // Given: a platform without a backend / When: detection runs with a closed and an open
+    // ledger fence / Then: both are unavailable and nothing is registered.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_platform_without_a_backend_detects_nothing() {
+        assert_eq!(backend(), None);
+        assert_eq!(description(), "unavailable");
+        let dir = tempfile::tempdir().unwrap();
+        let config = || SandboxConfig::new(dir.path().into());
+        assert!(matches!(
+            detect(config()),
+            Err(SandboxError::Unavailable { .. })
+        ));
+        let closed = crate::SpawnLedger::new();
+        closed.close_fence();
+        for ledger in [closed, crate::SpawnLedger::new()] {
+            assert!(matches!(
+                detect_owned(config(), &ledger),
+                Err(SandboxError::Unavailable { .. })
+            ));
+            assert_eq!(ledger.child_stats().registered, 0);
+        }
+    }
+
     // Given: a closed ledger fence and a recording bwrap first on PATH / When: the platform backend
     // is detected with that ledger / Then: detection fails and nothing ran (no bwrap, and no
     // probe registered with the ledger), so the probe went through the fenced ledger and not
     // through an unowned launch, on every platform.
+    #[cfg(unix)]
     #[test]
     fn a_closed_fence_starts_nothing() {
         let fake = crate::fake_bwrap::FakeBwrap::run_isolated(

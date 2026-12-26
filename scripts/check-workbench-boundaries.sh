@@ -48,7 +48,8 @@
 #      registry copy of an internal crate (a separate package).
 #      Because those four are exempt, core-instance must reach no other workspace
 #      crate and core-launcher only core-instance, workbench-client and
-#      workbench-protocol (checked once the crates exist).
+#      workbench-protocol (checked once the crates exist), apart from the
+#      Windows-only edges of rule 12.
 #   8. test-socket-dir (short temporary directories for Unix sockets in tests)
 #      is a leaf: it reaches no workspace crate and only dev edges point at it.
 #      Under that rule workbench-client and core-launcher may list it as a
@@ -73,6 +74,15 @@
 #      a kernel peer check, is called in production code only in
 #      crates/evorch-core/src/unix.rs, once. The authority defines it; tests
 #      (tests/ directories, tests.rs, *_tests.rs) and comments are not counted.
+#  12. The Windows lower layers (#1954) add two workspace edges, each only when
+#      declared for exactly `cfg(windows)`: core-instance -> windows-security
+#      (normal: private files and the named pipe) and core-launcher ->
+#      workbench-authority (dev: the cross-process test of the product client
+#      path). The closure walks and rule 9's dependents skip them in that form
+#      alone; any other form is a violation as before. windows-security is a
+#      leaf. The authority may also declare windows-sys, for `cfg(windows)`
+#      alone, with the features of its list. No crate outside rule 9's
+#      dependents may enable the fake verifier, not even as a dev-dependency.
 # Each violation prints the dependency path that causes it.
 #
 # Usage: scripts/check-workbench-boundaries.sh [metadata.json]
@@ -94,8 +104,14 @@ WEB_EXTERNAL_ALLOW="axum futures-core http http-body-util hyper hyper-util serde
 # The transport authority (rule 9, 10 and 11). It may use the protocol only.
 AUTH=workbench-authority
 AUTH_EXTERNAL_ALLOW="tokio rustix uuid"
+# Allowed for a `cfg(windows)` declaration alone (rule 12).
+AUTH_EXTERNAL_WINDOWS_ALLOW="windows-sys"
 # Features of those third-party dependencies, as a JSON object (explicit, no wildcard).
-AUTH_EXTERNAL_FEATURES='{"tokio":["sync","net","time"],"rustix":["process"],"uuid":["v4"]}'
+AUTH_EXTERNAL_FEATURES='{"tokio":["sync","net","time"],"rustix":["process"],"uuid":["v4"],"windows-sys":["Win32_Foundation","Win32_Security","Win32_System_Pipes","Win32_System_Threading"]}'
+# Rule 12: the Windows-only workspace edges (from:to:kind) and the one target they need.
+WINDOWS_ONLY_EDGES="core-instance:windows-security:normal core-launcher:workbench-authority:dev"
+WINDOWS_TARGET_NOTE='target "cfg(windows)"'
+WINDOWS_SECURITY=windows-security
 AUTH_DEPENDENTS="workbench-host workbench-web evorch-core"
 AUTH_FAKE_FEATURE=test-support
 AUTH_PEER_FN=verify_unix_peer
@@ -122,7 +138,7 @@ CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browse
 
 # Dependency ratchet for the front-end crates (rule 7).
 RATCHET_CRATES="gui evorch"
-# core-instance (a leaf) and core-launcher (client launcher over core-instance,
+# core-instance (a leaf but for rule 12) and core-launcher (client launcher over core-instance,
 # workbench-client and workbench-protocol) are client-side crates added by PR 04;
 # listing them here keeps the ratchet independent of which PR merges first.
 RATCHET_FREE_TARGETS="workbench-client workbench-protocol core-instance core-launcher test-socket-dir"
@@ -218,6 +234,10 @@ cat > "$work/edges.jq" <<'JQ'
       end)
 JQ
 jq -r -f "$work/edges.jq" "$work/metadata.json" > "$work/edges.tsv"
+# The edges the closure walks and rule 9's dependents read: without the rule 12 ones.
+awk -F'\t' -v exempt=" $WINDOWS_ONLY_EDGES " -v want="$WINDOWS_TARGET_NOTE" '
+  $1 == "E" && index(exempt, " " $2 ":" $3 ":" $4 " ") && substr($5, length($5) - length(want) + 1) == want { next }
+  { print }' "$work/edges.tsv" > "$work/closure_edges.tsv"
 
 violations="$work/violations.txt"
 : > "$violations"
@@ -268,7 +288,7 @@ closure_violations() {
         }
         print "VIOLATION: " root " must not depend on workspace crate " node ": " root path
       }
-    }' "$work/edges.tsv"
+    }' "$work/closure_edges.tsv"
 }
 
 # Everything reachable from a root (dev edges only at the root) must be free of
@@ -329,9 +349,10 @@ gui_free_violations() {
 }
 
 external_violations() {
-  local root=$1 allowed=$2
-  awk -F'\t' -v root="$root" -v allowed=" $allowed " '
+  local root=$1 allowed=$2 windows_only=${3:-}
+  awk -F'\t' -v root="$root" -v allowed=" $allowed " -v windows_only=" $windows_only " -v want="$WINDOWS_TARGET_NOTE" '
     $1 == "D" && $2 == root && $4 != "dev" && !index(allowed, " " $3 " ") {
+      if (index(windows_only, " " $3 " ") && substr($5, length($5) - length(want) + 1) == want) next
       print "VIOLATION: " root " declares third-party dependency " $3 " [" $4 "; " $5 "] outside its allowlist (" allowed ")"
     }' "$work/edges.tsv"
 }
@@ -527,7 +548,7 @@ external_violations "$CLIENT" "$CLIENT_EXTERNAL_ALLOW" >> "$violations"
 closure_violations "$WEB" "$PROTOCOL $AUTH" >> "$violations"
 external_violations "$WEB" "$WEB_EXTERNAL_ALLOW" >> "$violations"
 closure_violations "$AUTH" "$PROTOCOL" >> "$violations"
-external_violations "$AUTH" "$AUTH_EXTERNAL_ALLOW" >> "$violations"
+external_violations "$AUTH" "$AUTH_EXTERNAL_ALLOW" "$AUTH_EXTERNAL_WINDOWS_ALLOW" >> "$violations"
 core_reach_violations >> "$violations"
 
 # Rule 9: only the host, the web adapter and the core binary depend on the
@@ -536,7 +557,7 @@ authority_dependent_violations() {
   awk -F'\t' -v auth="$AUTH" -v allowed=" $AUTH_DEPENDENTS " '
     $1 == "E" && $3 == auth && !index(allowed, " " $2 " ") {
       print "VIOLATION: " $2 " must not depend on " auth " (only" allowed "may): " $2 " -> " auth " [" $4 "; " $5 "]"
-    }' "$work/edges.tsv"
+    }' "$work/closure_edges.tsv"
 }
 authority_dependent_violations >> "$violations"
 
@@ -561,6 +582,9 @@ cat > "$work/authority.jq" <<'JQ'
   | (
       ( .dependencies[] | select(.name == $auth and ((.kind // "normal") != "dev") and ((.features // []) | index($fake)))
         | "VIOLATION: \($p.name) enables \($auth)/\($fake) through a \(.kind // "normal") dependency; only a dev-dependency may"),
+      ( select(($dependents | split(" ")) | index([$p.name]) | not)
+        | .dependencies[] | select(.name == $auth and ((.features // []) | index($fake)))
+        | "VIOLATION: \($p.name) enables \($auth)/\($fake); only \($dependents) may, as a dev-dependency"),
       ( ([.dependencies[] | select(.name == $auth) | (.rename // .name)] + [$auth] | unique) as $aliases
         | (.features // {}) | to_entries[] | . as $e | $e.value[]
         | select(. as $v | $aliases | any(. as $a | $v == "\($a)/\($fake)" or $v == "\($a)?/\($fake)"))
@@ -576,7 +600,7 @@ cat > "$work/authority.jq" <<'JQ'
         | "VIOLATION: \($auth) enables feature(s) \(join(", ")) of \($d.name) outside its list (\($ok | join(", ")))")
     )
 JQ
-jq -r --arg auth "$AUTH" --arg fake "$AUTH_FAKE_FEATURE" --argjson allowed "$AUTH_EXTERNAL_FEATURES" \
+jq -r --arg auth "$AUTH" --arg fake "$AUTH_FAKE_FEATURE" --arg dependents "$AUTH_DEPENDENTS" --argjson allowed "$AUTH_EXTERNAL_FEATURES" \
   -f "$work/authority.jq" "$work/metadata.json" >> "$violations"
 
 # Rule 10, root manifest: [workspace.dependencies] must not enable the fake verifier
@@ -620,6 +644,9 @@ workspace_dependency_violations >> "$violations"
 has_member() { awk -F'\t' -v c="$1" '$1 == "W" && $2 == c { found = 1 } END { exit !found }' "$work/edges.tsv"; }
 if has_member core-instance; then
   closure_violations core-instance "" >> "$violations"
+fi
+if has_member "$WINDOWS_SECURITY"; then
+  closure_violations "$WINDOWS_SECURITY" "" >> "$violations"
 fi
 if has_member core-launcher; then
   closure_violations core-launcher "core-instance $CLIENT $PROTOCOL $TEST_LEAF" >> "$violations"

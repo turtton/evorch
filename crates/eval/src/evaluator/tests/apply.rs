@@ -403,3 +403,41 @@ async fn apply_preview_and_commit_share_effective_dropin_override_result() {
     assert!(saved(&fixture).contains("temperature = 0.2"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
 }
+
+#[tokio::test]
+async fn an_approved_change_holds_the_settings_writer_only_from_the_write_to_the_end_of_the_reload()
+{
+    // Given: a host whose settings saves share a lock with the Evaluator's apply.
+    let fixture = Fixture::new();
+    let mut events = fixture.bus.subscribe();
+    let bus = Arc::clone(&fixture.bus);
+    let writer = fixture.host.writer.clone();
+    let free_while_waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = free_while_waiting.clone();
+    let approve = async move {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let EventKind::Tool(ToolEvent::ApprovalRequested { call_id, .. }) = event.kind {
+                // The person has not answered yet: no settings save may be waiting on them.
+                seen.store(writer.try_lock().is_ok(), Ordering::SeqCst);
+                sandbox::approval::ApprovalRegistry::for_bus(&bus)
+                    .resolve_presented(&call_id, true, sandbox::approval::ApprovalProvenance::CLI)
+                    .unwrap();
+                break;
+            }
+        }
+    };
+
+    // When: the change is approved and applied.
+    let (result, ()) = tokio::join!(
+        fixture.call_in_run("eval_apply_config", json!({"overlay": ADOPTED})),
+        approve,
+    );
+
+    // Then: the lock was free during the approval, held for the reload, and free again after.
+    assert!(!result.is_error, "{}", result.content);
+    assert!(free_while_waiting.load(Ordering::SeqCst));
+    assert_eq!(fixture.host.reloads.load(Ordering::SeqCst), 1);
+    assert!(fixture.host.held_in_reload.load(Ordering::SeqCst));
+    assert!(fixture.host.writer.try_lock().is_ok());
+}

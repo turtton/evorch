@@ -312,7 +312,8 @@ fn text_fixture_keeps_reasoning_summary_and_text() {
         response.message.content,
         vec![
             ContentBlock::Reasoning {
-                text: "Greeting the user.".into()
+                text: "Greeting the user.".into(),
+                replay: None,
             },
             ContentBlock::Text {
                 text: "Hello from OpenAI.".into()

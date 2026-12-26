@@ -586,7 +586,7 @@ fn drive_exit_with(
         // Report from the recovered run without opening its GUI. The trigger
         // is either a restored delegate wait or a background child notice.
         tool("restored-report", "lane_report", json!({
-            "status":"ready", "summary":"ready after graph recovery", "artifact_refs":["child-input.txt"]
+            "status":"ready", "summary":"ready after graph recovery", "artifact_refs":[{"kind":"path","path":"child-input.txt"}]
         })).with_gate(child_notice_gate.clone()),
         text("lane-after-report"),
     ]);

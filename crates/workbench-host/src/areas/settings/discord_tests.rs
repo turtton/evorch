@@ -39,6 +39,8 @@ struct Harness {
     fixture: Fixture,
     area: SettingsArea,
     next: usize,
+    /// How many times the reload hook ran.
+    reloads: Arc<std::sync::atomic::AtomicUsize>,
     leases: std::cell::RefCell<Vec<workbench_authority::test_support::Lease>>,
     _projection: Arc<Projection>,
 }
@@ -61,10 +63,15 @@ impl Harness {
         );
         let handle = tokio::runtime::Handle::current();
         let projection = Projection::new(runtime, &handle, Default::default());
+        let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reloads.clone();
         let area = SettingsArea::with_parts(SettingsParts {
             config_dir: fixture.config.path().to_path_buf(),
             startup: Arc::new(config::Config::default()),
-            reload_models: Arc::new(|| Ok(())),
+            reload_models: Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
             tasks: super::super::AreaTasks::new(handle),
             source: projection.source("settings").unwrap(),
             features: Arc::new(feature_options::Unwired),
@@ -75,6 +82,7 @@ impl Harness {
             fixture,
             area,
             next: 0,
+            reloads,
             leases: std::cell::RefCell::default(),
             _projection: projection,
         }
@@ -938,4 +946,142 @@ async fn guilds_and_channels_saved_in_any_order_are_not_an_override() {
             ("300".to_owned(), vec!["310".to_owned(), "330".to_owned()]),
         ]
     );
+}
+
+/// A core whose file is applied, the way it is when a person opens the screen: the file is read,
+/// then the models are reloaded once.
+async fn applied_core(harness: &mut Harness) {
+    for command in [
+        SettingsCommand::RefreshSettings(
+            workbench_protocol::namespaces::settings::RefreshSettings {
+                operation_id: harness.id(),
+            },
+        ),
+        SettingsCommand::ReloadModels(workbench_protocol::namespaces::settings::ReloadModels {
+            operation_id: harness.id(),
+        }),
+    ] {
+        ready(&harness.run(command, None).await);
+    }
+    let snapshot = harness.area.snapshot().unwrap();
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
+    assert_eq!(harness.reloads.load(Ordering::SeqCst), 1);
+}
+
+// Given: an applied core
+// When: a Discord form is saved
+// Then: the writer is still held when the new file is published, the file is applied from that
+//       moment, and no reload ran (the models do not read Discord bindings)
+#[tokio::test]
+async fn a_discord_save_holds_the_writer_to_the_advance_and_reloads_nothing() {
+    let mut harness = Harness::new();
+    std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
+    harness.store_token().await;
+    applied_core(&mut harness).await;
+    // The publication only records whether the writer is held; the test judges it afterwards.
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = harness.area.writer().unwrap();
+    *harness
+        .area
+        .inner
+        .as_ref()
+        .unwrap()
+        .before_snapshot_publish
+        .lock()
+        .unwrap() = Some(Box::new({
+        let held = held.clone();
+        move |_| held.store(writer.try_lock().is_err(), Ordering::SeqCst)
+    }));
+
+    let revision = harness.revision();
+    let save = harness.save(&revision);
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+
+    assert!(
+        held.load(Ordering::SeqCst),
+        "the writer was released before the advance"
+    );
+    let snapshot = harness.area.snapshot().unwrap();
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
+    assert_eq!(snapshot.apply_failure, None);
+    assert!(!snapshot.pending_apply());
+    assert_eq!(harness.reloads.load(Ordering::SeqCst), 1);
+}
+
+// Given: an applied core and a first Discord save
+// When: a second save quotes the revision the first wrote
+// Then: the file is applied at the second revision and the hook never ran again
+#[tokio::test]
+async fn discord_saves_in_sequence_stay_applied() {
+    let mut harness = Harness::new();
+    std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
+    harness.store_token().await;
+    applied_core(&mut harness).await;
+    let revision = harness.revision();
+    let save = harness.save(&revision);
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+    let first = harness.revision();
+    assert_ne!(first, revision);
+    let mut again = harness.save(&first);
+    again.guilds[0].channels[0].channel_id = "222".into();
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(again),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+
+    let snapshot = harness.area.snapshot().unwrap();
+    assert_ne!(snapshot.revision, first);
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
+    assert!(!snapshot.pending_apply());
+    assert_eq!(harness.reloads.load(Ordering::SeqCst), 1);
+}
+
+// Given: a core whose last apply failed
+// When: a Discord form is saved
+// Then: the failure stays: the file is not shown as applied and the reason is kept; no reload ran
+#[tokio::test]
+async fn a_discord_save_does_not_hide_a_failed_apply() {
+    let mut harness = Harness::new();
+    std::fs::write(harness.fixture.config_file(), BEFORE).unwrap();
+    harness.store_token().await;
+    applied_core(&mut harness).await;
+    harness
+        .area
+        .inner
+        .as_ref()
+        .unwrap()
+        .set_applied(None, Some("x".into()));
+    let revision = harness.revision();
+    let save = harness.save(&revision);
+    ready(
+        &harness
+            .run(
+                SettingsCommand::SaveProjectDiscordSettings(save),
+                Some(harness.proof()),
+            )
+            .await,
+    );
+
+    let snapshot = harness.area.snapshot().unwrap();
+    assert_eq!(snapshot.applied_revision, None);
+    assert_eq!(snapshot.apply_failure.as_deref(), Some("x"));
+    assert_eq!(harness.reloads.load(Ordering::SeqCst), 1);
 }

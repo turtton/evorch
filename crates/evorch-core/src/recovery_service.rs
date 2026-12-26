@@ -41,12 +41,9 @@ pub struct RecoveryStartupReport {
     pub components: Vec<RecoveryDiagnostic>,
 }
 pub mod admin;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_cold;
-use admin::{
-    RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest,
-    UnsupportedRecoveryAdmin,
-};
+use admin::{RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest};
 
 #[derive(Clone)]
 pub struct RecoveryDiagnostics {
@@ -96,8 +93,13 @@ impl CoreStartupHook for CoreGraphRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, Arc::new(UnsupportedRecoveryAdmin), None)
+        start_recovery(inputs, services, product_resume(), None)
     }
+}
+/// The manual Resume of the product: an existing Prepared claim only, under the authority checks
+/// of [`crate::recovery_admin::ExistingPreparedResume`].
+fn product_resume() -> Arc<dyn RecoveryAdminHandler> {
+    Arc::new(crate::recovery_admin::ExistingPreparedResume::default())
 }
 /// Installs the leaf implementation without introducing a host-to-core dependency.
 pub struct CoreGraphRecoveryWithAdmin(Arc<dyn RecoveryAdminHandler>);
@@ -176,9 +178,9 @@ fn start_recovery<'a>(
                         return Ok(());
                     }
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 let product_cold = cold_instance.is_some();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 let refused = match cold_instance {
                     Some(instance) => match clean_cold::classify(&inputs, &coordinator, instance) {
                         Ok(refused) => refused,
@@ -189,7 +191,7 @@ fn start_recovery<'a>(
                     },
                     None => Default::default(),
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 if product_cold {
                     // The one rebuild of a product cold start: the seal is adopted
                     // and every classify write is acknowledged, no attempt has run.
@@ -215,7 +217,7 @@ fn start_recovery<'a>(
                     drop(job);
                     match outcome {
                         AutomaticAttempt::Finished(outcome) => {
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                             let outcome = RecoveryDiagnostic {
                                 reason: refused.get(&component.manifest_id).copied().or(outcome.reason),
                                 ..outcome
@@ -228,7 +230,7 @@ fn start_recovery<'a>(
                 }
                 output.publish_retry(&retry);
                 *output.report.write().unwrap_or_else(std::sync::PoisonError::into_inner) = report.clone();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 if product_cold {
                     clean_cold::announce_needs_attention(&inputs.runtime, &report);
                 }

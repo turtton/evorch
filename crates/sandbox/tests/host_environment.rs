@@ -1,4 +1,6 @@
 //! Host inheritance is explicit; isolated and unchecked launches keep filtering.
+#![cfg(unix)]
+
 use std::{
     ffi::{OsStr, OsString},
     io::Read,

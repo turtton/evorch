@@ -505,15 +505,17 @@ async fn a_features_save_does_not_make_the_models_wait_for_a_reload() {
 #[tokio::test]
 async fn a_reload_that_was_already_waiting_keeps_waiting_after_a_features_save() {
     let mut f = Fixture::new(START, FakeCore::new());
-    // A whole-text save that the models have not been reloaded for.
-    let revision = f.snapshot().revision;
+    // A change by another editor that the models have not been reloaded for.
+    std::fs::write(
+        f.dir.path().join("config.toml"),
+        format!("{START}# edited\n"),
+    )
+    .unwrap();
     let done = f
         .run(
             "document",
-            SettingsCommand::SaveDocument(SaveDocument {
+            SettingsCommand::RefreshSettings(RefreshSettings {
                 operation_id: op("document"),
-                expected_revision: revision,
-                text: format!("{START}# edited\n"),
             }),
         )
         .await;

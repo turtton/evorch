@@ -29,7 +29,7 @@ fn fast_of(f: &Fixture, name: &str) -> bool {
 // When: Fast is turned on, saved again unchanged, turned off, and a hand-written `false` is saved
 //       unchanged
 // Then: the key is written and read back, the same value writes nothing, off removes the key, a
-//       hand-written `false` stays, and a save waits for a reload like any other setting
+//       hand-written `false` stays, and a save applies immediately like any other setting
 #[tokio::test(flavor = "multi_thread")]
 async fn supports_fast_is_written_read_back_and_removed() {
     let mut f = Fixture::new(&format!("version = 3\n{PROVIDER}"));
@@ -51,7 +51,7 @@ async fn supports_fast_is_written_read_back_and_removed() {
     );
     assert!(f.file().contains("supports_fast = true"), "{}", f.file());
     assert!(fast_of(&f, "local"));
-    assert!(f.snapshot().pending_apply());
+    assert!(applied(&f));
 
     let written = f.file();
     let revision = f.snapshot().revision;
@@ -68,6 +68,7 @@ async fn supports_fast_is_written_read_back_and_removed() {
     );
     assert!(!f.file().contains("supports_fast"), "{}", f.file());
     assert!(!fast_of(&f, "local"));
+    assert!(applied(&f));
 
     let mut hand = Fixture::new(&format!("version = 3\n{PROVIDER}supports_fast = false\n"));
     assert_eq!(

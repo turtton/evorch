@@ -80,6 +80,7 @@ fn restore_failed_reports(
         .handle()
         .lane_reports(&lane.lane_id, 0, 50)
         .unwrap()
+        .reports
         .into_iter()
         .filter(|report| report.reason_code.as_deref() == Some("restore_failed"))
         .collect()

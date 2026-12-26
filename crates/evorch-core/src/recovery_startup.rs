@@ -65,7 +65,7 @@ impl From<CurrentAuthorityProblem> for StartupBlocked {
 }
 type CommandBindings = Vec<(String, workbench_host::lane::ThreadBinding)>;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) enum ColdPreviewRejection {
     Component(StartupBlocked),
     Transaction(runtime::RuntimeError),
@@ -465,7 +465,7 @@ impl<'a> StartupCoordinator<'a> {
         Ok((authority, command_bindings))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn preview_cold(
         &self,
         boot: &runtime::ColdRestartBoot,
@@ -657,4 +657,4 @@ impl PreparedStartupComponent {
 
 #[cfg(test)]
 #[path = "recovery_startup_tests.rs"]
-mod tests;
+pub(crate) mod tests;

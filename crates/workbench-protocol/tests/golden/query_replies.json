@@ -337,7 +337,8 @@
             "seq": "3",
             "summary": "Two environments exist"
           }
-        ]
+        ],
+        "unreadable_reports": 2
       },
       "type": "group_context"
     },

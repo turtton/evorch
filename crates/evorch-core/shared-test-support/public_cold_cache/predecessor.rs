@@ -20,6 +20,12 @@ use workbench_host::bootstrap::{
     models::{ProductionModel, compose_production_model},
 };
 
+// The opt-in entry mask: on Linux `old_core` includes it; on macOS nothing else of that fixture
+// builds there, so it is included here.
+#[cfg(target_os = "macos")]
+#[path = "../signal_entry.rs"]
+mod signal_entry;
+
 pub(super) const NEW_TOOL: &str = runtime::artifacts::INSPECT_ARTIFACT;
 const USAGE: &str = "predecessor-cache-usage.json";
 const ADMIN_ENV: &str = "EVORCH_COLD_CACHE_ADMIN";
@@ -84,7 +90,13 @@ pub(super) fn start(env: &IsolatedEnv, public_admin: bool) -> (ManagedProcess, P
 }
 
 pub(crate) fn run() -> Result<(), BootstrapError> {
+    #[cfg(target_os = "linux")]
     let mask = crate::product_exec::old_core::signal_entry::mask().clone();
+    #[cfg(target_os = "macos")]
+    let mask = signal_entry::mask().clone();
+    // As the product's entry does: the clean seal records the build identity of this pin.
+    #[cfg(target_os = "macos")]
+    core_instance::platform::darwin::image::running()?;
     let config = PathBuf::from(std::env::var_os("EVORCH_COLD_CACHE_CONFIG").unwrap());
     let identity = ConfigIdentity::new(&config)?;
     let launch = LaunchGuard::acquire(&identity)?;
@@ -158,6 +170,8 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                 driver.control_drain(),
                 ProductOptions::new(config.clone(), false),
             );
+            // The Update that needs it is Linux-only (ADR 0054 step 6).
+            #[cfg(target_os = "linux")]
             if std::env::var_os(ADMIN_ENV).is_some() {
                 backend.install_management_for_fixture(&host, &driver, &exit);
             }

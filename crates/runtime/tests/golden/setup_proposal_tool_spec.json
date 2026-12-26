@@ -1,0 +1,52 @@
+{
+  "name": "setup_propose_routing",
+  "description": "Prepare an initial routing proposal for the person's review. Does not save any settings.",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "overrides": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "provider": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "role": {
+              "enum": [
+                "orchestrator",
+                "explorer",
+                "worker",
+                "reviewer",
+                "web_researcher",
+                "planner",
+                "advisor",
+                "multimodal_looker",
+                "evaluator"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "provider",
+            "model"
+          ],
+          "type": "object"
+        },
+        "maxItems": 9,
+        "type": "array"
+      }
+    },
+    "required": [
+      "overrides"
+    ],
+    "type": "object"
+  }
+}

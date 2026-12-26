@@ -9,7 +9,9 @@ use crate::boundary::SandboxBoundary;
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     pub(crate) boundary: SandboxBoundary,
+    #[cfg(unix)]
     pub(crate) allow_network: bool,
+    #[cfg(unix)]
     pub(crate) isolate_processes: bool,
 }
 
@@ -22,7 +24,9 @@ impl SandboxConfig {
     pub const fn from_boundary(boundary: SandboxBoundary) -> Self {
         Self {
             boundary,
+            #[cfg(unix)]
             allow_network: false,
+            #[cfg(unix)]
             isolate_processes: false,
         }
     }
@@ -49,16 +53,30 @@ impl SandboxConfig {
         self
     }
 
+    #[cfg(unix)]
     pub const fn allow_network(mut self, allow: bool) -> Self {
         self.allow_network = allow;
+        self
+    }
+
+    /// No backend reads the setting here.
+    #[cfg(not(unix))]
+    pub const fn allow_network(self, _allow: bool) -> Self {
         self
     }
 
     /// Hide host processes and terminate sandbox descendants when its PID
     /// namespace exits. Required when host-side files must remain inaccessible
     /// through `/proc/<pid>/root` or `/proc/<pid>/cwd`.
+    #[cfg(unix)]
     pub const fn isolate_processes(mut self) -> Self {
         self.isolate_processes = true;
+        self
+    }
+
+    /// No backend reads the setting here.
+    #[cfg(not(unix))]
+    pub const fn isolate_processes(self) -> Self {
         self
     }
 

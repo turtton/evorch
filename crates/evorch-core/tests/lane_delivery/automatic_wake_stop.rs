@@ -26,7 +26,7 @@ fn report(core: &Core, lane: RunId, summary: &str) {
         tool(
             &format!("report-{summary}"),
             "lane_report",
-            serde_json::json!({"status":"ready","summary":summary,"artifact_refs":["artifact:one"]}),
+            serde_json::json!({"status":"ready","summary":summary,"artifact_refs":[{"kind":"path","path":"artifact:one"}]}),
         ),
         "report the milestone",
     );

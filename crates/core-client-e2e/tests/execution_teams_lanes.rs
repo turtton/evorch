@@ -1245,6 +1245,110 @@ async fn clicks_on_runs_and_goals_reach_the_core_and_its_answers_come_back() {
     }
 }
 
+// Given: a lane the runtime started, whose root no host binding names, with that root stopped
+//        and a child and a grandchild of it still running
+// When: the child's card on the lane thread's Agents tab is stopped and confirmed
+// Then: the child stops, no other run does, and the lane thread stays unbound
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_under_a_lane_root_the_host_never_bound_is_stopped_from_the_agents_tab_alone() {
+    let world = start().await;
+    let runtime = &world.boot.runtime;
+    let lane = runtime
+        .open_lane(world.lead, "e2e-stop-run", brief())
+        .unwrap();
+    waiting(runtime, lane.root_run_id).await;
+    let project_root = world._dir.path().canonicalize().unwrap();
+    world
+        .boot
+        .storage_writer()
+        .upsert_threads_host(&[LEAD, lane.thread_id.as_str()].map(|thread| {
+            storage::threads::ThreadUpsert {
+                thread_id: thread.to_owned(),
+                project_id: Some(world.project.as_str().to_owned()),
+                project_root: Some(project_root.to_string_lossy().into_owned()),
+                ..Default::default()
+            }
+        }))
+        .unwrap();
+    world.model.1.send_replace(false);
+    let other = start_chat(&world.backend, &world.project, "other");
+    reached(runtime, other, AgentRunPhase::Running).await;
+    let config = || runtime::RunConfig {
+        project_root: Some(project_root.clone()),
+        ..Default::default()
+    };
+    let worker = runtime
+        .delegate_background_as_child(lane.root_run_id, runtime::Role::Worker, "child", config())
+        .unwrap();
+    let grandchild = runtime
+        .delegate_background_as_child(worker, runtime::Role::Worker, "grandchild", config())
+        .unwrap();
+    reached(runtime, worker, AgentRunPhase::Running).await;
+    reached(runtime, grandchild, AgentRunPhase::Running).await;
+    runtime
+        .stop(lane.root_run_id, runtime::StopScope::SelfOnly)
+        .unwrap();
+    assert_eq!(
+        runtime.wait(lane.root_run_id).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    assert_eq!(phase_of(&world, worker), AgentRunPhase::Running);
+    assert_eq!(phase_of(&world, grandchild), AgentRunPhase::Running);
+    cached(&world.shared, &[worker, grandchild, other]).await;
+    let bound = || {
+        world
+            .boot
+            .host
+            .lock()
+            .unwrap()
+            .service()
+            .bindings
+            .root_of(&lane.thread_id)
+    };
+    // A host that bound the lane root on its own would let this test pass for another reason.
+    assert!(bound().is_none());
+
+    let mut desktop = world.desktop();
+    desktop.select(&lane.thread_id);
+    desktop.until(|d| d.shows("Stop")).await;
+    desktop.click("Stop").await;
+    desktop.until(|d| d.shows("Confirm?")).await;
+    desktop.click("Confirm?").await;
+    // A refusal ends the wait too, so it fails below instead of hanging.
+    desktop
+        .until(|d| {
+            d.shows("Stop failed")
+                || runtime
+                    .inspect_agent(worker)
+                    .is_ok_and(|agent| agent.phase == AgentRunPhase::Stopped)
+        })
+        .await;
+
+    assert!(!desktop.shows("Stop failed"));
+    assert_eq!(
+        desktop
+            .sent
+            .iter()
+            .filter(|command| command.as_str() == "StopRun")
+            .count(),
+        1
+    );
+    assert_eq!(runtime.wait(worker).await.unwrap(), AgentRunPhase::Stopped);
+    assert_eq!(phase_of(&world, grandchild), AgentRunPhase::Running);
+    assert!(!runtime.graceful_stop_requested(grandchild));
+    assert_eq!(phase_of(&world, other), AgentRunPhase::Running);
+    assert_eq!(phase_of(&world, lane.root_run_id), AgentRunPhase::Stopped);
+    assert!(!matches!(
+        phase_of(&world, world.lead),
+        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+    ));
+    assert!(bound().is_none());
+
+    for run in [grandchild, other, world.lead] {
+        let _ = runtime.cancel(run);
+    }
+}
+
 // Given: a lane whose run waits
 // When: the core status is read the way the Update confirmation reads it
 // Then: the waiting lane is counted, so the confirmation does not say that nothing is running
