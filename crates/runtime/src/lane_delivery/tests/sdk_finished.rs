@@ -4,6 +4,7 @@
 use super::monitor::{MINUTE, episodes, owned};
 use super::setup_required::{LaneHost, authority, pending, queue_delivery};
 use super::*;
+use crate::escalation_review::support::SingleStorageQuestion as _;
 use event_bus::lane::{LaneNudgeState, LaneStallClassification as Class};
 use integration::{MANUAL_SOURCES, attention};
 use storage::lane_delivery::{LaneRecoveryState, RESTORE_FAILED_SUMMARY};
@@ -125,16 +126,105 @@ fn assert_reason_reported(summary: &str, root: RunId) {
     assert!(summary.len() <= 1024);
 }
 
+/// Queues for the lane root an answer the user gave to a question of its own that its lead
+/// never handed over: a delivery that wakes, but carries no input of the lead.
+fn queue_unrouted_answer(f: &Fixture, lane: &crate::lanes::LaneOpened) {
+    let root = lane.root_run_id.to_string();
+    let question = event_bus::UserQuestion::new_single(
+        "unrouted",
+        &root,
+        &root,
+        "lane",
+        "which scope?",
+        vec![],
+        true,
+    );
+    let id = question.id.clone();
+    let store = f.storage.handle();
+    store
+        .create_lane_question(
+            lane.lane_id.clone(),
+            question,
+            event_bus::lane::QuestionRequester {
+                run_id: root.clone(),
+                root_run_id: root,
+                thread_id: lane.thread_id.clone(),
+            },
+            LaneDeliveryBinding::Unbound,
+            100,
+        )
+        .unwrap();
+    store
+        .answer_user_question(
+            &id,
+            "continue",
+            &event_bus::AnswerOrigin::Host {
+                channel: Default::default(),
+            },
+        )
+        .unwrap();
+}
+
+// Given: a lane root that finished on the SDK backend whose session is gone, with a lead's
+//        input, alone or beside a delivery that would not wake it on its own
+// When: its delivery is driven
+// Then: the gate does not refuse it as a wake without an input of the lead
+#[tokio::test]
+async fn a_lead_input_passes_the_session_gate_of_a_finished_lane_root() {
+    MANUAL_SOURCES
+        .scope((), async {
+            for mixed in [false, true] {
+                let mut f = Fixture::new();
+                let (lead, _) = f.lead().await;
+                let lane = f.lane(lead, "sdk-lead-input").await;
+                let root = lane.root_run_id;
+                f.finish(root).await;
+                f.model.finish.store(false, Ordering::SeqCst);
+                session_gone(&f, root);
+                queue_delivery(&f, lead, &lane, "again");
+                if mixed {
+                    queue_unrouted_answer(&f, &lane);
+                }
+                let host = Arc::new(LaneHost {
+                    targets: Mutex::new(HashMap::from([(lane.thread_id.clone(), target(root))])),
+                    restores: Mutex::default(),
+                });
+                *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+
+                // This fixture has no SDK run directory, so the restore stops after the
+                // gate, at the record of the continuation.
+                assert_eq!(
+                    f.runtime
+                        .drive_lane_deliveries(&lane.thread_id)
+                        .await
+                        .unwrap(),
+                    LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed),
+                    "mixed={mixed}"
+                );
+
+                for report in restore_failed_reports(&f, &lane) {
+                    assert!(
+                        !report
+                            .summary
+                            .contains("This lane's root could not be woken"),
+                        "mixed={mixed}: {}",
+                        report.summary
+                    );
+                }
+            }
+        })
+        .await;
+}
+
 // Given: a lane root that finished on the SDK backend whose session is gone, with a deliverable
-//        input queued for it, and the lead's thread bound
+//        notice that is no input of its lead queued for it, and the lead's thread bound
 // When: its delivery is driven six times, then the lead's delivery of the report is driven
 // Then: every attempt is refused before any admission or request of the root; the third
 //       suppresses the episode; exactly one Failed report names the reason and says where to
 //       go; it shows on the attention item; and the lead's next request only appends the report
 //       to what the lead was sent
 #[tokio::test(start_paused = true)]
-async fn a_lane_root_without_its_sdk_session_is_refused_before_any_model_call_and_the_report_says_why()
- {
+async fn a_finished_sdk_lane_root_is_not_woken_without_a_lead_input_and_the_report_says_why() {
     MANUAL_SOURCES
         .scope((), async {
             let mut f = Fixture::new();
@@ -144,7 +234,7 @@ async fn a_lane_root_without_its_sdk_session_is_refused_before_any_model_call_an
             f.finish(root).await;
             f.model.finish.store(false, Ordering::SeqCst);
             session_gone(&f, root);
-            queue_delivery(&f, lead, &lane, "again");
+            queue_unrouted_answer(&f, &lane);
             let host = Arc::new(LaneHost {
                 targets: Mutex::new(HashMap::from([
                     (lane.thread_id.clone(), target(root)),

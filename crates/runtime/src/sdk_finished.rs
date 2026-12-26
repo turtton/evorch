@@ -1,6 +1,7 @@
 //! The continuation of a root run that had finished (Done, Error or Stopped) after the Claude
 //! Agent SDK backend answered it, or before any answer to its first SDK request was adopted,
-//! when its user sends it a message (ADR 0048, host summary boundary of a finished run).
+//! when its user sends it a message, or, for a lane root the backend answered, when an input of
+//! its lead wakes it (ADR 0048, host summary boundary of a finished run).
 //!
 //! The run's SDK session ended with it. What continues it is one host summary that starts a new
 //! session, made from the host's own record of the run. This module holds what that needs to
@@ -18,13 +19,22 @@ use crate::restore::{conversation_end, conversation_len};
 use crate::{AgentContext, CompactionCheckpoint};
 
 /// What lets a finished run continue: the message its user sent, the user's explicit
-/// confirmation (Continue with an empty composer) of the stop that refused such a message, or
-/// that Continue on a continuation that was started and never taken over, which it redoes.
+/// confirmation (Continue with an empty composer) of the stop that refused such a message,
+/// that Continue on a continuation that was started and never taken over, which it redoes, or
+/// a lane delivery that carries an input of the lane root's lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basis {
     Input,
     Confirmed(u64),
+    Lane,
     Redo,
+}
+
+/// Whether the loop of a continued run receives a lane input before its summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneAccept {
+    None,
+    OnReceipt,
 }
 
 /// The one redo of a started continuation.
@@ -45,10 +55,79 @@ pub(crate) struct FinishedPlan {
     pub(crate) unknown: bool,
     /// The last point (messages, System excluded) the host proved a turn complete.
     pub(crate) completed: Option<usize>,
+    pub(crate) lane: LaneAccept,
     pub(crate) redo: Option<RedoPlan>,
     /// No answer to the run's first SDK request was adopted into its history: there is no
     /// settled history, only input that may already have been processed.
     pub(crate) unanswered_first: bool,
+}
+
+/// Why a lane root that a lane input woke was not continued, as its lead is told. Each report
+/// is a fixed text: the error itself stays on the root and in the diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneContinuationFailure {
+    StopUnconfirmed,
+    StopUnreadable,
+    NotReceived,
+    Refused,
+}
+
+impl LaneContinuationFailure {
+    /// `committed` says whether the input's receipt was committed: after it, the input has
+    /// been received whatever refused the continuation.
+    #[must_use]
+    pub(crate) fn classify(committed: bool, reason: &str) -> Self {
+        use providers::provider::claude_agent_sdk::{STOP_UNCONFIRMED_TAG, STOP_UNREADABLE_TAG};
+        if !committed {
+            Self::NotReceived
+        } else if reason.contains(STOP_UNREADABLE_TAG) {
+            Self::StopUnreadable
+        } else if reason.contains(STOP_UNCONFIRMED_TAG) {
+            Self::StopUnconfirmed
+        } else {
+            Self::Refused
+        }
+    }
+
+    /// The lead's report. Why, and what to do next, are within its first 256 bytes.
+    #[must_use]
+    pub(crate) const fn summary(self) -> &'static str {
+        match self {
+            Self::StopUnconfirmed => {
+                "Lane root not continued: its old Claude Agent SDK processes are not confirmed stopped, so nothing was sent; your input stays in its conversation. Once they are gone, press Continue on the lane's root (empty composer), or send the input again."
+            }
+            Self::StopUnreadable => {
+                "Lane root not continued: the records of its old Claude Agent SDK processes cannot be read, so nothing was sent; your input stays in its conversation. Inspect the root's diagnostic, then send the input again."
+            }
+            Self::NotReceived => {
+                "Lane root not continued: the input it was woken for was not received, so nothing was sent. An input still pending is delivered again; otherwise send it again."
+            }
+            Self::Refused => {
+                "Lane root not continued: the host summary that would continue it on the Claude Agent SDK backend was refused, so nothing was sent; your input stays in its conversation. See the root's diagnostic; send the input again or open a new lane."
+            }
+        }
+    }
+}
+
+/// The end of a woken lane root whose input was received and whose continuation was then
+/// refused. `guidance` is what the user can do about a stop that is not confirmed.
+#[must_use]
+pub(crate) fn refused_lane_input(run: &str, error: &str, guidance: &str) -> String {
+    let mut text = format!(
+        "{run} could not be continued on the Claude Agent SDK backend for a lane input: its continuation was refused ({error}).{guidance} The lane input stays in this conversation and nothing was sent for it; no tool was run again."
+    );
+    if error.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG) {
+        text.push_str(" Once the old processes are gone, press Continue with an empty composer on the root: it continues that input as it stands; the lead can also send its input again.");
+    }
+    text
+}
+
+/// The end of a woken lane root that did not receive its input.
+#[must_use]
+pub(crate) fn lane_input_not_received(run: &str) -> String {
+    format!(
+        "{run} was not continued on the Claude Agent SDK backend: the lane input it was woken for was not received, so nothing was sent and no tool was run again. An input still pending is delivered again; otherwise the lead sends it again."
+    )
 }
 
 /// Where the checkpoint `id` of a started boundary is among the run's `checkpoints`: `None`
@@ -293,9 +372,9 @@ pub(crate) fn input_in_place(messages: &[Message], input: &AcceptedInput, raw_fr
 
 const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend and";
 
-/// Why a finished run is not continued by a delivery that is no message of its user or, for a
-/// child, of its parent (a lane's wake, a retained wait, a report held for a child): its SDK
-/// session ended with it.
+/// Why a finished run is not continued by a delivery that is neither a message of its user nor
+/// an input of a lane root's lead nor, for a child, a send of its parent (another lane wake, a
+/// retained wait, a report held for a child): its SDK session ended with it.
 pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
 
 /// A restore refused over a continuation that was started and never taken over, on a finished
