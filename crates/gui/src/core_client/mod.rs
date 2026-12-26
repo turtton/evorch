@@ -10,6 +10,7 @@ pub mod discord_cards;
 // The clean stop and the disconnect log are of the desktop window.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod clean_stop;
+mod click_ops;
 mod close_confirm;
 mod composing;
 mod conversation_links;
@@ -156,6 +157,9 @@ pub struct Shared {
     pub continue_outcomes: BTreeMap<String, (u64, Option<String>)>,
     /// The number the last such command was issued with.
     continue_issued: u64,
+    /// The pressed operation buttons of conversations that the core has not settled. Kept across
+    /// the selection and the connection. Only the desktop draws it.
+    pub(crate) clicks: click_ops::Clicks,
     pub connected: bool,
     pub status: String,
     /// The reason the core refused a Stop, kept across the session read that follows it so the
@@ -1649,6 +1653,9 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         };
         shared.offered_while_syncing.extend(offered);
     }
+    if let Action::Command { command, .. } = &action {
+        shared.clicks.pressed(command, &shared.cache);
+    }
     if shared.syncing() {
         match &action {
             // The cut these were made on is being replaced: nothing that changes state is
@@ -1786,7 +1793,11 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         _ => (),
     }
     if let Err(error) = tx.try_send(action) {
-        match error.into_inner() {
+        let action = error.into_inner();
+        if let Action::Command { command, .. } = &action {
+            shared.clicks.unsent(command);
+        }
+        match action {
             Action::Data(action) => {
                 if shared.features.data.current(&action) {
                     shared.features.data_notice(
@@ -2092,6 +2103,11 @@ impl CoreClientScreen {
         let syncing_now = shared.syncing();
         let sync_shown = shared.sync_visible(sync_now);
         set_sync_state(ui.ctx(), syncing_now, sync_shown);
+        {
+            let s = &mut *shared;
+            s.clicks.observe(&s.cache, s.projection);
+            click_ops::publish(ui.ctx(), &s.clicks);
+        }
         if let Some(wait) = shared.sync_wait(sync_now) {
             // Short ones are never drawn: the frame that comes when it would be shown is the
             // only one that tells.

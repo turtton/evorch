@@ -264,7 +264,9 @@ fn shows(screen: &Screen, part: &str) -> bool {
 }
 
 fn cancel_buttons(screen: &Screen) -> usize {
+    // A waiting button keeps its name; its spinner tells it apart.
     screen.harness.query_all_by_label("Cancel").count()
+        - screen.harness.query_all_by_label("Cancelling…").count()
 }
 
 /// Cancels the first reminder and returns the tag the command left under.
@@ -389,7 +391,9 @@ fn a_refusal_delivered_after_a_reset_reaches_its_conversation() {
     let mut screen = popup(listing(&[first(), second()]));
     let cancel = cancel_first(&mut screen);
     reply(&mut screen, cancel, lost());
-    screen.harness.get_by_label("Cancel unconfirmed…");
+    screen
+        .harness
+        .get_by_label("Cancel unconfirmed… Reading the latest state.");
     sent(&mut screen);
 
     screen.shared.lock().unwrap().features.begin_session(
@@ -421,7 +425,9 @@ fn a_lost_reply_is_settled_by_reading_again() {
     let mut screen = popup(listing(&[first(), second()]));
     let cancel = cancel_first(&mut screen);
     reply(&mut screen, cancel, lost());
-    screen.harness.get_by_label("Cancel unconfirmed…");
+    screen
+        .harness
+        .get_by_label("Cancel unconfirmed… Reading the latest state.");
     let after = sent(&mut screen);
     assert!(cancels(&after).is_empty(), "nothing is sent again");
     let [Sent::List(read, _)] = after[..] else {
@@ -649,4 +655,64 @@ fn an_unsettled_cancel_does_not_block_another_conversation() {
         .harness
         .get_by_label("Not cancelled: “First reminder”: already delivered");
     assert_eq!(cancel_buttons(&screen), 1);
+}
+
+// Given: two upcoming reminders in the open popup
+// When: Cancel is clicked on the first, its reply is lost, and the list still holds it
+// Then: the button keeps its place and size while it waits, and its size afterwards
+#[test]
+fn the_cancel_button_keeps_its_place_and_size_while_it_waits() {
+    let mut screen = popup(listing(&[first(), second()]));
+    let button = |screen: &Screen| {
+        let button = screen.harness.get_all_by_label("Cancel").next().unwrap();
+        (button.rect(), button.accesskit_node().is_disabled())
+    };
+    let (idle, _) = button(&screen);
+
+    let tag = cancel_first(&mut screen);
+
+    let spinner = screen.harness.get_by_label("Cancelling…").rect();
+    assert!(idle.contains_rect(spinner), "{spinner:?} in {idle:?}");
+    assert_eq!(button(&screen), (idle, true));
+    screen
+        .harness
+        .event(egui::Event::PointerMoved(egui::Pos2::ZERO));
+    screen.harness.run_steps(2);
+    screen.capture("reminder-pending");
+
+    reply(&mut screen, tag, lost());
+    screen
+        .harness
+        .get_by_label("Cancel unconfirmed… Reading the latest state.");
+    // The popup grows upwards for the new line, so only the size is the button's own.
+    let (unconfirmed, disabled) = button(&screen);
+    assert_eq!((unconfirmed.size(), disabled), (idle.size(), true));
+    screen.capture("reminder-unconfirmed");
+
+    let read = list_tag(&mut screen);
+    reply(&mut screen, read, listing(&[first(), second()]).reply());
+    let (after, disabled) = button(&screen);
+    assert_eq!(after.size(), idle.size());
+    assert!(!disabled);
+}
+
+#[test]
+fn a_refused_cancel_button_keeps_its_size() {
+    let mut screen = popup(listing(&[first(), second()]));
+    let size = |screen: &Screen| {
+        screen
+            .harness
+            .get_all_by_label("Cancel")
+            .next()
+            .unwrap()
+            .rect()
+            .size()
+    };
+    let idle = size(&screen);
+
+    let tag = cancel_first(&mut screen);
+    reply(&mut screen, tag, refused("already delivered"));
+
+    assert_eq!(size(&screen), idle);
+    screen.capture("reminder-refused");
 }
