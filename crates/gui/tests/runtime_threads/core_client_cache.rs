@@ -263,6 +263,7 @@ fn epoch_replacement_keeps_human_input_and_deduplicates_thread_events() {
 #[test]
 fn older_history_prepends_but_refresh_replaces_without_reordering_old_pages() {
     let message = |index| CommittedMessage {
+        agent_input: None,
         thread: ThreadId::new("t").unwrap(),
         run: RunId::new("r").unwrap(),
         index: Sequence(index),

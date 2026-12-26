@@ -575,9 +575,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 72 client refuses an earlier core at the handshake.
 // Version 73 adds `CommittedMessage::submission_id`, so a version 73 client refuses a version 72 core at the
 // handshake.
+// Version 74 added `MessageRole::AgentInput` and `CommittedMessage::agent_input`, which a version 73 or earlier peer
+// cannot decode, so a version 74 client refuses an earlier core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(73));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(74));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -652,6 +654,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(70),
         ProtocolVersion(71),
         ProtocolVersion(72),
+        ProtocolVersion(73),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

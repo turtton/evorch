@@ -64,6 +64,19 @@ impl Database {
         Ok(crate::history::rows::tool_start(&kind, tokenized).and_then(|(_, _, input)| input))
     }
 
+    /// What the initial prompt of `run`, which has no parent, was
+    /// ([`crate::history::rows::parentless_prompt_run`]), for a reader that folds events
+    /// itself; `None` leaves it the user's.
+    ///
+    /// # Errors
+    /// Fails only when a query itself fails.
+    pub fn initial_prompt_source(
+        &self,
+        run: &str,
+    ) -> Result<Option<event_bus::PresentedInput>, StorageError> {
+        crate::history::provenance::initial_prompt(&self.conn, run)
+    }
+
     /// Whether a published reindex request still has pending target work.
     /// Background discovery alone must not retain an otherwise idle core.
     pub fn has_pending_reindex(&self) -> Result<bool, StorageError> {

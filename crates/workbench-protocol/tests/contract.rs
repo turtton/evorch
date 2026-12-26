@@ -1176,6 +1176,43 @@ fn a_waiting_reason_is_a_named_value_and_absent_otherwise() {
     }
 }
 
+// Given: an agent input row
+// Then: the source is carried exactly on that role, its texts are bounded, and a kind a newer
+//       build writes is read as `other`
+#[test]
+fn an_agent_input_row_carries_exactly_its_source() {
+    let row = agent_input_message();
+    row.validate().unwrap();
+    let wire = serde_json::to_value(&row).unwrap();
+    assert_eq!(wire["role"], "agent_input");
+    assert_eq!(
+        serde_json::from_value::<CommittedMessage>(wire).unwrap(),
+        row
+    );
+    let with = |edit: &dyn Fn(&mut AgentInputView)| {
+        let mut row = row.clone();
+        edit(row.agent_input.as_mut().unwrap());
+        row
+    };
+    for bad in [
+        CommittedMessage {
+            agent_input: None,
+            ..row.clone()
+        },
+        CommittedMessage {
+            role: MessageRole::User,
+            ..row.clone()
+        },
+        with(&|view| view.summary = Some("s".repeat(MAX_TITLE_BYTES + 1))),
+        with(&|view| view.topic = Some("t".repeat(MAX_NAME_BYTES + 1))),
+        with(&|view| view.item_id = Some(String::new())),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let newer: AgentInputView = serde_json::from_value(json!({"kind":"from_the_future"})).unwrap();
+    assert_eq!(newer.kind, AgentInputKind::Other);
+}
+
 // Given: compaction rows of every origin
 // When: they are validated and put on the wire
 // Then: they carry the origin, the sizes, the operation and the summary as their content, and a

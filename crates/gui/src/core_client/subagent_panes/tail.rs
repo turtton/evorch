@@ -70,6 +70,12 @@ pub fn tail(cache: &Cache, thread: &ThreadId, run: &RunId) -> Tail {
             match message.role {
                 MessageRole::TurnBoundary | MessageRole::Compaction | MessageRole::Reminder => {}
                 MessageRole::Tool => newest_first.extend(card_line(message)),
+                MessageRole::AgentInput => newest_first.extend(
+                    message
+                        .agent_input
+                        .as_deref()
+                        .map(crate::core_client::transcript::agent_inputs::line),
+                ),
                 MessageRole::Artifacts => {
                     if message.presentation.is_some() {
                         newest_first.push("Artifacts".to_owned());

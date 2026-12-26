@@ -26,6 +26,7 @@ use crate::theme::tokens::*;
 use crate::theme::widgets::{compact_controls, ghost, ghost_icon_button};
 use egui_commonmark::{TextMarksFn, TextPiece};
 
+pub(super) mod agent_inputs;
 pub(super) mod artifacts;
 pub(super) mod branching;
 mod cards;
@@ -1169,6 +1170,7 @@ fn drawn(message: &CommittedMessage) -> bool {
         MessageRole::TurnBoundary => false,
         MessageRole::Compaction => message.compaction.is_some(),
         MessageRole::Reminder => message.reminder.is_some(),
+        MessageRole::AgentInput => message.agent_input.is_some(),
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             !matches!(&message.content, MessageContent::Inline { text } if text.is_empty())
         }
@@ -1475,6 +1477,11 @@ fn message_row(
             compaction::card(ui, &mut env, message);
         }
         MessageRole::Reminder => super::reminders::card(ui, message, effects),
+        MessageRole::AgentInput => {
+            if let Some(input) = &message.agent_input {
+                agent_inputs::row(ui, input);
+            }
+        }
         MessageRole::Artifacts => {
             let mut env = cards::Env {
                 transcript_id,
@@ -2333,6 +2340,42 @@ mod tests {
         harness.get_by_label_contains("Reasoning").click();
         harness.run_steps(3);
         assert!(harness.state().requested.contains("why"));
+    }
+
+    // Given: a child's task and a delivery the person did not type, the latter with a body
+    // Then: each is one line naming its kind, sender and summary; the text is neither drawn as a
+    //       person's message nor asked for
+    #[test]
+    fn input_the_person_did_not_type_is_a_line_and_never_their_message() {
+        use egui_kittest::kittest::Queryable;
+        let presented = |index: u64, source: serde_json::Value, content: serde_json::Value| {
+            serde_json::from_value::<CommittedMessage>(serde_json::json!({
+                "thread": "thr", "run": "r", "index": index.to_string(), "role": "agent_input",
+                "content": content, "agent_input": source,
+            }))
+            .unwrap()
+        };
+        let mut harness = harness(history(vec![
+            presented(
+                0,
+                serde_json::json!({"kind": "task_prompt", "sender_run": "run-1", "summary": "Inspect the parser"}),
+                serde_json::json!({"type": "inline", "payload": {"text": "the whole delegated task"}}),
+            ),
+            presented(
+                1,
+                serde_json::json!({"kind": "lane_notification", "lane": "lane-run-2"}),
+                body("delivery"),
+            ),
+        ]));
+        harness.run_steps(3);
+        harness.get_by_label_contains("Task from run-1: Inspect the parser");
+        harness.get_by_label_contains("Lane notification from lane-run-2");
+        assert!(
+            harness
+                .query_by_label_contains("the whole delegated task")
+                .is_none()
+        );
+        assert!(harness.state().requested.is_empty());
     }
 
     // Given: an assistant reply and a person's message, each written in markdown

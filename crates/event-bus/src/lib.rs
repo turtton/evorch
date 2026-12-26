@@ -57,10 +57,11 @@ pub use event::{
     CompactionMode, CompactionReason, ContextComposition, DeliveryDisposition, DiagnosticEvent,
     DiagnosticSeverity, EscalationMemoSummary, EscalationTrigger, Event, EventKind, EventMeta,
     FallbackAxis, FaultEvent, GenerationObservation, HumanChannel, LedgerEvent, LifecycleEvent,
-    MessageEvent, ProviderEvent, ProviderFailureKind, QuestionGroups, QuestionPrompt,
-    QuestionStatus, REQUEST_FAILED_DETAIL_MAX_BYTES, RequestPurpose, RoutingSource, RunActivity,
-    SCHEMA_VERSION, ServiceTier, SkillDiagnosticKind, ToolEvent, UsageEvent, UserQuestion,
-    WaitingCause, WaitingDelegate, WaitingMode, WaitingRelation, WaitingRun, WindowSource,
+    MessageEvent, PresentedInput, PresentedInputKind, ProviderEvent, ProviderFailureKind,
+    QuestionGroups, QuestionPrompt, QuestionStatus, REQUEST_FAILED_DETAIL_MAX_BYTES,
+    RequestPurpose, RoutingSource, RunActivity, SCHEMA_VERSION, ServiceTier, SkillDiagnosticKind,
+    ToolEvent, UsageEvent, UserQuestion, WaitingCause, WaitingDelegate, WaitingMode,
+    WaitingRelation, WaitingRun, WindowSource,
 };
 pub use orchestrator::OrchestratorEvent;
 pub use otel::{

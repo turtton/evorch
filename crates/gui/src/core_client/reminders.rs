@@ -1204,6 +1204,7 @@ mod tests {
     fn reminder_card_and_projects_badges_show_confirmed_delivery_and_hold() {
         let run = RunId::new("run-1").unwrap();
         let row = CommittedMessage {
+            agent_input: None,
             thread: target("thread-a").1,
             run: run.clone(),
             index: Sequence(5),
@@ -1684,6 +1685,7 @@ mod tests {
     fn the_card_offers_registering_again_for_its_series() {
         let run = RunId::new("run-1").unwrap();
         let row = CommittedMessage {
+            agent_input: None,
             thread: target("thread-a").1,
             run: run.clone(),
             index: Sequence(5),
@@ -2214,6 +2216,7 @@ mod tests {
         ] {
             let run = RunId::new("run-1").unwrap();
             let row = CommittedMessage {
+                agent_input: None,
                 thread: thread.clone(),
                 run: run.clone(),
                 index: Sequence(5),

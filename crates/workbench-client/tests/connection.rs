@@ -807,6 +807,7 @@ fn page_of<T>(items: Vec<T>) -> workbench_protocol::views::Page<T> {
 fn history_message(text: String) -> workbench_protocol::views::CommittedMessage {
     use workbench_protocol::views::*;
     CommittedMessage {
+        agent_input: None,
         thread: thread(),
         run: RunId::new("run-1").unwrap(),
         index: Sequence(1),
