@@ -12,6 +12,7 @@ pub(crate) struct BoundaryMount {
     pub access: PathAccess,
     pub optional: bool,
     pub host_region: bool,
+    #[cfg(unix)]
     pub home_alias: bool,
     pub cache: bool,
     /// Pinned run-start identity of a thread-only directory.
@@ -34,6 +35,7 @@ impl BoundaryMount {
             access,
             optional,
             host_region: true,
+            #[cfg(unix)]
             home_alias: false,
             cache: false,
             identity: None,
@@ -47,12 +49,14 @@ impl BoundaryMount {
         Self {
             sandbox: sandbox.into(),
             host_region: false,
+            #[cfg(unix)]
             home_alias: sandbox.starts_with(SANDBOX_HOME),
             ..Self::direct(host, access, optional)
         }
     }
 
     /// The bubblewrap flag that binds this mount from a descriptor.
+    #[cfg(unix)]
     pub fn fd_flag(&self) -> &'static str {
         match self.access {
             PathAccess::ReadOnly => "--ro-bind-fd",
@@ -168,6 +172,7 @@ impl SandboxBoundary {
                 cache: true,
                 anchor: anchor.clone(),
                 fixed_root: !mirrors.is_empty(),
+                #[cfg(unix)]
                 home_alias: source_cover.is_some() && cache.sandbox.starts_with(SANDBOX_HOME),
                 ..BoundaryMount::direct(&cache.host, ReadOnly, false)
             };
@@ -217,6 +222,7 @@ impl SandboxBoundary {
         }));
         if let Some(scratch) = scratch {
             mounts.push(BoundaryMount {
+                #[cfg(unix)]
                 home_alias: false,
                 ..BoundaryMount::alias(scratch, Path::new("/tmp"), ReadWrite, false)
             });

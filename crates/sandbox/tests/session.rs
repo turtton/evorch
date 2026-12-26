@@ -1,4 +1,5 @@
 //! Long-lived process and pipe contracts, without protocol framing.
+#![cfg(unix)]
 
 use std::{
     io::{Read, Write},

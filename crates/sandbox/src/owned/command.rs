@@ -1,9 +1,23 @@
 //! Typed target-only configuration. No raw Command or pre_exec conversion.
-use std::{
-    ffi::OsStr,
-    path::Path,
-    process::{Command, Stdio},
-};
+#[cfg(unix)]
+use std::process::Command;
+use std::{ffi::OsStr, path::Path, process::Stdio};
+
+/// What is kept of a command where no process may start (#1954 D-NOPROC): the program, named by
+/// the refusal. Everything else is dropped; a launch there needs to start keeping it.
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct Description {
+    program: std::ffi::OsString,
+}
+#[cfg(not(unix))]
+impl Description {
+    fn arg(&mut self, _arg: impl AsRef<OsStr>) {}
+    fn env(&mut self, _key: impl AsRef<OsStr>, _value: impl AsRef<OsStr>) {}
+    fn env_clear(&mut self) {}
+    fn env_remove(&mut self, _key: impl AsRef<OsStr>) {}
+    fn current_dir(&mut self, _dir: impl AsRef<Path>) {}
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
@@ -31,7 +45,11 @@ fn bounded_management_command_captures_failure_stderr_without_mixing_streams() {
 /// ```
 #[derive(Debug)]
 pub struct OwnedCommand {
+    #[cfg(unix)]
     command: Command,
+    #[cfg(not(unix))]
+    command: Description,
+    #[cfg(unix)]
     inherit_env: bool,
     /// std replaces an argument holding a NUL with a placeholder and only fails
     /// at spawn; the owner API keeps the failure rather than run the placeholder.
@@ -40,28 +58,39 @@ pub struct OwnedCommand {
     runtime: Option<process_guard::GuardRuntime>,
     #[cfg(target_os = "linux")]
     cpu: Option<crate::cpu_budget::linux::Placement>,
+    #[cfg(unix)]
     stdio: [Option<Stdio>; 3],
     /// See [`OwnedCommand::inherit_fds`].
+    #[cfg(unix)]
     fds: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 impl OwnedCommand {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         let program = program.as_ref();
         Self {
+            #[cfg(unix)]
             command: Command::new(program),
+            #[cfg(not(unix))]
+            command: Description {
+                program: program.to_owned(),
+            },
+            #[cfg(unix)]
             inherit_env: true,
             saw_nul: has_nul(program),
             #[cfg(target_os = "linux")]
             runtime: None,
             #[cfg(target_os = "linux")]
             cpu: None,
+            #[cfg(unix)]
             stdio: [None, None, None],
+            #[cfg(unix)]
             fds: Vec::new(),
         }
     }
     /// Descriptors the target inherits as 3, 4, ... in this order, and no
     /// others. Only the guarded Linux launch supports them; elsewhere a launch
     /// with any is refused.
+    #[cfg(unix)]
     pub fn inherit_fds(
         &mut self,
         fds: impl IntoIterator<Item = std::sync::Arc<std::os::fd::OwnedFd>>,
@@ -107,7 +136,10 @@ impl OwnedCommand {
         self
     }
     pub fn env_clear(&mut self) -> &mut Self {
-        self.inherit_env = false;
+        #[cfg(unix)]
+        {
+            self.inherit_env = false;
+        }
         self.command.env_clear();
         self
     }
@@ -122,16 +154,27 @@ impl OwnedCommand {
         self
     }
     pub fn stdin(&mut self, fd: impl Into<Stdio>) -> &mut Self {
-        self.stdio[0] = Some(fd.into());
-        self
+        self.set_stdio(0, fd.into())
     }
     pub fn stdout(&mut self, fd: impl Into<Stdio>) -> &mut Self {
-        self.stdio[1] = Some(fd.into());
-        self
+        self.set_stdio(1, fd.into())
     }
     pub fn stderr(&mut self, fd: impl Into<Stdio>) -> &mut Self {
-        self.stdio[2] = Some(fd.into());
+        self.set_stdio(2, fd.into())
+    }
+    #[cfg(unix)]
+    fn set_stdio(&mut self, stream: usize, fd: Stdio) -> &mut Self {
+        self.stdio[stream] = Some(fd);
         self
+    }
+    #[cfg(not(unix))]
+    fn set_stdio(&mut self, _stream: usize, _fd: Stdio) -> &mut Self {
+        self
+    }
+    /// The program as given, for the refusal of its launch.
+    #[cfg(not(unix))]
+    pub(super) fn program(&self) -> &OsStr {
+        &self.command.program
     }
     pub(super) fn prepare_shell_cpu(
         &mut self,
@@ -357,7 +400,7 @@ impl OwnedCommand {
         }
         result
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn check_no_fds(&self) -> std::io::Result<()> {
         if self.fds.is_empty() {
             Ok(())
@@ -368,7 +411,7 @@ impl OwnedCommand {
             ))
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {
         self.check_nul()?;
         self.check_no_fds()?;
@@ -393,7 +436,7 @@ impl OwnedCommand {
         );
         Ok(command)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     pub(super) fn raw(&mut self) -> std::io::Result<Command> {
         self.check_nul()?;
         self.check_no_fds()?;
@@ -445,7 +488,7 @@ impl OwnedCommand {
             .stderr(terminal.try_clone()?);
         Ok(command)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn configure(&mut self, command: &mut Command) {
         self.configure_environment(command);
         let [input, output, error] = self
@@ -454,7 +497,7 @@ impl OwnedCommand {
             .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
         command.stdin(input).stdout(output).stderr(error);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn configure_environment(&self, command: &mut Command) {
         if !self.inherit_env {
             command.env_clear();
@@ -473,6 +516,5 @@ impl OwnedCommand {
 }
 
 fn has_nul(value: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    value.as_bytes().contains(&0)
+    value.as_encoded_bytes().contains(&0)
 }

@@ -2,11 +2,12 @@
 
 use std::{
     collections::HashMap,
-    fmt, fs,
-    os::unix::fs::PermissionsExt,
+    fmt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
 
 use tempfile::NamedTempFile;
 
@@ -52,6 +53,7 @@ pub struct FileCredentialStore {
 }
 
 impl FileCredentialStore {
+    #[cfg(unix)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, CredentialError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(io_error)?;
@@ -79,11 +81,23 @@ impl FileCredentialStore {
         Ok(store)
     }
 
+    /// Refused before anything is created: a credential file cannot be made owner-only here
+    /// yet, and a secret is never written without that (ADR 0021).
+    #[cfg(not(unix))]
+    pub fn open(_dir: impl AsRef<Path>) -> Result<Self, CredentialError> {
+        Err(CredentialError::Io {
+            detail:
+                "a credential file cannot be made owner-only on windows yet; nothing was written"
+                    .into(),
+        })
+    }
+
     fn persist(&self, values: &HashMap<String, String>) -> Result<(), CredentialError> {
         let mut file = NamedTempFile::new_in(&self.dir).map_err(io_error)?;
         serde_json::to_writer(&mut file, values).map_err(|error| CredentialError::Io {
             detail: error.to_string(),
         })?;
+        #[cfg(unix)]
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(io_error)?;
@@ -115,17 +129,17 @@ impl CredentialStore for FileCredentialStore {
     }
 }
 
-#[cfg(not(feature = "keychain"))]
+#[cfg(not(all(feature = "keychain", unix)))]
 pub fn open_default(dir: impl AsRef<Path>) -> Result<Arc<dyn CredentialStore>, CredentialError> {
     Ok(Arc::new(FileCredentialStore::open(dir)?))
 }
 
-#[cfg(feature = "keychain")]
+#[cfg(all(feature = "keychain", unix))]
 pub fn open_default(dir: impl AsRef<Path>) -> Result<Arc<dyn CredentialStore>, CredentialError> {
     open_default_from(dir, crate::KeyringCredentialStore::probe)
 }
 
-#[cfg(any(feature = "keychain", test))]
+#[cfg(all(unix, any(feature = "keychain", test)))]
 fn open_default_from<T: CredentialStore + 'static>(
     dir: impl AsRef<Path>,
     open: impl FnOnce() -> Result<T, CredentialError>,
@@ -141,36 +155,45 @@ fn open_default_from<T: CredentialStore + 'static>(
 
 /// [`open_keychain_only`] whose worker asks `gate` right before every call to the OS keyring (the
 /// opening probe included); `false` ends that call as a cancelled request.
-#[cfg(feature = "keychain")]
+#[cfg(all(feature = "keychain", unix))]
 pub fn open_keychain_only_gated(
     gate: KeyringGate,
 ) -> Result<Arc<dyn CredentialStore>, CredentialError> {
     keychain_only_from(|| crate::KeyringCredentialStore::probe_keychain_only_gated(gate))
 }
 
-#[cfg(not(feature = "keychain"))]
+#[cfg(not(all(feature = "keychain", unix)))]
 pub fn open_keychain_only_gated(
     _gate: KeyringGate,
 ) -> Result<Arc<dyn CredentialStore>, CredentialError> {
-    Err(CredentialError::KeychainUnavailable {
-        detail: "keychain feature disabled".into(),
-    })
+    Err(no_keychain())
 }
 
 /// Explicit keychain-only entry. No directory argument and no plaintext fallback.
-#[cfg(feature = "keychain")]
+#[cfg(all(feature = "keychain", unix))]
 pub fn open_keychain_only() -> Result<Arc<dyn CredentialStore>, CredentialError> {
     keychain_only_from(crate::KeyringCredentialStore::probe_keychain_only)
 }
 
-#[cfg(not(feature = "keychain"))]
+#[cfg(not(all(feature = "keychain", unix)))]
 pub fn open_keychain_only() -> Result<Arc<dyn CredentialStore>, CredentialError> {
-    Err(CredentialError::KeychainUnavailable {
-        detail: "keychain feature disabled".into(),
-    })
+    Err(no_keychain())
 }
 
-#[cfg(any(feature = "keychain", test))]
+/// Why a keychain-only entry has no store in this build.
+#[cfg(not(all(feature = "keychain", unix)))]
+fn no_keychain() -> CredentialError {
+    CredentialError::KeychainUnavailable {
+        detail: if cfg!(unix) {
+            "keychain feature disabled"
+        } else {
+            "no keychain backend for windows"
+        }
+        .into(),
+    }
+}
+
+#[cfg(all(unix, any(feature = "keychain", test)))]
 fn keychain_only_from<T: CredentialStore + 'static>(
     open: impl FnOnce() -> Result<T, CredentialError>,
 ) -> Result<Arc<dyn CredentialStore>, CredentialError> {
@@ -189,7 +212,52 @@ fn lock_error<T>(error: std::sync::PoisonError<T>) -> CredentialError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(unix)))]
+mod refused_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    // Given: a platform without a keychain backend / When: the keychain-only entries are used /
+    // Then: each reports the keychain unavailable and the gate is never asked.
+    #[test]
+    fn keychain_only_entries_are_unavailable_and_never_ask_the_gate() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let gate: KeyringGate = Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(matches!(
+            open_keychain_only_gated(gate),
+            Err(CredentialError::KeychainUnavailable { .. })
+        ));
+        assert!(matches!(
+            open_keychain_only(),
+            Err(CredentialError::KeychainUnavailable { .. })
+        ));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    // Given: a directory that does not exist / When: the file store and the default store are
+    // opened on it / Then: both are refused and nothing is created.
+    #[test]
+    fn the_file_store_is_refused_before_anything_is_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("credentials");
+        assert!(matches!(
+            FileCredentialStore::open(&dir),
+            Err(CredentialError::Io { .. })
+        ));
+        assert!(matches!(
+            open_default(&dir),
+            Err(CredentialError::Io { .. })
+        ));
+        assert!(!dir.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::{fs, os::unix::fs::MetadataExt};
 
