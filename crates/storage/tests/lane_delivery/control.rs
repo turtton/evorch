@@ -19,6 +19,8 @@ mod plan_link;
 mod typed_refs;
 #[path = "unreadable_report.rs"]
 mod unreadable_report;
+#[path = "waiting_report.rs"]
+mod waiting_report;
 use storage::lane_control::*;
 fn rejected<T: std::fmt::Debug>(r: Result<T, StorageError>, reason: LaneOperationError) {
     assert!(
@@ -805,7 +807,7 @@ fn verification_and_close_fail_atomically_and_can_retry() {
         .append_lane_report("lane-1", 1, report(LaneStatus::Ready), 3)
         .unwrap();
     let r = verified(&f, 1);
-    f.sql().execute_batch("CREATE TRIGGER fail_close BEFORE INSERT ON lane_notifications WHEN NEW.event_kind='closed' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    f.sql().execute_batch("CREATE TRIGGER fail_close BEFORE UPDATE OF current_close_id ON lanes BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     assert!(f.h().close_lane(close_request(&r)).is_err());
     assert_eq!(f.count("lane_closes"), 0);
     assert_eq!(

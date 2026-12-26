@@ -4,7 +4,7 @@ use event_bus::UserQuestion;
 use serde_json::Value;
 use storage::federation::*;
 use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
-use storage::lanes::LaneStatus;
+use storage::lanes::{LaneReportInput, LaneReportProducer, LaneStatus};
 use storage::{Storage, StorageConfig, StorageError};
 
 #[path = "support/federation_cluster.rs"]
@@ -409,6 +409,35 @@ fn detaching_the_lane_ends_the_relationship_with_one_terminal_row() {
         })
         .unwrap();
     assert_eq!(refused.code, "federation_ended");
+}
+
+// Given: a question group asked by the lane to its (remote) lead
+// When: the lane reports waiting on that group
+// Then: the milestone is journaled as before: the peer has no local notice to rely on
+#[test]
+fn a_remote_leads_waiting_report_still_journals_its_milestone() {
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    let group = c.ask(&lane, "w", 2);
+    c.h()
+        .append_lane_report_with_delivery(
+            lane.clone(),
+            1,
+            LaneReportInput {
+                status: LaneStatus::Waiting,
+                summary: "asked".into(),
+                artifact_refs: vec![],
+                needs_human: true,
+                question_refs: vec![group[0].group_id.clone()],
+                reason_code: None,
+                producer: LaneReportProducer::LaneAgent,
+                artifact_revision: None,
+                failure_episode: None,
+            },
+            5,
+        )
+        .unwrap();
+    assert_eq!(kinds(&c.rows(PEER)), ["question", "question", "milestone"]);
 }
 
 fn responder_of(c: &Cluster, question: &UserQuestion) -> event_bus::lane::QuestionResponder {

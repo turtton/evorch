@@ -708,12 +708,12 @@ async fn a_failure_blocks_the_leaf_and_only_the_current_root_can_move_it() {
     f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
     let task = f.plan("lead").nodes[0].task_id.clone();
     f.runtime
-        .record_lane_harness_failure(lane.root_run_id, "crash", "runtime_failed", true)
+        .record_lane_harness_failure(lane.root_run_id, "crash", "runtime_failed", true, None)
         .unwrap();
     assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Blocked));
     // A run that is not the lane's root writes nothing.
     f.runtime
-        .record_lane_harness_failure(lead, "not-a-lane", "runtime_failed", true)
+        .record_lane_harness_failure(lead, "not-a-lane", "runtime_failed", true, None)
         .unwrap();
     assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Blocked));
     f.cancel(lead).await;

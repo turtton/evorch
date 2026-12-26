@@ -153,7 +153,7 @@ async fn closed_lane_in(
             ),
         )
         .unwrap();
-    // Ready and Closed notifications can start new lead turns. Attachment
+    // A Ready notification can start a new lead turn. Attachment
     // cleanup checks scratch usage across all runs, so stop the lead and wait
     // for it to finish before arranging the intended cleanup race.
     rt.stop(lead, runtime::StopScope::SelfOnly).unwrap();

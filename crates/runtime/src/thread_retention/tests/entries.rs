@@ -119,7 +119,12 @@ fn table() -> BTreeMap<&'static str, Guard> {
                 via: &["persist_subagent_answer"],
             },
         ),
-        ("runtime.rs::send_agent_message", Guarded { via: &[] }),
+        (
+            "runtime.rs::send_agent_message",
+            Guarded {
+                via: &["send_with"],
+            },
+        ),
         (
             "runtime.rs::send_message",
             Guarded {

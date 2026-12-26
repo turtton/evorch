@@ -32,7 +32,7 @@
 ### 3. Git
 
 - There is no import or export feature.
-- The agent uses git itself. It fetches from the environment through a git remote that evorch configures for the lane. The transport is a core-spawned provider process, so the shell never sees the provider token.
+- The agent uses git itself. It fetches from the environment through a git remote that evorch configures for the lane. The core relays the transport over the lane's exec stream, so the shell and its git helpers never see the provider token.
 - Commits are made and signed locally, and pushes and PRs go out from the local checkout.
 - No secret enters the environment: no GitHub token, no LLM credential, no signing key and no provider token.
 
@@ -70,7 +70,7 @@
 
 ### 8. Credentials and settings
 
-- The provider token is a dedicated token in the core's CredentialStore. It is passed only to core-spawned provider processes and is never placed in the environment.
+- The provider token is a dedicated token in the core's CredentialStore. It is used only by the provider implementation inside the core, in its API and exec-stream requests. It is never passed to a child process or an agent shell, and it is never placed in the environment.
 - Settings exist at two levels: user (the user's configuration) and project (`.agents/evorch/config.toml`). A project setting may only narrow a user-level value. Widening is allowed only in user settings.
 - A project's monthly budget and environment cap add per-project ceilings on top of user-wide values. Each must be less than or equal to the corresponding user value; larger values are invalid configuration. U1 defines and validates these values; U3 and U4 apply them.
 - User settings: the provider, token state and region; the monthly budget and its warning level; the environment cap and its behaviour at the cap.

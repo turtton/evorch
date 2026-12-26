@@ -85,11 +85,11 @@ impl LoopState {
                     intent.wait = crate::quiesce::ResumeWait::Activity { activity };
                 },
             );
-            if saved.is_err() {
+            if let Err(error) = saved {
                 // This loop must not dispatch after an unacknowledged update;
                 // a different run's sticky storage-health failure is unrelated.
-                self.intent_activity_failed
-                    .store(true, std::sync::atomic::Ordering::Release);
+                // The first error is the one reported.
+                let _ = self.intent_activity_failed.set(error);
             }
         }
     }

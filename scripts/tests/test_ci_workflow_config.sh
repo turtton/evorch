@@ -52,6 +52,10 @@
 #     attempt, decides and saves, after the guard tests and the upload; the one
 #     job that retires generations (sccache-prune) is the only one with
 #     actions: write and is not part of the `ci` gate.
+# 11. One RUSTFLAGS value: every workflow entry is the same, and the dev shell of
+#     flake.nix appends its mold flag only when no linker is named yet, so it
+#     leaves CI's value alone and applying it twice changes nothing. A different
+#     string makes cargo check or build the same source again.
 # Each check also fails on a mutated copy of the real files.
 # shellcheck disable=SC2016 # the workflow expression is matched literally
 set -euo pipefail
@@ -970,7 +974,62 @@ check_one_sccache_composite() {
   [[ "$(find .github/actions -mindepth 1 -maxdepth 1 -name '*sccache*' | wc -l | tr -d ' ')" == 1 ]]
 }
 
+check_rustflags_agree() { # <workflow>...
+  local file values bad=0
+  for file in "$@"; do
+    # One grep on the file: piped into `grep -q`, pipefail would turn the early
+    # exit into a miss. Comment lines do not count.
+    if grep -Eq '^[[:space:]]*(RUSTFLAGS=|[^#[:space:]].*RUSTFLAGS=)' "$file"; then
+      echo "$file: RUSTFLAGS is assigned in a command; set the common value in env" >&2
+      bad=1
+    fi
+  done
+  values=$(sed -n 's/^ *RUSTFLAGS: *//p' "$@" | sort -u)
+  if [[ -z "$values" || "$(wc -l <<< "$values")" -ne 1 ]]; then
+    echo "the workflows do not use one RUSTFLAGS value:" >&2
+    sed 's/^/  /' <<< "$values" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# The shell lines of the dev shell's mold addition, with Nix's ''${ unescaped.
+mold_snippet() { # <flake.nix>
+  sed -n '/# evorch:mold-rustflags:begin/,/# evorch:mold-rustflags:end/p' "$1" | sed "s/''\\\${/\\\${/g"
+}
+
+check_mold_rustflags() { # <flake.nix> <ci.yml>
+  local flake=$1 ci=$2 snippet ci_flags dev=' -C link-args=-fuse-ld=mold' case_ input want got bad=0
+  local assignment='(^|[^_A-Z])RUSTFLAGS='
+  snippet=$(mold_snippet "$flake")
+  [[ -n "$snippet" ]] || { echo "no mold snippet between the markers in $flake" >&2; return 1; }
+  grep -q 'optionalString pkgs.stdenv.hostPlatform.isLinux' <<< "$(grep -B1 'evorch:mold-rustflags:begin' "$flake")" \
+    || { echo "the mold snippet must stay Linux only" >&2; bad=1; }
+  [[ "$(grep -cE "$assignment" "$flake")" == "$(grep -cE "$assignment" <<< "$snippet")" ]] \
+    || { echo "$flake assigns RUSTFLAGS outside the mold snippet" >&2; bad=1; }
+  ci_flags=$(sed -n 's/^ *RUSTFLAGS: *"\(.*\)"$/\1/p' "$ci" | sed -n 1p)
+  [[ -n "$ci_flags" ]] || { echo "no RUSTFLAGS in $ci" >&2; return 1; }
+  # "<value on entry>|<value in the dev shell>"
+  for case_ in \
+    "$ci_flags|$ci_flags" \
+    "|${dev# }" \
+    "-Zsanitizer=address|-Zsanitizer=address$dev" \
+    "-C link-arg=-fuse-ld=lld|-C link-arg=-fuse-ld=lld" \
+    "-C linker=clang -C link-arg=--ld-path=/opt/ld|-C linker=clang -C link-arg=--ld-path=/opt/ld"; do
+    input=${case_%%|*}
+    want=${case_#*|}
+    # A shell entered from inside the dev shell runs the lines again.
+    got=$(env -i RUSTFLAGS="$input" "$BASH" -euc "$snippet"$'\n'"$snippet"$'\n''printf %s "${RUSTFLAGS-}"')
+    if [[ "$got" != "$want" ]]; then
+      echo "dev shell RUSTFLAGS for '$input': '$got', expected '$want'" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
 ci=.github/workflows/ci.yml
+visual=.github/workflows/core-gui-visual.yml
 groups=scripts/ci-test-groups.json
 fails=0
 ok() { # <description> <command...>
@@ -1009,6 +1068,8 @@ ok "there is one sccache composite" check_one_sccache_composite
 ok "the sccache composite restores and starts, pinned, without saving or writing GITHUB_ENV" check_sccache_action "$sccache_action" "$sccache_script"
 ok "sccache: wrapper, order, statistics, save decision and retirement are wired as intended" check_sccache_workflow "$ci"
 ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes "$ci" "$sccache_script" scripts/sccache-generations.sh
+ok "the workflows use one RUSTFLAGS value" check_rustflags_agree .github/workflows/*.yml
+ok "the dev shell keeps CI's RUSTFLAGS and adds mold only once" check_mold_rustflags flake.nix "$ci"
 
 # The same checks reject drift.
 mutate() { # <name> <sed-script> <file>
@@ -1467,6 +1528,20 @@ mutate sc-script-version.sh 's/^version=0.18.0$/version=0.19.0/' "$sccache_scrip
 rejects "an sccache version other than the pinned one" check_sccache_action "$sccache_action" "$work/sc-script-version.sh"
 mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release expiry runtime-debug darwin-release)$/installed_purposes=(product-release expiry runtime-debug darwin-release nix-check)/' scripts/sccache-generations.sh
 rejects "a retirement that knows a purpose CI does not use" check_sccache_purposes "$ci" "$sccache_script" "$work/sc-gen-purposes.sh"
+
+# A step-level value that the cache wiring check does not look at, and a second workflow.
+mutate ci-flags-step.yml 's|^          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"$|          RUSTFLAGS: "-C link-args=-fuse-ld=mold"|' "$ci"
+rejects "a step with other RUSTFLAGS" check_rustflags_agree "$work/ci-flags-step.yml"
+mutate visual-flags.yml 's|^      RUSTFLAGS: .*$|      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"|' "$visual"
+rejects "a second workflow with other RUSTFLAGS" check_rustflags_agree "$ci" "$work/visual-flags.yml"
+mutate ci-flags-run.yml 's|^        run: cargo clippy --workspace |        run: RUSTFLAGS=-Dwarnings cargo clippy --workspace |' "$ci"
+rejects "RUSTFLAGS assigned in a command" check_rustflags_agree "$work/ci-flags-run.yml"
+mutate flake-always.nix 's/\*-fuse-ld=\* | \*--ld-path=\*) ;;/never) ;;/' flake.nix
+rejects "an unconditional mold append" check_mold_rustflags "$work/flake-always.nix" "$ci"
+mutate flake-mold-only.nix 's/\*-fuse-ld=\* | \*--ld-path=\*) ;;/*-fuse-ld=mold*) ;;/' flake.nix
+rejects "a mold append that overrides another linker" check_mold_rustflags "$work/flake-mold-only.nix" "$ci"
+mutate flake-second.nix 's/^\( *\)# evorch:mold-rustflags:end$/&\n\1export RUSTFLAGS="$RUSTFLAGS -C link-args=-fuse-ld=mold"/' flake.nix
+rejects "a second RUSTFLAGS assignment in the dev shell" check_mold_rustflags "$work/flake-second.nix" "$ci"
 
 
 if ((fails > 0)); then
