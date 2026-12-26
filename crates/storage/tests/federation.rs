@@ -1,184 +1,15 @@
 //! ADR 0050, cluster side: the journal hook, terminal records, receipts and the fence, driven
 //! through the real writer with injected integer clocks.
 use event_bus::UserQuestion;
-use rusqlite::Connection;
 use serde_json::Value;
 use storage::federation::*;
 use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
-use storage::lane_delivery::ArtifactRevision;
-use storage::lanes::{
-    LaneBrief, LanePolicy, LaneReportInput, LaneReportProducer, LaneStatus, NewLane,
-};
-use storage::{Storage, StorageConfig, StorageError, StorageHandle};
+use storage::lanes::LaneStatus;
+use storage::{Storage, StorageConfig, StorageError};
 
-const PEER: &str = "peer-a";
-
-struct Cluster {
-    _dir: tempfile::TempDir,
-    path: std::path::PathBuf,
-    storage: Storage,
-    instance: String,
-}
-
-impl Cluster {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cluster.db");
-        let storage = Storage::open(StorageConfig {
-            db_path: path.clone(),
-            ..Default::default()
-        })
-        .unwrap();
-        let instance = storage
-            .handle()
-            .federation_register_peer(PEER.into(), 1)
-            .unwrap()
-            .instance_id;
-        Self {
-            _dir: dir,
-            path,
-            storage,
-            instance,
-        }
-    }
-    fn h(&self) -> StorageHandle {
-        self.storage.handle()
-    }
-    fn sql(&self) -> Connection {
-        let conn = Connection::open(&self.path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        conn
-    }
-    fn ctx(&self, peer: &str, op: &str, hash: &str) -> OpContext {
-        OpContext {
-            peer_id: peer.into(),
-            expected_instance: self.instance.clone(),
-            op_id: op.into(),
-            request_hash: hash.into(),
-            at_ns: 10,
-        }
-    }
-    fn open(&self, peer: &str, local: &str, op: &str) -> String {
-        let proxy = proxy_thread_id(peer);
-        let lane_id = format!("lane-{op}");
-        self.h().federation_register_peer(peer.into(), 1).unwrap();
-        let opened = self
-            .h()
-            .federation_open_lane(FederatedOpen {
-                context: self.ctx(peer, op, "h"),
-                local_lane_id: local.into(),
-                lane: NewLane {
-                    lane_id: lane_id.clone(),
-                    thread_id: format!("thread-{op}"),
-                    origin_thread_id: proxy,
-                    origin_run_id: external_run_id(peer),
-                    creation_key: op.into(),
-                    brief: LaneBrief {
-                        verification_requirements: Default::default(),
-                        objective: "implement".into(),
-                        inputs: vec![],
-                        deliverables: vec![],
-                        acceptance_criteria: vec!["verified".into()],
-                        constraints: vec![],
-                        workspace: Default::default(),
-                        report_policy: LanePolicy::Attached,
-                    },
-                    start_seed: "seed".into(),
-                    project_id: None,
-                    project_root: None,
-                    title: None,
-                    at_ns: 2,
-                },
-            })
-            .unwrap();
-        assert!(opened.outcome.applied, "{:?}", opened.outcome);
-        lane_id
-    }
-    fn report(&self, lane: &str, status: LaneStatus, sha: char, summary: &str) {
-        self.h()
-            .append_lane_report_with_delivery(
-                lane.into(),
-                1,
-                LaneReportInput {
-                    status,
-                    summary: summary.into(),
-                    artifact_refs: vec![],
-                    needs_human: false,
-                    question_refs: vec![],
-                    reason_code: None,
-                    producer: LaneReportProducer::LaneAgent,
-                    artifact_revision: Some(ArtifactRevision::CommitSha(
-                        sha.to_string().repeat(40),
-                    )),
-                    failure_episode: None,
-                },
-                3,
-            )
-            .unwrap();
-    }
-    fn ask(&self, lane: &str, nonce: &str, count: u32) -> Vec<UserQuestion> {
-        let group = UserQuestion::new_group(
-            nonce,
-            "run-1",
-            "run-1",
-            "chat:Orchestrator:thread-open-1",
-            "scope",
-            0,
-            (0..count)
-                .map(|i| event_bus::QuestionPrompt {
-                    heading: format!("q{i}"),
-                    body: format!("body {i}"),
-                    options: vec![],
-                    blocking: true,
-                })
-                .collect(),
-        );
-        let first = group[0].clone();
-        self.h()
-            .create_lane_questions(
-                lane.into(),
-                group.clone(),
-                storage::lane_delivery::QuestionRequester {
-                    run_id: first.run_id,
-                    root_run_id: first.root_run_id,
-                    thread_id: "thread-open-1".into(),
-                },
-                storage::lane_delivery::LaneDeliveryBinding::Bound,
-                4,
-            )
-            .unwrap();
-        group
-    }
-    fn rows(&self, peer: &str) -> Vec<JournalRow> {
-        self.h()
-            .federation_fetch_journal(peer.into(), self.instance.clone(), 0, 100, 1 << 20)
-            .unwrap()
-            .rows
-    }
-    fn state(&self, lane: &str) -> Value {
-        let page = self
-            .h()
-            .federation_lane_states(
-                PEER.into(),
-                self.instance.clone(),
-                vec![lane.into()],
-                1 << 20,
-            )
-            .unwrap();
-        serde_json::from_str(&page.lanes[0].state_json).unwrap()
-    }
-    fn close_request(&self, lane: &str, op: &str, hash: &str) -> FederatedClose {
-        let state = self.state(lane);
-        FederatedClose {
-            context: self.ctx(PEER, op, hash),
-            remote_lane_id: lane.into(),
-            ready_seq: state["latest_report"]["report_seq"].as_u64().unwrap(),
-            expected_management_revision: state["management_revision"].as_u64().unwrap(),
-            expected_request_revision: state["request_revision"].as_u64().unwrap(),
-            note: "accepted".into(),
-        }
-    }
-}
+#[path = "support/federation_cluster.rs"]
+mod federation_cluster;
+use federation_cluster::{Cluster, PEER};
 
 fn kinds(rows: &[JournalRow]) -> Vec<&str> {
     rows.iter().map(|r| r.kind.as_str()).collect()
@@ -688,14 +519,17 @@ fn a_users_answer_reaches_the_journal_with_its_text_and_revision() {
     assert_eq!(body["question"]["routing_revision"], route.routing_revision);
 }
 
+/// A well-formed value of the wrong type: it does not decode as any reference.
+const MISMATCH: &str = r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#;
+
 /// A later report row that does not decode becomes the lane's latest (reports are immutable).
-fn break_latest_report(c: &Cluster, lane_id: &str) {
+fn break_latest_report(c: &Cluster, lane_id: &str, damage: &str) {
     c.sql()
         .execute_batch(&format!(
             "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
                  summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
              SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
-                 'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
+                 '{damage}',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
              UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{lane_id}';"
         ))
         .unwrap();
@@ -707,12 +541,18 @@ fn break_latest_report(c: &Cluster, lane_id: &str) {
 //       one its report and no mark
 #[test]
 fn a_status_read_keeps_the_other_lanes_when_one_latest_report_cannot_be_decoded() {
+    for damage in ["not json", MISMATCH] {
+        status_read_keeps_the_other_lanes(damage);
+    }
+}
+
+fn status_read_keeps_the_other_lanes(damage: &str) {
     let c = Cluster::new();
     let broken = c.open(PEER, "fed-lane-1", "open-1");
     let healthy = c.open(PEER, "fed-lane-2", "open-2");
     c.report(&broken, LaneStatus::Ready, 'a', "first");
     c.report(&healthy, LaneStatus::Ready, 'b', "second");
-    break_latest_report(&c, &broken);
+    break_latest_report(&c, &broken, damage);
 
     let page = c
         .h()
@@ -761,4 +601,61 @@ fn a_database_failure_reading_a_report_still_fails_the_status_read() {
         )
         .unwrap_err();
     assert!(!err.is_data_decode_error(), "{err:?}");
+}
+
+// Given: a Ready with typed references, and a lane whose report an earlier build stored with
+//        plain strings
+// When: the journal row, the state and the close are read
+// Then: typed references travel as the objects they were reported as, the earlier strings as
+//       they were stored, and the close passes the references through
+#[test]
+fn typed_references_travel_as_reported_and_earlier_strings_as_stored() {
+    use storage::lanes::LaneArtifactRef;
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    c.report_with(
+        &lane,
+        LaneStatus::Ready,
+        'a',
+        "typed",
+        vec![
+            LaneArtifactRef::PullRequest {
+                repo: "turtton/evorch".into(),
+                number: 1930,
+            },
+            LaneArtifactRef::Path {
+                path: "out/report.html".into(),
+            },
+        ],
+    );
+    let typed = serde_json::json!([
+        {"kind": "pull_request", "repo": "turtton/evorch", "number": 1930},
+        {"kind": "path", "path": "out/report.html"}
+    ]);
+    let ready: Value = serde_json::from_str(&c.rows(PEER)[0].body_json).unwrap();
+    assert_eq!(ready["report"]["artifact_refs"], typed);
+    assert_eq!(c.state(&lane)["latest_report"]["artifact_refs"], typed);
+
+    c.h()
+        .federation_close_lane(c.close_request(&lane, "close-1", "hc"))
+        .unwrap();
+    let rows = c.rows(PEER);
+    assert_eq!(kinds(&rows), ["ready", "closed"]);
+    let closed: Value = serde_json::from_str(&rows[1].body_json).unwrap();
+    assert_eq!(closed["artifact_refs"], typed);
+
+    let older = c.open(PEER, "fed-lane-2", "open-2");
+    c.sql()
+        .execute_batch(&format!(
+            "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
+                 summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
+             SELECT lane_id,1,management_revision,brief_revision,'ready','s','[\"x\"]',0,'[]',\
+                 'lane_agent',4 FROM lanes WHERE lane_id='{older}';
+             UPDATE lanes SET latest_report_seq=1 WHERE lane_id='{older}';"
+        ))
+        .unwrap();
+    assert_eq!(
+        c.state(&older)["latest_report"]["artifact_refs"],
+        serde_json::json!(["x"])
+    );
 }

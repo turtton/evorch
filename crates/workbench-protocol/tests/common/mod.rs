@@ -843,6 +843,7 @@ pub fn query_replies() -> Vec<QueryReply> {
                 summary: "Two environments exist".into(),
                 created_at: UnixMillis(1_700_000_000_000),
             }],
+            unreadable_reports: 2,
         })),
         QueryReply::Questions(QuestionsReply::LegacyPending(page(vec![
             LegacyPendingQuestionsEntry {

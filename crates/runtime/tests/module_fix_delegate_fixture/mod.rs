@@ -53,6 +53,8 @@ pub const MODULE_FIX_CRITERION: &str = "module-fix: a settled fix inside one res
 pub const NOTE: &str = " Subagents receive no shared memory or context from the caller: the task prompt you pass is their entire world. Include the goal, context, constraints, and expected output.";
 /// What the host appends to the role text of a conversation root outside a lane.
 pub const HOST_LANE_NOTE: &str = "A lane keeps running when this lead stops or finishes.";
+/// What the host appends to the Orchestrator's role text for the root of a lane.
+pub const LANE_ROOT_NOTE: &str = "This is an independent lane root. Coordinate its Planner/Worker/Reviewer roles with delegate; lane_open is unavailable here and to your children, including after detach. For managed attached/summary lanes, keep the lead informed with lane_report at meaningful milestones and when ready or failed; ready is an unverified claim, not acceptance. Phase 1b preview sends questions to the user for all policies, with no automatic lead wake. Detached lanes do not owe a lead reports.";
 
 /// The text after which the criterion of `module-fix` is inserted in the Worker's category list.
 const AFTER: &str = " visual: ";
@@ -265,6 +267,19 @@ pub fn expected_system(
     compaction: Option<(f64, u32)>,
     e: Effective,
 ) -> String {
+    expected_system_noted(catalog, role, model, compaction, e, HOST_LANE_NOTE)
+}
+
+/// [`expected_system`] with the sentence the host puts on the Orchestrator's role text: a lane
+/// root's is [`LANE_ROOT_NOTE`].
+pub fn expected_system_noted(
+    catalog: &runtime::SystemPromptCatalog,
+    role: runtime::Role,
+    model: &str,
+    compaction: Option<(f64, u32)>,
+    e: Effective,
+    orchestrator_note: &str,
+) -> String {
     let mut text = catalog
         .system_prompt_sections_for(role, None, model)
         .unwrap()
@@ -274,7 +289,7 @@ pub fn expected_system(
                 && section.kind == runtime::prompt::PromptPartKind::RoleBaseline
             {
                 section.text.push_str("\n\n");
-                section.text.push_str(HOST_LANE_NOTE);
+                section.text.push_str(orchestrator_note);
             }
             section.text
         })

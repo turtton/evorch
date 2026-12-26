@@ -34,7 +34,7 @@ async fn wrapped(swap: bool, instructions: Arc<SystemPromptCatalog>) -> Rig {
     .with_storage()
 }
 
-fn assert_live_holder(restarted: &Restarted) {
+pub(super) fn assert_live_holder(restarted: &Restarted) {
     let binding = binding_of(&restarted.rig.copy_of(restarted.run).unwrap());
     let holder = std::process::id();
     assert_eq!(restarted.binding_before["holder"], holder);
@@ -46,7 +46,7 @@ fn assert_live_holder(restarted: &Restarted) {
 
 // The pinned SDK owns the billing block and its exact custom-prompt preamble; they are the only
 // blocks left out. What remains must be exactly one block, the host's System.
-fn system_from_wire(request: &Recorded) -> String {
+pub(super) fn system_from_wire(request: &Recorded) -> String {
     let blocks: Vec<&str> = request.body["system"]
         .as_array()
         .unwrap()
@@ -84,11 +84,11 @@ fn delegate_on_wire(wire: &[Value]) -> Value {
 
 /// A tool spec as the MCP server lists it, and the wire carries it when the CLI does not rewrite
 /// its schema.
-fn delegate_listed(spec: &providers::ToolSpec) -> Value {
+pub(super) fn delegate_listed(spec: &providers::ToolSpec) -> Value {
     json!({"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema})
 }
 
-fn saved_intent(runtime: &runtime::AgentRuntime, run: RunId) -> ResumeIntent {
+pub(super) fn saved_intent(runtime: &runtime::AgentRuntime, run: RunId) -> ResumeIntent {
     runtime
         .resume_intents()
         .unwrap()
@@ -170,6 +170,7 @@ async fn delegate_and_plan_wording(cold: bool) {
                 executed: 1,
                 next_process: &next_process,
                 change: &change,
+                lane: None,
             },
             Ack::Seen,
         )

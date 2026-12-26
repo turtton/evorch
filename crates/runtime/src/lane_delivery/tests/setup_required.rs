@@ -164,6 +164,7 @@ async fn a_lane_whose_provider_is_not_set_up_is_refused_once_and_woken_again_onl
                     .handle()
                     .lane_reports(&refused.lane_id, 0, 50)
                     .unwrap()
+                    .reports
                     .into_iter()
                     .filter(|report| report.reason_code.as_deref() == Some(SETUP_REQUIRED))
                     .collect::<Vec<_>>()
@@ -307,7 +308,8 @@ async fn setup_refusal_holds_an_error_root_with_acknowledged_unpresented_input()
                 assert_eq!(f.model.setup_refusals.load(Ordering::SeqCst), 1);
                 let reports = handle
                     .lane_reports(&lane.lane_id, before_recovery, 50)
-                    .unwrap();
+                    .unwrap()
+                    .reports;
                 assert_eq!(reports.len(), 1);
                 assert_eq!(reports[0].status, event_bus::LaneStatus::Failed);
                 assert_eq!(reports[0].reason_code.as_deref(), Some(SETUP_REQUIRED));
@@ -409,7 +411,8 @@ async fn a_source_with_no_episode_of_its_own_is_suppressed_by_the_same_refusal()
                 .storage
                 .handle()
                 .lane_reports(&lane.lane_id, 0, 50)
-                .unwrap();
+                .unwrap()
+                .reports;
             assert_eq!(
                 reports
                     .iter()

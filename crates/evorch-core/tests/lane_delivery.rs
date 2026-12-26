@@ -322,6 +322,9 @@ impl Core {
 
 #[path = "lane_delivery/automatic_wake_stop.rs"]
 mod automatic_wake_stop;
+#[cfg(target_os = "linux")]
+#[path = "lane_delivery/ref_access.rs"]
+mod ref_access;
 
 fn brief() -> event_bus::LaneBrief {
     event_bus::LaneBrief {
@@ -361,7 +364,7 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
         tool(
             "report",
             "lane_report",
-            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:one"]}),
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":[{"kind":"path","path":"artifact:one"}]}),
         ),
         "report the milestone",
     );
@@ -858,7 +861,7 @@ async fn an_operator_stop_and_continue_reach_every_client_and_the_held_notice_is
         tool(
             "report",
             "lane_report",
-            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:held"]}),
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":[{"kind":"path","path":"artifact:held"}]}),
         ),
         "report while the lead is stopped",
     );
@@ -1341,7 +1344,7 @@ async fn a_destination_whose_claims_keep_failing_is_stalled_for_every_client_unt
         tool(
             "report",
             "lane_report",
-            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:one"]}),
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":[{"kind":"path","path":"artifact:one"}]}),
         ),
         "report the milestone",
     );
@@ -1433,7 +1436,7 @@ async fn a_stall_is_reported_beside_a_stored_row_that_does_not_decode() {
         tool(
             "report",
             "lane_report",
-            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:one"]}),
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":[{"kind":"path","path":"artifact:one"}]}),
         ),
         "report the milestone",
     );

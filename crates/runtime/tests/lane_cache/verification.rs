@@ -82,7 +82,7 @@ async fn reviewer_results_attach_to_a_lead_close_that_no_review_state_blocks_and
         .as_str()
         .unwrap()
         .to_owned();
-    input(&mut h,lane,"report ready",vec![call("ready","lane_report",json!({"status":"ready","summary":"claimed ready","artifact_revision":{"kind":"sha256","value":digest},"artifact_refs":[artifact.to_string_lossy()]})),text_response("reported")],&mut events).await;
+    input(&mut h,lane,"report ready",vec![call("ready","lane_report",json!({"status":"ready","summary":"claimed ready","artifact_revision":{"kind":"sha256","value":digest},"artifact_refs":[{"kind":"path","path":artifact.to_string_lossy()}]})),text_response("reported")],&mut events).await;
     for (round, approved) in [("rejected", false), ("approved", true)] {
         let verify_call = format!("verify-{round}");
         h.mock.enqueue([

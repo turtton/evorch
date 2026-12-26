@@ -13,8 +13,13 @@ use serde::{Deserialize, Serialize};
 pub const LANE_DELIVERY_PAGE_MAX: usize = 20;
 pub const LANE_DELIVERY_PAGE_BYTES: usize = 16 * 1024;
 /// Reserve the batch header, conditional headers and separators independently of
-/// the JSON references. This retains the original reference budget for PR notices.
+/// the JSON references. This retains the original reference budget for PR notices. The
+/// reserve also holds the decode flag ([`LANE_REPORT_DECODE_MARK`]) every reference of a page
+/// may carry.
 pub const LANE_DELIVERY_HEADER_RESERVE_BYTES: usize = 1024;
+/// Added before the closing brace of a reference line whose report cannot be decoded, so the
+/// lead can tell a report that is unreadable from one that was merely left out of the budget.
+pub const LANE_REPORT_DECODE_MARK: &str = r#","report_err":"decode""#;
 /// Per forwarded user answer: presentation overhead excluding the raw text.
 pub const LANE_USER_ANSWER_FRAME_RESERVE_BYTES: usize = 128;
 pub const LANE_NO_PROGRESS_LIMIT: u32 = 20;

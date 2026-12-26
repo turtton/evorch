@@ -23,6 +23,10 @@ mod evaluator_report_fixture;
 mod in_flight;
 #[path = "claude_agent_sdk_restart/finished_commit.rs"]
 mod finished_commit;
+#[path = "claude_agent_sdk_restart/lane_report_refs.rs"]
+mod lane_report_refs;
+#[path = "lane_report_refs_fixture/mod.rs"]
+mod lane_report_refs_fixture;
 #[path = "claude_agent_sdk_restart/module_fix_delegate.rs"]
 mod module_fix_delegate;
 #[path = "module_fix_delegate_fixture/mod.rs"]
@@ -210,6 +214,7 @@ async fn planned_handoff_on(rig: Rig, changed_read: bool, ack: Ack) -> Restarted
             executed: 1,
             next_process: &|rig| rig.next_process(changed_read),
             change: &change,
+            lane: None,
         },
         ack,
     )
@@ -232,6 +237,17 @@ struct Handoff<'a> {
     next_process: &'a dyn Fn(&Rig) -> Process,
     /// Turns the stopped build's catalog into the successor's.
     change: &'a dyn Fn(&mut Vec<providers::ToolSpec>),
+    /// A lane root the caller already started in the rig (its brief turn done): the chat is that
+    /// run, `prompt` is sent to it as a message, and the recovery recipe and authority are the
+    /// lane's. `None` starts an ordinary chat.
+    lane: Option<LaneRoot<'a>>,
+}
+
+/// A lane root that is running: its run and the thread of its lane.
+#[derive(Clone, Copy)]
+struct LaneRoot<'a> {
+    run: RunId,
+    thread: &'a str,
 }
 
 /// A chat with a tool call and result in its history, planned-restarted into the build that
@@ -245,6 +261,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         executed,
         next_process,
         change,
+        lane,
     } = handoff;
     let storage = rig.db.as_ref().unwrap();
     let config = storage::StorageConfig {
@@ -252,17 +269,29 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         ..Default::default()
     };
     let mut events = rig.bus.subscribe();
-    let run = rig
-        .runtime
-        .delegate_chat(THREAD, role, prompt, chat_config.clone())
-        .unwrap();
+    let (run, thread, first_requests) = match lane {
+        None => {
+            let run = rig
+                .runtime
+                .delegate_chat(THREAD, role, prompt, chat_config.clone())
+                .unwrap();
+            (run, THREAD, 3)
+        }
+        Some(root) => {
+            // The brief turn is one request; the prompt's call and result are two more.
+            let before = rig.mock.requests().len();
+            assert_eq!(before, 1, "only the brief turn ran before the handoff");
+            rig.runtime.send_message(root.run, prompt).unwrap();
+            (root.run, root.thread, 4)
+        }
+    };
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     rig.runtime
         .send_message(run, "second question".into())
         .unwrap();
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     let original = rig.mock.requests().last().unwrap().clone();
-    assert_eq!(rig.mock.requests().len(), 3);
+    assert_eq!(rig.mock.requests().len(), first_requests);
     assert_eq!(
         rig.executed.count(),
         executed,
@@ -279,7 +308,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            lane: None,
+            lane: lane.map(|_| event_bus::LaneScope::Lane),
             descriptor: None,
         },
     )]);
@@ -438,7 +467,7 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
     restarted
         .restore_relations_and_continuations(&mut paused)
         .unwrap();
-    restarted.bind_thread_root(THREAD, run).unwrap();
+    restarted.bind_thread_root(thread, run).unwrap();
     let authority = CurrentRecoveryAuthority {
         members: BTreeMap::from([(run, chat_config)]),
     };
@@ -1003,6 +1032,7 @@ async fn a_planned_handoff_with_run_js_switched_off_keeps_the_catalog_the_run_se
                 process
             },
             change: &|_| {},
+            lane: None,
         },
         Ack::Seen,
     )
@@ -1236,6 +1266,7 @@ async fn seal_chat(
     quiesce: bool,
     during_stop: impl FnOnce(),
     after_quiesced: Option<&dyn Fn(&runtime::AgentRuntime)>,
+    lane: Option<event_bus::LaneScope>,
 ) -> (
     storage::recovery::restart::RestartTransaction,
     BTreeMap<String, String>,
@@ -1293,7 +1324,7 @@ async fn seal_chat(
                     settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                     policy: ResumePolicy::CoreOwned,
                     goal_id: None,
-                    lane: None,
+                    lane,
                     descriptor: None,
                 },
             )
@@ -1430,6 +1461,9 @@ struct Cold<'a> {
     /// Looks at the stopping runtime right after its quiesce completed and before the stop goes
     /// on: what each run stored when it acknowledged.
     after_quiesced: Option<&'a dyn Fn(&runtime::AgentRuntime)>,
+    /// The thread of the lane whose root `run` is: its recipe and authority are the lane's, and the
+    /// restored root is bound to this thread.
+    lane_thread: Option<&'a str>,
 }
 
 async fn cold_boot_of(
@@ -1456,6 +1490,7 @@ async fn cold_boot_of(
         compaction,
         forged,
         after_quiesced,
+        lane_thread,
     } = cold;
     let record = record.unwrap_or(PREDECESSOR);
     let binding_before = binding_of(&rig.copy_of(run).expect("the run has a copy"));
@@ -1486,6 +1521,7 @@ async fn cold_boot_of(
         true,
         during_stop,
         after_quiesced,
+        lane_thread.map(|_| event_bus::LaneScope::Lane),
     )
     .await;
     assert_eq!(
@@ -1603,7 +1639,9 @@ async fn cold_boot_of(
         };
     }
     adopted.unwrap();
-    restarted.bind_thread_root(THREAD, run).unwrap();
+    restarted
+        .bind_thread_root(lane_thread.unwrap_or(THREAD), run)
+        .unwrap();
     let plan = restarted.recovery_plan().unwrap();
     if forged.is_some() && plan.components.is_empty() {
         let old_tools = old_intent
@@ -1783,6 +1821,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         false,
         || {},
         None,
+        None,
     )
     .await;
     assert!(
@@ -1867,6 +1906,7 @@ async fn only_the_sessions_confirmed_stopped_and_released_are_sealed() {
         &record,
         true,
         || {},
+        None,
         None,
     )
     .await;

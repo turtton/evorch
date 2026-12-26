@@ -279,7 +279,7 @@ pub struct LaneCloseResult {
     #[serde(default)]
     pub report_brief_revision: Option<u64>,
     #[serde(default)]
-    pub artifact_refs: Vec<String>,
+    pub artifact_refs: Vec<crate::lane::LaneReportArtifactRef>,
     #[serde(default)]
     pub artifact_revision: Option<ArtifactRevision>,
     /// The judgement of the lead or human, as written.
