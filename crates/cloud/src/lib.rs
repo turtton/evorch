@@ -2,10 +2,12 @@
 //!
 //! [`CloudProvider`] is the contract every provider implements, [`token`] handles the
 //! provider token in the core's credential store, and `local` (feature `test-support`) is
-//! the provider the contract tests run against. Nothing here talks to a real provider.
+//! the provider the contract tests run against. The private `fly` module is the REST
+//! control plane of Fly Sprites; no public item reaches a real provider yet.
 
 mod error;
 mod exec;
+mod fly;
 #[cfg(all(unix, feature = "test-support"))]
 pub mod local;
 mod provider;
