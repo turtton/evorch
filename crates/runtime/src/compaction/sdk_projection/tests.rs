@@ -51,6 +51,7 @@ fn inputs<'a>(
         budget,
         counted: 0,
         candidate_route: true,
+        finished: None,
     }
 }
 
@@ -1109,7 +1110,7 @@ fn an_answered_input_is_carried_as_a_record_and_the_current_one_as_it_is() {
         text(Role::Assistant, "answered"),
         text(Role::User, "current input"),
     ];
-    let blocks = finished_carried_blocks(&messages, (2, 7)).unwrap();
+    let blocks = whole_carried(&messages, (2, 7));
     let texts = texts_of(&blocks);
     assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(texts[0].starts_with(EARLIER_INPUT_HEADING), "{}", texts[0]);
@@ -1162,7 +1163,7 @@ fn an_answered_input_that_starts_with_an_image_still_names_the_place_of_its_text
         text(Role::Assistant, "answered"),
         text(Role::User, "current input"),
     ];
-    let blocks = finished_carried_blocks(&messages, (2, 5)).unwrap();
+    let blocks = whole_carried(&messages, (2, 5));
     let texts = texts_of(&blocks);
     assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(texts[0].starts_with(EARLIER_INPUT_HEADING), "{}", texts[0]);
@@ -1200,7 +1201,7 @@ fn input_after_the_last_reply_keeps_its_order_and_its_images_without_the_result(
         text(Role::User, "input between the reply and its result"),
         with_result,
     ];
-    let blocks = finished_carried_blocks(&messages, (2, 5)).unwrap();
+    let blocks = whole_carried(&messages, (2, 5));
     assert_eq!(
         blocks,
         vec![
@@ -1215,23 +1216,6 @@ fn input_after_the_last_reply_keeps_its_order_and_its_images_without_the_result(
     );
 }
 
-// Given: carried blocks of text and an image
-// When: the bytes the checkpoint budget counts are taken
-// Then: the text and the image data are counted, nothing else
-#[test]
-fn the_budget_counts_the_text_and_the_image_data_of_added_blocks() {
-    let blocks = vec![
-        ContentBlock::Text { text: "abc".into() },
-        image("DDDDD"),
-        ContentBlock::Reasoning {
-            text: "x".into(),
-            replay: None,
-        },
-    ];
-    assert_eq!(blocks_bytes(&blocks), 3 + 5);
-    assert_eq!(blocks_bytes(&[]), 0);
-}
-
 // Given: a history of three completed batches built into a checkpoint
 // When: the calls of the range are checked against the checkpoint's own record
 // Then: they are recorded (the latest in the results column, the earlier ones among the earlier
@@ -1242,7 +1226,6 @@ fn every_call_of_the_range_is_recorded_once_or_the_reason_is_named() {
     messages.extend(batch("last", "latest result"));
     let built = run(&inputs(&messages, None, 16_384)).unwrap();
     let range = (2, messages.len());
-    assert_eq!(calls_in(&messages, range), 3);
     assert!(calls_recorded(&messages, range, &built.data).is_ok());
 
     let mut lost = built.data.clone();
@@ -1260,4 +1243,234 @@ fn every_call_of_the_range_is_recorded_once_or_the_reason_is_named() {
         calls_recorded(&mismatched, range, &built.data),
         Err(CallsRecord::Mismatched)
     ));
+}
+
+fn whole_carried(messages: &[Message], range: (usize, usize)) -> Vec<ContentBlock> {
+    finished_carried_blocks(messages, range, CarryForm::Whole, &|_, _| false).unwrap()
+}
+
+/// One assistant message that calls `count` tools, and the results it got.
+fn batch_of(prefix: &str, count: usize) -> Vec<Message> {
+    let mut messages = vec![Message {
+        role: Role::Assistant,
+        content: (0..count)
+            .map(|call| ContentBlock::ToolUse {
+                id: format!("{prefix}-{call:03}"),
+                name: "read".into(),
+                input: json!({"path": format!("{prefix}-{call:03}.txt")}),
+            })
+            .collect(),
+    }];
+    messages.extend((0..count).map(|call| Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: format!("{prefix}-{call:03}"),
+            content: vec![ToolResultContent::Text {
+                text: "done".into(),
+            }],
+            is_error: false,
+        }],
+    }));
+    messages
+}
+
+fn finished_inputs<'a>(
+    messages: &'a [Message],
+    previous: Option<&'a CompactionCheckpoint>,
+    budget: usize,
+) -> Inputs<'a> {
+    Inputs {
+        finished: Some(FinishedBuild {
+            whole_calls_from: 2,
+        }),
+        ..inputs(messages, previous, budget)
+    }
+}
+
+/// The call records of `ids`, in the order the body shows them.
+fn recorded_ids(body: &str) -> Vec<String> {
+    body.match_indices("呼出し=\"")
+        .map(|(at, key)| {
+            let rest = &body[at + key.len()..];
+            rest[..rest.find('"').unwrap()].to_owned()
+        })
+        .collect()
+}
+
+// Given: forty calls of earlier batches, more than a checkpoint records
+// When: the body of a finished run's continuation is built
+// Then: every one is recorded once, oldest first, none is counted as omitted and the check of
+//       the calls of the range accepts the record
+#[test]
+fn a_finished_run_records_every_call_of_the_range_once_oldest_first() {
+    let mut messages = vec![text(Role::System, "system"), text(Role::User, "goal")];
+    for turn in 0..40 {
+        messages.extend(batch_of(&format!("call-{turn:02}"), 1));
+    }
+    messages.extend(batch_of("latest", 1));
+    let built = run(&finished_inputs(&messages, None, 16_384)).unwrap();
+    assert!(calls_recorded(&messages, (2, messages.len()), &built.data).is_ok());
+    assert_eq!(built.data.omitted_calls, 0);
+    let expected: Vec<String> = std::iter::once("latest-000".to_owned())
+        .chain((0..40).map(|turn| format!("call-{turn:02}-000")))
+        .collect();
+    assert_eq!(recorded_ids(&built.body), expected);
+}
+
+fn folded_history() -> (Vec<Message>, CompactionCheckpoint) {
+    let mut messages = vec![text(Role::System, "system"), text(Role::User, "goal")];
+    messages.push(text(Role::User, "replaced by the previous checkpoint"));
+    for turn in 0..20 {
+        messages.push(text(
+            Role::Assistant,
+            &format!("Decision: keep step {turn}"),
+        ));
+    }
+    messages.extend(batch_of("older", 30));
+    messages.extend(batch_of("latest", 120));
+    let previous = CompactionCheckpoint {
+        id: "previous".into(),
+        summary: text(Role::User, "[COMPACTION CHECKPOINT previous]\n"),
+        range: (2, 3),
+        protects_history: true,
+        sdk_projection: Some(SdkProjection {
+            results_batch: None,
+            progress: Vec::new(),
+            folded: Some((2, 3)),
+            omitted_calls: 0,
+            after_batch: None,
+        }),
+    };
+    (messages, previous)
+}
+
+// Given: a batch of 120 calls, many older decisions that fold and a saved fold
+// When: a finished run's body is built with budgets from nothing to more than enough
+// Then: it always builds, the body without the records of the calls stays within the larger of
+//       the budget and the floor, and every call of the latest batch has its row
+#[test]
+fn a_finished_run_builds_within_the_larger_of_the_budget_and_the_floor() {
+    let (messages, previous) = folded_history();
+    let index = messages.len() - 121;
+    let floor = required_part(&messages, Some((index, messages.len() - 1)), true).unwrap()
+        + fold_row((messages.len(), messages.len())).len();
+    for budget in [0, 1, floor - 1, floor, 16_384] {
+        let built = run(&finished_inputs(&messages, Some(&previous), budget))
+            .unwrap_or_else(|error| panic!("budget {budget}: {error}"));
+        let calls = built
+            .body
+            .find(CALLS_HEADING)
+            .expect("the calls are recorded");
+        assert!(
+            calls <= budget.max(floor),
+            "budget {budget}: {calls} bytes over {floor}"
+        );
+        assert_eq!(recorded_ids(&built.body).len(), 150, "budget {budget}");
+        for call in 0..120 {
+            assert!(
+                built.body[..calls].contains(&format!("呼出し=\"latest-{call:03}\"")),
+                "budget {budget}: {call}"
+            );
+        }
+    }
+    let Err(ProjectionError::Overflow { required, .. }) =
+        run(&inputs(&messages, Some(&previous), 0))
+    else {
+        panic!("an ordinary compaction refuses a budget of nothing");
+    };
+    assert!(matches!(
+        run(&inputs(&messages, Some(&previous), required - 1)),
+        Err(ProjectionError::Overflow { .. })
+    ));
+}
+
+/// The place of the text of `(message, block)` among the records `history_read` addresses.
+fn record_offset(messages: &[Message], message: usize, block: usize) -> usize {
+    crate::continuity::evidence_records(messages)
+        .iter()
+        .position(|record| record["message_index"] == message && record["block_index"] == block)
+        .expect("a record of the block")
+}
+
+// Given: notices and inputs of the user before the last reply (a notice, an image and a notice
+//        in one message, two notices in a row, an input of the user) and one after it
+// When: the carried blocks give notices by reference
+// Then: each notice text is one reference with the place and size of its own record and no
+//       body; the image, the user's inputs and everything after the last reply are as before;
+//       with a history whose provenance is unknown nothing is referenced
+#[test]
+fn notices_are_referenced_text_by_text_and_the_rest_is_kept() {
+    let mut mixed = text(Role::User, "");
+    mixed.content = vec![
+        ContentBlock::Text {
+            text: "NOTICE-ONE".into(),
+        },
+        image("IMAGE"),
+        ContentBlock::Text {
+            text: "NOTICE-TWO-longer".into(),
+        },
+    ];
+    let messages = vec![
+        text(Role::System, "system"),
+        text(Role::User, "goal"),
+        mixed,
+        text(Role::User, "NOTICE-THREE"),
+        text(Role::User, "NOTICE-FOUR"),
+        text(Role::User, "HUMAN-INPUT"),
+        text(Role::Assistant, "answered"),
+        text(Role::User, "NOTICE-AFTER-THE-REPLY"),
+    ];
+    let notices = [(2, 0), (2, 2), (3, 0), (4, 0), (7, 0)];
+    let is_notice = |message: usize, block: usize| notices.contains(&(message, block));
+    let range = (2, messages.len());
+    let blocks =
+        finished_carried_blocks(&messages, range, CarryForm::NoticesByReference, &is_notice)
+            .unwrap();
+    let texts = texts_of(&blocks);
+    let references: Vec<_> = texts
+        .iter()
+        .filter(|text| text.starts_with(NOTICE_REFERENCE_HEADING))
+        .collect();
+    assert_eq!(references.len(), 4, "{texts:?}");
+    for ((message, block), reference) in [(2, 0), (2, 2), (3, 0), (4, 0)]
+        .into_iter()
+        .zip(&references)
+    {
+        let ContentBlock::Text { text } = &messages[message].content[block] else {
+            unreachable!()
+        };
+        assert_eq!(
+            reference.strip_prefix(NOTICE_REFERENCE_HEADING).unwrap(),
+            format!(
+                " 原本=history_read(source=self, offset={}) 長さ={} bytes",
+                record_offset(&messages, message, block),
+                text.len()
+            )
+        );
+        assert!(!reference.contains(text.as_str()), "{reference}");
+    }
+    assert!(matches!(blocks[2], ContentBlock::Image { .. }) || blocks.contains(&image("IMAGE")));
+    let human = texts
+        .iter()
+        .find(|text| text.ends_with("> HUMAN-INPUT\n"))
+        .expect("the user's input is quoted");
+    assert!(
+        human.contains(&format!("offset={}", record_offset(&messages, 5, 0))),
+        "{human}"
+    );
+    assert_eq!(
+        blocks.last(),
+        Some(&ContentBlock::Text {
+            text: "NOTICE-AFTER-THE-REPLY".into()
+        })
+    );
+
+    let unknown = crate::restore::provenance::ConversationProvenance::unknown();
+    let is_notice =
+        |message, block| unknown.is_native_input(&messages, message, block) == Some(false);
+    assert_eq!(
+        finished_carried_blocks(&messages, range, CarryForm::NoticesByReference, &is_notice)
+            .unwrap(),
+        whole_carried(&messages, range)
+    );
 }

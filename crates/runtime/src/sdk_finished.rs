@@ -246,11 +246,12 @@ pub(crate) fn no_input_follows(run: &str) -> String {
     )
 }
 
-/// The messages since the run's last confirmed point do not fit one host summary.
+/// The first request of the new session would not fit the context window, even with the host
+/// notices of the summary given by reference.
 #[must_use]
-pub(crate) fn does_not_fit(run: &str, bytes: usize, calls: usize, limit: usize) -> String {
+pub(crate) fn does_not_fit(run: &str, tokens: u64, window: u64) -> String {
     format!(
-        "{run} could not be continued on the Claude Agent SDK backend: the messages since its last confirmed point ({bytes} bytes, {calls} recorded calls) do not fit one host summary (limit {limit}), so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
+        "{run} could not be continued on the Claude Agent SDK backend: the first request of its new session is estimated at {tokens} tokens, which does not fit the context window of {window} tokens, so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
     )
 }
 
