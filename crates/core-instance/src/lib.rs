@@ -421,6 +421,24 @@ impl LaunchGuard {
         }
         command.spawn()
     }
+    /// Refuses an inherited `--launch-fd` that is not open. Call first at entry, before the
+    /// process opens any descriptor of its own (the signal observer's kqueue, the pinned
+    /// image): a number the launcher's exec closed would otherwise be reused by one of them,
+    /// and [`LaunchGuard::adopt`] would then take ownership of that descriptor and close it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn inherited_at_entry(fd: i32) -> io::Result<()> {
+        if fd < 3 {
+            return Err(unsafe_path());
+        }
+        // SAFETY: only queried; nothing takes ownership here.
+        rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) }).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("--launch-fd {fd} is not an open descriptor at entry: {error}"),
+            )
+        })?;
+        Ok(())
+    }
     /// Adopt without reopening/reflocking; restore CLOEXEC before other work.
     ///
     /// # Safety

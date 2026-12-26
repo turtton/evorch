@@ -122,6 +122,8 @@ jobs:
           scripts/check-central-files.sh --check-data
           bash scripts/tests/test_check_admin_publish_boundary.sh
           bash scripts/check-admin-publish-boundary.sh
+          bash scripts/tests/test_check_signal_mask.sh
+          bash scripts/check-signal-mask.sh
           bash scripts/tests/test_check_q2_boundaries.sh
           bash scripts/check-q2-boundaries.sh
           scripts/check-core-client-refs.sh
@@ -1642,6 +1644,13 @@ jobs:
           -E '(package(=core-launcher) & ((kind(lib) & test(/^handoff::tests::/))
           | binary(=probe_darwin)))
           | (package(=evorch-core) & binary(=darwin_restart_target))'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5: the reader stops under a signal flood (in darwin_primitives above) and
+      # a serving core refuses a --launch-fd it did not inherit before any entry descriptor exists.
+      - name: Entry descriptors on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_launch_fd
+          -E 'package(=evorch-core) & binary(=darwin_launch_fd)'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job

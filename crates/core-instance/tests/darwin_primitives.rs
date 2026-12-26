@@ -64,6 +64,7 @@ fn run_role(role: &str) -> RoleResult {
         "image" => pinned_image(),
         "watchdog-first" => watchdog_first(),
         "reader-once" => reader_once(),
+        "reader-flood" => reader_flood(),
         "observer-held" => observer_held(),
         "deadline" => deadline_expires(),
         "deadline-disarm" => deadline_disarm(),
@@ -478,6 +479,93 @@ fn reader_once() -> RoleResult {
 #[test]
 fn the_reader_takes_each_signal_once_and_a_signal_after_stop_stays_pending() {
     assert_role(role_command("reader-once"));
+}
+
+/// The macOS pipe capacity for one-byte writes; a pipe holding this much blocks its writer.
+const PIPE_FULL: libc::intptr_t = 65536;
+
+/// Blocks until the pipe holds at least `bytes` (kqueue `NOTE_LOWAT`).
+fn wait_for_bytes(fd: RawFd, bytes: libc::intptr_t) -> RoleResult {
+    // SAFETY: a new kqueue owned by this function, with one read filter on a valid descriptor.
+    let queue = unsafe { libc::kqueue() };
+    ensure(queue >= 0, "kqueue")?;
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    let change = libc::kevent {
+        ident: fd as libc::uintptr_t,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD | libc::EV_ENABLE,
+        fflags: libc::NOTE_LOWAT,
+        data: bytes,
+        udata: std::ptr::null_mut(),
+    };
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: registers the change and waits for one event without a timeout.
+        let n = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &change,
+                1,
+                &mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if n == 1 && event.data >= bytes {
+            return Ok(());
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err("kevent".into());
+        }
+    }
+}
+
+/// A flood fills the reader's pipe while nobody reads it, so the reader blocks in its write and
+/// the flood keeps a shutdown signal pending ahead of the stop signal. Stopping must still end
+/// the reader, latch every forwarded signal, and leave later signals pending.
+fn reader_flood() -> RoleResult {
+    io(signals::block_at_entry(), "block")?;
+    let reader = io(signals::SignalReader::start(), "reader")?;
+    let flooding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flooder = {
+        let flooding = Arc::clone(&flooding);
+        std::thread::spawn(move || {
+            while flooding.load(std::sync::atomic::Ordering::SeqCst) {
+                // SAFETY: sends a signal every thread blocks to this process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            }
+        })
+    };
+    wait_for_bytes(reader.as_fd().as_raw_fd(), PIPE_FULL)?;
+    let (latched, consumed) = io(reader.stop(), "stop")?;
+    flooding.store(false, std::sync::atomic::Ordering::SeqCst);
+    flooder.join().map_err(|_| "flooder panicked")?;
+    ensure(
+        latched.len() as libc::intptr_t >= PIPE_FULL,
+        format!("latched only {}", latched.len()),
+    )?;
+    ensure(
+        latched.iter().all(|&signal| signal == libc::SIGTERM),
+        "latched a signal other than SIGTERM",
+    )?;
+    ensure(
+        consumed.of(libc::SIGTERM) == latched.len() as u64,
+        format!("consumed {consumed:?}"),
+    )?;
+    send_self(libc::SIGTERM)?;
+    ensure(
+        pending_here(libc::SIGTERM),
+        "a signal after stop is not pending",
+    )
+}
+
+#[test]
+fn stopping_the_reader_under_a_signal_flood_drains_its_full_pipe_and_ends_it() {
+    // Repeated: whether the stop signal finds the reader in `sigwait` or blocked in a write
+    // depends on scheduling.
+    for _ in 0..10 {
+        assert_role(role_command("reader-flood"));
+    }
 }
 
 /// The observer records a signal sent before its kqueue existed (the entry `sigpending` seed)
