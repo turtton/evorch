@@ -553,7 +553,10 @@ fn reader_flood() -> RoleResult {
         format!("consumed {consumed:?}"),
     )?;
     // SIGINT: the flood can already have left a SIGTERM pending after the stop.
-    ensure(!pending_here(libc::SIGINT), "SIGINT pending before it was sent")?;
+    ensure(
+        !pending_here(libc::SIGINT),
+        "SIGINT pending before it was sent",
+    )?;
     send_self(libc::SIGINT)?;
     ensure(
         pending_here(libc::SIGINT),
