@@ -54,6 +54,11 @@ impl PendingRuns {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// A copy of what is held for `name` and not yet taken.
     #[cfg(test)]
     pub(crate) fn peek(&self, name: &str) -> Option<PinnedRun> {

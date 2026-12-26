@@ -1,6 +1,7 @@
 //! The judge settings an evaluation keeps for its later reports: the judge's
 //! binding and the provider settings it is composed from. Credentials are held
-//! only as references, as in the configuration.
+//! only as references, as in the configuration; a `base_url` that could carry
+//! one itself is refused rather than kept.
 
 use std::collections::BTreeMap;
 
@@ -43,8 +44,20 @@ impl JudgeSnapshotV1 {
     }
 
     /// # Errors
-    /// It cannot be serialized, or is larger than [`MAX_BYTES`].
+    /// A provider's `base_url` may carry a credential, or the snapshot cannot
+    /// be serialized or is larger than [`MAX_BYTES`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        // Userinfo, a query and a fragment each need one of these, however the
+        // URL is written or misspelt. The URL itself is never repeated.
+        if let Some(name) = self.providers.iter().find_map(|(name, provider)| {
+            provider.base_url.contains(['@', '?', '#']).then_some(name)
+        }) {
+            return Err(format!(
+                "the base_url of provider `{name}` contains `@`, `?` or `#`, which can carry a \
+                 credential that the evaluation would keep on disk; remove it from the URL and \
+                 name the credential in `credential`"
+            ));
+        }
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         if bytes.len() > MAX_BYTES {
             return Err(format!(
@@ -171,6 +184,33 @@ mod tests {
         // The references name where each secret is; no type here can hold one.
         for reference in ["PRIMARY_KEY", "judge-account"] {
             assert!(text.contains(reference), "{reference}");
+        }
+    }
+
+    #[test]
+    fn a_base_url_that_may_carry_a_secret_is_refused_without_repeating_it() {
+        // Given: a provider no route uses, with a secret written into its URL.
+        for base_url in [
+            "https://user:hunter2@host.example/v1",
+            "https://hunter2@host.example/v1",
+            "https://:hunter2@host.example/v1",
+            "user:hunter2@host.example/v1",
+            "https://user:hunter2@[not-an-address/v1",
+            "https://host.example/v1?api-key=hunter2",
+            "https://host.example/v1#hunter2",
+        ] {
+            let mut config = config();
+            config.providers.get_mut("keyring").unwrap().base_url = base_url.into();
+
+            // When: the settings are made into the bytes an evaluation keeps.
+            let reason = JudgeSnapshotV1::project(&judge_config(&config))
+                .to_bytes()
+                .unwrap_err();
+
+            // Then: there are none, and the reason names the provider only.
+            assert!(reason.contains("provider `keyring`"), "{reason}");
+            assert!(!reason.contains("hunter2"), "{reason}");
+            assert!(!reason.contains("host.example"), "{reason}");
         }
     }
 
