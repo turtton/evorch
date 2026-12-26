@@ -386,6 +386,7 @@ impl Lane {
         self.store()
             .lane_reports(&self.lane_id, 0, 50)
             .unwrap()
+            .reports
             .pop()
     }
 
