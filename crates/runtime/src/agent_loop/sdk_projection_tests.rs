@@ -931,3 +931,267 @@ async fn an_unreadable_protected_checkpoint_fails_the_boundary_without_digging_u
     assert_eq!(state.context.messages, before.messages);
     runtime.cancel(state.caller_run_id()).unwrap();
 }
+
+/// Runs the compaction that continues a finished run over `state`'s history, as
+/// `compact_finished` sets it up, without the SDK session that would follow it.
+async fn finished_candidate(
+    state: &mut LoopState,
+) -> Result<crate::AgentContext, crate::compaction::CompactionError> {
+    state.compaction.restart_summary = true;
+    state.compaction.finished = Some(crate::sdk_finished::FinishedPlan {
+        phase: providers::sdk_boundary::FinishedPhase::Error,
+        unknown: true,
+        completed: None,
+        redo: None,
+    });
+    let mut candidate = state.context.clone();
+    let mut events = Vec::new();
+    let mut operation = crate::compaction::progress::Operation::new(
+        state.shared.bus.clone(),
+        state.caller_run_id().to_string(),
+    );
+    let outcome = crate::compaction::compact_candidate(
+        state,
+        &mut candidate,
+        CompactionReason::Manual,
+        crate::compaction::cut::BoundaryMode::AllowToolRounds,
+        None,
+        None,
+        &mut events,
+        &mut operation,
+    )
+    .await;
+    state.compaction.restart_summary = false;
+    state.compaction.finished = None;
+    outcome.map(|_| candidate)
+}
+
+fn push_reply(state: &mut LoopState, text: &str) {
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text { text: text.into() }],
+    });
+}
+
+const EARLIER_TURNS: usize = 5;
+const HUMAN_CARRY: usize = 1_500;
+const NOTICE_CARRY: usize = 4_000;
+
+fn human_text(turn: usize) -> String {
+    sized(&format!("HUMAN-{turn:02}-"), HUMAN_CARRY, 'h')
+}
+
+fn notice_text(turn: usize) -> String {
+    sized(&format!("NOTICE-{turn:02}-"), NOTICE_CARRY, 'z')
+}
+
+/// Turns that alternate an input of the user and a notice of the host, each followed by a batch
+/// of calls and a reply, then the latest batch and the input the run has not answered.
+fn push_mixed_turns(state: &mut LoopState) {
+    for turn in 0..EARLIER_TURNS {
+        state.context.push_user(&human_text(turn));
+        push_batch(state, 2 * turn + 1);
+        push_reply(state, "answered");
+        state.context.push_generated_user(&notice_text(turn));
+        push_batch(state, 2 * turn + 2);
+        push_reply(state, "answered");
+    }
+    push_batch(state, 2 * EARLIER_TURNS + 1);
+    state.context.push_user("CURRENT-INPUT");
+}
+
+/// The calls of [`push_mixed_turns`]: all recorded once, the latest batch in the results column.
+fn assert_every_call_recorded(text: &str) {
+    for round in 1..=2 * EARLIER_TURNS + 1 {
+        for call in 1..=CALLS {
+            assert_eq!(
+                count(text, &format!("呼出し=\"tool-{round:02}-{call:02}\"")),
+                1,
+                "tool-{round:02}-{call:02}"
+            );
+        }
+    }
+    for call in 1..=CALLS {
+        assert!(text.contains(&row_of_call(2 * EARLIER_TURNS + 1, call)));
+    }
+}
+
+fn row_of_call(round: usize, call: usize) -> String {
+    format!("### {call}/{CALLS} 呼出し=\"tool-{round:02}-{call:02}\"")
+}
+
+fn text_of(candidate: &crate::AgentContext) -> String {
+    candidate
+        .latest_checkpoint()
+        .unwrap()
+        .summary
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const NOTICE_REFERENCE: &str = "## 以前の通知（記録・本文省略）";
+
+#[tokio::test]
+async fn a_finished_run_with_more_carried_input_and_calls_than_the_limit_is_continued() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    let text = text_of(&candidate);
+    for turn in 0..EARLIER_TURNS {
+        assert_eq!(count(&text, &human_text(turn)), 1, "human {turn}");
+        assert_eq!(count(&text, &notice_text(turn)), 1, "notice {turn}");
+    }
+    assert!(!text.contains(NOTICE_REFERENCE));
+    assert_every_call_recorded(&text);
+    assert!(text.contains("結果不明"));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a summary limit below the checkpoint line, so that what the limit leaves for the body
+//        is nothing
+// When: a finished run is continued
+// Then: the required rows of the latest batch are still there and every call is recorded
+#[tokio::test]
+async fn a_finished_run_keeps_the_required_rows_under_a_limit_below_the_checkpoint_line() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    state.shared.compaction.max_summary_bytes = 10;
+    push_mixed_turns(&mut state);
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    assert_every_call_recorded(&text_of(&candidate));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+/// A batch with its required rows and older decisions past what a kind keeps, so that they fold.
+fn push_folding_history(state: &mut LoopState) {
+    for turn in 0..12 {
+        push_reply(state, &format!("Decision: keep step {turn}"));
+    }
+    push_batch(state, 1);
+    state.context.push_user("CURRENT-INPUT");
+}
+
+#[tokio::test]
+async fn a_finished_run_keeps_the_required_rows_and_fold_row_over_a_small_limit() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    state.shared.compaction.max_summary_bytes = 400;
+    push_folding_history(&mut state);
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    let text = text_of(&candidate);
+    for call in 1..=CALLS {
+        assert!(text.contains(&row_of_call(1, call)), "{text}");
+    }
+    assert!(text.contains("さらに古い経過の範囲参照"), "{text}");
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: the same histories under an ordinary compaction
+// Then: the limit is kept as before: it is refused, not exceeded
+#[tokio::test]
+async fn an_ordinary_compaction_still_refuses_what_the_limit_cannot_hold() {
+    for (limit, push) in [
+        (10, push_mixed_turns as fn(&mut LoopState)),
+        (400, push_folding_history),
+    ] {
+        let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+        state.shared.compaction.max_summary_bytes = limit;
+        push(&mut state);
+        let error = boundary(&mut state).await.unwrap_err();
+        assert!(error.to_string().contains("limit is"), "{error}");
+        runtime.cancel(state.caller_run_id()).unwrap();
+    }
+}
+
+fn set_window(state: &mut LoopState, window: u64) {
+    state.shared.compaction.context_window_tokens = window;
+    state.shared.compaction.model_overrides.clear();
+    let model = crate::compaction::selected_model(state);
+    state
+        .shared
+        .compaction
+        .model_overrides
+        .insert(model, window);
+}
+
+fn assert_notices_referenced(text: &str) {
+    for turn in 0..EARLIER_TURNS {
+        assert_eq!(count(text, &human_text(turn)), 1, "human {turn}");
+        assert!(!text.contains(&notice_text(turn)), "notice {turn}");
+    }
+    assert_eq!(count(text, NOTICE_REFERENCE), EARLIER_TURNS);
+    assert_eq!(
+        count(text, &format!("長さ={NOTICE_CARRY} bytes")),
+        EARLIER_TURNS
+    );
+}
+
+// Given: a window the whole first request would reach the compaction threshold of
+// When: a finished run is continued
+// Then: the host notices, and only they, are given by reference
+#[tokio::test]
+async fn a_finished_run_near_the_window_threshold_gives_only_notices_by_reference() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    let whole = finished_candidate(&mut state).await.unwrap();
+    let tokens = crate::compaction::estimator::estimate_tokens(&whole.visible_messages())
+        + state.estimated_tool_tokens();
+    // The whole projection sits at 90% of this window, above the threshold of 75%.
+    set_window(&mut state, tokens * 10 / 9);
+    state.compaction.checkpoint_seq = 0;
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    assert_notices_referenced(&text_of(&candidate));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+// Given: a large System message inside the range, which stays visible after the checkpoint, and
+//        a window the rest of the first request stays below the threshold of
+// When: a finished run is continued
+// Then: the System message counts, so the notices are given by reference
+#[tokio::test]
+async fn the_system_message_inside_the_range_counts_toward_the_threshold() {
+    const SYSTEM_BYTES: usize = 40_000;
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    state.context.push_system(&"s".repeat(SYSTEM_BYTES));
+    push_mixed_turns(&mut state);
+    let whole = finished_candidate(&mut state).await.unwrap();
+    let system = crate::compaction::estimator::estimate_tokens(&[Message {
+        role: MessageRole::System,
+        content: vec![ContentBlock::Text {
+            text: "s".repeat(SYSTEM_BYTES),
+        }],
+    }]);
+    let without = crate::compaction::estimator::estimate_tokens(&whole.visible_messages())
+        + state.estimated_tool_tokens()
+        - system;
+    let window = (without + system / 2) * 4 / 3;
+    assert!(without * 4 < window * 3 && (without + system) * 4 >= window * 3);
+    set_window(&mut state, window);
+    state.compaction.checkpoint_seq = 0;
+    let candidate = finished_candidate(&mut state).await.unwrap();
+    assert_notices_referenced(&text_of(&candidate));
+    runtime.cancel(state.caller_run_id()).unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_run_that_does_not_fit_the_window_is_refused_and_nothing_changes() {
+    let (_dir, _storage, runtime, mut state) = fixture("goal").await;
+    push_mixed_turns(&mut state);
+    set_window(&mut state, 64);
+    let before = state.context.clone();
+    let seq = state.compaction.checkpoint_seq;
+    let error = finished_candidate(&mut state).await.unwrap_err();
+    assert!(
+        matches!(error, crate::compaction::CompactionError::Finished(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("context window"), "{error}");
+    assert_eq!(state.context.messages, before.messages);
+    assert_eq!(state.context.checkpoints(), before.checkpoints());
+    assert_eq!(state.compaction.checkpoint_seq, seq);
+    runtime.cancel(state.caller_run_id()).unwrap();
+}

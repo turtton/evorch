@@ -240,7 +240,7 @@ fn no_refusal_names_the_retired_continue_command_and_each_says_nothing_was_sent(
         FIRST_ANSWER_UNSAVED.to_owned(),
         inconsistent("detail"),
         no_input_follows("run"),
-        does_not_fit("run", 1, 2, 3),
+        does_not_fit("run", 1, 2),
         refused_summary("run", "stop_unconfirmed", " guidance", true),
     ];
     for reason in all {

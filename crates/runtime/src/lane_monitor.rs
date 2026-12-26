@@ -23,7 +23,7 @@ fn lane_work_report(
 ) -> Result<Option<event_bus::LaneReport>, storage::StorageError> {
     let mut seq = latest_seq;
     while seq > 0 {
-        let Some(report) = store.lane_reports(lane_id, seq - 1, 1)?.pop() else {
+        let Some(report) = store.lane_report(lane_id, seq)? else {
             return Ok(None);
         };
         if report.producer == event_bus::LaneReportProducer::Harness

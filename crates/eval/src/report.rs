@@ -27,6 +27,7 @@ use crate::judge::{
 };
 use crate::metrics::{self, RunMetrics, RunRecord};
 use crate::output::{self, BaseContextSummary, BindingSummary, Manifest, Outcome};
+use crate::pins::judge as judge_snapshot;
 use crate::roles::{self, SwappedRole};
 use crate::runner::{self, BASELINE, CANDIDATE, EvalError, ModelFactory};
 use crate::verify::Verification;
@@ -237,23 +238,92 @@ pub fn judge_config(base: &Config) -> (Config, BindingSummary) {
     (config, summary)
 }
 
+/// Which settings a judge came from, and their hash.
+type JudgeOrigin = Option<(&'static str, String)>;
+type ComposedJudge = Result<Arc<dyn runtime::AgentModel>, String>;
+
 struct Context<'a> {
     rejudge: bool,
     user_config_dir: Option<PathBuf>,
     table: PriceTable,
+    /// The judge of the current configuration.
+    live: (Config, BindingSummary),
+    /// The judge of the directory being reported: [`Context::use_judge`].
     judge_config: Config,
     judge_summary: BindingSummary,
+    /// Which settings that judge came from, when the directory recorded them;
+    /// `None` for a directory that pinned none, whose cache keys stay as they
+    /// were.
+    judge_origin: JudgeOrigin,
     deps: &'a ReportDeps,
     bus: Arc<EventBus>,
-    judge: Option<Result<Arc<dyn runtime::AgentModel>, String>>,
+    /// The composed model, with the origin it was composed for.
+    judge: Option<(JudgeOrigin, ComposedJudge)>,
 }
 
 impl Context<'_> {
-    async fn judge_model(&mut self) -> Result<Arc<dyn runtime::AgentModel>, String> {
-        if self.judge.is_none() {
-            self.judge = Some(self.compose_judge().await);
+    /// Judge `dir` with the settings its evaluation kept, when it recorded a
+    /// snapshot that reads back as recorded; else with the current ones, saying
+    /// so when a snapshot was recorded.
+    ///
+    /// # Errors
+    /// The snapshot reads back, but the current configuration does not have its
+    /// providers at the same URLs.
+    async fn use_judge(
+        &mut self,
+        dir: &output::PinnedDir,
+        manifest: &Manifest,
+    ) -> Result<(), EvalError> {
+        let recorded = manifest
+            .pins
+            .as_ref()
+            .and_then(|pins| pins.judge_snapshot.clone());
+        let Some(digest) = recorded else {
+            (self.judge_config, self.judge_summary) = self.live.clone();
+            self.judge_origin = None;
+            return Ok(());
+        };
+        match read_judge_snapshot(dir, digest.clone()).await {
+            Ok(snapshot) => {
+                (self.judge_config, self.judge_summary) =
+                    snapshot.apply_to(&self.live.0).map_err(EvalError::Usage)?;
+                self.judge_origin = Some(("pinned", digest));
+            }
+            Err(reason) => {
+                (self.judge_config, self.judge_summary) = self.live.clone();
+                self.judge_summary.source = format!(
+                    "{} (the current configuration: the pinned one could not be read: {reason})",
+                    self.judge_summary.source
+                );
+                self.judge_origin = Some((
+                    "fallback",
+                    judge_snapshot::JudgeSnapshotV1::project(&self.live).hash(),
+                ));
+            }
         }
-        self.judge.clone().unwrap_or_else(|| Err("no judge".into()))
+        Ok(())
+    }
+
+    /// `identity` as a judgment's cache key: what was asked, and which judge
+    /// settings answered when the directory recorded them.
+    fn cache_identity(&self, identity: String) -> String {
+        match &self.judge_origin {
+            None => identity,
+            Some((origin, hash)) => storage::eval_sample::sha256_hex(
+                format!("judge-pin-v1\n{identity}\n{origin}\n{hash}").as_bytes(),
+            ),
+        }
+    }
+
+    async fn judge_model(&mut self) -> Result<Arc<dyn runtime::AgentModel>, String> {
+        if let Some((origin, model)) = &self.judge
+            && *origin == self.judge_origin
+        {
+            return model.clone();
+        }
+        let model = self.compose_judge().await;
+        self.judge = Some((self.judge_origin.clone(), model.clone()));
+        model
     }
 
     async fn compose_judge(&self) -> Result<Arc<dyn runtime::AgentModel>, String> {
@@ -332,13 +402,15 @@ pub async fn report_pinned(
     }
     let user_config_dir = user_config_dir.or_else(config::user_config_dir);
     let base = runner::load_config(user_config_dir.as_deref(), None, None)?;
-    let (judge_config, judge_summary) = judge_config(&base);
+    let live = judge_config(&base);
     let mut context = Context {
         rejudge,
         user_config_dir,
         table: PriceTable::new(base.providers.clone(), deps.catalog.clone()),
-        judge_config,
-        judge_summary,
+        judge_config: live.0.clone(),
+        judge_summary: live.1.clone(),
+        live,
+        judge_origin: None,
         deps,
         bus: Arc::new(EventBus::new(BUS_CAPACITY)),
         judge: None,
@@ -352,6 +424,29 @@ pub async fn report_pinned(
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// The judge snapshot of `dir` whose hash is `digest`, read through the held
+/// directory without following a link.
+async fn read_judge_snapshot(
+    dir: &output::PinnedDir,
+    digest: String,
+) -> Result<judge_snapshot::JudgeSnapshotV1, String> {
+    let dir = dir.try_clone().map_err(|error| error.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let file = dir
+            .open_regular(judge_snapshot::FILE)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{} is not a file", judge_snapshot::FILE))?;
+        let mut bytes = Vec::new();
+        file.take(judge_snapshot::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        judge_snapshot::JudgeSnapshotV1::from_bytes(&bytes, &digest)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
 }
 
 fn read_json_in<T: DeserializeOwned>(dir: &output::PinnedDir, name: &str) -> Result<T, String> {
@@ -517,6 +612,7 @@ async fn report_dir(
 ) -> Result<Report, EvalError> {
     let manifest: Manifest = read_json_in(dir, output::MANIFEST_FILE)
         .map_err(|error| EvalError::Usage(format!("not an evaluation directory: {error}")))?;
+    context.use_judge(dir, &manifest).await?;
     let mut runs = Vec::new();
     let mut warnings = Vec::new();
     let mut preflight_failure = None;
@@ -1033,7 +1129,8 @@ async fn judge_pair(
         ..baseline_focus
     };
     let sample = manifest.sample.as_ref().map(|pinned| pinned.hash.as_str());
-    let compare_identity = judge::compare_identity(aspects, changes, sample);
+    let compare_identity =
+        context.cache_identity(judge::compare_identity(aspects, changes, sample));
     for order in [Order::BaselineFirst, Order::CandidateFirst] {
         let file = format!("pair-{index}-{}.json", order.as_str());
         let valid =
@@ -1098,11 +1195,12 @@ async fn judge_pair(
         "baseline": process_side(baseline, &baseline_focus),
         "candidate": process_side(candidate, &candidate_focus),
     });
+    let analysis_identity = context.cache_identity(judge::analysis_identity(changes, sample));
     let process = cached_or_judge(
         context,
         &manifest.thread_id,
         (dir, &format!("pair-{index}-process.json")),
-        (&names, &judge::analysis_identity(changes, sample)),
+        (&names, &analysis_identity),
         |_: &ProcessAnalysis| true,
         async |judge: Judge| judge.analyze(&payload).await,
     )

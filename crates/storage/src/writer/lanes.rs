@@ -264,7 +264,8 @@ impl StorageHandle {
         self.lane_read(move |conn| crate::repo::lanes::get_by_thread(conn, &thread_id))
     }
 
-    /// Reports of a lane after `after_seq`, oldest first, at most 50.
+    /// Reports of a lane after `after_seq`, oldest first, at most 50 rows; a row that does not
+    /// decode is listed in the page's `unreadable` instead of failing the read.
     ///
     /// # Errors
     /// Returns an error for SQLite failure or a closed writer.
@@ -273,9 +274,19 @@ impl StorageHandle {
         lane_id: &str,
         after_seq: u64,
         limit: usize,
-    ) -> Result<Vec<LaneReport>, StorageError> {
+    ) -> Result<crate::lanes::LaneReportPage, StorageError> {
         let lane_id = lane_id.to_owned();
         self.lane_read(move |conn| crate::repo::lanes::reports(conn, &lane_id, after_seq, limit))
+    }
+
+    /// The report with exactly this sequence, or `None` when there is none; a row that does
+    /// not decode is an error and no other report stands in for it.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure, a row that does not decode, or a closed writer.
+    pub fn lane_report(&self, lane_id: &str, seq: u64) -> Result<Option<LaneReport>, StorageError> {
+        let lane_id = lane_id.to_owned();
+        self.lane_read(move |conn| crate::repo::lanes::report_at(conn, &lane_id, seq))
     }
 
     /// Whether `report` is an `activated_claim_requires_chat_resume` notice that a human's

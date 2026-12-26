@@ -8,6 +8,7 @@
 //! together with its descendants without a reaped group id ever being
 //! signalled. The raw `ProcessGroup` handle that pseudo-terminal children keep
 //! until B3 is exercised at the end.
+#![cfg(unix)]
 
 use std::io::Read;
 use std::process::{Command, Stdio};

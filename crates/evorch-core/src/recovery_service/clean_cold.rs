@@ -26,12 +26,7 @@ impl CoreStartupHook for ProductColdRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(
-            inputs,
-            services,
-            Arc::new(UnsupportedRecoveryAdmin),
-            Some(self.0.clone()),
-        )
+        start_recovery(inputs, services, product_resume(), Some(self.0.clone()))
     }
     fn teardown_started(&self) {
         self.1.teardown_started();

@@ -164,11 +164,13 @@ impl AgentRuntime {
             verification.verification_id,
             serde_json::to_string(&lane.brief).unwrap_or_default(),
             serde_json::to_string(&verification.target).unwrap_or_default(),
-            serde_json::to_string(&store.handle.lane_reports(
-                lane_id,
-                ready_seq.saturating_sub(1),
-                1
-            )?)
+            serde_json::to_string(
+                &store
+                    .handle
+                    .lane_report(lane_id, ready_seq)?
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            )
             .unwrap_or_default(),
             if caveats.is_empty() {
                 "none".to_owned()
@@ -332,9 +334,7 @@ impl AgentRuntime {
         let report = self
             .verification_store()?
             .handle
-            .lane_reports(&lane.lane_id, target.ready_seq.saturating_sub(1), 1)?
-            .into_iter()
-            .next()
+            .lane_report(&lane.lane_id, target.ready_seq)?
             .ok_or_else(|| operation(LaneOperationError::StaleReady))?;
         let revision = report
             .artifact_revision
@@ -362,10 +362,10 @@ impl AgentRuntime {
             let fail = || operation(LaneOperationError::EvidenceUnavailable);
             match revision {
                 ArtifactRevision::Sha256(expected) => {
-                    if refs.len() != 1 {
+                    let [only] = refs.as_slice() else {
                         return Err(fail());
-                    }
-                    let path = PathBuf::from(&refs[0]);
+                    };
+                    let path = PathBuf::from(only.verification_path().ok_or_else(fail)?);
                     let path = if path.is_absolute() {
                         path
                     } else {

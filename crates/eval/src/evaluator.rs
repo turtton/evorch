@@ -34,7 +34,7 @@ mod apply;
 pub use apply::commit_and_reload;
 mod groups;
 mod lifecycle;
-pub use lifecycle::EvaluationService;
+pub use lifecycle::{EvaluationService, PendingRuns, Reservation};
 mod replay_report;
 mod start;
 
@@ -59,11 +59,23 @@ const GROUPS_LISTED: usize = 10;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const COST_NOTE: &str = "repriced from current prices; requests older than the usage retention are rolled up into daily totals and not included";
 
+/// The credential store and environment the host composes models from.
+pub struct ModelAccess {
+    pub credentials: Arc<dyn sandbox::CredentialStore>,
+    pub env: Arc<dyn routing::EnvLookup>,
+}
+
 /// What the host process does for the Evaluator's tools.
 pub trait EvaluatorHost: Send + Sync {
     /// Authorize the initiating run, not the read-only evaluation sample.
     fn authorize_run(&self, _run_id: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// What the start check composes models from; `None` opens
+    /// `<user config dir>/credentials` and reads the process environment.
+    fn model_access(&self) -> Option<ModelAccess> {
+        None
     }
 
     /// Deliver an evaluation's completion notice to the run that started it,
@@ -1224,6 +1236,7 @@ fn summarize(dir: &Path, report: &Report) -> Value {
         "thread_id": report.thread_id,
         "problem": report.problem,
         "configurations": report.configurations,
+        "judge_source": report.judge.source,
         "swapped_roles": report.swapped_roles.iter().map(|role| json!({
             "role": role.role,
             "baseline": models(&role.baseline),

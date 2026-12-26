@@ -899,7 +899,7 @@ pub(crate) async fn compact_candidate(
     });
     // A session that starts from a checkpoint is given user input only, so nothing but the
     // latest input may stay raw after the cut.
-    let finished_cut = state.compaction.finished.map(|plan| {
+    let mut finished_cut = state.compaction.finished.map(|plan| {
         let carry_from = crate::sdk_finished::carry_start(
             &context.messages,
             context
@@ -911,6 +911,10 @@ pub(crate) async fn compact_candidate(
             carry_from,
             raw_from: crate::sdk_finished::raw_from(&context.messages, carry_from),
             unknown: plan.unknown,
+            fit: FinishedFit {
+                outside_tokens: 0,
+                window,
+            },
         }
     });
     let mut plan = if let Some(finished) = finished_cut {
@@ -1031,6 +1035,20 @@ pub(crate) async fn compact_candidate(
         if plan.start >= plan.end {
             return Err(CompactionError::NothingToCompact);
         }
+    }
+    if let Some(cut) = finished_cut.as_mut() {
+        // What the new session's first request holds besides the checkpoint: the messages the
+        // range leaves (the System messages inside it stay visible) and the tool catalog.
+        let staying: Vec<_> = context
+            .visible_indexed()
+            .into_iter()
+            .filter(|(index, message)| {
+                *index < plan.start || *index >= plan.end || message.role == Role::System
+            })
+            .map(|(_, message)| message)
+            .collect();
+        cut.fit.outside_tokens =
+            estimate_tokens(&staying).saturating_add(state.estimated_tool_tokens());
     }
     // The column of the batch the session waits on is drawn from what the checkpoint leaves of
     // the one summary limit: its share is held back from the body.
@@ -1255,7 +1273,9 @@ pub(crate) async fn compact_candidate(
         .compaction_busy
         .store(false, Ordering::SeqCst);
     let summary = match summary_result {
-        Ok(summary) if official.is_some() => summary,
+        // A finished run's summary is bounded by the window check below, not by the byte limit:
+        // its required parts and the record of its calls may be larger.
+        Ok(summary) if official.is_some() || finished_cut.is_some() => summary,
         Ok(summary) => enforce_max_bytes(&summary, settings.max_summary_bytes),
         Err(error) => {
             state.compaction.record_failure(&settings);
@@ -1392,6 +1412,15 @@ pub(crate) async fn compact_candidate(
     };
     let estimated_after = estimate_tokens(&fitted).saturating_add(state.estimated_tool_tokens());
     if protects_history && estimated_after >= window {
+        if finished_cut.is_some() {
+            return Err(CompactionError::Finished(
+                crate::sdk_finished::does_not_fit(
+                    &state.caller_run_id().to_string(),
+                    estimated_after,
+                    window,
+                ),
+            ));
+        }
         return Err(CompactionError::PrepareFailed(
             "protected history does not fit the target context window".into(),
         ));
@@ -2345,12 +2374,22 @@ fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(),
 }
 
 /// Where a finished run's checkpoint carries input from, and where the current input starts (raw
-/// indices), and whether the notice of a possible duplicate rides with it.
+/// indices), whether the notice of a possible duplicate rides with it, and what is known of the
+/// first request it has to fit.
 #[derive(Clone, Copy)]
 struct FinishedCut {
     carry_from: usize,
     raw_from: usize,
     unknown: bool,
+    fit: FinishedFit,
+}
+
+/// The estimate of the new session's first request without its checkpoint, and the window it
+/// has to fit.
+#[derive(Clone, Copy)]
+struct FinishedFit {
+    outside_tokens: u64,
+    window: u64,
 }
 
 /// What the SDK projection hands the checkpoint: its body, the typed data, the user input
@@ -2402,38 +2441,35 @@ fn sdk_parts(
             .sum::<usize>();
     let limit = usize::try_from(state.shared.compaction.max_summary_bytes).unwrap_or(usize::MAX);
     // A finished run's checkpoint also carries the input since its last proved turn and, when the
-    // host cannot prove its last request was settled, the notice of a possible duplicate. Both
-    // are counted before the body is built, and neither is ever cut to make room.
-    let (finished_blocks, counted) = match finished {
-        Some(cut) => {
-            let mut blocks = Vec::new();
-            if cut.unknown {
-                blocks.push(ContentBlock::Text {
-                    text: sdk_projection::DUPLICATE_NOTICE.to_owned(),
-                });
-            }
-            blocks.extend(sdk_projection::finished_carried_blocks(
-                &context.messages,
-                (cut.carry_from, cut.raw_from),
-            )?);
-            let held = counted.saturating_add(sdk_projection::blocks_bytes(&blocks));
-            (Some(blocks), held)
+    // host cannot prove its last request was settled, the notice of a possible duplicate. The
+    // byte limit does not bound them: the window check of the candidate does.
+    let carry = |cut: FinishedCut, form| -> Result<Vec<ContentBlock>, summary::SummarizeError> {
+        let mut blocks = Vec::new();
+        if cut.unknown {
+            blocks.push(ContentBlock::Text {
+                text: sdk_projection::DUPLICATE_NOTICE.to_owned(),
+            });
         }
-        None => (None, counted),
+        let is_notice = |message, block| {
+            context
+                .provenance
+                .is_native_input(&context.messages, message, block)
+                == Some(false)
+        };
+        blocks.extend(sdk_projection::finished_carried_blocks(
+            &context.messages,
+            (cut.carry_from, cut.raw_from),
+            form,
+            &is_notice,
+        )?);
+        Ok(blocks)
     };
     let finished_refusal = |error: sdk_projection::ProjectionError| match (finished, error) {
-        (Some(cut), sdk_projection::ProjectionError::Overflow { required, limit }) => {
-            sdk_projection::ProjectionError::Finished(crate::sdk_finished::does_not_fit(
-                &state.caller_run_id().to_string(),
-                required,
-                sdk_projection::calls_in(&context.messages, (cut.carry_from, cut.raw_from)),
-                limit,
-            ))
-        }
         (
             Some(_),
             error @ (sdk_projection::ProjectionError::Batch(_)
-            | sdk_projection::ProjectionError::Correspondence(_)),
+            | sdk_projection::ProjectionError::Correspondence(_)
+            | sdk_projection::ProjectionError::Overflow { .. }),
         ) => sdk_projection::ProjectionError::Finished(crate::sdk_finished::inconsistent(
             &format!("a tool batch of its history cannot be recorded: {error}"),
         )),
@@ -2449,6 +2485,9 @@ fn sdk_parts(
         budget: 0,
         counted,
         candidate_route: state.candidate_route(),
+        finished: finished.map(|cut| sdk_projection::FinishedBuild {
+            whole_calls_from: cut.carry_from,
+        }),
     };
     let located = sdk_projection::locate(&inputs)?;
     check_messages(
@@ -2462,7 +2501,12 @@ fn sdk_parts(
     let mut column = column_reserve.wanted;
     let built = loop {
         let held = counted.saturating_add(column);
-        let attempt = match limit.checked_sub(held) {
+        // A finished run's body keeps its required rows also when nothing is left of the limit.
+        let budget = match finished {
+            Some(_) => Some(limit.saturating_sub(held)),
+            None => limit.checked_sub(held),
+        };
+        let attempt = match budget {
             Some(budget) => {
                 inputs.budget = budget;
                 inputs.counted = held;
@@ -2483,32 +2527,51 @@ fn sdk_parts(
             Err(failure) => return Err(finished_refusal(failure).into()),
         }
     };
-    if let Some(cut) = finished {
-        let run = state.caller_run_id().to_string();
-        let range = (cut.carry_from, cut.raw_from);
-        match sdk_projection::calls_recorded(&context.messages, range, &built.data) {
-            Ok(()) => {}
-            Err(sdk_projection::CallsRecord::Mismatched) => {
+    let finished_blocks = match finished {
+        Some(cut) => {
+            let range = (cut.carry_from, cut.raw_from);
+            if let Err(missing) =
+                sdk_projection::calls_recorded(&context.messages, range, &built.data)
+            {
+                let why = match missing {
+                    sdk_projection::CallsRecord::Mismatched => {
+                        "a tool batch of its history does not match its results"
+                    }
+                    sdk_projection::CallsRecord::Omitted => "a call of its history is not recorded",
+                };
                 return Err(sdk_projection::ProjectionError::Finished(
-                    crate::sdk_finished::inconsistent(
-                        "a tool batch of its history does not match its results",
-                    ),
+                    crate::sdk_finished::inconsistent(why),
                 )
                 .into());
             }
-            Err(sdk_projection::CallsRecord::Omitted) => {
-                return Err(sdk_projection::ProjectionError::Finished(
-                    crate::sdk_finished::does_not_fit(
-                        &run,
-                        counted.saturating_add(built.body.len()),
-                        sdk_projection::calls_in(&context.messages, range),
-                        limit,
-                    ),
-                )
-                .into());
-            }
+            let whole = carry(cut, sdk_projection::CarryForm::Whole)?;
+            // A lenient estimate of the new session's first request: when it reaches the
+            // compaction threshold, the host notices are given by reference. The window check
+            // of the candidate refuses what still does not fit.
+            let mut content = vec![ContentBlock::Text {
+                text: format!("[COMPACTION CHECKPOINT {checkpoint_id}]\n{}", built.body),
+            }];
+            content.extend(whole.iter().cloned());
+            content.extend(attachment.iter().cloned());
+            let checkpoint = Message {
+                role: Role::User,
+                content,
+            };
+            let tokens = cut
+                .fit
+                .outside_tokens
+                .saturating_add(estimate_tokens(&[checkpoint]));
+            Some(
+                match threshold_decision(&state.shared.compaction, tokens, cut.fit.window) {
+                    ThresholdDecision::Trigger => {
+                        carry(cut, sdk_projection::CarryForm::NoticesByReference)?
+                    }
+                    ThresholdDecision::BelowThreshold => whole,
+                },
+            )
         }
-    }
+        None => None,
+    };
     Ok(SdkParts {
         body: built.body,
         data: built.data,

@@ -581,6 +581,7 @@ fn trio_context() -> QuestionContext {
                 "Blocked on the three questions above before the rollout.",
             ),
         ],
+        unreadable_reports: 0,
     }))
 }
 
@@ -1563,4 +1564,43 @@ fn old_pending_questions_of_the_last_listed_conversation_are_told() {
     screen
         .harness
         .get_by_label_contains("3 unanswered question(s) from before the update");
+}
+
+// Given: a group whose lane has three reports the core found but could not read
+// When: the card is drawn, with and without readable reports around the group
+// Then: one warning line says how many, above the question and once, and the question can
+//       still be answered
+#[test]
+fn unreadable_lane_reports_are_warned_once_and_the_question_stays_answerable() {
+    const WARNING: &str = "3 of the lane's reports could not be read";
+    let mut screen = screen_with_trio(egui::vec2(1440.0, 1500.0));
+    assert!(
+        screen.harness.query_by_label_contains(WARNING).is_none(),
+        "nothing is said while every report could be read"
+    );
+
+    for readable in [true, false] {
+        let QuestionContext::Loaded(mut context) = trio_context() else {
+            unreachable!()
+        };
+        context.unreadable_reports = 3;
+        if !readable {
+            context.reports.clear();
+        }
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .question_contexts
+            .insert("qgroup-trio".into(), QuestionContext::Loaded(context));
+        screen.settle();
+        assert_eq!(
+            screen.harness.query_all_by_label_contains(WARNING).count(),
+            1,
+            "readable reports shown: {readable}"
+        );
+    }
+    screen.answer_slot(0, "Production");
+    screen.harness.get_by_label_contains("1/3 answers ready");
 }

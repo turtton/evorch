@@ -13,13 +13,7 @@ pub(crate) fn append(
         return Ok(None);
     };
     let progress = crate::repo::lane_control::progress_anchor(&tx, &old.lane_id)?;
-    let latest = crate::repo::lanes::reports(
-        &tx,
-        &old.lane_id,
-        old.latest_report_seq.saturating_sub(1),
-        1,
-    )?
-    .pop();
+    let latest = crate::repo::lanes::report_at(&tx, &old.lane_id, old.latest_report_seq)?;
     // A notice a human's chat continuation used up is no current failure: it does not block a new
     // one. The physical sequence compared below still fences every concurrent writer.
     let blocking = match latest {

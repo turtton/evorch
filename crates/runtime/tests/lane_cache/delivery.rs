@@ -166,7 +166,9 @@ impl Fixture {
                 event_bus::LaneReportInput {
                     status,
                     summary: format!("immutable artifact revision {revision}"),
-                    artifact_refs: vec![format!("artifact:{revision}")],
+                    artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                        path: format!("artifact:{revision}"),
+                    }],
                     artifact_revision: Some(event_bus::lane::ArtifactRevision::CommitSha(format!(
                         "{revision:040x}"
                     ))),
@@ -320,6 +322,33 @@ impl Fixture {
             }
         }
         assert!(completed.values().any(|(_, cached)| *cached > 0));
+    }
+    /// Makes the stored report `seq` of lane `index` undecodable in place, as another build's row
+    /// would be: the immutability trigger is dropped and restored in one transaction.
+    fn damage_report(&self, index: usize, seq: u64, artifact_refs_json: &str) {
+        let mut conn = rusqlite::Connection::open(&self.config.db_path).unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let trigger: String = tx
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute_batch("DROP TRIGGER lane_reports_immutable")
+            .unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE lane_reports SET artifact_refs_json=?3 WHERE lane_id=?1 AND report_seq=?2",
+                rusqlite::params![self.lanes[index], seq, artifact_refs_json],
+            )
+            .unwrap(),
+            1
+        );
+        tx.execute_batch(&trigger).unwrap();
+        tx.commit().unwrap();
     }
     fn sql(&self, sql: &str) {
         rusqlite::Connection::open(&self.config.db_path)
@@ -607,4 +636,43 @@ async fn direct_input_to_an_attached_lane_notifies_the_live_lead_by_reference_an
 async fn direct_input_to_a_summary_lane_notifies_the_live_lead_by_reference_and_preserves_wire_prefix()
  {
     direct_lane_input_case(true).await;
+}
+#[tokio::test]
+async fn a_report_that_cannot_be_decoded_only_marks_its_own_reference_line_and_keeps_the_prefix() {
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    f.report(0, event_bus::LaneStatus::Ready, 1);
+    f.damage_report(
+        0,
+        1,
+        r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#,
+    );
+    f.report(0, event_bus::LaneStatus::Ready, 2);
+    f.h.mock.enqueue(vec![text_response("batch received")]);
+    assert_eq!(
+        f.h.runtime
+            .drive_lane_deliveries("cache-delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 2 }
+    );
+    f.delivered_request().await;
+    f.followup("ordinary turn after the batch").await;
+    let requests = f.requests();
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    for earlier in &requests[..requests.len() - 2] {
+        assert!(!earlier.to_string().contains("report_err"));
+    }
+    let last = requests.last().unwrap().to_string();
+    assert_eq!(
+        last.matches("report_err").count(),
+        1,
+        "exactly the damaged report's reference line carries the flag"
+    );
+    assert!(last.contains("decode") && last.contains("immutable artifact revision 2"));
+    f.verify(0);
+    f.h.runtime.cancel(f.lead).unwrap();
+    f.h.runtime.wait(f.lead).await.unwrap();
 }

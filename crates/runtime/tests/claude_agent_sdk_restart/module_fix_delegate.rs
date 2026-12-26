@@ -191,6 +191,7 @@ async fn delegate_and_presets(cold: bool) {
                 executed: 1,
                 next_process: &next_process,
                 change: &change,
+                lane: None,
             },
             Ack::Seen,
         )

@@ -1,6 +1,8 @@
 //! コマンド仕様と隔離方式の共通抽象を定義します。
 
-use std::{env, ffi::OsString, path::PathBuf, process::Command, sync::Arc};
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::{env, path::PathBuf, process::Command, sync::Arc};
 
 use crate::error::SandboxError;
 
@@ -30,9 +32,18 @@ pub struct WrappedCommand {
 }
 
 /// Descriptors a wrapped command's program inherits, equal when they are the same handles.
+#[cfg(unix)]
 #[derive(Debug, Clone, Default)]
 pub struct InheritedFds(pub Vec<std::sync::Arc<std::os::fd::OwnedFd>>);
 
+/// No descriptor can be inherited without a Unix launch: always empty.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InheritedFds {
+    _none: (),
+}
+
+#[cfg(unix)]
 impl PartialEq for InheritedFds {
     fn eq(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -44,6 +55,7 @@ impl PartialEq for InheritedFds {
     }
 }
 
+#[cfg(unix)]
 impl Eq for InheritedFds {}
 
 impl WrappedCommand {
@@ -70,17 +82,20 @@ impl WrappedCommand {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
+        #[cfg(unix)]
         command.inherit_fds(self.fds.0.iter().cloned());
         command
     }
 
     /// Target-only PTY launch; no raw command, slave or numeric group owner.
+    #[cfg(unix)]
     pub fn to_owned_pty_command(&self) -> crate::owned::OwnedPtyCommand {
         crate::owned::OwnedPtyCommand::from_target(self.to_owned_command())
     }
 
     /// Diagnose deterministic launch failures before entering a model/tool retry
     /// loop. This does not execute a probe or disable sandboxing.
+    #[cfg(unix)]
     pub fn preflight(&self) -> Result<(), SandboxError> {
         use std::os::unix::fs::PermissionsExt;
         let cwd = self
@@ -135,6 +150,12 @@ impl WrappedCommand {
             });
         }
         Ok(())
+    }
+
+    /// Every launch is refused here, so the preflight reports that refusal (D-NOPROC).
+    #[cfg(not(unix))]
+    pub fn preflight(&self) -> Result<(), SandboxError> {
+        match crate::platform::process_start(self.program.as_ref())? {}
     }
 }
 
@@ -269,7 +290,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod preflight_tests {
     use super::*;
 

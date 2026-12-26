@@ -198,9 +198,10 @@ async fn accepts_manual_requests_after_the_retry_set_becomes_empty() {
     while diagnostics.has_pending_work() {
         fixture.inputs.work_changed.notified().await;
     }
+    // The product leaf finds no graph to resume, so the outcome is not known to be a refusal.
     assert_eq!(
         port.resume(fixture.request("manual")).unwrap().await,
-        Err(RecoveryAdminError::Unsupported)
+        Err(RecoveryAdminError::Unavailable)
     );
     assert!(!diagnostics.has_pending_work());
     assert!(

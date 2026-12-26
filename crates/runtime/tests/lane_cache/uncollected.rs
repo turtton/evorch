@@ -36,7 +36,9 @@ fn ready(store: &storage::Storage, id: &str, at_ns: i64, summary: String) -> u64
                 failure_episode: None,
                 status: event_bus::LaneStatus::Ready,
                 summary,
-                artifact_refs: vec![format!("artifact:{id}")],
+                artifact_refs: vec![event_bus::LaneArtifactRef::Path {
+                    path: format!("artifact:{id}"),
+                }],
                 needs_human: false,
                 question_refs: vec![],
                 reason_code: None,

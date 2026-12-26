@@ -84,6 +84,7 @@ fn setup_with(seams: JobSeams) -> World {
         std::fs::create_dir_all(&config).unwrap();
         Areas {
             evaluation: EvaluationArea::from_job_parts(JobParts {
+                pending: None,
                 tasks: parts.tasks.clone(),
                 source: parts.projection.source("evaluation").unwrap(),
                 root: config.join("eval"),

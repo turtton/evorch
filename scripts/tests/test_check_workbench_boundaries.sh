@@ -899,6 +899,10 @@ run_case authority_windows_sys_for_every_target fail "workbench-authority declar
 {$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","features":[$WIN_SYS]}]}
 SPEC
 
+run_case authority_windows_sys_as_a_windows_build_dependency fail "workbench-authority declares third-party dependency windows-sys [build;" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","kind":"build","target":"cfg(windows)","features":[$WIN_SYS]}]}
+SPEC
+
 run_case authority_windows_sys_with_an_extra_feature fail "workbench-authority enables feature(s) Win32_Storage_FileSystem of windows-sys" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"workbench-authority","to":"windows-sys","target":"cfg(windows)","features":[$WIN_SYS,"Win32_Storage_FileSystem"]}]}
 SPEC

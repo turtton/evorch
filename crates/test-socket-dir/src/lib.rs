@@ -11,6 +11,10 @@
 //! Keep databases, logs and other data in the regular `$TMPDIR`; only the
 //! directory that holds sockets (for example an ownership root) belongs here.
 //! [`SplitDir`] bundles both for a fixture that passes one directory around.
+//!
+//! Unix only: the crate is empty elsewhere.
+
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

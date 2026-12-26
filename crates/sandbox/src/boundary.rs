@@ -9,9 +9,12 @@
 mod mounts;
 mod snapshot;
 mod system;
+#[cfg(unix)]
+pub(crate) use mounts::BoundaryMount;
+pub(crate) use mounts::MountPlan;
 #[cfg(target_os = "macos")]
 pub(crate) use mounts::SANDBOX_HOME;
-pub(crate) use mounts::{BoundaryMount, MountPlan};
+#[cfg(unix)]
 pub(crate) use snapshot::resolve_root;
 pub use snapshot::{BoundarySnapshot, SnapshotRegion};
 pub use system::set_homebrew_regions;
@@ -44,8 +47,11 @@ pub enum PathAccess {
 /// of a thread-only read directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionIdentity {
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
     private: bool,
 }
 
@@ -140,6 +146,7 @@ pub struct ThreadReadDirectory {
 }
 
 impl ThreadReadDirectory {
+    #[cfg(unix)]
     pub fn capture(path: &Path) -> std::io::Result<Self> {
         let path = path.canonicalize()?;
         let metadata = path.metadata()?;
@@ -148,16 +155,23 @@ impl ThreadReadDirectory {
                 "thread read directory is not a directory",
             ));
         }
-        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
             path,
             private: false,
-            #[cfg(unix)]
             device: metadata.dev(),
-            #[cfg(unix)]
             inode: metadata.ino(),
         })
+    }
+
+    /// Refused without reading `path`: its identity cannot be held here, so a directory put in
+    /// its place would pass for it. [`capture_private`](Self::capture_private) is refused too.
+    #[cfg(not(unix))]
+    pub fn capture(_path: &Path) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a thread read directory cannot be pinned to its identity on this platform",
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -442,6 +456,7 @@ fn declare_tool_home(declared: &Path) -> PathBuf {
 
 /// The identity a resolved tool home is held to: kept from the first time this
 /// process saw it as a directory, and reused for every later plan.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolHomeAnchor {
     pub path: PathBuf,
@@ -449,11 +464,17 @@ pub(crate) struct ToolHomeAnchor {
     pub inode: u64,
 }
 
+/// No tool home has an identity that can be kept here.
+#[cfg(not(unix))]
+#[derive(Debug, Clone)]
+pub(crate) enum ToolHomeAnchor {}
+
 /// What a plan may do with the caches below the resolved tool `home`: anchor
 /// them to its kept identity (`Some(Some(_))`), take them as absent while the
 /// home is absent (`Some(None)`), or leave them out (`None`) because the home is
 /// something other than a directory and has no kept identity. A home that no
 /// longer matches its kept identity is caught when the wrap opens it.
+#[cfg(unix)]
 pub(crate) fn tool_home_anchor(home: &Path) -> Option<Option<ToolHomeAnchor>> {
     use std::os::unix::fs::MetadataExt;
     static KEPT: std::sync::LazyLock<
@@ -481,6 +502,12 @@ pub(crate) fn tool_home_anchor(home: &Path) -> Option<Option<ToolHomeAnchor>> {
     }))
 }
 
+/// A cache is mounted only below a home held to its identity, so none is mounted here.
+#[cfg(not(unix))]
+pub(crate) fn tool_home_anchor(_home: &Path) -> Option<Option<ToolHomeAnchor>> {
+    None
+}
+
 fn resolve_declared(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|ancestor| {
@@ -500,10 +527,31 @@ fn tool_home(variable: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(default)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod home_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(unix)))]
+mod unpinned_tests {
+    use super::*;
+
+    // Given: a real directory / When: it is captured, plainly and as private / Then: both are
+    // refused, so no thread region is ever admitted without a verified identity.
+    #[test]
+    fn a_thread_read_directory_cannot_be_captured() {
+        let temp = tempfile::tempdir().unwrap();
+        for captured in [
+            ThreadReadDirectory::capture(temp.path()),
+            ThreadReadDirectory::capture_private(temp.path()),
+        ] {
+            assert_eq!(
+                captured.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
