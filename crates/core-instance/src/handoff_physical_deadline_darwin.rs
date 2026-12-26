@@ -15,7 +15,7 @@ pub struct PhysicalAdoptDeadline {
 
 impl PhysicalAdoptDeadline {
     /// Call before physical Adopt, while entry is still single-threaded. The ticket deadline is
-    /// absolute `CLOCK_MONOTONIC`, never now + another 120s.
+    /// absolute (`CLOCK_UPTIME_RAW` here), never now + another 120s.
     pub fn start(deadline: BootDeadline) -> io::Result<Self> {
         deadline.validate()?;
         let armed = deadline::arm(deadline.deadline_ns(), BootFailure::BeforeAdopt.exit_code())?;
@@ -26,9 +26,10 @@ impl PhysicalAdoptDeadline {
         })
     }
 
-    /// The watchdog's monitor starts first, so the sealed deadline is enforced without a gap;
-    /// only then is the timer disarmed. A `SIGALRM` reaching either thread before that runs the
-    /// deadline's handler, which ends the process with the same exit code.
+    /// The watchdog's monitor starts first, with `SIGALRM` blocked, so the sealed deadline is
+    /// enforced without a gap and the alarm stays on this thread; only then is the timer
+    /// disarmed, and the sealed deadline is checked once more, since a late alarm of the
+    /// cancelled timer is ignored.
     pub fn into_watchdog(self, instance: Arc<crate::Instance>) -> io::Result<BootWatchdog> {
         self.into_watchdog_with_clock(instance, Arc::new(super::monotonic_ns))
     }
@@ -38,11 +39,15 @@ impl PhysicalAdoptDeadline {
         instance: Arc<crate::Instance>,
         now: Arc<dyn Fn() -> io::Result<u64> + Send + Sync>,
     ) -> io::Result<BootWatchdog> {
-        let watchdog = BootWatchdog::start_prepared(instance, self.deadline, now, None)?;
+        let watchdog = deadline::with_alarm_blocked(|| {
+            BootWatchdog::start_prepared(instance, self.deadline, now.clone(), None)
+        })??;
         if self.deadline != watchdog.deadline {
             return Err(invalid());
         }
-        if self.armed.disarm().is_err() {
+        if self.armed.disarm().is_err()
+            || now().map_or(true, |now| now >= self.deadline.deadline_ns())
+        {
             // SAFETY: _exit without cleanup, as when the deadline itself expires.
             unsafe { libc::_exit(BootFailure::BeforeAdopt.exit_code()) }
         }
