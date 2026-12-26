@@ -22,7 +22,7 @@ use core_launcher::handoff::{
 };
 use local::TargetPlan;
 pub use local::{LocalTargets, Requirements};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use observation::compare_ledgers;
 use observation::*;
 pub(crate) use observation::{
@@ -733,6 +733,7 @@ impl AdminFacade for PublicRestartCoordinator {
             }
             let reply = match query {
                 LifecycleQuery::Restart(RestartQuery::Targets) => {
+                    supported()?;
                     RestartReply::Targets(self.targets.targets(self.epoch).await?)
                 }
                 LifecycleQuery::Restart(RestartQuery::Status) => return self.status(connection),
@@ -740,6 +741,7 @@ impl AdminFacade for PublicRestartCoordinator {
                     return self.status_for(connection, operation_id);
                 }
                 LifecycleQuery::Restart(RestartQuery::ShellBlockers) => {
+                    supported()?;
                     RestartReply::ShellBlockers(self.shell_blockers(connection)?)
                 }
                 _ => return Err(invalid()),
@@ -818,12 +820,16 @@ fn failed() -> AdminFailure {
         "restart result unknown; do not repeat the effect",
     )
 }
+// The public gate stays closed on aarch64-darwin until the darwin cache, prefix and SDK restart
+// scenarios land with it (ADR 0054 step 5); the internal planned exec and the status run there.
 fn supported() -> Result<(), AdminFailure> {
-    if cfg!(any(
-        target_os = "linux",
-        all(target_os = "macos", target_arch = "aarch64")
-    )) {
+    if cfg!(target_os = "linux") {
         Ok(())
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Err(error(
+            ErrorCode::UnsupportedCapability,
+            "a planned restart is not available on macOS yet; a clean stop is",
+        ))
     } else {
         Err(error(
             ErrorCode::UnsupportedCapability,

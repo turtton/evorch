@@ -57,6 +57,18 @@ fn run() -> Result<(), BootstrapError> {
             Some(unsafe { handoff.inspect()? })
         }
     };
+    // The inherited lifetime lock is held from here on: the ticket's own physical deadline is
+    // armed at once, before the image is hashed or any configuration is read, and the same
+    // guard goes into adoption.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let inherited = inherited
+        .map(|inherited| {
+            core_instance::handoff::boot::PhysicalAdoptDeadline::start(
+                inherited.record().boot_deadline,
+            )
+            .map(|deadline| (inherited, deadline))
+        })
+        .transpose()?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let args = args::parse(
         entry
@@ -65,15 +77,19 @@ fn run() -> Result<(), BootstrapError> {
             .map(|arg| arg.into_string().map_err(|_| "invalid UTF-8 option"))
             .collect::<Result<Vec<_>, _>>()?,
     )?;
-    // Only serving adopts the descriptor; the one-shot diagnostics ignore it.
+    // Only a cold serve adopts the descriptor; the one-shot diagnostics and the
+    // self-description ignore it.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let (None, args::Mode::Serve, Some(fd)) = (&inherited, &args.mode, args.launch_fd) {
+    let serves = cold_serve(inherited.is_some(), entry.describe, &args.mode);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let (true, Some(fd)) = (serves, args.launch_fd) {
         LaunchGuard::inherited_at_entry(fd)?;
     }
     // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded,
-    // only when serving: the stdio relay and the one-shot modes keep the default termination.
+    // only when serving: the stdio relay, the self-description and the one-shot modes keep the
+    // default termination.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let mask = (inherited.is_some() || masks_shutdown_signals(&args.mode))
+    let mask = (inherited.is_some() || serves)
         .then(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry)
         .transpose()?
         .map(Arc::new);
@@ -112,13 +128,13 @@ fn run() -> Result<(), BootstrapError> {
         return planned_entry::run(args, mask, inherited);
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(inherited) = inherited {
+    if let Some((inherited, deadline)) = inherited {
         if args.mode != args::Mode::Serve || args.launch_fd.is_some() {
             return Err("invalid planned handoff mode".into());
         }
         let mask = mask.ok_or("the shutdown signals were not blocked at entry")?;
         evorch_core::logging::init();
-        return planned_entry::run(args, mask, inherited);
+        return planned_entry::run(args, mask, inherited, deadline);
     }
     if args.mode == args::Mode::Help {
         args::write_read_only(
@@ -209,11 +225,13 @@ fn run() -> Result<(), BootstrapError> {
         .build()?
         .block_on(serve(identity.config_dir().to_path_buf(), args.web, launch))
 }
-/// Whether entry blocks SIGINT and SIGTERM for the clean stop. On darwin only the serving core
-/// does; on Linux every mode does, because the planned handoff entry needs the mask first.
+/// Whether this entry is a cold serve: it blocks SIGINT and SIGTERM for the clean stop and checks
+/// a `--launch-fd`. On darwin only the serving core does; on Linux every mode blocks them,
+/// because the planned handoff entry needs the mask first. `--describe-handoff` leaves the
+/// ordinary mode at its default (Serve) but never serves.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn masks_shutdown_signals(mode: &args::Mode) -> bool {
-    *mode == args::Mode::Serve
+fn cold_serve(planned: bool, describe: bool, mode: &args::Mode) -> bool {
+    !planned && !describe && *mode == args::Mode::Serve
 }
 async fn serve(
     config_dir: PathBuf,
@@ -417,11 +435,14 @@ mod tests {
 
 #[cfg(all(test, all(target_os = "macos", target_arch = "aarch64")))]
 mod darwin_entry_tests {
-    use super::{args::Mode, masks_shutdown_signals};
+    use super::{args::Mode, cold_serve};
 
     #[test]
     fn only_the_serving_core_blocks_the_shutdown_signals_at_entry() {
-        assert!(masks_shutdown_signals(&Mode::Serve));
+        assert!(cold_serve(false, false, &Mode::Serve));
+        // The self-description and the planned entry are not a cold serve.
+        assert!(!cold_serve(false, true, &Mode::Serve));
+        assert!(!cold_serve(true, false, &Mode::Serve));
         for mode in [
             Mode::ConnectStdio,
             Mode::Help,
@@ -430,7 +451,34 @@ mod darwin_entry_tests {
             Mode::PrintClaudeAgentSdkBundle,
             Mode::RotateInstance,
         ] {
-            assert!(!masks_shutdown_signals(&mode), "{mode:?}");
+            assert!(!cold_serve(false, false, &mode), "{mode:?}");
         }
+    }
+}
+
+#[cfg(all(test, all(target_os = "macos", target_arch = "aarch64")))]
+mod darwin_entry_order_tests {
+    #[test]
+    fn the_physical_deadline_is_armed_right_after_inspection_before_image_and_config_io() {
+        let source = include_str!("main.rs");
+        let (production, _) = source.split_once("#[cfg(all(test").unwrap();
+        let (_, darwin) = production
+            .split_once("let entry = core_instance::handoff::entry::EntryOptions::parse(")
+            .unwrap();
+        let position = |needle: &str| {
+            darwin
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} is missing"))
+        };
+        let armed = position("PhysicalAdoptDeadline::start(");
+        assert!(position("handoff.inspect()") < armed);
+        assert!(armed < position("BlockedShutdownSignals::at_entry"));
+        assert!(armed < position("image::running()"));
+        assert!(armed < position("planned_entry::run(args, mask, inherited, deadline)"));
+        let planned = include_str!("planned_entry.rs");
+        let adopt = planned
+            .find("PlannedBoot::adopt_default_entry_armed(")
+            .unwrap();
+        assert!(planned.find("ConfigIdentity::new(").unwrap() < adopt);
     }
 }

@@ -273,7 +273,7 @@ fn first_changed_ledger<'a>(
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn compare_ledgers(
     expected: &RecipeLedgers,
     actual: &RecipeLedgers,

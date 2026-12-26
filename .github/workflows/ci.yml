@@ -1607,6 +1607,7 @@ jobs:
           -E 'package(=evorch-core) & (kind(lib) | kind(bin))
           & (test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
           | test(/^recovery_service::/) | test(/^darwin_entry_tests::/)
+          | test(/^darwin_entry_order_tests::/)
           | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/)))'
           --success-output immediate --no-tests fail
       - name: Cold-boot proof and handoff description on macOS
@@ -1624,8 +1625,9 @@ jobs:
           | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3c (D4): management on aarch64-darwin (since step 5 with the planned restart
-      # leaf, as on Linux) and the clean-stop ingress; the effects gate, the management CLI and its
-      # connect-only diagnostics.
+      # leaf, whose public gate stays closed until its cache, prefix and SDK scenarios run here)
+      # and the clean-stop ingress; the effects gate, the management CLI and its connect-only
+      # diagnostics.
       - name: Management on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
@@ -1671,6 +1673,13 @@ jobs:
           cargo nextest run --locked $LIFECYCLE_SELECTION --lib --test darwin_handoff
           -E '(package(=core-instance) & binary(=darwin_handoff))
           | (package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/))'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5: a successor arms the ticket's physical deadline right after inspection,
+      # before the first image read, and the same guard ends a blocked physical Adopt.
+      - name: Planned successor physical deadline on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_physical_deadline
+          -E 'package(=evorch-core) & binary(=darwin_physical_deadline)'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job

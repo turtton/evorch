@@ -8,6 +8,8 @@ pub fn run(
     args: args::Args,
     mask: Arc<EntryMask>,
     inherited: HandoffEntry,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    deadline: core_instance::handoff::boot::PhysicalAdoptDeadline,
 ) -> Result<(), BootstrapError> {
     let config_dir = args
         .config_dir
@@ -24,7 +26,11 @@ pub fn run(
         .ok_or("cannot resolve ownership state directory")?
         .join("evorch");
     let project_root = std::env::current_dir()?;
+    #[cfg(target_os = "linux")]
     let (mut boot, proof) = PlannedBoot::adopt_default_entry(identity, inherited)?;
+    // The deadline armed right after inspection, before this configuration I/O.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (mut boot, proof) = PlannedBoot::adopt_default_entry_armed(identity, inherited, deadline)?;
     // Physical adoption must precede opening the guard image too: never
     // reuse a descriptor still owned by the handoff evidence.
     if sandbox::owned::bind_installed("core").is_err() {

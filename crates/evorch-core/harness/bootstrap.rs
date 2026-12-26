@@ -1,18 +1,21 @@
-//! Opt-in process fixture. Fault injection is not part of product argv.
-#[cfg(target_os = "linux")]
+//! Opt-in process fixture. Fault injection is not part of product argv. On aarch64-darwin only
+//! the physical-deadline scenario runs (ADR 0054 step 5).
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() {
     linux::run().unwrap();
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod linux {
+    #[cfg(target_os = "linux")]
+    use core_instance::handoff::boot::BootFailure;
     use core_instance::{
         ConfigIdentity, Instance, LaunchGuard,
         handoff::{
             BlockedShutdownSignals, HandoffRecord,
-            boot::{BootDeadline, BootFailure},
+            boot::BootDeadline,
             entry::{BootMode, EntryOptions},
             receipt::RestartBootReceipt,
         },
@@ -37,6 +40,11 @@ mod linux {
             assert_ne!(std::io::stdin().lock().read_line(&mut line).unwrap(), 0);
         }
     }
+    // On darwin both entry modes end the process (the exec, or the physical deadline).
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "aarch64"),
+        allow(unreachable_code, unused_variables)
+    )]
     pub fn run() -> Result<(), BootstrapError> {
         let signals = BlockedShutdownSignals::at_entry()?;
         let entry = EntryOptions::parse(std::env::args_os().skip(1))?;
@@ -54,7 +62,7 @@ mod linux {
         let automatic = scenario == "measure";
         match entry.mode {
             BootMode::Cold => {
-                let build = core_instance::handoff::running_elf_identity()?;
+                let build = core_instance::running_build_identity()?;
                 let launch = LaunchGuard::acquire(&config)?;
                 let instance = Instance::acquire(&launch, &parent)?;
                 drop(launch);
@@ -134,6 +142,7 @@ mod linux {
                     boot_deadline: BootDeadline::start()?,
                 };
                 // No live writer or child processes remain.
+                #[cfg(target_os = "linux")]
                 unsafe {
                     instance.exec_handoff(
                         &signals,
@@ -142,10 +151,66 @@ mod linux {
                         record,
                     )?;
                 }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let prepared = instance.prepare_exec_handoff(
+                        &signals,
+                        &std::env::current_exe()?,
+                        &entry.args,
+                        record,
+                    )?;
+                    // SAFETY: the process has no other thread doing work and no live writer.
+                    unsafe { prepared.raw_exec()? };
+                }
             }
             BootMode::PlannedHandoff(handoff) => {
                 // Single-threaded process entry, before opening any other FD.
                 let inherited = unsafe { handoff.inspect()? };
+                // The product order (ADR 0054 step 5): the ticket's physical deadline armed right
+                // after inspection, before the image is hashed, and the same guard carried into
+                // physical Adopt, where the hook stands for a slow first image read.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    if scenario != "physical_deadline" {
+                        return Err("only the physical-deadline scenario runs on darwin".into());
+                    }
+                    let deadline = inherited.record().boot_deadline;
+                    let armed =
+                        core_instance::handoff::boot::PhysicalAdoptDeadline::start(deadline)?;
+                    let marker = options.config_dir.join("physical-dropped");
+                    struct DropMarker(PathBuf);
+                    impl Drop for DropMarker {
+                        fn drop(&mut self) {
+                            std::fs::write(&self.0, "dropped").unwrap();
+                        }
+                    }
+                    let _ = PlannedBoot::adopt_entry_armed_with_physical_hook(
+                        config,
+                        &parent,
+                        inherited,
+                        armed,
+                        |timer| {
+                            let _never_drop = DropMarker(marker);
+                            say(serde_json::json!({
+                                "status":"physical_blocked",
+                                "threads":core_instance::platform::darwin::process::thread_count()?,
+                                "restarting_ns":deadline.restarting_ns(),
+                                "deadline_ns":deadline.deadline_ns(),
+                            }));
+                            wait(false);
+                            timer.advance_clock_for_test(deadline.deadline_ns() - 1)?;
+                            say(serde_json::json!({"status":"before_deadline"}));
+                            wait(false);
+                            timer.advance_clock_for_test(deadline.deadline_ns())?;
+                            // Only the kernel timer's async-signal-safe _exit can finish this.
+                            loop {
+                                wait(false);
+                            }
+                        },
+                    )?;
+                    unreachable!("physical Adopt must not return");
+                }
+                #[cfg(target_os = "linux")]
                 if scenario == "physical_deadline" {
                     let deadline = inherited.record().boot_deadline;
                     let marker = options.config_dir.join("physical-dropped");
@@ -183,17 +248,19 @@ mod linux {
                     )?;
                     unreachable!("physical Adopt must not return");
                 }
-                let (mut boot, proof) = PlannedBoot::adopt_entry(config, &parent, inherited)?;
-                let inbox = signals.inbox()?;
-                say(serde_json::json!({"status":"physical", "pid":std::process::id()}));
-                wait(automatic);
-                if scenario == "ack_unknown" {
-                    boot.fail(BootFailure::AdoptAckUnknown, None);
-                }
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()?;
-                rt.block_on(async move {
+                #[cfg(target_os = "linux")]
+                {
+                    let (mut boot, proof) = PlannedBoot::adopt_entry(config, &parent, inherited)?;
+                    let inbox = signals.inbox()?;
+                    say(serde_json::json!({"status":"physical", "pid":std::process::id()}));
+                    wait(automatic);
+                    if scenario == "ack_unknown" {
+                        boot.fail(BootFailure::AdoptAckUnknown, None);
+                    }
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async move {
                     let stage = boot.open_storage(options, &inbox).await;
                     let writer = stage.writer();
                     if matches!(scenario.as_str(), "adopt_ack" | "adopt_retry") {
@@ -245,6 +312,7 @@ mod linux {
                     drop(instance);
                     Ok::<_, BootstrapError>(())
                 })?;
+                }
             }
         }
         Ok(())

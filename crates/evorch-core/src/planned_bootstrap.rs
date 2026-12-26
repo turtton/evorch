@@ -65,7 +65,7 @@ impl PlannedBoot {
         parent: &Path,
         entry: HandoffEntry,
     ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
-        Self::adopt_entry_inner(config, parent, entry, |config, parent, entry, _| {
+        Self::adopt_entry_inner(config, parent, entry, None, |config, parent, entry, _| {
             Instance::adopt_handoff(config, parent, entry)
         })
     }
@@ -74,14 +74,17 @@ impl PlannedBoot {
         config: ConfigIdentity,
         entry: HandoffEntry,
     ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
-        Self::adopt_entry_inner(config, Path::new("/tmp"), entry, |config, _, entry, _| {
-            let socket = config.default_socket()?;
-            let parent = socket
-                .parent()
-                .and_then(Path::parent)
-                .ok_or_else(|| std::io::Error::other("invalid default IPC parent"))?;
-            Instance::adopt_handoff(config, parent, entry)
-        })
+        Self::adopt_entry_inner(config, Path::new("/tmp"), entry, None, default_adopt)
+    }
+    /// [`Self::adopt_default_entry`] under the deadline the entry armed right after inspection
+    /// (aarch64-darwin, where the image is hashed at entry). It must be the ticket's own.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn adopt_default_entry_armed(
+        config: ConfigIdentity,
+        entry: HandoffEntry,
+        armed: PhysicalAdoptDeadline,
+    ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
+        Self::adopt_entry_inner(config, Path::new("/tmp"), entry, Some(armed), default_adopt)
     }
     /// Feature-gated fixture seam inside the physical check, not product argv.
     #[cfg(feature = "bootstrap-test-support")]
@@ -91,14 +94,47 @@ impl PlannedBoot {
         entry: HandoffEntry,
         before_elf: impl FnOnce(&PhysicalAdoptDeadline) -> std::io::Result<()>,
     ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
-        Self::adopt_entry_inner(config, parent, entry, |config, parent, entry, timer| {
-            Instance::adopt_handoff_with_physical_hook(config, parent, entry, || before_elf(timer))
-        })
+        Self::adopt_entry_inner(
+            config,
+            parent,
+            entry,
+            None,
+            |config, parent, entry, timer| {
+                Instance::adopt_handoff_with_physical_hook(config, parent, entry, || {
+                    before_elf(timer)
+                })
+            },
+        )
+    }
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "bootstrap-test-support"
+    ))]
+    pub fn adopt_entry_armed_with_physical_hook(
+        config: ConfigIdentity,
+        parent: &Path,
+        entry: HandoffEntry,
+        armed: PhysicalAdoptDeadline,
+        before_elf: impl FnOnce(&PhysicalAdoptDeadline) -> std::io::Result<()>,
+    ) -> Result<(Self, InheritedHandoffProof), BootstrapError> {
+        Self::adopt_entry_inner(
+            config,
+            parent,
+            entry,
+            Some(armed),
+            |config, parent, entry, timer| {
+                Instance::adopt_handoff_with_physical_hook(config, parent, entry, || {
+                    before_elf(timer)
+                })
+            },
+        )
     }
     fn adopt_entry_inner(
         config: ConfigIdentity,
         parent: &Path,
         entry: HandoffEntry,
+        armed: Option<PhysicalAdoptDeadline>,
         physical_adopt: impl FnOnce(
             &ConfigIdentity,
             &Path,
@@ -113,7 +149,11 @@ impl PlannedBoot {
             record.predecessor_epoch,
             record.successor_epoch,
         );
-        let physical_deadline = PhysicalAdoptDeadline::start(deadline)?;
+        let physical_deadline = match armed {
+            Some(armed) if armed.deadline() == deadline => armed,
+            Some(_) => return Err("the armed physical deadline is not the ticket's".into()),
+            None => PhysicalAdoptDeadline::start(deadline)?,
+        };
         let (instance, proof) = physical_adopt(&config, parent, entry, &physical_deadline)?;
         let instance = Arc::new(instance);
         let entry_elapsed = deadline.elapsed()?;
@@ -460,4 +500,18 @@ fn watch_shutdown(guard: &mut BootWatchdog, inbox: &ShutdownInbox) -> std::io::R
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn watch_shutdown(guard: &mut BootWatchdog, inbox: &ShutdownInbox) -> std::io::Result<()> {
     guard.watch_observer(inbox.take_boot_observer()?)
+}
+
+fn default_adopt(
+    config: &ConfigIdentity,
+    _: &Path,
+    entry: HandoffEntry,
+    _: &PhysicalAdoptDeadline,
+) -> std::io::Result<(Instance, InheritedHandoffProof)> {
+    let socket = config.default_socket()?;
+    let parent = socket
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::other("invalid default IPC parent"))?;
+    Instance::adopt_handoff(config, parent, entry)
 }

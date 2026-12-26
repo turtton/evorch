@@ -26,6 +26,11 @@ impl PhysicalAdoptDeadline {
         })
     }
 
+    /// The sealed deadline this timer enforces.
+    pub fn deadline(&self) -> BootDeadline {
+        self.deadline
+    }
+
     /// The watchdog's monitor starts first, with `SIGALRM` blocked, so the sealed deadline is
     /// enforced without a gap and the alarm stays on this thread; only then is the timer
     /// disarmed, and the sealed deadline is checked once more, since a late alarm of the
