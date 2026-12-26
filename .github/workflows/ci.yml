@@ -2007,9 +2007,15 @@ jobs:
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
           CARGO_TARGET_DIR: target/windows-noproc
+        # Not process-guard: clippy also lints its build script, which starts rustc on the
+        # build host, and its library is empty on Windows.
         run: |
           read -ra crates <<<"$WINDOWS_CRATES"
-          cargo clippy --locked --keep-going --lib "${crates[@]/#/--package=}" -- -D warnings
+          packages=()
+          for crate in "${crates[@]}"; do
+            [[ $crate == process-guard ]] || packages+=("--package=$crate")
+          done
+          cargo clippy --locked --keep-going --lib "${packages[@]}" -- -D warnings
       - name: Both cross-process launch cases are present
         if: ${{ !cancelled() }}
         run: |
