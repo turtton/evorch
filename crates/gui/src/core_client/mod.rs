@@ -2364,6 +2364,7 @@ impl CoreClientScreen {
                     continue_outcomes: &s.continue_outcomes,
                     syncing: syncing_now,
                     sync_shown,
+                    frame_at: sync_now,
                 },
                 selection: &selection,
                 effects: &mut effects,
@@ -2600,6 +2601,10 @@ impl CoreClientScreen {
                 )
             });
         for effect in effects {
+            if waits_for_shown_pass(&effect) && ui.ctx().will_discard() {
+                // The next pass judges it again.
+                continue;
+            }
             if matches!(effect, shell::Effect::ThemeSettings) {
                 self.theme.open = true;
             }
@@ -2913,6 +2918,16 @@ fn web_message(
     }
 }
 
+/// Whether `effect` says something was drawn, which holds only for a pass that is shown. What
+/// the person pressed, and the removal of a withdrawn message (which the core has settled), are
+/// applied whatever becomes of the pass.
+fn waits_for_shown_pass(effect: &shell::Effect) -> bool {
+    matches!(
+        effect,
+        shell::Effect::Outbox(web_shell::outbox::Intent::Shown(_))
+    )
+}
+
 /// What the person pressed on the bubble of a message.
 fn apply_outbox(
     actions: &tokio::sync::mpsc::Sender<Action>,
@@ -2933,7 +2948,7 @@ fn apply_outbox(
             shared.web_outbox.resending(&request, true, None);
             enqueue(actions, shared, Action::Web(WebAction::Resend(request)));
         }
-        Intent::Dismiss(id) => {
+        Intent::Dismiss(id) | Intent::Shown(id) => {
             if let Some(entry) = shared.web_outbox.remove(id) {
                 web_shell::outbox::forget(&entry);
             }

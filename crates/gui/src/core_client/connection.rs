@@ -1689,7 +1689,8 @@ async fn reconcile_uncertain(
                     CommandReceiptState::Applied { reply } => {
                         update(shared, ctx, |s| {
                             s.outcome_unknown.remove(request.as_str());
-                            s.web_outbox.settled_request(&request);
+                            s.web_outbox
+                                .accepted_request(&request, web_time::Instant::now());
                         });
                         match pending {
                             Pending::Feature { feature, tag } => held.push(HeldReply {
@@ -2024,7 +2025,7 @@ async fn accepted(
                     s.settle_continue(&thread, issued, None);
                 }
                 if let Some(submission) = submission {
-                    s.web_outbox.desktop_settled(&submission);
+                    s.web_outbox.accepted(&submission, web_time::Instant::now());
                 }
                 (draft, takes_files, elsewhere)
             }
@@ -2086,7 +2087,6 @@ async fn accepted(
         };
         if let Some((thread, _)) = &draft {
             s.sending.remove(thread);
-            s.web_outbox.settled(thread);
             // The thread exists in the core now: its screen is the thread's own from here,
             // wherever the person is. A refusal never gets here, so its draft stays a new one.
             // A command that created another thread leaves this one as it was.

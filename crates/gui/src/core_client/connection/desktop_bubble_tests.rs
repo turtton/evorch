@@ -189,9 +189,9 @@ async fn a_refused_message_is_not_sent_with_the_cores_reason_and_new_typing_is_k
 
 // Given: a message with a ready file
 // When: the core accepts it, or says it already applied it
-// Then: its bubble ends, its file is taken and that upload alone is discarded
+// Then: its bubble waits for its row, its file is taken and that upload alone is discarded
 #[tokio::test]
-async fn an_accepted_message_ends_its_bubble_and_takes_its_files() {
+async fn an_accepted_message_waits_for_its_row_and_takes_its_files() {
     for disposition in [
         CommandDisposition::Accepted,
         CommandDisposition::AlreadyApplied,
@@ -211,7 +211,7 @@ async fn an_accepted_message_ends_its_bubble_and_takes_its_files() {
             workbench_protocol::envelope::ReplyPayload::Command(reply),
         );
         answer_with(&shared, &ctx, command, pending, answer, &[upload()]).await;
-        assert!(bubbles(&shared, "t").is_empty());
+        assert_eq!(only_state(&shared, "t"), State::Accepted);
         assert!(!sending(&shared, "t"));
         assert!(!shared.lock().unwrap().attachment_drafts.contains_key("t"));
         assert_eq!(draft(&shared, "t"), "next");
@@ -231,7 +231,7 @@ async fn a_lost_reply_stays_unconfirmed_until_its_receipt_and_nothing_is_resent(
         reconcile_with(&shared, &ctx, &mut uncertain, states, &[]).await;
         match receipt {
             CommandReceiptState::Applied { .. } => {
-                assert!(bubbles(&shared, "t").is_empty());
+                assert_eq!(only_state(&shared, "t"), State::Accepted);
                 assert!(!sending(&shared, "t"));
             }
             CommandReceiptState::Rejected { .. } => {
@@ -261,9 +261,35 @@ async fn a_receipt_applied_takes_the_files_and_discards_only_their_uploads() {
     let request = lose_with(&shared, &ctx, &mut uncertain, command, pending).await;
     let states = vec![(request, applied())];
     reconcile_with(&shared, &ctx, &mut uncertain, states, &[upload()]).await;
-    assert!(bubbles(&shared, "t").is_empty());
+    assert_eq!(only_state(&shared, "t"), State::Accepted);
     assert!(!sending(&shared, "t"));
     assert!(!shared.lock().unwrap().attachment_drafts.contains_key("t"));
+}
+
+// Given: a message whose answer was lost, and a newer one still being sent
+// When: the receipt of the first says it was applied
+// Then: the first alone is accepted
+#[tokio::test]
+async fn an_applied_receipt_accepts_its_own_message_alone() {
+    let (shared, ctx) = window();
+    let (command, pending) = send(&shared, "t", "first");
+    let mut uncertain = Vec::new();
+    let request = lose_with(&shared, &ctx, &mut uncertain, command, pending).await;
+    shared.lock().unwrap().web_outbox.begin_desktop(
+        ThreadId::new("t").unwrap(),
+        "second".into(),
+        "newer".into(),
+        Reattach::default(),
+    );
+    let states = vec![(request, applied())];
+    reconcile_with(&shared, &ctx, &mut uncertain, states, &[]).await;
+    assert_eq!(
+        bubbles(&shared, "t"),
+        [
+            ("first".to_owned(), State::Accepted),
+            ("second".to_owned(), State::Sending)
+        ]
+    );
 }
 
 // Given: a queued message that the install of a new cut refuses
@@ -330,7 +356,7 @@ async fn the_first_message_of_a_new_conversation_settles_by_answer_or_receipt() 
         Command::Conversation(ConversationCommand::CreateExecution(_))
     ));
     answer_with(&shared, &ctx, command, pending, accepts(), &[]).await;
-    assert!(bubbles(&shared, "n").is_empty() && !is_new(&shared));
+    assert!(only_state(&shared, "n") == State::Accepted && !is_new(&shared));
 
     let (shared, ctx) = window();
     let (command, pending) = send(&shared, "n", "first");
@@ -385,7 +411,7 @@ async fn the_first_message_of_a_new_conversation_settles_by_answer_or_receipt() 
         reconcile_with(&shared, &ctx, &mut uncertain, states, &[]).await;
         match receipt {
             CommandReceiptState::Applied { .. } => {
-                assert!(bubbles(&shared, "n").is_empty() && !is_new(&shared));
+                assert!(only_state(&shared, "n") == State::Accepted && !is_new(&shared));
             }
             CommandReceiptState::Rejected { .. } => {
                 assert!(not_sent_with(&only_state(&shared, "n"), "late no") && is_new(&shared));

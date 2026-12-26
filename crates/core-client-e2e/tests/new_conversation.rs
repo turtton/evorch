@@ -397,8 +397,9 @@ impl Desktop {
             .count()
     }
 
-    /// Sends `text` and follows it to its row: one bubble in the frame of the key press, none
-    /// once the core accepted it, and one committed row in the end.
+    /// Sends `text` and follows it to its row: one bubble in the frame of the key press, which
+    /// stays until the row the core committed for this submission is drawn, and one committed row
+    /// in the end.
     async fn send_and_follow(&mut self, text: &str) {
         self.harness.get_by_label("Message").focus();
         self.harness.run_steps(2);
@@ -442,7 +443,7 @@ impl Desktop {
         })
         .await;
         self.harness.step();
-        assert_eq!(self.bubbles_with(text), 0, "once the core accepted it");
+        assert_eq!(self.bubbles_with(text), 0, "once its own row was drawn");
 
         self.until(|d| d.user_rows_with(&thread, text) > 0).await;
         self.flush().await;
