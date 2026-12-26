@@ -675,7 +675,8 @@ sccache_action=.github/actions/sccache/action.yml
 sccache_script=scripts/sccache-ci.sh
 # The steps that may set the compiler wrapper: "<job>|<step name>". A later
 # purpose adds its build steps here.
-sccache_wrapper_steps='product-artifact|Build and seal the product artifact
+sccache_wrapper_steps='macos-core-product|Seal the darwin product
+product-artifact|Build and seal the product artifact
 release-expiry|Build the release expiry test binaries and check their cells (no product needed)
 tests|Prepare real caller SIGKILL matrix dependencies
 tests|Build and list the runtime test inventory'
@@ -893,8 +894,8 @@ check_sccache_workflow() { # <ci.yml>
     bad=1
   fi
   # Only the intended jobs mention sccache at all (the other jobs and groups stay as they were).
-  if [[ "$(grep -lE 'actions/sccache|scripts/sccache-(ci|generations)\.sh|SCCACHE_|RUSTC_WRAPPER' "$dir"/* | sed 's|.*/||' | sort | tr '\n' ' ')" != 'product-artifact release-expiry sccache-prune tests ' ]]; then
-    echo "sccache appears in jobs other than product-artifact, release-expiry, sccache-prune and tests" >&2
+  if [[ "$(grep -lE 'actions/sccache|scripts/sccache-(ci|generations)\.sh|SCCACHE_|RUSTC_WRAPPER' "$dir"/* | sed 's|.*/||' | sort | tr '\n' ' ')" != 'macos-core-product product-artifact release-expiry sccache-prune tests ' ]]; then
+    echo "sccache appears in jobs other than macos-core-product, product-artifact, release-expiry, sccache-prune and tests" >&2
     bad=1
   fi
   if grep -q 'sccache' .github/workflows/core-gui-visual.yml; then
@@ -913,9 +914,13 @@ check_sccache_workflow() { # <ci.yml>
     "matrix.group == 'runtime'" "always() && matrix.group == 'runtime'" "$push_first && matrix.group == 'runtime' && matrix.shard == 1" \
     'scripts/wait-product-artifact.sh' 'name: Remaining tests' 'name: test-inventory-${{ matrix.group }}' || bad=1
   check_sccache_tests "$dir/tests" || bad=1
+  # The darwin product: the core build only (the CLI and the test binaries do not use sccache),
+  # saved after the product's tests.
+  check_sccache_writer "$dir/macos-core-product" darwin-release 'name: Seal the darwin product' 'scripts/product-artifact.sh build' 2 - 'always()' "$push_first" \
+    'name: Build the evorch CLI' 'name: Cold cache scenarios on macOS' || bad=1
   # The one cache save of each writer; nothing else saves a cache.
-  if [[ "$(grep -c 'actions/cache/save@' "$ci")" != 3 ]]; then
-    echo "the cache saves of the workflow are the three sccache saves of product-artifact, release-expiry and the tests job" >&2
+  if [[ "$(grep -c 'actions/cache/save@' "$ci")" != 4 ]]; then
+    echo "the cache saves of the workflow are the four sccache saves of product-artifact, release-expiry, the tests job and macos-core-product" >&2
     bad=1
   fi
   # The debug CEF helper and renderer never see the wrapper or the server settings.
@@ -939,7 +944,7 @@ check_sccache_workflow() { # <ci.yml>
   if grep -q 'pull_request_target' "$ci"; then echo "the workflow must not run on pull_request_target" >&2; bad=1; fi
   [[ "$(grep -E '^    if:' "$f")" == "    if: \${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}" ]] \
     || { echo "sccache-prune must run exactly for a main push that was not cancelled" >&2; bad=1; }
-  [[ "$(job_needs "$f")" == 'product-artifact release-expiry tests ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact, release-expiry, tests)" >&2; bad=1; }
+  [[ "$(job_needs "$f")" == 'macos-core-product product-artifact release-expiry tests ' ]] || { echo "sccache-prune must need the writer jobs (macos-core-product, product-artifact, release-expiry, tests)" >&2; bad=1; }
   if grep -E '^    needs:' "$dir/ci" | grep -q 'sccache-prune'; then echo "the ci gate must not need sccache-prune" >&2; bad=1; fi
   [[ "$(grep -c '^      - ' "$f")" == 2 ]] || { echo "sccache-prune must be a checkout and the prune step only" >&2; bad=1; }
   if grep -qE '^ *ref:' "$f"; then echo "sccache-prune must check out the main commit it runs for, not another ref" >&2; bad=1; fi
@@ -1361,9 +1366,11 @@ mutate_job ci-sx-purpose.yml release-expiry 's/purpose: expiry/purpose: product-
 rejects "expiry: the purpose of the other writer" check_sccache_workflow "$work/ci-sx-purpose.yml"
 mutate_job ci-sx-env.yml release-expiry 's|run: scripts/sccache-ci.sh finish expiry|run: scripts/sccache-ci.sh finish expiry \&\& echo X=1 >> "$GITHUB_ENV"|' "$ci"
 rejects "expiry: one more GITHUB_ENV write" check_sccache_workflow "$work/ci-sx-env.yml"
-mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, tests]/' "$ci"
+mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [macos-core-product, product-artifact, tests]/' "$ci"
 rejects "a retirement job that does not follow release-expiry" check_sccache_workflow "$work/ci-sx-prune-needs.yml"
-mutate_job ci-sx-prune-tests.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, release-expiry]/' "$ci"
+mutate_job ci-sd-prune-needs.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [product-artifact, release-expiry, tests]/' "$ci"
+rejects "a retirement job that does not follow macos-core-product" check_sccache_workflow "$work/ci-sd-prune-needs.yml"
+mutate_job ci-sx-prune-tests.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [macos-core-product, product-artifact, release-expiry]/' "$ci"
 rejects "a retirement job that does not follow the tests job (the runtime-debug writer)" check_sccache_workflow "$work/ci-sx-prune-tests.yml"
 
 
@@ -1458,7 +1465,7 @@ mutate sc-action-path.yml 's|^        path: \${{ steps.plan.outputs.dir }}$|    
 rejects "a restore path that differs from the plan" check_sccache_action "$work/sc-action-path.yml" "$sccache_script"
 mutate sc-script-version.sh 's/^version=0.18.0$/version=0.19.0/' "$sccache_script"
 rejects "an sccache version other than the pinned one" check_sccache_action "$sccache_action" "$work/sc-script-version.sh"
-mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release expiry runtime-debug)$/installed_purposes=(product-release expiry runtime-debug nix-check)/' scripts/sccache-generations.sh
+mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release expiry runtime-debug darwin-release)$/installed_purposes=(product-release expiry runtime-debug darwin-release nix-check)/' scripts/sccache-generations.sh
 rejects "a retirement that knows a purpose CI does not use" check_sccache_purposes "$ci" "$sccache_script" "$work/sc-gen-purposes.sh"
 
 
