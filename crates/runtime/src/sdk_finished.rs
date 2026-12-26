@@ -301,6 +301,10 @@ pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK ba
 /// record: only the user's Continue on the root goes on.
 pub(crate) const STAGED_REFUSED: &str = "this run's continuation was started, but its new Claude Agent SDK session never took the run over; this request was not accepted and nothing was sent. Press Continue with an empty composer on the root: it redoes the continuation once from the host's own record, after confirming that the old processes are gone (its input is marked as a possible duplicate)";
 
+/// The same, for a run with no adopted answer to its first SDK request whose started
+/// continuation the host committed: the first-request gate refuses it, so no Continue redoes it.
+pub(crate) const UNANSWERED_NOT_REDONE: &str = "this run's continuation was started, but its new Claude Agent SDK session never took the run over, and it cannot be redone: no answer to the run's first SDK request is in its history and the host already committed the continuation's checkpoint. Nothing was done now: no session or summary was started, nothing was sent to the model and no tool was run again. Start a new run or thread (its history stays readable)";
+
 /// The redo of a started continuation was refused. Only a refusal for an unconfirmed stop is
 /// known to have left the record as it was.
 #[must_use]

@@ -341,3 +341,107 @@ async fn a_changed_hidden_input_under_a_committed_checkpoint_is_refused() {
 
     committed.assert_redo_refused_by_the_proof().await;
 }
+
+fn assert_says_it_cannot_be_redone(reason: &str) {
+    assert!(reason.contains("cannot be redone"), "{reason}");
+    assert!(!reason.contains("Press Continue"), "{reason}");
+    assert!(!reason.contains("once more"), "{reason}");
+}
+
+// Given: a root with no adopted answer to its first SDK request, whose continuation committed
+//        its checkpoint and was interrupted before its new session took the run over (record
+//        "Checkpoint")
+// When: after a core restart its user sends a message, presses Continue, sends another message
+//       and presses Continue again
+// Then: none of them promises a redo: the message and the first Continue say it cannot be
+//       redone, the last is refused by the first-request gate, and nothing is started, sent or
+//       changed
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_continuation_of_an_unanswered_first_request_says_it_cannot_be_redone() {
+    use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    // The first answer is discarded before it joins the history: its usage ends the budget.
+    let run = rig
+        .runtime
+        .delegate_chat(
+            "sdk-unanswered-commit",
+            Role::Worker,
+            "first question".to_owned(),
+            RunConfig {
+                budget: BudgetSettings {
+                    max_tokens: ResourceLimit::Bounded(1),
+                    ..Default::default()
+                },
+                ..run_config()
+            },
+        )
+        .expect("the chat starts");
+    let reason = error_reason(&mut events, run).await;
+    assert!(reason.contains("max_tokens"), "{reason}");
+    rig.settle().await;
+    sdk::wait_retired().await;
+    let history = stored_messages(&rig, run);
+    assert!(
+        history.iter().all(|message| message["role"] != "assistant"),
+        "no answer was adopted: {history:?}"
+    );
+
+    sql(
+        &rig,
+        "CREATE TRIGGER reject_terminal BEFORE UPDATE ON run_contexts \
+         WHEN OLD.terminal_phase = 'Checkpoint' AND NEW.terminal_phase = 'Error' \
+         BEGIN SELECT RAISE(ABORT, 'terminal save rejected'); END;",
+    );
+    rig.runtime
+        .arm_save_fault_after_checkpoint_commit_for_tests(run, 1);
+    rig.runtime
+        .continue_goal(run, "carry on".into(), run_config())
+        .unwrap();
+    let reason = error_reason(&mut events, run).await;
+    assert!(reason.contains("injected"), "the save failed: {reason}");
+    rig.settle().await;
+    sql(&rig, "DROP TRIGGER reject_terminal;");
+    let record = stored(&rig, run);
+    assert_eq!(record.terminal_phase, "Checkpoint");
+    assert!(
+        !record.messages_json.contains("\"assistant\""),
+        "{}",
+        record.messages_json
+    );
+    let mark: Value = serde_json::from_slice(&intent_json(&rig)).unwrap();
+    assert_eq!(mark["finished"]["stage"], "staged");
+    let untouched = || {
+        (
+            intent_json(&rig),
+            rig.mock.requests().len(),
+            rig.ledger.child_stats().registered,
+            stored_checkpoint_list(&rig, run),
+        )
+    };
+    let before = untouched();
+    assert_eq!(before.3.len(), 1, "the checkpoint was committed");
+
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    let send = |text: &str| {
+        process
+            .runtime
+            .continue_goal(run, text.into(), run_config())
+    };
+    assert_says_it_cannot_be_redone(&refused(send("again")));
+    press(&process, run).expect("the record is not finished: the Continue is taken");
+    assert_says_it_cannot_be_redone(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    assert!(rig.copy_of(run).is_none(), "no session was started");
+    assert_eq!(untouched(), before);
+
+    assert_says_it_cannot_be_redone(&refused(send("once again")));
+    let reason = refused(press(&process, run));
+    assert!(
+        reason.contains("finished before its first SDK request was answered"),
+        "{reason}"
+    );
+    assert_eq!(untouched(), before);
+}

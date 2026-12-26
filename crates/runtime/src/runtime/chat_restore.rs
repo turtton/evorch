@@ -544,6 +544,11 @@ impl AgentRuntime {
                     providers::provider::claude_agent_sdk::staged_of(&run_id.to_string()),
                     Ok(Some(staged)) if !staged.redone
                 )
+                && Self::never_redone_sdk_continuation(
+                    &record,
+                    &crate::compaction::sdk_stopped::record(&record.run_id),
+                )
+                .is_none()
             {
                 // A message is not accepted over a started continuation of a finished run;
                 // what is left to the user is its redo.
