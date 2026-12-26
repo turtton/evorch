@@ -41,6 +41,7 @@ fn half_done() -> PlanSummary {
             },
         },
         updated_at_unix_ms: Some(1),
+        lane_leaves: 0,
     }
 }
 

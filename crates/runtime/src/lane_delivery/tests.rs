@@ -573,6 +573,67 @@ impl Fixture {
             )
             .unwrap();
     }
+    /// One `ask_user` call of `count` questions by the lane, addressed to its lead; returns
+    /// the group ID.
+    fn ask_group(&self, lane: &crate::lanes::LaneOpened, n: u32, count: u32) -> String {
+        let nonce = Self::question_nonce(lane, n);
+        let run = lane.root_run_id.to_string();
+        let group = event_bus::UserQuestion::new_group(
+            &nonce,
+            &run,
+            &run,
+            "lane",
+            "scope",
+            0,
+            (0..count)
+                .map(|i| event_bus::QuestionPrompt {
+                    heading: format!("scope {i}"),
+                    body: "scope?".into(),
+                    options: vec![],
+                    blocking: true,
+                })
+                .collect(),
+        );
+        self.storage
+            .handle()
+            .create_lane_questions(
+                lane.lane_id.clone(),
+                group,
+                event_bus::lane::QuestionRequester {
+                    run_id: run.clone(),
+                    root_run_id: run,
+                    thread_id: lane.thread_id.clone(),
+                },
+                LaneDeliveryBinding::Bound,
+                100,
+            )
+            .unwrap();
+        event_bus::UserQuestion::group_id_for(&nonce)
+    }
+    fn waiting(&self, lane: &crate::lanes::LaneOpened, question_refs: Vec<String>) {
+        let report = self
+            .storage
+            .handle()
+            .append_lane_report_with_delivery(
+                lane.lane_id.clone(),
+                1,
+                event_bus::LaneReportInput {
+                    status: LaneStatus::Waiting,
+                    summary: "waiting for answers".into(),
+                    artifact_refs: vec![],
+                    artifact_revision: None,
+                    failure_episode: None,
+                    needs_human: true,
+                    question_refs,
+                    reason_code: None,
+                    producer: event_bus::LaneReportProducer::LaneAgent,
+                },
+                100,
+            )
+            .unwrap()
+            .report;
+        self.runtime.record_lane_report_progress(&report).unwrap()
+    }
     fn sql(&self, sql: &str) {
         rusqlite::Connection::open(&self.config.db_path)
             .unwrap()

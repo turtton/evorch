@@ -1405,12 +1405,15 @@ fn entry_rows(connection: &Connection) -> Vec<EntryRow> {
 /// Runs the offline conversion on `path`, which holds a version 41 database whose
 /// provenance maps are still a column.
 fn convert_to_current(path: &Path) {
-    let lock = path.with_extension("db.maintenance-lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true);
+    // Windows leaves the lease to the conversion: a file made here would not be private.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    drop(options.open(&lock).unwrap());
+    {
+        let lock = path.with_extension("db.maintenance-lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        drop(options.open(&lock).unwrap());
+    }
     storage::maintenance::convert_bodies(
         path,
         &storage::maintenance::ConvertBodiesOptions {

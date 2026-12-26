@@ -148,8 +148,11 @@ outline cannot name, such as a canvas; refs stay the default.
   its process group is confirmed reaped. They can accumulate in long-lived
   browser sessions, and remain on disk if reap cannot be confirmed or core is
   forcibly terminated.
-- **`yolo` skips the URL and upload reviews, not the technical checks.** The
-  proxy and NetworkGuard still permit loopback and RFC1918 addresses: review
+- **`yolo` skips the URL and upload reviews, not the browser's technical checks.** The
+  browser proxy and CDP Fetch checks stay as they are (unlike `web_fetch` and
+  `web_search`, which skip NetworkGuard's HTTPS and address checks in `yolo`,
+  [ADR 0055](adr/0055-yolo-without-sandbox-and-destination-checks.md)). The
+  proxy and NetworkGuard permit loopback and RFC1918 addresses: review
   no longer stops inappropriate requests to these addresses, sensitive data in
   otherwise valid URLs, or unrequested uploads. WebResearcher has no shell, so
   this opens unreviewed sending paths it did not have before. A role restriction, disabled Web tools,

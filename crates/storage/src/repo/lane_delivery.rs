@@ -9,6 +9,7 @@ mod delivery;
 mod guards;
 mod recovery;
 mod user_answers;
+mod waiting;
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
 pub(crate) use recovery::*;
@@ -851,7 +852,15 @@ pub(crate) fn append_report_in_transaction(
                     .ok_or_else(|| conflict("missing_failure_episode"))?,
                 revision: input.artifact_revision.clone(),
             }),
-            _ if current.policy == event_bus::LanePolicy::Attached => {
+            // A waiting report that only points at questions the lead already has a
+            // notice for queues none; the report itself is stored and listed.
+            _ if current.policy == event_bus::LanePolicy::Attached
+                && !(input.status == event_bus::LaneStatus::Waiting
+                    && !input.question_refs.is_empty()
+                    && input.artifact_refs.is_empty()
+                    && input.artifact_revision.is_none()
+                    && waiting::question_refs_notified(tx, current, &input.question_refs)?) =>
+            {
                 Some(LaneNotificationKind::Milestone)
             }
             _ => None,

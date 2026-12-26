@@ -3,6 +3,7 @@
 use crate::support;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agents::Role;
@@ -21,13 +22,18 @@ const SECRET: &str = "outside-secret-token";
 /// How a refused tool call begins in its ToolResult.
 const REFUSED: &str = "ツールの実行が拒否されました";
 
-/// Exports the mounted scratch as `TMPDIR`, as the bwrap sandbox does. The kernel-level
-/// confinement of the shell is checked with real bwrap in the sandbox crate's tests.
-struct ScratchSandbox(Option<PathBuf>);
+/// Exports the mounted scratch as `TMPDIR`, as the bwrap sandbox does, counts its commands and
+/// marks their environment. The kernel-level confinement of the shell is checked with real
+/// bwrap in the sandbox crate's tests.
+struct ScratchSandbox(Option<PathBuf>, Arc<AtomicUsize>);
 
 impl Sandbox for ScratchSandbox {
     fn wrap(&self, spec: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         let mut wrapped = DirectSandbox::new_unchecked().wrap(spec)?;
+        wrapped
+            .env
+            .push(("EVORCH_TEST_WRAP".into(), "factory".into()));
         if let Some(dir) = &self.0 {
             wrapped
                 .env
@@ -38,7 +44,7 @@ impl Sandbox for ScratchSandbox {
 }
 
 #[derive(Default)]
-struct RecordingFactory(Mutex<Vec<WorkspaceMounts>>);
+struct RecordingFactory(Mutex<Vec<WorkspaceMounts>>, Arc<AtomicUsize>);
 
 impl SandboxFactory for RecordingFactory {
     fn build(
@@ -47,7 +53,10 @@ impl SandboxFactory for RecordingFactory {
         mounts: &WorkspaceMounts,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
         self.0.lock().unwrap().push(mounts.clone());
-        Ok(Arc::new(ScratchSandbox(mounts.scratch.clone())))
+        Ok(Arc::new(ScratchSandbox(
+            mounts.scratch.clone(),
+            self.1.clone(),
+        )))
     }
 }
 
@@ -506,6 +515,64 @@ async fn a_delegated_planner_prototypes_in_its_scratch_and_cannot_leave_the_sand
         own.display()
     )));
     assert!(!notes[0].contains("every run in this thread shares it"));
+}
+
+// Given: a global yolo, which runs shell commands on the host
+// When: a delegated Planner runs a command, then asks to leave its sandbox
+// Then: the command ran in the sandbox built for it, and the request is refused unreviewed
+#[tokio::test]
+async fn a_delegated_planner_stays_in_its_sandbox_in_yolo() {
+    let world = World::new();
+    let factory = Arc::new(RecordingFactory::default());
+    let model = Arc::new(ScriptedModel::new([
+        Ok(tool_response(
+            "plan",
+            "delegate",
+            delegate("planner", "PLAN-A"),
+        )),
+        Ok(text_response("parent done", FinishReason::Stop)),
+    ]));
+    model
+        .add_keyed(
+            "PLAN-A",
+            [
+                Ok(tool_response(
+                    "where",
+                    "shell",
+                    json!({"command": "printf '%s' \"$EVORCH_TEST_WRAP\""}),
+                )),
+                Ok(tool_response(
+                    "leave",
+                    "shell",
+                    with_escalation(json!({"command": "true"})),
+                )),
+                Ok(text_response("the plan", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    let runtime = world.runtime(model.clone(), factory.clone(), true);
+    runtime.set_sandbox_escalation(EscalationApproval::Yolo, false);
+
+    let parent = runtime
+        .delegate_chat(
+            "thread-a",
+            Role::Orchestrator,
+            "PARENT".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(runtime.wait(parent).await, Ok(AgentRunPhase::Done));
+
+    let observed = model.observed().await;
+    assert_eq!(tool_output(&observed, "where"), "exit_code: 0\nfactory");
+    assert_eq!(factory.1.load(Ordering::SeqCst), 1);
+    assert!(tool_output(&observed, "leave").contains("confined to its own scratch"));
+    assert!(
+        observed.iter().all(|messages| ["PARENT", "PLAN-A"]
+            .iter()
+            .any(|expected| first_user_text(messages).starts_with(expected))),
+        "a review request was made"
+    );
 }
 
 // Given: a runtime without a sandbox root

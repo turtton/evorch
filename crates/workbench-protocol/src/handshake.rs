@@ -169,7 +169,10 @@ impl ProtocolVersion {
     /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
     /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
     /// fields).
-    pub const CURRENT: Self = Self(70);
+    /// Version 71 adds `PlanNodeView::link` (`PlanNodeLink`) and `PlanSummary::lane_leaves` to the
+    /// conversation plan views and raises the bound of a conversation plan tree page to 48 KiB,
+    /// which an earlier peer refuses (its bound is 16 KiB).
+    pub const CURRENT: Self = Self(71);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

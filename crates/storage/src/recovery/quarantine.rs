@@ -161,7 +161,7 @@ impl Database {
 }
 fn read_only(config: &crate::StorageConfig) -> Result<Connection, StorageError> {
     let conn = Connection::open_with_flags(
-        &config.db_path,
+        crate::db::checked_db_path(&config.db_path)?,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;

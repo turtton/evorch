@@ -6771,6 +6771,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows-security",
  "zstd",
 ]
 

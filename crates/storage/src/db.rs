@@ -30,7 +30,7 @@ pub struct Database {
 impl Database {
     /// ファイル上のデータベースを開き、接続設定と移行を適用します。
     pub fn open(config: &StorageConfig) -> Result<Self, StorageError> {
-        let conn = Connection::open(&config.db_path)?;
+        let conn = Connection::open(checked_db_path(&config.db_path)?)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // Before any pragma that writes: an old-format database is refused untouched.
         require_current_format(&conn)?;
@@ -45,7 +45,7 @@ impl Database {
     #[cfg(any(test, feature = "unchecked-open"))]
     #[doc(hidden)]
     pub fn open_unchecked(config: &StorageConfig) -> Result<Self, StorageError> {
-        let conn = Connection::open(&config.db_path)?;
+        let conn = Connection::open(checked_db_path(&config.db_path)?)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         pragma_init(&conn)?;
         crate::migrations::apply_migrations_unchecked(&conn)?;
@@ -56,7 +56,7 @@ impl Database {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn migrate_fixture_to(config: &StorageConfig, version: u32) -> Result<(), StorageError> {
-        let conn = Connection::open(&config.db_path)?;
+        let conn = Connection::open(checked_db_path(&config.db_path)?)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         pragma_init(&conn)?;
         crate::migrations::apply_up_to(&conn, version)
@@ -143,6 +143,68 @@ fn init_auto_vacuum_with(conn: &Connection, warned: &AtomicBool) -> Result<(), S
                  stop all evorch processes and run `evorch maintenance vacuum --apply` once (add --db <path> for a non-default database)"
             );
         }
+    }
+    Ok(())
+}
+
+/// The name under which SQLite may open the database at `path`.
+///
+/// Unix returns `path` as it is. Windows accepts only a name which [`checked_db`] accepts.
+pub(crate) fn checked_db_path(path: &Path) -> Result<PathBuf, StorageError> {
+    #[cfg(windows)]
+    checked_db(path)?;
+    Ok(path.to_path_buf())
+}
+
+/// Windows: SQLite builds the `-wal` and `-shm` names from the text it is given, and follows a
+/// reparse point there, so every name given to it must be the one canonical spelling of a file
+/// with a single link, with nothing but ordinary files beside it. Returns what the database
+/// is, or `None` when it does not exist yet. Nothing is created or written.
+#[cfg(windows)]
+pub(crate) fn checked_db(
+    path: &Path,
+) -> Result<Option<windows_security::ObjectInfo>, StorageError> {
+    let info = windows_security::exact_path(path).map_err(crate::maintenance::writer_leases::io)?;
+    if let Some(info) = info {
+        require_single_file(path, info)?;
+    }
+    check_sidecars(path)?;
+    Ok(info)
+}
+
+/// Windows: the files SQLite may open beside `db` are absent or ordinary single-link files.
+/// Unix has no such check.
+pub(crate) fn check_sidecars(db: &Path) -> Result<(), StorageError> {
+    #[cfg(windows)]
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = suffixed_path(db, suffix);
+        match windows_security::open_object(&side) {
+            Ok((_, info)) => require_single_file(&side, info)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(StorageError::Io(format!(
+                    "cannot check {}: {error}",
+                    side.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = db;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn require_single_file(
+    path: &Path,
+    info: windows_security::ObjectInfo,
+) -> Result<(), StorageError> {
+    if info.directory || info.links != 1 {
+        return Err(StorageError::Io(format!(
+            "{} must be a regular file with one link (hard links: {})",
+            path.display(),
+            info.links
+        )));
     }
     Ok(())
 }
@@ -276,8 +338,8 @@ mod tests {
 
     #[test]
     fn system_time_before_epoch_is_rejected() {
-        // Given: epoch より一ナノ秒前の時刻
-        let time = UNIX_EPOCH - Duration::from_nanos(1);
+        // Given: epoch より 100 ナノ秒（Windows の SystemTime の最小単位）前の時刻
+        let time = UNIX_EPOCH - Duration::from_nanos(100);
 
         // When: ナノ秒整数へ変換する
         let error = system_time_to_ns(time).expect_err("pre-epoch time must fail");

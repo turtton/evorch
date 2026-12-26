@@ -1264,3 +1264,63 @@ async fn a_finished_child_continued_by_an_answer_is_followed_again_without_a_new
     gate.notify_one();
     w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
 }
+
+#[tokio::test]
+async fn a_delegated_leaf_reads_back_its_run_while_it_runs_and_after_it_completes() {
+    use storage::conversation_plan::{CurrentPlanLink, PlanNodeLinkRead};
+    let mut w = World::new();
+    let gate = w.gate("CHILD-READ").await;
+    let leaf = World::task_id(1);
+    w.script(
+        "ROOT",
+        vec![
+            plan_add(
+                "p1",
+                0,
+                json!([{"op":"add","client_ref":"m","title":"mine"}]),
+            ),
+            delegate(
+                "d1",
+                "CHILD-READ work",
+                json!({"background":true,"plan_task_id":leaf}),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    w.script("CHILD-READ", vec![text_response("fin", FinishReason::Stop)])
+        .await;
+    let root = w.start_root();
+    w.runtime.wait(root).await.unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+    let followed = vec![PlanNodeLinkRead {
+        task_id: leaf.clone(),
+        link: CurrentPlanLink::Delegate {
+            run_id: RunId::new(2).to_string(),
+        },
+    }];
+    let links = |w: &World| {
+        w.runtime
+            .conversation_plan_tree_with_links(THREAD, None, None)
+            .unwrap()
+            .links
+    };
+    let running = links(&w);
+    assert_eq!((running.value, running.skipped), (followed.clone(), 0));
+    gate.notify_one();
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+    // Completed is a state the leaf holds, not an end of the link: only the end of the run's
+    // tracking releases it.
+    let completed = links(&w);
+    assert_eq!((completed.value, completed.skipped), (followed, 0));
+    // The model's add, the in-progress state and the completed state; the pending bind of
+    // the existing leaf changed no revision.
+    assert_eq!(
+        w.runtime
+            .conversation_plan_history(THREAD, None, None)
+            .unwrap()
+            .entries
+            .len(),
+        3
+    );
+}

@@ -1012,7 +1012,7 @@ async fn b3_plaintext_secret_rejection_preserves_prior_snapshot_and_allows_safe_
     let original = state.context.clone();
     let mut events = state.shared.bus.subscribe();
     assert_eq!(
-        state.save_checkpoint().unwrap(),
+        state.save_checkpoint(&mut None).unwrap(),
         crate::checkpoint::SnapshotReference::none(
             crate::checkpoint::SnapshotNoneReason::WriteFailed
         )
@@ -1050,7 +1050,7 @@ async fn b3_plaintext_secret_rejection_preserves_prior_snapshot_and_allows_safe_
         }],
     });
     assert_eq!(
-        state.save_checkpoint().unwrap(),
+        state.save_checkpoint(&mut None).unwrap(),
         crate::checkpoint::SnapshotReference::none(
             crate::checkpoint::SnapshotNoneReason::WriteFailed
         )

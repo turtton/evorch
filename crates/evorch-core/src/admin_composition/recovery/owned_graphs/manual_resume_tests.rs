@@ -163,6 +163,44 @@ async fn a_prepared_graph_is_resumed_once_with_its_audit_completed() {
     );
     assert_eq!(claim(&config), RecoveryClaimState::Prepared);
 
+    // A request naming no stored graph is refused before any write. Its observation ticket is
+    // read back, so the graphs listing stays available and the graph can be reserved again.
+    let effect = GraphEffectKey {
+        operation_id: "op-missing".into(),
+        attempt_nonce: "missing".into(),
+    };
+    let reservation = boot
+        .runtime
+        .reserve_manual_activation(
+            &graph.manifest,
+            effect.clone(),
+            view.binding.expected_control_revision.get(),
+        )
+        .unwrap();
+    let missing = boot
+        .recovery_diagnostics
+        .as_ref()
+        .unwrap()
+        .recovery_admin()
+        .resume(RecoveryResumeRequest {
+            manifest_id: "missing-manifest".into(),
+            binding: view.binding.clone(),
+            effect,
+            reservation,
+        })
+        .unwrap()
+        .await;
+    assert_eq!(missing, Err(RecoveryAdminError::Unavailable));
+    let reply = undisposed(&mut conn, "r-after-missing").await;
+    assert!(
+        matches!(
+            owned_graphs_reply(&reply),
+            OwnedGraphsReply::Undisposed(UndisposedGraphs { references, .. }) if references.len() == 1
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(claim(&config), RecoveryClaimState::Prepared);
+
     // The operator's confirmed Resume activates the graph and completes its audit.
     let mut binding = view.binding.clone();
     binding.graph.operation_id = id("op-resume");

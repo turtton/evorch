@@ -13,11 +13,13 @@ use async_trait::async_trait;
 use event_bus::{Event, EventBus, EventKind, EventReceiver, ToolEvent};
 use serde_json::{Value, json};
 use tools::{
-    ContentOrigin, DnsResolver, NetworkGuard, NetworkGuardError, Permissions, Tool, ToolError,
-    ToolExecutionContext, ToolExecutor, ToolResult, WebFetch,
+    ContentOrigin, DestinationChecks, DnsResolver, NetworkGuard, NetworkGuardError, Permissions,
+    Tool, ToolError, ToolExecutionContext, ToolExecutor, ToolResult, WebFetch,
 };
 
 use common::{FixtureServer, TestResult};
+
+use crate::plain_http::PlainHttpServer;
 
 fn identity_response(body: &[u8]) -> Vec<u8> {
     common::response_with_status("200 OK", &[format!("Content-Length: {}", body.len())], body)
@@ -213,4 +215,42 @@ async fn executor_emits_started_and_completed_with_metadata_detail() -> TestResu
     ));
     assert_eq!(Some(detail), result.detail.as_ref());
     Ok(())
+}
+
+#[tokio::test]
+async fn web_fetch_follows_the_calls_destination_checks() {
+    let server = PlainHttpServer::start().await.expect("server");
+    let guard = Arc::new(NetworkGuard::new().expect("guard"));
+    let executor = Arc::new(setup_executor(Arc::new(WebFetch::with_guard(guard))).0);
+    let ctx = ToolExecutionContext {
+        run_id: "run".into(),
+        web_destination_checks: DestinationChecks::LimitsOnly,
+        ..Default::default()
+    };
+    let args = json!({ "url": server.url("/page") });
+    let prepared = |checks| {
+        executor
+            .validate_call(ctx.clone(), "web_fetch".into(), "call".into(), args.clone())
+            .expect("validate")
+            .scope_approved()
+            .with_web_destination_checks(checks)
+    };
+
+    prepared(DestinationChecks::LimitsOnly)
+        .execute()
+        .await
+        .expect("fetched");
+    assert_eq!(server.take(), ["GET /page HTTP/1.1"]);
+
+    let refused = prepared(DestinationChecks::Enforced)
+        .execute()
+        .await
+        .expect("a refused fetch is a tool result");
+    assert!(refused.is_error);
+    let direct = executor
+        .execute(&ctx, "web_fetch", "direct", args.clone())
+        .await
+        .expect("a refused fetch is a tool result");
+    assert!(direct.is_error);
+    assert!(server.take().is_empty());
 }

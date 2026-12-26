@@ -3376,12 +3376,14 @@ async fn a_saved_run_whose_sdk_record_cannot_be_looked_for_is_refused_not_compac
     };
     assert_eq!(run_id, saved.run.to_string());
     saved.assert_nothing_changed(&mut events);
+    // Subscribed before the resume: a `Waiting` published before the subscription would never
+    // reach this receiver, and the wait below would hang.
+    let mut live = saved.process.bus.subscribe();
     saved
         .process
         .runtime
         .resume_chat(saved.run, run_config())
         .unwrap();
-    let mut live = saved.process.bus.subscribe();
     until_phase(&mut live, saved.run, AgentRunPhase::Waiting).await;
     saved
         .process

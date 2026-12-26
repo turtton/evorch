@@ -18,7 +18,7 @@ use event_bus::{
 };
 
 /// A lane is visible while its thread is not tombstoned.
-const LIVE: &str = "thread_id NOT IN (SELECT thread_id FROM thread_tombstones)";
+pub(crate) const LIVE: &str = "thread_id NOT IN (SELECT thread_id FROM thread_tombstones)";
 
 /// The default listing leaves out a lane whose close currently stands; `include_closed`
 /// (bound as `?4` in both first-page statements) lists every managed lane. It is part of
@@ -530,17 +530,35 @@ pub(crate) fn report_at(
         .optional()?)
 }
 
+/// Counts the relation receipts of a lane and, apart, those it cannot classify.
+pub(crate) const RELATION_EPOCH_SQL: &str = "SELECT \
+     COUNT(*) FILTER (WHERE kind IN ('detach', 'reattach', 'move')), \
+     COUNT(*) FILTER (WHERE kind IS NULL \
+                        OR kind NOT IN ('detach', 'reattach', 'move', 'set_policy')) \
+     FROM (SELECT CASE WHEN json_valid(request_json) THEN \
+             CASE WHEN json_type(request_json, '$.action.type') = 'text' \
+                  THEN json_extract(request_json, '$.action.type') END END AS kind \
+           FROM lane_management_receipts WHERE lane_id = ?1)";
+
 /// Which management relation the lane is in: 1 from its creation, and one more for every
 /// detach, reattach and move it went through (each is recorded with its own receipt, in the
 /// transaction that changed the lane).
+///
+/// A receipt that cannot be classified (its JSON is invalid, or its `action.type` is not one
+/// of the four management actions) makes the epoch unknowable: it is a decode error, never an
+/// under-count that would let an older relation's link look current. Adding a
+/// `LaneManagementAction` variant means adding its discriminator here.
 pub(crate) fn relation_epoch(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
-    let ended: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM lane_management_receipts WHERE lane_id = ?1 \
-         AND json_extract(request_json, '$.action.type') IN ('detach', 'reattach', 'move')",
-        [lane_id],
-        |row| row.get(0),
-    )?;
-    Ok(u64::try_from(ended).unwrap_or(0) + 1)
+    let (relations, unreadable): (i64, i64) =
+        conn.query_row(RELATION_EPOCH_SQL, [lane_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if unreadable > 0 {
+        return Err(StorageError::Serialization(
+            "unreadable lane management receipt".into(),
+        ));
+    }
+    Ok(u64::try_from(relations).unwrap_or(0) + 1)
 }
 
 /// Whether the lane's thread holds a durable Stop for the lane's current root and generation,

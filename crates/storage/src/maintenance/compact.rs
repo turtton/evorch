@@ -1,7 +1,6 @@
 //! Explicit, restartable offline compaction. Never migrate the source implicitly.
 
 use std::{
-    fs::{File, OpenOptions},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -99,7 +98,10 @@ pub fn backfill_events(
         return Err(invalid("database does not exist"));
     }
     let _lease = offline::writer_lease(path)?;
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = Connection::open_with_flags(
+        crate::db::checked_db_path(path)?,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
     conn.busy_timeout(Duration::from_secs(5))?;
     check_schema(&conn, 30)?;
     check_current_format(&conn)?;
@@ -155,6 +157,12 @@ pub fn compact_events(
     if !path.is_file() {
         return Err(invalid("database does not exist"));
     }
+    crate::db::checked_db_path(path)?;
+    if options.apply
+        && let Some(backup) = &options.backup
+    {
+        offline::check_new_backup(path, backup)?;
+    }
     let _lease = if options.apply {
         let lease = offline::lease_file(path)?;
         lease.try_lock().map_err(|error| {
@@ -167,7 +175,10 @@ pub fn compact_events(
         offline::preview_lease(path)?
     };
     let (conn, files) = if options.apply {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let conn = Connection::open_with_flags(
+            crate::db::checked_db_path(path)?,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
         conn.busy_timeout(Duration::ZERO)?;
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
@@ -366,37 +377,18 @@ pub(super) fn create_backup(
         name.into()
     });
     offline::require_space(parent(&backup), basis.saturating_mul(4))?;
-    backup_database(conn, &backup)?;
+    backup_database(conn, path, &backup)?;
     // Emit the path before the first source mutation, including interrupted runs.
     eprintln!("Verified maintenance backup: {}", backup.display());
     Ok(backup)
 }
 
-fn backup_database(conn: &Connection, path: &Path) -> Result<(), StorageError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(
-        options
-            .open(path)
-            .map_err(|error| StorageError::Io(error.to_string()))?,
-    );
-    conn.execute(
-        "VACUUM INTO ?1",
-        [path
-            .to_str()
-            .ok_or_else(|| invalid("backup path must be UTF-8"))?],
-    )?;
-    let backup = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+fn backup_database(conn: &Connection, db: &Path, path: &Path) -> Result<(), StorageError> {
+    let reserved = offline::reserve_backup(db, path)?;
+    reserved.vacuum_from(conn)?;
+    let backup = reserved.open_read_only()?;
     integrity_check(&backup)?;
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    Ok(())
+    reserved.sync()
 }
 
 pub(super) fn integrity_check(conn: &Connection) -> Result<(), StorageError> {

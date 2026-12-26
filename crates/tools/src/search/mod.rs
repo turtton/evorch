@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderValue};
 
-use crate::network_guard::NetworkGuard;
+use crate::network_guard::{DestinationChecks, NetworkGuard};
 
 pub use error::SearchError;
 pub use mcp::{McpToolSuccess, McpTransport, NetworkGuardMcpTransport};
@@ -27,6 +27,8 @@ pub use responses::{
 pub struct SearchOptions {
     /// 取得する最大 result 数（None は provider 既定）。
     pub max_results: Option<u32>,
+    /// Which destinations a guarded transport refuses for this search.
+    pub destination_checks: DestinationChecks,
 }
 
 /// provider が組み立てた検索結果。
@@ -111,7 +113,10 @@ impl KeylessMcpSearch {
         if let Some(max_results) = options.max_results {
             arguments[self.max_results_key] = serde_json::json!(max_results);
         }
-        let success = self.transport.call_tool(self.tool_name, arguments).await?;
+        let success = self
+            .transport
+            .call_tool_with(self.tool_name, arguments, options.destination_checks)
+            .await?;
         Ok(SearchResults {
             result_count: count_search_results(&success.text),
             content: success.text,
