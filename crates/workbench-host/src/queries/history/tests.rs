@@ -608,3 +608,516 @@ fn per_run_fold_matches_legacy_global_fold_under_monotonic_clocks() {
     }
     assert!(merged > 0 && deferred_inputs > 0 && trailing > 0);
 }
+
+// Display order around running tool calls (#2089). Every clock is explicit: each step of a
+// script is ten nanoseconds after the one before.
+#[derive(Clone, Copy)]
+enum Op {
+    Start(&'static str),
+    Done(&'static str),
+    /// Accepted between the rows around it, already delivered.
+    Input(&'static str),
+    /// Accepted at the clock of the next row.
+    InputAtNext(&'static str),
+    Reminder(&'static str),
+    Say(&'static str),
+    Reason(&'static str),
+    Compacted,
+    /// A request failure and a change to a phase that is not terminal.
+    Interruption,
+}
+
+struct Transcript {
+    dir: tempfile::TempDir,
+    store: storage::Storage,
+    db: storage::Database,
+}
+
+impl Transcript {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let store = storage::Storage::open(config.clone()).unwrap();
+        let db = storage::Database::open(&config).unwrap();
+        Self { dir, store, db }
+    }
+    fn play(&self, run: &str, at: i64, op: Op) {
+        use event_bus::{AgentRunPhase, CompactionEvent, ProviderEvent, ToolEvent};
+        let input = |id: &str, at| {
+            let prompt = format!("{run}-{id}");
+            let status = storage::HostInputStatus::Delivered;
+            receipt(&self.store, run, &prompt, id, at, status);
+        };
+        match op {
+            Op::Start(call) => append(
+                &self.store,
+                at,
+                ToolEvent::ToolStarted {
+                    tool_name: "shell".into(),
+                    call_id: call.into(),
+                    input: None,
+                    run_id: Some(run.into()),
+                    parent_call_id: None,
+                },
+            ),
+            Op::Done(call) => append(
+                &self.store,
+                at,
+                ToolEvent::ToolCompleted {
+                    tool_name: "shell".into(),
+                    call_id: call.into(),
+                    is_error: false,
+                    output: Some("out".into()),
+                    detail: None,
+                    run_id: Some(run.into()),
+                    parent_call_id: None,
+                },
+            ),
+            Op::Input(id) => input(id, at),
+            Op::InputAtNext(id) => input(id, at + 10),
+            Op::Reminder(id) => self.remind(run, id, at),
+            Op::Say(text) => append(
+                &self.store,
+                at,
+                MessageEvent::MessageCompleted {
+                    run_id: run.into(),
+                    text: text.into(),
+                },
+            ),
+            Op::Reason(text) => append(
+                &self.store,
+                at,
+                MessageEvent::ReasoningCompleted {
+                    run_id: run.into(),
+                    text: text.into(),
+                },
+            ),
+            Op::Compacted => append(
+                &self.store,
+                at,
+                CompactionEvent::Compacted {
+                    operation_id: "operation".into(),
+                    run_id: run.into(),
+                    reason: event_bus::CompactionReason::Agent,
+                    threshold: 0.4,
+                    context_window_tokens: 200_000,
+                    window_source: Default::default(),
+                    estimated_tokens_before: 100,
+                    estimated_tokens_after: 10,
+                    compacted_range_start: 1,
+                    compacted_range_end: 4,
+                    checkpoint_id: "checkpoint".into(),
+                    summary: "summary".into(),
+                },
+            ),
+            Op::Interruption => {
+                append(
+                    &self.store,
+                    at,
+                    ProviderEvent::RequestFailed {
+                        cursor_transport: None,
+                        request_id: "request".into(),
+                        provider: "anthropic".into(),
+                        profile: None,
+                        protocol: "p".into(),
+                        model: "m".into(),
+                        streaming: true,
+                        duration_ms: 1,
+                        failure: event_bus::ProviderFailureKind::Timeout,
+                        run_id: Some(run.into()),
+                        purpose: None,
+                        detail: None,
+                    },
+                );
+                append(
+                    &self.store,
+                    at,
+                    LifecycleEvent::AgentRunStateChanged {
+                        run_id: run.into(),
+                        from: AgentRunPhase::Running,
+                        to: AgentRunPhase::Waiting,
+                        reason: None,
+                        waiting: None,
+                    },
+                );
+            }
+        }
+    }
+    fn remind(&self, run: &str, id: &str, at: i64) {
+        let sql = rusqlite::Connection::open(self.dir.path().join("host.db")).unwrap();
+        let id = format!("{run}-{id}");
+        sql.execute(
+            "INSERT INTO reminders (id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creation_key,time_spec,state,delivered_at_ns,receiver_run_id,wake_kind)
+             VALUES (?1,'project','thread',0,0,'reminder','human',?1,'test','delivered',?2,?3,'running')",
+            rusqlite::params![id, at, run],
+        )
+        .unwrap();
+        let provenance = serde_json::json!({"kind":"reminder",
+            "notification_id":format!("reminder:{id}"),"destination_thread_id":"thread"});
+        sql.execute(
+            "INSERT INTO host_input_receipts (prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,provenance_json)
+             VALUES (?1,?2,?2,'','delivered',?3,?3,?4)",
+            rusqlite::params![
+                format!("harness-notice:reminder:{id}"),
+                run,
+                at,
+                provenance.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    fn script(&self, run: &str, ops: &[Op]) {
+        for (at, op) in (10..).step_by(10).zip(ops) {
+            self.play(run, at, *op);
+        }
+    }
+    fn committed(&self, run: &str, through: i64) -> Vec<RawMessage> {
+        committed_messages(&self.db, &[run.to_owned()], through).unwrap()
+    }
+}
+
+/// Rows by what they are, after checking that they are numbered in order.
+fn shown(rows: &[RawMessage]) -> Vec<String> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            assert_eq!(row.index, index as u64);
+            match row.role {
+                MessageRole::Tool => row.tool.as_ref().unwrap().call_id.clone(),
+                MessageRole::Compaction => "compacted".into(),
+                MessageRole::Error => "error".into(),
+                MessageRole::Reminder => "reminder".into(),
+                _ => row.parts[0].0.clone(),
+            }
+        })
+        .collect()
+}
+
+// T1 to T5, the final order of T6 and T7, and P1-unit: what a scanner publishes is what
+// a read of the same rows folds.
+#[test]
+fn inputs_follow_the_calls_running_when_they_were_accepted() {
+    use Op::*;
+    let cases: &[(&str, &[Op], &[&str])] = &[
+        (
+            "single",
+            &[Start("A"), Input("in"), Done("A")],
+            &["A", "in"],
+        ),
+        (
+            "successive",
+            &[
+                Start("A"),
+                Input("one"),
+                Done("A"),
+                Input("two"),
+                Say("answer"),
+                Start("B"),
+                Done("B"),
+            ],
+            &["A", "one", "two", "answer", "B"],
+        ),
+        (
+            "parallel",
+            &[Start("A"), Start("C"), Input("in"), Done("A"), Done("C")],
+            &["A", "C", "in"],
+        ),
+        (
+            "later-sibling",
+            &[Start("A"), Input("in"), Start("C"), Done("A"), Done("C")],
+            &["A", "in", "C"],
+        ),
+        (
+            "later-unfinished",
+            &[Start("A"), Input("in"), Start("B"), Done("A")],
+            &["A", "in"],
+        ),
+        (
+            "later-finished",
+            &[Start("A"), Input("in"), Start("B"), Done("A"), Done("B")],
+            &["A", "in", "B"],
+        ),
+        (
+            "waiting-behind",
+            &[
+                Start("A"),
+                Input("one"),
+                Start("B"),
+                Input("two"),
+                Done("A"),
+            ],
+            &["A", "one", "two"],
+        ),
+        (
+            "waiting-behind-finished",
+            &[
+                Start("A"),
+                Input("one"),
+                Start("B"),
+                Input("two"),
+                Done("A"),
+                Done("B"),
+            ],
+            &["A", "one", "B", "two"],
+        ),
+        (
+            "between",
+            &[Start("A"), Done("A"), Input("in"), Start("B"), Done("B")],
+            &["A", "in", "B"],
+        ),
+        (
+            "compact",
+            &[Start("compact"), Input("in"), Compacted, Done("compact")],
+            &["compacted", "compact", "in"],
+        ),
+        ("missing-start", &[Input("in"), Done("A")], &["in", "A"]),
+        (
+            "same-clock",
+            &[Start("A"), InputAtNext("in"), Done("A")],
+            &["A", "in"],
+        ),
+        (
+            "compact-interrupted",
+            &[
+                Start("compact"),
+                Input("in"),
+                Interruption,
+                Compacted,
+                Done("compact"),
+            ],
+            &["error", "compacted", "compact", "in"],
+        ),
+        // The response ends the call that never completed; `B` still holds the input.
+        (
+            "orphan-then-call",
+            &[
+                Start("orphan"),
+                Say("tools"),
+                Start("orphan-again"),
+                Start("B"),
+                Input("in"),
+                Done("B"),
+                Reason("thought"),
+            ],
+            &["tools", "B", "in", "thought"],
+        ),
+        (
+            "orphan-same-response",
+            &[
+                Start("orphan"),
+                Start("B"),
+                Input("in"),
+                Done("B"),
+                Reason("thought"),
+            ],
+            &["B", "in", "thought"],
+        ),
+        (
+            "orphan-only",
+            &[Say("a"), Start("X"), Input("in")],
+            &["a", "in"],
+        ),
+        (
+            "reminder",
+            &[
+                Start("A"),
+                Reminder("due"),
+                Input("in"),
+                Done("A"),
+                Say("x"),
+            ],
+            &["A", "reminder", "in", "x"],
+        ),
+    ];
+    let t = Transcript::new();
+    for (run, ops, _) in cases {
+        t.script(run, ops);
+    }
+    let through = t.db.last_event_id().unwrap();
+    let runs: Vec<String> = cases.iter().map(|(run, ..)| (*run).to_owned()).collect();
+    for (run, _, expected) in cases {
+        assert_eq!(shown(&t.committed(run, through)), *expected, "{run}");
+    }
+    let mut scanner = CommitScanner {
+        cut: Some(0),
+        ..Default::default()
+    };
+    let step = scanner.advance(&t.db, &runs).unwrap();
+    assert!(!step.rewritten && step.invalidated.is_empty());
+    let published: Vec<_> = step.fresh.iter().map(|(_, m)| m.clone()).collect();
+    scanner.commit(step);
+    let committed = committed_messages(&t.db, &runs, through).unwrap();
+    assert_eq!(per_run(&published), per_run(&committed));
+}
+
+/// What a client of one run's scanner shows.
+struct Client {
+    scanner: CommitScanner,
+    rows: Vec<String>,
+}
+
+/// What a pass told the client.
+#[derive(Debug, PartialEq)]
+struct Pass {
+    fresh: Vec<String>,
+    invalidated: usize,
+    rewritten: bool,
+}
+
+fn quiet_pass(fresh: &[&str]) -> Pass {
+    Pass {
+        fresh: fresh.iter().map(|s| (*s).to_owned()).collect(),
+        invalidated: 0,
+        rewritten: false,
+    }
+}
+
+impl Client {
+    fn new() -> Self {
+        Self {
+            scanner: CommitScanner {
+                cut: Some(0),
+                ..Default::default()
+            },
+            rows: Vec::new(),
+        }
+    }
+    /// One committed pass through `through`. After it the client shows what a read of
+    /// those rows returns, having read again if it was told to.
+    fn pass_through(&mut self, t: &Transcript, through: i64) -> Pass {
+        let runs = ["run".to_owned()];
+        let step = self.scanner.advance_through(&t.db, &runs, through).unwrap();
+        let pass = Pass {
+            fresh: step
+                .fresh
+                .iter()
+                .map(|(_, m)| match &m.tool {
+                    Some(tool) => tool.call_id.clone(),
+                    None => m.parts[0].0.clone(),
+                })
+                .collect(),
+            invalidated: step.invalidated.len(),
+            rewritten: step.rewritten,
+        };
+        self.scanner.commit(step);
+        let committed = shown(&t.committed("run", through));
+        if pass.invalidated > 0 || pass.rewritten {
+            self.rows = committed.clone();
+        } else {
+            self.rows.extend(pass.fresh.iter().cloned());
+        }
+        assert_eq!(self.rows, committed);
+        let Slot::Hot { published, .. } = &self.scanner.slots["run"] else {
+            panic!("a folded run is hot")
+        };
+        assert_eq!(published.0, self.rows.len() as u64);
+        pass
+    }
+    fn pass(&mut self, t: &Transcript) -> Pass {
+        self.pass_through(t, t.db.last_event_id().unwrap())
+    }
+    fn provisional(&self) -> bool {
+        matches!(&self.scanner.slots["run"], Slot::Hot { fold, .. } if fold.provisional)
+    }
+}
+
+// T6
+#[test]
+fn a_call_started_after_the_input_does_not_hold_it() {
+    use Op::*;
+    let t = Transcript::new();
+    let mut client = Client::new();
+    for (at, op) in [(10, Start("A")), (15, Input("in")), (16, Start("B"))] {
+        t.play("run", at, op);
+    }
+    assert_eq!(client.pass(&t), quiet_pass(&["in"]));
+    assert!(client.provisional());
+    t.play("run", 20, Done("A"));
+    let moved = client.pass(&t);
+    assert_eq!((moved.invalidated, moved.rewritten), (1, false));
+    assert_eq!(client.rows, ["A", "in"]);
+    assert_eq!(client.pass(&t), quiet_pass(&[]));
+    t.play("run", 25, Done("B"));
+    assert_eq!(client.pass(&t), quiet_pass(&["B"]));
+    assert_eq!(client.rows, ["A", "in", "B"]);
+    // All the rows at once give the same order.
+    let mut late = Client::new();
+    assert_eq!(late.pass(&t), quiet_pass(&["A", "in", "B"]));
+}
+
+// T7
+#[test]
+fn a_waiting_input_stays_behind_the_one_before_it() {
+    use Op::*;
+    let t = Transcript::new();
+    let mut client = Client::new();
+    for (at, op) in [
+        (10, Start("A")),
+        (15, Input("one")),
+        (16, Start("B")),
+        (17, Input("two")),
+        (20, Done("A")),
+    ] {
+        t.play("run", at, op);
+    }
+    assert_eq!(client.pass(&t), quiet_pass(&["A", "one", "two"]));
+    assert!(client.provisional());
+    t.play("run", 25, Done("B"));
+    let moved = client.pass(&t);
+    assert_eq!((moved.invalidated, moved.rewritten), (1, false));
+    assert_eq!(client.rows, ["A", "one", "B", "two"]);
+    assert_eq!(client.pass(&t), quiet_pass(&[]));
+}
+
+// R1: rows saved between the high water of a pass and its read of the receipts.
+#[test]
+fn rows_missed_by_a_pass_that_saw_their_delivery_resync_once() {
+    use Op::*;
+    let t = Transcript::new();
+    let mut client = Client::new();
+    t.play("run", 5, Say("answer"));
+    assert_eq!(client.pass(&t), quiet_pass(&["answer"]));
+    let through = t.db.last_event_id().unwrap();
+    t.play("run", 10, Start("A"));
+    t.play("run", 20, Done("A"));
+    t.play("run", 15, Input("in"));
+    assert_eq!(client.pass_through(&t, through), quiet_pass(&["in"]));
+    assert_eq!(client.rows, ["answer", "in"]);
+    let pass = client.pass(&t);
+    assert!(pass.rewritten);
+    assert_eq!(client.rows, ["answer", "A", "in"]);
+    assert_eq!(client.pass(&t), quiet_pass(&[]));
+}
+
+// H1: the spans of waiting inputs are built from the log once, however many wait.
+#[test]
+fn placing_waiting_inputs_at_a_response_reads_the_log_once() {
+    for inputs in [1_usize, 20] {
+        let t = Transcript::new();
+        let calls: Vec<String> = (0..20).map(|i| format!("call-{i}")).collect();
+        let mut at = 10;
+        let mut step = |op| {
+            t.play("run", at, op);
+            at += 10;
+        };
+        let leak = |s: &str| -> &'static str { s.to_owned().leak() };
+        step(Op::Start("orphan"));
+        for (i, call) in calls.iter().enumerate() {
+            step(Op::Start(leak(call)));
+            if i < inputs {
+                step(Op::Input(leak(call)));
+            }
+            step(Op::Done(leak(call)));
+        }
+        step(Op::Say("answer"));
+        let delivered = t.db.delivered_host_input_history("run").unwrap();
+        assert_eq!(delivered.len(), inputs);
+        let through = t.db.last_event_id().unwrap();
+        let (fold, rest) = fold_run(&t.db, "run", through, delivered, |_, _, _| {}).unwrap();
+        assert!(rest.is_empty() && !fold.provisional);
+        assert_eq!(fold.span_steps, 1 + 2 * calls.len() as u64);
+    }
+}

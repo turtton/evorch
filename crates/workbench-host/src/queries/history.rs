@@ -680,6 +680,7 @@ type Digest = [u8; 32];
 struct Order(i64, bool, i64, String);
 
 use storage::history::rows::wall_clock_ns;
+use storage::history::spans;
 
 fn extend(chain: &Digest, raw: &RawMessage) -> Digest {
     use sha2::{Digest as _, Sha256};
@@ -709,7 +710,54 @@ struct RunFold {
     /// Tool calls started and not yet completed, with the id of the event that started them;
     /// the input is read from that event when the completion is projected.
     starts: std::collections::BTreeMap<String, (i64, i64)>,
+    /// The starts of the calls still running. A response of the model ends them all.
+    running: std::collections::BTreeSet<i64>,
+    /// Starts and completions since nothing was running.
+    log: Vec<(i64, spans::Step)>,
+    /// An input was placed before a call it waits for had completed.
+    provisional: bool,
+    /// Inputs that wait for running calls, how many of them have a place, the rows after
+    /// the first of them, and the index of the first. All empty between folds.
+    held: Vec<Held>,
+    placed: usize,
+    buffer: Vec<(Order, RawMessage)>,
+    first_held_index: u64,
+    #[cfg(test)]
+    span_steps: u64,
     chain: Digest,
+}
+
+/// An input accepted while tool calls of its run were running: it follows the last of
+/// them to complete.
+#[derive(Clone)]
+struct Held {
+    input: Input,
+    /// The first row stamped at or after its acceptance.
+    row: i64,
+    /// The id it goes ahead of.
+    before: i64,
+}
+
+/// A row the fold can take: an event, or a tool start that only its payload hides, which
+/// still tells where inputs are merged.
+fn foldable(row: &storage::DeferredRow) -> bool {
+    use storage::StoredEventFailureReason::{Payload, Variant};
+    match row {
+        storage::DeferredRow::Event(_) => true,
+        storage::DeferredRow::Failed(failure) => {
+            failure.kind.as_deref() == Some("Tool")
+                && failure.subkind.as_deref() == Some("ToolStarted")
+                && failure.wall_clock.is_some()
+                && matches!(failure.reason, Payload(_) | Variant(_))
+        }
+    }
+}
+
+fn row_id(row: &storage::DeferredRow) -> i64 {
+    match row {
+        storage::DeferredRow::Event(row) => row.id,
+        storage::DeferredRow::Failed(failure) => failure.id,
+    }
 }
 impl RunFold {
     fn new(run: &str) -> Self {
@@ -721,11 +769,40 @@ impl RunFold {
             last_id: 0,
             consumed: Default::default(),
             starts: Default::default(),
+            running: Default::default(),
+            log: Default::default(),
+            provisional: false,
+            held: Default::default(),
+            placed: 0,
+            buffer: Default::default(),
+            first_held_index: 0,
+            #[cfg(test)]
+            span_steps: 0,
             chain: [0; 32],
         }
     }
+    /// Folds a [`foldable`] row.
+    fn take(
+        &mut self,
+        db: &storage::Database,
+        row: &storage::DeferredRow,
+        inputs: &mut std::collections::VecDeque<storage::host_input::DeliveredHostInput>,
+        emit: &mut impl FnMut(Order, RawMessage, &Digest),
+    ) {
+        match row {
+            storage::DeferredRow::Event(row) => self.row(db, row, inputs, emit),
+            storage::DeferredRow::Failed(failure) => {
+                if let Some(clock) = failure.wall_clock {
+                    let at = wall_clock_ns(clock);
+                    self.merge(failure.id, at, inputs, emit);
+                    self.passed(failure.id, at);
+                }
+            }
+        }
+    }
     /// An input goes ahead of this run's first committed row stamped at or after its
-    /// acceptance, ties broken by prompt id.
+    /// acceptance, ties broken by prompt id. One accepted while tool calls were running
+    /// follows the last of them to complete instead.
     fn row(
         &mut self,
         db: &storage::Database,
@@ -734,16 +811,11 @@ impl RunFold {
         emit: &mut impl FnMut(Order, RawMessage, &Digest),
     ) {
         let at = wall_clock_ns(row.event.meta.wall_clock);
-        while inputs.front().is_some_and(|r| r.accepted_at_ns <= at) {
-            let input = inputs.pop_front().unwrap();
-            self.consumed.insert(
-                input.prompt_id.clone(),
-                (input.accepted_at_ns, input.first_in_run),
-            );
-            let order = Order(row.id, false, input.accepted_at_ns, input.prompt_id.clone());
-            if let Some(message) = self.input(input) {
-                self.push(order, message, emit);
-            }
+        self.merge(row.id, at, inputs, emit);
+        // The model answers only after its calls: what still runs here never completes.
+        let response = matches!(row.event.kind, EventKind::Message(_));
+        if response && !self.held.is_empty() {
+            self.place_at_response(emit);
         }
         if let Some(message) = self.observe(
             db,
@@ -752,10 +824,140 @@ impl RunFold {
             &row.event.kind,
             row.format == storage::StoredFormat::Tokenized,
         ) {
-            self.push(Order(row.id, true, 0, String::new()), message, emit);
+            let order = Order(row.id, true, 0, String::new());
+            if self.held.is_empty() {
+                self.push(order, message, emit);
+            } else {
+                self.buffer.push((order, message));
+            }
         }
+        self.place_completed(row.id, emit);
+        if response {
+            self.running.clear();
+            self.log.clear();
+        }
+        self.passed(row.id, at);
+    }
+    fn passed(&mut self, id: i64, at: i64) {
         self.merge_max = self.merge_max.max(at);
-        self.last_id = row.id;
+        self.last_id = id;
+    }
+    /// Takes the inputs due at row `id`.
+    fn merge(
+        &mut self,
+        id: i64,
+        at: i64,
+        inputs: &mut std::collections::VecDeque<storage::host_input::DeliveredHostInput>,
+        emit: &mut impl FnMut(Order, RawMessage, &Digest),
+    ) {
+        while inputs.front().is_some_and(|r| r.accepted_at_ns <= at) {
+            let input = inputs.pop_front().unwrap();
+            self.consumed.insert(
+                input.prompt_id.clone(),
+                (input.accepted_at_ns, input.first_in_run),
+            );
+            if self.running.is_empty() {
+                let order = Order(id, false, input.accepted_at_ns, input.prompt_id.clone());
+                if let Some(message) = self.input(input) {
+                    self.push(order, message, emit);
+                }
+            } else {
+                if self.held.is_empty() {
+                    self.first_held_index = self.reducer.next;
+                }
+                self.held.push(Held {
+                    input,
+                    row: id,
+                    before: id,
+                });
+            }
+        }
+    }
+    /// Places the inputs whose running calls have all completed by row `id`: those are the
+    /// inputs that no call still running had started before.
+    fn place_completed(&mut self, id: i64, emit: &mut impl FnMut(Order, RawMessage, &Digest)) {
+        let oldest = self.running.first().copied().unwrap_or(i64::MAX);
+        while let Some(held) = self.held.get_mut(self.placed)
+            && held.row <= oldest
+        {
+            // No row can follow the last id.
+            if id < i64::MAX {
+                held.before = id + 1;
+            }
+            self.placed += 1;
+        }
+        if !self.held.is_empty() && self.placed == self.held.len() {
+            self.flush(emit);
+        }
+        if self.running.is_empty() {
+            self.log.clear();
+        }
+    }
+    /// Places every waiting input, the calls still running having ended without completing.
+    fn place_at_response(&mut self, emit: &mut impl FnMut(Order, RawMessage, &Digest)) {
+        let mut visited = 0;
+        let spans = spans::Spans::build(&self.log, &self.running, &mut visited);
+        #[cfg(test)]
+        {
+            self.span_steps += visited;
+        }
+        for held in &mut self.held[self.placed..] {
+            if let spans::Place::After(id) = spans.place(held.row)
+                && id < i64::MAX
+            {
+                held.before = id + 1;
+            }
+        }
+        self.flush(emit);
+    }
+    /// Ends a fold: an input still waiting stays where it was accepted until more rows are
+    /// folded.
+    fn settle(&mut self, emit: &mut impl FnMut(Order, RawMessage, &Digest)) {
+        if !self.held.is_empty() {
+            self.provisional = true;
+            self.flush(emit);
+        }
+    }
+    /// A published input may still move: a call it may wait for is running.
+    fn at_risk(&self, trailing: bool) -> bool {
+        !self.running.is_empty() && (self.provisional || trailing)
+    }
+    /// Emits the waiting inputs among the buffered rows and numbers both again.
+    fn flush(&mut self, emit: &mut impl FnMut(Order, RawMessage, &Digest)) {
+        let held = std::mem::take(&mut self.held);
+        let mut rows = std::mem::take(&mut self.buffer).into_iter().peekable();
+        self.placed = 0;
+        self.reducer.next = self.first_held_index;
+        // Inputs keep their acceptance order: none goes ahead of the one before it.
+        let mut before = i64::MIN;
+        for held in held {
+            before = before.max(held.before);
+            let order = Order(
+                before,
+                false,
+                held.input.accepted_at_ns,
+                held.input.prompt_id.clone(),
+            );
+            while let Some((row, message)) = rows.next_if(|(row, _)| *row < order) {
+                self.renumber(row, message, emit);
+            }
+            if let Some(message) = self.input(held.input) {
+                self.push(order, message, emit);
+            }
+        }
+        for (row, message) in rows {
+            self.renumber(row, message, emit);
+        }
+    }
+    fn renumber(
+        &mut self,
+        order: Order,
+        mut message: RawMessage,
+        emit: &mut impl FnMut(Order, RawMessage, &Digest),
+    ) {
+        message.index = self.reducer.next;
+        self.reducer.next += 1;
+        self.push(order, message, emit);
     }
     /// A receipt is authoritative even if its notification has not been stored.
     fn trailing(
@@ -818,6 +1020,8 @@ impl RunFold {
         let mut duration = None;
         if let Some((_, call_id, _)) = storage::history::rows::tool_start(kind, tokenized) {
             self.starts.insert(call_id.to_owned(), (id, at));
+            self.running.insert(id);
+            self.log.push((id, spans::Step::Start(id)));
         } else if let EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
             call_id,
             run_id: Some(_),
@@ -825,9 +1029,12 @@ impl RunFold {
         }) = kind
         {
             // A start that is gone or unreadable leaves the input unknown.
-            if let Some((id, began)) = self.starts.remove(call_id) {
+            if let Some((started, began)) = self.starts.remove(call_id) {
+                if self.running.remove(&started) {
+                    self.log.push((id, spans::Step::Done(started)));
+                }
                 duration = storage::history::rows::duration_ms(began, at);
-                start = db.tool_start_input(id).ok().flatten();
+                start = db.tool_start_input(started).ok().flatten();
             }
         }
         let mut message = self.reducer.observe(kind, tokenized, &mut pending, start);
@@ -978,13 +1185,23 @@ fn fold_run(
     let mut fold = RunFold::new(run);
     let mut inputs = by_acceptance(inputs);
     let mut failure = None;
-    db.for_each_committed_event_of_run(run, through, |row| match row {
-        storage::DeferredRow::Failed(_) => failure = Some(unreadable()),
-        storage::DeferredRow::Event(row) => fold.row(db, &row, &mut inputs, &mut emit),
+    db.for_each_committed_event_of_run(run, through, |row| {
+        let of_run = match &row {
+            storage::DeferredRow::Event(_) => true,
+            storage::DeferredRow::Failed(failed) => failed.run_id.as_deref() == Some(run),
+        };
+        if of_run && foldable(&row) {
+            fold.take(db, &row, &mut inputs, &mut emit);
+        } else {
+            failure = Some(unreadable());
+        }
     })?;
     match failure {
         Some(e) => Err(e),
-        None => Ok((fold, inputs)),
+        None => {
+            fold.settle(&mut emit);
+            Ok((fold, inputs))
+        }
     }
 }
 
@@ -1200,8 +1417,17 @@ impl CommitScanner {
         db: &storage::Database,
         runs: &[String],
     ) -> Result<Step, storage::StorageError> {
+        self.advance_through(db, runs, db.last_event_id()?)
+    }
+
+    /// Folds the rows up to `through`, with the receipts as they are now.
+    fn advance_through(
+        &self,
+        db: &storage::Database,
+        runs: &[String],
+        through: i64,
+    ) -> Result<Step, storage::StorageError> {
         use std::collections::{BTreeMap, BTreeSet, HashSet};
-        let through = db.last_event_id()?;
         let anchors = self.live_anchors(db)?;
         // With every anchor gone a row may have been written below the last window:
         // cut again and let clients resynchronize.
@@ -1270,6 +1496,9 @@ impl CommitScanner {
         let mut collector = Collector::default();
         let mut rebuild = BTreeSet::<&str>::new();
         let mut pending = BTreeMap::<&str, Vec<Header>>::new();
+        // Runs whose published inputs may move, with all their inputs: if rows arrive they
+        // are folded again from the start instead of being appended to.
+        let mut doubtful = BTreeMap::<&str, Vec<Header>>::new();
         for (run, mut inputs) in listed {
             let slot = match self.slots.get(run) {
                 Some(Slot::Hot { fold, published }) => Some((fold, *published)),
@@ -1287,6 +1516,10 @@ impl CommitScanner {
                         .collect::<BTreeMap<_, _>>()
                         == fold.consumed =>
                 {
+                    let trailing = inputs.iter().any(|h| h.accepted_at_ns > fold.merge_max);
+                    if fold.at_risk(trailing) {
+                        doubtful.insert(run, inputs.clone());
+                    }
                     inputs.retain(|h| h.accepted_at_ns > fold.merge_max);
                     (fold.reducer.next, fold.chain)
                 }
@@ -1319,38 +1552,63 @@ impl CommitScanner {
                 staged.insert(run, RunFold::new(run));
             }
         }
-        let mut woken = BTreeMap::<&str, Vec<Box<storage::DeferredStoredEvent>>>::new();
+        let mut woken = BTreeMap::<&str, Vec<storage::DeferredRow>>::new();
+        let mut refold = BTreeSet::<&str>::new();
         let mut failure = None;
-        let newest =
-            db.for_each_committed_event_after(&ranged, floor, through, |row| match row {
-                storage::DeferredRow::Failed(_) => failure = Some(unreadable()),
-                storage::DeferredRow::Event(row) => {
-                    let Some(run) = row
-                        .run_id
-                        .as_deref()
-                        .or_else(|| row.event.kind.primary_run_id())
-                        .and_then(|run| ranged.get(run).copied())
-                    else {
-                        return;
-                    };
-                    if cold.contains(run) {
-                        woken.entry(run).or_default().push(row);
-                        return;
-                    }
-                    let folded = staged
-                        .get(run)
-                        .map_or_else(|| self.hot(run).last_id, |fold| fold.last_id);
-                    if row.id <= folded {
-                        return;
-                    }
-                    let fold = staged.entry(run).or_insert_with(|| self.hot(run).clone());
-                    fold.row(db, &row, pending.get_mut(run).unwrap(), &mut |o, m, c| {
-                        collector.emit(o, m, c)
-                    });
+        let newest = db.for_each_committed_event_after(&ranged, floor, through, |row| {
+            if !foldable(&row) {
+                failure = Some(unreadable());
+                return;
+            }
+            let run = match &row {
+                storage::DeferredRow::Event(row) => row
+                    .run_id
+                    .as_deref()
+                    .or_else(|| row.event.kind.primary_run_id()),
+                storage::DeferredRow::Failed(failed) => failed.run_id.as_deref(),
+            };
+            let Some(run) = run.and_then(|run| ranged.get(run).copied()) else {
+                if matches!(row, storage::DeferredRow::Failed(_)) {
+                    failure = Some(unreadable());
                 }
-            })?;
+                return;
+            };
+            if cold.contains(run) {
+                woken.entry(run).or_default().push(row);
+                return;
+            }
+            let folded = staged
+                .get(run)
+                .map_or_else(|| self.hot(run).last_id, |fold| fold.last_id);
+            if row_id(&row) <= folded {
+                return;
+            }
+            if doubtful.contains_key(run) {
+                refold.insert(run);
+                return;
+            }
+            let fold = staged.entry(run).or_insert_with(|| self.hot(run).clone());
+            fold.take(db, &row, pending.get_mut(run).unwrap(), &mut |o, m, c| {
+                collector.emit(o, m, c)
+            });
+        })?;
         if let Some(e) = failure {
             return Err(e);
+        }
+        doubtful.retain(|run, _| refold.contains(run));
+        for (run, inputs) in with_texts(db, doubtful)? {
+            let folded = staged
+                .get(run)
+                .map_or_else(|| self.hot(run).last_id, |fold| fold.last_id);
+            let published = collector.published[run];
+            collector.prefixes.remove(run);
+            collector.resume(run, published, (0, [0; 32]));
+            collector.late.insert(run.to_owned(), folded);
+            let (fold, rest) = fold_run(db, run, through, inputs.into(), |o, m, c: &Digest| {
+                collector.emit(o, m, c)
+            })?;
+            staged.insert(run, fold);
+            pending.insert(run, rest);
         }
         // Every window since the cut started at or above it, so a Cold run has no rows
         // between the cut and this window: fold it up to the cut, then on.
@@ -1359,11 +1617,20 @@ impl CommitScanner {
             .map(|run| (*run, self.baseline(run).to_vec()))
             .collect();
         for (run, baseline) in with_texts(db, baselines)? {
-            let (mut fold, mut rest, published) = hydrate(db, run, cut, baseline)?;
-            collector.resume(run, published, (fold.reducer.next, fold.chain));
-            for row in woken.remove(run).unwrap_or_default() {
-                if row.id > fold.last_id {
-                    fold.row(db, &row, &mut rest, &mut |o, m, c| collector.emit(o, m, c));
+            let (mut fold, mut rest, published) = hydrate(db, run, cut, baseline.clone())?;
+            let rows = woken.remove(run).unwrap_or_default();
+            if fold.at_risk(!rest.is_empty()) {
+                collector.resume(run, published, (0, [0; 32]));
+                collector.late.insert(run.to_owned(), fold.last_id);
+                (fold, rest) = fold_run(db, run, through, baseline.into(), |o, m, c: &Digest| {
+                    collector.emit(o, m, c)
+                })?;
+            } else {
+                collector.resume(run, published, (fold.reducer.next, fold.chain));
+                for row in rows {
+                    if row_id(&row) > fold.last_id {
+                        fold.take(db, &row, &mut rest, &mut |o, m, c| collector.emit(o, m, c));
+                    }
                 }
             }
             cold.remove(run);
@@ -1377,6 +1644,9 @@ impl CommitScanner {
             })?;
             staged.insert(run, fold);
             pending.insert(run, rest);
+        }
+        for fold in staged.values_mut() {
+            fold.settle(&mut |o, m, c| collector.emit(o, m, c));
         }
         let mut slots = BTreeMap::new();
         let mut rewritten = false;

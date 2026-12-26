@@ -122,6 +122,20 @@ with equal timestamps in prompt ID order; inputs no committed row has reached ye
 follow R's last message. Rows of other runs and non-committed rows of R (deltas,
 progress, diagnostics) never move an input, so ReadCommittedHistory of one thread
 or run and the stream over every run assign the same indices by construction.
+
+An input accepted while tool calls of R were running goes behind them instead.
+Tool rows are written at completion, so the rule above would put the message
+ahead of the call it was sent during. The calls running just ahead of the input's
+row are the ToolStarted rows not yet completed; the input follows the last of them
+to complete. A call started later neither delays nor moves it. A call still
+running when R's model answers (a message, reasoning or finish row) never
+completes and is ignored. While one of those calls has not completed, the input
+stays where the rule above puts it, but never ahead of an input accepted before
+it. An input with no running call, a missing or unreadable ToolStarted, or a
+completion at the last representable event ID keeps the position above. The
+stream, ReadCommittedHistory's indexed route and its legacy route apply the same
+rule, so one cut gives one numbering.
+
 When wall clocks do not decrease in event ID order this equals the earlier global
 merge and GUI history replay; under cross-run clock skew indices can differ from
 what an older core published, which is harmless across a restart because the
@@ -154,6 +168,17 @@ that thread's history again. Every other change (retention, a lost anchor, a
 shrunk count, a digest mismatch without a receipt change, an unreadable row, an
 unknown thread) advances the stream epoch and requests resync.
 Normal append-only messages retain their indices.
+
+Placing inputs behind running calls can change a published prefix. Usually the
+message is only appended, or, when it was published while the call ran, moves once
+with HistoryInvalidated: a run whose published input may still move is folded
+again when rows of it arrive. Rows are saved through a queue, and receipts are
+read after the pass's high water, so a delivery can be seen before the rows that
+preceded it. A pass can then invalidate the thread or request resync, at most once
+and only when it sees new committed rows of the run or a change of its delivered
+inputs; a pass that sees neither publishes nothing, and the numbering converges on
+what ReadCommittedHistory returns. Parallel calls whose completions are seen in
+separate passes move a waiting input once per pass.
 The first read, which runs right after the first models refresh and before its
 caller continues, reads no event rows: it takes the newest committed row of a
 live run as the cut and records every listed run's receipt headers as of the

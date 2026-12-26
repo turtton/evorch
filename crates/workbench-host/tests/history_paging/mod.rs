@@ -507,6 +507,7 @@ fn measured(
         receipt_headers,
         fingerprint_bytes,
         merge_candidates,
+        span_steps,
         vm_steps,
         fullscan_steps,
         sorts
@@ -598,6 +599,93 @@ fn handle_query_work_depends_on_page_not_history_in_both_directions() {
     }
     let (_, unchanged) = measured(&f, HistoryDirection::Backward, None, 50);
     assert_eq!(larger, unchanged);
+}
+
+/// The first page from each end, which places every input of the thread.
+fn placement_counts(f: &Fixture) -> [storage::test_support::HistoryCounts; 2] {
+    [HistoryDirection::Forward, HistoryDirection::Backward].map(|direction| {
+        let (page, counts) = measured(f, direction, None, 10);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(counts.fullscan_steps, 0);
+        counts
+    })
+}
+
+#[test]
+fn placing_inputs_costs_nothing_for_history_length_without_tool_calls() {
+    let observations = [100, 1000].map(|n| {
+        let f = current_thread_fixture();
+        for i in 0..n {
+            saved_event(&f, 10 * i + 10, answer("run-1", &format!("answer-{i}")));
+            saved_event(
+                &f,
+                10 * i + 12,
+                event_bus::LifecycleEvent::TurnCompleted {
+                    run_id: "run-1".into(),
+                    context_len: i + 1,
+                },
+            );
+        }
+        // Half precede an answer, half the boundary after one.
+        for i in 0..10 {
+            let at = 10 * (40 + i) + if i % 2 == 0 { 9 } else { 11 };
+            input(
+                &f,
+                &format!("input-{i}"),
+                "input",
+                at,
+                storage::HostInputStatus::Delivered,
+            );
+        }
+        placement_counts(&f)
+    });
+    eprintln!("HISTORY_SPAN no tools N100/N1000 I10: {observations:?}");
+    assert_eq!(observations[0], observations[1]);
+    assert!(observations[0].iter().all(|c| c.span_steps == 0));
+}
+
+#[test]
+fn placing_inputs_reads_each_tool_call_step_once() {
+    // Separate calls with an input inside each, then short calls beside one long call.
+    for long_call in [false, true] {
+        let observations = [10, 100].map(|k| {
+            let f = current_thread_fixture();
+            if long_call {
+                call_started(&f, 1, "long");
+            }
+            for i in 0..k {
+                let (id, at) = (format!("call-{i}"), 10 * i + 10);
+                call_started(&f, at, &id);
+                input(
+                    &f,
+                    &id,
+                    "input",
+                    at as i64 + 2,
+                    storage::HostInputStatus::Delivered,
+                );
+                call_completed(&f, at + 5, &id);
+            }
+            if long_call {
+                call_completed(&f, 10 * k + 20, "long");
+            }
+            let steps = 2 * (k + u64::from(long_call));
+            let counts = placement_counts(&f);
+            for counts in &counts {
+                assert!(counts.span_steps <= steps, "{counts:?}");
+                assert!(counts.cut_headers <= 4 * k + 4, "{counts:?}");
+                // The receipt query sorts ties once per acceptance time; placing the
+                // inputs adds no sort.
+                assert_eq!(counts.sorts, k + 1, "{counts:?}");
+            }
+            counts
+        });
+        eprintln!("HISTORY_SPAN long_call={long_call} K=I=10/100: {observations:?}");
+        for (small, large) in observations[0].iter().zip(&observations[1]) {
+            // Ten times the calls and inputs: reading each input's span again would be
+            // a hundred times the work.
+            assert!(large.vm_steps <= 12 * small.vm_steps, "{small:?} {large:?}");
+        }
+    }
 }
 
 #[test]

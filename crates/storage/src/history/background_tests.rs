@@ -270,6 +270,113 @@ fn reused_scanned_ids_rewind_even_without_a_cut_and_reject_prepared_ready() {
 }
 
 #[test]
+fn a_compressed_tool_start_is_read_again_after_a_budget_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: dir.path().join("history.db"),
+        ..Default::default()
+    };
+    let db = Database::open(&config).unwrap();
+    db.conn
+        .execute_batch(
+            "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source)
+             VALUES ('thread','run',0,0,'runtime');
+             INSERT INTO thread_runs VALUES ('run','thread','run',0);
+             INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,acceptance_seq)
+             VALUES ('input','run','run','input','delivered',15,0,1);",
+        )
+        .unwrap();
+    let kind = |event: event_bus::ToolEvent| {
+        serde_json::to_vec(&event_bus::EventKind::from(event)).unwrap()
+    };
+    let start = kind(event_bus::ToolEvent::ToolStarted {
+        tool_name: "shell".into(),
+        call_id: "call".into(),
+        input: Some("a".repeat(32 * 1024).into()),
+        run_id: Some("run".into()),
+        parent_call_id: None,
+    });
+    let start = zstd::stream::encode_all(start.as_slice(), 1).unwrap();
+    assert!(start.len() < 1024);
+    let done = kind(event_bus::ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: "call".into(),
+        is_error: false,
+        output: Some("out".into()),
+        detail: None,
+        run_id: Some("run".into()),
+        parent_call_id: None,
+    });
+    let insert = |subkind: &str, at: i64, payload: &dyn rusqlite::ToSql| {
+        db.conn
+            .execute(
+                "INSERT INTO events(schema_version,run_id,kind,subkind,wall_clock_ns,monotonic_ns,payload) VALUES (1,'run','Tool',?1,?2,0,?3)",
+                rusqlite::params![subkind, at, payload],
+            )
+            .unwrap();
+        db.conn.last_insert_rowid()
+    };
+    let start = insert("ToolStarted", 10, &start);
+    insert("ToolCompleted", 20, &String::from_utf8(done).unwrap());
+    let checkpoint = || -> Option<i64> {
+        db.conn
+            .query_row(
+                "SELECT checkpoint FROM history_run_state WHERE run_id='run'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let one = BuildBudget {
+        rows: 1,
+        ..Default::default()
+    };
+    db.history_build_step("run", one, &At(0)).unwrap();
+    assert_eq!(checkpoint(), Some(start));
+    let small = BuildBudget {
+        bytes: 1024,
+        ..Default::default()
+    };
+    assert!(db.history_build_step("run", small, &At(0)).is_err());
+    assert_ne!(phase(&db), 2);
+    assert_eq!(checkpoint(), Some(start));
+    for _ in 0..4 {
+        if db
+            .history_build_step("run", BuildBudget::default(), &At(0))
+            .unwrap()
+            .ready
+        {
+            break;
+        }
+    }
+    assert_eq!(phase(&db), 2);
+    let source: i64 = db
+        .conn
+        .query_row(
+            "SELECT event_id FROM history_message_sources WHERE run_id='run' AND part_index=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, start);
+    let snapshot = db.history_snapshot("thread", None).unwrap().unwrap();
+    let super::read::Availability::Indexed(prepared) = snapshot
+        .prepare(snapshot.latest, super::read::Direction::Forward)
+        .unwrap()
+    else {
+        panic!("not indexed");
+    };
+    let page = prepared
+        .page(super::read::Direction::Forward, None, 10, 768 * 1024)
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|d| d.role).collect::<Vec<_>>(),
+        [super::Role::Tool, super::Role::User]
+    );
+    assert!(page.items[0].tool.as_ref().unwrap().input.is_some());
+}
+
+#[test]
 fn compressed_source_and_completed_parts_obey_decode_and_source_budgets() {
     let dir = tempfile::tempdir().unwrap();
     let config = StorageConfig {
