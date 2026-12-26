@@ -13,10 +13,11 @@
 set -euo pipefail
 
 self='scripts/macos-ci-scope\.sh$'
-# macos-core-lifecycle (ADR 0054), and macos-core-product on the web UI scripts too.
+# macos-core-lifecycle (ADR 0054), and macos-core-product on the web UI scripts and the
+# sccache scripts and composite of its darwin-release build too.
 core='crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
 lifecycle="^($core|scripts/product-artifact\.sh$|$self)"
-product="^($core|scripts/(product-artifact|build-web-ui|web-ui-check)\.sh$|$self)"
+product="^($core|scripts/(product-artifact|build-web-ui|web-ui-check|sccache-ci|sccache-generations)\.sh$|\.github/actions/sccache/|$self)"
 # macos-seatbelt (ADR 0053 D5): the sandbox, the tools, the runtime launch paths,
 # the crates the Claude Agent SDK path runs through, the bridge and the build.
 seatbelt="^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|crates/evorch-core/src/(restart|lifecycle)|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$|$self)"
