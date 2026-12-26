@@ -415,6 +415,14 @@ fn a_backup_is_private_and_stays_the_reserved_file() {
 }
 
 #[test]
+fn a_live_read_is_refused_without_touching_a_file() {
+    let (dir, db) = seeded();
+    let before = contents(dir.path());
+    assert!(Database::open_live_read_only(&db).is_err());
+    assert_eq!(contents(dir.path()), before);
+}
+
+#[test]
 fn archive_blocker_cleanup_is_refused_before_any_file_is_touched() {
     let (dir, db) = seeded();
     let before = contents(dir.path());
