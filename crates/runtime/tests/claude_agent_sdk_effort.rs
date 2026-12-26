@@ -10,7 +10,7 @@ use claude_agent_sdk_support::no_boundary::stored;
 use claude_agent_sdk_support::*;
 use event_bus::{AgentRunPhase, Event, EventKind};
 use providers::provider::claude_agent_sdk::{
-    EffortOverrideTarget, override_ready_efforts_for_tests,
+    EffortOverrideTarget, STOP_UNCONFIRMED_TAG, override_ready_efforts_for_tests,
 };
 use runtime::{ModelPreference, ModelPreferenceUpdate, RunConfig, RunId};
 use serde_json::{Value, json};
@@ -127,15 +127,94 @@ async fn refused_chat(rig: &Rig, name: &str) -> (RunId, event_bus::EventReceiver
     (run, events)
 }
 
-const UNPROVEN: &str = "first SDK request";
+/// The heading of the notice a run recovered from an unanswered first request is given.
+const FIRST_REQUEST_HEADING: &str = "## 最初の要求（結果不明・重複の可能性）";
+
+/// The text blocks of a request's messages, in order.
+fn wire_texts(request: &mock::Recorded) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = map.get("text").and_then(Value::as_str)
+                {
+                    out.push(text.to_owned());
+                }
+                map.values().for_each(|inner| walk(inner, out));
+            }
+            Value::Array(items) => items.iter().for_each(|inner| walk(inner, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&request.body["messages"], &mut out);
+    out
+}
+
+/// The run was continued as one whose first SDK request got no adopted answer: the `sent`-th
+/// request carries the goal and each of `inputs` once, after one notice of possible duplicates,
+/// with the last input last. The run is then stopped.
+async fn assert_recovered_unanswered(
+    runtime: &runtime::AgentRuntime,
+    events: &mut event_bus::EventReceiver,
+    rig: &Rig,
+    run: RunId,
+    sent: usize,
+    inputs: &[&str],
+) {
+    until_phase(events, run, AgentRunPhase::Waiting).await;
+    let requests = rig.mock.requests();
+    assert_eq!(requests.len(), sent);
+    let text = wire_texts(&requests[sent - 1]).join("\n");
+    for needle in ["first question", FIRST_REQUEST_HEADING]
+        .into_iter()
+        .chain(inputs.iter().copied())
+    {
+        assert_eq!(text.matches(needle).count(), 1, "{needle} once: {text}");
+    }
+    assert!(text.trim_end().ends_with(inputs.last().unwrap()), "{text}");
+    runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    until_phase(events, run, AgentRunPhase::Stopped).await;
+    rig.settle().await;
+}
+
+/// A run refused on its effort never launched a session, so nothing records that an old session
+/// stopped: the message is refused with nothing sent until the user confirms it with Continue.
+async fn confirm_the_unrecorded_stop(
+    runtime: &runtime::AgentRuntime,
+    events: &mut event_bus::EventReceiver,
+    rig: &Rig,
+    run: RunId,
+) {
+    let reason = loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Error,
+            reason: Some(reason),
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+        {
+            break reason.clone();
+        }
+    };
+    assert!(reason.contains(STOP_UNCONFIRMED_TAG), "{reason}");
+    rig.settle().await;
+    assert!(rig.mock.requests().is_empty(), "nothing was sent");
+    let observation = runtime.observe_chat_resume(run).confirming_stop();
+    runtime
+        .resume_chat_observed(run, RunConfig::default(), observation)
+        .unwrap();
+}
 
 // Given: a chat refused on its effort before anything was sent, and the record its Error end saved
 // When: the record is forged (another run, another history digest, another version, a history
 //       that grew, a damaged value) or removed, and the run is continued with a valid effort
-// Then: each is refused as a run whose first SDK request is unproven, nothing is sent, and the
-//       refusal says so; the unforged record lets the same continuation through
+// Then: none is trusted as proof that nothing was sent: each is continued as a run whose first
+//       SDK request got no answer, with its inputs marked as possible duplicates
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_record_of_this_very_history_lets_the_run_continue() {
+async fn a_record_that_is_not_of_this_very_history_is_not_trusted_as_unsent() {
     type Forgery = Box<dyn Fn(&Rig, RunId)>;
     let forgeries: Vec<(&str, Forgery)> = vec![
         (
@@ -174,7 +253,8 @@ async fn only_the_record_of_this_very_history_lets_the_run_continue() {
             "a history that grew",
             Box::new(|rig, run| {
                 forge_messages(rig, run, |messages| {
-                    let extra = messages.last().unwrap().clone();
+                    let mut extra = messages.last().unwrap().clone();
+                    extra["content"] = json!([{"type": "text", "text": "grown input"}]);
                     messages.push(extra);
                 });
             }),
@@ -198,29 +278,32 @@ async fn only_the_record_of_this_very_history_lets_the_run_continue() {
     ];
     for (what, forge) in &forgeries {
         let rig = Rig::start().await.with_storage();
-        let (run, _events) = refused_chat(&rig, "forged").await;
+        let (run, mut events) = refused_chat(&rig, "forged").await;
         assert!(
             record_of(&rig, run).is_some(),
             "{what}: the record is saved"
         );
         forge(&rig, run);
 
-        let refused = continue_with(&rig, run, "again", Some("high")).expect_err(&format!(
-            "{what}: a run whose proof does not hold is refused"
-        ));
+        continue_with(&rig, run, "again", Some("high"))
+            .unwrap_or_else(|error| panic!("{what}: the run is continued: {error}"));
 
-        let reason = refused.to_string();
-        assert!(reason.contains(UNPROVEN), "{what}: {reason}");
-        assert!(rig.mock.requests().is_empty(), "{what}: nothing was sent");
-        rig.settle().await;
+        confirm_the_unrecorded_stop(&rig.runtime, &mut events, &rig, run).await;
+
+        let inputs: &[&str] = if *what == "a history that grew" {
+            &["grown input", "again"]
+        } else {
+            &["again"]
+        };
+        assert_recovered_unanswered(&rig.runtime, &mut events, &rig, run, 1, inputs).await;
     }
 }
 
 // Given: a chat refused on its effort before anything was sent
 // When: the core restarts (a new runtime over the same storage), and the run is continued with a
 //       valid effort there; and, as the control, the same with the saved record removed
-// Then: the saved record alone carries the continuation (the run is accepted and completes in the
-//       same run), and without it the continuation is refused: no process state was relied on
+// Then: the saved record alone carries it as an ordinary first request, and without it the run is
+//       continued with its inputs marked as possible duplicates: no process state was relied on
 #[tokio::test(flavor = "multi_thread")]
 async fn the_saved_record_alone_carries_the_continuation_across_a_restart() {
     for with_record in [true, false] {
@@ -242,8 +325,8 @@ async fn the_saved_record_alone_carries_the_continuation_across_a_restart() {
             ModelPreferenceUpdate::explicit(explicit(Some("high"))),
         );
 
+        assert_eq!(accepted.expect("the run is continued"), run);
         if with_record {
-            assert_eq!(accepted.expect("the saved record carries it"), run);
             until_phase(&mut events, run, AgentRunPhase::Waiting).await;
             let requests = rig.mock.requests();
             assert_eq!(requests.len(), 1, "the continuation reached the model once");
@@ -253,19 +336,18 @@ async fn the_saved_record_alone_carries_the_continuation_across_a_restart() {
                 texts.contains("first question") && texts.contains("again"),
                 "every input of the run is on the wire: {texts}"
             );
+            assert!(!texts.contains(FIRST_REQUEST_HEADING), "{texts}");
             process
                 .runtime
                 .stop(run, runtime::StopScope::SelfOnly)
                 .unwrap();
             until_phase(&mut events, run, AgentRunPhase::Stopped).await;
+            rig.settle().await;
         } else {
-            let reason = accepted
-                .expect_err("no record, no continuation")
-                .to_string();
-            assert!(reason.contains(UNPROVEN), "{reason}");
-            assert!(rig.mock.requests().is_empty());
+            confirm_the_unrecorded_stop(&process.runtime, &mut events, &rig, run).await;
+            assert_recovered_unanswered(&process.runtime, &mut events, &rig, run, 1, &["again"])
+                .await;
         }
-        rig.settle().await;
     }
 }
 
@@ -274,8 +356,8 @@ async fn the_saved_record_alone_carries_the_continuation_across_a_restart() {
 // When: the run is continued with a valid effort, is refused for the limit (not for the effort),
 //       and is continued again
 // Then: the first continuation is accepted on the saved record and ends in the limit's own refusal
-//       with nothing sent; that refusal saves no record, so the next continuation is refused as a
-//       run whose first SDK request is unproven
+//       with nothing sent; that refusal saves no record, so the next continuation is accepted as a
+//       run whose first SDK request got no answer, and its summary is refused for the same limit
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_the_effort_does_not_explain_saves_no_record() {
     let rig = Rig::start().await.with_storage();
@@ -309,7 +391,7 @@ async fn a_refusal_the_effort_does_not_explain_saves_no_record() {
     );
     assert!(record_of(&rig, run).is_none(), "no record was saved");
     assert!(rig.mock.requests().is_empty());
-    let refused = process
+    process
         .runtime
         .continue_goal_with_model_update(
             run,
@@ -317,16 +399,19 @@ async fn a_refusal_the_effort_does_not_explain_saves_no_record() {
             RunConfig::default(),
             ModelPreferenceUpdate::explicit(explicit(Some("medium"))),
         )
-        .expect_err("nothing proves the run never sent");
-    assert!(refused.to_string().contains(UNPROVEN), "{refused}");
+        .expect("a run with no answer is continued");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    let reason = last_error_reason(&all.drain_pending_snapshot());
+    assert!(reason.contains("128001"), "{reason}");
+    assert!(rig.mock.requests().is_empty(), "nothing was sent");
     rig.settle().await;
 }
 
 // Given: a chat refused on its effort before anything was sent
 // When: it is continued with a valid effort, the request is sent and the upstream drops the
 //       connection before any answer, and the run is continued again with another effort
-// Then: what was sent is not an unsent refusal: no record is saved and the run is refused as one
-//       whose first SDK request is unproven, with nothing sent again
+// Then: what was sent is not an unsent refusal: no record is saved and the run is continued with
+//       its inputs marked as possible duplicates
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_was_sent_and_never_answered_saves_no_record() {
     let rig = Rig::start().await.with_storage();
@@ -334,7 +419,7 @@ async fn a_request_that_was_sent_and_never_answered_saves_no_record() {
     rig.mock
         .fail_messages(claude_agent_sdk_support::mock::MessagesFailure::Disconnect);
 
-    continue_with(&rig, run, "again", Some("high")).expect("the saved record carries it");
+    continue_with(&rig, run, "retry alpha", Some("high")).expect("the saved record carries it");
     until_phase(&mut events, run, AgentRunPhase::Error).await;
     rig.settle().await;
 
@@ -343,11 +428,17 @@ async fn a_request_that_was_sent_and_never_answered_saves_no_record() {
         record_of(&rig, run).is_none(),
         "a send is no unsent refusal"
     );
-    let refused = continue_with(&rig, run, "again 2", Some("medium"))
-        .expect_err("a request that may have been sent is never continued");
-    assert!(refused.to_string().contains(UNPROVEN), "{refused}");
-    assert_eq!(rig.mock.requests().len(), 1, "nothing was sent again");
-    rig.settle().await;
+    rig.mock.stop_failing_messages();
+    continue_with(&rig, run, "retry beta", Some("medium")).expect("the run is continued");
+    assert_recovered_unanswered(
+        &rig.runtime,
+        &mut events,
+        &rig,
+        run,
+        2,
+        &["retry alpha", "retry beta"],
+    )
+    .await;
 }
 
 // Given: two profiles serving the same model, a chat refused on its effort by the first profile's
