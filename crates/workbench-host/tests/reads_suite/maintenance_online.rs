@@ -6,10 +6,9 @@
 //! restart, a stop or a cancel can matter (its start, and between two batches)
 //! with a gate the test opens, so no test waits for time to pass: every wait is
 //! for an event the host or the gate sends.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::path::PathBuf;

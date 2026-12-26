@@ -1,7 +1,6 @@
 //! The `memory` reads (PR 13) over a real database: what a project's lessons
 //! show, what stays out, and that asking never changes anything.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

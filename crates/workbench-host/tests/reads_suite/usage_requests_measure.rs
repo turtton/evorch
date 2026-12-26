@@ -9,8 +9,7 @@
 //! belongs to, so the log reads every row of the period): a read is the whole `ask, wait for the
 //! counted task, ask again` of a client. Each is read once
 //! before it is timed, so the file cache is warm and the second is the one measured.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

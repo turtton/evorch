@@ -1,6 +1,6 @@
-mod common;
+use crate::common;
 mod history_paging;
-#[path = "../shared-test-support/log_capture.rs"]
+#[path = "../../shared-test-support/log_capture.rs"]
 mod log_capture;
 
 use event_bus::{Event, MessageEvent, UserQuestion};

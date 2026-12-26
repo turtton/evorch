@@ -1,8 +1,7 @@
 //! The Context Preview reads: the base context of a run shape, described without its text, and
 //! the text of one section read apart, masked, bound to the preview it was chosen from. A read
 //! creates no run and asks no model.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 
