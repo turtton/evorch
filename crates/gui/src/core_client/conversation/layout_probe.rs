@@ -1,7 +1,7 @@
 //! Where the conversation's panels were drawn in the last pass, for the tests of its layout.
-//! Outside tests this does nothing.
+//! Outside tests (and builds with `test-support`) this does nothing.
 use egui::Context;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use egui::{Id, Rect};
 
 /// A panel of the conversation.
@@ -17,16 +17,16 @@ pub(in crate::core_client) enum Slot {
     Log,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn id(slot: Slot) -> Id {
     Id::unique(("conversation-layout-probe", slot as u8))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const SLOTS: [Slot; 4] = [Slot::Composer, Slot::Band, Slot::Dock, Slot::Log];
 
 /// Forgets the previous pass: a panel that is not drawn now has no rect.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::core_client) fn reset(ctx: &Context) {
     ctx.data_mut(|data| {
         for slot in SLOTS {
@@ -35,19 +35,19 @@ pub(in crate::core_client) fn reset(ctx: &Context) {
     });
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub(in crate::core_client) fn reset(_: &Context) {}
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::core_client) fn record(ctx: &Context, slot: Slot, rect: Rect) {
     ctx.data_mut(|data| data.insert_temp(id(slot), rect));
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub(in crate::core_client) fn record(_: &Context, _: Slot, _: egui::Rect) {}
 
 /// The panel's rect in the last pass, `None` when it was not drawn.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::core_client) fn rect(ctx: &Context, slot: Slot) -> Option<Rect> {
     ctx.data(|data| data.get_temp::<Rect>(id(slot)))
 }

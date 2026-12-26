@@ -234,7 +234,7 @@ fn the_file_index_landing_late_keeps_the_skills() {
 // Given: the core's skills review and deploy
 // When: a message mentions both with marks, one twice, a file and an unknown name
 // Then: it is sent with the two skills once each in the order written, the text
-//       untouched, and the draft kept until the core accepts it
+//       untouched, and the words wait in a bubble until the core accepts them
 #[test]
 fn a_message_names_the_listed_skills_it_mentions() {
     let mut screen = plain_window();
@@ -244,7 +244,11 @@ fn a_message_names_the_listed_skills_it_mentions() {
     let chat = screen.sent_chat();
     assert_eq!(chat.skills, ["deploy", "review"]);
     assert_eq!(chat.text, text);
-    assert_eq!(screen.draft_text("thr-1"), text);
+    assert_eq!(screen.draft_text("thr-1"), "");
+    screen
+        .harness
+        .get_by_label("Message not yet in the conversation")
+        .get_by_label(text);
 }
 
 // Given: a draft that arrived by paste rather than by typing
