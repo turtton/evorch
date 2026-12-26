@@ -46,7 +46,26 @@ const ROOT_KEYS: &[&str] = &[
     "issue_submission",
     "discord",
     "federation",
+    "cloud",
 ];
+const CLOUD_KEYS: &[&str] = &[
+    "provider",
+    "region",
+    "monthly_budget_usd",
+    "budget_warn_percent",
+    "max_environments",
+    "at_cap",
+];
+pub(crate) const PROJECT_CLOUD_KEYS: &[&str] = &[
+    "enabled",
+    "provider",
+    "region",
+    "monthly_budget_usd",
+    "budget_warn_percent",
+    "max_environments",
+    "at_cap",
+];
+const CLOUD_CREDENTIAL_MESSAGE: &str = "a cloud provider token must not be stored in config (ADR 0056); store it in the credential store with `evorch cloud token set`";
 const PROVIDER_KEYS: &[&str] = &[
     "provider_type",
     "type",
@@ -362,6 +381,9 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
     validate_section(root, "pull_requests", PULL_REQUESTS_KEYS)?;
     validate_section(root, "issue_submission", ISSUE_SUBMISSION_KEYS)?;
     validate_section(root, "federation", FEDERATION_KEYS)?;
+    if let Some(cloud) = root.get("cloud").and_then(toml::Value::as_table) {
+        validate_cloud_keys(cloud, CLOUD_KEYS)?;
+    }
     validate_discord(root)?;
     validate_section(root, "core", &["idle_grace_secs", "restart"])?;
     if let Some(restart) = root
@@ -418,6 +440,26 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
         check_keys(retention, "storage.thread_retention", THREAD_RETENTION_KEYS)?;
     }
     validate_section(root, "orchestration", ORCHESTRATION_KEYS)
+}
+
+/// The keys of a user or project `[cloud]` table. A credential-like key is refused with the
+/// command that stores the token.
+pub(crate) fn validate_cloud_keys(
+    table: &toml::value::Table,
+    allowed: &[&str],
+) -> Result<(), ConfigError> {
+    reject_cloud_credentials(table)?;
+    check_keys(table, "cloud", allowed)
+}
+
+fn reject_cloud_credentials(table: &toml::value::Table) -> Result<(), ConfigError> {
+    if let Some(key) = table.keys().find(|key| is_credential_like(key)) {
+        return Err(ConfigError::InvalidField {
+            path: field_path("cloud", key),
+            message: CLOUD_CREDENTIAL_MESSAGE.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_run_js_scopes(run_js: &toml::value::Table) -> Result<(), ConfigError> {
@@ -616,6 +658,10 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
         }
     }
     strip_discord(root, &mut ignored)?;
+    if let Some(cloud) = root.get_mut("cloud").and_then(toml::Value::as_table_mut) {
+        reject_cloud_credentials(cloud)?;
+        retain_known(cloud, "cloud", CLOUD_KEYS, &mut ignored);
+    }
     if let Some(restart) = root
         .get_mut("core")
         .and_then(|v| v.get_mut("restart"))

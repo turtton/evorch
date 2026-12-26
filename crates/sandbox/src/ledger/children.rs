@@ -30,6 +30,8 @@ pub enum ChildKind {
     Renderer,
     /// The resident Claude Agent SDK bridge and its Claude Code child (ADR 0048).
     ClaudeAgentSdk,
+    /// A process a cloud provider runs for an exec stream (ADR 0056).
+    CloudProvider,
     Other,
 }
 
@@ -46,6 +48,7 @@ impl ChildKind {
             Self::RestartResolver => "restart-resolver",
             Self::Renderer => "renderer",
             Self::ClaudeAgentSdk => "claude-agent-sdk",
+            Self::CloudProvider => "cloud-provider",
             Self::Other => "other",
         }
     }
