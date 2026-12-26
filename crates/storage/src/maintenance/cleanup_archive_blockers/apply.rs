@@ -11,7 +11,8 @@ use super::super::offline::{enable_foreign_keys, lease_file, require_no_foreign_
 use super::backup::ensure_backup;
 use super::{
     CleanupPlan, Manifest, PLAN_KIND, PLAN_VERSION, SidebarBindings, enumerate, identity_of,
-    path_text, pending_question_notifications, plan_hash_of, require_current_schema, sha256_file,
+    path_text, pending_question_notifications, plan_hash_of, require_current_schema,
+    require_supported_platform, sha256_file,
 };
 use crate::StorageError;
 use crate::lane_control::{CloseLane, LaneCloseKind, LaneCloseOutcome, LaneCloser};
@@ -179,6 +180,7 @@ pub(super) fn apply_with(
     options: &CleanupApplyOptions,
     fault: Fault,
 ) -> Result<CleanupApplySummary, StorageError> {
+    require_supported_platform()?;
     let io = |error: std::io::Error| StorageError::Io(error.to_string());
     let db = options.db.canonicalize().map_err(io)?;
     let config = options.config_dir.canonicalize().map_err(io)?;

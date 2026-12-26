@@ -17,13 +17,14 @@
 //! evorch from starting; it is refused if maintenance holds the lease, and maintenance
 //! cannot start while an inspection holds it.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::maintenance::offline::lease_file;
 use crate::{Database, StorageError};
 
 /// A database opened by [`Database::open_for_inspection`]. The shared maintenance lease
@@ -50,15 +51,27 @@ impl Database {
     /// Fails like [`Database::open_read_only`], and when offline maintenance holds the
     /// maintenance lease.
     pub fn open_for_inspection(path: &Path) -> Result<InspectedDatabase, StorageError> {
+        #[cfg(not(windows))]
         let absolute = path
             .canonicalize()
             .map_err(|error| StorageError::Io(error.to_string()))?;
+        // Windows resolves nothing, and refuses a missing database before the lease is made.
+        #[cfg(windows)]
+        let absolute = {
+            if crate::db::checked_db(path)?.is_none() {
+                return Err(StorageError::Io(format!(
+                    "database does not exist: {}",
+                    path.display()
+                )));
+            }
+            path.to_path_buf()
+        };
         let lease = lease_file(&absolute)?;
         lease.try_lock_shared().map_err(|error| {
             StorageError::Serialization(format!("database is under offline maintenance: {error}"))
         })?;
         let conn = Connection::open_with_flags(
-            &absolute,
+            crate::db::checked_db_path(&absolute)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -67,24 +80,6 @@ impl Database {
             _lease: lease,
         })
     }
-}
-
-/// The maintenance lease writers and offline maintenance share, at the path
-/// `maintenance::offline` uses; created if it does not exist yet, as a starting writer
-/// would.
-fn lease_file(database: &Path) -> Result<File, StorageError> {
-    let mut name = database.as_os_str().to_owned();
-    name.push(".maintenance-lock");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(PathBuf::from(name))
-        .map_err(|error| StorageError::Io(error.to_string()))
 }
 
 #[cfg(test)]

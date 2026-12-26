@@ -812,7 +812,8 @@ fn spawn_extractor(db_path: &Path, sender: SyncSender<super::Command>) -> Option
         .name("thread-index-extract".into())
         .spawn(move || {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(&path, flags).and_then(|conn| {
+            let conn = crate::db::checked_db_path(&path).and_then(|path| {
+                let conn = Connection::open_with_flags(path, flags)?;
                 conn.busy_timeout(Duration::from_secs(5))?;
                 Ok(conn)
             });

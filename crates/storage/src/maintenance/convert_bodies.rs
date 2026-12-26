@@ -358,7 +358,10 @@ fn refuse_nonempty_wal(path: &Path) -> Result<(), StorageError> {
 }
 
 fn exclusive_connection(path: &Path) -> Result<Connection, StorageError> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = Connection::open_with_flags(
+        crate::db::checked_db_path(path)?,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
     // Before the first transaction: the pragma does nothing inside one.
     offline::enable_foreign_keys(&conn)?;
     conn.busy_timeout(Duration::ZERO)?;
@@ -554,6 +557,15 @@ fn run(
             "event_batch_rows must be 1..={}",
             events::MAX_BATCH_ROWS
         )));
+    }
+    // Windows refuses a named backup destination before any lease, SQLite open or space
+    // query, still as a failure of the backup stage.
+    #[cfg(windows)]
+    if options.apply
+        && let Some(backup) = &options.backup
+    {
+        progress.enter("backup");
+        offline::check_new_backup(path, backup)?;
     }
     progress.enter("lock");
     let _lease = if options.apply {

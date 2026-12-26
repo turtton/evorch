@@ -1,6 +1,8 @@
 //! Offline cursor-only rewrite. Never use Database::open here: it migrates.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -72,6 +74,7 @@ const SHARED_POLL: Duration = Duration::from_millis(50);
 pub struct ExclusiveLeases {
     db: File,
     root: File,
+    pin: RootPin,
 }
 
 /// Both locks held shared for the whole life of a running process.
@@ -79,26 +82,76 @@ pub struct ExclusiveLeases {
 pub struct SharedLeases {
     db: File,
     root: File,
+    pin: RootPin,
 }
 
-fn root_lease_file(ownership_root: &Path) -> Result<File, StorageError> {
+/// Windows: the handle which keeps the private ownership root from being renamed or replaced
+/// while a lock inside it is held. It lives as long as that lock. Unix holds nothing.
+#[derive(Debug)]
+pub(super) struct RootPin(#[cfg(windows)] pub(super) File);
+
+impl RootPin {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            self.0.try_clone().map(Self)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self())
+        }
+    }
+}
+
+/// Windows: creates the ownership root as a private directory, or accepts an existing private
+/// one, and pins it before anything inside is opened. An existing ACL is never repaired.
+#[cfg(windows)]
+pub(super) fn private_root(root: &Path) -> std::io::Result<RootPin> {
+    if let Some(parent) = root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    windows_security::ensure_private(root)?;
+    windows_security::open_private(root).map(RootPin)
+}
+
+/// Opens or creates a lock file, readable and writable by the current user only.
+fn lock_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        windows_security::private_file(path, windows_security::Disposition::OpenOrCreate)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
+fn root_lease_file(ownership_root: &Path) -> Result<(File, RootPin), StorageError> {
     let io = |error: std::io::Error| StorageError::Io(error.to_string());
-    fs::create_dir_all(ownership_root).map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(ownership_root, fs::Permissions::from_mode(0o700)).map_err(io)?;
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(ownership_root.join(".ownership-lock"))
-        .map_err(io)
+    #[cfg(windows)]
+    let pin = private_root(ownership_root).map_err(io)?;
+    #[cfg(not(windows))]
+    let pin = {
+        fs::create_dir_all(ownership_root).map_err(io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(ownership_root, fs::Permissions::from_mode(0o700)).map_err(io)?;
+        }
+        RootPin()
+    };
+    let lock = lock_file(&ownership_root.join(".ownership-lock")).map_err(io)?;
+    Ok((lock, pin))
 }
 
 fn would_block(error: &fs::TryLockError) -> bool {
@@ -126,9 +179,9 @@ pub fn try_exclusive(
         Err(error) => return Err(lock_error("database", error)),
     }
     // A failure below drops `db`, which releases its lock.
-    let root = root_lease_file(ownership_root)?;
+    let (root, pin) = root_lease_file(ownership_root)?;
     match root.try_lock() {
-        Ok(()) => Ok(Some(ExclusiveLeases { db, root })),
+        Ok(()) => Ok(Some(ExclusiveLeases { db, root, pin })),
         Err(error) if would_block(&error) => Ok(None),
         Err(error) => Err(lock_error("ownership root", error)),
     }
@@ -154,7 +207,12 @@ fn lock_shared_within(file: &File, what: &str, max_wait: Duration) -> Result<(),
     }
 }
 
-fn shared_pair(db: File, root: File, max_wait: Duration) -> Result<SharedLeases, StorageError> {
+fn shared_pair(
+    db: File,
+    root: File,
+    pin: RootPin,
+    max_wait: Duration,
+) -> Result<SharedLeases, StorageError> {
     // A failure of the root lock drops `db` and with it the database lock.
     let started = std::time::Instant::now();
     lock_shared_within(&db, "database", max_wait)?;
@@ -163,7 +221,7 @@ fn shared_pair(db: File, root: File, max_wait: Duration) -> Result<SharedLeases,
         "ownership root",
         max_wait.saturating_sub(started.elapsed()),
     )?;
-    Ok(SharedLeases { db, root })
+    Ok(SharedLeases { db, root, pin })
 }
 
 /// Take both locks shared, within one total `max_wait` budget. Nothing stays
@@ -177,8 +235,8 @@ pub fn shared_with_wait(
     max_wait: Duration,
 ) -> Result<SharedLeases, StorageError> {
     let db = lease_file(db_path)?;
-    let root = root_lease_file(ownership_root)?;
-    shared_pair(db, root, max_wait)
+    let (root, pin) = root_lease_file(ownership_root)?;
+    shared_pair(db, root, pin, max_wait)
 }
 
 impl ExclusiveLeases {
@@ -192,12 +250,12 @@ impl ExclusiveLeases {
     /// Fails when another process holds a lock exclusively for `max_wait`; then
     /// nothing stays locked.
     pub fn downgrade(self, max_wait: Duration) -> Result<SharedLeases, StorageError> {
-        let Self { db, root } = self;
+        let Self { db, root, pin } = self;
         // Release both before waiting so two starting processes cannot wait on each other.
         db.unlock()
             .and_then(|()| root.unlock())
             .map_err(|error| StorageError::Io(error.to_string()))?;
-        shared_pair(db, root, max_wait)
+        shared_pair(db, root, pin, max_wait)
     }
 }
 
@@ -207,6 +265,7 @@ impl ExclusiveLeases {
 pub struct RecoveryStartupComplete {
     db: File,
     root: File,
+    pin: RootPin,
 }
 
 impl RecoveryStartupComplete {
@@ -223,6 +282,10 @@ impl RecoveryStartupComplete {
                 .map_err(|e| StorageError::Io(e.to_string()))?,
             root: self
                 .root
+                .try_clone()
+                .map_err(|e| StorageError::Io(e.to_string()))?,
+            pin: self
+                .pin
                 .try_clone()
                 .map_err(|e| StorageError::Io(e.to_string()))?,
         })
@@ -251,7 +314,17 @@ pub(super) fn same_lease(file: &File, path: &Path) -> Result<(), StorageError> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        let held = windows_security::object_info(file).map_err(io)?;
+        let (_, target) = windows_security::open_object(path).map_err(io)?;
+        if held.id != target.id {
+            return Err(invalid("recovery startup lease identity mismatch"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, path);
         Err(invalid(
@@ -273,6 +346,10 @@ impl SharedLeases {
         Ok(RecoveryStartupComplete {
             db: self.db_lease()?,
             root: self.root_lease()?,
+            pin: self
+                .pin
+                .try_clone()
+                .map_err(|error| StorageError::Io(error.to_string()))?,
         })
     }
 
@@ -317,16 +394,7 @@ pub fn improvement_lease(db_path: &Path) -> Result<Option<File>, StorageError> {
 
 fn service_lease(db_path: &Path, suffix: &str) -> Result<Option<File>, StorageError> {
     let path = sibling_path(db_path, suffix)?;
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .map_err(|error| StorageError::Io(error.to_string()))?;
+    let file = lock_file(&path).map_err(|error| StorageError::Io(error.to_string()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(error) if would_block(&error) => Ok(None),
@@ -339,7 +407,13 @@ pub(super) fn lease_path(path: &Path) -> Result<PathBuf, StorageError> {
 }
 
 /// `<canonical db path><suffix>`; the database need not exist yet.
+///
+/// Windows does not resolve the name: it refuses any spelling but the canonical one before a
+/// lock file is made beside it.
 pub(super) fn sibling_path(path: &Path, suffix: &str) -> Result<PathBuf, StorageError> {
+    #[cfg(windows)]
+    let canonical = crate::db::checked_db_path(path)?;
+    #[cfg(not(windows))]
     let canonical = path
         .canonicalize()
         .or_else(|_| {
@@ -359,21 +433,18 @@ pub(super) fn sibling_path(path: &Path, suffix: &str) -> Result<PathBuf, Storage
     Ok(name.into())
 }
 
-pub(super) fn lease_file(path: &Path) -> Result<File, StorageError> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(lease_path(path)?)
-        .map_err(|error| StorageError::Io(error.to_string()))
+/// The maintenance lease writers, inspection and offline maintenance share; created if it
+/// does not exist yet, as a starting writer would.
+pub(crate) fn lease_file(path: &Path) -> Result<File, StorageError> {
+    lock_file(&lease_path(path)?).map_err(|error| StorageError::Io(error.to_string()))
 }
 
 pub(super) fn preview_lease(path: &Path) -> Result<File, StorageError> {
-    let lease = match File::open(lease_path(path)?) {
+    #[cfg(windows)]
+    let opened = windows_security::open_private_file(&lease_path(path)?);
+    #[cfg(not(windows))]
+    let opened = File::open(lease_path(path)?);
+    let lease = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(invalid(
@@ -438,6 +509,12 @@ pub fn strip_task_progress_cursor(
     if !path.is_file() {
         return Err(invalid("database does not exist"));
     }
+    crate::db::checked_db_path(path)?;
+    if options.apply
+        && let Some(backup) = &options.backup
+    {
+        check_new_backup(path, backup)?;
+    }
     let _lease = if options.apply {
         let lease = lease_file(path)?;
         lease.try_lock().map_err(|error| {
@@ -455,7 +532,7 @@ pub fn strip_task_progress_cursor(
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let (conn, preview_files) = if options.apply {
-        let conn = Connection::open_with_flags(path, flags)?;
+        let conn = Connection::open_with_flags(crate::db::checked_db_path(path)?, flags)?;
         enable_foreign_keys(&conn)?;
         (conn, None)
     } else {
@@ -528,31 +605,14 @@ pub fn strip_task_progress_cursor(
             .unwrap_or(Path::new("."));
         // Include source scratch too even on the same volume.
         require_space(backup_parent, space_basis.saturating_mul(4))?;
-        let mut file_options = OpenOptions::new();
-        file_options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            file_options.mode(0o600);
-        }
-        let reserved = file_options
-            .open(&backup)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        drop(reserved);
-        conn.execute(
-            "VACUUM INTO ?1",
-            [backup
-                .to_str()
-                .ok_or_else(|| invalid("backup path must be UTF-8"))?],
-        )?;
-        let check = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let reserved = reserve_backup(path, &backup)?;
+        reserved.vacuum_from(&conn)?;
+        let check = reserved.open_read_only()?;
         let integrity: String = check.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         if integrity != "ok" {
             return Err(invalid("backup integrity check failed; source unchanged"));
         }
-        File::open(&backup)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| StorageError::Io(error.to_string()))?;
+        reserved.sync()?;
         summary.backup = Some(backup);
     }
     let through: i64 = conn.query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |row| {
@@ -584,6 +644,129 @@ pub fn strip_task_progress_cursor(
         .map_err(|error| StorageError::Io(error.to_string()))?
         .len();
     Ok(summary)
+}
+
+/// Windows: a backup is a new `.db` file with a plain name, spelled as the database's own
+/// directory followed by that name. Anything else could be a file SQLite or evorch uses.
+#[cfg(windows)]
+fn check_backup_name(db: &Path, backup: &Path) -> Result<(), StorageError> {
+    let accepted = db
+        .to_str()
+        .zip(backup.to_str())
+        .and_then(|(db, backup)| backup.strip_prefix(&db[..=db.rfind('\\')?]))
+        .is_some_and(|name| {
+            name.ends_with(".db") && windows_security::plain_file_name(name.as_ref())
+        });
+    if !accepted {
+        return Err(invalid(format!(
+            "backup {} is refused: give a new .db file name in the directory of {}, spelled the same way",
+            backup.display(),
+            db.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Windows: checks a backup destination the caller named before any lease is taken or SQLite
+/// is opened, so that a refusal changes nothing. Unix has no check here.
+pub(super) fn check_new_backup(db: &Path, backup: &Path) -> Result<(), StorageError> {
+    #[cfg(windows)]
+    {
+        crate::db::checked_db_path(db)?;
+        check_backup_name(db, backup)?;
+        match windows_security::open_object(backup) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(StorageError::Io(format!(
+                    "backup {} already exists; nothing is overwritten",
+                    backup.display()
+                )));
+            }
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        }
+        crate::db::check_sidecars(backup)?;
+    }
+    #[cfg(not(windows))]
+    let _ = (db, backup);
+    Ok(())
+}
+
+/// A new, empty, private file which `VACUUM INTO` fills. Windows keeps the handle which
+/// created it until the copy is verified and synced, so no other file can take its place.
+pub(super) struct ReservedBackup<'a> {
+    path: &'a Path,
+    #[cfg(windows)]
+    file: File,
+}
+
+pub(super) fn reserve_backup<'a>(
+    db: &Path,
+    backup: &'a Path,
+) -> Result<ReservedBackup<'a>, StorageError> {
+    let io = |error: std::io::Error| StorageError::Io(error.to_string());
+    #[cfg(windows)]
+    {
+        check_backup_name(db, backup)?;
+        let file = windows_security::private_file(backup, windows_security::Disposition::CreateNew)
+            .map_err(io)?;
+        Ok(ReservedBackup { path: backup, file })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = db;
+        let mut file_options = OpenOptions::new();
+        file_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file_options.mode(0o600);
+        }
+        drop(file_options.open(backup).map_err(io)?);
+        Ok(ReservedBackup { path: backup })
+    }
+}
+
+impl ReservedBackup<'_> {
+    pub(super) fn vacuum_from(&self, conn: &Connection) -> Result<(), StorageError> {
+        crate::db::check_sidecars(self.path)?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            [self
+                .path
+                .to_str()
+                .ok_or_else(|| invalid("backup path must be UTF-8"))?],
+        )?;
+        Ok(())
+    }
+
+    /// The read-only connection which verifies the copy.
+    pub(super) fn open_read_only(&self) -> Result<Connection, StorageError> {
+        crate::db::check_sidecars(self.path)?;
+        Ok(Connection::open_with_flags(
+            self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    }
+
+    /// Makes the verified copy durable. Windows first confirms that the name still refers to
+    /// the reserved file.
+    pub(super) fn sync(self) -> Result<(), StorageError> {
+        let io = |error: std::io::Error| StorageError::Io(error.to_string());
+        #[cfg(windows)]
+        {
+            let (_, found) = windows_security::open_object(self.path).map_err(io)?;
+            if found.id != windows_security::object_info(&self.file).map_err(io)?.id {
+                return Err(invalid("backup file was replaced; source unchanged"));
+            }
+            self.file.sync_all().map_err(io)
+        }
+        #[cfg(not(windows))]
+        {
+            File::open(self.path)
+                .and_then(|file| file.sync_all())
+                .map_err(io)
+        }
+    }
 }
 
 fn preview(conn: &Connection) -> Result<StripSummary, StorageError> {
@@ -633,7 +816,11 @@ pub(super) fn available_space(path: &Path) -> Result<u64, StorageError> {
             rustix::fs::statvfs(path).map_err(|error| StorageError::Io(error.to_string()))?;
         Ok(info.f_bavail.saturating_mul(info.f_frsize))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_security::available_space(path).map_err(|error| StorageError::Io(error.to_string()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Err(invalid(
@@ -699,6 +886,10 @@ impl PreviewFiles {
 pub(super) fn read_only_preview_connection(
     path: &Path,
 ) -> Result<(Connection, PreviewFiles), StorageError> {
+    // Windows uses the checked name itself; a missing database fails at its stamp or open.
+    #[cfg(windows)]
+    let absolute = crate::db::checked_db_path(path)?;
+    #[cfg(not(windows))]
     let absolute = path
         .canonicalize()
         .map_err(|error| StorageError::Io(error.to_string()))?;

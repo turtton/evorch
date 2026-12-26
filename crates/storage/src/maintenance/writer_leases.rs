@@ -1,11 +1,15 @@
 //! Writer authority is independent of the shared/exclusive maintenance protocol.
+#[cfg(windows)]
+use super::offline::private_root;
 use super::{
     invalid,
-    offline::{same_lease, sibling_path},
+    offline::{RootPin, same_lease, sibling_path},
 };
 use crate::StorageError;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
@@ -15,10 +19,16 @@ use std::{
 pub const WRITER_LEASE_WAIT: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(10);
 
+/// What tells one database file from another once it exists.
+#[cfg(not(windows))]
+type Identity = fs::Metadata;
+#[cfg(windows)]
+type Identity = windows_security::FileId;
+
 #[derive(Debug, Clone)]
 pub struct DbWriterLease {
     lock: Arc<File>,
-    identity: Arc<OnceLock<fs::Metadata>>,
+    identity: Arc<OnceLock<Identity>>,
     // The writer keeps root authority through startup failure and final writer join.
     root: Option<Arc<(File, File, PathBuf)>>,
     path: PathBuf,
@@ -32,16 +42,46 @@ fn io(error: std::io::Error) -> StorageError {
     StorageError::Io(error.to_string())
 }
 fn open(path: &Path) -> Result<File, StorageError> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        windows_security::private_file(path, windows_security::Disposition::OpenOrCreate)
+            .map_err(io)
     }
-    options.open(path).map_err(io)
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        options.open(path).map_err(io)
+    }
+}
+/// The identity of a database which may not have been created yet. Unix: any failure to stat
+/// counts as not created; `validate` and `bind_identity` stat again.
+#[cfg(not(windows))]
+fn current_identity(path: &Path) -> Result<Option<Identity>, StorageError> {
+    Ok(fs::metadata(path).ok())
+}
+/// Windows: only a missing database is "not created"; every other failure refuses.
+#[cfg(windows)]
+fn current_identity(path: &Path) -> Result<Option<Identity>, StorageError> {
+    Ok(crate::db::checked_db(path)?.map(|info| info.id))
+}
+/// The identity of a database which must exist.
+fn existing_identity(path: &Path) -> Result<Identity, StorageError> {
+    #[cfg(windows)]
+    {
+        current_identity(path)?.ok_or_else(|| io(std::io::ErrorKind::NotFound.into()))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::metadata(path).map_err(io)
+    }
 }
 fn wait_lock(
     file: &File,
@@ -73,8 +113,8 @@ impl DbWriterLease {
     }
     fn from_lock(path: &Path, lock: File) -> Result<Self, StorageError> {
         let identity = Arc::new(OnceLock::new());
-        if let Ok(metadata) = fs::metadata(path) {
-            let _ = identity.set(metadata);
+        if let Some(current) = current_identity(path)? {
+            let _ = identity.set(current);
         }
         let lease = Self {
             lock: Arc::new(lock),
@@ -87,7 +127,7 @@ impl DbWriterLease {
     }
     pub(crate) fn bind_identity(&self, path: &Path) -> Result<(), StorageError> {
         // Never open the SQLite file ourselves: closing another FD can release its POSIX locks.
-        let _ = self.identity.set(fs::metadata(path).map_err(io)?);
+        let _ = self.identity.set(existing_identity(path)?);
         self.validate(path)
     }
     pub(crate) fn validate(&self, path: &Path) -> Result<(), StorageError> {
@@ -98,7 +138,7 @@ impl DbWriterLease {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let current = fs::metadata(path).map_err(io)?;
+                let current = existing_identity(path)?;
                 if current.nlink() != 1 {
                     return Err(invalid(
                         "hard-linked database cannot establish unique writer lock identity",
@@ -107,6 +147,11 @@ impl DbWriterLease {
                 if held.dev() != current.dev() || held.ino() != current.ino() {
                     return Err(invalid("DB writer identity mismatch"));
                 }
+            }
+            // The link count was checked with the name.
+            #[cfg(windows)]
+            if existing_identity(path)? != *held {
+                return Err(invalid("DB writer identity mismatch"));
             }
         }
         same_lease(&self.lock, &sibling_path(path, ".writer-lock")?)
@@ -127,14 +172,23 @@ impl WriterLeases {
         wait_lock(&lock, wait, pause)?;
         let mut db = DbWriterLease::from_lock(db, lock)?;
         let root = (|| {
+            #[cfg(not(windows))]
             fs::create_dir_all(root).map_err(io)?;
+            #[cfg(windows)]
+            let pin = private_root(root).map_err(io)?;
             let lock = open(&root.join(".ownership-writer-lock"))?;
             match lock.try_lock() {
-                Ok(()) => Ok(Some(Arc::new((
-                    lock,
-                    File::open(root).map_err(io)?,
-                    root.canonicalize().map_err(io)?,
-                )))),
+                Ok(()) => {
+                    #[cfg(not(windows))]
+                    let directory = File::open(root).map_err(io)?;
+                    #[cfg(windows)]
+                    let directory = pin.0;
+                    Ok(Some(Arc::new((
+                        lock,
+                        directory,
+                        root.canonicalize().map_err(io)?,
+                    ))))
+                }
                 Err(fs::TryLockError::WouldBlock) => Ok(None),
                 Err(error) => Err(invalid(format!("root writer lease unavailable: {error}"))),
             }
@@ -195,6 +249,7 @@ impl WriterLeases {
 pub struct ExclusiveWriterProof {
     _db: File,
     _root: File,
+    _pin: RootPin,
 }
 
 /// # Errors
@@ -211,7 +266,13 @@ pub fn exclusive_writer_proof(
         ))
     })?;
     same_lease(&lock, &db_path)?;
-    fs::create_dir_all(root).map_err(io)?;
+    #[cfg(windows)]
+    let pin = private_root(root).map_err(io)?;
+    #[cfg(not(windows))]
+    let pin = {
+        fs::create_dir_all(root).map_err(io)?;
+        RootPin()
+    };
     if !root.is_dir() {
         return Err(invalid("the ownership root is not a directory"));
     }
@@ -227,6 +288,7 @@ pub fn exclusive_writer_proof(
     Ok(ExclusiveWriterProof {
         _db: lock,
         _root: root,
+        _pin: pin,
     })
 }
 
@@ -267,14 +329,19 @@ mod tests {
             ..Default::default()
         }
     }
+    /// A root the leases create themselves: Windows refuses a directory made by anything else.
+    fn root(dir: &Path) -> PathBuf {
+        dir.join("root")
+    }
     #[test]
     fn exclusive_core_blocks_direct_writer_but_not_inspection() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path(), "events.db");
         drop(Storage::open(config.clone()).unwrap());
-        let leases = WriterLeases::acquire(&config.db_path, dir.path(), Duration::ZERO).unwrap();
+        let leases =
+            WriterLeases::acquire(&config.db_path, &root(dir.path()), Duration::ZERO).unwrap();
         let maintenance =
-            crate::shared_with_wait(&config.db_path, dir.path(), Duration::ZERO).unwrap();
+            crate::shared_with_wait(&config.db_path, &root(dir.path()), Duration::ZERO).unwrap();
         let writer = Storage::open_with_writer_lease(
             config.clone(),
             maintenance.db_lease().unwrap(),
@@ -283,12 +350,16 @@ mod tests {
         .unwrap();
         assert!(Database::open_for_inspection(&config.db_path).is_ok());
         assert!(Storage::open(config.clone()).is_err());
-        assert!(WriterLeases::acquire(&config.db_path, dir.path(), Duration::ZERO).is_err());
+        assert!(WriterLeases::acquire(&config.db_path, &root(dir.path()), Duration::ZERO).is_err());
         drop(leases);
         // The writer keeps its exact DB lock even after bootstrap drops its copy.
         assert!(Storage::open(config.clone()).is_err());
-        let other = WriterLeases::acquire(&dir.path().join("other.db"), dir.path(), Duration::ZERO)
-            .unwrap();
+        let other = WriterLeases::acquire(
+            &dir.path().join("other.db"),
+            &root(dir.path()),
+            Duration::ZERO,
+        )
+        .unwrap();
         assert!(
             !other.has_root_writer(),
             "root lock must outlive the writer too"
@@ -296,9 +367,13 @@ mod tests {
         drop(other);
         writer.close();
         assert!(
-            WriterLeases::acquire(&dir.path().join("other.db"), dir.path(), Duration::ZERO)
-                .unwrap()
-                .has_root_writer()
+            WriterLeases::acquire(
+                &dir.path().join("other.db"),
+                &root(dir.path()),
+                Duration::ZERO
+            )
+            .unwrap()
+            .has_root_writer()
         );
         assert!(Storage::open(config).is_ok());
     }
@@ -307,10 +382,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         drop(Storage::open(config(dir.path(), "a.db")).unwrap());
         drop(Storage::open(config(dir.path(), "b.db")).unwrap());
-        let a =
-            WriterLeases::acquire(&dir.path().join("a.db"), dir.path(), Duration::ZERO).unwrap();
-        let b =
-            WriterLeases::acquire(&dir.path().join("b.db"), dir.path(), Duration::ZERO).unwrap();
+        let root = root(dir.path());
+        let a = WriterLeases::acquire(&dir.path().join("a.db"), &root, Duration::ZERO).unwrap();
+        let b = WriterLeases::acquire(&dir.path().join("b.db"), &root, Duration::ZERO).unwrap();
         assert!(a.authority().is_some());
         assert!(b.authority().is_none());
         drop(a);
@@ -318,7 +392,7 @@ mod tests {
         assert!(Storage::open(config(dir.path(), "b.db")).is_err());
         drop(b);
         assert!(
-            WriterLeases::acquire(&dir.path().join("b.db"), dir.path(), Duration::ZERO)
+            WriterLeases::acquire(&dir.path().join("b.db"), &root, Duration::ZERO)
                 .unwrap()
                 .authority()
                 .is_some()
@@ -330,9 +404,10 @@ mod tests {
         let config = config(dir.path(), "events.db");
         let mut direct = Some(Storage::open(config.clone()).unwrap());
         let mut waits = Vec::new();
+        let root = root(dir.path());
         let leases = WriterLeases::acquire_with_wait(
             &config.db_path,
-            dir.path(),
+            &root,
             WRITER_LEASE_WAIT,
             |duration| {
                 waits.push(duration);
@@ -343,7 +418,7 @@ mod tests {
         assert_eq!(waits, vec![POLL]);
         let mut waited = Duration::ZERO;
         assert!(
-            WriterLeases::acquire_with_wait(&config.db_path, dir.path(), WRITER_LEASE_WAIT, |d| {
+            WriterLeases::acquire_with_wait(&config.db_path, &root, WRITER_LEASE_WAIT, |d| {
                 waited += d
             })
             .is_err()
@@ -357,20 +432,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("events.db");
         drop(Storage::open(config(dir.path(), "events.db")).unwrap());
-        let leases = WriterLeases::acquire(&db, dir.path(), Duration::ZERO).unwrap();
+        let root = root(dir.path());
+        let leases = WriterLeases::acquire(&db, &root, Duration::ZERO).unwrap();
         let authority = leases.authority().unwrap();
-        assert!(authority.validate(&db, dir.path()).is_ok());
+        assert!(authority.validate(&db, &root).is_ok());
         let other = dir.path().join("other");
         fs::create_dir(&other).unwrap();
         assert!(authority.validate(&db, &other).is_err());
         let other_db = dir.path().join("other.db");
         File::create(&other_db).unwrap();
-        assert!(authority.validate(&other_db, dir.path()).is_err());
+        assert!(authority.validate(&other_db, &root).is_err());
         fs::rename(&db, dir.path().join("old.db")).unwrap();
         File::create(&db).unwrap();
-        assert!(authority.validate(&db, dir.path()).is_err());
+        assert!(authority.validate(&db, &root).is_err());
     }
-    #[cfg(unix)]
     #[test]
     fn hard_link_aliases_cannot_split_db_writer_lock_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -378,7 +453,7 @@ mod tests {
         drop(Storage::open(config.clone()).unwrap());
         let alias = dir.path().join("alias.db");
         fs::hard_link(&config.db_path, &alias).unwrap();
-        assert!(WriterLeases::acquire(&alias, dir.path(), Duration::ZERO).is_err());
+        assert!(WriterLeases::acquire(&alias, &root(dir.path()), Duration::ZERO).is_err());
         assert!(Storage::open(config).is_err());
     }
 }

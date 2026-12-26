@@ -686,6 +686,8 @@ fn compression_uses_writer_policy_and_recomputes_accounting() {
     }
 }
 
+// providers does not build on Windows yet (#1954).
+#[cfg(unix)]
 #[test]
 fn compaction_leaves_saved_conversations_byte_identical_and_foreign_keys_intact() {
     // Conversations are `run_messages` rows whose skeletons are compressed when written,
