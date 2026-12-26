@@ -322,3 +322,36 @@ fn the_end_of_a_woken_lane_root_says_whether_its_input_was_received() {
         assert!(reason.contains("no tool was run again"), "{reason}");
     }
 }
+
+fn plan(unanswered_first: bool) -> FinishedPlan {
+    FinishedPlan {
+        phase: FinishedPhase::Error,
+        unknown: true,
+        completed: None,
+        lane: LaneAccept::None,
+        unanswered_first,
+    }
+}
+
+// Given: histories that hold user input only, and one that holds an answer
+// When: the range a finished run's checkpoint takes input from is asked for
+// Then: a run whose first request got no adopted answer takes everything after its first input,
+//       every other run stops where its current input starts, and a first input alone leaves
+//       nothing to deliver
+#[test]
+fn an_unanswered_first_request_puts_everything_after_the_first_input_into_the_checkpoint() {
+    let system = text(Role::System, "rules");
+    let one = vec![system.clone(), user("goal"), user("new")];
+    let two = vec![system.clone(), user("goal"), user("earlier"), user("new")];
+    assert_eq!(bounds(&one, None, &plan(true)), (2, 3));
+    assert_eq!(bounds(&two, None, &plan(true)), (2, 4));
+
+    let answered = vec![user("goal"), assistant("done"), user("new")];
+    assert_eq!(bounds(&answered, None, &plan(false)), (1, 2));
+    assert_eq!(bounds(&two, None, &plan(false)), (2, 2));
+
+    let first_only = vec![system, user("goal")];
+    assert!(!delivers_input(&first_only, None, &plan(true)));
+    assert!(delivers_input(&one, None, &plan(true)));
+    assert!(delivers_input(&answered, None, &plan(false)));
+}

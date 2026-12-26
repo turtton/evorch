@@ -18,6 +18,7 @@ use runtime::{
 };
 use sandbox::credential::CredentialStore;
 use sandbox::{BwrapSandbox, DirectSandbox, Sandbox, SandboxConfig};
+use storage::eval_sample::sha256_hex;
 use tools::ToolExecutor;
 
 use crate::changes::{self, Changes};
@@ -38,6 +39,9 @@ const OVERLAY_FORBIDDEN_KEYS: [&str; 3] = ["eval", "tools", "comment_checker"];
 const COMMON_ALLOWED_KEYS: [&str; 4] = ["agents", "routing", "role_profile", "role_profiles"];
 pub const BASELINE: &str = "baseline";
 pub const CANDIDATE: &str = "candidate";
+const CHANGED_AFTER_START: &str = "the sample, overlays, configuration or prompt presets changed \
+     after eval_start pinned them, or this core no longer holds that start's approval; nothing \
+     was run. Run eval_start again to pin the current ones";
 
 pub(crate) mod preflight;
 
@@ -88,6 +92,9 @@ pub struct RunnerDeps {
     pub models: Option<FixedModels>,
     /// `None` opens `<user config dir>/credentials`.
     pub credentials: Option<Arc<dyn CredentialStore>>,
+    /// The configurations `eval_start` checked and pinned: the run then loads
+    /// none. `None` loads them, and `--approved-digest` must hash what is loaded.
+    pub pinned: Option<Box<pins::PinnedRun>>,
     pub catalog: Option<Arc<catalog::ModelCatalog>>,
     /// The product host's shared budget; standalone or direct test replays
     /// do not create a budget or discover a user manager.
@@ -127,6 +134,8 @@ pub enum EvalError {
     Common(String),
     #[error("the comparison is not valid: {0}")]
     Comparison(String),
+    #[error("the judge settings could not be kept for the reports: {0}; nothing was run")]
+    JudgeSnapshot(#[source] std::io::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -186,7 +195,7 @@ pub async fn run(
 /// evaluation's original result. No report is delivered with --keep-workspace.
 pub async fn run_with_cleanup(
     args: EvalArgs,
-    deps: RunnerDeps,
+    mut deps: RunnerDeps,
     mut on_run: impl FnMut(&RunReport),
     mut on_cleanup: impl FnMut(&Path, &crate::cleanup::Report),
 ) -> Result<Evaluation, EvalError> {
@@ -221,62 +230,104 @@ pub async fn run_with_cleanup(
                 })?;
         (thread, sample.map(output::PinnedSample::of))
     };
-    let base = load_config(user_config_dir.as_deref(), None, None)?;
+    let pinned = deps.pinned.take();
+    if let Some(pinned) = &pinned
+        && args.approved_digest.as_ref() != Some(&pinned.digest)
+    {
+        return Err(EvalError::Usage(
+            "the pinned configuration is not the one this run was approved for; nothing was run"
+                .into(),
+        ));
+    }
+    // A pinned run takes its configurations from memory and never loads them again.
+    let held = pinned.is_some();
+    let base = match &pinned {
+        Some(pinned) => pinned.user.clone(),
+        None => load_config(user_config_dir.as_deref(), None, None)?,
+    };
     let common = args
         .common
         .as_deref()
-        .map(|path| read_common(path, user_config_dir.as_deref()))
+        .map(|path| read_common(path, user_config_dir.as_deref(), held))
         .transpose()?;
     let candidate = args
         .candidate
         .as_deref()
-        .map(|path| read_overlay(path, user_config_dir.as_deref()))
+        .map(|path| read_overlay(path, user_config_dir.as_deref(), held))
         .transpose()?;
     let (baseline_overlay, candidate_overlay) = pins::compose(common.as_ref(), candidate.as_ref());
     // Everything below that can refuse the comparison runs before any
     // preflight or replay, so a refused evaluation makes no provider request.
     let probe = pins::Probe::prepare(&thread).map_err(EvalError::Usage)?;
     let project = Some(probe.project_dir.as_path());
-    let baseline_config = load_config(
-        user_config_dir.as_deref(),
-        project,
-        baseline_overlay.as_ref(),
-    )
-    .map_err(|error| match common {
-        Some(_) => EvalError::Common(error.to_string()),
-        None => EvalError::Config(error),
-    })?;
+    let (baseline_config, candidate_config) = match &pinned {
+        Some(pinned) => (pinned.baseline.clone(), pinned.candidate.clone()),
+        None => {
+            let baseline = load_config(
+                user_config_dir.as_deref(),
+                project,
+                baseline_overlay.as_ref(),
+            )
+            .map_err(|error| match common {
+                Some(_) => EvalError::Common(error.to_string()),
+                None => EvalError::Config(error),
+            })?;
+            let candidate = candidate_overlay
+                .as_ref()
+                .map(|value| {
+                    load_config(user_config_dir.as_deref(), project, Some(value))
+                        .map_err(|error| EvalError::Overlay(error.to_string()))
+                })
+                .transpose()?;
+            (baseline, candidate)
+        }
+    };
     let builtin = BuiltinCatalog::for_evaluation()
         .map_err(|error| EvalError::Comparison(error.to_string()))?;
-    let (swapped_roles, changes, candidate_config) = match &candidate_overlay {
-        Some(value) => {
-            let candidate_config = load_config(user_config_dir.as_deref(), project, Some(value))
-                .map_err(|error| EvalError::Overlay(error.to_string()))?;
-            let changes = changes::derive(&baseline_config, &candidate_config, &builtin)
+    let (swapped_roles, changes) = match &candidate_config {
+        Some(candidate_config) => {
+            let changes = changes::derive(&baseline_config, candidate_config, &builtin)
                 .map_err(EvalError::Comparison)?;
-            let swapped = roles::swapped_roles(&baseline_config, &candidate_config);
-            (swapped, changes, Some(candidate_config))
+            let swapped = roles::swapped_roles(&baseline_config, candidate_config);
+            (swapped, changes)
         }
-        None => (Vec::new(), Changes::default(), None),
+        None => (Vec::new(), Changes::default()),
     };
-    let inputs = pins::collect(
-        user_config_dir.as_deref(),
-        &probe.project_dir,
-        sample.as_ref().map(|sample| sample.hash.clone()),
-        common.as_ref(),
-        candidate.as_ref(),
-    )
-    .map_err(EvalError::Usage)?;
-    if let Some(approved) = &args.approved_digest
-        && *approved != inputs.digest()
-    {
-        return Err(EvalError::Usage(
-            "the sample, overlays, configuration or prompt presets changed after eval_start \
-             pinned them; nothing was run. Run eval_start again to pin the current ones"
-                .into(),
-        ));
-    }
-    let pinned = pins::Pins::new(
+    let sample_hash = sample.as_ref().map(|sample| sample.hash.clone());
+    let inputs = match &pinned {
+        Some(pinned) => {
+            let text_hash = |overlay: &Option<Overlay>| {
+                overlay
+                    .as_ref()
+                    .map(|overlay| sha256_hex(overlay.text.as_bytes()))
+            };
+            if sample_hash != pinned.inputs.sample_hash
+                || text_hash(&common) != pinned.inputs.common_hash
+                || text_hash(&candidate) != pinned.inputs.candidate_hash
+            {
+                return Err(EvalError::Usage(CHANGED_AFTER_START.into()));
+            }
+            pinned.inputs.clone()
+        }
+        None => {
+            let inputs = pins::collect_from(
+                user_config_dir.as_deref(),
+                sample_hash,
+                common.as_ref(),
+                candidate.as_ref(),
+                &baseline_config,
+                candidate_config.as_ref(),
+            )
+            .map_err(EvalError::Usage)?;
+            if let Some(approved) = &args.approved_digest
+                && *approved != inputs.digest()
+            {
+                return Err(EvalError::Usage(CHANGED_AFTER_START.into()));
+            }
+            inputs
+        }
+    };
+    let manifest_pins = pins::Pins::new(
         inputs.clone(),
         pins::Build::current(&builtin),
         thread.role.name(),
@@ -285,12 +336,24 @@ pub async fn run_with_cleanup(
     );
     let inputs_guard = pins::Guard {
         user_config_dir: user_config_dir.clone(),
-        project_root: probe.project_dir.clone(),
-        common: common.clone(),
-        candidate: candidate.clone(),
         pinned: inputs,
+        check: match &pinned {
+            Some(_) => pins::Check::Presets {
+                baseline: Box::new(baseline_config.clone()),
+                candidate: candidate_config.clone().map(Box::new),
+            },
+            None => pins::Check::Reload {
+                project_root: probe.project_dir.clone(),
+                common: common.clone(),
+                candidate: candidate.clone(),
+            },
+        },
         probe: Some(std::sync::Arc::new(probe)),
     };
+    if held {
+        inputs_guard.verify().map_err(EvalError::Usage)?;
+    }
+    let judge_bytes = pinned.map(|pinned| pinned.judge_bytes);
     let repeat = args.repeat.unwrap_or(base.eval.repeat_target);
     if repeat == 0 {
         return Err(EvalError::Usage("--repeat must be at least 1".into()));
@@ -311,14 +374,9 @@ pub async fn run_with_cleanup(
         }
     };
     let (simulator, simulator_summary) = simulator_config(&base);
-    let configurations: Vec<(&str, Option<&toml::Value>)> =
-        std::iter::once((BASELINE, baseline_overlay.as_ref()))
-            .chain(
-                candidate_overlay
-                    .as_ref()
-                    .map(|value| (CANDIDATE, Some(value))),
-            )
-            .collect();
+    let configurations: Vec<(&str, &Config)> = std::iter::once((BASELINE, &baseline_config))
+        .chain(candidate_config.as_ref().map(|config| (CANDIDATE, config)))
+        .collect();
     let mut manifest = Manifest {
         thread_id: thread.thread_id.clone(),
         source_db,
@@ -331,7 +389,7 @@ pub async fn run_with_cleanup(
         common_overlay: common.as_ref().map(|overlay| overlay.text.clone()),
         swapped_roles,
         changes,
-        pins: Some(pinned),
+        pins: Some(manifest_pins),
         configurations: configurations
             .iter()
             .map(|(label, _)| (*label).to_owned())
@@ -349,6 +407,16 @@ pub async fn run_with_cleanup(
     let keep_workspace = args.keep_workspace;
     let result = async {
         let manifest_path = dir.join(output::MANIFEST_FILE);
+        if let Some(judge) = &judge_bytes {
+            if let Err(error) = guard.write_private_new(pins::judge::FILE, judge) {
+                manifest.finished_at = Some(output::timestamp(SystemTime::now()));
+                output::write_json(&manifest_path, &manifest)?;
+                return Err(EvalError::JudgeSnapshot(error));
+            }
+            if let Some(pins) = manifest.pins.as_mut() {
+                pins.judge_snapshot = Some(sha256_hex(judge));
+            }
+        }
         output::write_json(&manifest_path, &manifest)?;
         let context = Context {
             trust: mirrored_trust(user_config_dir.as_deref(), &thread.project_root),
@@ -376,10 +444,7 @@ pub async fn run_with_cleanup(
             });
         }
         let delivery_catalog = BuiltinCatalog::for_evaluation().ok();
-        'runs: for (label, overlay) in configurations {
-            // What decides which tools' descriptions reach the wire: the arm's own
-            // providers. Unreadable here, no run's tools can be told to have been sent.
-            let arm_config = load_config(context.user_config_dir.as_deref(), None, overlay).ok();
+        'runs: for &(label, config) in &configurations {
             for index in 1..=repeat {
                 if driver::is_cancelled(context.deps.cancel.as_ref()) {
                     break 'runs;
@@ -402,13 +467,16 @@ pub async fn run_with_cleanup(
                     observed: None,
                 });
                 output::write_json(&manifest_path, &manifest)?;
-                let outcome =
-                    replay_once(&context, overlay, &run_dir, &nonce, label, index).await?;
+                let outcome = replay_once(&context, config, &run_dir, &nonce, label, index).await?;
                 if let Some(entry) = manifest.runs.last_mut() {
                     entry.finished_at = Some(output::timestamp(SystemTime::now()));
                     entry.status = Some(outcome.status);
-                    entry.observed =
-                        observe(&run_dir, arm_config.as_ref().zip(delivery_catalog.as_ref()));
+                    // Which tools' descriptions reach the wire is decided by the
+                    // arm's own providers.
+                    entry.observed = observe(
+                        &run_dir,
+                        delivery_catalog.as_ref().map(|catalog| (config, catalog)),
+                    );
                 }
                 output::write_json(&manifest_path, &manifest)?;
                 let report = RunReport {
@@ -450,19 +518,38 @@ pub(crate) fn load_config(
     })
 }
 
-fn read_overlay(path: &Path, user_config_dir: Option<&Path>) -> Result<Overlay, EvalError> {
+/// `held` reads only the overlay's table: the configuration it was checked in
+/// is pinned already, and none is loaded again.
+fn read_overlay(
+    path: &Path,
+    user_config_dir: Option<&Path>,
+    held: bool,
+) -> Result<Overlay, EvalError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
-    let value = parse_overlay(&text, user_config_dir)
-        .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
+    let value = if held {
+        overlay_table(&text)
+    } else {
+        parse_overlay(&text, user_config_dir)
+    }
+    .map_err(|error| EvalError::Overlay(format!("{}: {error}", path.display())))?;
     Ok(Overlay { text, value })
 }
 
-fn read_common(path: &Path, user_config_dir: Option<&Path>) -> Result<Overlay, EvalError> {
+/// [`read_overlay`] for the common overlay.
+fn read_common(
+    path: &Path,
+    user_config_dir: Option<&Path>,
+    held: bool,
+) -> Result<Overlay, EvalError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| EvalError::Common(format!("{}: {error}", path.display())))?;
-    let value = parse_common(&text, user_config_dir)
-        .map_err(|error| EvalError::Common(format!("{}: {error}", path.display())))?;
+    let value = if held {
+        common_table(&text)
+    } else {
+        parse_common(&text, user_config_dir)
+    }
+    .map_err(|error| EvalError::Common(format!("{}: {error}", path.display())))?;
     Ok(Overlay { text, value })
 }
 
@@ -473,6 +560,12 @@ pub(crate) fn parse_common(
     text: &str,
     user_config_dir: Option<&Path>,
 ) -> Result<toml::Value, String> {
+    let value = common_table(text)?;
+    load_config(user_config_dir, None, Some(&value)).map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+fn common_table(text: &str) -> Result<toml::Value, String> {
     let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
     let table = value
         .as_table()
@@ -486,7 +579,6 @@ pub(crate) fn parse_common(
             COMMON_ALLOWED_KEYS.join(", ")
         ));
     }
-    load_config(user_config_dir, None, Some(&value)).map_err(|error| error.to_string())?;
     Ok(value)
 }
 
@@ -573,6 +665,12 @@ pub(crate) fn parse_overlay(
     text: &str,
     user_config_dir: Option<&Path>,
 ) -> Result<toml::Value, String> {
+    let value = overlay_table(text)?;
+    load_config(user_config_dir, None, Some(&value)).map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+fn overlay_table(text: &str) -> Result<toml::Value, String> {
     let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
     let table = value
         .as_table()
@@ -583,7 +681,6 @@ pub(crate) fn parse_overlay(
     {
         return Err(format!("`{key}` cannot be changed by a candidate"));
     }
-    load_config(user_config_dir, None, Some(&value)).map_err(|error| error.to_string())?;
     Ok(value)
 }
 
@@ -653,7 +750,7 @@ fn because<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String
 
 async fn replay_once(
     context: &Context,
-    overlay: Option<&toml::Value>,
+    config: &Config,
     run_dir: &Path,
     nonce: &str,
     label: &str,
@@ -691,7 +788,7 @@ async fn replay_once(
             return Ok(outcome);
         }
     };
-    let replay = match drive_in(context, overlay, &workspace, run_dir, nonce).await {
+    let replay = match drive_in(context, config, &workspace, run_dir, nonce).await {
         Ok(replay) => replay,
         Err(reason) => ReplayOutcome {
             status: Status::Failed,
@@ -841,15 +938,16 @@ async fn verify_in(context: &Context, project: &Path, command: &str) -> Verifica
 /// close the runtime before the run's database is flushed and released.
 async fn drive_in(
     context: &Context,
-    overlay: Option<&toml::Value>,
+    config: &Config,
     workspace: &Workspace,
     run_dir: &Path,
     nonce: &str,
 ) -> Result<ReplayOutcome, String> {
     let project = workspace.project_dir.clone();
     let role = context.thread.role;
-    let mut config = load_config(context.user_config_dir.as_deref(), Some(&project), overlay)
-        .map_err(because("configuration"))?;
+    // The configuration the evaluation started with: a project layer can only
+    // select a role profile, so it is the same in every replay's clone.
+    let mut config = config.clone();
     config.tools.browser.enabled = false;
     let bus = Arc::new(EventBus::new(BUS_CAPACITY));
     let storage_config = storage::StorageConfig {
@@ -1022,7 +1120,7 @@ pub(crate) fn configured_model(
         .map(|model| model as Arc<dyn AgentModel>)
 }
 
-fn configured_routed_model(
+pub(crate) fn configured_routed_model(
     config: &Config,
     user_config_dir: Option<&Path>,
     credentials: &Arc<dyn CredentialStore>,

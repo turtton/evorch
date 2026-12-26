@@ -1,4 +1,5 @@
 //! The real client against a helper that misbehaves.
+#![cfg(unix)]
 
 mod common;
 

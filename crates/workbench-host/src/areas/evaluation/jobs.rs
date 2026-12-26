@@ -122,6 +122,9 @@ pub struct JobParts {
     pub database: PathBuf,
     pub credentials: Arc<dyn sandbox::CredentialStore>,
     pub shell_cpu_budget: Option<Arc<sandbox::ShellCpuBudget>>,
+    /// The configurations `eval_start` pinned for jobs of this core; `None`
+    /// where nothing starts evaluations.
+    pub pending: Option<eval::evaluator::PendingRuns>,
     pub seams: JobSeams,
 }
 
@@ -564,7 +567,16 @@ impl Jobs {
                 .map(|secs| Duration::from_secs(u64::from(secs))),
             keep_workspace: run.keep_workspace,
         };
+        // The configurations eval_start checked for this output, thread and
+        // approval; without them the runner loads the current ones.
+        let pinned = match (&self.parts.pending, &run.approved_digest) {
+            (Some(pending), Some(digest)) => {
+                pending.take(&prepared.name, run.thread.as_str(), digest)
+            }
+            _ => None,
+        };
         let deps = RunnerDeps {
+            pinned,
             env: Arc::new(routing::ProcessEnv),
             isolation: self.parts.seams.isolation,
             models: self.parts.seams.models.clone(),
@@ -969,9 +981,10 @@ fn failed_run(error: &EvalError, scrub: &Scrub) -> Ended {
         EvalError::Overlay(_) | EvalError::Common(_) | EvalError::Comparison(_) => {
             (EvaluationJobFailure::Overlay, ErrorCode::InvalidRequest)
         }
-        EvalError::Io(_) | EvalError::Credential(_) | EvalError::CredentialTask(_) => {
-            (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable)
-        }
+        EvalError::Io(_)
+        | EvalError::JudgeSnapshot(_)
+        | EvalError::Credential(_)
+        | EvalError::CredentialTask(_) => (EvaluationJobFailure::Io, ErrorCode::StorageUnavailable),
         EvalError::Preflight { .. } => (EvaluationJobFailure::Preflight, ErrorCode::InvalidRequest),
     };
     Ended::failed(failure, code, scrub.text(&error.to_string()))

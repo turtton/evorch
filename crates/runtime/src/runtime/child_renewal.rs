@@ -44,6 +44,29 @@ pub(super) enum FirstRequestGate {
     /// the continuation is an ordinary first request. The record is still to be consumed by the
     /// admission.
     ProvenUnsent,
+    /// No answer to anything of the run was adopted into its history (whether none arrived or one
+    /// was discarded first), it holds no checkpoint, no session record and no proof that nothing
+    /// was sent: a root in this state is continued as a finished run, from a host summary that
+    /// marks its inputs as possible duplicates.
+    Unanswered,
+    /// No adopted answer, no checkpoint and no proof that nothing was sent, while the run's end
+    /// is still under way: its session record says nothing yet, so nothing is done until the end
+    /// is over.
+    Releasing,
+}
+
+/// What a restore of a root run that is not refused goes on as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootContinuation {
+    Ordinary,
+    /// [`FirstRequestGate::ProvenUnsent`].
+    ProvenUnsent,
+    /// A finished run continued from a host summary; `unanswered_first` is that of
+    /// [`crate::sdk_finished::FinishedPlan`].
+    Finished {
+        basis: crate::sdk_finished::Basis,
+        unanswered_first: bool,
+    },
 }
 
 /// Whether the saved `record` of a finished run holds the proof that nothing of the run was
@@ -272,12 +295,13 @@ impl AgentRuntime {
             .map_err(|error| SdkRefusal::Other(error.to_string()))
     }
 
-    /// The refusal of a finished run whose first SDK request was never answered: its saved
-    /// history holds no answer to anything (or only what a checkpoint stands for), so the SDK
-    /// provider would judge it a history it never saw and send the request again, while the
-    /// request may have been sent. In place only a run that holds no session record is judged,
-    /// and only a finished one (Done, Error or Stopped): a restore of any other state is left
-    /// as it was.
+    /// The gate of a finished run whose first SDK request was never answered: its saved history
+    /// holds no answer to anything (or only what a checkpoint stands for), so the SDK provider
+    /// would judge it a history it never saw and send the request again, while the request may
+    /// have been sent. Such a history without a checkpoint is left to a root's continuation in
+    /// place ([`FirstRequestGate::Unanswered`]); with one, or under a new run ID, it is refused.
+    /// In place only a run that holds no session record is judged, and only a finished one
+    /// (Done, Error or Stopped): a restore of any other state is left as it was.
     pub(super) fn refuse_unproven_first_sdk_request(
         &self,
         record: &storage::RunContextRecord,
@@ -285,28 +309,23 @@ impl AgentRuntime {
         route: &SdkRoute<'_>,
         continuation: SdkContinuation,
     ) -> Result<FirstRequestGate, RuntimeError> {
-        use providers::provider::claude_agent_sdk::holds_session_record;
+        use providers::provider::claude_agent_sdk::{holds_session_record, run_end_pending};
         if crate::sdk_finished::phase_of(&record.terminal_phase).is_none()
             || crate::compose::backend::answered_on_sdk(&descriptor.route_pins)
         {
             return Ok(FirstRequestGate::Passed);
         }
-        let looks_fresh =
-            match serde_json::from_str::<Vec<providers::Message>>(&record.messages_json) {
-                Ok(messages) => {
-                    let answered = messages.iter().any(|message| {
-                        message.role == providers::Role::Assistant
-                            || crate::sdk_finished::has_tool_result(message)
-                    });
-                    let compacted = serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(
-                        &record.checkpoints_json,
-                    )
-                    .is_ok_and(|checkpoints| !checkpoints.is_empty());
-                    !answered || compacted
-                }
-                Err(_) => false,
-            };
-        if !looks_fresh {
+        let Ok(messages) = serde_json::from_str::<Vec<providers::Message>>(&record.messages_json)
+        else {
+            return Ok(FirstRequestGate::Passed);
+        };
+        let answered = !crate::restore::holds_no_answer(&messages);
+        let checkpoints =
+            serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(&record.checkpoints_json);
+        let compacted = checkpoints
+            .as_ref()
+            .is_ok_and(|checkpoints| !checkpoints.is_empty());
+        if answered && !compacted {
             return Ok(FirstRequestGate::Passed);
         }
         if !matches!(
@@ -321,13 +340,24 @@ impl AgentRuntime {
         ) {
             return Ok(FirstRequestGate::Passed);
         }
-        if continuation == SdkContinuation::InPlace
-            && !matches!(holds_session_record(&record.run_id), Ok(false))
-        {
-            return Ok(FirstRequestGate::Passed);
-        }
-        if continuation == SdkContinuation::InPlace && proven_unsent_first(record, descriptor) {
-            return Ok(FirstRequestGate::ProvenUnsent);
+        if continuation == SdkContinuation::InPlace {
+            // Unreadable checkpoints are not "no checkpoint".
+            let unanswered =
+                !answered && checkpoints.is_ok_and(|checkpoints| checkpoints.is_empty());
+            let proven = proven_unsent_first(record, descriptor);
+            // Before the record is looked at: it is only about to go, or to be kept.
+            if unanswered && !proven && run_end_pending(&record.run_id) {
+                return Ok(FirstRequestGate::Releasing);
+            }
+            if !matches!(holds_session_record(&record.run_id), Ok(false)) {
+                return Ok(FirstRequestGate::Passed);
+            }
+            if proven {
+                return Ok(FirstRequestGate::ProvenUnsent);
+            }
+            if unanswered {
+                return Ok(FirstRequestGate::Unanswered);
+            }
         }
         Err(RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
@@ -339,13 +369,15 @@ impl AgentRuntime {
         })
     }
 
-    /// Whether a restore of the finished root run `record` by `entry` is the continuation this
-    /// build makes from a host summary, and on what basis. `None` when the run needs no such
-    /// continuation (it holds its session, or the SDK backend does not serve it). A refusal is
-    /// the one of the entry: a message of the root's user, the user's confirmation of a stop or
-    /// a lane delivery that carries an input of the lane root's lead continue the run; every
-    /// other delivery (another lane wake, a retained wait, a Continue that confirms nothing) is
-    /// refused with what the user can do instead.
+    /// What a restore of the root run `record` by `entry` goes on as: the continuation this build
+    /// makes from a host summary (on what basis), or, when the run needs none (it holds its
+    /// session, or the SDK backend does not serve it), an ordinary restore as the first-request
+    /// gate judges it. A finished run whose SDK answered it and whose session is gone, and one
+    /// that got no adopted answer to its first request, are continued that way. A refusal is
+    /// the one of the entry: a message of the root's user or the user's confirmation of a stop
+    /// continue the run; a lane delivery that carries an input of the lane root's lead continues
+    /// only one the SDK backend answered; every other delivery (another lane wake, a retained
+    /// wait, a Continue that confirms nothing) is refused with what the user can do instead.
     ///
     /// `deferred` is the refusal an input over a staged boundary got before this: it stands
     /// unless the run is continued as a message of its user, because only that takes up the
@@ -357,34 +389,55 @@ impl AgentRuntime {
         route: &SdkRoute<'_>,
         entry: FinishedEntry,
         deferred: Option<RuntimeError>,
-    ) -> Result<Option<crate::sdk_finished::Basis>, RuntimeError> {
+    ) -> Result<RootContinuation, RuntimeError> {
         use crate::sdk_finished::Basis;
         let failed = |reason: String| RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
             reason: RunRestoreFailure::UnsupportedConfig(reason),
         };
-        let refusal = match self.sdk_refusal(
+        let (refusal, unanswered_first) = match self.sdk_refusal(
             record,
             descriptor,
             route,
             SdkContinuation::InPlace,
             SdkProject::Compose,
         ) {
-            Ok(()) => return deferred.map_or(Ok(None), Err),
-            Err(refusal) => refusal,
+            Ok(()) => match self.refuse_unproven_first_sdk_request(
+                record,
+                descriptor,
+                route,
+                SdkContinuation::InPlace,
+            ) {
+                Ok(FirstRequestGate::Unanswered) => (SdkRefusal::SessionGone(BLOCKED), true),
+                Ok(FirstRequestGate::Releasing) => (SdkRefusal::SessionGone(RELEASING), true),
+                Ok(FirstRequestGate::Passed) => {
+                    return deferred.map_or(Ok(RootContinuation::Ordinary), Err);
+                }
+                Ok(FirstRequestGate::ProvenUnsent) => {
+                    return deferred.map_or(Ok(RootContinuation::ProvenUnsent), Err);
+                }
+                Err(error) => return Err(deferred.unwrap_or(error)),
+            },
+            Err(refusal) => (refusal, false),
         };
         let continued = matches!(&refusal, SdkRefusal::SessionGone(reason) if *reason == BLOCKED);
+        let finished = |basis| RootContinuation::Finished {
+            basis,
+            unanswered_first,
+        };
         match (continued, entry) {
-            (true, FinishedEntry::Input) => Ok(Some(Basis::Input)),
+            (true, FinishedEntry::Input) => Ok(finished(Basis::Input)),
             (true, FinishedEntry::Resume(Some(refusal))) => {
-                deferred.map_or(Ok(Some(Basis::Confirmed(refusal))), Err)
+                deferred.map_or(Ok(finished(Basis::Confirmed(refusal))), Err)
             }
             (true, FinishedEntry::Resume(None)) => Err(deferred
                 .unwrap_or_else(|| failed(crate::sdk_finished::UNCONFIRMED_CONTINUE.into()))),
             (true, FinishedEntry::Wake)
-                if deferred.is_none() && self.lane_wake_target_input(&record.run_id).is_some() =>
+                if !unanswered_first
+                    && deferred.is_none()
+                    && self.lane_wake_target_input(&record.run_id).is_some() =>
             {
-                Ok(Some(Basis::Lane))
+                Ok(finished(Basis::Lane))
             }
             _ => {
                 if let Some(deferred) = deferred {

@@ -2,7 +2,7 @@
 //! are candidates; manifest paths are evidence, never deletion instructions.
 use std::ffi::{CStr, OsString};
 use std::fs::{File, TryLockError};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
@@ -251,6 +251,19 @@ impl RunnerGuard {
             Ok(Self { root, _lock: lock })
         };
         acquire().map_err(|problem| io::Error::other(problem.reason))
+    }
+
+    /// Create `name` in the locked directory, readable by the user only. It is
+    /// opened relative to the held descriptor, so a directory swapped at the
+    /// original path receives nothing; an existing name or a link is refused.
+    pub(crate) fn write_private_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let fd = rustix::fs::openat(
+            &self.root.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        File::from(fd).write_all(bytes)
     }
 
     pub(crate) fn cleanup(&self) -> Report {

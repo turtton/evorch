@@ -943,6 +943,7 @@ async fn finished_candidate(
         unknown: true,
         completed: None,
         lane: crate::sdk_finished::LaneAccept::None,
+        unanswered_first: false,
     });
     let mut candidate = state.context.clone();
     let mut events = Vec::new();

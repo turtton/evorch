@@ -571,6 +571,13 @@ async fn a_run_stop_reaches_a_live_run_under_an_unbound_lane_root_and_nothing_ou
     }
     assert!(f.host.service().bindings.root_of(&thread0).is_none());
 
+    // The Stop can be repeated once the run is no longer live, by the same caller only.
+    stop_run(&mut f, &thread0, worker0).unwrap();
+    for thread in [thread1.as_str(), "lead"] {
+        let refused = stop_run(&mut f, thread, worker0).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict, "{thread}");
+    }
+
     for run in [worker1, other, root1, lead] {
         let _ = f.runtime.cancel(run);
     }
@@ -1742,6 +1749,12 @@ mod unreadable_rows {
         assert_eq!(refused.code, ErrorCode::Internal, "{refused:?}");
         assert!(is_live(&f, worker));
         assert!(!f.runtime.graceful_stop_requested(worker));
+        // A run that is already stopping needs the ledger all the same.
+        f.runtime
+            .stop(worker, runtime::StopScope::SelfOnly)
+            .unwrap();
+        let refused = stop_run(&mut f, &thread, worker).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Internal, "{refused:?}");
         // Not `Fixture::stop`: the broken ledger is not what that teardown is about.
         for run in [worker, root, f.lead] {
             let _ = f.runtime.cancel(run);

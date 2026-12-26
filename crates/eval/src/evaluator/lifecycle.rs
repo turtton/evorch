@@ -1,7 +1,11 @@
 //! Admission and child supervision share one lock, so shutdown cannot miss a
 //! child created by an in-flight tool. The host must quiesce runtime ingress first.
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::{sync::watch, task::JoinHandle};
+
+use crate::pins::PinnedRun;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -18,6 +22,83 @@ impl Drop for State {
     }
 }
 
+enum Pending {
+    Available(Box<PinnedRun>),
+    /// A job took it; the name stays held while the evaluation's process runs.
+    Consumed,
+}
+
+/// The pinned configurations of evaluations this core started and whose job has
+/// not taken them yet, by output directory name. In memory only: a restart
+/// drops them with the processes they belong to.
+#[derive(Clone, Default)]
+pub struct PendingRuns(Arc<Mutex<HashMap<String, Pending>>>);
+
+impl PendingRuns {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Pending>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold `name` for `run` until the returned reservation drops.
+    ///
+    /// # Errors
+    /// The name is held already; `run` is returned and nothing changes.
+    pub fn reserve(&self, name: &str, run: Box<PinnedRun>) -> Result<Reservation, Box<PinnedRun>> {
+        match self.lock().entry(name.to_owned()) {
+            Entry::Occupied(_) => return Err(run),
+            Entry::Vacant(entry) => entry.insert(Pending::Available(run)),
+        };
+        Ok(Reservation {
+            runs: self.clone(),
+            name: name.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// A copy of what is held for `name` and not yet taken.
+    #[cfg(test)]
+    pub(crate) fn peek(&self, name: &str) -> Option<PinnedRun> {
+        match self.lock().get(name) {
+            Some(Pending::Available(run)) => Some((**run).clone()),
+            _ => None,
+        }
+    }
+
+    /// The configurations held for the output directory `name`, once, and only
+    /// for the thread and the approval they were pinned for.
+    pub fn take(&self, name: &str, thread: &str, digest: &str) -> Option<Box<PinnedRun>> {
+        let mut runs = self.lock();
+        let entry = runs.get_mut(name)?;
+        match entry {
+            Pending::Available(run) if run.thread_id == thread && run.digest == digest => {
+                match std::mem::replace(entry, Pending::Consumed) {
+                    Pending::Available(run) => Some(run),
+                    Pending::Consumed => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The one hold on an output directory name; dropping it releases the name and
+/// whatever no job took.
+#[must_use]
+pub struct Reservation {
+    runs: PendingRuns,
+    name: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.runs.lock().remove(&self.name);
+    }
+}
+
 #[derive(Clone)]
 pub struct EvaluationService {
     pub(super) state: Arc<Mutex<State>>,
@@ -26,6 +107,7 @@ pub struct EvaluationService {
     drained: watch::Sender<bool>,
     shutdown_lock: Arc<tokio::sync::Mutex<()>>,
     ledger: Arc<Mutex<Option<sandbox::SpawnLedger>>>,
+    pending: PendingRuns,
 }
 
 impl Default for EvaluationService {
@@ -37,6 +119,7 @@ impl Default for EvaluationService {
             drained: watch::channel(false).0,
             shutdown_lock: Arc::default(),
             ledger: Arc::default(),
+            pending: PendingRuns::default(),
         }
     }
 }
@@ -82,6 +165,11 @@ impl EvaluationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
         self
+    }
+
+    /// The table the core's evaluation jobs take their pinned configurations from.
+    pub fn pending_runs(&self) -> PendingRuns {
+        self.pending.clone()
     }
 
     pub(super) fn spawn_ledger(&self) -> Option<sandbox::SpawnLedger> {
@@ -145,6 +233,49 @@ impl EvaluationService {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    fn run(thread: &str) -> Box<PinnedRun> {
+        let inputs =
+            crate::pins::collect_from(None, None, None, None, &config::Config::default(), None)
+                .unwrap();
+        Box::new(
+            PinnedRun::new(
+                thread.into(),
+                inputs,
+                config::Config::default(),
+                config::Config::default(),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_failed_reservation_never_removes_the_one_that_holds_the_name() {
+        let pending = PendingRuns::default();
+        let first = pending.reserve("out", run("thread-a")).ok().unwrap();
+        let digest = run("thread-a").digest;
+
+        // A second holder is refused and leaves the first one usable.
+        assert!(pending.reserve("out", run("thread-b")).is_err());
+        assert!(pending.take("other", "thread-a", &digest).is_none());
+        assert!(pending.take("out", "thread-b", &digest).is_none());
+        assert!(pending.take("out", "thread-a", "another").is_none());
+        assert!(pending.take("out", "thread-a", &digest).is_some());
+
+        // Taken once; the name stays held while its holder lives.
+        assert!(pending.take("out", "thread-a", &digest).is_none());
+        assert!(pending.reserve("out", run("thread-b")).is_err());
+
+        drop(first);
+        let _second = pending.reserve("out", run("thread-b")).ok().unwrap();
+        assert!(pending.take("out", "thread-b", &digest).is_some());
     }
 }
 

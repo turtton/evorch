@@ -412,6 +412,17 @@ impl PinnedDir {
         self.open_dir(name)
     }
 
+    /// The same open directory, for work moved to another thread.
+    ///
+    /// # Errors
+    /// The descriptor cannot be duplicated.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
+
     /// Where the directory is, for messages and for a reader that takes a path.
     pub fn path(&self) -> &Path {
         &self.path

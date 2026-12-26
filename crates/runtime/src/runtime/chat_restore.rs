@@ -737,7 +737,7 @@ impl AgentRuntime {
         // Before anything is written: the continuation is judged with the role, category, model
         // choice and project the send below will use (the input's own choice, else the saved one).
         // A finished SDK root that its user continues is judged here too, and on what basis.
-        let finished_basis: Option<crate::sdk_finished::Basis>;
+        let mut finished_basis = None;
         let mut proven_unsent_first = false;
         {
             let preference = update
@@ -765,15 +765,14 @@ impl AgentRuntime {
                 ChatContinuation::Wake => super::child_renewal::FinishedEntry::Wake,
                 _ => super::child_renewal::FinishedEntry::Delivery,
             };
-            finished_basis =
-                self.finished_root_basis(&record, &descriptor, &route, entry, stopped_refusal)?;
-            if finished_basis.is_none() {
-                proven_unsent_first = self.refuse_unproven_first_sdk_request(
-                    &record,
-                    &descriptor,
-                    &route,
-                    super::child_renewal::SdkContinuation::InPlace,
-                )? == super::child_renewal::FirstRequestGate::ProvenUnsent;
+            use super::child_renewal::RootContinuation;
+            match self.finished_root_basis(&record, &descriptor, &route, entry, stopped_refusal)? {
+                RootContinuation::Ordinary => {}
+                RootContinuation::ProvenUnsent => proven_unsent_first = true,
+                RootContinuation::Finished {
+                    basis,
+                    unanswered_first,
+                } => finished_basis = Some((basis, unanswered_first)),
             }
         }
         let mut restored = if archived {
@@ -895,13 +894,19 @@ impl AgentRuntime {
         }
         // A finished SDK root: what its continuation needs is proved from the saved record, and
         // the accepted input is recorded durably, before the host writes anything for the input.
-        if let Some(basis) = finished_basis {
+        if let Some((basis, unanswered_first)) = finished_basis {
             let accepted = prompt_id
                 .as_deref()
                 .zip(sent)
                 .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
-            restored.sdk_finished =
-                Some(self.finished_plan(basis, &record, &descriptor, &restored, accepted)?);
+            restored.sdk_finished = Some(self.finished_plan(
+                basis,
+                unanswered_first,
+                &record,
+                &descriptor,
+                &restored,
+                accepted,
+            )?);
         }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
             let after_wait = archived && !descriptor.recovery_waits.is_empty();

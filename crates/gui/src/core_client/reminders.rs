@@ -1,4 +1,5 @@
 //! The selected thread's scheduled reminders. Only the core decides when they fire.
+mod cancel;
 mod form;
 
 use super::{
@@ -68,6 +69,8 @@ pub(super) struct Model {
         Result<conversation::ReminderSchedulePreview, String>,
     )>,
     error: Option<String>,
+    /// Kept through `reset`: a sent Cancel is answered whatever is selected then.
+    cancels: cancel::Cancels,
 }
 
 /// What the form starts from when a registration is registered again.
@@ -90,7 +93,13 @@ struct TemplateRequest {
 #[derive(Debug)]
 pub enum Intent {
     Schedule(conversation::ScheduleReminder),
-    Cancel(conversation::CancelReminder),
+    /// Cancel the reminder shown in the row with this id.
+    Cancel(
+        conversation::CancelReminder,
+        workbench_protocol::ids::ReminderId,
+    ),
+    /// Read again whether a cancelled reminder is still scheduled.
+    RetryCancel(Target),
     /// Cancel the original and, once the core confirms it, register the new one.
     Replace(conversation::CancelReminder, conversation::ScheduleReminder),
     /// Open the form with the text and repeat of a registration; nothing is changed by it.
@@ -146,7 +155,12 @@ impl Model {
     }
 
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        let mut cancels = std::mem::take(&mut self.cancels);
+        cancels.restart();
+        *self = Self {
+            cancels,
+            ..Self::default()
+        };
     }
 
     pub(super) fn changed(&mut self, changed: Option<&ThreadId>) {
@@ -162,11 +176,12 @@ impl Model {
     pub(super) fn enqueue(&mut self, intent: Intent) {
         let target = match &intent {
             Intent::Schedule(r) => (&r.project, &r.thread),
-            Intent::Cancel(r) | Intent::Replace(r, _) => (&r.project, &r.thread),
+            Intent::Cancel(r, _) | Intent::Replace(r, _) => (&r.project, &r.thread),
             Intent::History((p, t), _)
             | Intent::NextHistory((p, t), _)
             | Intent::Preview((p, t), _)
-            | Intent::DiscardReregister((p, t)) => (p, t),
+            | Intent::DiscardReregister((p, t))
+            | Intent::RetryCancel((p, t)) => (p, t),
             // The card knows its thread; the project is the one shown.
             Intent::Reregister { thread, .. } => match &self.target {
                 Some((project, _)) => (project, thread),
@@ -188,12 +203,29 @@ impl Model {
             Intent::NextHistory(_, cursor) => self.next_history = Some(cursor),
             Intent::Schedule(r) if !busy => {
                 let operation = r.client_operation_id.clone();
+                self.cancels
+                    .clear_note(&(r.project.clone(), r.thread.clone()));
                 self.outbox = Some((ConversationCommand::ScheduleReminder(r), Some(operation)));
             }
-            Intent::Cancel(r) if !busy => {
-                self.outbox = Some((ConversationCommand::CancelReminder(r), None));
+            Intent::Cancel(r, row) if !busy => {
+                let body = self
+                    .active
+                    .iter()
+                    .flat_map(|page| &page.reminders.items)
+                    .find(|item| item.id == row)
+                    .map_or("", |item| item.body.as_str());
+                self.cancels
+                    .press((r.project.clone(), r.thread.clone()), row, r.id, body);
+                self.error = None;
+            }
+            Intent::RetryCancel(target) => {
+                self.cancels.retry(&target);
+                self.error = None;
+                self.dirty = true;
             }
             Intent::Replace(cancel, schedule) if !busy => {
+                self.cancels
+                    .clear_note(&(cancel.project.clone(), cancel.thread.clone()));
                 if matches!(schedule.timing, ReminderTiming::Repeat { .. }) {
                     // Nothing is cancelled until the core has read the rule again.
                     self.verifying = Some((cancel, schedule));
@@ -235,6 +267,10 @@ impl Model {
             || self.chain.is_some()
             || self.verifying.is_some()
             || self.verify_pending.is_some()
+            || self
+                .target
+                .as_ref()
+                .is_some_and(|target| self.cancels.is_open(target))
     }
 
     /// What the core said of this input, if it has said it.
@@ -301,6 +337,33 @@ impl Model {
             self.mutation = Some((*tag, operation));
             self.error = None;
             ctx.command(*tag, Command::Conversation(cmd));
+        }
+        let shown = (project.clone(), thread.clone());
+        if let Some(id) = self.cancels.send(&shown, tag) {
+            ctx.command(
+                *tag,
+                Command::Conversation(ConversationCommand::CancelReminder(
+                    conversation::CancelReminder {
+                        project: project.clone(),
+                        thread: thread.clone(),
+                        id,
+                    },
+                )),
+            );
+        }
+        if !ctx.reads_held()
+            && let Some(id) = self.cancels.template_read(&shown, tag)
+        {
+            ctx.query(
+                *tag,
+                Query::Conversation(ConversationQuery::GetReminderTemplate(
+                    conversation::GetReminderTemplate {
+                        project: project.clone(),
+                        thread: thread.clone(),
+                        id,
+                    },
+                )),
+            );
         }
         if self.template_pending.is_none()
             && let Some(request) = self.template_request.take()
@@ -371,6 +434,9 @@ impl Model {
         };
         *tag += 1;
         self.pending = Some((*tag, status, cursor.is_some()));
+        if status == conversation::ReminderListStatus::Active {
+            self.cancels.list_read(&shown, *tag);
+        }
         ctx.query(
             *tag,
             Query::Conversation(ConversationQuery::ListReminders(
@@ -415,10 +481,16 @@ impl Model {
             || self.template_pending.as_ref().is_some_and(|p| p.0 == tag)
             || self.preview_pending.as_ref().is_some_and(|p| p.0 == tag)
             || self.verify_pending.as_ref().is_some_and(|p| p.0 == tag)
+            || self.cancels.owns(tag)
     }
 
     pub(super) fn reply(&mut self, tag: u64, reply: FeatureReply) {
-        if self.hover_pending.as_ref().is_some_and(|p| p.0 == tag) {
+        if self.cancels.owns(tag) {
+            let reread = self.cancels.reply(tag, reply);
+            if reread.is_some() && reread == self.target {
+                self.dirty = true;
+            }
+        } else if self.hover_pending.as_ref().is_some_and(|p| p.0 == tag) {
             let (_, target) = self.hover_pending.take().unwrap();
             let body = match reply {
                 FeatureReply::Query(Ok(QueryReply::Conversation(
@@ -429,6 +501,17 @@ impl Model {
             self.hover_previews.insert(target, body);
         } else if self.pending.as_ref().is_some_and(|p| p.0 == tag) {
             let (_, status, more) = self.pending.take().unwrap();
+            if status == conversation::ReminderListStatus::Active
+                && let Some(target) = &self.target
+            {
+                let page = match &reply {
+                    FeatureReply::Query(Ok(QueryReply::Conversation(
+                        ConversationReply::Reminders(page),
+                    ))) => Some(page),
+                    _ => None,
+                };
+                self.cancels.list_answered(target, tag, page);
+            }
             match reply {
                 FeatureReply::Query(Ok(QueryReply::Conversation(
                     ConversationReply::Reminders(page),
@@ -677,6 +760,14 @@ pub(super) fn trigger(
             if let Some(error) = &model.error {
                 ui.colored_label(ui.visuals().warn_fg_color, error);
             }
+            let shown = (project.clone(), thread.clone());
+            if let Some(note) = model.cancels.note(&shown) {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            }
+            if model.cancels.read_failed(&shown) && ui.button("Retry checking the cancel").clicked()
+            {
+                effects.push(Effect::Reminder(Intent::RetryCancel(shown)));
+            }
             ui.horizontal(|ui| {
                 for (history, label) in [(false, "Upcoming"), (true, "History")] {
                     if ui
@@ -726,14 +817,25 @@ pub(super) fn trigger(
                                 ui.label("No reminders");
                             }
                             for r in &page.reminders.items {
-                                row(
-                                    ui,
-                                    model,
-                                    r,
-                                    summary.can_schedule,
-                                    (project, thread),
-                                    effects,
-                                );
+                                // The buttons are named after their reminder, not their place
+                                // in the list: a press on one is never a click of another's.
+                                let id = egui::Id::unique((
+                                    "reminder-row",
+                                    project,
+                                    thread,
+                                    &r.management_id,
+                                    &r.id,
+                                ));
+                                ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
+                                    row(
+                                        ui,
+                                        model,
+                                        r,
+                                        summary.can_schedule,
+                                        (project, thread),
+                                        effects,
+                                    );
+                                });
                                 ui.separator();
                             }
                             if model.want_history
@@ -862,21 +964,30 @@ fn row(
                         | conversation::ReminderFailure::InvalidRecurrence
                 )
             );
-        if reusable
-            && ui
-                .add_enabled(enabled, egui::Button::new("Re-register…"))
-                .on_hover_text("Open the form with this text and repeat")
-                .clicked()
+        if !reusable {
+            // Cancel keeps its own id when Re-register goes away while it is pressed.
+            ui.skip_ahead_auto_ids(1);
+        } else if ui
+            .add_enabled(enabled, egui::Button::new("Re-register…"))
+            .on_hover_text("Open the form with this text and repeat")
+            .clicked()
         {
             effects.push(Effect::Reminder(Intent::Reregister {
                 thread: thread.clone(),
                 id: r.management_id.clone(),
             }));
         }
-        if r.state.is_undelivered()
-            && ui
-                .add_enabled(!model.busy(), egui::Button::new("Cancel"))
-                .clicked()
+        if !r.state.is_undelivered() {
+            return;
+        }
+        if let Some(mark) = model
+            .cancels
+            .mark(&(project.clone(), thread.clone()), &r.id)
+        {
+            ui.label(mark);
+        } else if ui
+            .add_enabled(!model.busy(), egui::Button::new("Cancel"))
+            .clicked()
         {
             effects.push(Effect::Reminder(Intent::Cancel(
                 conversation::CancelReminder {
@@ -884,7 +995,10 @@ fn row(
                     thread: thread.clone(),
                     id: r.management_id.clone(),
                 },
+                r.id.clone(),
             )));
+            // This frame is drawn again, so that it shows the row as cancelling.
+            ui.ctx().request_discard("show the reminder as cancelling");
         }
     });
 }
@@ -1064,16 +1178,17 @@ mod tests {
         model.reply(2, reply());
         assert!(!model.active.as_ref().unwrap().summary.can_schedule);
         assert_eq!(model.preview(&b.0, &b.1), Some("Review the results"));
-        model.enqueue(Intent::Cancel(CancelReminder {
-            project: b.0.clone(),
-            thread: b.1.clone(),
-            id: item().id,
-        }));
-        assert!(model.busy());
-        assert!(matches!(
-            model.outbox.take(),
-            Some((ConversationCommand::CancelReminder(_), None))
+        model.enqueue(Intent::Cancel(
+            CancelReminder {
+                project: b.0.clone(),
+                thread: b.1.clone(),
+                id: item().id,
+            },
+            item().id,
         ));
+        assert!(model.busy());
+        let mut tag = 2;
+        assert_eq!(model.cancels.send(&b, &mut tag), Some(item().id));
     }
 
     #[test]
@@ -1151,7 +1266,7 @@ mod tests {
             harness.run_steps(2);
         }
         assert!(
-            matches!(&effects[..], [Effect::Reminder(Intent::Cancel(request))]
+            matches!(&effects[..], [Effect::Reminder(Intent::Cancel(request, _))]
             if request.project == project && request.thread == thread && request.id == item().id)
         );
     }
