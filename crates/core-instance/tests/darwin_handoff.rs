@@ -400,13 +400,12 @@ fn the_successor_refuses_unexpected_descriptors_and_a_ticket_that_is_not_a_close
     let printed = fixture.inspect(&[lifetime, ticket.as_raw_fd(), extra.as_raw_fd()], None);
     assert_eq!(printed, "inspect: unexpected inherited descriptors\n");
 
-    // A regular file as the ticket.
-    let regular = tempfile::tempfile().unwrap();
+    // A regular file holding data as the ticket.
+    let mut regular = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut regular, b"{}").unwrap();
+    std::io::Seek::rewind(&mut regular).unwrap();
     let printed = fixture.inspect(&[lifetime, regular.as_raw_fd()], None);
-    assert!(
-        printed.starts_with("inspect: ") && !printed.contains("descriptors"),
-        "{printed}"
-    );
+    assert_eq!(printed, "inspect: the handoff ticket is not a pipe\n");
 
     // A FIFO whose writer stays open is refused at once, without waiting for it.
     let mut fds = [-1; 2];

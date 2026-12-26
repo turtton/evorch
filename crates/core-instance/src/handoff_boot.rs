@@ -59,6 +59,12 @@ impl BootDeadline {
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid handoff boot deadline")
 }
+/// On aarch64-darwin the clock of the physical-adopt timer, which pauses during sleep.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn monotonic_ns() -> io::Result<u64> {
+    crate::platform::darwin::deadline::monotonic_now_ns()
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn monotonic_ns() -> io::Result<u64> {
     let mut t = libc::timespec {
         tv_sec: 0,
