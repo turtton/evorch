@@ -1,5 +1,7 @@
 # The evorch core in a cluster pod (S1)
 
+> **Status (2026-12-26): paused and archived.** The procedure on this page is paused for the same reason as the cluster-lane path: the local homelab k8s cluster cannot currently handle Rust builds. The PoC cluster resources are being removed. See [cloud-sandbox-research.md](cloud-sandbox-research.md) §12.
+
 One evorch core runs in a StatefulSet pod on a Kubernetes cluster, with its Web UI
 reachable over Tailscale. This page covers the **image**; the manifests live in
 `turtton/infra` (`clusters/main/apps/evorch/`) and the runbook sections are added
