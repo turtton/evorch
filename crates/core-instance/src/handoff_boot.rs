@@ -8,7 +8,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 #[path = "handoff_physical_deadline.rs"]
+mod physical_deadline;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "handoff_physical_deadline_darwin.rs"]
 mod physical_deadline;
 pub use physical_deadline::PhysicalAdoptDeadline;
 
@@ -55,6 +59,12 @@ impl BootDeadline {
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid handoff boot deadline")
 }
+/// On aarch64-darwin the clock of the physical-adopt timer, which pauses during sleep.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn monotonic_ns() -> io::Result<u64> {
+    crate::platform::darwin::deadline::monotonic_now_ns()
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn monotonic_ns() -> io::Result<u64> {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -224,6 +234,7 @@ impl BootWatchdog {
             instance,
         })
     }
+    #[cfg(target_os = "linux")]
     /// An independent signalfd reader covers blocking lease/migration/writer IO.
     /// Ready and signal consumption share the state lock, so a signal arriving
     /// after Ready remains available to the ordinary lifecycle reader.
@@ -286,6 +297,73 @@ impl BootWatchdog {
         self.signal_reader = Some((wake, thread));
         Ok(())
     }
+    /// The aarch64-darwin counterpart of `watch_shutdown`: an observer kqueue registered at
+    /// entry (ADR 0054 D1 item 4) covers blocking lease/migration/writer IO. It never consumes a
+    /// signal, so one delivered after Ready still reaches the ordinary lifecycle reader; Ready
+    /// and the observation share the state lock as on Linux. A signal pending at entry (the
+    /// observer's entry `sigpending` seed) ends the boot at once.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn watch_observer(
+        &mut self,
+        mut observer: crate::platform::darwin::signals::SignalObserver,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if self.signal_reader.is_some() {
+            return Err(io::Error::other("boot signal reader already installed"));
+        }
+        let (wake, stop) = std::os::unix::net::UnixStream::pair()?;
+        let shared = self.shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("restart-boot-signals".into())
+            .spawn(move || {
+                loop {
+                    let delivered = observer.delivered();
+                    let mut state = shared.state.lock().unwrap();
+                    if state.ready || state.terminating {
+                        return;
+                    }
+                    let failure = match delivered {
+                        Ok(counts) if counts.of(libc::SIGINT) > 0 => Some(BootFailure::Interrupt),
+                        Ok(counts) if counts.of(libc::SIGTERM) > 0 => Some(BootFailure::Terminate),
+                        Ok(_) => None,
+                        Err(_) => Some(state.failure),
+                    };
+                    if let Some(failure) = failure {
+                        state.failure = failure;
+                        state.terminating = true;
+                        shared.wake.notify_one();
+                        return;
+                    }
+                    drop(state);
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: observer.as_fd().as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stop.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+                    if fds[1].revents != 0 {
+                        return;
+                    }
+                    if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        let mut state = shared.state.lock().unwrap();
+                        if !state.ready && !state.terminating {
+                            state.terminating = true;
+                            shared.wake.notify_one();
+                        }
+                        return;
+                    }
+                }
+            })?;
+        self.signal_reader = Some((wake, thread));
+        Ok(())
+    }
     pub fn terminal_failure(&self) -> Option<BootFailure> {
         let state = self.shared.state.lock().unwrap();
         state.terminating.then_some(state.failure)
@@ -300,6 +378,7 @@ impl BootWatchdog {
             state.failure = BootFailure::AdoptAckUnknown;
         }
     }
+    #[cfg(target_os = "linux")]
     pub fn shutdown_signal(&self, signal: super::ShutdownSignal) -> bool {
         self.select_failure(match signal {
             super::ShutdownSignal::Interrupt => BootFailure::Interrupt,
@@ -372,7 +451,7 @@ impl BootWatchdog {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::{ConfigIdentity, LaunchGuard};

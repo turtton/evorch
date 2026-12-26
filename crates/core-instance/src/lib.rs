@@ -1,6 +1,6 @@
 //! Config-scoped discovery and launch -> lifetime locking. No runtime, DB or GUI.
 //! Ownership locks are released only by close; lock files are never unlinked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod handoff;
 
 #[cfg(windows)]
@@ -25,7 +25,8 @@ pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
 /// Owner-free planned handoff. Older tickets are rejected before adoption. Defined on every
-/// platform: restart records carry it even where the handoff itself (Linux only) cannot run.
+/// platform: restart records carry it even where the handoff itself (Linux and aarch64-darwin
+/// only) cannot run.
 pub const HANDOFF_FORMAT_VERSION: u32 = 2;
 
 /// The running build's identity, `sha256:<hex>` of the running image: on Linux the ELF behind
