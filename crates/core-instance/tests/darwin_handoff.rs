@@ -352,10 +352,18 @@ impl Fixture {
                 .env("EVORCH_TICKET_VARIANT", variant)
                 .env("EVORCH_TICKET_BUILD", running_build_identity().unwrap());
         }
-        // SAFETY: dup2 is async-signal-safe; the sources stay open in the parent until the
-        // child has exited. A source already at its target only loses FD_CLOEXEC.
+        // SAFETY: dup2, fcntl and getdtablesize are async-signal-safe; the sources stay open in
+        // the parent until the child has exited. A source already at its target only loses
+        // FD_CLOEXEC. Descriptors the test process inherited without FD_CLOEXEC (a CI runner
+        // leaves some) must not reach the role, which checks its exact descriptor set.
         unsafe {
             command.pre_exec(move || {
+                let first_free = 3 + fds.len() as RawFd;
+                for fd in 3..libc::getdtablesize() {
+                    if fd >= first_free || !fds.contains(&fd) {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                }
                 for (index, &fd) in fds.iter().enumerate() {
                     let target = 3 + index as RawFd;
                     if fd == target {
@@ -395,7 +403,10 @@ fn the_successor_refuses_unexpected_descriptors_and_a_ticket_that_is_not_a_close
     // A regular file as the ticket.
     let regular = tempfile::tempfile().unwrap();
     let printed = fixture.inspect(&[lifetime, regular.as_raw_fd()], None);
-    assert!(printed.starts_with("inspect: "), "{printed}");
+    assert!(
+        printed.starts_with("inspect: ") && !printed.contains("descriptors"),
+        "{printed}"
+    );
 
     // A FIFO whose writer stays open is refused at once, without waiting for it.
     let mut fds = [-1; 2];
@@ -406,7 +417,10 @@ fn the_successor_refuses_unexpected_descriptors_and_a_ticket_that_is_not_a_close
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
     let printed = fixture.inspect(&[lifetime, read.as_raw_fd()], None);
-    assert!(printed.starts_with("inspect: "), "{printed}");
+    assert!(
+        printed.starts_with("inspect: ") && !printed.contains("descriptors"),
+        "{printed}"
+    );
     drop((read, write));
 
     // A ticket longer than the limit cannot even be written.
