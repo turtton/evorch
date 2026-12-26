@@ -18,6 +18,16 @@ fn storage_descriptor_encoding_is_the_legacy_raw_byte_cap_measure() {
         }),
         detail: Some(vec![("k: v".into(), false)]),
     };
+    let presented = event_bus::PresentedInput {
+        kind: event_bus::PresentedInputKind::Send,
+        topic: Some("topic".into()),
+        summary: Some("summary \"日本語\"".into()),
+        sender_run_id: Some("run-0".into()),
+        sender_thread_id: Some("thread-0".into()),
+        lane_id: Some("lane-run-0".into()),
+        item_id: Some("item".into()),
+        truncated_from_bytes: Some(u64::MAX),
+    };
     let presentation = storage::history::PresentationRow {
         title: Some(("Compare \"日本語\"".into(), false)),
         caption: Some(("\u{e000}ref".into(), true)),
@@ -37,6 +47,7 @@ fn storage_descriptor_encoding_is_the_legacy_raw_byte_cap_measure() {
         Role::Notice,
         Role::Error,
         Role::Artifacts,
+        Role::AgentInput,
     ] {
         for index in [0, 9, 10, u64::MAX] {
             for input in [false, true] {
@@ -59,6 +70,7 @@ fn storage_descriptor_encoding_is_the_legacy_raw_byte_cap_measure() {
                     compaction: None,
                     reminder: None,
                     discord_report: None,
+                    agent_input: (role == Role::AgentInput).then(|| presented.clone()),
                 };
                 let raw = RawMessage::from(descriptor.clone());
                 assert_eq!(
@@ -155,6 +167,7 @@ fn the_budget_of_a_card_covers_the_view_it_expands_to() {
         compaction: None,
         reminder: None,
         discord_report: None,
+        agent_input: None,
     };
     let mut never = |_: &[storage::BodyRef]| -> Result<Vec<_>, storage::StorageError> {
         panic!("no body is stored")

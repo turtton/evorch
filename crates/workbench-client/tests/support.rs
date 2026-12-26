@@ -266,6 +266,7 @@ pub fn big_event(id: &str, cursor: EventCursor, bytes: usize) -> EventEnvelope {
         cursor,
         UiEvent::Conversation(ConversationEvent::MessageCommitted {
             message: CommittedMessage {
+                agent_input: None,
                 thread: thread(),
                 run: RunId::new("run-1").unwrap(),
                 index: Sequence(cursor.sequence.get()),

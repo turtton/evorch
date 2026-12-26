@@ -281,6 +281,12 @@ impl SecretGuard {
                     self.check_text("event", "TaskPromptPublished.skills", skill)
                 })
             }
+            EventKind::Message(MessageEvent::InputPresented { source, text, .. }) => {
+                let source = serde_json::to_string(source)
+                    .map_err(|error| StorageError::Serialization(error.to_string()))?;
+                self.check_text("event", "InputPresented.source", &source)?;
+                self.check_text("event", "InputPresented.text", text)
+            }
             EventKind::Message(MessageEvent::MessageCompleted { text, .. }) => {
                 self.check_text("event", "MessageCompleted.text", text)
             }

@@ -3,11 +3,12 @@
 //! row comes from one event. Shared by the live scanner and the events-only index.
 use event_bus::{
     AgentRunPhase, CompactionEvent, CompactionReason, EventKind, LifecycleEvent, MessageEvent,
-    ProviderEvent, ProviderFailureKind, ToolEvent,
+    PresentedInput, PresentedInputKind, ProviderEvent, ProviderFailureKind, ToolEvent,
 };
 use serde_json::Value;
 
 use super::Role;
+use crate::body_ref::ESCAPE;
 
 /// Longest one-line input summary kept per tool row. The protocol bounds what a client
 /// receives; this only keeps the stored row small.
@@ -141,6 +142,95 @@ pub struct Committed<'a> {
     pub presentation: Option<PresentationRow>,
     pub context_len: Option<u64>,
     pub compaction: Option<CompactionRow>,
+    /// Present exactly on [`Role::AgentInput`] rows.
+    pub agent_input: Option<PresentedInput>,
+}
+
+/// Longest one-line summary derived from a delegated prompt.
+const PROMPT_SUMMARY_BYTES: usize = 200;
+
+/// The run of an initial prompt that only the database can classify: one with no parent.
+pub fn parentless_prompt_run(kind: &EventKind) -> Option<&str> {
+    match kind {
+        EventKind::Lifecycle(LifecycleEvent::TaskPromptPublished {
+            run_id,
+            parent_run_id: None,
+            ..
+        }) => Some(run_id),
+        _ => None,
+    }
+}
+
+/// Turns the `User` row of an initial prompt no user typed into an `AgentInput` row. Every
+/// row path applies this one rule after [`committed`]; other events pass through unchanged.
+/// A prompt with a parent is the parent's task; `resolved` answers for a parent-less one
+/// (see [`parentless_prompt_run`]) and `None` keeps it the user's.
+pub fn classify_initial_prompt<'a>(
+    mut row: Committed<'a>,
+    kind: &EventKind,
+    tokenized: bool,
+    resolved: Option<PresentedInput>,
+) -> Committed<'a> {
+    let EventKind::Lifecycle(LifecycleEvent::TaskPromptPublished { parent_run_id, .. }) = kind
+    else {
+        return row;
+    };
+    let source = match parent_run_id {
+        Some(parent) => Some(PresentedInput {
+            kind: PresentedInputKind::TaskPrompt,
+            topic: None,
+            summary: row
+                .parts
+                .first()
+                .and_then(|(text, _)| prompt_summary(text, tokenized)),
+            sender_run_id: Some(parent.clone()),
+            sender_thread_id: None,
+            lane_id: None,
+            item_id: None,
+            truncated_from_bytes: None,
+        }),
+        None => resolved,
+    };
+    if let Some(source) = source {
+        row.role = Role::AgentInput;
+        row.agent_input = Some(source);
+    }
+    row
+}
+
+/// The first line of an inline prompt, unless it looks like a header or JSON.
+fn prompt_summary(text: &str, tokenized: bool) -> Option<String> {
+    if is_token(text, tokenized) {
+        return None;
+    }
+    let mut line = first_line(text).filter(|line| !line.starts_with(['[', '{']))?;
+    line.truncate(line.floor_char_boundary(PROMPT_SUMMARY_BYTES));
+    Some(line)
+}
+
+fn is_token(value: &str, tokenized: bool) -> bool {
+    tokenized && value.starts_with(ESCAPE)
+}
+
+/// The metadata of a presented input. It is short text the writer built, so a value the store
+/// had to keep as a body is left out instead of being read back here.
+fn presented_source(source: &PresentedInput, tokenized: bool) -> PresentedInput {
+    let inline = |value: &Option<String>| {
+        value
+            .as_ref()
+            .filter(|value| !is_token(value, tokenized))
+            .cloned()
+    };
+    PresentedInput {
+        kind: source.kind,
+        topic: inline(&source.topic),
+        summary: inline(&source.summary),
+        sender_run_id: inline(&source.sender_run_id),
+        sender_thread_id: inline(&source.sender_thread_id),
+        lane_id: inline(&source.lane_id),
+        item_id: inline(&source.item_id),
+        truncated_from_bytes: source.truncated_from_bytes,
+    }
 }
 
 /// A `ToolStarted` of a run: `(run, call_id, input)`; the input is absent for old events.
@@ -180,9 +270,24 @@ pub fn committed(
             presentation: None,
             context_len: None,
             compaction: None,
+            agent_input: None,
         })
     };
     match kind {
+        EventKind::Message(MessageEvent::InputPresented {
+            run_id,
+            source,
+            text: body,
+        }) => Some(Committed {
+            run: run_id,
+            role: Role::AgentInput,
+            parts: vec![(body.clone(), tokenized)],
+            tool: None,
+            presentation: None,
+            context_len: None,
+            compaction: None,
+            agent_input: Some(presented_source(source, tokenized)),
+        }),
         EventKind::Message(
             MessageEvent::MessageCompleted { run_id, text: body }
             | MessageEvent::FinalResultPublished { run_id, text: body },
@@ -207,6 +312,7 @@ pub fn committed(
             presentation: None,
             context_len: Some(*context_len),
             compaction: None,
+            agent_input: None,
         }),
         EventKind::Tool(ToolEvent::ToolCompleted {
             tool_name,
@@ -237,6 +343,7 @@ pub fn committed(
             presentation: None,
             context_len: None,
             compaction: None,
+            agent_input: None,
         }),
         EventKind::Tool(ToolEvent::ArtifactsPresented {
             run_id,
@@ -249,6 +356,7 @@ pub fn committed(
             presentation: Some(presentation_row(presentation, tokenized)),
             context_len: None,
             compaction: None,
+            agent_input: None,
         }),
         EventKind::Compaction(CompactionEvent::Compacted {
             operation_id,
@@ -290,6 +398,7 @@ pub fn committed(
                 range_end: *compacted_range_end as u64,
                 checkpoint_id: checkpoint_id.clone(),
             }),
+            agent_input: None,
         }),
         _ => notice(kind, tokenized),
     }
@@ -300,12 +409,7 @@ fn presentation_row(
     presentation: &event_bus::ArtifactPresentation,
     tokenized: bool,
 ) -> PresentationRow {
-    let text = |value: &str| -> PresentationText {
-        (
-            value.to_owned(),
-            tokenized && value.starts_with(crate::body_ref::ESCAPE),
-        )
-    };
+    let text = |value: &str| -> PresentationText { (value.to_owned(), is_token(value, tokenized)) };
     PresentationRow {
         title: presentation.title.as_deref().map(text),
         caption: presentation.caption.as_deref().map(text),
@@ -521,6 +625,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             presentation: None,
             context_len: None,
             compaction: None,
+            agent_input: None,
         })
     };
     match kind {
@@ -612,6 +717,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
                 presentation: None,
                 context_len: None,
                 compaction: None,
+                agent_input: None,
             })
         }
         _ => None,

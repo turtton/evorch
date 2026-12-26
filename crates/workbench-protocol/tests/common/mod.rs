@@ -598,6 +598,7 @@ pub fn receipt() -> InputReceipt {
 
 pub fn message(content: MessageContent) -> CommittedMessage {
     CommittedMessage {
+        agent_input: None,
         thread: thread(),
         run: run(),
         index: Sequence(17),
@@ -653,6 +654,26 @@ pub fn boundary_message() -> CommittedMessage {
         context_len: Some(MessageCount(2)),
         ..message(MessageContent::Inline {
             text: String::new(),
+        })
+    }
+}
+
+pub fn agent_input_message() -> CommittedMessage {
+    CommittedMessage {
+        role: MessageRole::AgentInput,
+        index: Sequence(20),
+        agent_input: Some(Box::new(AgentInputView {
+            kind: AgentInputKind::CompletionNotice,
+            topic: None,
+            summary: Some("finished: parser fixed".into()),
+            sender_run: Some(RunId::new("run-2").unwrap()),
+            sender_thread: None,
+            lane: None,
+            item_id: Some("msg-4".into()),
+            truncated_from_bytes: None,
+        })),
+        ..message(MessageContent::Inline {
+            text: "[agent-message id=msg-4]\nparser fixed".into(),
         })
     }
 }

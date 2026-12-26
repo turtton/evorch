@@ -109,6 +109,7 @@ impl EventKind {
                 LifecycleEvent::HarnessNoticeDelivered { .. } => "HarnessNoticeDelivered",
             },
             Self::Message(event) => match event {
+                MessageEvent::InputPresented { .. } => "InputPresented",
                 MessageEvent::MessageCompleted { .. } => "MessageCompleted",
                 MessageEvent::ReasoningCompleted { .. } => "ReasoningCompleted",
                 MessageEvent::MessagePart { .. } => "MessagePart",
@@ -202,7 +203,8 @@ impl EventKind {
                 | LifecycleEvent::EscalationRequested { .. } => None,
             },
             Self::Message(event) => match event {
-                MessageEvent::MessageCompleted { run_id, .. }
+                MessageEvent::InputPresented { run_id, .. }
+                | MessageEvent::MessageCompleted { run_id, .. }
                 | MessageEvent::ReasoningCompleted { run_id, .. }
                 | MessageEvent::MessagePart { run_id, .. }
                 | MessageEvent::FinalResultPublished { run_id, .. } => Some(run_id),
@@ -1119,10 +1121,62 @@ pub enum LifecycleEvent {
     },
 }
 
+/// Where a [`MessageEvent::InputPresented`] text came from. Display metadata only: nothing
+/// reads it back into a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentedInput {
+    pub kind: PresentedInputKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// One line built by the writer from structured data, never from delivery JSON or headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// Set only when the stored display copy was shortened: the full text's size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_from_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentedInputKind {
+    TaskPrompt,
+    LaneBrief,
+    Handoff,
+    Send,
+    Reply,
+    Steering,
+    CompletionNotice,
+    QuestionNotice,
+    ParentAnswer,
+    LaneAnswer,
+    LaneNotification,
+    WorkspaceUpdate,
+    HarnessNotice,
+    /// A kind written by a newer build.
+    #[serde(other)]
+    Other,
+}
+
 /// メッセージストリームに関するイベント。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
 pub enum MessageEvent {
+    /// A copy of text the runtime added to a run's context that the run's user did not type,
+    /// published for the transcript. Observational only: it is never part of the conversation
+    /// sent to the provider.
+    InputPresented {
+        run_id: String,
+        source: PresentedInput,
+        text: String,
+    },
     /// Canonical text of one accepted model response, replacing its streamed deltas.
     /// This is observational only and does not mark the run as finished.
     MessageCompleted { run_id: String, text: String },
