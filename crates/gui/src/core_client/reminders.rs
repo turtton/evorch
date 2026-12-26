@@ -1209,6 +1209,7 @@ mod tests {
             index: Sequence(5),
             role: MessageRole::Reminder,
             content: MessageContent::Inline { text: item().body },
+            submission_id: None,
             context_len: None,
             tool: None,
             presentation: None,
@@ -1688,6 +1689,7 @@ mod tests {
             index: Sequence(5),
             role: MessageRole::Reminder,
             content: MessageContent::Inline { text: item().body },
+            submission_id: None,
             context_len: None,
             tool: None,
             presentation: None,
@@ -2220,6 +2222,7 @@ mod tests {
                     text: "Collect last night's CI failures, rerun flaky tests and file issues"
                         .into(),
                 },
+                submission_id: None,
                 context_len: None,
                 tool: None,
                 presentation: None,

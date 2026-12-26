@@ -68,7 +68,11 @@ fn completed(call: &str, name: &str, output: Option<String>, is_error: bool) -> 
         parent_call_id: None,
     }
 }
-fn read_all(f: &Fixture, direction: HistoryDirection, indexed: bool) -> Vec<CommittedMessage> {
+pub(super) fn read_all(
+    f: &Fixture,
+    direction: HistoryDirection,
+    indexed: bool,
+) -> Vec<CommittedMessage> {
     let mut items = Vec::new();
     let mut cursor = None;
     loop {

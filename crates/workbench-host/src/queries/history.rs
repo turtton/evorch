@@ -246,6 +246,8 @@ impl Bodies {
             index: Sequence(raw.index),
             role: raw.role,
             content,
+            // A stored id the protocol cannot name leaves the row shown without one.
+            submission_id: raw.submission_id.and_then(|id| SubmissionId::new(id).ok()),
             context_len: raw.context_len.map(MessageCount),
             compaction: raw.compaction.map(compaction_view),
             reminder,
@@ -620,6 +622,8 @@ struct RawMessage {
     parts: Vec<(String, bool)>,
     input: Option<InputBody>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    submission_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<storage::history::ToolRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presentation: Option<storage::history::PresentationRow>,
@@ -662,6 +666,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
                 id: i.id,
                 bytes: i.bytes,
             }),
+            submission_id: value.submission_id,
             tool: value.tool,
             presentation: value.presentation,
             context_len: value.context_len,
@@ -993,6 +998,7 @@ impl RunFold {
             role: message_role(message.role),
             parts: message.parts,
             input: None,
+            submission_id: None,
             tool: message.tool,
             presentation: message.presentation,
             context_len: message.context_len,
@@ -1056,6 +1062,7 @@ impl RunFold {
                 role: MessageRole::Reminder,
                 parts: vec![],
                 input: None,
+                submission_id: None,
                 tool: None,
                 presentation: None,
                 context_len: None,
@@ -1073,6 +1080,7 @@ impl RunFold {
                 role: MessageRole::Notice,
                 parts: vec![],
                 input: None,
+                submission_id: None,
                 tool: None,
                 presentation: None,
                 context_len: None,
@@ -1085,13 +1093,20 @@ impl RunFold {
             self.reducer.initial_receipt = true;
         }
         if let Some(value) = input.text {
-            return self.message(MessageRole::User, vec![(value, false)], false, false);
+            let id = input.prompt_id.clone();
+            return self
+                .message(MessageRole::User, vec![(value, false)], false, false)
+                .map(|mut raw| {
+                    raw.submission_id = Some(id);
+                    raw
+                });
         }
         let raw = RawMessage {
             run: self.run.clone(),
             index: self.reducer.next,
             role: MessageRole::User,
             parts: vec![],
+            submission_id: Some(input.prompt_id.clone()),
             input: Some(InputBody {
                 id: input.prompt_id,
                 bytes: input.text_bytes,
