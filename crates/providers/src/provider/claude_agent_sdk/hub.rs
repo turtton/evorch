@@ -3656,10 +3656,14 @@ pub enum UnsentError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The record is readable: it is the mark of a finished run's continuation, and `reason`
+    /// The record is readable: it is the mark of a finished run's continuation, and `source`
     /// says what can be done about it.
-    #[error("{reason}")]
-    FinishedUnsettled { run_id: String, reason: String },
+    #[error("{source}")]
+    FinishedUnsettled {
+        run_id: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Whether the run's Claude Agent SDK session record could not be looked for.
@@ -3882,7 +3886,7 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
     let stopped = intent::stopped(&run_dir, run_id).map_err(|error| match error {
         intent::IntentRefusal::FinishedUnsettled { .. } => UnsentError::FinishedUnsettled {
             run_id: run_id.to_owned(),
-            reason: error.to_string(),
+            source: Box::new(error),
         },
         error => UnsentError::Unreadable {
             run_id: run_id.to_owned(),
