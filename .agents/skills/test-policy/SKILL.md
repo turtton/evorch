@@ -102,6 +102,23 @@ scripts/reproduce-under-limits.sh --cpus 1 --timeout 180s --stress-cpus 4 -- <co
   (例: 「flaky テストを CPU/メモリ制限下で再現するため」) を付けて、sandbox の外で実行する。
 - cargo のビルドが重い場合は、先にビルドを済ませて(制限なしで)、制限下ではテストの実行だけにする。
 
+## Test-only features and build variants
+
+The CI lint job runs `scripts/check-build-variants.sh`: the features cargo resolves for `storage` and `runtime` must match its table, and no product build may reach one. It is a script and not a dylint lint because the question spans several cargo invocations, the CI test groups and environment variables, while a dylint lint sees one crate's AST and types.
+
+What the checks cannot judge:
+
+- Request a test feature from `[dev-dependencies]`, or forward it from another test feature; never from a normal or build dependency.
+- Do not enable a test hook everywhere just to make feature sets equal. "Off" is a tested behaviour too, and a hook such as fault injection changes the code path.
+- Equal feature sets do not imply fewer builds: cargo also tells builds apart by the features of their dependencies. Claim a saving only with a before/after measurement of the same commands (`-v` rustc lines or fingerprints).
+- A different `RUSTFLAGS` string rebuilds the same source even though `-C metadata` is unchanged. Keep the flags already set, make an append idempotent, and check that the linker exists on each target (`scripts/tests/test_ci_workflow_config.sh` covers the CI values and the dev shell append).
+
+When the feature set check fails:
+
+1. Run the `cargo tree -e features -i <crate> …` line it prints to find who asks for the feature.
+2. Remove the request if no test needs it.
+3. If a test needs it, keep the contracts with the feature both on and off covered, update that row of the table, and give the reason and the added build in the PR. The `production` row stays `none none`.
+
 ## レビュー時のチェックリスト
 
 - [ ] 新しく追加した時間依存（並行・待機・タイミングに依存する）テストは、merge 前に複数回繰り返し実行し、回数と結果を PR に記載したか

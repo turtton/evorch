@@ -243,6 +243,12 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo clippy -p gui --lib --bin evorch-web --target wasm32-unknown-unknown --locked -- -D warnings
+      # A new feature request can make cargo compile storage and runtime once
+      # more, or reach a product build. `cargo tree` only: nothing is compiled.
+      - name: Test feature sets of storage and runtime
+        run: |
+          scripts/tests/test_check_build_variants.sh
+          scripts/check-build-variants.sh
 
   # The dylint lints (docs/dev/dylint.md): a pinned nightly, a driver and a lint
   # library that nothing else in CI shares. The toolchain comes from the flake's
