@@ -3,10 +3,10 @@
 //! the root redoes it once from the host's own record. The interruptions are made by rejecting
 //! the host's own writes in its database.
 use super::finished_continuation::{
-    Start, assert_continued, continue_with, error_reason, intent_bytes, occurrences,
-    press_continue_on, stopped_chat,
+    continue_with, error_reason, intent_bytes, occurrences, press_continue_on, stopped_chat,
 };
 use super::*;
+use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
 use claude_agent_sdk_support::no_boundary::stored;
 use std::sync::{Arc, Barrier};
 

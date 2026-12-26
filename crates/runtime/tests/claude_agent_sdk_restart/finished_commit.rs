@@ -4,6 +4,7 @@
 //! run against the pinned bundle and the offline loopback mock; the commit is real and only the
 //! intent save that follows it is failed, through the runtime's test seam.
 use super::*;
+use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
 use claude_agent_sdk_support::no_boundary::{
     stored, stored_checkpoints as stored_checkpoint_list, stored_messages,
 };
@@ -98,14 +99,6 @@ fn occurrences(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
 }
 
-/// The request's tool catalog by name: the set of tools and their schemas, not their order.
-fn tools_of(request: &Recorded) -> BTreeMap<String, Value> {
-    catalog(request)
-        .into_iter()
-        .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool))
-        .collect()
-}
-
 /// A finished root whose continuation committed its checkpoint and was interrupted before its
 /// new session took the run over, with the end of the failed run not saved: what a crash right
 /// after the commit leaves. The run ended in Error on its tool budget, so earlier inputs are
@@ -116,14 +109,12 @@ struct Committed {
     /// The requests and checkpoints before the continuation.
     requests: usize,
     checkpoints: usize,
-    /// The IDs of the calls the history holds.
-    calls: Vec<String>,
 }
 
 impl Committed {
     async fn make() -> Self {
         use runtime::budget_tracker::{BudgetSettings, ResourceLimit};
-        let rig = Rig::start().await.with_storage();
+        let rig = Rig::start_observing_mcp().await.with_storage();
         let mut events = rig.bus.subscribe();
         let run = rig
             .runtime
@@ -150,13 +141,6 @@ impl Committed {
         sdk::wait_retired().await;
         let requests = rig.mock.requests().len();
         let checkpoints = stored_checkpoint_list(&rig, run).len();
-        let calls: Vec<String> = stored_messages(&rig, run)
-            .iter()
-            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
-            .filter(|block| block["type"] == "tool_use")
-            .map(|block| block["id"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(!calls.is_empty());
 
         // The terminal save of the failed run does not happen, and the save of the host's
         // intent right after the commit fails: the new session is never adopted.
@@ -180,7 +164,6 @@ impl Committed {
             run,
             requests,
             checkpoints,
-            calls,
         }
     }
 
@@ -299,32 +282,18 @@ async fn a_committed_checkpoint_that_never_reached_its_session_is_redone_once_by
     );
     assert_eq!(committed.untouched(), untouched);
 
+    let start = Start::of(rig, run);
+    assert_eq!(start.before, committed.requests, "nothing was sent so far");
+    assert_eq!(start.answered_calls(), 2, "both reads have their result");
     press(&process, run).expect("the second Continue redoes the continuation");
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
-    let requests = rig.mock.requests();
-    assert_eq!(
-        requests.len(),
-        committed.requests + 1,
-        "B is the only request"
-    );
-    let b = &requests[committed.requests];
-    assert_eq!(b.message_count, 1, "{:?}", b.body["messages"]);
-    let wire = serde_json::to_string(&b.body["messages"]).unwrap();
-    assert!(
-        !wire.contains("tool_use") && !wire.contains("tool_result"),
-        "{wire}"
-    );
-    assert_eq!(tools_of(&requests[committed.requests - 1]), tools_of(b));
-    let text = host_first_input_texts(b).join("\n");
+    // The gate every continuation passes: each call's result kind and reference position, the
+    // real MCP listing and the wire against the host's catalog, and the next turn's reuse.
+    let text = assert_continued(rig, &process.runtime, &mut events, run, &start, true)
+        .await
+        .join("\n");
     for once in ["an answered input", "carry on", "結果不明"] {
         assert_eq!(occurrences(&text, once), 1, "{once}: {text}");
-    }
-    for call in &committed.calls {
-        assert_eq!(
-            occurrences(&text, &format!("呼出し=\"{call}\"")),
-            1,
-            "{call}: {text}"
-        );
     }
     assert_eq!(occurrences(&text, "again"), 0, "{text}");
 
@@ -335,32 +304,6 @@ async fn a_committed_checkpoint_that_never_reached_its_session_is_redone_once_by
         "the interrupted boundary's checkpoint is kept as it was"
     );
     assert_ne!(after[committed.checkpoints + 1]["id"], aborted["id"]);
-    let copy = rig.copy_of(run).unwrap();
-    let binding = binding_of(&copy);
-    assert_eq!(binding["transition"]["method"], "host_summary");
-    assert_eq!(
-        binding["transition"]["reasons"],
-        json!(["finished", "compaction"])
-    );
-    assert_eq!(
-        binding["transition"]["finding"],
-        json!("last_request_unknown")
-    );
-    assert!(!copy.join("intent.json").exists());
-
-    turn(&process, &mut events, run, "the next normal turn").await;
-    let requests = rig.mock.requests();
-    let (b, next) = (
-        &requests[committed.requests],
-        &requests[committed.requests + 1],
-    );
-    assert_eq!(host_continuity_broken(b, next), None);
-    assert!(
-        reuses_previous_input(b, next),
-        "reused {} of {} bytes",
-        next.cached_bytes,
-        b.prompt_bytes
-    );
 }
 
 // Given: the same interruption, with a boundary record that names another checkpoint than the
