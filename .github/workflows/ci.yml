@@ -1769,7 +1769,7 @@ jobs:
       # The features these packages resolve together; SEATBELT_LIB_SELECTION names them for its
       # two packages so that they resolve the same (a feature missing here only costs a rebuild).
       SEATBELT_FEATURES: >-
-        runtime/recovery-test-support,eval/test-support,routing/test-support,storage/goal-usage-test-support,storage/plan-write-gate,storage/unchecked-open
+        runtime/recovery-test-support,eval/test-support,routing/test-support,storage/goal-usage-test-support,storage/plan-write-gate,storage/unchecked-open,rusqlite/backup
       SEATBELT_SELECTION: >-
         -p evorch-core -p evorch-js-worker -p providers -p routing -p runtime -p sandbox -p tools
         -p workbench-host
