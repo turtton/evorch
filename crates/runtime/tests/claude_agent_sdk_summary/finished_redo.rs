@@ -3,7 +3,8 @@
 //! the root redoes it once from the host's own record. The interruptions are made by rejecting
 //! the host's own writes in its database.
 use super::finished_continuation::{
-    continue_with, error_reason, intent_bytes, occurrences, press_continue_on, stopped_chat,
+    FIRST_REQUEST_HEADING, continue_with, error_reason, intent_bytes, occurrences,
+    press_continue_on, stopped_chat, unanswered_root,
 };
 use super::*;
 use claude_agent_sdk_support::finished_continuation::{Start, assert_continued};
@@ -182,6 +183,35 @@ async fn an_in_core_failure_before_the_commit_is_redone_by_one_continue() {
     press_continue_on(&rig.runtime, run);
 
     assert_redone(&rig, &rig.runtime, &mut events, run, &start).await;
+}
+
+// Given: a root whose first SDK request got no answer, and whose continuation is interrupted
+//        before its checkpoint is committed
+// When: its user presses Continue
+// Then: the continuation is redone once as the one of an unanswered first request: the goal and
+//       the input once each after that one notice and no other, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_first_request_interrupted_before_the_commit_is_redone_once() {
+    let (rig, _, run) = unanswered_root().await;
+    let start = Start::of(&rig, run);
+    let mut events = rig.bus.subscribe();
+    reject_commit(&rig);
+    continue_with(&rig, run, "carry on").unwrap();
+    error_reason(&mut events, run).await;
+    rig.settle().await;
+    accept_writes(&rig);
+    assert_eq!(mark(&rig)["finished"]["stage"], "staged");
+    assert_eq!(stored_checkpoints(&rig, run).len(), 0);
+    assert_eq!(rig.mock.requests().len(), start.before);
+
+    press_continue_on(&rig.runtime, run);
+
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    assert_eq!(occurrences(&texts, GOAL), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, "## 直前の要求"), 0, "{texts:?}");
 }
 
 /// Every recorded process of the old session still runs.

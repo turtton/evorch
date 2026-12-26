@@ -739,3 +739,246 @@ async fn a_finished_sdk_root_whose_summary_exceeds_the_window_is_refused_without
     assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
     assert_eq!(intent_bytes(&rig), marked, "the mark is untouched");
 }
+
+/// The heading of the notice a run recovered from an unanswered first request is given.
+pub(super) const FIRST_REQUEST_HEADING: &str = "## 最初の要求（結果不明・重複の可能性）";
+
+/// The run adopted no answer of the SDK into its saved history (no assistant message, no pin) and
+/// holds no session record.
+pub(super) fn assert_no_adopted_answer(rig: &Rig, run: RunId) {
+    let history = stored_messages(rig, run);
+    assert!(
+        history.iter().all(|message| message["role"] != "assistant"),
+        "no answer was recorded: {history:?}"
+    );
+    let descriptor: Value = serde_json::from_str(&stored(rig, run).config_json).unwrap();
+    assert!(
+        descriptor["route_pins"]
+            .as_array()
+            .is_none_or(|pins| pins.iter().all(|pin| pin["chain"] != "@first-sdk-end")),
+        "no answer of the SDK is pinned: {descriptor}"
+    );
+    assert!(
+        matches!(sdk::holds_session_record(&run.to_string()), Ok(false)),
+        "no session record is left"
+    );
+}
+
+/// A root chat whose first SDK request was sent and got no answer: its processes died while the
+/// model held the request, and the run ended in Error.
+pub(super) async fn unanswered_root() -> (Rig, event_bus::EventReceiver, RunId) {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    rig.mock.hold_response(1);
+    let run = rig.chat("sdk-unanswered", GOAL);
+    rig.mock.wait_requests(1).await;
+    super::unknown_outcome::kill_the_tree(&rig).await;
+    error_reason(&mut events, run).await;
+    rig.mock.release();
+    rig.settle().await;
+    assert_no_adopted_answer(&rig, run);
+    (rig, events, run)
+}
+
+// Given: a root whose first SDK request got no answer and whose old session's stop cannot be
+//        confirmed (no launch record)
+// When: its user sends it a message, and then presses Continue with an empty composer on the root
+// Then: the message is refused with the Continue guidance, nothing is sent and its acceptance is
+//       kept as of unknown outcome; the Continue delivers it once to the new session, marked
+//       with the goal as possible duplicates, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_whose_first_request_got_no_answer_is_continued_after_continue() {
+    let (rig, _, run) = unanswered_root().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+
+    continue_with(&rig, run, "carry on").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+    let held = sdk::pending_of(&run.to_string())
+        .unwrap()
+        .expect("the accepted input is marked");
+    assert!(held.unknown, "the first request may have been processed");
+    assert_eq!(held.completed, None, "no turn was proved complete");
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the refusal is held");
+
+    assert_eq!(press_continue(&rig, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, GOAL), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{texts:?}");
+}
+
+// Given: the same root
+// When: its user sends X (refused, accepted and saved), the core restarts, the user sends Y
+//       (refused again), and then presses Continue
+// Then: the new session's first request carries X and then Y once each, after the one notice
+//       that marks them as possible duplicates, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_whose_first_request_got_no_answer_is_continued_once_across_a_core_restart() {
+    let (rig, _, run) = unanswered_root().await;
+    lose_the_old_sessions_records(&rig, run, false);
+    let mut events = rig.bus.subscribe();
+    let start = Start::of(&rig, run);
+
+    continue_with(&rig, run, "message X").unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+
+    rig.restart_sdk_host();
+    let process = rig.next_process(false);
+    let mut events = process.bus.subscribe();
+    process
+        .runtime
+        .continue_goal(run, "message Y".into(), run_config())
+        .unwrap();
+    assert_refused_with_continue_guidance(&error_reason(&mut events, run).await);
+    rig.settle().await;
+    let refusal = sdk::current_refusal(&run.to_string()).expect("the new refusal is held");
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+
+    assert_eq!(press_continue_on(&process.runtime, run), Some(refusal));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &process.runtime, &mut events, run, &start, true).await;
+    let text = texts.join("\n");
+    assert_eq!(occurrences(&texts, "message X"), 1, "{text}");
+    assert_eq!(occurrences(&texts, "message Y"), 1, "{text}");
+    assert_eq!(occurrences(&texts, GOAL), 1, "{text}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{text}");
+    let marked = text.find(FIRST_REQUEST_HEADING).unwrap();
+    let (x, y) = (
+        text.find("message X").unwrap(),
+        text.find("message Y").unwrap(),
+    );
+    assert!(marked < x && x < y, "{text}");
+}
+
+// Given: an Error root the SDK answered, whose saved first-answer pin names a user message
+// When: its user sends it a message
+// Then: it is refused: an adopted first answer that is not in the saved history is not an
+//       unanswered first request; nothing is sent and no input is accepted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_whose_first_sdk_answer_is_not_saved_stays_refused() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = chat_with_two_calls(&rig);
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    turn(&rig, &mut events, run, &read_a()).await;
+    rig.runtime.send_message(run, read_a()).expect("accepted");
+    until_phase(&mut events, run, AgentRunPhase::Error).await;
+    rig.settle().await;
+    let mut record = stored(&rig, run);
+    let mut config: Value = serde_json::from_str(&record.config_json).unwrap();
+    let pin = config["route_pins"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|pin| pin["chain"] == "@first-sdk-end")
+        .expect("the first answer is pinned");
+    pin["position"] = json!(1);
+    record.config_json = serde_json::to_string(&config).unwrap();
+    rig.db
+        .as_ref()
+        .unwrap()
+        .handle()
+        .upsert_run_context(&record)
+        .unwrap();
+    let before = rig.mock.requests().len();
+
+    let refused = continue_with(&rig, run, "carry on").expect_err("refused");
+
+    assert!(
+        refused
+            .to_string()
+            .contains("not provably in its saved history"),
+        "{refused}"
+    );
+    assert_eq!(rig.mock.requests().len(), before, "nothing was sent");
+    assert!(matches!(sdk::pending_of(&run.to_string()), Ok(None)));
+}
+
+// Given: a root whose first answer arrived and was discarded before it joined the history (the
+//        run's token budget ran out on its usage)
+// When: its user sends it a message
+// Then: it continues once from one host summary that marks its inputs as possible duplicates,
+//       under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_answer_discarded_before_adoption_is_continued_once_marked() {
+    let rig = Rig::start_observing_mcp().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            "sdk-unadopted",
+            Role::Worker,
+            GOAL.to_owned(),
+            runtime::RunConfig {
+                budget: BudgetSettings {
+                    max_tokens: ResourceLimit::Bounded(1),
+                    ..Default::default()
+                },
+                ..run_config()
+            },
+        )
+        .expect("the chat starts");
+    let reason = error_reason(&mut events, run).await;
+    rig.settle().await;
+    assert_eq!(rig.mock.requests().len(), 1, "the answer arrived");
+    assert!(reason.contains("max_tokens"), "{reason}");
+    assert_no_adopted_answer(&rig, run);
+    let start = Start::of(&rig, run);
+
+    continue_with(&rig, run, "after the budget").unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    let text = texts.join("\n");
+    assert_eq!(occurrences(&texts, GOAL), 1, "{text}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{text}");
+    assert_eq!(occurrences(&texts, "after the budget"), 1, "{text}");
+    assert!(text.ends_with("after the budget"), "{text}");
+}
+
+// Given: a root whose first SDK request got no answer, while the end of its run is still being
+//        carried out
+// When: its user sends it a message, and sends it again once the end is done
+// Then: the first is refused as still being released with nothing sent, accepted or recorded;
+//       the second continues the run once, under the full cache gate
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_with_an_unanswered_first_request_is_refused_while_its_end_is_released_then_continued_once()
+ {
+    let (rig, mut events, run) = unanswered_root().await;
+    let start = Start::of(&rig, run);
+    let saved = stored_messages(&rig, run);
+    let id = run.to_string();
+    let end = sdk::hold_run_end_for_tests(&id);
+    assert!(
+        sdk::run_end_pending(&run.to_string()),
+        "the hold is in place"
+    );
+
+    let refused = continue_with(&rig, run, "carry on").expect_err("the end is under way");
+
+    let reason = refused.to_string();
+    assert!(reason.contains("still being released"), "{reason}");
+    assert!(reason.contains("nothing was sent"), "{reason}");
+    assert!(matches!(sdk::pending_of(&run.to_string()), Ok(None)));
+    assert!(
+        rig.run_dirs()
+            .iter()
+            .all(|dir| !dir.join("intent.json").exists()),
+        "no mark is written"
+    );
+    assert_eq!(stored_messages(&rig, run), saved, "nothing is recorded");
+    assert_eq!(rig.mock.requests().len(), start.before, "nothing was sent");
+
+    drop(end);
+    continue_with(&rig, run, "carry on").unwrap();
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let texts = assert_continued(&rig, &rig.runtime, &mut events, run, &start, true).await;
+    assert_eq!(occurrences(&texts, "carry on"), 1, "{texts:?}");
+    assert_eq!(occurrences(&texts, FIRST_REQUEST_HEADING), 1, "{texts:?}");
+}

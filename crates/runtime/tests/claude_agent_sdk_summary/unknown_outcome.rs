@@ -51,7 +51,7 @@ async fn ended_with(
 
 /// Kills every process of the SDK's sessions and waits until none is left, so that nothing of
 /// the session can answer or take a write after this.
-async fn kill_the_tree(rig: &Rig) {
+pub(super) async fn kill_the_tree(rig: &Rig) {
     let tree = descendants();
     assert!(!tree.is_empty(), "a live session has processes");
     assert!(rig.ledger.stop_all_children() > 0);
@@ -84,22 +84,9 @@ impl World {
 
     /// Starts the same chain against the bridge that records each session's MCP tools/list.
     async fn start_observing_mcp(name: &str) -> Self {
-        let other = another_member();
-        let rig =
-            Rig::start_observing_mcp_configured(then_a_provider_that_is_not_the_sdk(&other, None))
-                .await
-                .with_storage();
-        let events = rig.bus.subscribe();
-        let audit = rig.bus.subscribe();
-        let run = chain_chat(&rig, name);
-        let mut world = Self {
-            rig,
-            other,
-            events,
-            audit,
-            run,
-        };
-        until_phase(&mut world.events, run, AgentRunPhase::Waiting).await;
+        let mut world = Self::unopened_observing_mcp().await;
+        world.run = chain_chat(&world.rig, name);
+        until_phase(&mut world.events, world.run, AgentRunPhase::Waiting).await;
         world
     }
 
@@ -108,6 +95,19 @@ impl World {
         let rig = Rig::start_configured(then_a_provider_that_is_not_the_sdk(&other, None))
             .await
             .with_storage();
+        Self::before_any_run(rig, other)
+    }
+
+    async fn unopened_observing_mcp() -> Self {
+        let other = another_member();
+        let rig =
+            Rig::start_observing_mcp_configured(then_a_provider_that_is_not_the_sdk(&other, None))
+                .await
+                .with_storage();
+        Self::before_any_run(rig, other)
+    }
+
+    fn before_any_run(rig: Rig, other: mock_openai::StreamingMockOpenAi) -> Self {
         let events = rig.bus.subscribe();
         let audit = rig.bus.subscribe();
         Self {
@@ -796,4 +796,106 @@ async fn a_first_request_with_an_unknown_outcome_is_not_resent_by_the_provider()
             .is_none_or(|pins| pins.iter().all(|pin| pin["chain"] != "@first-sdk-end")),
         "no answer of the SDK is pinned: {descriptor}"
     );
+}
+
+// Given: a run on the SDK member with another member behind it, whose first request is held at
+//        the model and whose SDK never answered
+// When: the session's processes die, then the user sends new input
+// Then: nothing is resent before the input; the run is continued once in a new session from one
+//       host summary that marks its first input and the new one as possible duplicates, under the
+//       full cache gate, and the other member is never asked
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_request_with_an_unknown_outcome_continues_once_marked_on_the_sdk_member_only() {
+    let mut world = World::unopened_observing_mcp().await;
+    world.rig.mock.hold_response(1);
+    world.run = chain_chat(&world.rig, "sdk-unknown-first-continued");
+    world.rig.mock.wait_requests(1).await;
+    let base = Baseline {
+        sdk_requests: 1,
+        ..world.baseline()
+    };
+    kill_the_tree(&world.rig).await;
+    world
+        .assert_unknown(&base, "turn", 0, ProviderFailureKind::Transport)
+        .await;
+    finished_continuation::assert_no_adopted_answer(&world.rig, world.run);
+    let executed = world.rig.executed.count();
+
+    let texts = finished_continuation::continue_after_unknown(
+        &world.rig,
+        &mut world.events,
+        world.run,
+        "again",
+    )
+    .await;
+
+    assert_eq!(world.rig.executed.count(), executed, "nothing was run");
+    assert_eq!(world.other_requests(), 0, "no fallback provider was asked");
+    let text = texts.join("\n");
+    let heading = finished_continuation::FIRST_REQUEST_HEADING;
+    assert_eq!(text.matches(GOAL).count(), 1, "{text}");
+    assert_eq!(text.matches(heading).count(), 1, "{text}");
+    assert!(!text.contains("## 直前の要求"), "{text}");
+    assert!(!text.contains("以前の入力"), "{text}");
+    let (goal, marked, input) = (
+        text.find(GOAL).unwrap(),
+        text.find(heading).unwrap(),
+        text.rfind("again").unwrap(),
+    );
+    assert!(goal < marked && marked < input, "{text}");
+    assert!(text.ends_with("again"), "{text}");
+}
+
+// Given: a run recovered from a first request that got no answer, whose new session's first
+//        request (B) reached the model and is held there
+// When: the session's processes die
+// Then: B's outcome is unknown, it is not sent again, and the run is not recovered a second time
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_first_request_whose_b_got_no_answer_is_not_recovered_again() {
+    let mut world = World::unopened().await;
+    world.rig.mock.hold_response(1);
+    world.run = chain_chat(&world.rig, "sdk-unknown-first-twice");
+    world.rig.mock.wait_requests(1).await;
+    let base = Baseline {
+        sdk_requests: 1,
+        ..world.baseline()
+    };
+    kill_the_tree(&world.rig).await;
+    world
+        .assert_unknown(&base, "turn", 0, ProviderFailureKind::Transport)
+        .await;
+
+    world.rig.mock.hold_response(2);
+    world
+        .rig
+        .runtime
+        .continue_goal(world.run, "again".to_owned(), run_config())
+        .expect("the explicit input continues");
+    world.rig.mock.wait_requests(2).await;
+    let base = Baseline {
+        sdk_requests: 2,
+        ..world.baseline()
+    };
+    kill_the_tree(&world.rig).await;
+    let reason = world
+        .assert_unknown(&base, "first_request", 0, ProviderFailureKind::Transport)
+        .await;
+    assert_first_request(&reason);
+    assert_eq!(stored_checkpoints(&world.rig, world.run).len(), 1);
+
+    world.assert_not_continued().await;
+
+    let marked: Vec<_> = world
+        .rig
+        .mock
+        .requests()
+        .iter()
+        .map(|request| {
+            texts(request)
+                .join("\n")
+                .matches(finished_continuation::FIRST_REQUEST_HEADING)
+                .count()
+        })
+        .collect();
+    assert_eq!(marked, [0, 1], "only B carries the notice, once");
 }

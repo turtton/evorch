@@ -900,17 +900,18 @@ pub(crate) async fn compact_candidate(
     // A session that starts from a checkpoint is given user input only, so nothing but the
     // latest input may stay raw after the cut.
     let mut finished_cut = state.compaction.finished.map(|plan| {
-        let carry_from = crate::sdk_finished::carry_start(
+        let (carry_from, raw_from) = crate::sdk_finished::bounds(
             &context.messages,
             context
                 .latest_checkpoint()
                 .map(|checkpoint| checkpoint.range.1),
-            plan.completed,
+            &plan,
         );
         FinishedCut {
             carry_from,
-            raw_from: crate::sdk_finished::raw_from(&context.messages, carry_from),
+            raw_from,
             unknown: plan.unknown,
+            unanswered_first: plan.unanswered_first,
             fit: FinishedFit {
                 outside_tokens: 0,
                 window,
@@ -2373,14 +2374,15 @@ fn attach_working_memory(state: &LoopState, message: &mut Message) -> Result<(),
     Ok(())
 }
 
-/// Where a finished run's checkpoint carries input from, and where the current input starts (raw
-/// indices), whether the notice of a possible duplicate rides with it, and what is known of the
-/// first request it has to fit.
+/// Where a finished run's checkpoint carries input from, and where the raw history that stays
+/// after it starts (raw indices; see [`crate::sdk_finished::bounds`]), which notice of a
+/// possible duplicate rides with it, and what is known of the first request it has to fit.
 #[derive(Clone, Copy)]
 struct FinishedCut {
     carry_from: usize,
     raw_from: usize,
     unknown: bool,
+    unanswered_first: bool,
     fit: FinishedFit,
 }
 
@@ -2445,9 +2447,14 @@ fn sdk_parts(
     // byte limit does not bound them: the window check of the candidate does.
     let carry = |cut: FinishedCut, form| -> Result<Vec<ContentBlock>, summary::SummarizeError> {
         let mut blocks = Vec::new();
-        if cut.unknown {
+        let notice = if cut.unanswered_first {
+            Some(sdk_projection::FIRST_REQUEST_NOTICE)
+        } else {
+            cut.unknown.then_some(sdk_projection::DUPLICATE_NOTICE)
+        };
+        if let Some(notice) = notice {
             blocks.push(ContentBlock::Text {
-                text: sdk_projection::DUPLICATE_NOTICE.to_owned(),
+                text: notice.to_owned(),
             });
         }
         let is_notice = |message, block| {
