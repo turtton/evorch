@@ -44,6 +44,15 @@ edit_groups() { # <copy> <jq filter>
   cp "$work/groups.json" "$1/scripts/ci-test-groups.json"
 }
 
+# The control: an intact copy passes, also with the colour setting of CI. A check
+# that rejects everything would pass every test below.
+dir=$(fresh_copy intact)
+if ! CARGO_TERM_COLOR=always "$dir/scripts/check-build-variants.sh" > "$work/out" 2>&1; then
+  echo "FAIL: an intact copy was rejected" >&2
+  sed 's/^/  | /' "$work/out" >&2
+  fails=$((fails + 1))
+fi
+
 # A CI group that asks for one more feature: a variant no other group builds.
 dir=$(fresh_copy more)
 edit_groups "$dir" '.groups.gui.features += ["storage/plan-write-gate"]'

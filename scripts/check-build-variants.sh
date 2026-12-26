@@ -62,7 +62,8 @@ check() { # <invocation> <target> <cargo tree arguments...>
     return
   fi
   read -r want_storage want_runtime <<< "${expected[$name]}"
-  tree=$(cargo tree --locked --target "$target" --prefix none --format '{p}|{f}' "$@")
+  # CI sets CARGO_TERM_COLOR=always, which would wrap the `(*)` in escape codes.
+  tree=$(cargo tree --color never --locked --target "$target" --prefix none --format '{p}|{f}' "$@")
   for crate in storage runtime; do
     want=$want_storage
     [[ "$crate" == storage ]] || want=$want_runtime
