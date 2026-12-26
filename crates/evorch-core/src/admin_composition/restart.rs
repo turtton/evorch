@@ -1,6 +1,6 @@
 //! Register the public adapter over the lifecycle's existing coordinator.
 use super::Inputs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod finalization;
 pub mod recipes;
 pub mod targets;
@@ -10,14 +10,12 @@ pub(super) fn install(inputs: &Inputs<'_>) {
     inputs.host.admin.install_restart(std::sync::Arc::new(
         crate::restart::public::PublicRestartCoordinator,
     ));
-    #[cfg(target_os = "linux")]
-    match install_linux(inputs) {
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    match install_planned(inputs) {
         Ok(()) => install_stop(inputs),
         // Registration is fail-closed. Do not publish a partly composed facade.
         Err(error) => tracing::warn!(%error, "restart leaf not installed"),
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    install_darwin(inputs);
 }
 /// The clean-stop ingress, registered once the restart leaf it reads its epoch from is in.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -29,24 +27,8 @@ fn install_stop(inputs: &Inputs<'_>) {
             .install_clean_stop(std::sync::Arc::new(stop.clone()));
     }
 }
-/// Until the planned restart (ADR 0054 step 5) the restart leaf answers only the status that a
-/// clean stop reads. Without the stop ingress nothing is installed, so management stays
-/// unpublished instead of offering a stop that cannot run.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn install_darwin(inputs: &Inputs<'_>) {
-    let Some(stop) = &inputs.stop else {
-        return;
-    };
-    inputs.host.admin.install_restart(std::sync::Arc::new(
-        crate::restart::public::PublicRestartCoordinator::new(
-            stop.coordinator().clone(),
-            inputs.host.admin.epoch(),
-        ),
-    ));
-    install_stop(inputs);
-}
-#[cfg(target_os = "linux")]
-fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn install_planned(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
     use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
     use std::sync::Arc;
     let (handle, context) = inputs
@@ -63,6 +45,8 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
         .map_err(|_| finalization::unavailable())?;
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
+    // The Update leaf comes to aarch64-darwin with ADR 0054 step 6.
+    #[cfg(target_os = "linux")]
     inputs
         .backend
         .install_update(Arc::new(crate::restart::public::UpdateService::new(

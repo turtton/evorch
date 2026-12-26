@@ -1,14 +1,14 @@
 //! Local allowlist composition; target validation remains exclusively in #710.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use crate::restart::public::{LocalTargets, Requirements};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use core_launcher::handoff::{CurrentElf, ProbeLimits};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use std::{path::PathBuf, sync::Arc};
 
 /// The caller shares the recorded current ELF with finalization. No wire field
 /// supplies a directory, target path, argv, environment or probe limits.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub fn build(
     directory: PathBuf,
     current: Arc<CurrentElf>,
@@ -29,5 +29,8 @@ pub fn build(
     )))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod tests;

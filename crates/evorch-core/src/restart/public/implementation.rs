@@ -819,7 +819,10 @@ fn failed() -> AdminFailure {
     )
 }
 fn supported() -> Result<(), AdminFailure> {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) {
         Ok(())
     } else {
         Err(error(
