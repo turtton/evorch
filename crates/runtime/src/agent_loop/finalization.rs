@@ -1,5 +1,6 @@
 //! No public terminal state until the old incarnation can no longer affect its successor.
 use super::LoopState;
+use crate::runtime::TerminalSnapshot;
 use event_bus::LifecycleEvent;
 
 impl LoopState {
@@ -109,6 +110,19 @@ impl LoopState {
                 }
             }
         };
+        // Without a run store there is no saved history the SDK session record could outlast.
+        let lost = !saved
+            && !matches!(
+                snapshot,
+                crate::checkpoint::SnapshotReference::None {
+                    reason: crate::checkpoint::SnapshotNoneReason::NoRunStore,
+                }
+            );
+        let unfollowed = if lost {
+            TerminalSnapshot::Unsaved
+        } else {
+            TerminalSnapshot::Settled
+        };
         if uncertain && !saved {
             let refused =
                 "unobserved shell effects require a durable terminal snapshot; resources retained";
@@ -185,7 +199,7 @@ impl LoopState {
             // this incarnation before that publication, just like ordinary exit.
             self.record_intent_terminal();
             let shared = self.shared.runtime.clone();
-            crate::escalation::handoff::complete(&shared, self, memo).await;
+            crate::escalation::handoff::complete(&shared, self, memo, unfollowed).await;
             return;
         }
         // The work period is over, whatever ended it. After a completed
@@ -205,7 +219,11 @@ impl LoopState {
             }
             _ => false,
         };
-        self.publish_terminal_with(followup);
+        self.publish_terminal(if followup {
+            TerminalSnapshot::Followup
+        } else {
+            unfollowed
+        });
     }
 
     /// Settle host inputs no terminal snapshot records: `dropped` were never
@@ -227,11 +245,7 @@ impl LoopState {
         self.finish_error(reason);
     }
 
-    pub(crate) fn publish_terminal(&mut self) {
-        self.publish_terminal_with(false);
-    }
-
-    fn publish_terminal_with(&mut self, followup: bool) {
+    pub(crate) fn publish_terminal(&mut self, snapshot: TerminalSnapshot) {
         let Some((_, event)) = self.pending_terminal.take() else {
             return;
         };
@@ -242,7 +256,7 @@ impl LoopState {
         self.publish_durable_task(phase, reason.clone());
         if let Some(runtime) = self.runtime() {
             self.terminal_dispatch =
-                runtime.publish_terminal_with(self.task.run_id, event, followup);
+                runtime.publish_terminal_with(self.task.run_id, event, snapshot);
         }
     }
 }

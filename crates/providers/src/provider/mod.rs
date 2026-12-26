@@ -50,6 +50,19 @@ pub fn finish_agent_sdk_run(run_id: &str) {
     let _ = run_id;
 }
 
+/// Whether the next terminal end of the run ([`release_agent_sdk_run`] or
+/// [`finish_agent_sdk_run`]) keeps its session record and transcript copy: `true` when the
+/// host could not save the run's terminal history. Its processes and resident slot go all the
+/// same. A no-op for a run that never used the SDK, and on platforms without the backend.
+pub fn keep_agent_sdk_record(run_id: &str, keep: bool) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if claude_agent_sdk::PLATFORM_ENABLED {
+        claude_agent_sdk::keep_record(run_id, keep);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (run_id, keep);
+}
+
 /// A run's thread was deleted: as [`release_agent_sdk_run`], and nothing of the run stays,
 /// not even the record that keeps a terminal run from sending again a first request whose
 /// outcome is unknown.

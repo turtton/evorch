@@ -13,6 +13,20 @@ pub(super) enum CompletionRelay {
     RecoveredTerminal,
 }
 
+/// What the publication of a run's own end knows of its terminal snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalSnapshot {
+    /// Saved, or there is no run store to save it to: no history is missing.
+    Settled,
+    /// Saved, and the run's parent can ask it again (see
+    /// [`AgentRuntime::sdk_followup_eligible`]): only then may a natural `Done` keep the SDK
+    /// session's copy.
+    Followup,
+    /// Not saved: the run's SDK session record may be all that holds what it did since the last
+    /// save, so it is kept.
+    Unsaved,
+}
+
 /// What publishing a run's terminal phase does to its Claude Agent SDK session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SdkRunEnd {
@@ -272,22 +286,20 @@ impl AgentRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_terminal(
         &self,
         run_id: RunId,
         event: LifecycleEvent,
     ) -> Option<crate::quiesce::dispatch::DispatchGuard> {
-        self.publish_terminal_with(run_id, event, false)
+        self.publish_terminal_with(run_id, event, TerminalSnapshot::Settled)
     }
 
-    /// `followup`: the run finished with a saved terminal snapshot that lets its parent ask it
-    /// again (see [`Self::sdk_followup_eligible`]); only then may a natural `Done` keep the SDK
-    /// session's copy.
     pub(crate) fn publish_terminal_with(
         &self,
         run_id: RunId,
         event: LifecycleEvent,
-        followup: bool,
+        snapshot: TerminalSnapshot,
     ) -> Option<crate::quiesce::dispatch::DispatchGuard> {
         // Registered BEFORE phase publication: runtime.wait may return inside relay.
         let dispatch = match self.execution_snapshot(run_id) {
@@ -308,7 +320,7 @@ impl AgentRuntime {
             );
         }
         let publish = || {
-            self.publish_terminal_relay_with(run_id, event, None, followup);
+            self.publish_terminal_relay_with(run_id, event, None, Some(snapshot));
             self.resume_deferred_chat(run_id);
         };
         if let Some(guard) = &dispatch {
@@ -326,7 +338,9 @@ impl AgentRuntime {
         event: LifecycleEvent,
         retired: Option<&Arc<ExecutionControl>>,
     ) {
-        self.publish_terminal_relay_with(run_id, event, retired, false);
+        // These publish an end without a terminal save of their own, so what an earlier one
+        // found stands.
+        self.publish_terminal_relay_with(run_id, event, retired, None);
     }
 
     fn publish_terminal_relay_with(
@@ -334,7 +348,7 @@ impl AgentRuntime {
         run_id: RunId,
         event: LifecycleEvent,
         retired: Option<&Arc<ExecutionControl>>,
-        followup: bool,
+        snapshot: Option<TerminalSnapshot>,
     ) {
         let LifecycleEvent::AgentRunStateChanged { to, ref reason, .. } = event else {
             return;
@@ -349,6 +363,14 @@ impl AgentRuntime {
         // A finished run asks for nothing more; drop its denial streak.
         self.shared.escalation_denials.clear(run_id);
         self.shared.run_verifications.clear(run_id);
+        let keep_sdk_record = || {
+            if let Some(snapshot) = snapshot {
+                providers::provider::keep_agent_sdk_record(
+                    &run_id.to_string(),
+                    snapshot == TerminalSnapshot::Unsaved,
+                );
+            }
+        };
         let mut runs = lock_runs(&self.shared.runs);
         let Some(child) = runs.get_mut(&run_id) else {
             tracing::warn!(%run_id, ?to, "publishing terminal event for run missing from registry");
@@ -359,6 +381,7 @@ impl AgentRuntime {
                 reason_kind = release_reason_kind(reason.as_deref()),
                 "releasing Claude Agent SDK run"
             );
+            keep_sdk_record();
             providers::provider::release_agent_sdk_run(&run_id.to_string());
             // Preserve the normal bus mutation fence and same-ID registration lock.
             self.shared.bus.emit(Event::new(event));
@@ -378,7 +401,7 @@ impl AgentRuntime {
         let end = sdk_run_end(
             to,
             reason.as_deref(),
-            followup,
+            snapshot == Some(TerminalSnapshot::Followup),
             child_renewal::followup_cancelled(child),
         );
         tracing::debug!(
@@ -389,6 +412,7 @@ impl AgentRuntime {
             ?end,
             "releasing Claude Agent SDK run"
         );
+        keep_sdk_record();
         match end {
             SdkRunEnd::Finish => providers::provider::finish_agent_sdk_run(&run_id.to_string()),
             SdkRunEnd::Release => providers::provider::release_agent_sdk_run(&run_id.to_string()),

@@ -1,12 +1,20 @@
 //! Publication/start half of an already committed handoff. Preparation belongs
 //! to the tool coordinator, never terminal teardown.
 use super::EscalationMemo;
-use crate::{agent_loop::LoopState, runtime::Shared};
+use crate::{
+    agent_loop::LoopState,
+    runtime::{Shared, TerminalSnapshot},
+};
 use event_bus::{Event, LifecycleEvent};
 use std::sync::Weak;
-pub(crate) async fn complete(shared: &Weak<Shared>, state: &mut LoopState, memo: EscalationMemo) {
+pub(crate) async fn complete(
+    shared: &Weak<Shared>,
+    state: &mut LoopState,
+    memo: EscalationMemo,
+    snapshot: TerminalSnapshot,
+) {
     let incarnation = state.task.publication.incarnation();
-    state.publish_terminal();
+    state.publish_terminal(snapshot);
     let Some(runtime) = crate::AgentRuntime::from_weak(shared) else {
         return;
     };

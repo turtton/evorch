@@ -106,7 +106,13 @@ impl AgentRuntime {
             if let Ok(mailbox) = self.run_mailbox(run_id) {
                 self.close_notification_mailbox(run_id, &mailbox);
             }
-            return self.publish_terminal(
+            // The loop's history was not saved: what the SDK session holds of it stays.
+            let snapshot = if self.shared.run_store.get().is_some() {
+                TerminalSnapshot::Unsaved
+            } else {
+                TerminalSnapshot::Settled
+            };
+            return self.publish_terminal_with(
                 run_id,
                 LifecycleEvent::AgentRunStateChanged {
                     run_id: id,
@@ -115,6 +121,7 @@ impl AgentRuntime {
                     reason: Some(format!("panicked: {first_line}")),
                     waiting: None,
                 },
+                snapshot,
             );
         }
         None
