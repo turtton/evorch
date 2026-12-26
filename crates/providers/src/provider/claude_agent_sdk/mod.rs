@@ -63,24 +63,25 @@ pub use efforts::{EffortReport, EffortRow, RowEffort, Unusable, Verdict};
 #[cfg(feature = "live-test-endpoints")]
 pub use finished::write_finished_mark_for_tests;
 pub use finished::{
-    AcceptedInput, LastRequest, PendingView, accept_input, last_request_evidence, pending_of,
+    AcceptedInput, LastRequest, PendingView, StagedView, accept_input, last_request_evidence,
+    pending_of, staged_of, verify_staged_redo,
 };
 pub use hub::{
     AdoptError, CatalogEvidenceInput, CloseError, ClosedBoundary, EvidenceAttached, LaunchFailure,
     LaunchFailureNote, RecordProbeError, RunEnd, SavedCatalogEvidence, SessionRecord,
     StagedCandidate, StoppedBoundary, UnsentBoundary, UnsentError, acknowledge_first_response,
     attach_catalog_evidence, begin_restart_stop, catalog_evidence_wanted, close_unsent_boundary,
-    finish_run, forget_run, holds_session_record, install_host_services, live_sessions,
-    release_run, release_runs_confirmed, run_copy_dir, run_end_pending, saved_catalog_evidence,
-    session_record_of, stopped_boundary, suspend_all, take_launch_failure, unconfirmed_children,
-    unsent_boundary, wait_retired,
+    finish_run, forget_run, holds_session_record, install_host_services, keep_record,
+    live_sessions, release_run, release_runs_confirmed, run_copy_dir, run_end_pending,
+    saved_catalog_evidence, session_record_of, stopped_boundary, suspend_all, take_launch_failure,
+    unconfirmed_children, unsent_boundary, wait_retired,
 };
 pub use hub::{HeldTarget, HeldView, arm_release, held_rejection, held_target};
 pub use hub::{RestartStop, RestartStopping};
 #[cfg(feature = "live-test-endpoints")]
 pub use hub::{
-    end_pending_for_tests, hold_run_end_for_tests, retire_with_proc_source_for_tests,
-    suspend_all_confirmed_for_tests,
+    end_pending_for_tests, hold_run_end_for_tests, observe_stages_with_proc_source_for_tests,
+    retire_with_proc_source_for_tests, suspend_all_confirmed_for_tests,
 };
 pub use limits::{
     ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, REPORTED_NOT_CARRIED,

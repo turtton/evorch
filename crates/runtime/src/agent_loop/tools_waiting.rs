@@ -391,12 +391,19 @@ impl LoopState {
             return true;
         };
         let run = self.task.run_id.to_string();
-        if !matches!(
-            providers::provider::claude_agent_sdk::pending_of(&run),
-            Ok(Some(_))
-        ) {
+        let held = match plan.redo {
+            None => matches!(
+                providers::provider::claude_agent_sdk::pending_of(&run),
+                Ok(Some(_))
+            ),
+            Some(_) => matches!(
+                providers::provider::claude_agent_sdk::staged_of(&run),
+                Ok(Some(staged)) if !staged.redone
+            ),
+        };
+        if !held {
             self.finish_error(finished::inconsistent(
-                "the record of its accepted continuation is not its own pending one",
+                "the record of its continuation is not the one this request goes on over",
             ));
             return false;
         }
@@ -406,6 +413,14 @@ impl LoopState {
             .map(|checkpoint| checkpoint.range.1);
         if !finished::delivers_input(&self.context.messages, checkpoint_end, &plan) {
             self.finish_error(finished::no_input_follows(&run));
+            return false;
+        }
+        // A redo summarizes only the history the started boundary's record proves, and says so
+        // before anything is summarized, launched or written.
+        if let Some(redo) = plan.redo
+            && let Err(why) = finished::verify_redo(&self.context, &run, redo)
+        {
+            self.finish_error(finished::refused_redo(&run, &why, false));
             return false;
         }
         let error = loop {
@@ -447,12 +462,17 @@ impl LoopState {
             }
             other => {
                 let shown = other.to_string();
-                finished::refused_summary(
-                    &run,
-                    &shown,
-                    stop_refusal_guidance(&shown, true),
-                    shown.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG),
-                )
+                let unconfirmed =
+                    shown.contains(providers::provider::claude_agent_sdk::STOP_UNCONFIRMED_TAG);
+                match plan.redo {
+                    Some(_) => finished::refused_redo(&run, &shown, unconfirmed),
+                    None => finished::refused_summary(
+                        &run,
+                        &shown,
+                        stop_refusal_guidance(&shown, true),
+                        unconfirmed,
+                    ),
+                }
             }
         };
         self.finish_error(reason);

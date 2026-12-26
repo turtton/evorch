@@ -193,6 +193,37 @@ fn group(n: u32, nonce: &str, count: u32) -> Vec<UserQuestion> {
             .collect(),
     )
 }
+/// Fixture only: the rows an earlier build wrote, one per member. The row naming the first
+/// member is copied under each sibling's ID, semantic key and question ID.
+fn legacy_rows(f: &Fixture, group: &[UserQuestion]) {
+    for (index, member) in group.iter().enumerate().skip(1) {
+        let changed = f
+            .sql()
+            .execute(
+                "INSERT INTO lane_notifications(notification_id,lane_id,management_revision,event_kind,semantic_key,source_thread_id,destination_thread_id,payload)
+                 SELECT ?1,lane_id,management_revision,event_kind,json_array(?2,json_extract(payload,'$.kind.routing_revision')),source_thread_id,destination_thread_id,json_set(payload,'$.notification_id',?1,'$.kind.question_id',?2)
+                 FROM lane_notifications WHERE event_kind='question' AND json_extract(payload,'$.kind.question_id')=?3",
+                rusqlite::params![
+                    format!("ln-legacy-{index}-{}", member.group_id),
+                    member.id,
+                    group[0].id
+                ],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+}
+/// Fixture only: a stored record no creation limit allows, too large to present.
+fn oversize_headings(f: &Fixture, group_id: &str) {
+    let changed = f
+        .sql()
+        .execute(
+            "UPDATE user_questions SET payload=json_set(payload,'$.heading',?1) WHERE json_extract(payload,'$.group_id')=?2",
+            rusqlite::params!["h".repeat(3000), group_id],
+        )
+        .unwrap();
+    assert!(changed > 0);
+}
 fn report(status: LaneStatus) -> LaneReportInput {
     LaneReportInput {
         status,
@@ -322,8 +353,8 @@ fn unbound_and_legacy_questions_stay_user_routed_without_retroactive_reports() {
 fn question_route_and_outbox_roll_back_together() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
-    // Fail after the first question is fully written, not at prevalidation.
-    f.sql().execute_batch("CREATE TRIGGER fail_second_notice BEFORE INSERT ON lane_notifications WHEN (SELECT COUNT(*) FROM lane_notifications) = 1 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    // Fail at the group's notice, after both questions and routes are written.
+    f.sql().execute_batch("CREATE TRIGGER fail_group_notice BEFORE INSERT ON lane_notifications WHEN (SELECT COUNT(*) FROM lane_question_routes) = 2 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     let batch = group(1, "rb", 2);
     let q = batch[0].clone();
     let error = f

@@ -44,11 +44,13 @@ async fn a_waiting_report_about_notified_questions_adds_no_milestone() {
 
     assert_eq!(
         f.drive().await,
-        LaneDeliveryOutcome::Delivered { notifications: 2 }
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
     );
     f.runtime.wait(lead).await.unwrap();
 
-    let kinds: Vec<String> = f
+    // Every JSON line the model was given: one reference, then its group, and nothing else
+    // (no detail line of the notice, no milestone).
+    let lines: Vec<serde_json::Value> = f
         .model
         .requests
         .lock()
@@ -63,9 +65,28 @@ async fn a_waiting_report_about_notified_questions_adds_no_milestone() {
         })
         .flat_map(|text| text.lines())
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|v| v["kind"]["kind"].as_str().map(str::to_owned))
         .collect();
-    assert_eq!(kinds, ["question", "question"]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["kind"]["kind"], "question");
+    let presented = &lines[1]["question_group"];
+    assert_eq!(
+        presented["questions"][0]["question_id"],
+        lines[0]["kind"]["question_id"]
+    );
+    let members: Vec<_> = presented["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| (&q["heading"], &q["body"], &q["options"]))
+        .collect();
+    let none = serde_json::json!([]);
+    assert_eq!(
+        members,
+        [
+            (&"scope 0".into(), &"scope?".into(), &none),
+            (&"scope 1".into(), &"scope?".into(), &none)
+        ]
+    );
     let listed = f
         .storage
         .handle()

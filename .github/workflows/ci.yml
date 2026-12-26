@@ -1522,20 +1522,31 @@ jobs:
           scripts/macos-ci-scope.sh | tee -a "$GITHUB_OUTPUT"
 
   # ADR 0054 (planned restart, clean stop and Update of the core on macOS): the core-lifecycle
-  # primitives on the hosted macOS runner, in parallel with the Linux jobs and macos-seatbelt.
+  # primitives on the hosted macOS runner, in parallel with the Linux tests and macos-seatbelt.
   # Step 2 runs step 1's macOS tests: the exec boundary, build identity, signals and deadline of
   # core-instance, the learning-job origins of runtime and the darwin product-exec fixture of
   # test-support. Later steps add their suites here. Pull requests run it when they touch the
   # paths of the ADR's filter; pushes to main always run it. Like macos-seatbelt (ADR 0053 owner
-  # decision 5), the job must finish within the Linux critical path of the same run.
+  # decision 5, as amended for B2), the job must finish within the Linux critical path of the same
+  # run, counted from the end of the cheap Linux gates it waits for.
   # Every step selects the same packages and features (LIFECYCLE_SELECTION), so Cargo resolves
   # the features once and each crate is compiled once for the whole job; a step only picks its
   # targets and its filter (each filter names its package, since the selection holds the
   # libraries of all of them). No Rust cache: the job compiles mainly workspace crates, which the
   # cache does not hold, and it measured no faster with it than without.
   macos-core-lifecycle:
-    needs: macos-scope
-    if: needs.macos-scope.outputs.run_lifecycle == 'true'
+    needs: [macos-scope, lint, quick-checks, scope-gate]
+    # Runs when macos-scope asks for it and, on a pull request, only after the cheap Linux gates
+    # (lint, quick-checks, scope-gate) succeeded (ADR 0053 D5, B2), so a pull request that fails
+    # them spends no macOS runner. A main push also waits for them, since a job's needs cannot
+    # differ by event, but runs whatever they report.
+    if: >-
+      !cancelled()
+      && needs.macos-scope.result == 'success'
+      && needs.macos-scope.outputs.run_lifecycle == 'true'
+      && (github.event_name != 'pull_request'
+        || (needs.lint.result == 'success' && needs.quick-checks.result == 'success'
+          && needs.scope-gate.result == 'success'))
     runs-on: macos-26
     timeout-minutes: 45
     env:
@@ -1632,6 +1643,17 @@ jobs:
           --test planned_shutdown_watchdog_composition
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions,
+      # the Mach-O identity of CurrentElf and of a target, and this build refused as a
+      # planned-restart target before capture.
+      - name: Probe and targets on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION
+          --lib --test probe_darwin --test darwin_restart_target
+          -E '(package(=core-launcher) & ((kind(lib) & test(/^handoff::tests::/))
+          | binary(=probe_darwin)))
+          | (package(=evorch-core) & binary(=darwin_restart_target))'
+          --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
   # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical
@@ -1643,8 +1665,19 @@ jobs:
   # library crates of the release build from a runner-local archive (purpose darwin-release) that
   # only a main push, on its first attempt and after every test of the job passed, saves.
   macos-core-product:
-    needs: [macos-scope, product-artifact]
-    if: needs.macos-scope.outputs.run_product == 'true'
+    needs: [macos-scope, product-artifact, lint, quick-checks, scope-gate]
+    # Runs when macos-scope asks for it and product-artifact uploaded the web UI and, on a pull
+    # request, only after the cheap Linux gates (lint, quick-checks, scope-gate) succeeded (ADR
+    # 0053 D5, B2), so a pull request that fails them spends no macOS runner. A main push also
+    # waits for them, since a job's needs cannot differ by event, but runs whatever they report.
+    if: >-
+      !cancelled()
+      && needs.macos-scope.result == 'success'
+      && needs.macos-scope.outputs.run_product == 'true'
+      && needs.product-artifact.result == 'success'
+      && (github.event_name != 'pull_request'
+        || (needs.lint.result == 'success' && needs.quick-checks.result == 'success'
+          && needs.scope-gate.result == 'success'))
     runs-on: macos-26
     timeout-minutes: 60
     # The save decision lists this repository's caches (actions: read); nothing
@@ -1758,16 +1791,27 @@ jobs:
   # always run it. ADR 0053 step 3 adds Nix: the job builds the aarch64-darwin
   # bridge bundle and runs the D2 storage gate against its pinned CLI; the pin is
   # `verified` only while every gate of this job passes on it (ADR 0053 D1).
-  # Owner decision 5 of ADR 0053: the job must finish within the Linux critical
-  # path of the same run.
+  # Owner decision 5 of ADR 0053 (amended for B2): the job must finish within the
+  # Linux critical path of the same run, counted from the end of the cheap Linux
+  # gates it waits for.
   # After the two sandbox-only steps, every integration-test step selects the same packages and
   # features (SEATBELT_SELECTION), and the two library steps select providers and evorch-core
   # with the same features spelled out (SEATBELT_LIB_SELECTION), so Cargo resolves the features
   # once and each crate is compiled once; a step only picks its targets and its filter. No Rust
   # cache, as in macos-core-lifecycle.
   macos-seatbelt:
-    needs: macos-scope
-    if: needs.macos-scope.outputs.run_seatbelt == 'true'
+    needs: [macos-scope, lint, quick-checks, scope-gate]
+    # Runs when macos-scope asks for it and, on a pull request, only after the cheap Linux gates
+    # (lint, quick-checks, scope-gate) succeeded (ADR 0053 D5, B2), so a pull request that fails
+    # them spends no macOS runner. A main push also waits for them, since a job's needs cannot
+    # differ by event, but runs whatever they report.
+    if: >-
+      !cancelled()
+      && needs.macos-scope.result == 'success'
+      && needs.macos-scope.outputs.run_seatbelt == 'true'
+      && (github.event_name != 'pull_request'
+        || (needs.lint.result == 'success' && needs.quick-checks.result == 'success'
+          && needs.scope-gate.result == 'success'))
     runs-on: macos-26
     timeout-minutes: 45
     env:

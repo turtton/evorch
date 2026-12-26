@@ -1,8 +1,10 @@
 //! The gate over the continuation of a finished run: stages of the same run race for one launch.
 use super::*;
 use providers::{
-    provider::claude_agent_sdk::{AcceptedInput, accept_input, acknowledge_first_response},
-    sdk_boundary::{FinishedFact, FinishedPhase},
+    provider::claude_agent_sdk::{
+        AcceptedInput, HostProc, accept_input, acknowledge_first_response, staged_of,
+    },
+    sdk_boundary::{FinishedFact, FinishedPhase, RedoEvidence},
 };
 
 /// The runs' first turns are answered and saved, they end as finished runs (the session ends with
@@ -59,6 +61,7 @@ async fn finished_stage(client: &ClaudeAgentSdkClient, restored: &Restored) -> E
             BoundaryFact::Finished(FinishedFact {
                 phase: FinishedPhase::Stopped,
                 last_request_unknown: false,
+                redo: None,
             }),
             BoundaryFact::Compaction {
                 checkpoint: "ckpt-1".into(),
@@ -163,5 +166,116 @@ async fn racing_stages_of_a_finished_run_launch_exactly_one() {
     );
     release_run(&run.run);
     release_run(&control.run);
+    rig.settle().await;
+}
+
+/// The boundary of the one redo of a started continuation, over the record `evidence` names.
+fn redo_boundary(restored: &Restored, boundary: &str, evidence: RedoEvidence) -> SdkBoundary {
+    SdkBoundary::new(
+        boundary,
+        &restored.run,
+        vec![
+            BoundaryFact::Finished(FinishedFact {
+                phase: FinishedPhase::Error,
+                last_request_unknown: true,
+                redo: Some(evidence),
+            }),
+            BoundaryFact::Compaction {
+                checkpoint: "ckpt-2".into(),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+async fn redo_stage(
+    client: &ClaudeAgentSdkClient,
+    restored: &Restored,
+    evidence: RedoEvidence,
+    proc: &dyn ProcSource,
+) -> Result<StagedCandidate, ProviderError> {
+    client
+        .stage_summary_boundary_observing(
+            &restored.changed,
+            &restored.before,
+            &redo_boundary(restored, "boundary-2", evidence),
+            proc,
+        )
+        .await
+}
+
+// Given: a finished run whose continuation was started (its candidate was handed on and dropped),
+//        and the evidence the host read it with
+// When: the redo is staged over a changed record, while the old processes run, and with its
+//       launch failing; then staged for real, dropped, and staged once more
+// Then: the first three are refused or fail with the started mark byte for byte as it was; the
+//       real redo leaves a mark that names the boundary it redoes, and no later redo goes on
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redo_stage_writes_its_mark_only_after_the_evidence_and_the_stop_hold() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let rig = Rig::new().await;
+    let runs = finished(&rig, &["g6-redo"]).await;
+    let run = &runs[0];
+    let started = finished_stage(&rig.client, run).await;
+    assert_not_refused(&started);
+    drop(started);
+    rig.settle().await;
+    let mark = run.run_dir.join("intent.json");
+    let marked = std::fs::read(&mark).unwrap();
+    let evidence = staged_of(&run.run).unwrap().unwrap().evidence;
+    let requests = rig.mock.requests().len();
+
+    // The record is not the one the history was verified against any more.
+    let mut changed = marked.clone();
+    changed.push(b'\n');
+    std::fs::write(&mark, &changed).unwrap();
+    let registered = rig.registered();
+    let refused = redo_stage(&rig.client, run, evidence, &HostProc).await;
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(&mark).unwrap(), changed);
+    assert_eq!(rig.registered(), registered, "nothing was launched");
+    std::fs::write(&mark, &marked).unwrap();
+
+    let refused = redo_stage(&rig.client, run, evidence, &Alive::of(run)).await;
+    let text = refused.err().expect("the old tree runs").to_string();
+    assert!(text.contains(STOP_UNCONFIRMED_TAG), "{text}");
+    assert_eq!(std::fs::read(&mark).unwrap(), marked);
+    assert_eq!(rig.registered(), registered, "nothing was launched");
+
+    // A redo that fails before its candidate is armed leaves the started mark as it found it.
+    fail_the_spawn_for_tests(true);
+    let failed = redo_stage(&rig.client, run, evidence, &HostProc).await;
+    fail_the_spawn_for_tests(false);
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read(&mark).unwrap(), marked);
+    rig.settle().await;
+
+    // The failed launch is unconfirmed: the stop has to be confirmed, as for any such launch.
+    let refused = redo_stage(&rig.client, run, evidence, &HostProc).await;
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(&mark).unwrap(), marked);
+    let refusal = current_refusal(&run.run).expect("the refusal is held");
+    assert_eq!(grant_continue(&run.run, Some(refusal)), Some(refusal));
+
+    let candidate = redo_stage(&rig.client, run, evidence, &HostProc)
+        .await
+        .expect("the redo is staged");
+    drop(candidate);
+    rig.settle().await;
+    let redone = std::fs::read(&mark).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&redone).unwrap();
+    assert_eq!(written["finished"]["redo_of"], "boundary-1");
+    assert_eq!(written["boundary_id"], "boundary-2");
+    let view = staged_of(&run.run).unwrap().unwrap();
+    assert!(view.redone);
+    let registered = rig.registered();
+    let again = redo_stage(&rig.client, run, view.evidence, &HostProc).await;
+    let text = again.err().expect("never redone twice").to_string();
+    assert!(text.contains("already started again once"), "{text}");
+    assert_eq!(std::fs::read(&mark).unwrap(), redone);
+    assert_eq!(rig.registered(), registered, "nothing was launched");
+    assert_eq!(rig.mock.requests().len(), requests, "nothing was sent");
+
+    release_run(&run.run);
     rig.settle().await;
 }

@@ -463,6 +463,16 @@ keep every suite and every test of this ADR and of ADR 0053 D5. What changed:
 The times after these changes are not measured yet; the per-job times of the first `main` run
 that includes both PRs are recorded here against the figures above.
 
+**The macOS jobs start after the cheap Linux gates (2026-12-27, owner decision B2).** All three
+macOS jobs need `lint`, `quick-checks` and `scope-gate`. On a pull request they run only when all
+three succeeded; a `main` push runs them whatever those gates report. This is the ADR 0053 D5
+amendment: the wall-time condition of owner decision 7 is counted from the end of those gates.
+The owner also considered collapsing the macOS jobs of `main` pushes with job-level concurrency
+(B4) and dropped it. The workflow-level concurrency group already lets only one `main` run execute
+and replaces a waiting `main` run with the newest one, so job-level concurrency would never see two
+`main` runs at once. A `main` push keeps running all three macOS jobs, apart from a run that a newer
+push replaces while it waits.
+
 The one addition to `macos-seatbelt` is the SDK restart suite above, which needs the darwin bundle
 that only that job builds. It is one more test binary of `runtime` with the `recovery-test-support`
 feature that the job already compiles for its runtime SDK suites, so the expected addition is about

@@ -2035,6 +2035,322 @@ fn trailing_input_then_later_event_appends() {
     let texts: Vec<_> = messages(&f).iter().map(|m| inline(m).to_owned()).collect();
     assert_eq!(texts, ["answer", "followup", "event"]);
 }
+// Display order around running tool calls (#2089). Every clock is explicit.
+fn call_started(f: &Fixture, at: u64, call: &str) -> i64 {
+    saved_event(
+        f,
+        at,
+        event_bus::ToolEvent::ToolStarted {
+            tool_name: "shell".into(),
+            call_id: call.into(),
+            input: None,
+            run_id: Some("run-1".into()),
+            parent_call_id: None,
+        },
+    )
+}
+fn call_completed(f: &Fixture, at: u64, call: &str) -> i64 {
+    saved_event(
+        f,
+        at,
+        event_bus::ToolEvent::ToolCompleted {
+            tool_name: "shell".into(),
+            call_id: call.into(),
+            is_error: false,
+            output: Some("out".into()),
+            detail: None,
+            run_id: Some("run-1".into()),
+            parent_call_id: None,
+        },
+    )
+}
+fn said(f: &Fixture, at: u64, text: &str) -> i64 {
+    saved_event(f, at, answer("run-1", text))
+}
+/// A committed row by its number and its call id or text.
+fn labelled(message: &CommittedMessage) -> String {
+    let label = message
+        .tool
+        .as_ref()
+        .map_or_else(|| inline(message), |tool| tool.call_id.as_str());
+    format!("{}:{label}", message.index.get())
+}
+fn read_labels(f: &Fixture) -> Vec<String> {
+    messages(f).iter().map(labelled).collect()
+}
+/// The rows and history notices a subscription holds now. Publication is synchronous, so
+/// what the last refresh sent is already queued and this does not wait.
+fn told(sub: &mut workbench_host::subscriptions::Subscription) -> Vec<String> {
+    use std::future::Future;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut told = Vec::new();
+    while let std::task::Poll::Ready(Some(event)) = std::pin::pin!(sub.recv()).poll(&mut cx) {
+        match event.event {
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                told.push(labelled(&message));
+            }
+            UiEvent::Conversation(ConversationEvent::HistoryInvalidated { thread }) => {
+                assert_eq!(thread.as_str(), "thread-1");
+                told.push("invalidated".into());
+            }
+            UiEvent::Projection(ProjectionEvent::ResyncRequired { .. }) => {
+                told.push("resync".into());
+            }
+            _ => {}
+        }
+    }
+    told
+}
+fn refreshed(f: &Fixture, sub: &mut workbench_host::subscriptions::Subscription) -> Vec<String> {
+    f.host.projection().refresh().unwrap();
+    told(sub)
+}
+/// The same store served by a new host, whose scanner knows no run yet.
+fn restarted(f: Fixture) -> Fixture {
+    let Fixture {
+        rt,
+        dir,
+        store,
+        runtime,
+        host,
+    } = f;
+    drop((host, runtime, store));
+    let (runtime, store) = common::runtime_with_store_and_bus_capacity(dir.path(), 64);
+    let host = common::host_with_project(&rt, runtime.clone(), dir.path());
+    Fixture {
+        rt,
+        dir,
+        store,
+        runtime,
+        host,
+    }
+}
+fn delivered(f: &Fixture, id: &str, at: i64) {
+    input(f, id, id, at, storage::HostInputStatus::Delivered);
+}
+// L1
+#[test]
+fn an_input_delivered_after_its_call_is_appended_behind_it() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    said(&f, 5, "answer");
+    assert_eq!(refreshed(&f, &mut sub), ["0:answer"]);
+    call_started(&f, 10, "A");
+    input(&f, "in", "in", 15, storage::HostInputStatus::Accepted);
+    call_completed(&f, 20, "A");
+    assert_eq!(refreshed(&f, &mut sub), ["1:A"]);
+    deliver(&f, "in");
+    assert_eq!(refreshed(&f, &mut sub), ["2:in"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    assert_eq!(read_labels(&f), ["0:answer", "1:A", "2:in"]);
+}
+// L1b
+#[test]
+fn an_input_delivered_after_later_rows_invalidates_its_thread_once() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    call_started(&f, 10, "A");
+    input(&f, "in", "in", 15, storage::HostInputStatus::Accepted);
+    call_completed(&f, 20, "A");
+    said(&f, 30, "response");
+    assert_eq!(refreshed(&f, &mut sub), ["0:A", "1:response"]);
+    deliver(&f, "in");
+    assert_eq!(refreshed(&f, &mut sub), ["invalidated"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    assert_eq!(read_labels(&f), ["0:A", "1:in", "2:response"]);
+}
+// L2
+#[test]
+fn an_input_published_while_its_call_runs_moves_behind_it_with_one_notice() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    said(&f, 5, "answer");
+    call_started(&f, 10, "A");
+    delivered(&f, "in", 15);
+    assert_eq!(refreshed(&f, &mut sub), ["0:answer", "1:in"]);
+    call_completed(&f, 20, "A");
+    // The completion follows the notice, as every row committed in that pass does.
+    assert_eq!(refreshed(&f, &mut sub), ["invalidated", "1:A"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    assert_eq!(read_labels(&f), ["0:answer", "1:A", "2:in"]);
+}
+// L4
+#[test]
+fn a_restart_while_an_input_waits_keeps_stream_and_read_numbers_equal() {
+    let f = current_thread_fixture();
+    call_started(&f, 10, "A");
+    delivered(&f, "in", 15);
+    let f = restarted(f);
+    let mut sub = f.subscribe();
+    assert!(refreshed(&f, &mut sub).is_empty());
+    assert_eq!(read_labels(&f), ["0:in"]);
+    call_completed(&f, 20, "A");
+    assert_eq!(refreshed(&f, &mut sub), ["invalidated", "0:A"]);
+    assert_eq!(read_labels(&f), ["0:A", "1:in"]);
+    let Query::Conversation(ConversationQuery::ReadCommittedHistory(mut latest)) =
+        history(PageRequest {
+            cursor: None,
+            limit: 1,
+        })
+    else {
+        panic!()
+    };
+    latest.direction = HistoryDirection::Backward;
+    let QueryReply::Conversation(ConversationReply::CommittedHistory(page)) = f.query(
+        Query::Conversation(ConversationQuery::ReadCommittedHistory(latest)),
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        page.items.iter().map(labelled).collect::<Vec<_>>(),
+        ["1:in"]
+    );
+    assert!(refreshed(&f, &mut sub).is_empty());
+}
+// L5
+#[test]
+fn a_call_that_never_completes_leaves_the_input_until_the_next_response() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    call_started(&f, 10, "orphan");
+    call_started(&f, 11, "B");
+    delivered(&f, "in", 15);
+    call_completed(&f, 20, "B");
+    assert_eq!(refreshed(&f, &mut sub), ["0:in", "1:B"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    said(&f, 30, "response");
+    assert_eq!(refreshed(&f, &mut sub), ["invalidated", "2:response"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    assert_eq!(read_labels(&f), ["0:B", "1:in", "2:response"]);
+}
+// L6 and, restarted, L6c: the rows of a call are saved after its delivery was published.
+#[test]
+fn a_call_saved_after_the_published_delivery_resyncs_once() {
+    for restart in [false, true] {
+        let mut f = current_thread_fixture();
+        let mut sub = f.subscribe();
+        said(&f, 5, "answer");
+        assert_eq!(refreshed(&f, &mut sub), ["0:answer"]);
+        delivered(&f, "in", 15);
+        assert_eq!(refreshed(&f, &mut sub), ["1:in"]);
+        if restart {
+            drop(sub);
+            f = restarted(f);
+            sub = f.subscribe();
+            assert!(refreshed(&f, &mut sub).is_empty());
+        }
+        call_started(&f, 10, "A");
+        call_completed(&f, 20, "A");
+        assert_eq!(refreshed(&f, &mut sub), ["resync"], "restart={restart}");
+        let mut sub = f.subscribe();
+        assert_eq!(read_labels(&f), ["0:answer", "1:A", "2:in"]);
+        assert!(refreshed(&f, &mut sub).is_empty());
+    }
+}
+// L7 and, restarted, L7c: parallel completions become visible in separate passes.
+#[test]
+fn parallel_completions_seen_apart_move_the_input_once_each() {
+    for restart in [false, true] {
+        let mut f = current_thread_fixture();
+        let mut sub = f.subscribe();
+        call_started(&f, 10, "A");
+        call_started(&f, 11, "C");
+        delivered(&f, "in", 15);
+        assert_eq!(refreshed(&f, &mut sub), ["0:in"]);
+        if restart {
+            drop(sub);
+            f = restarted(f);
+            sub = f.subscribe();
+            assert!(refreshed(&f, &mut sub).is_empty());
+        }
+        // Stamped before the acceptance, so the input is not merged yet.
+        call_completed(&f, 12, "A");
+        assert_eq!(
+            refreshed(&f, &mut sub),
+            ["invalidated", "0:A"],
+            "restart={restart}"
+        );
+        call_completed(&f, 20, "C");
+        assert_eq!(
+            refreshed(&f, &mut sub),
+            ["invalidated", "1:C"],
+            "restart={restart}"
+        );
+        assert!(refreshed(&f, &mut sub).is_empty());
+        assert_eq!(read_labels(&f), ["0:A", "1:C", "2:in"]);
+    }
+}
+// L8
+#[test]
+fn a_later_call_does_not_delay_the_input_in_the_stream() {
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    said(&f, 5, "answer");
+    assert_eq!(refreshed(&f, &mut sub), ["0:answer"]);
+    call_started(&f, 10, "A");
+    delivered(&f, "in", 15);
+    call_started(&f, 16, "B");
+    call_completed(&f, 20, "A");
+    assert_eq!(refreshed(&f, &mut sub), ["1:A", "2:in"]);
+    assert!(refreshed(&f, &mut sub).is_empty());
+    call_completed(&f, 25, "B");
+    assert_eq!(refreshed(&f, &mut sub), ["3:B"]);
+}
+fn break_payload(f: &Fixture, id: i64) {
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    db.execute(
+        "UPDATE events SET payload='{\"kind\":\"Removed\"}' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+}
+// U1
+#[test]
+fn an_unreadable_tool_start_leaves_the_input_where_it_was_accepted() {
+    for accepted in [8, 15] {
+        let f = current_thread_fixture();
+        let mut sub = f.subscribe();
+        said(&f, 5, "answer");
+        assert_eq!(refreshed(&f, &mut sub), ["0:answer"]);
+        let start = call_started(&f, 10, "A");
+        delivered(&f, "in", accepted);
+        call_completed(&f, 20, "A");
+        break_payload(&f, start);
+        assert_eq!(refreshed(&f, &mut sub), ["1:in", "2:A"], "{accepted}");
+        assert_eq!(read_labels(&f), ["0:answer", "1:in", "2:A"]);
+        assert_eq!(
+            f.host.projection().history_route(),
+            Some(workbench_host::queries::HistoryRoute::Legacy("dirty"))
+        );
+    }
+}
+// U2
+#[test]
+fn other_unreadable_tool_rows_isolate_their_run() {
+    // A completion, and a start whose columns are unusable.
+    for completion in [true, false] {
+        let f = current_thread_fixture();
+        let mut sub = f.subscribe();
+        said(&f, 5, "answer");
+        assert_eq!(refreshed(&f, &mut sub), ["0:answer"]);
+        let start = call_started(&f, 10, "A");
+        let done = call_completed(&f, 20, "A");
+        if completion {
+            break_payload(&f, done);
+        } else {
+            let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+            db.execute("UPDATE events SET monotonic_ns='x' WHERE id=?1", [start])
+                .unwrap();
+        }
+        // Unlike an unreadable start, these are not folded as if the call were unknown.
+        assert_eq!(
+            refreshed(&f, &mut sub),
+            ["invalidated"],
+            "completion={completion}"
+        );
+        assert!(refreshed(&f, &mut sub).is_empty());
+    }
+}
 #[test]
 fn new_run_after_cut_publishes_from_zero() {
     let f = current_thread_fixture();

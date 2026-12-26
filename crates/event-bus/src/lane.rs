@@ -1235,6 +1235,9 @@ impl ArtifactRevision {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LaneNotificationKind {
+    /// For a local lead, one per question group and routing revision: `question_id` names
+    /// the group's first member. Rows written by earlier builds, and a remote lead's
+    /// journal, have one per question.
     Question {
         question_id: String,
         routing_revision: u64,

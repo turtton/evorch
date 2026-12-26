@@ -128,7 +128,15 @@ pub struct FinishedFact {
     /// The host cannot prove that the run's last SDK request was settled: the summary and the
     /// boundary record mark the new session's input as a possible duplicate.
     pub last_request_unknown: bool,
+    /// The one explicit redo of a continuation that was started and never taken over: the
+    /// started boundary's record the host proved its history against.
+    pub redo: Option<RedoEvidence>,
 }
+
+/// The digest of the bytes of a started continuation's record. The stage of a redo goes on
+/// only over the very record the host verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedoEvidence(pub [u8; 32]);
 
 /// The terminal phase a continued run was in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

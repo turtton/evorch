@@ -91,6 +91,11 @@ impl ResumeFence {
         matches!(self.source, ResumeFenceSource::Deferred)
     }
 
+    /// The user's own Continue with an empty composer, not a resume that was deferred.
+    pub(super) fn confirms_explicitly(&self) -> bool {
+        self.observation.confirms_stop && !self.is_deferred()
+    }
+
     /// The refusal number this resume confirms: the one observed with it, and only if the host
     /// marked it as an explicit confirmation. Deferred resumes carry both the same way.
     pub(super) fn confirmed_refusal(&self) -> Option<u64> {

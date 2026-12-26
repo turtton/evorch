@@ -15,6 +15,7 @@ pub mod read;
 #[cfg(test)]
 mod read_tests;
 pub mod rows;
+pub mod spans;
 #[cfg(test)]
 mod structured_tests;
 #[cfg(test)]

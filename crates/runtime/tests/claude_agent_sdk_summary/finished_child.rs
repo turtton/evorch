@@ -4,8 +4,9 @@
 //! runtime and agent loop run against the pinned bundle in the product sandbox and the offline
 //! loopback mock, whose cache is derived from the input it receives. No test here waits on a
 //! clock: each one waits for an event.
-use super::finished_continuation::{assert_calls_recorded, occurrences, wire_calls};
+use super::finished_continuation::occurrences;
 use super::*;
+use claude_agent_sdk_support::finished_continuation::{assert_calls_recorded, wire_calls};
 use claude_agent_sdk_support::no_boundary::stored;
 use event_bus::{AgentMessageKind, LifecycleEvent};
 use runtime::budget_tracker::{BudgetSettings, ResourceLimit};

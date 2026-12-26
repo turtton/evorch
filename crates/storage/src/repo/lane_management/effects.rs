@@ -23,6 +23,8 @@ fn strict_error(error: StorageError) -> StorageError {
 /// A question that now belongs to the new lead and needs a notice.
 pub(super) struct MovedQuestion {
     question_id: String,
+    group_id: String,
+    group_index: u32,
     routing_revision: u64,
 }
 
@@ -117,6 +119,8 @@ pub(super) fn questions(
             }
             moved.push(MovedQuestion {
                 question_id: question_id.clone(),
+                group_id: q.group_id.clone(),
+                group_index: q.group_index,
                 routing_revision: route.routing_revision,
             });
         }
@@ -331,13 +335,25 @@ pub(super) fn announce(
         report_seq: None,
         created_at_ns: at,
     };
+    // One notice per group and routing revision, in the order the groups were read.
+    type Members<'a> = Vec<(&'a str, u32)>;
+    let mut groups: Vec<((&str, u64), Members<'_>)> = Vec::new();
     for question in moved {
-        crate::repo::lane_delivery::enqueue(
+        let group = (question.group_id.as_str(), question.routing_revision);
+        let member = (question.question_id.as_str(), question.group_index);
+        match groups.iter_mut().find(|(key, _)| *key == group) {
+            Some((_, members)) => members.push(member),
+            None => groups.push((group, vec![member])),
+        }
+    }
+    for ((_, routing_revision), members) in groups {
+        crate::repo::lane_delivery::enqueue_question_group(
             c,
-            notice(LaneNotificationKind::Question {
-                question_id: question.question_id.clone(),
-                routing_revision: question.routing_revision,
+            &notice(LaneNotificationKind::Question {
+                question_id: String::new(),
+                routing_revision,
             }),
+            &members,
         )?;
     }
     if new.latest_report_seq == 0 {
