@@ -265,13 +265,13 @@ impl Rng {
     }
 }
 
-fn append(store: &storage::Storage, clock: i64, kind: impl Into<EventKind>) {
+pub(super) fn append(store: &storage::Storage, clock: i64, kind: impl Into<EventKind>) {
     let mut event = event_bus::Event::new(kind);
     event.meta.wall_clock = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(clock as u64);
     store.handle().append_event(None, &event).unwrap();
 }
 
-fn receipt(
+pub(super) fn receipt(
     store: &storage::Storage,
     run: &str,
     id: &str,
