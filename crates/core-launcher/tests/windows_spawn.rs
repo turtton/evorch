@@ -176,6 +176,14 @@ impl Client {
         let stderr = fs::read_to_string(&self.stderr);
         assert!(status.success(), "{status}: {stderr:?}");
     }
+
+    /// Fails the test when the client ends, for waits during which no client can finish:
+    /// the reports waited for would then never come.
+    async fn ended_early(&mut self) {
+        let status = self.child.wait().await.expect("wait for the client");
+        let stderr = fs::read_to_string(&self.stderr);
+        panic!("the client ended early: {status}: {stderr:?}");
+    }
 }
 
 struct Rig {
@@ -351,12 +359,14 @@ async fn t1_a_started_core_adopts_the_election_and_is_connected() {
 async fn t2_racing_clients_start_one_core() {
     let rig = Rig::new();
     rig.events.hold("adopted");
-    let a = rig.client("a");
-    let b = rig.client("b");
+    let mut a = rig.client("a");
+    let mut b = rig.client("b");
     // The winner's core waits with the election; the loser says it waits.
-    rig.events
-        .until(|e| e.count("adopted") == 1 && e.count("waiting-launch") > 0)
-        .await;
+    tokio::select! {
+        () = rig.events.until(|e| e.count("adopted") == 1 && e.count("waiting-launch") > 0) => {}
+        () = a.ended_early() => {}
+        () = b.ended_early() => {}
+    }
     rig.events.release("adopted");
     a.succeed().await;
     b.succeed().await;
@@ -475,15 +485,17 @@ async fn t7_a_core_keeps_the_election_when_its_launcher_ends_before_ready() {
     let rig = Rig::new();
     rig.events.hold("adopted");
     let mut a = rig.client("a");
-    rig.events
-        .until(|e| e.count("adopted") == 1 && e.count("spawned") == 1)
-        .await;
+    tokio::select! {
+        () = rig.events.until(|e| e.count("adopted") == 1 && e.count("spawned") == 1) => {}
+        () = a.ended_early() => {}
+    }
     a.child.kill().await.expect("kill the first launcher");
-    let b = rig.client("b");
+    let mut b = rig.client("b");
     let b_pid = b.pid;
-    rig.events
-        .until(|e| !e.matching("waiting-launch", Some(b_pid)).is_empty())
-        .await;
+    tokio::select! {
+        () = rig.events.until(|e| !e.matching("waiting-launch", Some(b_pid)).is_empty()) => {}
+        () = b.ended_early() => {}
+    }
     rig.events.release("adopted");
     b.succeed().await;
     assert_eq!(rig.events.count("inherited"), 1);

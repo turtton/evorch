@@ -2084,11 +2084,13 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
-        # storage accepts only a long-named database path; the runner's TEMP is a short name.
-        env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
+        # storage accepts only a long-named database path, and the runner's TEMP is a short
+        # name, so tests get the long name of the same directory. Not runner.temp: the
+        # launcher trusts no executable under it (NETWORK SERVICE owns the D: root).
         run: |
+          TMP=$(cygpath -w -l "$LOCALAPPDATA/Temp")
+          export TMP TEMP="$TMP"
+          printf 'test temporary directory: %s\n' "$TMP"
           read -ra crates <<<"$WINDOWS_CRATES"
           cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \
             --features sandbox/keychain -E 'not package(browser-cef)'
