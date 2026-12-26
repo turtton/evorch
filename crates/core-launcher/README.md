@@ -21,6 +21,17 @@ endpoint recordはconfig内のatomicな発見ヒントであり生存証明で�
 
 既定30秒のdeadlineは診断だけで、子のkillやlock強奪はしない。起動役が死んでも、spawn前ならlaunch解放後に別クライアントが選出され、spawn後なら子が同一OFDを保持する。子は親のstdout pipeを使わないため親の死によるSIGPIPEにも依存しない。
 
+## Windows (#1954)
+
+The election, the crash budget (same limit, window and ledger format) and the arbitration order above are shared. The differences:
+
+- **Trusted executable.** `CoreBinary` accepts only a `X:\...\name.exe` path whose Win32 spelling reaches NT unchanged (no verbatim, UNC or device forms, no trailing dots or spaces, no reserved names, under 260 characters) on a real volume root. Owner and write access are limited to the current user, SYSTEM, Administrators and TrustedInstaller; above the executable's directory others may only add entries. Reparse points are refused at every level.
+- **Pinned across the start.** Just before every start the file and all its directories are checked again and held open sharing reads only until `CreateProcessW` has returned. A process that holds one of those directories open for writing therefore makes the start fail with a sharing violation. This is not relaxed.
+- **One process start.** `LaunchGuard::spawn_core` is the only process start in the Windows product code of the client side. The core inherits a duplicate of the launch handle and three standard handles, nothing else, and is started as `evorch-core.exe --config-dir <dir> --launch-handle <n>`.
+- **Adoption.** The core calls `LaunchGuard::adopt` at entry. It checks, through a temporary duplicate, that the handle is inheritable and closable, has read and write access, is the default data stream of the private launch file and holds it exclusively. On success it stops being inheritable and is owned by the guard; on failure it is left exactly as it was.
+- **Crash evidence.** An endpoint record left while the lifetime lock is free counts as a crash. Each core generation listens on its own pipe name, so clients still holding a dead core's pipe do not block its successor. Records with the earlier fixed name are still read.
+- **No log file yet.** The core's stdin and stdout are the null device. Its stderr is the launcher's when that is a file or a pipe, otherwise the null device: the output of a core started from an interactive console is lost. `core_instance::log_file` remains Unix only until it is ported with its own trust check of the log directory.
+
 ## 後続PR
 
 - **07**: planned exec / adopt_handoffは別経路。production への配線は 4b。cold launchの採用と混同しない。

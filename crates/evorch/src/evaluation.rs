@@ -741,7 +741,6 @@ mod tests {
         let root = temp.path().join("eval");
         std::fs::create_dir_all(root.join("run-a")).unwrap();
         std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("link")).unwrap();
 
         // Then: a name and a path of the root's own directory both give the name.
         assert_eq!(target_name(&root, Path::new("run-a")).unwrap(), "run-a");
@@ -750,16 +749,27 @@ mod tests {
             target_name(&root, &root.join("not-yet")).unwrap(),
             "not-yet"
         );
-        // A path that reaches the root through a link is the same directory.
-        let through = temp.path().join("through");
-        std::os::unix::fs::symlink(&root, &through).unwrap();
-        assert_eq!(target_name(&root, &through.join("run-a")).unwrap(), "run-a");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("link")).unwrap();
+            // A path that reaches the root through a link is the same directory.
+            let through = temp.path().join("through");
+            std::os::unix::fs::symlink(&root, &through).unwrap();
+            assert_eq!(target_name(&root, &through.join("run-a")).unwrap(), "run-a");
+            // A link at the end, and a path through a link out of the root, are refused.
+            for refused in [root.join("link"), root.join("link").join("inside")] {
+                assert!(
+                    target_name(&root, &refused).is_err(),
+                    "{} must be refused",
+                    refused.display()
+                );
+            }
+        }
 
-        // And what is outside the root, a link at the end, a nested path or an
-        // unnameable one is refused before anything is sent.
+        // And what is outside the root, a nested path or an unnameable one is refused
+        // before anything is sent.
         for refused in [
             temp.path().join("elsewhere"),
-            root.join("link"),
             root.join("run-a").join("deeper"),
             // `..` anywhere, even where it would lead back into the root.
             root.join("..").join("eval").join("run-a"),
@@ -767,8 +777,6 @@ mod tests {
             PathBuf::from("../run-a"),
             // A relative path is a name or nothing.
             PathBuf::from("sub/run-a"),
-            // A directory that is a link out of the root, and a path through it.
-            root.join("link").join("inside"),
             temp.path().join("elsewhere").join("run-a"),
             root.join(".groups"),
             root.join("bad name"),

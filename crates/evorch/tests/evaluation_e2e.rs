@@ -85,6 +85,7 @@ fn an_output_that_leaves_the_evaluation_directory_is_refused_before_a_core_start
 
     let dotdot = format!("{}/../elsewhere", root.display());
     let outside_absolute = outside.join("run-a").display().to_string();
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "the link cases are Unix only"))]
     let mut refused = vec![
         "../run-a".to_owned(),
         "sub/run-a".to_owned(),

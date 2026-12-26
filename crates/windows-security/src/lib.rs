@@ -2,6 +2,8 @@
 //! named pipe (#1954). New private directories have a protected DACL. Files and directories
 //! inside inherit it.
 #![cfg(windows)]
+mod executable;
+pub use executable::TrustedExecutable;
 mod private_file;
 pub use private_file::create_file;
 
