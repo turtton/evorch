@@ -352,6 +352,9 @@ check_scheduling() { # <ci.yml>
     [tests]='scope-gate '
     [cef-e2e]='scope-gate '
     [cache-save]='product-artifact '
+    [macos-core-lifecycle]='lint macos-scope quick-checks scope-gate '
+    [macos-core-product]='lint macos-scope product-artifact quick-checks scope-gate '
+    [macos-seatbelt]='lint macos-scope quick-checks scope-gate '
   )
   for job in "${!expected[@]}"; do
     want=${expected[$job]}
@@ -362,6 +365,31 @@ check_scheduling() { # <ci.yml>
   done
   grep -q -F "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci" \
     || { echo "only pull request runs may be cancelled by a newer run" >&2; bad=1; }
+  return "$bad"
+}
+
+# The macOS jobs (ADR 0053 D5, B2): each runs when macos-scope succeeded and asked
+# for it (macos-core-product also needs the product-artifact upload) and, on a
+# pull request, only after lint, quick-checks and scope-gate succeeded; a main
+# push runs whatever those gates report. !cancelled() keeps a failed gate from
+# skipping the job on a push.
+job_if() { # <job file>: the job-level if, folded to one line
+  awk '/^    if: >-$/ { on = 1; next } on && /^      / { sub(/^ +/, ""); printf "%s ", $0; next } on { exit } /^    if: / { sub(/^    if: /, ""); print; exit }' "$1" | sed 's/ *$//'
+}
+check_macos_gates() { # <ci.yml>
+  local dir bad=0 job out extra want
+  dir=$(mktemp -d "$work/macgate.XXXXXX")
+  split_jobs "$1" "$dir"
+  for job in macos-core-lifecycle:run_lifecycle macos-core-product:run_product macos-seatbelt:run_seatbelt; do
+    out=${job#*:}; job=${job%%:*}
+    extra=''
+    [[ $job == macos-core-product ]] && extra=" && needs.product-artifact.result == 'success'"
+    want="!cancelled() && needs.macos-scope.result == 'success' && needs.macos-scope.outputs.$out == 'true'$extra && (github.event_name != 'pull_request' || (needs.lint.result == 'success' && needs.quick-checks.result == 'success' && needs.scope-gate.result == 'success'))"
+    if [[ "$(job_if "$dir/$job")" != "$want" ]]; then
+      echo "$job: if is '$(job_if "$dir/$job")', expected '$want'" >&2
+      bad=1
+    fi
+  done
   return "$bad"
 }
 
@@ -1058,6 +1086,7 @@ ok "browser-e2e and cef-e2e build into the shared target" check_e2e_target "$ci"
 ok "cache-save builds what browser-e2e and cef-e2e build" check_recipe_covers_readers "$ci"
 ok "cef-e2e is one job with the six invocations" check_cef_single "$ci"
 ok "docs-schema, browser-e2e and the other jobs have the intended needs" check_scheduling "$ci"
+ok "the macOS jobs start on a pull request only after the cheap Linux gates" check_macos_gates "$ci"
 ok "the release expiry cells run in one job, the ci gate needs it, CEF stays off the other cells" check_release_expiry "$ci"
 ok "release-expiry.sh keeps the expiry selection and evidence" check_release_expiry_script scripts/release-expiry.sh
 ok "setup-cef exports its environment only when asked to" check_setup_cef_action .github/actions/setup-cef/action.yml "$ci"
@@ -1397,6 +1426,21 @@ mutate_job() { # <name> <job> <sed commands> <file>: the commands apply to the l
     exit 1
   fi
 }
+# The macOS jobs wait for the cheap Linux gates on a pull request (B2).
+mutate_job ci-mg-needs.yml macos-seatbelt 's/needs: \[macos-scope, lint, quick-checks, scope-gate\]/needs: [macos-scope, lint, scope-gate]/' "$ci"
+rejects "a macOS job that does not wait for quick-checks" check_scheduling "$work/ci-mg-needs.yml"
+mutate_job ci-mg-product-needs.yml macos-core-product 's/needs: \[macos-scope, product-artifact, lint, quick-checks, scope-gate\]/needs: [macos-scope, product-artifact]/' "$ci"
+rejects "macos-core-product without the gates" check_scheduling "$work/ci-mg-product-needs.yml"
+mutate_job ci-mg-lint.yml macos-core-lifecycle "s/(needs.lint.result == 'success' \&\& /(/" "$ci"
+rejects "a macOS job that runs on a pull request whose lint failed" check_macos_gates "$work/ci-mg-lint.yml"
+mutate_job ci-mg-push.yml macos-seatbelt "s/(github.event_name != 'pull_request'/(github.event_name == 'pull_request'/" "$ci"
+rejects "a macOS job whose gate exemption is not the push" check_macos_gates "$work/ci-mg-push.yml"
+mutate_job ci-mg-always.yml macos-core-product 's/!cancelled()/always()/' "$ci"
+rejects "a macOS job that runs in a cancelled run" check_macos_gates "$work/ci-mg-always.yml"
+mutate_job ci-mg-artifact.yml macos-core-product "/needs.product-artifact.result == 'success'/d" "$ci"
+rejects "macos-core-product without a product-artifact upload" check_macos_gates "$work/ci-mg-artifact.yml"
+mutate_job ci-mg-scope.yml macos-core-lifecycle "/needs.macos-scope.result == 'success'/d" "$ci"
+rejects "a macOS job that runs when macos-scope failed" check_macos_gates "$work/ci-mg-scope.yml"
 mutate_job ci-sx-jobenv.yml release-expiry '/^      RUSTFLAGS:/a\      RUSTC_WRAPPER: sccache' "$ci"
 rejects "expiry: the wrapper on the job env" check_sccache_workflow "$work/ci-sx-jobenv.yml"
 mutate_job ci-sx-helper.yml release-expiry '/^      - name: Build the CEF helper and renderer/,/^        run:/ { /^          CARGO_TARGET_DIR/a\          RUSTC_WRAPPER: sccache
