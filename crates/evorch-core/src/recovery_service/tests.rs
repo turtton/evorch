@@ -225,7 +225,7 @@ async fn accepts_manual_requests_after_the_retry_set_becomes_empty() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_manual_resume_keeps_the_automatic_capacity_retry() {
     let fixture = Fixture::new();
     let mut services = BackgroundServices::default();
@@ -235,6 +235,7 @@ async fn a_refused_manual_resume_keeps_the_automatic_capacity_retry() {
         .unwrap();
     let port = diagnostics.recovery_admin();
     // Both requests are queued before the actor runs, so no retry tick falls between them.
+    // Paused time keeps the next tick from clearing the retry before it is read.
     let retried = port.retry_automatic("waiting".into()).unwrap();
     let resumed = port.resume(fixture.request("waiting")).unwrap();
     retried.await.unwrap();
