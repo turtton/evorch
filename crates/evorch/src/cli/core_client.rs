@@ -1406,6 +1406,7 @@ mod tests {
     }
 
     /// A launcher over a configuration with no core running.
+    #[cfg(unix)]
     fn rig_without_core() -> (tempfile::TempDir, tempfile::TempDir, Launcher) {
         use std::os::unix::fs::PermissionsExt;
         let config = tempfile::tempdir().unwrap();
@@ -1427,6 +1428,7 @@ mod tests {
         (config, runtime, launcher)
     }
 
+    #[cfg(unix)]
     fn listing(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -1443,6 +1445,7 @@ mod tests {
         entries
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_connect_only_client_without_a_core_changes_nothing() {
         let (config, runtime, launcher) = rig_without_core();

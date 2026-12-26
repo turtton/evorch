@@ -2025,8 +2025,9 @@ jobs:
           -E 'package(=providers) & binary(=claude_agent_sdk_darwin_storage)'
           --success-output immediate --no-tests fail
 
-  # #1954 PR (i): the Windows lower layers (single instance, named pipe with peer
-  # authentication). Product code starts no process on Windows (D-NOPROC).
+  # #1954: the Windows lower layers (single instance, named pipe with peer authentication)
+  # and the launcher and CLI above them. Product code starts no process on Windows
+  # (D-NOPROC) but one: the evorch-core launch in LaunchGuard::spawn_core.
   windows-lower-layers:
     runs-on: windows-2025
     timeout-minutes: 60
@@ -2041,6 +2042,8 @@ jobs:
       # The crates of this job, one per line: a later unit adds its line here only.
       # renderer-ipc, test-socket-dir and process-guard are still empty on Windows.
       # browser-cef is compiled without `cef`, and its tests do not run here.
+      # evorch is named by each step instead: its example is Unix-only, so it is not
+      # built with all targets.
       WINDOWS_CRATES: >-
         windows-security
         core-instance
@@ -2069,12 +2072,17 @@ jobs:
         run: |
           read -ra crates <<<"$WINDOWS_CRATES"
           cargo clippy --locked --keep-going --all-targets "${crates[@]/#/--package=}" -- -D warnings
+      - name: Clippy (evorch)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --keep-going -p evorch --lib --bins --tests -- -D warnings
       # Own target dir: the lint config must not mix with the cached results above.
       - name: No process start in the Windows product targets (D-NOPROC)
         if: ${{ !cancelled() }}
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
           CARGO_TARGET_DIR: target/windows-noproc
+        # evorch_noproc makes the one exception an expectation: it fails if it covers no start.
+        # A clippy argument, not RUSTFLAGS: the workflows share one RUSTFLAGS value.
         # Not process-guard: clippy also lints its build script, which starts rustc on the
         # build host, and its library is empty on Windows.
         run: |
@@ -2083,13 +2091,49 @@ jobs:
           for crate in "${crates[@]}"; do
             [[ $crate == process-guard ]] || packages+=("--package=$crate")
           done
-          cargo clippy --locked --keep-going --lib "${packages[@]}" -- -D warnings
-      - name: Both cross-process launch cases are present
+          flags=(--cfg evorch_noproc -D warnings)
+          cargo clippy --locked --keep-going --lib "${packages[@]}" -- "${flags[@]}"
+          cargo clippy --locked --keep-going -p evorch --lib --bin evorch -- "${flags[@]}"
+      # Without that cfg nothing allows the launch, and --force-warn reports every process
+      # start, even one under an allow or expect: the launch must be the only one, and in
+      # spawn_core. --no-deps keeps a crate from being counted again as evorch's dependency.
+      - name: The core launch is the only process start (D-NOPROC negative control)
+        if: ${{ !cancelled() }}
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
+          CARGO_TARGET_DIR: target/windows-noproc-neg
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          packages=()
+          for crate in "${crates[@]}"; do
+            [[ $crate == process-guard ]] || packages+=("--package=$crate")
+          done
+          lint=(clippy --locked --keep-going --no-deps --message-format=short)
+          force=(--force-warn clippy::disallowed_methods)
+          {
+            cargo "${lint[@]}" --lib "${packages[@]}" -- "${force[@]}"
+            cargo "${lint[@]}" -p evorch --lib --bin evorch -- "${force[@]}"
+          } 2>&1 | tee noproc.log
+          found=$(grep ': warning: use of a disallowed method' noproc.log)
+          test "$(wc -l <<<"$found")" -eq 1
+          at='core-instance[\/]src[\/]windows\.rs:([0-9]+):'
+          [[ $found =~ $at ]]
+          line=${BASH_REMATCH[1]}
+          [[ $found == *CreateProcessW* ]]
+          enclosing=$(awk -v line="$line" 'NR <= line && /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?((const|async|unsafe)[[:space:]]+)*fn[[:space:]]/ { last = $0 } END { print last }' crates/core-instance/src/windows.rs)
+          printf 'enclosing function: %s\n' "$enclosing"
+          [[ $enclosing == *'pub fn spawn_core(&self, core: &CoreExecutable) -> io::Result<CoreChild> {' ]]
+      - name: Every cross-process launch case is present
         if: ${{ !cancelled() }}
         run: |
-          list=$(cargo test --locked -p core-launcher --test windows_launch -- --list --format terse)
-          printf '%s\n' "$list"
-          test "$(grep -c ': test$' <<<"$list")" -eq 2
+          cases() {
+            list=$(cargo test --locked -p "$1" --test "$2" -- --list --format terse)
+            printf '%s\n' "$list"
+            test "$(grep -c ': test$' <<<"$list")" -eq "$3"
+          }
+          cases core-launcher windows_launch 2
+          cases core-launcher windows_spawn 11
+          cases evorch windows_sibling_e2e 1
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
@@ -2097,10 +2141,20 @@ jobs:
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
+        # The launcher trusts no executable under runner.temp (NETWORK SERVICE owns the D:
+        # root), so the cases that start or check one run first, under the system drive's
+        # directory. storage is far slower there, so everything else stays on runner.temp.
         run: |
           read -ra crates <<<"$WINDOWS_CRATES"
-          cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \
-            --features sandbox/keychain -E 'not package(browser-cef)'
+          run=(cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}"
+            --features sandbox/keychain)
+          trust='package(core-launcher) | (package(windows-security) & test(/^executable::/))'
+          temp=$(cygpath -w -l "$LOCALAPPDATA/Temp")
+          TMP=$temp TEMP=$temp "${run[@]}" -E "$trust"
+          "${run[@]}" -E "not package(browser-cef) & not ($trust)"
+      - name: Tests (evorch)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked --no-tests fail -p evorch --lib --bins --tests
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
