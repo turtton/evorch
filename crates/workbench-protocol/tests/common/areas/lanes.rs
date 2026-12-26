@@ -19,6 +19,7 @@ fn summary() -> Value {
         "objective_preview": "build the thing", "root_run": "run-9", "generation": "1",
         "start": "started", "last_activity_at": "1700000000000",
         "latest_report_status": "ready",
+        "latest_report_seq": "4", "latest_report_preview": "done",
         "current_close": {"close_id": "close-1", "kind": "human_closed", "ready_seq": "4"},
         "revision": "11"
     })
@@ -62,6 +63,7 @@ fn detail() -> Value {
         "ready": {"report_seq": "4", "brief_revision": "1", "brief_changed_since": true,
             "readiness": "unreviewed"},
         "delivery": {"held": true, "pending_count": 2},
+        "attention_unreadable": ["delivery"],
         "attention": [{"tag": "stop_pending", "summary": "held", "revision": "1",
             "since": "1700000000002", "available_actions": ["resume"]}]
     })
@@ -80,6 +82,10 @@ pub fn samples() -> AreaSamples {
                 "lead_thread": "thread-1"}}}),
             ),
             de::<Query>(
+                json!({"type": "lanes", "payload": {"type": "list_lead_attention", "payload": {
+                "lead_thread": "thread-1", "after": "la1.AAAAAAAAAAAAAAAA"}}}),
+            ),
+            de::<Query>(
                 json!({"type": "lanes", "payload": {"type": "get_lane", "payload": {
                 "lane_id": "lane-1"}}}),
             ),
@@ -95,6 +101,13 @@ pub fn samples() -> AreaSamples {
                 json!({"type": "lanes", "payload": {"type": "lanes", "payload": {
                 "items": [summary(), unreadable_summary()], "snapshot_revision": "9",
                 "unreadable_lanes": {"lane_ids": ["lane-7"], "omitted": 1}}}}),
+            ),
+            de::<QueryReply>(
+                json!({"type": "lanes", "payload": {"type": "lead_attention", "payload": {
+                "groups": [
+                    {"lane": "lane-1", "management_revision": "3", "items": [], "unreadable": ["stall"]},
+                    {"lane": "lane-2", "items": [], "unreadable": ["lane"]}],
+                "unlisted": 1, "next_after": "la1.AAAAAAAAAAAAAAAAbGFuZS0y"}}}),
             ),
             de::<QueryReply>(
                 json!({"type": "lanes", "payload": {"type": "lane", "payload": detail()}}),

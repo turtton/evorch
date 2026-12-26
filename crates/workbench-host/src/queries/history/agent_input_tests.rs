@@ -259,9 +259,9 @@ fn live_indexed_and_legacy_reads_agree_across_restart_upgrade_and_compaction() {
     store.close();
     {
         let sql = rusqlite::Connection::open(&config.db_path).unwrap();
-        sql.execute_batch(include_str!("../../../../storage/undo/undo_v122.sql"))
+        sql.execute_batch(include_str!("../../../../storage/undo/undo_v123.sql"))
             .unwrap();
-        sql.execute_batch("PRAGMA user_version=121").unwrap();
+        sql.execute_batch("PRAGMA user_version=122").unwrap();
     }
     let store = storage::Storage::open(config.clone()).unwrap();
     let db = storage::Database::open(&config).unwrap();

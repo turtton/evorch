@@ -7,21 +7,33 @@
 //! late can never move a client back to an older state. Closing or continuing
 //! a lane has no gate of its own here, and a Ready is shown against the brief
 //! revision the lane had received when it reported.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use event_bus::RecvError;
 use event_bus::lane::{
-    LaneAttentionAction as StoredAction, LaneAttentionFilter, LaneAttentionKind as StoredKind,
-    LaneCloseKind as StoredCloseKind, LaneOperationError, LanePolicy,
-    LaneReadyState as StoredReady, LaneStatus,
+    LaneAttentionAction as StoredAction, LaneAttentionItem as StoredItem,
+    LaneAttentionKind as StoredKind, LaneCloseKind as StoredCloseKind, LaneOperationError,
+    LanePolicy, LaneReadyState as StoredReady, LaneStatus, QuestionResponder,
 };
 use event_bus::{AgentRunPhase, EventKind, LedgerEvent};
 use runtime::AgentRuntime;
+use sha2::{Digest, Sha256};
+use storage::lane_control::{
+    LANE_ATTENTION_GROUP_ITEMS, LEAD_ATTENTION_PAGE_ITEM_TARGET, LEAD_ATTENTION_PAGE_LANES,
+    LaneAttentionGroup as StoredGroup, LaneAttentionSource as StoredSource,
+};
 use storage::lanes::LaneRecord;
 use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::events::UiEvent;
-use workbench_protocol::ids::{RunId, ThreadId};
-use workbench_protocol::lane_attention::{LaneAttentionAction, LaneId, LaneReadyState};
+use workbench_protocol::ids::{QuestionId, RunId, ThreadId};
+use workbench_protocol::lane_attention::{
+    LaneAttentionAction, LaneAttentionCursor, LaneAttentionGroup, LaneAttentionItem,
+    LaneAttentionItemId, LaneAttentionKind, LaneAttentionSource, LaneEpisodeId, LaneId,
+    LaneNudgeState, LaneQuestionCapacity, LaneQuestionResponder, LaneReadyState,
+    LaneStallClassification, LeadAttentionPage, MAX_LANE_ATTENTION_GROUP_ITEMS,
+    MAX_LEAD_ATTENTION_LANES,
+};
 use workbench_protocol::lane_management::{
     LaneCloseRecordKind, LaneManagementPolicy, ManagedLanePolicy,
 };
@@ -29,10 +41,11 @@ use workbench_protocol::namespaces::lanes::{
     LaneArtifactRevisionKind, LaneArtifactRevisionView, LaneAttentionBrief, LaneAttentionTag,
     LaneClosePreview, LaneClosePreviewReady, LaneCurrentClose, LaneDeliveriesResumed,
     LaneDeliveryView, LaneDetail, LanePage, LaneReadyView, LaneReportRefView, LaneReportStatus,
-    LaneReportView, LaneStartState, LaneSummary, ListLanes, MAX_CLOSE_PREVIEW_ARTIFACT_REFS,
-    MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES, MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES,
-    MAX_LANE_DETAIL_ATTENTION, MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES,
-    MAX_LANE_REPORT_REFS, MAX_UNREADABLE_LANES, ResumeLaneDeliveries, UnreadableLanes,
+    LaneReportView, LaneStartState, LaneSummary, ListLanes, ListLeadAttention,
+    MAX_CLOSE_PREVIEW_ARTIFACT_REFS, MAX_CLOSE_PREVIEW_CRITERIA, MAX_CLOSE_PREVIEW_ITEM_BYTES,
+    MAX_CLOSE_PREVIEW_OBJECTIVE_BYTES, MAX_LANE_EVENT_THREADS, MAX_LANE_REPORT_REF_BYTES,
+    MAX_LANE_REPORT_REFS, MAX_LATEST_REPORT_PREVIEW_BYTES, MAX_UNREADABLE_LANES,
+    ResumeLaneDeliveries, UnreadableLanes,
 };
 use workbench_protocol::namespaces::{LanesEvent, LanesQuery, LanesReply};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -112,6 +125,9 @@ impl LanesArea {
             LanesQuery::GetLaneClosePreview { lane_id } => {
                 LanesReply::LaneClosePreview(Box::new(close_preview(runtime, lane_id)?))
             }
+            LanesQuery::ListLeadAttention(q) => {
+                LanesReply::LeadAttention(Box::new(lead_attention(runtime, q)?))
+            }
         };
         Ok(QueryReply::Lanes(reply))
     }
@@ -129,32 +145,40 @@ impl LanesArea {
         let lead = list.lead_thread.as_str().to_owned();
         let (items, stored_unreadable) = runtime
             .with_storage_reader(|db| {
-                // A row that cannot be decoded is named in the warning, not listed, and no
-                // longer fails the whole list; the policy filter applies to decoded rows only.
-                let (mut records, unreadable) = if list.detached {
-                    // The `policy` filter does not apply: every detached lane is Detached.
-                    db.detached_lanes_for_lenient(&lead)?
-                } else {
-                    let (mut managed, unreadable) = db.managed_lanes_lenient(&lead)?;
-                    managed.retain(|record| policy.is_none_or(|policy| record.policy == policy));
-                    (managed, unreadable)
-                };
-                // Newest activity first, ties by lane id: a stable order for paging.
-                records.sort_by(|left, right| {
-                    right
-                        .last_activity_at_ns
-                        .cmp(&left.last_activity_at_ns)
-                        .then_with(|| left.lane_id.cmp(&right.lane_id))
-                });
-                let mut out = Vec::with_capacity(records.len());
-                for record in &records {
-                    let (report, unreadable) = latest_report(db, record)?;
-                    let close = current_close(db, record);
-                    if let Some(summary) = summary_of(record, report.as_ref(), unreadable, close) {
-                        out.push(summary);
+                // One snapshot for the records, their reports and closes: a relation and a
+                // report of another commit are never paired.
+                db.read_snapshot(|db| {
+                    // A row that cannot be decoded is named in the warning, not listed, and no
+                    // longer fails the whole list; the policy filter applies to decoded rows
+                    // only.
+                    let (mut records, unreadable) = if list.detached {
+                        // The `policy` filter does not apply: every detached lane is Detached.
+                        db.detached_lanes_for_lenient(&lead)?
+                    } else {
+                        let (mut managed, unreadable) = db.managed_lanes_lenient(&lead)?;
+                        managed
+                            .retain(|record| policy.is_none_or(|policy| record.policy == policy));
+                        (managed, unreadable)
+                    };
+                    // Newest activity first, ties by lane id: a stable order for paging.
+                    records.sort_by(|left, right| {
+                        right
+                            .last_activity_at_ns
+                            .cmp(&left.last_activity_at_ns)
+                            .then_with(|| left.lane_id.cmp(&right.lane_id))
+                    });
+                    let mut out = Vec::with_capacity(records.len());
+                    for record in &records {
+                        let (report, unreadable) = latest_report(db, record)?;
+                        let close = current_close(db, record);
+                        if let Some(summary) =
+                            summary_of(record, report.as_ref(), unreadable, close)
+                        {
+                            out.push(summary);
+                        }
                     }
-                }
-                Ok((out, unreadable))
+                    Ok((out, unreadable))
+                })
             })
             .map_err(storage_error)?
             .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
@@ -316,21 +340,23 @@ fn read_summaries(
 ) -> Vec<(LaneSummary, Vec<ThreadId>)> {
     runtime
         .with_storage_reader(|db| {
-            let mut out = Vec::new();
-            for record in lanes(db)? {
-                let (report, unreadable) = latest_report(db, &record)?;
-                let close = current_close(db, &record);
-                let also_for = db
-                    .lane_finders(&record.lane_id)?
-                    .iter()
-                    .filter_map(|thread| ThreadId::new(thread).ok())
-                    .collect();
-                out.extend(
-                    summary_of(&record, report.as_ref(), unreadable, close)
-                        .map(|summary| (summary, also_for)),
-                );
-            }
-            Ok(out)
+            db.read_snapshot(|db| {
+                let mut out = Vec::new();
+                for record in lanes(db)? {
+                    let (report, unreadable) = latest_report(db, &record)?;
+                    let close = current_close(db, &record);
+                    let also_for = db
+                        .lane_finders(&record.lane_id)?
+                        .iter()
+                        .filter_map(|thread| ThreadId::new(thread).ok())
+                        .collect();
+                    out.extend(
+                        summary_of(&record, report.as_ref(), unreadable, close)
+                            .map(|summary| (summary, also_for)),
+                    );
+                }
+                Ok(out)
+            })
         })
         .ok()
         .flatten()
@@ -432,6 +458,9 @@ fn summary_of(
         last_activity_at: millis(lane.last_activity_at_ns),
         latest_report_status: report.map(|report| report_status(report.status)),
         latest_report_unreadable: report_unreadable,
+        latest_report_seq: report.map(|report| Sequence(report.report_seq)),
+        latest_report_preview: report
+            .map(|report| text(&report.summary, MAX_LATEST_REPORT_PREVIEW_BYTES)),
         current_close: close,
         revision: Revision(0),
     };
@@ -462,77 +491,396 @@ fn action(value: StoredAction) -> LaneAttentionAction {
     }
 }
 
-fn tag(kind: &StoredKind) -> LaneAttentionTag {
+fn brief_tag(kind: &LaneAttentionKind) -> LaneAttentionTag {
     match kind {
-        StoredKind::QuestionPending { .. } => LaneAttentionTag::QuestionPending,
-        StoredKind::Blocked { .. } => LaneAttentionTag::Blocked,
-        StoredKind::Failed { .. } => LaneAttentionTag::Failed,
-        StoredKind::RestoreFailed { .. } => LaneAttentionTag::RestoreFailed,
-        StoredKind::ReadyUnclosed { .. } => LaneAttentionTag::ReadyUnclosed,
-        StoredKind::QuestionCapacityBlocked { .. } => LaneAttentionTag::QuestionCapacityBlocked,
-        StoredKind::WakeSuppressed { .. } => LaneAttentionTag::WakeSuppressed,
-        StoredKind::StopPending { .. } => LaneAttentionTag::StopPending,
-        StoredKind::Stall { .. } => LaneAttentionTag::Stall,
+        LaneAttentionKind::QuestionPending { .. } => LaneAttentionTag::QuestionPending,
+        LaneAttentionKind::Blocked { .. } => LaneAttentionTag::Blocked,
+        LaneAttentionKind::Failed { .. } => LaneAttentionTag::Failed,
+        LaneAttentionKind::RestoreFailed { .. } => LaneAttentionTag::RestoreFailed,
+        LaneAttentionKind::ReadyUnclosed { .. } => LaneAttentionTag::ReadyUnclosed,
+        LaneAttentionKind::QuestionCapacityBlocked { .. } => {
+            LaneAttentionTag::QuestionCapacityBlocked
+        }
+        LaneAttentionKind::WakeSuppressed { .. } => LaneAttentionTag::WakeSuppressed,
+        LaneAttentionKind::StopPending { .. } => LaneAttentionTag::StopPending,
+        LaneAttentionKind::Stall { .. } => LaneAttentionTag::Stall,
     }
 }
+
+const _: () = {
+    assert!(LEAD_ATTENTION_PAGE_LANES == MAX_LEAD_ATTENTION_LANES);
+    assert!(LANE_ATTENTION_GROUP_ITEMS == MAX_LANE_ATTENTION_GROUP_ITEMS);
+    assert!(
+        LEAD_ATTENTION_PAGE_ITEM_TARGET
+            == workbench_protocol::lane_attention::LEAD_ATTENTION_PAGE_ITEM_TARGET
+    );
+};
+
+/// Longest summary and evidence reference an attention item carries, in bytes.
+const ATTENTION_TEXT_BYTES: usize = 256;
+/// Most evidence references an attention item carries.
+const ATTENTION_REFS: usize = 4;
+/// Longest `failure_ref`; a longer one is never cut, because it names an episode.
+const FAILURE_REF_BYTES: usize = 512;
+
+/// The stored attention item as the wire carries it, or `None` when the wire cannot carry it
+/// (an id it does not accept, a failure reference it would have to cut). Pure CPU: storage
+/// calls it while it derives a group, because it decides what counts against the budget.
+fn attention_item(item: &StoredItem) -> Option<LaneAttentionItem> {
+    let thread = |id: &str| ThreadId::new(id).ok();
+    let kind = match &item.kind {
+        StoredKind::QuestionPending {
+            question_id,
+            responder,
+            routing_revision,
+        } => LaneAttentionKind::QuestionPending {
+            question: QuestionId::new(question_id).ok()?,
+            responder: match responder {
+                QuestionResponder::User => LaneQuestionResponder::User,
+                QuestionResponder::Lead { thread_id } => LaneQuestionResponder::Lead {
+                    lead_thread: thread(thread_id)?,
+                },
+                _ => return None,
+            },
+            routing_revision: Revision(*routing_revision),
+        },
+        StoredKind::Blocked { report_seq } => LaneAttentionKind::Blocked {
+            report_seq: Sequence(*report_seq),
+        },
+        StoredKind::Failed {
+            report_seq,
+            episode_id,
+        } => LaneAttentionKind::Failed {
+            report_seq: Sequence(*report_seq),
+            episode: match episode_id {
+                Some(episode) => Some(LaneEpisodeId::new(episode).ok()?),
+                None => None,
+            },
+        },
+        StoredKind::RestoreFailed {
+            destination_thread_id,
+            failure_ref,
+            attempts,
+            suppressed,
+        } => {
+            // The reference names the episode: it is kept whole or the item is refused.
+            if text(failure_ref, FAILURE_REF_BYTES) != *failure_ref {
+                return None;
+            }
+            LaneAttentionKind::RestoreFailed {
+                destination_thread: thread(destination_thread_id)?,
+                failure_ref: failure_ref.clone(),
+                attempts: *attempts,
+                suppressed: *suppressed,
+            }
+        }
+        StoredKind::ReadyUnclosed {
+            ready_seq,
+            readiness: state,
+        } => LaneAttentionKind::ReadyUnclosed {
+            ready_seq: Sequence(*ready_seq),
+            readiness: readiness(*state),
+        },
+        StoredKind::QuestionCapacityBlocked { capacity, limit } => {
+            LaneAttentionKind::QuestionCapacityBlocked {
+                capacity: match capacity {
+                    event_bus::lane::LaneQuestionCapacity::Requester => {
+                        LaneQuestionCapacity::Requester
+                    }
+                },
+                limit: *limit,
+            }
+        }
+        StoredKind::WakeSuppressed { guard_revision } => LaneAttentionKind::WakeSuppressed {
+            guard_revision: Revision(*guard_revision),
+        },
+        StoredKind::StopPending {
+            destination_thread_id,
+            pending_count,
+        } => LaneAttentionKind::StopPending {
+            destination_thread: thread(destination_thread_id)?,
+            pending_count: *pending_count,
+        },
+        StoredKind::Stall {
+            episode_id,
+            classification,
+            nudge_state,
+        } => LaneAttentionKind::Stall {
+            episode: LaneEpisodeId::new(episode_id).ok()?,
+            classification: stall_classification(*classification),
+            nudge: nudge_state_of(*nudge_state),
+        },
+    };
+    Some(LaneAttentionItem {
+        id: LaneAttentionItemId::new(&item.id).ok()?,
+        lane: LaneId::new(&item.lane_id).ok()?,
+        lead_thread: thread(&item.lead_thread_id)?,
+        management_revision: Revision(item.management_revision),
+        revision: Revision(item.revision),
+        kind,
+        since: millis(item.since_at_ns),
+        summary: text(&item.summary, ATTENTION_TEXT_BYTES),
+        evidence_refs: item
+            .evidence_refs
+            .iter()
+            .take(ATTENTION_REFS)
+            .map(|reference| text(reference, ATTENTION_TEXT_BYTES))
+            .collect(),
+        available_actions: item.available_actions.iter().copied().map(action).collect(),
+    })
+}
+
+fn stall_classification(
+    value: event_bus::lane::LaneStallClassification,
+) -> LaneStallClassification {
+    use event_bus::lane::LaneStallClassification as Stored;
+    match value {
+        Stored::NoReport => LaneStallClassification::NoReport,
+        Stored::WorkStalled => LaneStallClassification::WorkStalled,
+        Stored::WaitingQuestion => LaneStallClassification::WaitingQuestion,
+        Stored::SilentDone => LaneStallClassification::SilentDone,
+        Stored::RestoreUnavailable => LaneStallClassification::RestoreUnavailable,
+    }
+}
+
+fn nudge_state_of(value: event_bus::lane::LaneNudgeState) -> LaneNudgeState {
+    use event_bus::lane::LaneNudgeState as Stored;
+    match value {
+        Stored::NotRequested => LaneNudgeState::NotRequested,
+        Stored::Pending => LaneNudgeState::Pending,
+        Stored::Accepted => LaneNudgeState::Accepted,
+        Stored::Suppressed => LaneNudgeState::Suppressed,
+        Stored::Obsolete => LaneNudgeState::Obsolete,
+        Stored::Failed => LaneNudgeState::Failed,
+    }
+}
+
+fn source_of(value: StoredSource) -> LaneAttentionSource {
+    match value {
+        StoredSource::Lane => LaneAttentionSource::Lane,
+        StoredSource::Questions => LaneAttentionSource::Questions,
+        StoredSource::Report => LaneAttentionSource::Report,
+        StoredSource::Capacity => LaneAttentionSource::Capacity,
+        StoredSource::WakeGuard => LaneAttentionSource::WakeGuard,
+        StoredSource::Delivery => LaneAttentionSource::Delivery,
+        StoredSource::Stall => LaneAttentionSource::Stall,
+    }
+}
+
+/// Prefix of a [`LeadAttentionPage`] cursor.
+const CURSOR_PREFIX: &str = "la1.";
+/// Leading bytes of the lead's digest a cursor carries to bind itself to one lead.
+const CURSOR_LEAD_TAG_BYTES: usize = 8;
+
+fn lead_tag(lead: &ThreadId) -> [u8; CURSOR_LEAD_TAG_BYTES] {
+    let digest = Sha256::digest(lead.as_str().as_bytes());
+    let mut tag = [0; CURSOR_LEAD_TAG_BYTES];
+    tag.copy_from_slice(&digest[..CURSOR_LEAD_TAG_BYTES]);
+    tag
+}
+
+/// The cursor that resumes after the lane `raw_lane_id` of `lead`'s walk.
+fn encode_cursor(
+    lead: &ThreadId,
+    raw_lane_id: &str,
+) -> Result<LaneAttentionCursor, WorkbenchError> {
+    let mut bytes = lead_tag(lead).to_vec();
+    bytes.extend_from_slice(raw_lane_id.as_bytes());
+    LaneAttentionCursor::new(format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))).map_err(
+        |_| {
+            error(
+                ErrorCode::Internal,
+                "the lane attention cursor cannot be built",
+            )
+        },
+    )
+}
+
+/// The raw lane id a cursor of `lead` resumes after.
+fn decode_cursor(lead: &ThreadId, cursor: &LaneAttentionCursor) -> Result<String, WorkbenchError> {
+    let wrong = || error(ErrorCode::Conflict, "unknown page cursor or wrong query");
+    let bytes = cursor
+        .as_str()
+        .strip_prefix(CURSOR_PREFIX)
+        .and_then(|rest| URL_SAFE_NO_PAD.decode(rest).ok())
+        .ok_or_else(wrong)?;
+    let (tag, lane) = bytes
+        .split_at_checked(CURSOR_LEAD_TAG_BYTES)
+        .ok_or_else(wrong)?;
+    if tag != lead_tag(lead) || lane.is_empty() {
+        return Err(wrong());
+    }
+    String::from_utf8(lane.to_vec()).map_err(|_| wrong())
+}
+
+/// One page of the attention of the lanes `q.lead_thread` manages (one read snapshot).
+fn lead_attention(
+    runtime: &AgentRuntime,
+    q: &ListLeadAttention,
+) -> Result<LeadAttentionPage, WorkbenchError> {
+    let after = q
+        .after
+        .as_ref()
+        .map(|cursor| decode_cursor(&q.lead_thread, cursor))
+        .transpose()?;
+    // The converter is CPU only and runs inside the reader: it decides what counts against
+    // the page's budget.
+    let read = runtime
+        .with_storage_reader(|db| {
+            db.lead_attention_groups(q.lead_thread.as_str(), after.as_deref(), &attention_item)
+        })
+        .map_err(storage_error)?
+        .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
+    let mut unlisted = read.unlisted;
+    let mut groups = Vec::with_capacity(read.groups.len());
+    for group in read.groups {
+        match wire_group(group) {
+            Some(group) => groups.push(group),
+            None => unlisted = unlisted.saturating_add(1),
+        }
+    }
+    // A run of damaged lanes longer than a page counts more lanes than the wire carries: the
+    // count is cut to what the page can hold.
+    let room = MAX_LEAD_ATTENTION_LANES.saturating_sub(groups.len());
+    unlisted = unlisted.min(u32::try_from(room).unwrap_or(u32::MAX));
+    let next_after = read
+        .next_after
+        .as_deref()
+        .map(|raw| encode_cursor(&q.lead_thread, raw))
+        .transpose()?;
+    let page = LeadAttentionPage {
+        groups,
+        unlisted,
+        next_after,
+    };
+    if let Err(invalid) = page.validate() {
+        tracing::error!(%invalid, "a lead attention page failed its own validation");
+        return Err(error(
+            ErrorCode::Internal,
+            "the lead attention page is invalid",
+        ));
+    }
+    Ok(page)
+}
+
+/// A stored group as the wire carries it; `None` for a lane whose id the wire cannot carry.
+fn wire_group(group: StoredGroup<LaneAttentionItem>) -> Option<LaneAttentionGroup> {
+    let Ok(lane) = LaneId::new(&group.lane_id) else {
+        tracing::warn!("a lane id the wire cannot carry is left out of the lead attention page");
+        return None;
+    };
+    Some(LaneAttentionGroup {
+        lane,
+        management_revision: group.management_revision.map(Revision),
+        items: group.items,
+        more: group.more,
+        unreadable: group.unreadable.into_iter().map(source_of).collect(),
+    })
+}
+
+/// The lane's current close for `GetLane`. A close whose payload cannot be decoded is the
+/// `report` source's unreadable value; a domain state (tombstoned lead, a refusal) means no
+/// close, as it always did; a database failure is an error.
+fn close_read(
+    db: &storage::Database,
+    lane: &LaneRecord,
+    unreadable: &mut BTreeSet<LaneAttentionSource>,
+) -> Result<Option<LaneCurrentClose>, storage::StorageError> {
+    use storage::StorageError;
+    if !lane.policy.is_managed() {
+        return Ok(None);
+    }
+    match db.current_lane_close(&lane.lane_id) {
+        Ok(close) => Ok(close.as_ref().and_then(close_mark)),
+        Err(e) if e.is_data_decode_error() => {
+            tracing::warn!(lane_id = %lane.lane_id, "lane close cannot be decoded; shown as absent");
+            unreadable.insert(LaneAttentionSource::Report);
+            Ok(None)
+        }
+        Err(
+            StorageError::Tombstoned { .. }
+            | StorageError::LaneOperation(_)
+            | StorageError::LaneNotFound { .. },
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the lead's delivery destination is stopped: `None` when its record cannot be
+/// decoded (named as `delivery`), `Some(false)` for a lane no lead manages.
+fn lead_destination_stopped(
+    db: &storage::Database,
+    lane: &LaneRecord,
+    unreadable: &mut BTreeSet<LaneAttentionSource>,
+) -> Result<Option<bool>, storage::StorageError> {
+    let Some(lead) = &lane.lead_thread_id else {
+        return Ok(Some(false));
+    };
+    match db.lane_delivery_destination(lead) {
+        Ok(destination) => Ok(Some(destination.is_some_and(|d| d.stopped))),
+        Err(e) if e.is_data_decode_error() => {
+            tracing::warn!(lane_id = %lane.lane_id, "lead delivery destination cannot be decoded");
+            unreadable.insert(LaneAttentionSource::Delivery);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+type DetailRead = (
+    LaneRecord,
+    Option<event_bus::lane::LaneReport>,
+    bool,
+    Option<StoredGroup<LaneAttentionItem>>,
+    Option<LaneCurrentClose>,
+    Option<bool>,
+    BTreeSet<LaneAttentionSource>,
+);
 
 fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, WorkbenchError> {
     let read = runtime
         .with_storage_reader(|db| {
-            let Some(lane) = db.lane(lane_id.as_str())? else {
-                return Ok(None);
-            };
-            let (report, unreadable) = latest_report(db, &lane)?;
-            let close = current_close(db, &lane);
-            let items = match &lane.lead_thread_id {
-                Some(lead) => {
-                    db.lane_attention(
-                        LaneAttentionFilter {
-                            lead_thread_id: lead.clone(),
-                            project_id: None,
-                        },
-                        None,
-                        usize::MAX,
-                    )?
-                    .items
-                }
-                None => Vec::new(),
-            }
-            .into_iter()
-            .filter(|item| item.lane_id == lane.lane_id)
-            .collect::<Vec<_>>();
-            let destination_stopped = match &lane.lead_thread_id {
-                Some(lead) => db
-                    .lane_delivery_destination(lead)?
-                    .is_some_and(|destination| destination.stopped),
-                None => false,
-            };
-            Ok(Some((
-                lane,
-                report,
-                unreadable,
-                close,
-                items,
-                destination_stopped,
-            )))
+            // One snapshot: the lane, its report, its attention and its close are one commit.
+            db.read_snapshot(|db| -> Result<Option<DetailRead>, storage::StorageError> {
+                let Some(lane) = db.lane(lane_id.as_str())? else {
+                    return Ok(None);
+                };
+                let (report, report_unreadable) = latest_report(db, &lane)?;
+                let group = db.lane_attention_group(lane_id.as_str(), &attention_item)?;
+                let mut unreadable = BTreeSet::new();
+                let close = close_read(db, &lane, &mut unreadable)?;
+                let lead_stopped = lead_destination_stopped(db, &lane, &mut unreadable)?;
+                Ok(Some((
+                    lane,
+                    report,
+                    report_unreadable,
+                    group,
+                    close,
+                    lead_stopped,
+                    unreadable,
+                )))
+            })
         })
         .map_err(storage_error)?
         .ok_or_else(|| error(ErrorCode::StorageUnavailable, "storage is unavailable"))?;
-    let Some((lane, report, unreadable, close, items, destination_stopped)) = read else {
+    let Some((lane, report, unreadable, group, close, lead_stopped, mut attention_unreadable)) =
+        read
+    else {
         return Err(error(ErrorCode::NotFound, "unknown lane"));
     };
     let summary = summary_of(&lane, report.as_ref(), unreadable, close)
         .ok_or_else(|| error(ErrorCode::Internal, "the lane has an invalid identity"))?;
-    let readiness_of = items.iter().find_map(|item| match &item.kind {
-        StoredKind::ReadyUnclosed {
-            readiness: state, ..
-        } => Some(readiness(*state)),
-        _ => None,
-    });
-    let held_notices = items.iter().find_map(|item| match &item.kind {
-        StoredKind::StopPending { pending_count, .. } => Some(*pending_count),
-        _ => None,
-    });
+    debug_assert!(group.as_ref().is_none_or(|group| {
+        group.management_revision == Some(lane.management_revision)
+            || group.unreadable.contains(&StoredSource::Lane)
+    }));
+    let (readiness_of, held_notices, items) = match group {
+        Some(group) => {
+            attention_unreadable.extend(group.unreadable.iter().copied().map(source_of));
+            (group.readiness, group.stop_pending, group.items)
+        }
+        None => (None, None, Vec::new()),
+    };
     let latest = report.as_ref().map(|report| LaneReportView {
         seq: Sequence(report.report_seq),
         status: report_status(report.status),
@@ -555,27 +903,29 @@ fn lane_detail(runtime: &AgentRuntime, lane_id: &LaneId) -> Result<LaneDetail, W
             report_seq: Sequence(report.report_seq),
             brief_revision: Revision(report.brief_revision),
             brief_changed_since: lane.brief_revision > report.brief_revision,
-            readiness: readiness_of.unwrap_or(LaneReadyState::NoEvidence),
+            readiness: readiness_of
+                .map(readiness)
+                .unwrap_or(LaneReadyState::NoEvidence),
         });
     Ok(LaneDetail {
         detached_since_management_revision: lane.detached_since_management_revision.map(Revision),
         latest_report: latest,
         ready,
         delivery: LaneDeliveryView {
-            held: destination_stopped || held_notices.is_some(),
+            held: lead_stopped == Some(true) || held_notices.is_some(),
             pending_count: held_notices.map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
         },
         attention: items
             .iter()
-            .take(MAX_LANE_DETAIL_ATTENTION)
             .map(|item| LaneAttentionBrief {
-                tag: tag(&item.kind),
+                tag: brief_tag(&item.kind),
                 summary: text(&item.summary, 1024),
-                revision: Revision(item.revision),
-                since: millis(item.since_at_ns),
-                available_actions: item.available_actions.iter().copied().map(action).collect(),
+                revision: item.revision,
+                since: item.since,
+                available_actions: item.available_actions.clone(),
             })
             .collect(),
+        attention_unreadable: attention_unreadable.into_iter().collect(),
         summary,
     })
 }
@@ -829,5 +1179,102 @@ mod tests {
             &mut also_for,
         );
         assert_eq!(also_for, [thread("lead-a")]);
+    }
+
+    /// An id of `len` bytes of the characters the wire allows and a text format must escape.
+    fn awkward(len: usize, tail: &str) -> String {
+        format!("{}{tail}", "\"".repeat(len - tail.len()))
+    }
+
+    /// The lane id of group `index`: 122 quotes, then six characters that spell `index` in
+    /// binary (`"` is 0, `\` is 1), so that byte order is the order of `index`.
+    fn lane_id(index: usize) -> String {
+        let bits: String = (0..6)
+            .rev()
+            .map(|bit| if (index >> bit) & 1 == 1 { '\\' } else { '"' })
+            .collect();
+        format!("{}{bits}", "\"".repeat(122))
+    }
+
+    fn restore_failed(lane: &str, failure_ref: &str) -> StoredItem {
+        let control = "\u{1}".repeat(300);
+        StoredItem {
+            id: "f".repeat(64),
+            lane_id: lane.to_owned(),
+            lead_thread_id: awkward(128, "\\\\"),
+            management_revision: u64::MAX,
+            revision: u64::MAX,
+            kind: StoredKind::RestoreFailed {
+                destination_thread_id: awkward(128, "\\"),
+                failure_ref: failure_ref.to_owned(),
+                attempts: u32::MAX,
+                suppressed: true,
+            },
+            since_at_ns: i64::MAX,
+            summary: control.clone(),
+            evidence_refs: vec![control; 8],
+            available_actions: vec![StoredAction::Inspect, StoredAction::Resume],
+        }
+    }
+
+    fn stored_group(index: usize, items: usize, more: bool) -> StoredGroup<LaneAttentionItem> {
+        let lane = lane_id(index);
+        StoredGroup {
+            lane_id: lane.clone(),
+            management_revision: Some(u64::MAX),
+            items: (0..items)
+                .map(|_| {
+                    attention_item(&restore_failed(&lane, &awkward(512, "ab"))).expect("converts")
+                })
+                .collect(),
+            more,
+            unreadable: BTreeSet::new(),
+            readiness: None,
+            stop_pending: None,
+        }
+    }
+
+    // Given: the largest page the producer can build: 64 lanes with 128-byte ids of quotes and
+    //   backslashes, 31 items in all, every item a RestoreFailed whose destination, lead, summary
+    //   and references are the longest and costliest to escape, and a failure reference of
+    //   exactly 512 bytes of which 510 are quotes
+    // When: it is converted by the host and validated
+    // Then: it validates within the wire bound and every failure reference is kept whole
+    #[test]
+    fn the_producer_worst_lead_attention_page_fits_the_wire_bound() {
+        let mut stored = vec![stored_group(0, 15, false)];
+        stored.extend((1..63).map(|index| stored_group(index, 0, false)));
+        stored.push(stored_group(63, MAX_LANE_ATTENTION_GROUP_ITEMS, true));
+        let groups: Vec<_> = stored
+            .into_iter()
+            .map(|group| wire_group(group).unwrap())
+            .collect();
+        let page = LeadAttentionPage {
+            groups,
+            unlisted: 0,
+            next_after: None,
+        };
+        assert_eq!(page.groups.len(), MAX_LEAD_ATTENTION_LANES);
+        page.validate().unwrap();
+        let bytes = serde_json::to_vec(&page).unwrap().len();
+        eprintln!("producer-worst lead attention page: {bytes} bytes");
+        assert!(bytes <= workbench_protocol::lane_attention::LEAD_ATTENTION_PAGE_WIRE_MAX_BYTES);
+        for item in page.groups.iter().flat_map(|group| &group.items) {
+            let LaneAttentionKind::RestoreFailed { failure_ref, .. } = &item.kind else {
+                panic!("RestoreFailed expected");
+            };
+            assert_eq!(failure_ref, &awkward(512, "ab"));
+            assert_eq!(serde_json::to_string(failure_ref).unwrap().len(), 1024);
+        }
+    }
+
+    // Given: a failure reference of 512 quotes, which the wire would have to cut
+    // When: the item is converted
+    // Then: the item is refused instead of carrying a different reference
+    #[test]
+    fn a_failure_reference_that_would_be_cut_makes_the_item_unconvertible() {
+        let lane = lane_id(0);
+        assert!(attention_item(&restore_failed(&lane, &awkward(512, "ab"))).is_some());
+        assert!(attention_item(&restore_failed(&lane, &"\"".repeat(512))).is_none());
     }
 }

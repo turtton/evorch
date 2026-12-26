@@ -1,4 +1,4 @@
-//! A core that starts over a database from before agent input rows (migration v122): the chat
+//! A core that starts over a database from before agent input rows (migration v123): the chat
 //! root, a waiting child and a lane take their next turn, the lane still reports to its lead,
 //! and the rebuilt index reads what the transcript showed while it was being rebuilt.
 use super::*;
@@ -165,9 +165,9 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     // build; only its schema and index have to be put back.
     {
         let db = sql(&config_dir);
-        db.execute_batch(include_str!("../../../storage/undo/undo_v122.sql"))
+        db.execute_batch(include_str!("../../../storage/undo/undo_v123.sql"))
             .unwrap();
-        db.execute_batch("PRAGMA user_version=121").unwrap();
+        db.execute_batch("PRAGMA user_version=122").unwrap();
         assert_eq!(
             number(&db, "SELECT reducer_version FROM history_control"),
             8
@@ -202,7 +202,7 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     let mut core = Core::boot_in(dir, 0, None).await;
     {
         let db = sql(&core.config_dir);
-        assert_eq!(number(&db, "PRAGMA user_version"), 122);
+        assert_eq!(number(&db, "PRAGMA user_version"), 123);
         assert_eq!(
             number(&db, "SELECT reducer_version FROM history_control"),
             9

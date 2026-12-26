@@ -131,14 +131,33 @@ pub(super) fn requester_question_count(
     conn: &Connection,
     run_id: &str,
 ) -> Result<u64, StorageError> {
-    Ok(conn.query_row(
-        &format!("SELECT count(*) FROM user_questions q WHERE q.answered=0 AND q.cancelled=0 \
+    Ok(conn.query_row(&requester_question_count_sql(), [run_id], |row| row.get(0))?)
+}
+
+/// The statement of [`requester_question_count`]. The candidates are the run's own and linked
+/// questions, found by point searches; `+q.answered` keeps the planner from walking every
+/// unanswered question instead.
+pub(crate) fn requester_question_count_sql() -> String {
+    format!(
+        "SELECT count(*) FROM user_questions q \
+         WHERE q.id IN (SELECT id FROM user_questions WHERE run_id=?1 \
+                        UNION SELECT question_id FROM user_question_links WHERE run_id=?1) \
+         AND +q.answered=0 AND q.cancelled=0 AND {NEW_FORMAT_Q} \
+         AND ((q.run_id NOT IN (SELECT run_id FROM run_tombstones) AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)) \
+              OR EXISTS (SELECT 1 FROM user_question_links l2 WHERE l2.question_id=q.id AND l2.run_id != q.run_id AND l2.run_id NOT IN (SELECT run_id FROM run_tombstones)))"
+    )
+}
+
+/// The statement as it was before the index-only rewrite, kept to prove both count alike.
+#[cfg(test)]
+pub(crate) fn requester_question_count_sql_v121() -> String {
+    format!(
+        "SELECT count(*) FROM user_questions q WHERE q.answered=0 AND q.cancelled=0 \
          AND {NEW_FORMAT_Q} \
          AND (q.run_id=?1 OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=q.id AND l.run_id=?1)) \
          AND ((q.run_id NOT IN (SELECT run_id FROM run_tombstones) AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)) \
-              OR EXISTS (SELECT 1 FROM user_question_links l2 WHERE l2.question_id=q.id AND l2.run_id != q.run_id AND l2.run_id NOT IN (SELECT run_id FROM run_tombstones)))"),
-        [run_id], |row| row.get(0),
-    )?)
+              OR EXISTS (SELECT 1 FROM user_question_links l2 WHERE l2.question_id=q.id AND l2.run_id != q.run_id AND l2.run_id NOT IN (SELECT run_id FROM run_tombstones)))"
+    )
 }
 
 /// A stored question written with groups. A record from before them has no group ID

@@ -1,6 +1,8 @@
 //! Phase 2 storage contracts: deterministic integer clocks, explicit writer
 //! completion and barriers. The shared fixture exercises the production writer.
 use super::*;
+#[path = "attention_groups.rs"]
+mod attention_groups;
 #[path = "close.rs"]
 mod close;
 #[path = "closed_lane_grace.rs"]

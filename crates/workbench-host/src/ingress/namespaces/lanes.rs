@@ -53,6 +53,7 @@ impl CommandHost {
                 LanesReply::LaneManagement(self.thread_lane_management_state(thread_id.as_str())?),
             )),
             LanesQuery::ListLanes(_)
+            | LanesQuery::ListLeadAttention(_)
             | LanesQuery::GetLane { .. }
             | LanesQuery::GetLaneClosePreview { .. } => self
                 .areas
