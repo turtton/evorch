@@ -373,7 +373,16 @@ impl AgentRuntime {
         if let Ok(execution) = self.execution_snapshot(run) {
             self.execution_hook(HookPoint::HeldMessageTaken, &execution);
         }
-        if let Err(error) = self.restore_queued_and_deliver(parent, run, first.clone()) {
+        self.deliver_to_subagent(parent, run, first);
+        #[cfg(feature = "recovery-test-support")]
+        self.shared
+            .subagent_wakes
+            .send_modify(|wakes| *wakes.entry(run).or_default() += 1);
+    }
+
+    fn deliver_to_subagent(&self, parent: RunId, run: RunId, first: crate::mailbox::QueuedMessage) {
+        // No execution of the parent sends this, so it never continues a finished SDK child.
+        if let Err(error) = self.restore_queued_and_deliver(parent, run, first.clone(), None) {
             tracing::info!(%run, %error, "held messages wait for the subagent to be resumed");
             let _runs = lock_runs(&self.shared.runs);
             if first.observed() {
@@ -387,6 +396,17 @@ impl AgentRuntime {
                 .or_default()
                 .insert(0, first);
         }
+    }
+
+    /// Waits until `attempts` wakes of the finished subagent `run` for a held message have
+    /// completed, whether they delivered or not. Tests only.
+    #[cfg(feature = "recovery-test-support")]
+    pub async fn subagent_wake_attempts_reach(&self, run: RunId, attempts: usize) {
+        let mut wakes = self.shared.subagent_wakes.subscribe();
+        wakes
+            .wait_for(|wakes| wakes.get(&run).is_some_and(|count| *count >= attempts))
+            .await
+            .expect("the runtime holds the sender");
     }
 }
 
