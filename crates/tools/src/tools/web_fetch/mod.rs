@@ -56,10 +56,19 @@ impl WebFetch {
         args: serde_json::Value,
         checks: DestinationChecks,
     ) -> Result<ToolResult, ToolError> {
-        let args: WebFetchArgs =
-            serde_json::from_value(args).map_err(|error| ToolError::InvalidArgs {
+        #[cfg_attr(
+            dylint_lib = "evorch_lints",
+            allow(
+                evorch_error_cause_stringified,
+                reason = "ToolError exposes argument errors as final detail text"
+            )
+        )]
+        let args: WebFetchArgs = serde_json::from_value(args).map_err(|error| {
+            // error-boundary: presentation — ToolError detail is the final argument error text
+            ToolError::InvalidArgs {
                 detail: format!("web_fetch の引数を解析できませんでした: {error}"),
-            })?;
+            }
+        })?;
         if let Some(selector) = args.selector.as_deref()
             && let Err(error) = Selector::parse(selector)
         {

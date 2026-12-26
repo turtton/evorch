@@ -4,8 +4,7 @@ use super::NetworkGuardError;
 
 /// Parses an `http` or `https` URL and refuses every other scheme.
 pub(super) fn parse_http(url: &str) -> Result<Url, NetworkGuardError> {
-    let parsed =
-        Url::parse(url).map_err(|error| NetworkGuardError::InvalidUrl(error.to_string()))?;
+    let parsed = Url::parse(url).map_err(NetworkGuardError::InvalidUrl)?;
     match parsed.scheme() {
         "https" | "http" => Ok(parsed),
         scheme => Err(NetworkGuardError::NotHttpScheme {
