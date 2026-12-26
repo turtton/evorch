@@ -1,6 +1,7 @@
 //! The worker sandbox hides everything but its own files (ADR 0039; on macOS
 //! ADR 0052 step 10). Needs bubblewrap with user namespaces, or Seatbelt on
 //! macOS: `cargo test -p sandbox --test minimal_sandbox -- --ignored`.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 

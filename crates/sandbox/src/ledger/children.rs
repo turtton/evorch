@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{Inner, SpawnLedger, UnknownChild, locked};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use crate::process::ProcessGroup;
 
 /// What a registered child is for.
@@ -93,27 +93,48 @@ pub struct ChildActivity {
     pub epoch: u64,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(super) enum ChildGroup {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     Raw(ProcessGroup),
     #[cfg(target_os = "linux")]
     Owned(crate::owned::OwnedGroup),
 }
+
+/// No child is ever started here, so no group exists.
+#[cfg(not(unix))]
+#[derive(Debug, Clone)]
+pub(super) enum ChildGroup {}
+#[cfg(not(unix))]
 impl ChildGroup {
-    fn leader(&self) -> Option<rustix::process::Pid> {
+    fn leader(&self) -> Option<i32> {
+        match *self {}
+    }
+    fn kill(&self) {
+        match *self {}
+    }
+    fn terminate(&self) {
+        match *self {}
+    }
+}
+
+#[cfg(unix)]
+impl ChildGroup {
+    fn leader(&self) -> Option<i32> {
         match self {
-            #[cfg(not(target_os = "linux"))]
-            Self::Raw(group) => group.leader(),
+            #[cfg(all(unix, not(target_os = "linux")))]
+            Self::Raw(group) => group.leader().map(|pid| pid.as_raw_nonzero().get()),
             #[cfg(target_os = "linux")]
             Self::Owned(group) => group
                 .id()
-                .and_then(|pid| rustix::process::Pid::from_raw(pid as i32)),
+                .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
+                .map(|pid| pid.as_raw_nonzero().get()),
         }
     }
     fn kill(&self) {
         match self {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(all(unix, not(target_os = "linux")))]
             Self::Raw(group) => group.kill(),
             #[cfg(target_os = "linux")]
             Self::Owned(group) => {
@@ -123,7 +144,7 @@ impl ChildGroup {
     }
     fn terminate(&self) {
         match self {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(all(unix, not(target_os = "linux")))]
             Self::Raw(group) => group.terminate(),
             #[cfg(target_os = "linux")]
             Self::Owned(group) => {
@@ -142,6 +163,7 @@ pub(super) struct Record {
 
 #[derive(Debug, Default)]
 pub(super) struct Table {
+    #[cfg(unix)]
     next: u64,
     live: BTreeMap<ChildId, Record>,
     /// Children that left without a confirmed reap. Sticky: nothing here can
@@ -160,6 +182,7 @@ impl Table {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn register(
     inner: &Arc<Inner>,
     kind: ChildKind,
@@ -249,7 +272,7 @@ impl ChildEntry {
     /// observed) the entry is dropped, which the ledger reports as unconfirmed.
     /// On macOS the exited leader's group is also confirmed empty before the reap
     /// (ADR 0054 D2), through `wait`; a group not confirmed leaves as unconfirmed.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub(crate) fn reap_in_background(
         self,
         mut child: tokio::process::Child,
@@ -297,7 +320,7 @@ impl SpawnLedger {
                 id: *id,
                 kind: record.kind,
                 label: record.label.clone(),
-                leader: record.group.leader().map(|pid| pid.as_raw_nonzero().get()),
+                leader: record.group.leader(),
                 stop_requested: record.stop_requested,
             })
             .collect()

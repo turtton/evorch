@@ -2,6 +2,7 @@
 //! Linux and Seatbelt on macOS, each built through the platform harness.
 //! Expectations that differ on purpose come from the harness's contract table;
 //! deliberately Linux-only assertions stay apart behind `cfg`.
+#![cfg(unix)]
 
 #[path = "../shared-test-support/platform.rs"]
 mod platform;

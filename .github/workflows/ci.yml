@@ -1975,7 +1975,8 @@ jobs:
         run: >-
           cargo clippy --locked --keep-going --all-targets
           -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+          -p workbench-authority -p workbench-client -p workbench-protocol
+          -p sandbox -- -D warnings
       # Own target dir: the lint config must not mix with the cached results above.
       - name: No process start in the Windows product targets (D-NOPROC)
         if: ${{ !cancelled() }}
@@ -1985,7 +1986,8 @@ jobs:
         run: >-
           cargo clippy --locked --keep-going --lib
           -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+          -p workbench-authority -p workbench-client -p workbench-protocol
+          -p sandbox -- -D warnings
       - name: Both cross-process launch cases are present
         if: ${{ !cancelled() }}
         run: |
@@ -1999,6 +2001,7 @@ jobs:
           cargo nextest run --locked --no-tests fail
           -p windows-security -p core-instance -p core-launcher
           -p workbench-authority -p workbench-client -p workbench-protocol
+          -p sandbox --features sandbox/keychain
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`
