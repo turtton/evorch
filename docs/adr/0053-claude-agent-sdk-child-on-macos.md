@@ -512,6 +512,17 @@ not relied on.
   so it adds no wall time as long as it finishes before the longest Linux job, which is the
   critical path of a CI run. Condition: **the macOS job, including Nix, the bridge build and the
   SDK tests, stays at or under the current Linux critical path.**
+- **Amended by the owner (2026-12-27, B2): the macOS jobs start after the cheap Linux gates.** The
+  macOS concurrency limit, not the wall time, became the bottleneck, and 8% of the macOS runner
+  time of 2026-12-24 to 12-26 went to runs whose lint, quick-checks, scope-gate,
+  docs-schema or dylint failed (the first three end early enough for the macOS jobs to wait for
+  them; docs-schema and dylint do not). Every macOS job (this one and the two of ADR 0054) now needs
+  `lint`, `quick-checks` and `scope-gate`; on a pull request it runs only when all three succeeded,
+  and a `main` push runs it whatever they report (a job's needs cannot differ by event, so the push
+  waits for them too). The macOS work of a run therefore starts when those gates end, about 7 to
+  12 minutes into an uncontended run, instead of at its start. The owner accepted that delay: the
+  condition above is now counted from the end of those gates, so a run that does not wait for a
+  macOS slot may finish that much later than its Linux critical path.
 - **Measured** (`gh`, the seven most recent successful `ci.yml` push runs on `main`,
   2026-12-21 15:02Z to 2026-12-22 09:18Z):
 
@@ -601,7 +612,8 @@ Decided by the owner on 2026-12-22, from the recommendations in this ADR:
    much compared with the current Linux CI. The macOS job, including the bridge build and the SDK
    tests, stays at or under the current Linux critical path; the measured numbers, the budget and
    the steps taken if it would exceed it are in D5. Under that condition the macOS job is a
-   required check for the SDK paths.
+   required check for the SDK paths. Amended on 2026-12-27: the macOS jobs start after the cheap
+   Linux gates, and the condition is counted from the end of those gates (D5).
 
 ## Open question for the owner
 
