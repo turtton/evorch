@@ -430,6 +430,147 @@ fn a_stop_names_one_thread_and_never_reaches_a_run_of_another() {
     ));
 }
 
+fn stop_run(
+    f: &mut Fixture,
+    thread: &str,
+    run: RunId,
+) -> Result<workbench_protocol::commands::CommandReply, workbench_protocol::errors::WorkbenchError>
+{
+    f.host.handle_command(
+        Command::Execution(ExecutionCommand::StopRun(StopRun {
+            thread: ThreadId::new(thread).unwrap(),
+            run: run_ref(&run),
+        })),
+        common::web(),
+    )
+}
+
+fn is_live(f: &Fixture, run: RunId) -> bool {
+    matches!(
+        f.runtime.inspect_agent(run).unwrap().phase,
+        event_bus::AgentRunPhase::Pending
+            | event_bus::AgentRunPhase::Running
+            | event_bus::AgentRunPhase::Waiting
+    )
+}
+
+/// A worker under `root`, held in its model call.
+async fn lane_worker(f: &Fixture, root: RunId) -> RunId {
+    let worker = f
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "lane worker",
+            RunConfig {
+                project_root: Some(f.dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.model.reached.notified().await;
+    worker
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stop_reaches_a_live_run_under_an_unbound_lane_root_and_nothing_outside_it() {
+    let mut f = Fixture::new(2).await;
+    let (thread0, root0) = (f.lanes[0].thread_id.clone(), f.lanes[0].root_run_id);
+    let (thread1, root1) = (f.lanes[1].thread_id.clone(), f.lanes[1].root_run_id);
+    let worker0 = lane_worker(&f, root0).await;
+    let worker1 = lane_worker(&f, root1).await;
+
+    // A conversation of another project.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = f
+        .runtime
+        .delegate_chat(
+            "elsewhere",
+            Role::Orchestrator,
+            "another project".into(),
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                project_root: Some(other_dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.model.reached.notified().await;
+    f.storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "elsewhere".to_owned(),
+            project_id: Some("project-2".into()),
+            project_root: Some(other_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    f.host
+        .service_mut()
+        .bind_goal_context("elsewhere", "project-2", &other.to_string());
+
+    assert_eq!(
+        f.runtime.lane_continuation_root(&thread0).unwrap(),
+        Some(root0)
+    );
+    for thread in [&thread0, &thread1] {
+        assert!(f.host.service().bindings.root_of(thread).is_none());
+    }
+
+    let lead = f.lead;
+    for (thread, run) in [
+        (thread1.as_str(), worker0),
+        ("lead", worker0),
+        ("elsewhere", worker0),
+        (thread0.as_str(), other),
+        (thread0.as_str(), lead),
+        // The root itself is not below itself; StopChat is what stops it.
+        (thread0.as_str(), root0),
+    ] {
+        let refused = stop_run(&mut f, thread, run).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict, "{thread} {run}");
+    }
+    for run in [worker0, worker1, other, lead, root0, root1] {
+        assert!(is_live(&f, run), "{run}");
+    }
+
+    // A binding to another root is not bypassed by the lane ledger.
+    f.host
+        .service_mut()
+        .bind_goal_context(&thread1, "project-1", &lead.to_string());
+    let refused = stop_run(&mut f, &thread1, worker1).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(is_live(&f, worker1));
+
+    // A stopped lane root still owns its live descendants.
+    f.runtime.stop(root0, runtime::StopScope::SelfOnly).unwrap();
+    assert_eq!(
+        f.runtime.wait(root0).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    assert!(is_live(&f, worker0));
+    assert_eq!(
+        f.runtime.lane_continuation_root(&thread0).unwrap(),
+        Some(root0)
+    );
+
+    stop_run(&mut f, &thread0, worker0).unwrap();
+    assert_eq!(
+        f.runtime.wait(worker0).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    for run in [worker1, other, lead, root1] {
+        assert!(is_live(&f, run), "{run}");
+    }
+    assert!(f.host.service().bindings.root_of(&thread0).is_none());
+
+    for run in [worker1, other, root1, lead] {
+        let _ = f.runtime.cancel(run);
+    }
+}
+
 #[tokio::test]
 async fn the_lane_listing_pages_without_repeats_and_follows_the_ledger() {
     let mut f = Fixture::new(3).await;
@@ -1286,6 +1427,30 @@ mod unreadable_rows {
             .iter()
             .flat_map(|warning| warning.lane_ids.iter().map(|id| id.as_str().to_owned()))
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_stop_is_refused_and_reaches_nothing_when_the_lane_ledger_cannot_be_read() {
+        let mut f = Fixture::new(1).await;
+        let (thread, root) = (f.lanes[0].thread_id.clone(), f.lanes[0].root_run_id);
+        let worker = lane_worker(&f, root).await;
+        assert!(f.host.service().bindings.root_of(&thread).is_none());
+        assert!(is_live(&f, worker));
+        f.break_brief(&f.lanes[0].lane_id, "not json");
+        assert!(matches!(
+            f.runtime.lane_continuation_root(&thread),
+            Err(error) if error.code != "lane_starting"
+        ));
+
+        let refused = stop_run(&mut f, &thread, worker).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::Internal, "{refused:?}");
+        assert!(is_live(&f, worker));
+        assert!(!f.runtime.graceful_stop_requested(worker));
+        // Not `Fixture::stop`: the broken ledger is not what that teardown is about.
+        for run in [worker, root, f.lead] {
+            let _ = f.runtime.cancel(run);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
