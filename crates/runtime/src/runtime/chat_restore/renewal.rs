@@ -36,6 +36,20 @@ impl AgentRuntime {
         Self::stopped_sdk_boundary_refusal(record, &record.run_id, true)
     }
 
+    /// [`crate::compaction::sdk_stopped::never_redone`] as the saved record says it.
+    pub(in crate::runtime) fn never_redone_sdk_continuation(
+        record: &storage::RunContextRecord,
+        held: &crate::compaction::sdk_stopped::Record,
+    ) -> Option<&'static str> {
+        let compacted =
+            serde_json::from_str::<Vec<crate::CompactionCheckpoint>>(&record.checkpoints_json)
+                .is_ok_and(|checkpoints| !checkpoints.is_empty());
+        crate::compaction::sdk_stopped::never_redone(&record.run_id, held, compacted, || {
+            serde_json::from_str::<Vec<providers::Message>>(&record.messages_json)
+                .is_ok_and(|messages| crate::restore::holds_no_answer(&messages))
+        })
+    }
+
     fn stopped_sdk_boundary_refusal(
         record: &storage::RunContextRecord,
         name: &str,
@@ -52,15 +66,21 @@ impl AgentRuntime {
                 }
             })?;
         let held = stopped::record(&record.run_id);
-        let reason = match stopped::classify(&record.run_id, &held, |id| {
+        let classify = || match stopped::classify(&record.run_id, &held, |id| {
             checkpoints.iter().any(|checkpoint| checkpoint.id == id)
         }) {
-            Class::Clear => return Ok(()),
+            Class::Clear => None,
             Class::Recover(held) if new_input => {
-                stopped::input_refused_message(&record.run_id, &held)
+                Some(stopped::input_refused_message(&record.run_id, &held))
             }
-            Class::Recover(held) => stopped::held_message(&record.run_id, &held),
-            Class::Stop(reason) => reason,
+            Class::Recover(held) => Some(stopped::held_message(&record.run_id, &held)),
+            Class::Stop(reason) => Some(reason),
+        };
+        let Some(reason) = Self::never_redone_sdk_continuation(record, &held)
+            .map(str::to_owned)
+            .or_else(classify)
+        else {
+            return Ok(());
         };
         Err(RuntimeError::RunRestoreFailed {
             run_id: name.to_owned(),

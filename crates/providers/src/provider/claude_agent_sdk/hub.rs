@@ -486,6 +486,31 @@ pub(super) const fn retire_source_override(
     None
 }
 
+#[cfg(feature = "live-test-endpoints")]
+static STAGE_SOURCE: Mutex<RetireOverride> = Mutex::new(None);
+
+/// Makes the summary stages of `run` judge the old session's stop through `source` (`None`
+/// restores `/proc`). Tests only.
+#[cfg(feature = "live-test-endpoints")]
+pub fn observe_stages_with_proc_source_for_tests(source: RetireOverride) {
+    *STAGE_SOURCE.lock().unwrap_or_else(PoisonError::into_inner) = source;
+}
+
+#[cfg(feature = "live-test-endpoints")]
+pub(super) fn stage_source_override(run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+    STAGE_SOURCE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(run, _)| run == run_id)
+        .map(|(_, source)| source.clone())
+}
+
+#[cfg(not(feature = "live-test-endpoints"))]
+pub(super) const fn stage_source_override(_run_id: &str) -> Option<std::sync::Arc<dyn ProcSource>> {
+    None
+}
+
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
 static ENDED: Mutex<Option<HashMap<String, End>>> = Mutex::new(None);
@@ -3661,6 +3686,14 @@ pub enum UnsentError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// The record is readable: it is the mark of a finished run's continuation, and `source`
+    /// says what can be done about it.
+    #[error("{source}")]
+    FinishedUnsettled {
+        run_id: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Whether the run's Claude Agent SDK session record could not be looked for.
@@ -3880,9 +3913,15 @@ pub fn stopped_boundary(run_id: &str) -> Result<Option<StoppedBoundary>, UnsentE
     if !run_dir.0.exists() {
         return Ok(None);
     }
-    let stopped = intent::stopped(&run_dir, run_id).map_err(|error| UnsentError::Unreadable {
-        run_id: run_id.to_owned(),
-        source: Box::new(error),
+    let stopped = intent::stopped(&run_dir, run_id).map_err(|error| match error {
+        intent::IntentRefusal::FinishedUnsettled { .. } => UnsentError::FinishedUnsettled {
+            run_id: run_id.to_owned(),
+            source: Box::new(error),
+        },
+        error => UnsentError::Unreadable {
+            run_id: run_id.to_owned(),
+            source: Box::new(error),
+        },
     })?;
     Ok(stopped.map(|stopped| StoppedBoundary {
         boundary_id: stopped.intent.boundary_id,

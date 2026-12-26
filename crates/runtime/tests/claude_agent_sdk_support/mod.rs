@@ -7,12 +7,14 @@
 #![allow(dead_code)]
 
 pub mod continuity;
+pub mod finished_continuation;
 pub mod held;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 pub mod mock;
 pub mod no_boundary;
 pub mod outside_catalog;
 pub mod proc_tree;
+pub mod tool_catalog;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/tree.rs"]
 pub mod tree;
 
