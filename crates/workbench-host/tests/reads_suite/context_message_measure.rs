@@ -8,8 +8,7 @@
 //! the first page of the run's context, and the body of a small and of the large message. A read
 //! is the whole `ask, wait for the counted task, ask again` of a client, and each is read once
 //! before it is timed.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::time::Instant;
 

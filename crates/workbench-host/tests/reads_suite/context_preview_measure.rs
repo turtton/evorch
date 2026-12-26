@@ -7,8 +7,7 @@
 //! preview, the text of its largest section (masked and cut to the reply bound) and the two
 //! previews of Compare. A read is the whole `ask, wait for the counted task, ask again` of a
 //! client, and each is read once before it is timed.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Instant;

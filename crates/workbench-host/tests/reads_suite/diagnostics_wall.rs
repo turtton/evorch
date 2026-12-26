@@ -1,7 +1,6 @@
 //! The wall time of `diagnostics` usage reads: the running intervals of the runs of a thread
 //! or of one run, read from their stored state transitions on every question.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

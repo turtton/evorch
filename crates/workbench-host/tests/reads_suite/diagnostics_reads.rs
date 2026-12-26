@@ -1,8 +1,7 @@
 //! The `diagnostics` reads (PR 13): the usage ledger reduced to totals that keep
 //! unpriced and unreported requests apart, and a run's saved context reduced to
 //! an overview and one line per message.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

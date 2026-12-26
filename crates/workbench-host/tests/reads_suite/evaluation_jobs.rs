@@ -6,10 +6,9 @@
 //! own settled event, so no test waits for time to pass. The replays themselves
 //! (a model, a workspace, a judge) are covered by `core_eval_cache`, which runs
 //! them through a real core.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::path::Path;

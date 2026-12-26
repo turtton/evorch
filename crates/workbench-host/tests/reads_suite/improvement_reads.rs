@@ -1,8 +1,7 @@
 //! The `improvement` reads (PR 13) over a real database: the candidates of a
 //! project, the settings switch, the draft shown by file name only, and that
 //! asking changes nothing.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

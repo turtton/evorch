@@ -3,8 +3,7 @@
 //! running trial is read while its database has a writer, a trial that is verifying is read
 //! although its database writer is gone and its outcome is not written yet, and the thread a
 //! group's notice names is found, not recorded, or could not be looked up.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

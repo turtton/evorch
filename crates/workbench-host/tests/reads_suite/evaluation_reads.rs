@@ -1,8 +1,7 @@
 //! The `evaluation` reads (PR 13) over evaluation files on disk: a file that is
 //! not there is told apart from one that is unusable, no host path reaches a
 //! reply, and reading never creates or changes a file.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
 use std::path::Path;
 

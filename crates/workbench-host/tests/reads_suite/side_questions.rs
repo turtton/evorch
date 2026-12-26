@@ -1,10 +1,9 @@
 //! The side question's refusals through the host's command entry. What an answered
 //! question holds, and what it sends the model, is covered through a real core and
 //! provider by `core-client-e2e`'s `default_gui_cache`.
-#[path = "memory_reads/support.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use support::{operation, world};
 use workbench_host::areas::Areas;
