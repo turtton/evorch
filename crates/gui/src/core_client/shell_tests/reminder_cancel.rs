@@ -696,6 +696,53 @@ fn the_cancel_button_keeps_its_place_and_size_while_it_waits() {
     assert!(!disabled);
 }
 
+/// So many reminders that the popup's list is at its greatest height: a new line then leaves
+/// the list where it is, so a change of its first button's place is the button's own.
+fn full_list() -> Listing {
+    let mut items = vec![first()];
+    items.extend((2..=12).map(|n| {
+        let id = format!("other-{n}");
+        row(&id, &id, &format!("Reminder {n}"))
+    }));
+    listing(&items)
+}
+
+// Given: a popup whose list does not grow
+// When: a Cancel is refused, or its reply is lost and the list is then read again
+// Then: the line is shown, and the button is exactly where it was before the press
+#[test]
+fn a_resolved_cancel_leaves_the_button_where_it_was() {
+    let button = |screen: &Screen| {
+        let button = screen.harness.get_all_by_label("Cancel").next().unwrap();
+        (button.rect(), button.accesskit_node().is_disabled())
+    };
+
+    let mut screen = popup(full_list());
+    let (idle, _) = button(&screen);
+    let tag = cancel_first(&mut screen);
+    reply(&mut screen, tag, refused("already delivered"));
+    screen
+        .harness
+        .get_by_label("Not cancelled: “First reminder”: already delivered");
+    assert_eq!(button(&screen), (idle, false));
+
+    let mut screen = popup(full_list());
+    let (idle, _) = button(&screen);
+    let tag = cancel_first(&mut screen);
+    assert_eq!(button(&screen), (idle, true));
+    reply(&mut screen, tag, lost());
+    screen
+        .harness
+        .get_by_label("Cancel unconfirmed… Reading the latest state.");
+    assert_eq!(button(&screen), (idle, true));
+    let read = list_tag(&mut screen);
+    reply(&mut screen, read, full_list().reply());
+    screen
+        .harness
+        .get_by_label("Cancel not confirmed: “First reminder” is still scheduled");
+    assert_eq!(button(&screen), (idle, false));
+}
+
 #[test]
 fn a_refused_cancel_button_keeps_its_size() {
     let mut screen = popup(listing(&[first(), second()]));

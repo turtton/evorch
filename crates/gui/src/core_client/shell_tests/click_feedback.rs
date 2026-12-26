@@ -10,12 +10,18 @@ use super::super::connection::click_support::{Answer, deliver};
 use super::*;
 
 const REASON: &str = "the target is busy";
+/// A window so tall that all of the conversation fits, so a new line cannot scroll it.
+const TALL: f32 = 2400.0;
 
 /// The thread's run is `phase`, and the input of its approval was read, so both decisions are
 /// offered.
 fn open(phase: RunPhase) -> Screen {
+    open_sized(phase, 900.0)
+}
+
+fn open_sized(phase: RunPhase, height: f32) -> Screen {
     let mut screen = screen_from(
-        egui::vec2(1440.0, 900.0),
+        egui::vec2(1440.0, height),
         super::super::local::LocalPanes::new(
             Arc::new(crate::diff::FixtureDiffSource::empty()),
             None,
@@ -436,6 +442,80 @@ fn a_waiting_press_is_kept_across_the_selection() {
     screen.harness.get_by_label("Stopping…");
     assert_eq!(rect(&screen, "Stop"), idle);
     assert!(commands(&mut screen).is_empty());
+}
+
+/// A screen on which a new line moves nothing around the button:
+/// all of the conversation fits, and the question card has a height the person gave it, so the
+/// panel above the composer does not grow. A change of the button's place is then its own.
+fn fixed(phase: RunPhase) -> Screen {
+    let mut screen = open_sized(phase, TALL);
+    if phase == RunPhase::WaitingForUser {
+        screen.harness.get_by_label("/home").click();
+        screen.harness.run_steps(4);
+        let edge = rect(&screen, "Question card height").center();
+        let taller = edge - egui::vec2(0.0, 150.0);
+        screen.harness.hover_at(edge);
+        screen.harness.run_steps(2);
+        screen.harness.drag_at(edge);
+        screen.harness.run_steps(2);
+        screen.harness.hover_at(taller);
+        screen.harness.run_steps(2);
+        screen.harness.drop_at(taller);
+        screen.harness.run_steps(8);
+    }
+    screen
+}
+
+// Given: a layout in which the parent of the button stays where it is when a line appears
+// When: a press is refused, or its reply is lost and the state is then read again
+// Then: the line is shown, and the button is exactly where it was before the press
+#[test]
+fn a_resolved_press_leaves_the_button_where_it_was() {
+    use RunPhase::{Cancelled, Running, WaitingForApproval, WaitingForUser};
+    for (phase, label, progress, not_confirmed) in [
+        (Running, "Stop", "Stopping…", "Stop not confirmed"),
+        (
+            Cancelled,
+            "Continue",
+            "Continuing…",
+            "Continue not confirmed",
+        ),
+        (
+            WaitingForUser,
+            "Send answer",
+            "Sending answer…",
+            "Answer not confirmed",
+        ),
+        (
+            WaitingForApproval,
+            "Approve",
+            "Approving…",
+            "Approval not confirmed",
+        ),
+        (
+            WaitingForApproval,
+            "Reject",
+            "Rejecting…",
+            "Rejection not confirmed",
+        ),
+    ] {
+        let mut screen = fixed(phase);
+        let (command, idle) = press(&mut screen, label, progress);
+        answer(&mut screen, command, Answer::Refuse(REASON));
+        assert!(shows(&screen, REASON), "{label}");
+        assert!(enabled(&screen, label), "{label}");
+        assert_eq!(rect(&screen, label), idle, "{label} refused");
+
+        let mut screen = fixed(phase);
+        let (command, idle) = press(&mut screen, label, progress);
+        answer(&mut screen, command, Answer::Lose);
+        assert!(shows(&screen, "unconfirmed"), "{label}");
+        assert_eq!(rect(&screen, label), idle, "{label} unconfirmed");
+        read_again(&mut screen);
+        assert!(shows(&screen, not_confirmed), "{label}");
+        assert!(enabled(&screen, label), "{label}");
+        assert_eq!(rect(&screen, label), idle, "{label} read again");
+    }
 }
 
 /// Takes the pointer off the button, so that a capture shows what is inside it.
