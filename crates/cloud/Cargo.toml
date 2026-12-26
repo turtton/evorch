@@ -17,16 +17,23 @@ test-support = []
 [dependencies]
 async-trait = { workspace = true }
 config = { path = "../config" }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
 sandbox = { path = "../sandbox" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 cloud = { path = ".", features = ["test-support"] }
 libc = "0.2"
+log = "0.4"
 secret-guard = { path = "../secret-guard" }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true }
+wiremock = { workspace = true }
