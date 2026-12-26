@@ -185,6 +185,67 @@ async fn cancelling_a_candidate_that_never_answers_kills_its_group() {
     }
 }
 
+/// The pids of `pgid`'s members that still run.
+fn running_members(pgid: i32) -> Vec<i32> {
+    let mut members = [0 as libc::pid_t; 4096];
+    // `PROC_PGRP_ONLY` of `<libproc.h>`.
+    let got = unsafe {
+        libc::proc_listpids(
+            2,
+            pgid as u32,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as libc::c_int,
+        )
+    };
+    assert!(got >= 0, "{}", io::Error::last_os_error());
+    members[..got as usize / std::mem::size_of::<libc::pid_t>()]
+        .iter()
+        .copied()
+        .filter(|&pid| pid != 0 && running(pid))
+        .collect()
+}
+
+#[tokio::test]
+async fn cancelling_while_the_leader_forks_leaves_no_member_in_its_group() {
+    // A cancellation overlaps a fork only by chance, so the case runs several times.
+    for _ in 0..10 {
+        cancel_while_forking().await;
+    }
+}
+
+async fn cancel_while_forking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = fifo(dir.path());
+    // The candidate reports itself and then forks without pause, so the cancellation below
+    // overlaps a fork of the leader.
+    let candidate = script(
+        dir.path(),
+        "candidate",
+        &format!(
+            "printf '%s\\n' \"$$\" > {}\nwhile :; do sleep 86400 & done",
+            quote(&fifo)
+        ),
+    );
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let probe = tokio::spawn(async move {
+        HandoffTarget::probe_cancellable(&candidate, limits(), async {
+            let _ = cancelled.await;
+        })
+        .await
+    });
+    let leader = reported(fifo).await[0];
+    cancel.send(()).unwrap();
+    let error = probe.await.unwrap().err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    let survivors = running_members(leader);
+    // A failed run must not leave its survivors behind.
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    assert!(
+        survivors.is_empty(),
+        "group {leader} still runs {survivors:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_candidate_that_exits_leaves_no_grandchild_in_its_group() {
     let dir = tempfile::tempdir().unwrap();

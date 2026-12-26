@@ -309,12 +309,31 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
     libc::_exit(exit_status);
 }
 
-/// Kills the group led by the unreaped `leader` until no other member runs. A listing confirms
-/// that only when every member it names, the leader aside, was already a zombie at the previous
-/// listing (a zombie starts nothing); any other member is waited for on the queue and the group
-/// is killed and listed again.
+/// Kills the group led by the unreaped `leader` until no other member runs. The leader is first
+/// waited for until it has exited (still unreaped, so it keeps pinning the group id): a leader
+/// that was forking when the group was killed may add a member that the kill did not reach, and
+/// only a leader that exited can add none. After that, a listing confirms the group empty only
+/// when every member it names, the leader aside, was already a zombie at the previous listing (a
+/// zombie starts nothing); any other member is waited for on the queue and the group is killed
+/// and listed again.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn empty_group(queue: i32, leader: i32) -> bool {
+    libc::kill(-leader, libc::SIGKILL);
+    loop {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            leader as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        ) == 0
+        {
+            break;
+        }
+        if *libc::__error() != libc::EINTR {
+            return false;
+        }
+    }
     let mut previous = [0 as libc::pid_t; MEMBERS];
     let mut previous_count = 0;
     loop {

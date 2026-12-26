@@ -39,6 +39,7 @@ async fn this_build_is_refused_as_a_planned_restart_target_before_capture() {
     .await
     .err()
     .expect("a build of this step was accepted as a restart target");
-    // The product refuses the flag itself and exits 1 without a description.
-    assert!(error.to_string().contains("supervisor status 1"), "{error}");
+    // The product refuses the flag itself and exits 1 without a description; a launch failure
+    // of the supervisor (125 to 128) is another status.
+    assert_eq!(error.to_string(), "self-description supervisor status 1");
 }
