@@ -98,7 +98,8 @@ notify_level() { # <state dir> <key> <level> <body>
     ((due)) || return 0
     [[ $level != critical ]] || urgency=critical
     if send_notification "$urgency" "$4"; then
-        printf '%s\n' "$level" >"$file"
+        printf '%s\n' "$level" 2>/dev/null >"$file" ||
+            say 4 "notification state not saved: $file"
     fi
 }
 
@@ -109,7 +110,7 @@ notify_pool() { # <state dir> <path> <bytes>
     key=$1/pool-${key%% *}
     [[ ! -e $key ]] || return 0
     if send_notification normal "private cargo pool: $2 ($(($3 / 1024 / 1024)) MiB)"; then
-        : >"$key"
+        printf '' 2>/dev/null >"$key" || say 4 "notification state not saved: $key"
     fi
 }
 
@@ -178,7 +179,7 @@ is_pool() {
     ! has_entries "$1/shared-deps" || return 0
     for project in "$1"/*/; do
         project=${project%/}
-        [[ ! -L $project && -f $project/CACHEDIR.TAG ]] || continue
+        [[ ! -L $project && ! -L $project/CACHEDIR.TAG && -f $project/CACHEDIR.TAG ]] || continue
         for build in "$project"/*/build; do
             if [[ ! -L ${build%/build} ]] && has_entries "$build"; then
                 return 0
@@ -252,21 +253,21 @@ file_hash() {
     printf '%s' "${hash%% *}"
 }
 
-# A regular file (not a link) whose first line is <line>.
+# A regular file (not a link) whose first line is exactly <line>. Compared by
+# digest: putting the line itself into a variable would drop its NUL bytes.
 starts_with() { # <file> <line>
-    [[ -f $1 && ! -L $1 && $(head -n 1 -- "$1" | tr -d '\0') == "$2" ]]
+    [[ -f $1 && ! -L $1 ]] &&
+        [[ $(head -n 1 -- "$1" | sha256sum) == "$(printf '%s\n' "$2" | sha256sum)" ]]
 }
 
 # The copy carries no marker (it is byte-identical to the reviewed script): it is
 # ours only if our record lists it with its current SHA-256.
 copy_is_ours() {
-    local kind hash path current
+    local current
     [[ -f $copy && ! -L $copy ]] && starts_with "$record" "$RECORD_HEADER" || return 1
     current=$(file_hash "$copy")
-    while read -r kind hash path; do
-        [[ $kind == file && $path == "$copy" && $hash == "$current" ]] && return 0
-    done <"$record"
-    return 1
+    # A whole line, NUL bytes included (`read` would drop them).
+    grep -a -qxF -- "file $current $copy" "$record"
 }
 
 unit_content() { # <unit name> <commit>

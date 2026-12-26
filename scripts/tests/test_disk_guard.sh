@@ -216,11 +216,13 @@ pass "scan: private pools in several scratch directories are reported with their
 mkdir -p "$c/home/.cargo/targets" "$c/unbuilt/targets/p/debug/build" "$c/untagged/targets/p/debug/build/x" \
     "$c/bare/targets/shared-deps"
 : >"$c/unbuilt/targets/p/CACHEDIR.TAG"
-# Symlinks: to a pool outside, and a project directory that is a link.
+# Symlinks: to a pool outside, a project directory that is a link, and a
+# CACHEDIR.TAG that is one.
 make_pool "$work/outside/targets"
-mkdir -p "$c/link" "$c/linked-project/targets"
+mkdir -p "$c/link" "$c/linked-project/targets" "$c/linked-tag/targets/p/debug/build/x"
 ln -s "$work/outside/targets" "$c/link/targets"
 ln -s "$work/outside/targets/probe-0" "$c/linked-project/targets/p"
+ln -s "$work/outside/targets/probe-0/CACHEDIR.TAG" "$c/linked-tag/targets/p/CACHEDIR.TAG"
 # Pruned directories, and one level too deep.
 make_pool "$c/target/targets"
 make_pool "$c/.git/targets"
@@ -299,6 +301,25 @@ scan XDG_RUNTIME_DIR="$runtime"
 expect_eq "$(calls "$NOTIFY_LOG")" 3 "one more pool"
 rm -r "$c/new"
 pass "scan: each newly found pool is notified once"
+
+if ((uid != 0)); then
+    : >"$NOTIFY_LOG"
+    readonly_runtime=$work/runtime-readonly
+    mkdir -p "$readonly_runtime/evorch-disk-guard"
+    chmod 500 "$readonly_runtime/evorch-disk-guard"
+    scan XDG_RUNTIME_DIR="$readonly_runtime"
+    expect_rc 0
+    expect_match "^<4>notification state not saved: $readonly_runtime/evorch-disk-guard/pool-"
+    expect_match '^<6>scan: roots=3 pools=2 '
+    expect_eq "$(calls "$NOTIFY_LOG")" 2 "both pools notified"
+    run env PATH="$fake:$PATH" FAKE_AVAIL=0 XDG_RUNTIME_DIR="$readonly_runtime" "$script" space
+    expect_rc 0
+    expect_line "<4>notification state not saved: $readonly_runtime/evorch-disk-guard/level-pool"
+    chmod 700 "$readonly_runtime/evorch-disk-guard"
+    pass "notify: a state that cannot be saved is reported and space and scan go on"
+else
+    echo "skip - unwritable notification state (running as root)"
+fi
 
 make_pool "$work/pool"
 before=$(snapshot "$parent" && snapshot "$work/pool" && snapshot "$work/outside")
@@ -468,6 +489,47 @@ for case in timer service libexec record modified-copy linked-unit; do
     expect_match '^<3>not ours: '
 done
 pass "install (c): foreign timer, service, libexec file, record, edited copy or linked unit: nothing changes"
+
+# A first line that differs from the marker or header only by a NUL byte is not
+# it: install refuses, uninstall neither disables nor removes.
+for file in "${unit_names[@]}" record; do
+    new_env
+    install_guard "$M" "$D"
+    expect_rc 0
+    if [[ $file == record ]]; then path=$record; else path=$units/$file; fi
+    first=$(head -n 1 "$path")
+    sed -i '1s/guard/\x00guard/' "$path"
+    expect_eq "$(head -n 1 "$path" | tr -d '\0')" "$first" "$file: fixture"
+    expect_eq "$(head -n 1 "$path" | wc -c)" "$((${#first} + 2))" "$file: fixture NUL"
+    hash=$(sha "$path")
+    expect_refused "$M2" "$D2" "NUL in $file"
+    expect_line "<3>not ours: $path"
+    : >"$SYSTEMCTL_LOG"
+    run "$script" uninstall
+    expect_rc 2
+    expect_line "<4>left (not ours): $path"
+    expect_eq "$(sha "$path")" "$hash" "$file: file"
+    expected=""
+    for timer in evorch-disk-guard-{space,scan}.timer; do
+        [[ $timer == "$file" ]] || expected+="--user disable --now $timer"$'\n'
+    done
+    expect_eq "$(<"$SYSTEMCTL_LOG")" "$expected--user daemon-reload" "$file: systemctl calls"
+    # Without its header the record proves nothing about the copy either.
+    [[ $file != record ]] || expect_line "<4>left (not ours): $copy"
+done
+pass "install and uninstall: a NUL in the first line of a unit or the record makes it not ours"
+
+new_env
+install_guard "$M" "$D"
+expect_rc 0
+sed -i '/^file .*\/disk-guard\.sh$/s/disk-/disk-\x00/' "$record"
+expect_refused "$M2" "$D2" "NUL in the record entry"
+expect_line "<3>not ours: $copy"
+run "$script" uninstall
+expect_rc 2
+expect_line "<4>left (not ours): $copy"
+[[ -e $copy ]] || fail "removed a copy the record does not list"
+pass "install and uninstall: a NUL in the record's copy entry leaves the copy alone"
 
 new_env
 run env -C "$repo" SYSTEMCTL_FAIL=enable "$script" install --commit "$M" --review-head "$H" --sha256 "$D"
