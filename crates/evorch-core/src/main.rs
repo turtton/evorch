@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
 
 mod args;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod planned_entry;
 fn main() -> std::process::ExitCode {
     let result = run();
@@ -45,16 +45,35 @@ fn run() -> Result<(), BootstrapError> {
     #[cfg(target_os = "linux")]
     let mask = Arc::new(core_instance::handoff::BlockedShutdownSignals::at_entry()?);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let args = args::parse(std::env::args().skip(1))?;
+    let entry = core_instance::handoff::entry::EntryOptions::parse(std::env::args_os().skip(1))?;
+    // The predecessor's exec already blocked the shutdown signals; the inherited descriptors
+    // are inspected before this process opens one of its own (the kqueues, the pinned image).
+    // Never fall back to Cold.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let inherited = match entry.mode {
+        core_instance::handoff::entry::BootMode::Cold => None,
+        core_instance::handoff::entry::BootMode::PlannedHandoff(handoff) => {
+            // SAFETY: exclusive OS FDs at single-threaded process entry.
+            Some(unsafe { handoff.inspect()? })
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let args = args::parse(
+        entry
+            .args
+            .into_iter()
+            .map(|arg| arg.into_string().map_err(|_| "invalid UTF-8 option"))
+            .collect::<Result<Vec<_>, _>>()?,
+    )?;
     // Only serving adopts the descriptor; the one-shot diagnostics ignore it.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let (args::Mode::Serve, Some(fd)) = (&args.mode, args.launch_fd) {
+    if let (None, args::Mode::Serve, Some(fd)) = (&inherited, &args.mode, args.launch_fd) {
         LaunchGuard::inherited_at_entry(fd)?;
     }
     // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded,
     // only when serving: the stdio relay and the one-shot modes keep the default termination.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let mask = masks_shutdown_signals(&args.mode)
+    let mask = (inherited.is_some() || masks_shutdown_signals(&args.mode))
         .then(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry)
         .transpose()?
         .map(Arc::new);
@@ -92,6 +111,15 @@ fn run() -> Result<(), BootstrapError> {
         evorch_core::logging::init();
         return planned_entry::run(args, mask, inherited);
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(inherited) = inherited {
+        if args.mode != args::Mode::Serve || args.launch_fd.is_some() {
+            return Err("invalid planned handoff mode".into());
+        }
+        let mask = mask.ok_or("the shutdown signals were not blocked at entry")?;
+        evorch_core::logging::init();
+        return planned_entry::run(args, mask, inherited);
+    }
     if args.mode == args::Mode::Help {
         args::write_read_only(
             &args.mode,
@@ -121,6 +149,16 @@ fn run() -> Result<(), BootstrapError> {
             &evorch_core::handoff_description::describe_with_verified_identity(format!(
                 "sha256:{sha256}"
             ))?,
+        )?;
+        println!();
+        return Ok(());
+    }
+    // The identity is the Mach-O pinned at entry; no guard hashes the image on aarch64-darwin.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if entry.describe {
+        serde_json::to_writer(
+            std::io::stdout(),
+            &evorch_core::handoff_description::describe()?,
         )?;
         println!();
         return Ok(());
@@ -303,7 +341,7 @@ async fn serve(
     }
     lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let inputs = inputs.with_stop(lifecycle.stop_handle());
@@ -365,7 +403,14 @@ mod tests {
         assert_eq!(production.matches(call).count(), 1);
         let position = |needle: &str| production.find(needle).unwrap();
         assert!(position("BlockedShutdownSignals::at_entry()") < position(call));
-        assert!(position(call) < position("EntryOptions::parse("));
+        // The Linux parse: on aarch64-darwin the arena cap is not supported and the planned
+        // entry is inspected before the mask.
+        assert!(
+            position(call)
+                < position(
+                    "#[cfg(target_os = \"linux\")]\n    let entry = core_instance::handoff::entry::EntryOptions::parse("
+                )
+        );
         assert!(position(call) < position("planned_entry::run("));
     }
 }

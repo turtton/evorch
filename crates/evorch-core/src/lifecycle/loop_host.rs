@@ -1,5 +1,5 @@
 //! Shared hosts have neither an inbox nor a path to mutable finalization.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use super::finalization::{FinalizationHandle, FinalizationInbox, PreparedFinalization};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use super::product_exit::ProductExitContext;
@@ -26,7 +26,7 @@ pub(crate) enum LoopHost<'a> {
     Owned {
         host: &'a mut BootstrappedHost,
         context: &'a ProductExitContext,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         inbox: Option<FinalizationInbox>,
     },
 }
@@ -38,7 +38,7 @@ impl LoopHost<'_> {
             Self::Owned { host, .. } => host,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) async fn recv_finalization(&mut self) -> Option<PreparedFinalization> {
         match self {
             Self::Shared(_) => std::future::pending().await,
@@ -48,13 +48,13 @@ impl LoopHost<'_> {
             Self::Owned { inbox: None, .. } => std::future::pending().await,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(super) async fn recv_finalization(&mut self) -> Option<()> {
         std::future::pending().await
     }
     /// A mailbox winner must observe an already-ready signal before capture.
     /// This adds no priority changes among the loop's non-mailbox branches.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) async fn dispatch(
         &mut self,
         command: PreparedFinalization,
@@ -89,7 +89,7 @@ impl LoopHost<'_> {
         coordinator.request_product_stop(host, origin, receipts, metadata)
     }
     pub(super) fn close_finalization(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if let Self::Owned { inbox, .. } = self {
             drop(inbox.take());
         }

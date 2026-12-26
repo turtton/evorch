@@ -1,6 +1,7 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! Full M2 coordinator -> execve -> unmodified product argv/bootstrap. No public
 //! restart operation or reconnect client is installed. Runner owns the 60s watchdog.
+//! On aarch64-darwin the exec is `posix_spawn` with `POSIX_SPAWN_SETEXEC` (ADR 0054 step 5).
 #[allow(dead_code)]
 #[path = "../shared-test-support/exec_fixture.rs"]
 mod exec_fixture;
@@ -51,7 +52,7 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
     let state = root.path().join("state");
     let sockets = test_socket_dir::SocketDir::new();
     let product = test_support::product_artifact::require_from_env().exe;
-    let worker = exec_fixture::stripped_copy(
+    let worker = worker_copy(
         &std::env::current_exe().unwrap(),
         &root.path().join("old-core-fixture"),
     );
@@ -106,7 +107,7 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
         if count == 0 {
             assert!(bad_fd || metadata_mismatch, "product failed before Ready");
             assert_eq!(child.0.wait().unwrap().success(), metadata_mismatch);
-            assert!(!Path::new(&format!("/proc/{}", child.0.id())).exists());
+            assert!(!process_exists(child.0.id()));
             let db = storage::Database::open(&storage::StorageConfig {
                 db_path: config_dir.join("evorch-events.db"),
                 ..Default::default()
@@ -148,7 +149,7 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
     }
     excludes();
     assert_eq!(
-        std::fs::canonicalize(format!("/proc/{}/exe", child.0.id())).unwrap(),
+        std::fs::canonicalize(process_image(child.0.id())).unwrap(),
         std::fs::canonicalize(&product).unwrap(),
         "exec replaced the image, not a spawned successor"
     );
@@ -234,10 +235,7 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
     .unwrap();
     assert!(child.0.wait().unwrap().success());
     db.validate_restart_capture_digest("d3b").unwrap();
-    assert!(
-        !Path::new(&format!("/proc/{}", child.0.id())).exists(),
-        "exec child was reaped"
-    );
+    assert!(!process_exists(child.0.id()), "exec child was reaped");
     assert!(
         LaunchGuard::acquire(&identity)
             .unwrap()
@@ -249,7 +247,11 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
 #[test]
 #[ignore = "single-threaded mask installed by the opt-in entry constructor"]
 fn m2_product_worker() {
-    let root = std::path::PathBuf::from(std::env::var_os("EVORCH_D3B_ROOT").unwrap());
+    // Canonical: on macOS /tmp is a symbolic link, and the trusted project root is compared as
+    // a canonical path.
+    let root = std::path::PathBuf::from(std::env::var_os("EVORCH_D3B_ROOT").unwrap())
+        .canonicalize()
+        .unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -294,7 +296,7 @@ fn m2_product_worker() {
         core.wait_sealed(id).await.unwrap();
         eprintln!("D3B worker sealed");
         let product = std::path::PathBuf::from(std::env::var_os("EVORCH_D3B_PRODUCT").unwrap());
-        let build = core_instance::handoff::elf_identity(&product).unwrap();
+        let build = target_identity(&product);
         let described = Command::new(&product).arg("--describe-handoff").output().unwrap();
         assert!(described.status.success(), "{}", String::from_utf8_lossy(&described.stderr));
         let description: core_launcher::handoff::HandoffDescription = serde_json::from_slice(&described.stdout).unwrap();
@@ -316,7 +318,7 @@ fn m2_product_worker() {
             .before_capture(&current, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap();
         let target = FinalizationTarget::new(current, checked).with_environment(FinalizationEnvironment::new(instance.clone(), signal_entry::mask().clone(), signals.clone(), driver.control_drain(), vec!["--config-dir".into(), config_dir.into_os_string()]));
         let metadata_mismatch = std::env::var("EVORCH_D3B_METADATA_MISMATCH").unwrap() == "1";
-        let old_build = core_instance::handoff::running_elf_identity().unwrap();
+        let old_build = core_instance::running_build_identity().unwrap();
         let successor_build = if metadata_mismatch { assert_ne!(old_build, build); old_build.clone() } else { build };
         let metadata = RestartMetadata { restart_id: "d3b".into(), capture_id: "d3b-capture".into(), config_identity: instance.identity.clone(), old_epoch: backend.hello().instance_epoch.0,
             old_build,
@@ -346,6 +348,59 @@ fn m2_product_worker() {
             result = core.wait_finalization(id) => panic!("M2 returned instead of exec: {result:?}"),
         }
     });
+}
+
+#[cfg(target_os = "linux")]
+fn worker_copy(source: &Path, destination: &Path) -> std::path::PathBuf {
+    exec_fixture::stripped_copy(source, destination)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn worker_copy(source: &Path, destination: &Path) -> std::path::PathBuf {
+    exec_fixture::mach_o_copy(source, destination)
+}
+
+#[cfg(target_os = "linux")]
+fn target_identity(product: &Path) -> String {
+    core_instance::handoff::elf_identity(product).unwrap()
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn target_identity(product: &Path) -> String {
+    core_instance::platform::darwin::image::target_identity(product).unwrap()
+}
+
+/// Whether a process with this pid exists (after `wait`, the reaped child does not).
+#[cfg(target_os = "linux")]
+fn process_exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// The image the process runs now.
+#[cfg(target_os = "linux")]
+fn process_image(pid: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/proc/{pid}/exe"))
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn process_image(pid: u32) -> std::path::PathBuf {
+    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: writes at most the buffer's length.
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    assert!(n > 0, "proc_pidpath: {}", std::io::Error::last_os_error());
+    buffer.truncate(n as usize);
+    std::path::PathBuf::from(
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buffer),
+    )
 }
 
 // The endpoint record, hello and the epoch a launcher expects are one value: the

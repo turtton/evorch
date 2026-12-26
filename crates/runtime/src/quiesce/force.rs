@@ -255,7 +255,11 @@ impl crate::AgentRuntime {
         reason: LifecycleInterrupt,
         deadline: Instant,
     ) -> Result<(), crate::RuntimeError> {
-        if !cfg!(target_os = "linux") || !self.pending_approvals().is_empty() {
+        if !cfg!(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )) || !self.pending_approvals().is_empty()
+        {
             return Err(crate::RuntimeError::RestartBusy);
         }
         let mut inner = self.shared.quiesce.lock();

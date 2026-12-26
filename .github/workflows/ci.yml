@@ -1612,9 +1612,9 @@ jobs:
           | test(/^sdk_rejection::loop_tests::the_fence_follows_stop_cancel_and_clean_retirement$/)
           | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/))'
           --success-output immediate --no-tests fail
-      # ADR 0054 step 3c (D4, owner decision 5): management published on aarch64-darwin with the
-      # status-only restart leaf and the clean-stop ingress; the effects gate, the management CLI
-      # and its connect-only diagnostics.
+      # ADR 0054 step 3c (D4): management on aarch64-darwin (since step 5 with the planned restart
+      # leaf, as on Linux) and the clean-stop ingress; the effects gate, the management CLI and its
+      # connect-only diagnostics.
       - name: Management on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
@@ -1634,9 +1634,9 @@ jobs:
           --test planned_shutdown_watchdog_composition
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
-      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions,
-      # the Mach-O identity of CurrentElf and of a target, and this build refused as a
-      # planned-restart target before capture.
+      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions and
+      # the Mach-O identity of CurrentElf and of a target; since step 5 this build is accepted as
+      # a planned-restart target through the check before capture.
       - name: Probe and targets on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
@@ -1762,6 +1762,14 @@ jobs:
         run: >-
           cargo nextest run --locked $PRODUCT_TEST_SELECTION --test public_restart_cache
           -E 'package(=evorch-core) & binary(=public_restart_cache)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5: the planned restart on aarch64-darwin, from the sealed transaction
+      # through the SETEXEC exec into the sealed product and its adoption, the refused extra
+      # descriptor and the refused successor build.
+      - name: Planned exec into the sealed product on macOS
+        run: >-
+          cargo nextest run --locked $PRODUCT_TEST_SELECTION --test planned_exec
+          -E 'package(=evorch-core) & binary(=planned_exec)'
           --success-output immediate --no-tests fail
       # A pull request only restored the archive above: it neither decides nor saves.
       - name: Decide whether to save the sccache archive

@@ -302,9 +302,9 @@ async fn sealed_ingress_rejects_before_new_thread_reservation_and_requires_expli
 #[test]
 fn dto_bounds_blockers_and_omits_internal_incarnations() {
     let snapshot = RestartSnapshot {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         resolving: None,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         refusal: None,
         id: None,
         phase: RestartPhase::FailedClosed,

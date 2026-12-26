@@ -9,9 +9,14 @@
 //! counts as a receipt. The watchdog never reads the pipe; it observes deliveries through its
 //! kqueue, so a signal starts the shutdown budget even while the lifecycle is stuck.
 //!
-//! The reader is not stopped here: stopping it under the final fence belongs to the planned
-//! exec, which aarch64-darwin does not run yet (ADR 0054 plan step 5).
-use core_instance::platform::darwin::signals::{self as platform, SignalObserver, SignalReader};
+//! The planned exec stops the reader under the final fence ([`OperatorSignals::stop`]): the
+//! reader's pipe is drained into the latch, and the final check reads **its own** kqueue,
+//! registered at entry next to the watchdog's, since reading an `EVFILT_SIGNAL` registration
+//! resets its count. A delivered count above the consumed count forbids the exec. A planned
+//! successor's boot watchdog has a third registration of its own.
+use core_instance::platform::darwin::signals::{
+    self as platform, Counts, SignalObserver, SignalReader,
+};
 use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd, RawFd},
@@ -20,9 +25,16 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 
-/// The shutdown signals blocked at entry, and the watchdog's kqueue registered there.
+/// The shutdown signals blocked at entry, and the observers' kqueues registered there.
 pub struct BlockedShutdownSignals {
-    watchdog: Mutex<Option<SignalObserver>>,
+    entry: core_instance::handoff::BlockedShutdownSignals,
+    observers: Mutex<Option<Observers>>,
+}
+
+struct Observers {
+    watchdog: SignalObserver,
+    final_check: SignalObserver,
+    boot: SignalObserver,
 }
 
 impl BlockedShutdownSignals {
@@ -32,7 +44,7 @@ impl BlockedShutdownSignals {
     /// # Errors
     /// The process already has another thread, or the mask or the kqueue could not be set up.
     pub fn at_entry() -> io::Result<Self> {
-        platform::block_at_entry()?;
+        let entry = core_instance::handoff::BlockedShutdownSignals::at_entry()?;
         let mut watchdog = SignalObserver::at_entry()?;
         // The kqueue does not report a signal already pending when it was registered; the
         // observer's entry check counted it. A user event makes that delivery visible to the
@@ -45,8 +57,18 @@ impl BlockedShutdownSignals {
             seed(watchdog.as_fd())?;
         }
         Ok(Self {
-            watchdog: Mutex::new(Some(watchdog)),
+            entry,
+            observers: Mutex::new(Some(Observers {
+                watchdog,
+                final_check: SignalObserver::at_entry()?,
+                boot: SignalObserver::at_entry()?,
+            })),
         })
+    }
+
+    /// The entry policy the planned exec checks and passes to the successor.
+    pub fn exec_policy(&self) -> &core_instance::handoff::BlockedShutdownSignals {
+        &self.entry
     }
 
     /// Starts the `sigwait` reader. The watchdog's kqueue goes with it, once.
@@ -54,17 +76,21 @@ impl BlockedShutdownSignals {
     /// # Errors
     /// The inbox was already taken, or the reader could not start.
     pub fn inbox(&self) -> io::Result<ShutdownInbox> {
-        let watchdog = self
-            .watchdog
+        let Observers {
+            watchdog,
+            final_check,
+            boot,
+        } = self
+            .observers
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| io::Error::other("the shutdown inbox was already taken"))?;
-        let reader = SignalReader::start()?;
-        set_nonblocking(reader.as_fd())?;
         Ok(ShutdownInbox {
-            reader: Pipe(reader),
+            reader: Mutex::new(Some(Pipe::start()?)),
             watchdog,
+            final_check,
+            boot: Mutex::new(Some(boot)),
         })
     }
 }
@@ -108,10 +134,12 @@ fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// The reader and the watchdog's kqueue, handed from entry to the watchdog and the lifecycle.
+/// The reader and the observers' kqueues, handed from entry to the watchdogs and the lifecycle.
 pub struct ShutdownInbox {
-    reader: Pipe,
+    reader: Mutex<Option<Pipe>>,
     watchdog: SignalObserver,
+    final_check: SignalObserver,
+    boot: Mutex<Option<SignalObserver>>,
 }
 
 impl ShutdownInbox {
@@ -119,9 +147,45 @@ impl ShutdownInbox {
     pub(super) fn watched(&self) -> BorrowedFd<'_> {
         self.watchdog.as_fd()
     }
+
+    /// The planned successor's boot watchdog observer, taken once.
+    ///
+    /// # Errors
+    /// It was already taken.
+    pub fn take_boot_observer(&self) -> io::Result<SignalObserver> {
+        self.boot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| io::Error::other("the boot observer was already taken"))
+    }
+
+    /// Every forwarded signal not read yet, before Ready (the lifecycle's reader does not run
+    /// yet). Empty when none is waiting.
+    ///
+    /// # Errors
+    /// The reader was already transferred, stopped, or its pipe could not be read.
+    pub fn read_pending(&self) -> io::Result<Vec<libc::c_int>> {
+        let mut reader = self.reader.lock().unwrap();
+        let pipe = reader
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the signal reader was transferred"))?;
+        match pipe.read_pending() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Vec::new()),
+            result => result,
+        }
+    }
 }
 
 struct Pipe(SignalReader);
+
+impl Pipe {
+    fn start() -> io::Result<Self> {
+        let reader = SignalReader::start()?;
+        set_nonblocking(reader.as_fd())?;
+        Ok(Self(reader))
+    }
+}
 
 impl AsRawFd for Pipe {
     fn as_raw_fd(&self) -> RawFd {
@@ -158,7 +222,8 @@ impl Pipe {
 pub struct OperatorSignals(Arc<Mutex<Reader>>);
 struct Reader {
     watchdog: Option<super::shutdown_watchdog::Observer>,
-    inbox: AsyncFd<Pipe>,
+    inbox: Option<AsyncFd<Pipe>>,
+    final_check: SignalObserver,
     shutdown: bool,
     receipts: u64,
     read_failed: bool,
@@ -179,9 +244,15 @@ impl OperatorSignals {
     /// # Errors
     /// The pipe could not be registered with the Tokio reactor.
     pub fn from_inbox(inbox: ShutdownInbox) -> io::Result<Self> {
+        let pipe = inbox
+            .reader
+            .into_inner()
+            .unwrap()
+            .ok_or_else(|| io::Error::other("the signal reader was transferred"))?;
         Ok(Self(Arc::new(Mutex::new(Reader {
             watchdog: None,
-            inbox: AsyncFd::new(inbox.reader)?,
+            inbox: Some(AsyncFd::new(pipe)?),
+            final_check: inbox.final_check,
             shutdown: false,
             receipts: 0,
             read_failed: false,
@@ -230,6 +301,9 @@ impl OperatorSignals {
                     watchdog,
                     ..
                 } = &mut *state;
+                let Some(inbox) = inbox.as_mut() else {
+                    return Poll::Pending;
+                };
                 let mut ready = match inbox.poll_read_ready_mut(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(_)) => {
@@ -263,5 +337,103 @@ impl OperatorSignals {
 
     pub(crate) fn receipts(&self) -> u64 {
         self.0.lock().unwrap().receipts
+    }
+
+    /// Stops the reader under the final fence and drains its pipe into the latch: a signal the
+    /// reader took but the lifecycle had not read yet is latched as a shutdown request, never
+    /// dropped. A shutdown signal that arrives later stays pending (counted by the final check's
+    /// kqueue, never consumed) and survives the exec.
+    ///
+    /// # Errors
+    /// The reader was already stopped, or it could not be stopped.
+    pub fn stop(&self) -> io::Result<StoppedSignals> {
+        let mut state = self.0.lock().unwrap();
+        let pipe = state
+            .inbox
+            .take()
+            .ok_or_else(|| io::Error::other("signal reader already transferred"))?
+            .into_inner();
+        let (latched, consumed) = match pipe.0.stop() {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                state.shutdown = true;
+                state.read_failed = true;
+                return Err(error);
+            }
+        };
+        if !latched.is_empty() {
+            state.shutdown = true;
+            state.receipts = state.receipts.saturating_add(latched.len() as u64);
+            if let Some(watchdog) = &state.watchdog {
+                let _ = watchdog.read_pending(|| Ok(latched));
+            }
+            if let Some(wake) = state.wake.take() {
+                wake.wake();
+            }
+        }
+        Ok(StoppedSignals {
+            owner: self.clone(),
+            consumed,
+        })
+    }
+}
+
+/// The stopped reader's consumed counts. Drop starts a new reader, so shutdown handling resumes
+/// after a failed or refused exec, also for a signal that arrived while it was stopped.
+pub struct StoppedSignals {
+    owner: OperatorSignals,
+    consumed: Counts,
+}
+
+impl StoppedSignals {
+    /// No allocation, logging or signal consumption inside the final latch.
+    pub(crate) fn exec_pending(&self) -> io::Result<bool> {
+        let mut state = self.owner.0.lock().unwrap();
+        if state.shutdown {
+            return Ok(true);
+        }
+        state.final_check.any_unconsumed(&self.consumed)
+    }
+
+    /// Nonblocking; also covers a shutdown consumed before the stop.
+    ///
+    /// # Errors
+    /// A shutdown was requested or a signal is unconsumed (the exec is prohibited), or the
+    /// final check's kqueue could not be read.
+    pub fn check_pending(&self) -> io::Result<()> {
+        let mut state = self.owner.0.lock().unwrap();
+        let unconsumed = state.final_check.any_unconsumed(&self.consumed);
+        if matches!(unconsumed, Ok(true) | Err(_)) {
+            state.shutdown = true;
+            if unconsumed.is_err() {
+                state.read_failed = true;
+            }
+            if let Some(wake) = state.wake.take() {
+                wake.wake();
+            }
+        }
+        unconsumed?;
+        if state.shutdown {
+            Err(io::Error::other("shutdown requested; exec prohibited"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for StoppedSignals {
+    fn drop(&mut self) {
+        let mut state = self.owner.0.lock().unwrap();
+        debug_assert!(state.inbox.is_none());
+        match Pipe::start().and_then(AsyncFd::new) {
+            Ok(inbox) => state.inbox = Some(inbox),
+            Err(_) => {
+                state.shutdown = true;
+                state.read_failed = true;
+            }
+        }
+        if let Some(wake) = state.wake.take() {
+            wake.wake();
+        }
     }
 }

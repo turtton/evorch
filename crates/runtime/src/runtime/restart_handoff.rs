@@ -90,7 +90,7 @@ impl AgentRuntime {
 
     /// Mirror bounded file diagnostics through the existing writer when it is
     /// available. The receipt never supplies a phase, deadline or recovery grant.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn record_restart_boot_receipt(
         &self,
         receipt: &core_instance::handoff::receipt::RestartBootReceipt,

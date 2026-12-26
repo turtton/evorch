@@ -219,7 +219,7 @@ impl RestartCoordinator {
         f(state.clean_stop.as_ref())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn host_restart_gate(&self) -> runtime::quiesce::HostRestartGate {
         self.0.gate.clone()
     }
@@ -282,7 +282,7 @@ impl RestartCoordinator {
             let operation = CleanStop::new(accepted, signals);
             self.0.runtime.close_clean_stop_admission();
             // The Update and restart resolver runs on Linux only until ADR 0054 plan step 5.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             state.cancel_resolution();
             for producer in &self.0.producers {
                 producer.close();

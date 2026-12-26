@@ -1,11 +1,11 @@
 //! Irreversible capture and M2 stages 1–11. Raw exec remains disconnected.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod later;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 #[path = "finalization/unsupported.rs"]
 mod later;
 use super::*;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use later::FinalizationEnvironment;
 pub use later::FinalizationTarget;
 use storage::recovery::restart::RestartTransaction;

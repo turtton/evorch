@@ -486,6 +486,7 @@ fn remove_link(link: &Path) {
     }
 }
 
-#[cfg(test)]
+// The Update leaf comes to aarch64-darwin with ADR 0054 step 6.
+#[cfg(all(test, target_os = "linux"))]
 #[path = "update/tests.rs"]
 mod tests;
