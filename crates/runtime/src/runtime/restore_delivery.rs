@@ -213,21 +213,7 @@ impl AgentRuntime {
             let role = Role::from_name(&descriptor.role)
                 .map_err(|error| fail(RunRestoreFailure::UnsupportedConfig(error.to_string())))?;
             self.reject_nested_orchestrator(&record, &descriptor)?;
-            // Only the parent's own send, never a notice or a report it forwards, may continue a
-            // child whose SDK session ended with it.
-            let parent_send = !from_child
-                && parent == Some(sender)
-                && matches!(
-                    queued.origin,
-                    crate::mailbox::completion::MessageOrigin::Explicit
-                )
-                && queued.message.sender_run_id == sender.to_string()
-                && proof.is_some_and(|token| self.parent_is_current(sender, token));
-            let entry = if parent_send {
-                ChildEntry::ParentSend
-            } else {
-                ChildEntry::Other
-            };
+            let entry = self.child_entry((parent, sender), from_child, &queued, proof);
             // Owner-free current and ownership-only legacy snapshots follow the
             // same disk path. Never rebuild root authority from the recipe.
             let (mut restored, finished_basis) = match self.renew_child(&bundle, &descriptor, entry)
@@ -258,28 +244,13 @@ impl AgentRuntime {
                 self.reserve_restored_shell_handles(recipient, &restored)?;
             }
             if let Some(basis) = finished_basis {
-                if rejected {
-                    return Err(fail(RunRestoreFailure::UnsupportedConfig(
-                        crate::sdk_rejection::CONTINUATION_REFUSED.into(),
-                    )));
-                }
-                if restored.snapshot_revision.get().is_none() {
-                    return Err(fail(RunRestoreFailure::SnapshotConsumeFailed(
-                        "snapshot revision is unknown".into(),
-                    )));
-                }
-                // Assigned now: the mark records the text the loop will add to the history.
-                if queued.message.message_id.is_empty() {
-                    queued.message.message_id = self.next_message_id();
-                }
-                let text = crate::agent_loop::format_agent_message(&queued.message);
-                restored.sdk_finished = Some(self.finished_child_plan(
+                restored.sdk_finished = Some(self.plan_finished_child(
                     basis,
                     &bundle.record,
                     &descriptor,
                     &restored,
-                    &queued.message.message_id,
-                    &text,
+                    rejected,
+                    &mut queued.message,
                 )?);
             }
             descriptor.restorable = false;
@@ -364,14 +335,13 @@ impl AgentRuntime {
             if finished_basis.is_some()
                 && let Some(token) = proof
             {
-                if !Self::parent_execution_current(sender, token, &intents, &admissions, &runs) {
-                    return Err(RuntimeError::RunTerminated {
-                        run_id: sender.to_string(),
-                    });
-                }
-                if let Some(entry) = runs.get(&recipient) {
-                    Self::finished_and_not_cancelled(entry).map_err(fail)?;
-                }
+                Self::recheck_finished_child(
+                    (sender, token),
+                    recipient,
+                    &intents,
+                    &admissions,
+                    &runs,
+                )?;
             }
             restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
@@ -477,6 +447,95 @@ impl AgentRuntime {
             "msg-{}",
             self.shared.next_message_id.fetch_add(1, Ordering::Relaxed)
         )
+    }
+
+    /// Only the parent's own send, never a notice or a report it forwards, may continue a child
+    /// whose SDK session ended with it.
+    fn child_entry(
+        &self,
+        (parent, sender): (Option<RunId>, RunId),
+        from_child: bool,
+        queued: &crate::mailbox::QueuedMessage,
+        proof: Option<&cancellation::PublicationToken>,
+    ) -> ChildEntry {
+        let parent_send = !from_child
+            && parent == Some(sender)
+            && matches!(
+                queued.origin,
+                crate::mailbox::completion::MessageOrigin::Explicit
+            )
+            && queued.message.sender_run_id == sender.to_string()
+            && proof.is_some_and(|token| self.parent_is_current(sender, token));
+        if parent_send {
+            ChildEntry::ParentSend
+        } else {
+            ChildEntry::Other
+        }
+    }
+
+    /// Marks the continuation of the finished child by `message` and plans its host summary: the
+    /// last step that may refuse before the admission.
+    fn plan_finished_child(
+        &self,
+        basis: crate::sdk_finished::Basis,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        restored: &RestoredState,
+        rejected: bool,
+        message: &mut AgentMessage,
+    ) -> Result<crate::sdk_finished::FinishedPlan, RuntimeError> {
+        let fail = |reason| RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason,
+        };
+        if rejected {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::sdk_rejection::CONTINUATION_REFUSED.into(),
+            )));
+        }
+        if restored.snapshot_revision.get().is_none() {
+            return Err(fail(RunRestoreFailure::SnapshotConsumeFailed(
+                "snapshot revision is unknown".into(),
+            )));
+        }
+        // Assigned now: the mark records the text the loop will add to the history.
+        if message.message_id.is_empty() {
+            message.message_id = self.next_message_id();
+        }
+        let text = crate::agent_loop::format_agent_message(message);
+        self.finished_child_plan(
+            basis,
+            record,
+            descriptor,
+            restored,
+            &message.message_id,
+            &text,
+        )
+    }
+
+    /// The parent's execution and the child's registered end, judged again under the locks of
+    /// the admission that continues the finished child.
+    fn recheck_finished_child(
+        (parent, token): (RunId, &cancellation::PublicationToken),
+        child: RunId,
+        intents: &HashMap<RunId, cancellation::SpawnIntent>,
+        admissions: &HashMap<RunId, admission::Admission>,
+        runs: &HashMap<RunId, RunEntry>,
+    ) -> Result<(), RuntimeError> {
+        if !Self::parent_execution_current(parent, token, intents, admissions, runs) {
+            return Err(RuntimeError::RunTerminated {
+                run_id: parent.to_string(),
+            });
+        }
+        if let Some(entry) = runs.get(&child) {
+            Self::finished_and_not_cancelled(entry).map_err(|reason| {
+                RuntimeError::RunRestoreFailed {
+                    run_id: child.to_string(),
+                    reason,
+                }
+            })?;
+        }
+        Ok(())
     }
 
     fn parent_is_current(&self, parent: RunId, token: &cancellation::PublicationToken) -> bool {
