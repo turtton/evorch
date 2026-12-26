@@ -279,6 +279,7 @@ fn a_report_stands_between_the_calls_that_fold_with_the_reply() {
         .map(|item| match item {
             Item::Tools { rows, folded } => format!("calls({},{folded})", rows.len()),
             Item::Message(m) => format!("{:?}@{}", m.role, m.index.get()),
+            Item::Inputs(_) => "inputs".to_owned(),
             Item::Footer(_) => "footer".to_owned(),
         })
         .collect();
@@ -640,6 +641,7 @@ fn a_report_notice_is_a_row_and_the_same_words_of_the_owner_are_not() {
         .map(|item| match item {
             Item::Tools { rows, .. } => format!("calls({})", rows.len()),
             Item::Message(m) => format!("{:?}", m.role),
+            Item::Inputs(_) => "inputs".to_owned(),
             Item::Footer(_) => "footer".to_owned(),
         })
         .collect();
@@ -730,6 +732,7 @@ fn a_known_notice_stands_between_the_calls_and_an_unknown_one_is_not_an_item() {
         .map(|item| match item {
             Item::Tools { rows, folded } => format!("calls({},{folded})", rows.len()),
             Item::Message(m) => format!("{:?}@{}", m.role, m.index.get()),
+            Item::Inputs(_) => "inputs".to_owned(),
             Item::Footer(_) => "footer".to_owned(),
         })
         .collect::<Vec<_>>()
