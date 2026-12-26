@@ -1198,6 +1198,7 @@ impl Built {
                             revision: Revision(1),
                             progress: PlanProgress::default(),
                             updated_at_unix_ms: None,
+                            lane_leaves: 0,
                         },
                     ))),
                     (

@@ -714,6 +714,7 @@ impl Answers {
                         revision: Revision(1),
                         progress: PlanProgress::default(),
                         updated_at_unix_ms: None,
+                        lane_leaves: 0,
                     },
                 }))
             }
@@ -746,6 +747,7 @@ impl Answers {
                             status: node.status,
                             child_count: node.child_count,
                             progress_ppm: node.progress_ppm,
+                            link: None,
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
