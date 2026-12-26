@@ -172,7 +172,9 @@ impl ProtocolVersion {
     /// Version 71 adds `PlanNodeView::link` (`PlanNodeLink`) and `PlanSummary::lane_leaves` to the
     /// conversation plan views and raises the bound of a conversation plan tree page to 48 KiB,
     /// which an earlier peer refuses (its bound is 16 KiB).
-    pub const CURRENT: Self = Self(71);
+    /// Version 73 adds `MessageRole::AgentInput` and `CommittedMessage::agent_input` (`AgentInputView`), which an
+    /// earlier peer cannot decode (it denies unknown variants and fields).
+    pub const CURRENT: Self = Self(73);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
