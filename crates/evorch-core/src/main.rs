@@ -403,7 +403,14 @@ mod tests {
         assert_eq!(production.matches(call).count(), 1);
         let position = |needle: &str| production.find(needle).unwrap();
         assert!(position("BlockedShutdownSignals::at_entry()") < position(call));
-        assert!(position(call) < position("EntryOptions::parse("));
+        // The Linux parse: on aarch64-darwin the arena cap is not supported and the planned
+        // entry is inspected before the mask.
+        assert!(
+            position(call)
+                < position(
+                    "#[cfg(target_os = \"linux\")]\n    let entry = core_instance::handoff::entry::EntryOptions::parse("
+                )
+        );
         assert!(position(call) < position("planned_entry::run("));
     }
 }
