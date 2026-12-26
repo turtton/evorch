@@ -68,6 +68,8 @@ fn run_role(role: &str) -> RoleResult {
         "observer-held" => observer_held(),
         "deadline" => deadline_expires(),
         "deadline-disarm" => deadline_disarm(),
+        "deadline-late-alarm" => deadline_late_alarm(),
+        "deadline-blocked-spawn" => deadline_blocked_spawn(),
         "inherited-ignore" => inherited_ignore(),
         other => Err(format!("unknown role {other}")),
     }
@@ -671,6 +673,60 @@ fn deadline_disarm() -> RoleResult {
 #[test]
 fn a_disarmed_deadline_leaves_no_timer() {
     assert_role(role_command("deadline-disarm"));
+}
+
+fn alarm_blocked_here() -> bool {
+    // SAFETY: only reads the calling thread's mask.
+    let mut current: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current) };
+    unsafe { libc::sigismember(&current, libc::SIGALRM) == 1 }
+}
+
+/// The last `SIGALRM` of a timer callback already running when the timer was cancelled.
+fn deadline_late_alarm() -> RoleResult {
+    let now = io(deadline::monotonic_now_ns(), "clock")?;
+    let armed = io(deadline::arm(now + 3_600_000_000_000, DEADLINE_EXIT), "arm")?;
+    io(armed.disarm(), "disarm")?;
+    ensure(!alarm_blocked_here(), "SIGALRM is blocked")?;
+    // Delivered to this thread before kill returns: the default action would end the process.
+    send_self(libc::SIGALRM)?;
+    ensure(!pending_here(libc::SIGALRM), "SIGALRM was not delivered")
+}
+
+#[test]
+fn a_late_alarm_after_the_disarm_does_not_end_the_process() {
+    assert_role(role_command("deadline-late-alarm"));
+}
+
+/// The watchdog's monitor is created with `SIGALRM` blocked; an alarm due meanwhile stays
+/// pending and still ends the process through the entry thread once it is unblocked.
+fn deadline_blocked_spawn() -> RoleResult {
+    let now = io(deadline::monotonic_now_ns(), "clock")?;
+    let _armed = io(deadline::arm(now + 3_600_000_000_000, DEADLINE_EXIT), "arm")?;
+    let inside = io(
+        deadline::with_alarm_blocked(|| -> RoleResult {
+            let monitor = std::thread::spawn(alarm_blocked_here);
+            ensure(
+                monitor.join().map_err(|_| "monitor panicked")?,
+                "the monitor started with SIGALRM unblocked",
+            )?;
+            send_self(libc::SIGALRM)?;
+            ensure(pending_here(libc::SIGALRM), "the alarm was not held")
+        }),
+        "blocked spawn",
+    )?;
+    inside?;
+    Err("the held alarm did not end the process after the unblock".into())
+}
+
+#[test]
+fn a_monitor_starts_with_the_alarm_blocked_and_a_held_alarm_still_ends_the_process() {
+    let (code, stdout, stderr) = run(role_command("deadline-blocked-spawn"));
+    assert_eq!(
+        code,
+        Some(DEADLINE_EXIT),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }
 
 // ---------------------------------------------------------------- inherited dispositions

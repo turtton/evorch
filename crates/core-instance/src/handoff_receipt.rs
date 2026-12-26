@@ -2,8 +2,10 @@
 use super::boot::BootFailure;
 use crate::{ConfigIdentity, regular, unsafe_path};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
@@ -21,6 +23,7 @@ pub struct ProcessStart {
     pub start_ticks: u64,
 }
 impl ProcessStart {
+    #[cfg(target_os = "linux")]
     pub fn current() -> io::Result<Self> {
         let stat = fs::read_to_string("/proc/self/stat")?;
         let fields = stat.rsplit_once(')').ok_or_else(unsafe_path)?.1;
@@ -34,6 +37,16 @@ impl ProcessStart {
                 .trim()
                 .to_owned(),
             start_ticks,
+        })
+    }
+    /// On aarch64-darwin the boot session UUID and the start time in microseconds since the
+    /// epoch (`platform::darwin::process`); an exec keeps both, as `/proc` start ticks on Linux.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn current() -> io::Result<Self> {
+        use crate::platform::darwin::process;
+        Ok(Self {
+            boot_id: process::boot_session()?,
+            start_ticks: process::start_time(std::process::id())?.ok_or_else(unsafe_path)?,
         })
     }
 }
@@ -202,9 +215,30 @@ impl ConfigIdentity {
         if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
             return Err(unsafe_path());
         }
+        #[cfg(target_os = "linux")]
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let anchored = directory_path(&dir)?;
         Ok((dir, anchored))
     }
+}
+/// macOS has no `/proc/self/fd`; the path the kernel holds for the open, verified directory
+/// (`F_GETPATH`) stands for it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn directory_path(dir: &File) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into the buffer.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = buffer
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(unsafe_path)?;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buffer[..length],
+    )))
 }
 fn open_receipt(path: &std::path::Path) -> io::Result<File> {
     let file = OpenOptions::new()
@@ -218,7 +252,7 @@ fn open_receipt(path: &std::path::Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
