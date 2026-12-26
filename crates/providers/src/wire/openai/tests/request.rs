@@ -140,6 +140,7 @@ fn canonical_request_maps_to_chat_completions_json() {
                 content: vec![
                     ContentBlock::Reasoning {
                         text: "omitted".to_string(),
+                        replay: None,
                     },
                     ContentBlock::Text {
                         text: "checking".to_string(),

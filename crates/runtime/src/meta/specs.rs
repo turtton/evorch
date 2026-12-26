@@ -381,18 +381,17 @@ pub(super) fn answer_subagent_question(name: &str) -> ToolSpec {
 }
 
 fn delegate_target_schema() -> Value {
-    let branches: Vec<_> = super::delegation::DELEGATE_ROLES.iter().map(|role| {
-        let categories: Vec<_> = config::agent_categories::public_categories()
-            .filter(|category| category.role == super::delegation::category_owner(role))
-            .collect();
-        let guidance = match *role {
+    let branches: Vec<_> = config::agent_roles::delegate_spellings().map(|spelling| {
+        let role = spelling.name;
+        let categories: Vec<_> = spelling.public_categories().collect();
+        let guidance = match spelling.role {
             "explorer" => "Read-only local code investigation.".to_owned(),
             "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, the path of a settled fix inside one module, or routine work), as the category descriptions say; omit it to implement a settled non-routine fix or an approved plan, unless the module-fix trial applies. module-fix is a limited trial and the only exception to that rule: choose it only when all hold: the current role profile is the approved trial profile, the task was registered while the trial's registration is open, it was assigned to the module-fix group, and the fix fits the module-fix description; otherwise choose as if module-fix were not offered, and assign nothing new to it once registration closes or the trial stops.".to_owned(),
             "reviewer" => "Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints.".to_owned(),
             "web_researcher" => "Collect external source evidence.".to_owned(),
             "planner" => format!("Create a plan from read-only investigation of the project and return it in the final response body. When the runtime can sandbox it, it may also try things out and measure in its own scratch directory; nothing there reaches the project or you, so measurements arrive only in the body. Cannot change project files or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
-            "advisor" | "oracle" => "Read-only consultant for stepping back on a stuck decision. Pass the findings, fix history or collected evidence. It reads code and materials but runs nothing, compares design options or cause hypotheses, and returns options, trade-offs, recommendation, uncertainty, and information that would change the decision, including checks that discriminate hypotheses; when the crux is user intent, it returns a question for you to ask the user. Advice is not an acceptance verdict: use a separate context for the final independent Reviewer. oracle is a legacy alias for advisor.".to_owned(),
-            "multimodal_looker" | "multimodallooker" => "Interpret image files named by absolute path in the task (open them with read).".to_owned(),
+            "advisor" => "Read-only consultant for stepping back on a stuck decision. Pass the findings, fix history or collected evidence. It reads code and materials but runs nothing, compares design options or cause hypotheses, and returns options, trade-offs, recommendation, uncertainty, and information that would change the decision, including checks that discriminate hypotheses; when the crux is user intent, it returns a question for you to ask the user. Advice is not an acceptance verdict: use a separate context for the final independent Reviewer. oracle is a legacy alias for advisor.".to_owned(),
+            "multimodal_looker" => "Interpret image files named by absolute path in the task (open them with read).".to_owned(),
             "evaluator" => "Consult on agent behaviour or configuration (models, prompts, generation settings): inspect recorded threads, propose a cause and the roles to swap, and pin threads as evaluation samples. Pass the user's concern and any thread it refers to.".to_owned(),
             _ => unreachable!("registered delegate role"),
         };
@@ -449,6 +448,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegate_tool_spec_bytes_are_locked() {
+        let actual = serde_json::to_string_pretty(&tool_spec("delegate")).unwrap() + "\n";
+        crate::golden::assert_golden("delegate_tool_spec.json", &actual);
+    }
+
+    #[test]
     fn delegate_schema_requires_target_and_matches_public_role_category_ownership() {
         let specs = crate::META_OPS.iter().map(|name| tool_spec(name)).collect();
         let visible =
@@ -462,7 +467,7 @@ mod tests {
         let branches = schema["properties"]["target"]["anyOf"].as_array().unwrap();
         assert_eq!(
             branches.len(),
-            super::super::delegation::DELEGATE_ROLES.len()
+            config::agent_roles::delegate_spellings().count()
         );
         // Orchestrator is root-only: no branch offers it under any spelling.
         assert!(
@@ -471,12 +476,13 @@ mod tests {
                 .any(|branch| branch["properties"]["role"]["const"] == "orchestrator")
         );
         assert!(!validator.is_valid(&json!({"target":{"role":"orchestrator"}, "prompt":"task"})));
-        for (branch, role) in branches
+        for (branch, spelling) in branches
             .iter()
-            .zip(super::super::delegation::DELEGATE_ROLES)
+            .zip(config::agent_roles::delegate_spellings())
         {
-            assert_eq!(branch["properties"]["role"]["const"], *role);
-            if matches!(*role, "advisor" | "oracle") {
+            let role = spelling.name;
+            assert_eq!(branch["properties"]["role"]["const"], role);
+            if matches!(role, "advisor" | "oracle") {
                 let guidance = branch["description"].as_str().unwrap();
                 // When to consult lives in keyTriggers, which the same Orchestrator reads.
                 for contract in [
@@ -507,7 +513,7 @@ mod tests {
                 }
             }
             let public: Vec<_> = config::agent_categories::public_categories()
-                .filter(|category| category.role == super::super::delegation::category_owner(role))
+                .filter(|category| category.role == spelling.role)
                 .map(|category| category.id.as_str())
                 .collect();
             if public.is_empty() {
@@ -520,7 +526,7 @@ mod tests {
                 let input = json!({"target":{"role":role,"category":category.id.as_str()}, "prompt":"task"});
                 assert_eq!(
                     validator.is_valid(&input),
-                    category.role == super::super::delegation::category_owner(role),
+                    category.role == spelling.role,
                     "{input}"
                 );
             }

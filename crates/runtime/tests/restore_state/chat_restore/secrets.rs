@@ -8,6 +8,7 @@ async fn secret_blocks_are_redacted_and_terminal_context_remains_restorable() {
         },
         ContentBlock::Reasoning {
             text: "sk-abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            replay: None,
         },
         ContentBlock::ToolResult {
             tool_call_id: "tool-1".into(),

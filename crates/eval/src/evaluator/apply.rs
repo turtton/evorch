@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tools::{Permissions, Tool, ToolError, ToolExecutionContext, ToolResult};
 
-use super::{Shared, parse};
+use super::{EvaluatorHost, Shared, parse};
 use crate::metrics;
 use crate::runner;
 
@@ -24,6 +24,31 @@ struct Change {
     after: String,
     sections: Vec<String>,
     overridden: Vec<String>,
+}
+
+/// The write of an approved change to the user configuration and the reload after it, under
+/// [`EvaluatorHost::config_writer`] (#1750): no settings save of this core lands between the
+/// compare, the write and the reload. Called only after the approval, so the lock never waits
+/// on a person; the owned guard lives in the blocking closure, so a dropped call keeps it until
+/// its reload ends.
+///
+/// # Errors
+/// The commit failed, or the blocking task did not finish.
+pub async fn commit_and_reload<T: Send + 'static>(
+    host: Arc<dyn EvaluatorHost>,
+    commit: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<(T, Result<(), String>), String> {
+    let writer = match host.config_writer() {
+        Some(writer) => Some(writer.lock_owned().await),
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _writer = writer;
+        let written = commit()?;
+        Ok((written, host.reload_config()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn diff(change: &Change) -> String {
@@ -126,19 +151,16 @@ impl Tool for ApplyConfig {
             Err(super::ApprovalFailure::Shutdown(error)) => return Err(error),
         }
         let user = self.0.context.user_config_dir.clone();
-        let written = tokio::task::spawn_blocking(move || prepared.commit_approved(&user))
+        let (overridden, reloaded) =
+            match commit_and_reload(Arc::clone(&self.0.context.host), move || {
+                prepared.commit_approved(&user)
+            })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|written| written);
-        change.overridden = match written {
-            Ok(overridden) => overridden,
-            Err(message) => return Ok(ToolResult::error(message)),
-        };
-        let host = Arc::clone(&self.0.context.host);
-        let reloaded = tokio::task::spawn_blocking(move || host.reload_config())
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|reloaded| reloaded);
+            {
+                Ok(done) => done,
+                Err(message) => return Ok(ToolResult::error(message)),
+            };
+        change.overridden = overridden;
         let note = match &reloaded {
             Ok(()) => {
                 "The models were recomposed as after a settings save, so runs use the new bindings from their next model request."

@@ -7,7 +7,6 @@ use core_instance::{
         BlockedShutdownSignals, HandoffRecord, elf_identity, preflight_exec, running_elf_identity,
     },
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
@@ -25,125 +24,8 @@ mod supervisor;
 #[path = "handoff_targets.rs"]
 pub mod targets;
 
-/// The workbench protocol versions of a refused handoff target. Carried inside
-/// the `io::Error` returned by [`HandoffDescription::require`]; recover it with
-/// [`ProtocolMismatch::of`] rather than by reading the error text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("workbench protocol mismatch: required v{required}, target v{target}")]
-pub struct ProtocolMismatch {
-    /// The running core's version.
-    pub required: u32,
-    /// The version the target describes.
-    pub target: u32,
-}
-
-impl ProtocolMismatch {
-    pub fn of(error: &io::Error) -> Option<Self> {
-        error.get_ref()?.downcast_ref::<Self>().copied()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SchemaRange {
-    pub minimum: u32,
-    pub maximum: u32,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HandoffDescription {
-    pub version: u32,
-    /// Final ELF, not the entrypoint wrapper.
-    pub elf_path: PathBuf,
-    pub build_identity: String,
-    pub handoff_format: u32,
-    pub restart_format: u32,
-    pub snapshot_format: u32,
-    pub schema: SchemaRange,
-    pub protocol: u32,
-    pub platform: String,
-    pub tool_catalog: String,
-}
+pub use crate::handoff_description::{HandoffDescription, ProtocolMismatch, SchemaRange};
 impl HandoffDescription {
-    /// Used by a self-description entry *before* all ordinary initialization.
-    pub fn for_running(
-        handoff_format: u32,
-        restart_format: u32,
-        snapshot_format: u32,
-        schema: SchemaRange,
-        protocol: u32,
-        tool_catalog: String,
-    ) -> io::Result<Self> {
-        Self::for_running_with_verified_identity(
-            running_elf_identity()?,
-            handoff_format,
-            restart_format,
-            snapshot_format,
-            schema,
-            protocol,
-            tool_catalog,
-        )
-    }
-
-    /// When entry has already measured the running ELF, reuse its verified
-    /// whole-file identity (`sha256:<hex>`) instead of hashing it again.
-    pub fn for_running_with_verified_identity(
-        build_identity: String,
-        handoff_format: u32,
-        restart_format: u32,
-        snapshot_format: u32,
-        schema: SchemaRange,
-        protocol: u32,
-        tool_catalog: String,
-    ) -> io::Result<Self> {
-        Ok(Self {
-            version: 2,
-            elf_path: std::env::current_exe()?,
-            build_identity,
-            handoff_format,
-            restart_format,
-            snapshot_format,
-            schema,
-            protocol,
-            platform: format!("linux-{}", std::env::consts::ARCH),
-            tool_catalog,
-        })
-    }
-    pub fn require(
-        &self,
-        handoff: u32,
-        restart: u32,
-        snapshot: u32,
-        schema: u32,
-        protocol: u32,
-        platform: &str,
-    ) -> io::Result<()> {
-        // A protocol difference is the one cause a person can act on (a cold
-        // restart), so it is carried as a typed cause. It wins over any other
-        // difference found at the same time; the target is refused either way.
-        if self.protocol != protocol {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                ProtocolMismatch {
-                    required: protocol,
-                    target: self.protocol,
-                },
-            ));
-        }
-        if self.handoff_format != handoff
-            || self.restart_format != restart
-            || self.snapshot_format != snapshot
-            || schema < self.schema.minimum
-            || schema > self.schema.maximum
-            || self.platform != platform
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "incompatible handoff target",
-            ));
-        }
-        Ok(())
-    }
     fn validate(&self) -> io::Result<()> {
         if self.version != 2
             || self.handoff_format == 0

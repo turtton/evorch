@@ -31,6 +31,7 @@ use crate::roles;
 use crate::source::{ChatThread, OriginalThread};
 
 mod apply;
+pub use apply::commit_and_reload;
 mod groups;
 mod lifecycle;
 pub use lifecycle::EvaluationService;
@@ -110,6 +111,12 @@ pub trait EvaluatorHost: Send + Sync {
     /// # Errors
     /// Why the saved configuration could not be applied to running sessions.
     fn reload_config(&self) -> Result<(), String>;
+
+    /// The lock every save of the user configuration in this core is made under; `None` (the
+    /// default): a host without settings saves. See [`commit_and_reload`].
+    fn config_writer(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
 }
 
 /// Where the Evaluator's tools read and write.

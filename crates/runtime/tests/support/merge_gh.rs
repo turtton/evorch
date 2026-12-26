@@ -72,6 +72,7 @@ case "$2" in
     if [ -f "$d/checks-$3.exit" ]; then code=$({cat} "$d/checks-$3.exit"); fi
     exit "$code" ;;
   merge) printf '%s\n' "$*" >> "$d/merged"; printf 'merge done' ;;
+  comment) printf '%s\n' "$*" >> "$d/comments" ;;
   *) exit 2 ;;
 esac
 "#,
@@ -122,7 +123,35 @@ esac
     }
 
     pub fn merges(&self) -> Vec<String> {
-        std::fs::read_to_string(self.path().join("merged"))
+        self.log("merged")
+    }
+
+    /// The `pr comment` and `issue comment` calls the fake performed.
+    pub fn comments(&self) -> Vec<String> {
+        self.log("comments")
+    }
+
+    /// Adds a `name` beside the fake `gh` that only records its arguments, so a command can be
+    /// seen to run, or not, without the real program.
+    pub fn add_recorder(&self, name: &str) {
+        let script = format!(
+            "#!{sh}\nprintf '%s\\n' \"$*\" >> '{log}'\n",
+            sh = host_tool("sh").display(),
+            log = self.path().join(format!("{name}.log")).display(),
+        );
+        let path = self.path().join(name);
+        std::fs::write(&path, script).expect("recorder");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("executable");
+    }
+
+    /// The calls of a recorder added by [`FakeGh::add_recorder`].
+    pub fn recorded(&self, name: &str) -> Vec<String> {
+        self.log(&format!("{name}.log"))
+    }
+
+    fn log(&self, file: &str) -> Vec<String> {
+        std::fs::read_to_string(self.path().join(file))
             .map(|text| text.lines().map(str::to_owned).collect())
             .unwrap_or_default()
     }

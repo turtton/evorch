@@ -45,6 +45,7 @@ mod plan_reminder_cache;
 mod project_rules_cache;
 #[path = "read_alias_cache/mod.rs"]
 mod read_alias_cache;
+mod reasoning_replay_cache;
 mod recovery_activation_cache;
 #[path = "restart_cache/mod.rs"]
 mod restart_cache;

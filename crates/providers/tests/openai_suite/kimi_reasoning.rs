@@ -2,6 +2,7 @@
 mod codex_support;
 use std::{sync::Arc, time::Duration};
 
+use config::ReasoningReplay as Decision;
 use futures_util::StreamExt;
 use providers::provider::codex::CodexConfig;
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
@@ -14,6 +15,16 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
+
+fn marked(text: &str, model: &str, decision: Decision) -> ContentBlock {
+    ContentBlock::Reasoning {
+        text: text.into(),
+        replay: Some(providers::ReplayMarker {
+            model: model.into(),
+            decision,
+        }),
+    }
+}
 
 fn request() -> ChatRequest {
     ChatRequest {
@@ -87,7 +98,7 @@ async fn kimi_full_thinking_survives_chat_completions_stream() {
         .unwrap();
     // Then: completion keeps the full thinking for history replay.
     assert!(
-        matches!(events.last(), Some(StreamEvent::Completed { response }) if response.message.content.contains(&ContentBlock::Reasoning { text: "Full thought".into() }))
+        matches!(events.last(), Some(StreamEvent::Completed { response }) if response.message.content.contains(&marked("Full thought", "cli-proxy-api/kimi-k3", Decision::Preserve)))
     );
     let requests = server.received_requests().await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -148,9 +159,7 @@ async fn b3_kimi_tool_continuation_replays_plain_thinking_but_not_responses_stat
     assert_eq!(response.usage.input_tokens, 12);
     assert_eq!(
         response.message.content[0],
-        ContentBlock::Reasoning {
-            text: "think".into()
-        }
+        marked("think", "cli-proxy-api/kimi-k3", Decision::Preserve)
     );
     assert_eq!(
         response.message.content[1],
@@ -202,7 +211,10 @@ fn non_streaming_tool_turn_body() -> serde_json::Value {
     })
 }
 
-async fn non_streaming_tool_loop_requests(model: &str) -> Vec<serde_json::Value> {
+async fn non_streaming_tool_loop_requests(
+    model: &str,
+    decision: Decision,
+) -> Vec<serde_json::Value> {
     use providers::{Message, Role};
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -225,9 +237,7 @@ async fn non_streaming_tool_loop_requests(model: &str) -> Vec<serde_json::Value>
     let response = client.send(&auth, &input).await.unwrap();
     assert_eq!(
         response.message.content[0],
-        ContentBlock::Reasoning {
-            text: "think".into()
-        }
+        marked("think", model, decision)
     );
     input.messages.push(response.message);
     for id in ["call1", "call2"] {
@@ -251,7 +261,8 @@ async fn non_streaming_tool_loop_requests(model: &str) -> Vec<serde_json::Value>
 #[tokio::test]
 async fn kimi_non_streaming_tool_loop_replays_reasoning_and_reuses_prefix() {
     // Given/When: a Kimi non-streaming tool loop with two tool calls in one assistant message.
-    let requests = non_streaming_tool_loop_requests("cli-proxy-api/kimi-k3").await;
+    let requests =
+        non_streaming_tool_loop_requests("cli-proxy-api/kimi-k3", Decision::Preserve).await;
     // Then: the new response's reasoning is replayed with intact tool-call pairing.
     let second = &requests[1]["messages"];
     assert_eq!(second[1]["reasoning_content"], "think");
@@ -267,7 +278,7 @@ async fn kimi_non_streaming_tool_loop_replays_reasoning_and_reuses_prefix() {
 #[tokio::test]
 async fn non_kimi_non_streaming_tool_loop_never_sends_reasoning_content() {
     // Given/When: the same loop against a non-Kimi model.
-    let requests = non_streaming_tool_loop_requests("gpt-5").await;
+    let requests = non_streaming_tool_loop_requests("gpt-5", Decision::Omit).await;
     // Then: the wire request carries no reasoning, as before.
     assert!(!requests[1].to_string().contains("reasoning"));
     assert_eq!(requests[1]["messages"][1]["tool_calls"][1]["id"], "call2");

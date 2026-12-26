@@ -677,10 +677,10 @@ fn failed(code: ErrorCode) -> OperationState {
 }
 
 // Given: a login of a saved provider that waits for the code, and an unrelated settings change that
-//        is saved but not applied
+//        is saved and applied
 // When: the provider is renamed, removed or given an `sdk_live`, and the code is pasted
 // Then: each ends the login as refused, nothing is written for the provider, nothing is left, and
-//       the unrelated change is neither applied nor lost
+//       the unrelated change stays applied and is not lost
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_changed_during_the_sign_in_ends_it_and_writes_nothing() {
     let other = "[providers.other]\n\
@@ -710,6 +710,11 @@ default_model = 'm'\n";
             OperationState::Ready,
             "{name}"
         );
+        assert_eq!(
+            rig.reloads.load(Ordering::SeqCst),
+            1,
+            "{name}: the settings save applies once"
+        );
         let input = rig.input_of(&url);
         assert_eq!(
             rig.paste("login-1", &input),
@@ -730,8 +735,8 @@ default_model = 'm'\n";
         );
         assert_eq!(
             rig.reloads.load(Ordering::SeqCst),
-            0,
-            "{name}: nothing was applied"
+            1,
+            "{name}: the refused sign-in adds no apply"
         );
         rig.assert_nothing_left();
         assert_eq!(rig.keyring.asked.load(Ordering::SeqCst), 0, "{name}");

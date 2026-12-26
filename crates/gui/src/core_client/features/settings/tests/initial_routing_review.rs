@@ -44,34 +44,27 @@ fn absent(screen: &Harness<'static, Screen>, label: &str) {
 
 #[test]
 fn saved_provider_offers_review_only_with_a_fresh_applied_snapshot() {
-    for manual_reload in [true, false] {
+    for applied_later in [true, false] {
         let mut screen = saved_screen(false);
         absent(&screen, "Review initial routing");
         snapshot_reply(
             &mut screen,
-            snapshot('b', if manual_reload { 'a' } else { 'b' }),
+            snapshot('b', if applied_later { 'a' } else { 'b' }),
         );
         assert!(
             settings_asked(&mut screen).is_empty(),
-            "the provider save did not send Reload models"
+            "the provider save did not send ReloadModels"
         );
-        if manual_reload {
+        if applied_later {
+            // The core applies the save itself: until the snapshot of the applied file arrives
+            // the offer waits, and no button is pressed for it.
             absent(&screen, "Review initial routing");
-            screen.get_by_label("Reload models").click();
-            let sent = settings_asked(&mut screen);
-            assert_eq!(sent.len(), 1);
-            let SettingsCommand::ReloadModels(reload) = settings_command(&sent[0]) else {
-                panic!("expected reload");
-            };
-            let mut ready = view(
-                &reload.operation_id,
-                SettingsOperationKind::ReloadModels,
-                OperationState::Ready,
-            );
-            ready.revision = Some(revision('b'));
-            answer(&mut screen, sent[0].tag, command_reply(ready));
-            screen.run();
-            absent(&screen, "Review initial routing");
+            screen.state_mut().feature.event(&UiEvent::Settings(
+                SettingsEvent::SettingsSnapshotChanged {
+                    revision: revision('b'),
+                    applied_revision: Some(revision('b')),
+                },
+            ));
             snapshot_reply(&mut screen, snapshot('b', 'b'));
         }
         screen.get_by_label("Review initial routing");
@@ -274,13 +267,13 @@ fn written_failure_retries_only_reload_and_prewrite_failure_does_not() {
         absent(&screen, "Restart now");
         assert_english(&screen);
         if !written {
-            absent(&screen, "Reload models");
+            absent(&screen, "Try again");
             continue;
         }
         screen.get_by_label(
             "The file was saved, but applying it to the running core could not be confirmed.",
         );
-        screen.get_by_label("Reload models").click();
+        screen.get_by_label("Try again").click();
         let sent = settings_asked(&mut screen);
         assert_eq!(sent.len(), 1);
         let SettingsCommand::ReloadModels(reload) = settings_command(&sent[0]) else {
@@ -357,4 +350,105 @@ fn lost_approval_reply_is_recovered_by_query_without_resending_it() {
     absent(&screen, "Restart now");
     snapshot_reply(&mut screen, snapshot('c', 'c'));
     screen.get_by_label("Restart now");
+}
+
+/// Saves the edited provider and ends the save as `state`, which wrote revision `b`.
+fn save_edited_provider_ending(screen: &mut Harness<'static, Screen>, state: OperationState) {
+    edit_provider(screen);
+    screen.get_by_label("Save").click();
+    let sent = asked(screen);
+    let save = provider_save(&sent[0]);
+    answer(
+        screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    let mut ended = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveProvider,
+        state,
+    );
+    ended.revision = Some(revision('b'));
+    ended.message = Some("the project did not load".into());
+    screen.state_mut().feature.event(&completed(ended));
+    screen.run_steps(4);
+}
+
+fn unapplied_provider_screen(state: OperationState) -> Harness<'static, Screen> {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider_ending(&mut screen, state);
+    screen
+}
+
+fn applied_later(screen: &mut Harness<'static, Screen>, saved: char) {
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision(saved),
+            applied_revision: Some(revision(saved)),
+        }));
+    snapshot_reply(screen, snapshot(saved, saved));
+}
+
+// Given: a provider save that wrote revision b but whose apply failed
+// When: the snapshot shows the failure, and then (i) Try again applies the same revision, (ii)
+//       another save moves the file instead, or (iii) the write was stale (another process wrote)
+// Then: the offer to review the initial routing is absent while the apply has failed, appears once
+//       Try again applied revision b, and never appears for a moved file or a stale write
+#[test]
+fn the_review_is_offered_for_a_failed_apply_only_once_try_again_applied_it() {
+    let internal = OperationState::Failed {
+        code: ErrorCode::Internal,
+    };
+    let failure = snapshot_of('b', None, Some("the project did not load"));
+
+    // (i) Try again applies revision b
+    let mut screen = unapplied_provider_screen(internal);
+    snapshot_reply(&mut screen, failure.clone());
+    absent(&screen, "Review initial routing");
+    screen.get_by_label("Try again").click();
+    let sent = settings_asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let SettingsCommand::ReloadModels(reload) = settings_command(&sent[0]) else {
+        panic!("expected reload");
+    };
+    let mut ready = view(
+        &reload.operation_id,
+        SettingsOperationKind::ReloadModels,
+        OperationState::Ready,
+    );
+    ready.revision = Some(revision('b'));
+    answer(&mut screen, sent[0].tag, command_reply(ready));
+    screen.run();
+    absent(&screen, "Review initial routing");
+    snapshot_reply(&mut screen, snapshot('b', 'b'));
+    screen.get_by_label("Review initial routing");
+
+    // (ii) another save moved the file before the retry
+    let mut screen = unapplied_provider_screen(internal);
+    snapshot_reply(&mut screen, failure.clone());
+    applied_later(&mut screen, 'c');
+    absent(&screen, "Review initial routing");
+
+    // (iii) the write was stale: the file is not this save's, whatever it shows later
+    let mut screen = unapplied_provider_screen(OperationState::Failed {
+        code: ErrorCode::StaleRevision,
+    });
+    absent(&screen, "Review initial routing");
+    for action in settings_asked(&mut screen) {
+        if matches!(
+            action.request,
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+        ) {
+            answer(&mut screen, action.tag, snapshot('b', 'b'));
+        }
+    }
+    screen.run();
+    absent(&screen, "Review initial routing");
 }

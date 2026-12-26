@@ -32,7 +32,7 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 cd "$root"
 
 expected_published=true
-capability_sha256=b6a57e124963fd1818d373b95de7bdbec345d931c5bd346028351a3be3ce9335
+capability_sha256=e7772a6afc6fe241acb868eb812d8ef12655f3440fc90711de4eeb759a62db11
 
 capability=crates/evorch-core/src/admin_composition/capability.rs
 service=crates/workbench-host/src/admin/service.rs

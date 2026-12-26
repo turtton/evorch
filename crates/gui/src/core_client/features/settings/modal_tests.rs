@@ -443,7 +443,7 @@ fn a_routing_save_quotes_its_revision_and_waits_for_the_view_that_holds_it() {
     let mut written = bindings_view('e');
     written.routes.push(slow_route());
     answer_view(&mut screen, written);
-    screen.get_by_label("Route 'slow' saved. Reload models to apply it.");
+    screen.get_by_label("Route 'slow' saved. Applied to the running core.");
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
     assert!(screen.query_by_label_contains("Unsaved").is_none());
     assert!(!disabled(&screen, "Profile menu"));
@@ -1117,7 +1117,7 @@ fn two_renames_saved_together_move_the_role_draft_references() {
     written.routes[0].name = "faster".into();
     written.routes[1].name = "slower".into();
     answer_view(&mut screen, written);
-    screen.get_by_label("2 routes saved. Reload models to apply them.");
+    screen.get_by_label("2 routes saved. Applied to the running core.");
     let modal = settings(&mut screen).modal.as_mut().expect("the modal");
     let roles = modal.roles.as_mut().expect("the roles draft");
     let route_of = |agents: &mut _, role| parts_mut(agents, role).0.models[0].route.clone();
@@ -1228,7 +1228,7 @@ fn one_save_sends_every_unsaved_route_and_settles_them_together() {
         ));
     }
     answer_view(&mut screen, written);
-    screen.get_by_label("2 routes saved. Reload models to apply them.");
+    screen.get_by_label("2 routes saved. Applied to the running core.");
     assert!(screen.query_by_label_contains("unsaved").is_none());
     assert!(screen.query_by_label("Changed elsewhere").is_none());
     assert!(disabled(&screen, "Save routing"));
@@ -1268,7 +1268,7 @@ fn agent_roles_and_role_profiles_are_saved_at_the_revision_they_were_made_from()
     let mut written = bindings_view('e');
     written.roles[0].binding.generation.temperature = Some("0".into());
     answer_view(&mut screen, written.clone());
-    screen.get_by_label("Orchestrator saved. Reload models to apply it.");
+    screen.get_by_label("Orchestrator saved. Applied to the running core.");
 
     click(&mut screen, "Profile menu");
     type_into(&mut screen, "New profile name", "night");
@@ -1302,7 +1302,7 @@ fn agent_roles_and_role_profiles_are_saved_at_the_revision_they_were_made_from()
         )))),
     );
     screen.run();
-    screen.get_by_label("Role profile 'night' created. Reload models to apply it.");
+    screen.get_by_label("Role profile 'night' created. Applied to the running core.");
 
     click(&mut screen, "Profile menu");
     click(&mut screen, "Delete profile");
@@ -2207,7 +2207,7 @@ fn the_first_post_ready_reply_decides_even_if_a_snapshot_arrives_while_it_is_in_
         snapshot_reply('f', DOCUMENT, None),
     );
     answer_view_at(&mut screen, after_ready, written);
-    screen.get_by_label("Route 'slow' saved. Reload models to apply it.");
+    screen.get_by_label("Route 'slow' saved. Applied to the running core.");
     assert!(screen.query_by_label_contains("Unsaved").is_none());
 }
 
@@ -3119,4 +3119,48 @@ fn each_stage_but_the_last_can_move_on_and_the_choice_is_saved() {
             workbench_protocol::namespaces::settings::ChainWhenUnavailable::Wait,
         ]
     );
+}
+
+// Given: a routing draft with an added route
+// When: its save wrote the file but applying it to the running core failed, and the view that
+//       holds the write arrives
+// Then: the route is adopted as saved (nothing is unsaved, nothing is stale), and the notice says
+//       the apply failed instead of calling it applied
+#[test]
+fn a_routing_save_whose_apply_failed_is_saved_but_never_called_applied() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let command = SettingsCommand::SaveRouting(typed_routing(&mut screen));
+    let mut ended = view(
+        command.operation_id(),
+        command.kind(),
+        OperationState::Failed {
+            code: ErrorCode::Internal,
+        },
+    );
+    ended.revision = Some(revision('e'));
+    ended.message = Some("the project did not load".into());
+    screen.state_mut().feature.event(&UiEvent::Settings(
+        SettingsEvent::SettingsOperationCompleted { operation: ended },
+    ));
+    screen.run();
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view(&mut screen, written);
+    screen.run();
+
+    assert!(
+        screen
+            .query_by_label_contains("Saved, but applying it to the running core failed")
+            .is_some()
+    );
+    assert!(
+        screen
+            .query_by_label_contains("Applied to the running core.")
+            .is_none()
+    );
+    assert!(screen.query_by_label(STALE_DRAFT).is_none());
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
 }

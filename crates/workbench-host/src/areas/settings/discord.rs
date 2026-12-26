@@ -424,17 +424,20 @@ impl Inner {
         verify: impl FnOnce(&config::Config) -> Result<(), SaveError> + Send + 'static,
     ) -> Result<Done, Failure> {
         let store = self.store.clone();
-        let guard = self.writer.clone().lock_owned().await;
+        // Held through the re-read (#1750): no other save of this core lands between this write
+        // and the advance, so a file that was applied stays applied. The keyring and Discord
+        // were asked before.
+        let _writer = self.writer.clone().lock_owned().await;
         let before = target.key();
+        let quoted = expected.clone();
         let revision = Self::blocking(move || {
-            let _writer = guard;
             let now = editor.target(&root).map_err(Failure::from)?;
             if now.key() != before {
                 return Err(Failure::from(EditorError::Stale));
             }
             store
                 .save_edited(
-                    &expected,
+                    &quoted,
                     Some(&proof),
                     |text, _| discord_binding_text(text, &change).map_err(SaveError::from),
                     verify,
@@ -442,7 +445,9 @@ impl Inner {
                 .map_err(Failure::from)
         })
         .await??;
-        self.reread().await?;
+        // A Discord binding is not part of what the reload composes (as a features save).
+        self.reread_applying(Some((expected, revision.clone())))
+            .await?;
         Ok(Done {
             revision: Some(revision),
             message: None,

@@ -21,7 +21,7 @@ jobs:
   # checks configured today.
   ci:
     if: always()
-    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle]
+    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,12 +30,12 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # macos-seatbelt (ADR 0053 D5) and macos-core-lifecycle (ADR 0054) may be skipped
-          # only when their own path filter said that nothing they cover changed; any other
-          # job must succeed.
+          # macos-seatbelt (ADR 0053 D5), macos-core-lifecycle and macos-core-product (ADR 0054)
+          # may be skipped only when their own path filter said that nothing they cover changed;
+          # any other job must succeed.
           bad=$(echo "$NEEDS" | jq -r 'to_entries[]
             | select(.value.result != "success")
-            | select(((.key == "macos-seatbelt" or .key == "macos-core-lifecycle") and .value.result == "skipped" and .value.outputs.run == "false") | not)
+            | select(((.key == "macos-seatbelt" or .key == "macos-core-lifecycle" or .key == "macos-core-product") and .value.result == "skipped" and .value.outputs.run == "false") | not)
             | .key' | tr '\n' ' ')
           if [ -n "$bad" ]; then
             echo "::error::jobs that did not succeed: $bad"
@@ -1505,7 +1505,7 @@ jobs:
           fi
           # Both sides of a rename count, as in scripts/nix-build-scope.sh.
           changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/product-artifact\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1551,6 +1551,152 @@ jobs:
           cargo nextest run --locked -p test-support --lib
           -E 'test(/^darwin_family::/)'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 3 (D2): an ordinary owned child leaves the ledger as reaped only after
+      # its killed group was confirmed empty, on every path that retires one.
+      - name: Owned-child retirement on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p sandbox --lib
+          -E 'test(/^owned::retire_tests::/)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3b: the clean stop, its signal reader and shutdown watchdog, and the
+      # cold-boot proof on aarch64-darwin.
+      - name: Clean stop, signal reader and shutdown watchdog on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --lib --bin evorch-core
+          -E 'test(/^restart::shutdown_watchdog_tests::/) | test(/^lifecycle::/)
+          | test(/^recovery_service::/) | test(/^darwin_entry_tests::/)
+          | (test(/^restart::tests::clean_stop::/) - test(/idle_sdk_session/))'
+          --success-output immediate --no-tests fail
+      - name: Cold-boot proof and handoff description on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p core-instance -p core-launcher --lib
+          -E 'test(/^cold_boot_proof::/) | test(/^handoff_description::/)'
+          --success-output immediate --no-tests fail
+      - name: Clean cold boot and clean retirement in the runtime on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p runtime --lib
+          -E 'test(/^quiesce::cold_restart_tests::/)
+          | test(/^quiesce::refusal_tests::a_clean_retirement_leaves_the_unstarted_launch_to_the_clean_stop$/)
+          | test(/^sdk_rejection::loop_tests::the_fence_follows_stop_cancel_and_clean_retirement$/)
+          | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3c (D4, owner decision 5): management published on aarch64-darwin with the
+      # status-only restart leaf and the clean-stop ingress; the effects gate, the management CLI
+      # and its connect-only diagnostics.
+      - name: Management on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core -p evorch -p workbench-host -p core-launcher
+          --lib --test public_restart_contracts --test restart_admin
+          -E '(package(evorch-core) & (test(/^admin_composition::/)
+          | test(/^restart::tests::public_stop::/) | binary(public_restart_contracts)))
+          | (package(evorch) & binary(restart_admin))
+          | (package(workbench-host) & (test(/^admin::/)
+          | test(/^ingress::namespaces::lifecycle::quarantine::/)))
+          | (package(core-launcher) & test(/^handoff::diagnostics::/))'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3d: the clean-stop cells of the planned-shutdown watchdog composition; every
+      # other cell needs a planned restart and stays Linux-only.
+      - name: Clean-stop watchdog cells on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
+          --test planned_shutdown_watchdog_composition
+          --success-output immediate --no-tests fail
+
+  # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
+  # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical
+  # path of the same run (the release build alone takes about 20 minutes without a cache). The
+  # path filter is macos-core-lifecycle's plus the web UI scripts.
+  macos-core-product:
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: scope
+        name: Whether this change touches the core lifecycle
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Both sides of a rename count, as in scripts/nix-build-scope.sh.
+          changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
+          if echo "$changed" | grep -qE '^(crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|scripts/(product-artifact|build-web-ui|web-ui-check)\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "no core-lifecycle path changed: the macOS lifecycle cases do not run"
+          fi
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        if: steps.scope.outputs.run == 'true'
+        with:
+          toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.run == 'true'
+        with:
+          shared-key: ${{ runner.os }}-core-product-v1
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: steps.scope.outputs.run == 'true'
+        with:
+          tool: cargo-nextest
+      # The CLI of the version of the `wasm-bindgen` crate in Cargo.lock (K7), for the web UI the
+      # sealed product embeds.
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: steps.scope.outputs.run == 'true'
+        with:
+          tool: wasm-bindgen@0.2.127
+      # ADR 0054 step 3d: the sealed aarch64-darwin product, built as the product-artifact job
+      # builds the Linux one (web UI first, then the release core), and timed against the Linux
+      # critical path.
+      - name: Build the web UI and seal the darwin product
+        if: steps.scope.outputs.run == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          EVORCH_WEB_DIST: ${{ runner.temp }}/web-ui-dist
+        run: |
+          brew install brotli binaryen
+          started=$SECONDS
+          scripts/build-web-ui.sh "$EVORCH_WEB_DIST" > /dev/null
+          web=$((SECONDS - started))
+          scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > "$RUNNER_TEMP/product-env"
+          grep -E '^EVORCH_PRODUCT_(CORE_EXE|MANIFEST)=' "$RUNNER_TEMP/product-env" >> "$GITHUB_ENV"
+          {
+            echo "### Darwin product artifact"
+            echo
+            echo "web UI: $web s, build and seal: $((SECONDS - started - web)) s"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/evorch-product/product-manifest.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the evorch CLI
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          cli=$(cargo build --locked -p evorch --bin evorch --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "evorch"
+                and (.target.kind | index("bin")) and .executable != null) | .executable' | tail -n 1)
+          test -x "$cli"
+          echo "EVORCH_CLI_EXE=$cli" >> "$GITHUB_ENV"
+      # ADR 0054 step 3d: the real evorch CLI against the running sealed product core.
+      - name: The CLI against the sealed product core on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p core-client-e2e --test product_core_admin
+          --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
   # compiled profiles through /usr/bin/sandbox-exec. They are ignored elsewhere,
@@ -1584,7 +1730,7 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
-          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|crates/evorch-core/src/(restart|lifecycle)|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -1730,6 +1876,16 @@ jobs:
           cargo nextest run --locked -p workbench-host
           --test claude_sdk_setup --test claude_sdk_sign_in
           --success-output immediate --no-tests fail
+      # ADR 0054 step 3b: a clean stop on aarch64-darwin retires an idle SDK session (these
+      # need the bundle; the rest of the clean-stop cases run in macos-core-lifecycle).
+      - name: Clean stop of an idle SDK session on macOS
+        if: steps.scope.outputs.run == 'true'
+        env:
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.bundle }}
+        run: >-
+          cargo nextest run --locked -p evorch-core --lib
+          -E 'test(/^restart::tests::clean_stop::/) & test(/idle_sdk_session/)'
+          --success-output immediate --no-tests fail
       - name: Claude Agent SDK survivor test on macOS
         if: steps.scope.outputs.run == 'true'
         env:
@@ -1790,6 +1946,59 @@ jobs:
           cargo nextest run --locked -p providers
           --test claude_agent_sdk_darwin_storage --run-ignored only
           --success-output immediate --no-tests fail
+
+  # #1954 PR (i): the Windows lower layers (single instance, named pipe with peer
+  # authentication). Product code starts no process on Windows (D-NOPROC).
+  windows-lower-layers:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      # The image checks out CRLF by default; the protocol goldens compare LF.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.0
+          components: clippy
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: cargo-nextest
+      - name: Clippy (all targets)
+        run: >-
+          cargo clippy --locked --keep-going --all-targets
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+      # Own target dir: the lint config must not mix with the cached results above.
+      - name: No process start in the Windows product targets (D-NOPROC)
+        if: ${{ !cancelled() }}
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
+          CARGO_TARGET_DIR: target/windows-noproc
+        run: >-
+          cargo clippy --locked --keep-going --lib
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+      - name: Both cross-process launch cases are present
+        if: ${{ !cancelled() }}
+        run: |
+          list=$(cargo test --locked -p core-launcher --test windows_launch -- --list --format terse)
+          printf '%s\n' "$list"
+          test "$(grep -c ': test$' <<<"$list")" -eq 2
+      # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo nextest run --locked --no-tests fail
+          -p windows-security -p core-instance -p core-launcher
+          -p workbench-authority -p workbench-client -p workbench-protocol
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`

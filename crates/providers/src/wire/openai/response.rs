@@ -43,7 +43,10 @@ pub fn from_wire_response(wire: &WireChatResponse) -> Result<ChatResponse, Provi
         .as_ref()
         .or(message.reasoning.as_ref())
         .filter(|text| !text.is_empty())
-        .map(|text| ContentBlock::Reasoning { text: text.clone() })
+        .map(|text| ContentBlock::Reasoning {
+            text: text.clone(),
+            replay: None,
+        })
         .into_iter()
         .collect::<Vec<_>>();
     content.extend(

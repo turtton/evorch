@@ -95,7 +95,10 @@ fn reasoning_response(message: serde_json::Value) -> Vec<ContentBlock> {
 }
 
 fn reasoning(text: &str) -> ContentBlock {
-    ContentBlock::Reasoning { text: text.into() }
+    ContentBlock::Reasoning {
+        text: text.into(),
+        replay: None,
+    }
 }
 
 // Given: reasoning_content / reasoning のみ・両方・空文字 / When: 変換 / Then: streaming と同じ優先順位で Reasoning ブロックになる

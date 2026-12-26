@@ -1,24 +1,44 @@
 //! Process-only test harness: no storage/runtime and no GUI. Every failpoint
 //! uses a control socket acknowledgement rather than a wall-clock delay.
 use core_instance::{ConfigIdentity, Instance, InstanceError, LaunchGuard};
-use core_launcher::{CoreBinary, LaunchStage, Launcher};
+use core_launcher::Launcher;
+#[cfg(unix)]
+use core_launcher::{CoreBinary, LaunchStage};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::Mutex,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use workbench_protocol::{handshake::*, ids::*, wire::InstanceEpoch};
 
-struct Control(Mutex<BufReader<UnixStream>>);
+#[cfg(windows)]
+use std::fs::File as Channel;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Channel;
+
+struct Control(Mutex<BufReader<Channel>>);
 impl Control {
+    #[cfg(unix)]
     fn new(config: &ConfigIdentity) -> Self {
         let path = fs::read_to_string(config.config_dir().join("control")).unwrap();
-        Self(Mutex::new(BufReader::new(
-            UnixStream::connect(path).unwrap(),
-        )))
+        Self(Mutex::new(BufReader::new(Channel::connect(path).unwrap())))
+    }
+    /// The control pipe is wiring between the test and this harness, not the product pipe,
+    /// so it only refuses remote names and grants the server identification.
+    #[cfg(windows)]
+    fn new(config: &ConfigIdentity) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+        let path = fs::read_to_string(config.config_dir().join("control"))?;
+        core_instance::validate_endpoint_path(path.as_ref())?;
+        let pipe = Channel::options()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path)?;
+        Ok(Self(Mutex::new(BufReader::new(pipe))))
     }
     fn point(&self, stage: &str, value: u32) {
         let mut io = self.0.lock().unwrap();
@@ -35,6 +55,17 @@ impl Control {
             "controller closed at {stage}"
         );
     }
+}
+/// Names, on Windows, the step a failure happened in. The error keeps its type, so
+/// `AlreadyRunning` still exits 2.
+fn stage<T, E: std::fmt::Debug>(name: &str, result: Result<T, E>) -> Result<T, E> {
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        eprintln!("harness {} failed at {name}: {e:?}", std::process::id());
+    }
+    #[cfg(unix)]
+    let _ = name;
+    result
 }
 fn main() {
     if let Err(e) = run() {
@@ -54,28 +85,35 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut config = None;
+    #[cfg(unix)]
     let mut fd = None;
     let mut client = false;
     let mut scan = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config-dir" => config = args.next().map(PathBuf::from),
+            #[cfg(unix)]
             "--launch-fd" => fd = Some(args.next().unwrap().parse::<i32>()?),
             "--client" => client = true,
             "--scan" => scan = true,
             _ => panic!("bad arg {a}"),
         }
     }
-    let config = ConfigIdentity::new(&config.unwrap())?;
+    let config = stage("config", ConfigIdentity::new(&config.unwrap()))?;
+    #[cfg(unix)]
     if config.config_dir().join("ignore-sigterm").exists() {
         // Installed before the first control point, so a controller that has
         // seen the process report in knows SIGTERM can no longer end it.
         // SAFETY: SIG_IGN is async-signal-safe and no other thread exists yet.
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     }
+    #[cfg(unix)]
     let control = Control::new(&config);
+    #[cfg(windows)]
+    let control = std::sync::Arc::new(stage("control", Control::new(&config))?);
     if scan {
         // This is an actually exec'd process, not merely an fcntl assertion.
+        #[cfg(unix)]
         for entry in fs::read_dir("/proc/self/fd")? {
             let Ok(path) = fs::read_link(entry?.path()) else {
                 continue;
@@ -87,6 +125,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "leaked {path:?}"
             );
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+            // No launch handle is inherited on Windows: stdin is still the NUL
+            // the controller gave the core.
+            // SAFETY: stdin is live.
+            let kind = unsafe { GetFileType(std::io::stdin().as_raw_handle()) };
+            assert_eq!(kind, FILE_TYPE_CHAR);
+        }
         control.point("scan-clean", 0);
         return Ok(());
     }
@@ -96,6 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .enable_all()
             .build()?;
         let socket = config.socket(&runtime)?;
+        #[cfg(unix)]
         let binary = CoreBinary::explicit(&std::env::current_exe()?)?;
         let cc = workbench_client::ClientConfig::new(
             ClientId::new(format!("c-{}", std::process::id()))?,
@@ -105,9 +154,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 revision: None,
             },
         );
-        let launcher = Launcher::with_socket(config, binary, cc, socket)?
-            .diagnostic_after(std::time::Duration::MAX);
+        let launcher = stage(
+            "connect",
+            Launcher::with_socket(
+                config,
+                #[cfg(unix)]
+                binary,
+                cc,
+                socket,
+            ),
+        )?;
+        #[cfg(unix)]
+        let launcher = launcher.diagnostic_after(std::time::Duration::MAX);
         control.point("client-start", 0);
+        #[cfg(unix)]
         let connected = rt.block_on(launcher.connect_or_start_observed(|s| match s {
             LaunchStage::BeforeSpawn => control.point("before-spawn", 0),
             LaunchStage::Spawned(pid) => control.point("spawned", pid),
@@ -115,6 +175,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             LaunchStage::LifetimeBusy => control.point("lifetime-busy", 0),
             LaunchStage::AlreadyRunning => control.point("already-running", 0),
         }))?;
+        // Windows starts no core: only a running one answers. `MAX` is no deadline
+        // (tokio treats an overflowing one as far future); the test ends the wait.
+        #[cfg(windows)]
+        let connected = {
+            let found = stage(
+                "connect",
+                rt.block_on(launcher.connect_existing(std::time::Duration::MAX)),
+            )?;
+            stage("connect", found.ok_or("no core answered"))?.client
+        };
         control.point(
             "connected",
             connected.server_hello().instance_epoch.0 as u32,
@@ -122,29 +192,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     control.point("inherited", 0);
+    #[cfg(unix)]
     let launch = match fd {
         // SAFETY: owned inherited launch fd, at entry before runtime creation.
         Some(fd) => unsafe { LaunchGuard::adopt(&config, fd)? },
         None => LaunchGuard::acquire(&config)?,
     };
+    #[cfg(windows)]
+    let launch = stage("launch-lock", LaunchGuard::acquire(&config))?;
     control.point("adopted", 0);
     if config.config_dir().join("fail-before-ready").exists() {
         return Err("injected startup failure".into());
     }
-    let instance = Instance::acquire(&launch, &runtime)?;
+    let instance = stage("lifetime", Instance::acquire(&launch, &runtime))?;
     let mut scan = std::process::Command::new(std::env::current_exe()?);
     scan.arg("--scan")
         .arg("--config-dir")
         .arg(config.config_dir());
     assert!(scan.status()?.success());
     control.point("before-ready", 0);
+    #[cfg(unix)]
     let listener = instance.bind()?;
+    #[cfg(unix)]
     listener.set_nonblocking(true)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
+        #[cfg(unix)]
         let listener = tokio::net::UnixListener::from_std(listener)?;
+        // A named pipe is created inside the runtime that serves it.
+        #[cfg(windows)]
+        let mut listener = stage("bind", instance.bind())?;
         let epoch = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
         let mut hello = ServerHello {
             protocol_version: ProtocolVersion::CURRENT,
@@ -171,11 +250,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             value.as_object_mut().unwrap().extend(overrides);
             hello = serde_json::from_value(value)?;
         }
-        instance.publish(epoch)?;
+        stage("publish", instance.publish(epoch))?;
         control.point("ready", 0);
         drop(launch);
         loop {
+            #[cfg(unix)]
             let (mut socket, _) = listener.accept().await?;
+            #[cfg(windows)]
+            let mut socket = stage("accept", listener.accept().await)?;
+            // Lets the test see when every client handle is released.
+            #[cfg(windows)]
+            control.point("accepted", 0);
             if config.config_dir().join("disconnect-before-hello").exists() {
                 // The old owner stays alive after closing just this transport.
                 // The controller releases lifetime only after the new client
@@ -207,6 +292,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let hello = hello.clone();
             let refuse = config.config_dir().join("reject-hello").exists();
+            #[cfg(windows)]
+            let control = control.clone();
             tokio::spawn(async move {
                 let len = socket.read_u32().await.unwrap();
                 assert!(len <= 1024 * 1024);
@@ -228,6 +315,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 socket.write_all(&reply).await.unwrap();
                 let mut buf = [0; 4096];
                 while socket.read(&mut buf).await.unwrap_or(0) != 0 {}
+                #[cfg(windows)]
+                {
+                    drop(socket);
+                    control.point("closed", 0);
+                }
             });
         }
         #[allow(unreachable_code)]

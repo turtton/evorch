@@ -75,7 +75,8 @@
         "workbench-host",
         "workbench-protocol",
         "workbench-web",
-        "process-guard"
+        "process-guard",
+        "windows-security"
       ],
       "features": [
         "storage/unchecked-open",

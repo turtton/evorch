@@ -102,6 +102,7 @@ fn canonical_request_converts_to_anthropic_wire_shape() {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Reasoning {
                     text: "考え中".to_string(),
+                    replay: None,
                 }],
             },
             Message {
@@ -175,6 +176,7 @@ fn user_only_blocks_follow_anthropic_role_constraints() {
                 role: Role::User,
                 content: vec![ContentBlock::Reasoning {
                     text: "内部メモ".to_string(),
+                    replay: None,
                 }],
             },
         ],
@@ -271,7 +273,8 @@ fn wire_response_converts_to_canonical_response() {
                         text: "回答".to_string()
                     },
                     ContentBlock::Reasoning {
-                        text: "思考".to_string()
+                        text: "思考".to_string(),
+                        replay: None,
                     },
                     ContentBlock::ToolUse {
                         id: "toolu_1".to_string(),

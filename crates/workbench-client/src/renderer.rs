@@ -29,9 +29,15 @@
 pub mod observation;
 pub use crate::frames::Frame;
 use crate::{ClientError, WorkbenchClient};
+#[cfg(unix)]
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
+type LocalStream = UnixStream;
+#[cfg(windows)]
+type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
 use workbench_protocol::commands::Command;
 use workbench_protocol::namespaces::artifacts::{ArtifactRef, ArtifactsCommand};
 use workbench_protocol::namespaces::browser::data::{
@@ -138,7 +144,7 @@ async fn send_ack<W: AsyncWrite + Unpin>(write: &mut W, id: u64) -> Result<(), D
 
 /// A data connection that the core offered a channel on and nothing has bound.
 pub struct DataChannel {
-    stream: UnixStream,
+    stream: LocalStream,
     channel: RendererId,
     bind_window_ms: u32,
 }
@@ -149,8 +155,12 @@ impl DataChannel {
     /// # Errors
     /// The socket is unavailable, or the core did not offer a channel (it is
     /// at its limit of unbound connections, or it has no renderer).
+    #[cfg(unix)]
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DataClientError> {
-        let mut stream = UnixStream::connect(path).await?;
+        Self::from_stream(LocalStream::connect(path).await?).await
+    }
+    /// Start the data handshake on an already verified local endpoint.
+    pub async fn from_stream(mut stream: LocalStream) -> Result<Self, DataClientError> {
         stream.write_all(&encode_hello()).await?;
         let meta = expect_record(&mut stream, Kind::Channel).await?;
         let offer = ChannelOffer::decode(&meta)?;
@@ -175,7 +185,7 @@ impl DataChannel {
         self,
         control: &WorkbenchClient,
         command: Command,
-    ) -> Result<UnixStream, DataClientError> {
+    ) -> Result<LocalStream, DataClientError> {
         control.command(command).await?;
         Ok(self.stream)
     }
@@ -249,23 +259,23 @@ impl DataChannel {
 /// dropping the read's future drops, and so closes, the socket at that moment.
 /// Only a read that finished without error hands the stream back.
 struct Link {
-    stream: Option<UnixStream>,
+    stream: Option<LocalStream>,
 }
 impl Link {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: LocalStream) -> Self {
         Self {
             stream: Some(stream),
         }
     }
     /// The stream for one read.
-    fn take(&mut self) -> Result<UnixStream, DataClientError> {
+    fn take(&mut self) -> Result<LocalStream, DataClientError> {
         self.stream.take().ok_or(DataClientError::Closed)
     }
     /// Keeps the stream for the next read when the read succeeded; on an error
     /// it is dropped (closed) here.
     fn give_back<T>(
         &mut self,
-        stream: UnixStream,
+        stream: LocalStream,
         result: Result<T, DataClientError>,
     ) -> Result<T, DataClientError> {
         if result.is_ok() {
@@ -289,7 +299,7 @@ pub struct FrameStream {
 }
 
 impl FrameStream {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: LocalStream) -> Self {
         Self {
             link: Link::new(stream),
             order: SequenceGuard::default(),
@@ -332,7 +342,7 @@ impl FrameStream {
 }
 
 async fn read_frame(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     order: &mut SequenceGuard,
     target: &mut Option<Incarnation>,
     bytes: &mut Vec<u8>,
@@ -385,7 +395,7 @@ pub struct BlobStream {
 }
 
 impl BlobStream {
-    async fn open(mut stream: UnixStream) -> Result<Self, DataClientError> {
+    async fn open(mut stream: LocalStream) -> Result<Self, DataClientError> {
         let meta = expect_record(&mut stream, Kind::BlobStart).await?;
         let start = BlobStart::decode(&meta)?;
         let transfer = Transfer::new(start.transfer_id, start.total_bytes);
@@ -449,7 +459,7 @@ impl BlobStream {
 
 /// `true`: a chunk is now in `body`. `false`: the transfer ended and was acknowledged.
 async fn read_chunk(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     body: &mut Vec<u8>,
     transfer: &mut Transfer,
     id: u64,
@@ -471,5 +481,5 @@ async fn read_chunk(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

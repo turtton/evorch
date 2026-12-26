@@ -1,10 +1,10 @@
 //! Single-thread raw-handoff composition. Only this test target owns fixture
 //! argv; the feature-free product has no clock/fault injection interface.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_stop;
 #[cfg(target_os = "linux")]
 mod composition;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod parent;
 #[cfg(target_os = "linux")]
 const CELLS: &[&str] = &[
@@ -23,18 +23,21 @@ const CELLS: &[&str] = &[
     clean_stop::SIGNAL,
     clean_stop::EXPIRE,
 ];
+/// ADR 0054 step 3: on macOS the clean stop runs, while every other cell needs a planned restart.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const CELLS: &[&str] = &[clean_stop::SIGNAL, clean_stop::EXPIRE];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() {
     if let Err(error) = run() {
         eprintln!("watchdog composition: {error}");
         std::process::exit(1);
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--describe-handoff"] {
@@ -49,6 +52,9 @@ fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
         if matches!(case.as_str(), clean_stop::SIGNAL | clean_stop::EXPIRE) {
             return clean_stop::child(&case);
         }
+        #[cfg(not(target_os = "linux"))]
+        return Err(format!("{case}: a planned-shutdown cell is Linux-only").into());
+        #[cfg(target_os = "linux")]
         return composition::run(args);
     }
     let mut list = false;

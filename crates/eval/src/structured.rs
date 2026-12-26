@@ -354,7 +354,10 @@ mod tests {
     fn the_non_text_summary_has_one_entry_per_kind() {
         // Given: an answer of thousands of reasoning blocks and a few tool calls.
         let mut blocks: Vec<ContentBlock> = (0..5_000)
-            .map(|_| ContentBlock::Reasoning { text: "t".into() })
+            .map(|_| ContentBlock::Reasoning {
+                text: "t".into(),
+                replay: None,
+            })
             .collect();
         blocks.extend((0..3).map(|n| ContentBlock::ToolUse {
             id: n.to_string(),

@@ -50,6 +50,7 @@ mod planner_scratch;
 mod question_listing_schema;
 #[cfg(target_os = "linux")]
 mod quota_hold;
+mod reasoning_replay;
 mod reminder_recurrence_schema;
 mod reminder_tools_schema;
 mod reminder_worker_grant;
@@ -148,6 +149,8 @@ enum SchemaCase {
     /// The Codex tool schemas of this build are strict compatible; the predecessor's were not.
     CodexNullable,
     CodexNullableLite,
+    /// A Chat Completions reasoning with a recorded replay decision crosses a planned handoff.
+    ReasoningReplay,
 }
 
 std::thread_local! {
@@ -573,6 +576,7 @@ async fn recover_case(
         SchemaCase::ApplyPatchDescription | SchemaCase::ApplyPatchDescriptionUnchanged
     );
     let apply_patch_description_change = matches!(schema_case, SchemaCase::ApplyPatchDescription);
+    let reasoning_replay = matches!(schema_case, SchemaCase::ReasoningReplay);
     let plan_schema = matches!(
         schema_case,
         SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
@@ -653,6 +657,10 @@ async fn recover_case(
     } else {
         vec![text_response("completed"), text_response("followup")]
     };
+    if reasoning_replay {
+        let first = script.remove(0).with_chat_reasoning(["HANDOFF_R1"]);
+        script.insert(0, first);
+    }
     if apply_patch_description {
         script.insert(0, apply_patch_description::legacy_call());
     }
@@ -775,6 +783,9 @@ async fn recover_case(
         |_| {},
     );
     let mut current = settings(&h);
+    if reasoning_replay {
+        reasoning_replay::record_decisions(&mut current, model_id);
+    }
     if evaluator {
         let route = current.routing.routes["orchestrator"].clone();
         current.routing.routes.insert("evaluator".into(), route);
@@ -1069,6 +1080,9 @@ async fn recover_case(
     );
     let after_index = before.len();
     let original = flat_tools_body(before.last().unwrap().body.clone());
+    if reasoning_replay {
+        reasoning_replay::assert_recorded(&old_input.request.messages, &original, model_id);
+    }
     for models in current.model_tool_descriptions.values_mut() {
         for tools in models.values_mut() {
             for text in tools.values_mut() {
@@ -1484,6 +1498,9 @@ async fn recover_case(
         );
     }
     let after = &requests[after_index];
+    if reasoning_replay {
+        reasoning_replay::assert_sent_unchanged(&original, after);
+    }
     if lite {
         assert_ne!(
             wait_liveness::sent_tools(&original, true),

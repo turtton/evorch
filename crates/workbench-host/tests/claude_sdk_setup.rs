@@ -39,7 +39,7 @@ use workbench_protocol::{
             AuthCommand, AuthEvent, AuthQuery, AuthReply, LoginInputOutcome, SecretValue,
             StartLogin, SubmitLoginInput,
         },
-        settings::{SettingsQuery, SettingsReply, SettingsRevision},
+        settings::{SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot},
     },
     operation::OperationState,
     queries::{Query, QueryReply},
@@ -186,7 +186,7 @@ impl World {
         }
     }
 
-    fn revision(&self) -> SettingsRevision {
+    fn snapshot(&self) -> SettingsSnapshot {
         match self
             .core()
             .host
@@ -199,9 +199,13 @@ impl World {
             )
             .unwrap()
         {
-            QueryReply::Settings(SettingsReply::Settings(snapshot)) => snapshot.revision,
+            QueryReply::Settings(SettingsReply::Settings(snapshot)) => *snapshot,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn revision(&self) -> SettingsRevision {
+        self.snapshot().revision
     }
 
     fn start_setup(
@@ -408,7 +412,7 @@ async fn another_provider_fixture() {
     world.assert_runs_on_the_sdk("setup-claude-2").await;
 }
 
-// ---- the whole first-run path: empty config, draft sign-in, fetch, save, reload, assistant ----
+// ---- the whole first-run path: empty config, draft sign-in, fetch, save (applied by the save), assistant ----
 
 #[path = "../../runtime/tests/claude_agent_sdk_support/continuity.rs"]
 #[allow(dead_code)]
@@ -418,8 +422,8 @@ use mock::{BYTES_PER_TOKEN, Recorded};
 use workbench_protocol::{
     commands::SendChat,
     namespaces::settings::{
-        FetchProviderModels, ModelInput, ProviderInput, ReloadModels, SaveProvider,
-        SettingsCommand, SettingsEvent, SubscriptionKind,
+        FetchProviderModels, ModelInput, ProviderInput, SaveProvider, SettingsCommand,
+        SettingsEvent, SubscriptionKind,
     },
 };
 
@@ -666,19 +670,13 @@ async fn first_run_fixture() {
         Readiness::Ready(world.profile.account())
     );
 
-    // Reload the models of this core, started without a provider, then the assistant on the
-    // new provider.
-    world.command(Command::Settings(SettingsCommand::ReloadModels(
-        ReloadModels {
-            operation_id: op("reload-1"),
-        },
-    )));
-    let reloaded = world.settings_done("reload-1").await;
-    assert_eq!(
-        reloaded.operation.state,
-        OperationState::Ready,
-        "{reloaded:?}"
-    );
+    // The save applied itself to this core, started without a provider: no reload is needed
+    // before the assistant starts on the new provider (#1750).
+    let snapshot = world.snapshot();
+    assert_eq!(saved.revision.as_ref(), Some(&snapshot.revision));
+    assert_eq!(snapshot.applied_revision.as_ref(), Some(&snapshot.revision));
+    assert!(!snapshot.pending_apply());
+    assert!(snapshot.apply_failure.is_none());
     let mut bus = world.core().runtime.event_bus().subscribe();
     let reply = world.start_setup("setup-1", "claude", &model).unwrap();
     let Some(CommandResult::Conversation(ConversationResult::SetupStarted { project, thread })) =

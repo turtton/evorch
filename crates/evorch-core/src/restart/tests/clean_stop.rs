@@ -433,7 +433,7 @@ async fn unprovable_tools_wait_joins_without_observation_or_tool_results() {
         .unwrap();
     running_then_waiting(&mut events, run).await;
     // The paused clock proves the join does not rely on the 45 s natural cut.
-    let _clock = super::force::ManualClock::pause().await;
+    let _clock = super::ManualClock::pause().await;
     let meta = metadata(&host);
     let operation = core
         .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)

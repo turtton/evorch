@@ -6,15 +6,44 @@ pub mod recipes;
 pub mod targets;
 
 pub(super) fn install(inputs: &Inputs<'_>) {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     inputs.host.admin.install_restart(std::sync::Arc::new(
         crate::restart::public::PublicRestartCoordinator,
     ));
     #[cfg(target_os = "linux")]
-    if let Err(error) = install_linux(inputs) {
+    match install_linux(inputs) {
+        Ok(()) => install_stop(inputs),
         // Registration is fail-closed. Do not publish a partly composed facade.
-        tracing::warn!(%error, "restart leaf not installed");
+        Err(error) => tracing::warn!(%error, "restart leaf not installed"),
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    install_darwin(inputs);
+}
+/// The clean-stop ingress, registered once the restart leaf it reads its epoch from is in.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn install_stop(inputs: &Inputs<'_>) {
+    if let Some(stop) = &inputs.stop {
+        inputs
+            .host
+            .admin
+            .install_clean_stop(std::sync::Arc::new(stop.clone()));
+    }
+}
+/// Until the planned restart (ADR 0054 step 5) the restart leaf answers only the status that a
+/// clean stop reads. Without the stop ingress nothing is installed, so management stays
+/// unpublished instead of offering a stop that cannot run.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn install_darwin(inputs: &Inputs<'_>) {
+    let Some(stop) = &inputs.stop else {
+        return;
+    };
+    inputs.host.admin.install_restart(std::sync::Arc::new(
+        crate::restart::public::PublicRestartCoordinator::new(
+            stop.coordinator().clone(),
+            inputs.host.admin.epoch(),
+        ),
+    ));
+    install_stop(inputs);
 }
 #[cfg(target_os = "linux")]
 fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
@@ -56,9 +85,6 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
             }),
             Arc::new(owner),
         )));
-    if let Some(stop) = &inputs.stop {
-        inputs.host.admin.install_clean_stop(Arc::new(stop.clone()));
-    }
     Ok(())
 }
 

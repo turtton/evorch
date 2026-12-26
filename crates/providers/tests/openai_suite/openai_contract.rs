@@ -157,6 +157,7 @@ fn expected_text_content() -> Vec<ContentBlock> {
     vec![
         ContentBlock::Reasoning {
             text: "Greeting the user.".to_string(),
+            replay: None,
         },
         ContentBlock::Text {
             text: "Hello from OpenAI.".to_string(),

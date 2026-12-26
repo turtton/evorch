@@ -12,7 +12,10 @@ mod deferred;
 mod force;
 pub(crate) use force::ForceRequest;
 pub use force::LifecycleInterrupt;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod cold_restart_tests;
 #[cfg(test)]
 mod fixture;

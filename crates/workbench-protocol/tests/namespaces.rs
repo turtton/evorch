@@ -563,8 +563,10 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // Version 68 added the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
 // `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which a version 67 peer cannot encode or decode, so a
 // version 68 client refuses a version 67 core at the handshake.
-// Version 70 added `LaneReportView::artifact_refs` and `QuestionGroupContextView::unreadable_reports`, which a version 65
-// peer cannot decode, so a version 70 client refuses a version 65 core at the handshake.
+// Version 69 applies every settings save of the user configuration to the running core, so a version 69
+// client refuses a version 68 core, which leaves that to `reload_models`, at the handshake.
+// Version 70 adds typed lane report references and unreadable-report context, so a version 70 client
+// refuses a version 69 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
     assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(70));
@@ -637,6 +639,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(65),
         ProtocolVersion(66),
         ProtocolVersion(67),
+        ProtocolVersion(68),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

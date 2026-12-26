@@ -93,17 +93,17 @@ mod tests {
         }
     }
     fn signals() -> crate::lifecycle::OperatorSignals {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             crate::lifecycle::OperatorSignals::new(crate::signal_test_entry::mask()).unwrap()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         {
             crate::lifecycle::OperatorSignals::new().unwrap()
         }
     }
     async fn masked_child() -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if std::env::var_os("EVORCH_MASKED_TEST_CHILD").is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
             let output = tokio::process::Command::new(std::env::current_exe().unwrap())

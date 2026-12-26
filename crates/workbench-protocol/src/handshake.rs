@@ -163,6 +163,9 @@ impl ProtocolVersion {
     /// Version 68 adds the Features section `RunJs` (`FeatureSection::RunJs`, `FeatureValues::run_js`,
     /// `FeatureSettingsPatch::run_js`, `FeatureSettingsView::run_js`), which an earlier peer cannot
     /// encode or decode (it denies unknown fields and variants).
+    /// Version 69 makes every settings save of the user configuration apply it to the running core;
+    /// an earlier core leaves that to `reload_models`, which a version 69 client offers only after a
+    /// failed apply.
     /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
     /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
     /// fields).

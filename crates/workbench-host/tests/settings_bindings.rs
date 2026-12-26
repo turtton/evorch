@@ -506,6 +506,54 @@ async fn the_view_shows_the_profile_of_the_saved_file() {
     );
 }
 
+// Given: the default configuration, then a second profile / When: each view is read
+// Then: both list the same roles, in order, each with the same categories
+#[tokio::test(flavor = "multi_thread")]
+async fn every_profile_lists_the_same_roles_and_categories_in_order() {
+    const EXPECTED: [(&str, &[&str]); 11] = [
+        ("orchestrator", &[]),
+        ("explorer", &[]),
+        (
+            "worker",
+            &[
+                "quick",
+                "wide",
+                "focused",
+                "module-fix",
+                "visual",
+                "writing",
+                "research",
+            ],
+        ),
+        ("reviewer", &["plan-review", "tool-execution"]),
+        ("roles.web_researcher", &[]),
+        ("roles.planner", &[]),
+        ("roles.advisor", &["requirements", "optimization"]),
+        ("roles.multimodal_looker", &[]),
+        ("roles.evaluator", &[]),
+        ("roles.compactor", &[]),
+        ("roles.image_generator", &[]),
+    ];
+    fn listed(view: &BindingSettingsView) -> Vec<(&str, Vec<&str>)> {
+        view.roles
+            .iter()
+            .map(|role| {
+                let categories = role.categories.iter().map(|c| c.category.as_str());
+                (role.role.as_str(), categories.collect())
+            })
+            .collect()
+    }
+    let expected: Vec<_> = EXPECTED
+        .iter()
+        .map(|(role, categories)| (*role, categories.to_vec()))
+        .collect();
+    let mut f = Fixture::new("");
+    assert_eq!(listed(&f.binding_view(None).unwrap()), expected);
+    let (state, message) = f.create_profile("create-extra", "default", "extra").await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(listed(&f.binding_view(Some("extra")).unwrap()), expected);
+}
+
 // Given: a file that does not load / When: the view is read / Then: it says why and has nothing
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_does_not_load_has_no_view_to_edit() {
@@ -516,8 +564,8 @@ async fn a_file_that_does_not_load_has_no_view_to_edit() {
 }
 
 // Given: two routes / When: one is edited, another added, and a clashing add is tried
-// Then: only the edited route changes, the comment and the cooldown are kept, nothing is
-// applied, and a name that is taken is refused with the file untouched
+// Then: only the edited route changes, the comment and the cooldown are kept, the save is
+// applied by itself, and a name that is taken is refused with the file untouched
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_is_edited_and_added_without_touching_the_rest() {
     let mut f = Fixture::new(TWO_ROUTES);
@@ -537,8 +585,10 @@ async fn a_route_is_edited_and_added_without_touching_the_rest() {
     assert_eq!(config.routing.routes["slow"][0].model.as_deref(), Some("n"));
     assert_eq!(config.routing.cooldown.quota_secs, 7);
     assert!(f.file().contains("# the person's note"));
-    assert_eq!(f.snapshot().applied_revision, applied);
-    assert!(f.snapshot().pending_apply());
+    // The save applied itself: the revision it wrote is the applied one.
+    assert_eq!(f.snapshot().applied_revision, Some(f.snapshot().revision));
+    assert_ne!(f.snapshot().applied_revision, applied);
+    assert!(!f.snapshot().pending_apply());
 
     let (state, message) = f
         .save_route(

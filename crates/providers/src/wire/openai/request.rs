@@ -8,7 +8,6 @@ mod content;
 use content::{content_blocks, tool_result_content};
 #[path = "request_reasoning.rs"]
 mod reasoning;
-use reasoning::ReasoningReplay;
 
 use super::types::{
     WireChatRequest, WireContent, WireFunction, WireFunctionDefinition, WireJsonSchema,
@@ -18,13 +17,15 @@ use super::types::{
 
 /// canonical リクエストを OpenAI Chat Completions リクエストへ変換します。
 ///
-/// Kimi 系モデルでは assistant の [`ContentBlock::Reasoning`] を
-/// `reasoning_content` として再送し、それ以外のモデルでは省略します。tool result の `is_error` は
+/// assistant の [`ContentBlock::Reasoning`] は、ブロックごとに
+/// `reasoning_replay::sends` で送信を決め、送るものだけを `reasoning_content` として再送します。
+/// 同じモデル ID が生成したブロックは生成時の判定に従い、別モデルが生成したブロックと
+/// 印のないブロックは、送信先が Kimi / Moonshot 系のときだけ送ります。tool result の `is_error` は
 /// 対応フィールドがないため失われます。`stream` が真なら usage-only 最終 chunk を
 /// 受け取るため `stream_options.include_usage` も有効にします。
 #[must_use]
 pub fn to_wire_request(request: &ChatRequest, stream: bool) -> WireChatRequest {
-    let reasoning = ReasoningReplay::for_model(&request.model);
+    let dest_legacy = crate::reasoning_replay::legacy(&request.model);
     let mut tools: Vec<_> = request.tools.iter().map(to_wire_tool).collect();
     tools.sort_by(|left, right| left.function.name.cmp(&right.function.name));
     WireChatRequest {
@@ -33,7 +34,7 @@ pub fn to_wire_request(request: &ChatRequest, stream: bool) -> WireChatRequest {
         messages: request
             .messages
             .iter()
-            .flat_map(|message| to_wire_messages(message, reasoning))
+            .flat_map(|message| to_wire_messages(message, &request.model, dest_legacy))
             .collect(),
         tool_choice: (!tools.is_empty() && request.tool_choice == Some(ToolChoice::None))
             .then_some(WireToolChoice::None),
@@ -143,7 +144,7 @@ pub fn from_wire_messages(messages: &[WireMessage]) -> Result<Vec<Message>, Prov
     Ok(canonical)
 }
 
-fn to_wire_messages(message: &Message, reasoning: ReasoningReplay) -> Vec<WireMessage> {
+fn to_wire_messages(message: &Message, dest: &str, dest_legacy: bool) -> Vec<WireMessage> {
     let text = message
         .content
         .iter()
@@ -249,7 +250,7 @@ fn to_wire_messages(message: &Message, reasoning: ReasoningReplay) -> Vec<WireMe
             content: WireContent::Text(text),
         }),
         Role::Assistant => {
-            let reasoning_content = reasoning.content(&message.content);
+            let reasoning_content = reasoning::content(dest, dest_legacy, &message.content);
             (!text.is_empty() || !tool_calls.is_empty() || reasoning_content.is_some()).then(|| {
                 WireMessage::Assistant {
                     content: (!text.is_empty()).then_some(WireContent::Text(text)),

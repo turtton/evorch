@@ -115,7 +115,10 @@ async fn a_stop_after_the_capture_began_is_refused_and_changes_nothing() {
     assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
 
     let events = stop_chat(&host, run, &execution);
-    let expected = if cfg!(target_os = "linux") {
+    let expected = if cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) {
         RejectKind::StopUnconfirmed
     } else {
         RejectKind::Failed

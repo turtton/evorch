@@ -65,6 +65,7 @@ fn compose(
     root: &Path,
     config_root: &Path,
     server: &StreamingMockOpenAi,
+    model_entry: &str,
 ) -> (AgentRuntime, EventReceiver) {
     std::fs::create_dir_all(config_root.join(config::PROJECT_CONFIG_DIR)).unwrap();
     std::fs::write(
@@ -75,7 +76,7 @@ fn compose(
 type = "openai-compatible"
 base_url = "{}"
 api_key_env = "EVORCH_BENCHMARK_CACHE_KEY"
-models = ["{MODEL}"]
+models = [{model_entry}]
 default_model = "{MODEL}"
 [[routing.routes.orchestrator]]
 profile = "local"
@@ -219,10 +220,20 @@ fn requests(server: &StreamingMockOpenAi) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test]
-async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_outputs() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("workspace");
+/// A recorded baseline: a delegating run whose worker child was captured at its first request.
+struct Baseline {
+    root: std::path::PathBuf,
+    capture: Arc<Capture>,
+    checkpoint: BenchmarkCheckpoint,
+    /// The three requests the recorded worker child sent.
+    local: Vec<Value>,
+    runtime: AgentRuntime,
+    server: StreamingMockOpenAi,
+    events: Vec<Event>,
+}
+
+async fn record_baseline(directory: &Path) -> Baseline {
+    let root = directory.join("workspace");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(
         root.join("large.txt"),
@@ -244,14 +255,18 @@ async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_out
         MODEL,
         ["FUTURE_BASELINE_RESULT"],
     ));
-    let baseline = StreamingMockOpenAi::spawn_with_prompt_cache(script);
+    let server = StreamingMockOpenAi::spawn_with_prompt_cache(script);
     let capture = Arc::new(Capture {
         checkpoint: Mutex::new(None),
         snapshot: Mutex::new(None),
-        store: Mutex::new(SnapshotStore::open(&root, &directory.path().join("snapshots")).unwrap()),
+        store: Mutex::new(SnapshotStore::open(&root, &directory.join("snapshots")).unwrap()),
     });
-    let (runtime, mut events) =
-        compose(&root, &directory.path().join("baseline-config"), &baseline);
+    let (runtime, mut events) = compose(
+        &root,
+        &directory.join("baseline-config"),
+        &server,
+        &format!("\"{MODEL}\""),
+    );
     let runtime = runtime
         .with_benchmark_recorder(
             BenchmarkSelector {
@@ -270,10 +285,33 @@ async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_out
     assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
     let events = through_terminal(&mut events, run).await;
     let checkpoint = capture.checkpoint.lock().unwrap().clone().unwrap();
-    let baseline_requests = requests(&baseline);
+    let baseline_requests = requests(&server);
     assert_eq!(baseline_requests.len(), 5);
-    let local = &baseline_requests[1..4];
-    verify_local_prefix(&baseline, local, &events, checkpoint.origin_run_id, false);
+    let local = baseline_requests[1..4].to_vec();
+    Baseline {
+        root,
+        capture,
+        checkpoint,
+        local,
+        runtime,
+        server,
+        events,
+    }
+}
+
+#[tokio::test]
+async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_outputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let Baseline {
+        root,
+        capture,
+        checkpoint,
+        local,
+        runtime,
+        server: baseline,
+        events,
+    } = record_baseline(directory.path()).await;
+    verify_local_prefix(&baseline, &local, &events, checkpoint.origin_run_id, false);
     let old_artifacts = std::fs::read_dir(root.join(".benchmark-tool-output"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -296,6 +334,7 @@ async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_out
         &root,
         &directory.path().join("candidate-config"),
         &candidate,
+        &format!("\"{MODEL}\""),
     );
     let replay = runtime
         .replay_benchmark(
@@ -320,4 +359,116 @@ async fn benchmark_record_and_fresh_replay_preserve_cache_after_bounded_tool_out
         candidate_requests[0], expected,
         "fresh A/A replay restores exact initial messages, settings and tool order"
     );
+}
+
+/// An assistant turn that thinks and calls `read`, and the user turn that answers the call.
+fn reasoning_turn(
+    call: &str,
+    thought: &str,
+    replay: Option<(&str, &str)>,
+) -> [providers::Message; 2] {
+    let mut reasoning = json!({"type": "reasoning", "text": thought});
+    if let Some((model, decision)) = replay {
+        reasoning["replay"] = json!({"model": model, "decision": decision});
+    }
+    [
+        serde_json::from_value(json!({"role": "assistant", "content": [
+            reasoning,
+            {"type": "tool_use", "id": call, "name": "read", "input": {"path": "small.txt"}},
+        ]}))
+        .unwrap(),
+        serde_json::from_value(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_call_id": call,
+             "content": [{"type": "text", "text": "earlier result"}], "is_error": false},
+        ]}))
+        .unwrap(),
+    ]
+}
+
+// E9. Given: a benchmark checkpoint whose history holds four reasoning turns, saved by this
+// model with `preserve` (R_KEEP), by this model with `omit` (R_OMIT), by another model (R_OTHER)
+// and before markers existed (R_LEGACY), and a candidate whose entry for this model is `omit`
+// When: the checkpoint, round-tripped through JSON, is replayed by the real `replay_benchmark`
+// Then: the first request carries only R_KEEP (the decision recorded when it was generated is
+// kept, the candidate's setting concerns only what it generates, and the other two follow the
+// legacy rule for this model, which sends nothing), every call stays paired with its result, the
+// replay's own requests append to each other and reuse the cache.
+#[tokio::test]
+async fn a_replayed_checkpoint_sends_each_recorded_reasoning_under_its_own_decision() {
+    assert!(
+        !providers::reasoning_replay::legacy(MODEL),
+        "the mock model must not be a legacy-rule model for this test to prove anything"
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let Baseline {
+        root,
+        capture,
+        checkpoint,
+        local,
+        runtime,
+        server: baseline,
+        events,
+    } = record_baseline(directory.path()).await;
+    verify_local_prefix(&baseline, &local, &events, checkpoint.origin_run_id, false);
+    capture
+        .store
+        .lock()
+        .unwrap()
+        .restore_all(capture.snapshot.lock().unwrap().as_ref().unwrap())
+        .unwrap();
+    drop(runtime);
+
+    let mut tested = checkpoint.clone();
+    for turn in [
+        reasoning_turn("t-keep", "R_KEEP", Some((MODEL, "preserve"))),
+        reasoning_turn("t-omit", "R_OMIT", Some((MODEL, "omit"))),
+        reasoning_turn("t-other", "R_OTHER", Some(("other-model", "preserve"))),
+        reasoning_turn("t-legacy", "R_LEGACY", None),
+    ] {
+        tested.messages.extend(turn);
+    }
+    tested = serde_json::from_str(&serde_json::to_string(&tested).unwrap()).unwrap();
+    assert_eq!(tested.messages.len(), checkpoint.messages.len() + 8);
+
+    let candidate = StreamingMockOpenAi::spawn_with_prompt_cache(local_script());
+    let (runtime, mut events) = compose(
+        &root,
+        &directory.path().join("candidate-config"),
+        &candidate,
+        &format!(r#"{{ id = "{MODEL}", enabled = true, reasoning_replay = "omit" }}"#),
+    );
+    let replay = runtime
+        .replay_benchmark(
+            tested.clone(),
+            root.clone(),
+            tested.model.preference.clone(),
+        )
+        .unwrap();
+    assert_eq!(runtime.wait(replay).await.unwrap(), AgentRunPhase::Done);
+    let events = through_terminal(&mut events, replay).await;
+    let candidate_requests = requests(&candidate);
+    verify_local_prefix(&candidate, &candidate_requests, &events, replay, true);
+
+    let first = candidate_requests[0]["messages"].as_array().unwrap();
+    assert_eq!(
+        first.len(),
+        local[0]["messages"].as_array().unwrap().len() + 8
+    );
+    let tail = &first[first.len() - 8..];
+    let assistants: Vec<_> = tail.iter().step_by(2).collect();
+    let tool_results: Vec<_> = tail.iter().skip(1).step_by(2).collect();
+    let thoughts: Vec<Option<&str>> = assistants
+        .iter()
+        .map(|message| message["reasoning_content"].as_str())
+        .collect();
+    assert_eq!(thoughts, [Some("R_KEEP"), None, None, None]);
+    for (index, call) in ["t-keep", "t-omit", "t-other", "t-legacy"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(assistants[index]["role"], "assistant");
+        assert_eq!(assistants[index]["tool_calls"][0]["id"], call);
+        assert_eq!(tool_results[index]["role"], "tool");
+        assert_eq!(tool_results[index]["tool_call_id"], call);
+    }
 }

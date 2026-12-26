@@ -1,7 +1,7 @@
 //! Client for the evorch workbench protocol (ADR 0045).
 //!
 //! [`WorkbenchClient`] speaks [`workbench_protocol`] over any [`Transport`]:
-//! a Unix domain socket in production ([`UnixTransport`]) and an in-memory
+//! a Unix domain socket in production (`UnixTransport`) and an in-memory
 //! pipe with a scriptable fake core in tests ([`fake`]).
 //!
 //! Guarantees:
@@ -23,10 +23,10 @@ mod client;
 mod error;
 pub mod fake;
 mod frames;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(unix, windows))]
 pub mod renderer;
-/// A browser has no socket to a renderer; only the frame types the GUI names are here.
-#[cfg(target_arch = "wasm32")]
+/// Targets without desktop IPC have no renderer connection; only the frame types the GUI names are here.
+#[cfg(not(any(unix, windows)))]
 pub mod renderer {
     pub use crate::frames::Frame;
 
@@ -42,5 +42,5 @@ pub use client::{ClientConfig, ConnectionState, StopUpdate, WorkbenchClient};
 pub use error::{ClientError, TransportError};
 pub use subscription::{Subscription, SubscriptionEnd};
 pub use transport::{FrameSink, FrameSource, StreamSink, StreamSource, StreamTransport, Transport};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(unix)]
 pub use transport::{UnixSink, UnixSource, UnixTransport};

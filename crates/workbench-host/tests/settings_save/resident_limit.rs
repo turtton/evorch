@@ -47,6 +47,21 @@ async fn applied_fixture(text: &str) -> Fixture {
     f
 }
 
+/// A change another editor made to the file, read by the core: saved, and not applied.
+async fn edit_outside(f: &mut Fixture, id: &str, text: &str) {
+    std::fs::write(f.dir.path().join("config.toml"), text).unwrap();
+    let state = f
+        .finish(
+            id,
+            SettingsCommand::RefreshSettings(RefreshSettings {
+                operation_id: op(id),
+            }),
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready);
+    assert!(!applied(f));
+}
+
 fn view(f: &Fixture) -> ResidentSessionsView {
     f.snapshot()
         .resident_sessions
@@ -218,12 +233,13 @@ async fn a_limit_another_layer_sets_is_refused_without_a_write_or_a_reload() {
 
 // Given: a reload that is held while it composes the models
 // When: a document save is submitted after the limit save started its reload
-// Then: the document save waits, the hook composed the file holding the new limit, and the
-//       document save runs only after the reload ended
+// Then: the document save waits, the hook composed the file holding the new limit first, and the
+//       document save, which applies itself, is composed after it
 #[tokio::test(flavor = "multi_thread")]
 async fn a_document_save_waits_for_the_reload_the_limit_save_started() {
     let mut f = applied_fixture(CLAUDE).await;
     let revision = f.snapshot().revision;
+    let composed_before = f.reload.composed.lock().unwrap().len();
     *f.reload.held.lock().unwrap() = true;
     f.run(limit_command("set", revision.clone(), 4)).unwrap();
     f.reload.entered.notified().await;
@@ -243,11 +259,15 @@ async fn a_document_save_waits_for_the_reload_the_limit_save_started() {
     *f.reload.held.lock().unwrap() = false;
     f.reload.released.notify_all();
     let set = f.settings.wait_operation(&op("set")).await.unwrap();
-    assert_eq!(set.operation.state, OperationState::Ready);
-    assert_eq!(composed_last(&f), CLAUDE_4);
     let doc = f.settings.wait_operation(&op("doc")).await.unwrap();
+    assert_eq!(set.operation.state, OperationState::Ready);
     assert_eq!(doc.operation.state, OperationState::Ready);
     assert_eq!(f.file(), format!("{CLAUDE_4}# later\n"));
+    assert_eq!(
+        f.reload.composed.lock().unwrap()[composed_before..],
+        [CLAUDE_4.to_owned(), format!("{CLAUDE_4}# later\n")]
+    );
+    assert!(applied(&f));
 }
 
 // Given: no Claude profile on the Agent SDK, then an SDK profile next to a plain provider
@@ -270,18 +290,14 @@ async fn the_view_lists_the_agent_sdk_profiles_and_who_sets_the_limit() {
     );
 }
 
-// Given: a saved change that no reload applied yet
+// Given: a saved change that no reload applied yet (made by another editor)
 // When: the limit is saved
 // Then: the reload applies both, and the file is applied with the new limit running
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_the_limit_applies_other_saved_changes_too() {
     let mut f = applied_fixture(CLAUDE).await;
     let with_local = format!("{CLAUDE}{PROVIDER}");
-    assert_eq!(
-        f.save_document("doc", &with_local).await,
-        OperationState::Ready
-    );
-    assert!(!applied(&f));
+    edit_outside(&mut f, "outside", &with_local).await;
     let reloads = calls(&f);
 
     assert_eq!(set_limit(&mut f, "set", 4).await, OperationState::Ready);
@@ -302,10 +318,7 @@ async fn saving_the_limit_applies_other_saved_changes_too() {
 async fn saving_the_same_limit_still_reloads_a_file_that_is_not_applied() {
     let mut f = applied_fixture(CLAUDE_4).await;
     let with_local = format!("{CLAUDE_4}{PROVIDER}");
-    assert_eq!(
-        f.save_document("doc", &with_local).await,
-        OperationState::Ready
-    );
+    edit_outside(&mut f, "outside", &with_local).await;
     let revision = f.snapshot().revision;
     let reloads = calls(&f);
 

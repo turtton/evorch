@@ -180,7 +180,7 @@ fn to_wire_block(block: &ContentBlock, role: WireRole) -> Option<WireContentBloc
             text: text.clone(),
             cache_control: None,
         },
-        ContentBlock::Reasoning { text } => match role {
+        ContentBlock::Reasoning { text, .. } => match role {
             WireRole::User => WireContentBlock::Text {
                 text: text.clone(),
                 cache_control: None,
@@ -238,7 +238,10 @@ fn from_wire_block(block: WireContentBlock) -> Vec<ContentBlock> {
             ..
         } => ContentBlock::Image { media_type, data },
         WireContentBlock::Text { text, .. } => ContentBlock::Text { text },
-        WireContentBlock::Thinking { thinking } => ContentBlock::Reasoning { text: thinking },
+        WireContentBlock::Thinking { thinking } => ContentBlock::Reasoning {
+            text: thinking,
+            replay: None,
+        },
         WireContentBlock::ToolUse {
             id, name, input, ..
         } => ContentBlock::ToolUse { id, name, input },
@@ -292,6 +295,7 @@ pub(super) fn from_raw_block(block: serde_json::Value) -> Vec<ContentBlock> {
     if kind == "thinking" && block.get("signature").is_none() {
         return vec![ContentBlock::Reasoning {
             text: block["thinking"].as_str().unwrap_or_default().into(),
+            replay: None,
         }];
     }
     let projection = raw_projection(&block);

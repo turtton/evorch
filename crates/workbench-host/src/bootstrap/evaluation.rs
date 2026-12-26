@@ -5,6 +5,8 @@ pub type Reload = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub struct EvaluatorHost {
     pub runtime: OnceLock<runtime::WeakAgentRuntime>,
     pub reload: OnceLock<Reload>,
+    /// The lock of the settings saves, bound by `Areas::new` (#1750).
+    pub writer: OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 impl EvaluatorHost {
     fn live_runtime(&self) -> Result<runtime::AgentRuntime, String> {
@@ -75,6 +77,9 @@ impl eval::evaluator::EvaluatorHost for EvaluatorHost {
             .get()
             .ok_or_else(|| "the models are not composed yet".to_owned())
             .and_then(|reload| reload())
+    }
+    fn config_writer(&self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        self.writer.get().cloned()
     }
 }
 
