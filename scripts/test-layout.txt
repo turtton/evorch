@@ -1,0 +1,32 @@
+# Integration test targets of the crates whose test layout is closed.
+# Read by scripts/check-test-layout.py; see the test-policy skill,
+# "Integration test layout (aggregated crates)".
+#
+# One target per line:
+#   <crate> suite <target>                 tests/<target>/main.rs
+#   <crate> standalone <target> <reason>   tests/<target>.rs
+# <crate> is the directory under crates/. <reason> is one of: harness-false,
+# exact-reexec, process-env, cwd, global-tracing, panic-hook, contract-filter,
+# ci-named, pinned, features, path-bound, envbang.
+
+workbench-host suite commands_suite
+workbench-host suite conversation_suite
+workbench-host suite host_diagnostics_suite
+workbench-host suite host_maintenance_suite
+workbench-host suite host_settings_suite
+workbench-host suite ledger_suite
+workbench-host suite lifecycle_suite
+workbench-host suite queries_suite
+workbench-host suite reads_suite
+workbench-host suite workspace_suite
+
+workbench-host standalone admin_contracts pinned
+workbench-host standalone agent_observation_lifecycle ci-named
+workbench-host standalone claude_sdk_setup exact-reexec
+workbench-host standalone claude_sdk_sign_in ci-named
+workbench-host standalone conversation_plan_reads contract-filter
+workbench-host standalone owned_graphs_admin pinned
+workbench-host standalone q2_disposal_retention harness-false
+workbench-host standalone quarantine_admin pinned
+workbench-host standalone recovery_disposal pinned
+workbench-host standalone settings_save global-tracing
