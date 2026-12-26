@@ -474,7 +474,8 @@ Its product Rust cache also started empty, because the debuginfo variables chang
 its seal step still took 20.1 minutes against 24.1. In the warm run both caches were restored, and
 the seal step took 9.8 minutes. Between the two runs `main` added suites to `macos-core-lifecycle`
 and `macos-seatbelt`; the compile step of `macos-core-lifecycle` took about 12 to 13 minutes in
-both. The jobs of the warm run still waited 69 to 78 minutes for a macOS slot. The `darwin-release` directory is near its limit (298 to 301 MiB against 320 MiB).
+both. The jobs of the warm run still waited 69 to 78 minutes for a macOS slot. The
+`darwin-release` directory is near its limit (298 to 301 MiB against 320 MiB).
 sccache keeps it under that limit by evicting the least recently used entries, so a larger build
 loses hits instead of failing; if the hit rate of the seal step drops, raise the limit and the
 reservation of `darwin-release` in `scripts/sccache-ci.sh`.
