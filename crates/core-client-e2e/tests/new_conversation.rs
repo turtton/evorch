@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use egui::Key;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -411,7 +411,11 @@ impl Desktop {
         self.harness.run_steps(2);
         self.harness.key_down(Key::Enter);
         self.harness.step();
-        assert_eq!(self.bubbles_with(text), 1, "in the frame of the key press");
+        assert_eq!(
+            self.bubbles_with(text),
+            1,
+            "in the frame of the key press: {text}"
+        );
         self.harness.key_up(Key::Enter);
         self.harness.step();
         assert_eq!(self.commands.len(), before);
@@ -466,8 +470,15 @@ async fn a_sent_message_shows_one_bubble_in_the_click_frame_and_ends_with_one_co
         .next()
         .unwrap()
         .click();
+    // The heading can precede the project's review default. Until the shield is enabled,
+    // Enter defers the first send instead of showing a sending bubble.
     desktop
-        .until(|d| d.shows_part("What should we do in "))
+        .until(|d| {
+            d.shows_part("What should we do in ")
+                && d.harness
+                    .query_all_by_label_contains("Sandbox review: ")
+                    .any(|shield| !shield.accesskit_node().is_disabled())
+        })
         .await;
 
     desktop.send_and_follow("first nonce 7f3a").await;
