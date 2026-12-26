@@ -266,6 +266,20 @@ impl World {
         }
     }
 
+    /// Makes the checkpoint writes that match `condition` fail with a real SQLITE_FULL.
+    fn fill_checkpoints(&self, condition: &str) {
+        rusqlite::Connection::open(self._dir.path().join("rejection.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE full_probe(id INTEGER PRIMARY KEY AUTOINCREMENT);
+                 INSERT INTO full_probe(id) VALUES(9223372036854775807);
+                 CREATE TRIGGER disk_full BEFORE UPDATE ON run_contexts
+                 WHEN NEW.terminal_phase = 'Checkpoint' AND {condition}
+                 BEGIN INSERT INTO full_probe(id) VALUES(NULL); END;"
+            ))
+            .unwrap();
+    }
+
     fn chat(&self, config: RunConfig) -> RunId {
         self.runtime
             .delegate_chat(
@@ -433,6 +447,38 @@ async fn a_pair_that_cannot_be_saved_is_not_released() {
     assert!(reason.contains("not confirmed saved"), "{reason}");
     assert_eq!(world.provider.asked().len(), 1);
     assert!(world.provider.fence().is_none());
+}
+
+// Given: a store that is full for the checkpoint of the pair, or of the answer to the release
+// When: the run ends because that save is not confirmed
+// Then: the reason carries the storage error behind it
+#[tokio::test]
+async fn an_unsaved_rejection_names_the_storage_error() {
+    for (release, expected) in [(false, NOT_SAVED), (true, RELEASE_NOT_SAVED)] {
+        let mut provider = Provider::new(
+            vec![batch(&["toolu_a"], 0), text("done")],
+            Some(held(&["toolu_a"])),
+        );
+        provider.hold_release = release;
+        let mut world = World::new(provider, true);
+        if !release {
+            // The initial context holds the input alone, so only the pair's save fails.
+            world.fill_checkpoints("NEW.message_count > 1");
+        }
+        let run = world.chat(RunConfig::default());
+        if release {
+            world.provider.in_flight.notified().await;
+            world.fill_checkpoints("1");
+            world.provider.proceed.notify_one();
+        }
+        let reason = world.until(run, AgentRunPhase::Error).await;
+        assert!(reason.starts_with(expected), "{reason}");
+        assert!(
+            reason.contains("SQLite error: database or disk is full"),
+            "{reason}"
+        );
+        assert_eq!(world.provider.asked().len(), 1 + usize::from(release));
+    }
 }
 
 // Given: a provider that no longer holds the batch when the release is armed

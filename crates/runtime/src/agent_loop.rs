@@ -2688,10 +2688,21 @@ impl LoopState {
             if !self.checkpoint_uninterrupted() {
                 return;
             }
-            let snapshot = match self.save_checkpoint() {
+            let mut write_error = None;
+            let snapshot = match self.save_checkpoint(&mut write_error) {
                 Ok(snapshot) => snapshot,
+                Err(error @ crate::restore::SnapshotError::AssistantReference(_)) => {
+                    self.finish_persistence_error(
+                        "Cannot persist required checkpoint state",
+                        error,
+                    );
+                    return;
+                }
                 Err(error) => {
-                    self.finish_error(format!("Cannot persist required checkpoint state: {error}"));
+                    self.finish_unsaved(
+                        &format!("Cannot persist required checkpoint state: {error}"),
+                        write_error,
+                    );
                     return;
                 }
             };
@@ -2702,7 +2713,7 @@ impl LoopState {
                     snapshot,
                     crate::checkpoint::SnapshotReference::RunContext { .. }
                 ) {
-                    self.finish_error(crate::sdk_rejection::NOT_SAVED.to_owned());
+                    self.finish_unsaved(crate::sdk_rejection::NOT_SAVED, write_error);
                     return;
                 }
                 self.release_next = true;
@@ -2714,7 +2725,7 @@ impl LoopState {
             {
                 // The answer to a release that is not confirmed saved ends the run: the saved
                 // history still ends in the pair, and only the terminal save can commit the answer.
-                self.finish_error(crate::sdk_rejection::RELEASE_NOT_SAVED.to_owned());
+                self.finish_unsaved(crate::sdk_rejection::RELEASE_NOT_SAVED, write_error);
                 return;
             }
             if continues {
@@ -3231,10 +3242,13 @@ impl LoopState {
         u64::try_from(crate::restore::conversation_len(&self.context.messages)).ok()
     }
 
+    /// `write_error` receives the error of a failed write that is only diagnosed here, for a
+    /// caller that ends the run because nothing was saved.
     fn save_checkpoint(
         &self,
+        write_error: &mut Option<String>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
-        let snapshot = self.save_checkpoint_reference()?;
+        let snapshot = self.save_checkpoint_reference(write_error)?;
         // A store-backed run must record unknown shell effects before another
         // round can proceed, including failed or skipped writes. A standalone
         // runtime without a run store has no durable checkpoint obligation.
@@ -3259,6 +3273,7 @@ impl LoopState {
 
     fn save_checkpoint_reference(
         &self,
+        write_error: &mut Option<String>,
     ) -> Result<crate::checkpoint::SnapshotReference, crate::restore::SnapshotError> {
         match crate::restore::persist_checkpoint(self) {
             Ok(snapshot) => {
@@ -3274,6 +3289,7 @@ impl LoopState {
             Err(error) => {
                 tracing::warn!(run_id = %self.task.run_id, %error, "context checkpoint failed");
                 self.snapshot_diagnostic(&error);
+                *write_error = Some(error.to_string());
                 Ok(crate::checkpoint::SnapshotReference::none(
                     crate::checkpoint::SnapshotNoneReason::WriteFailed,
                 ))
@@ -3449,6 +3465,15 @@ impl LoopState {
         let cause = cause.to_string();
         self.finish_error(format!("{context}: {cause}"));
         self.persistence_failure.get_or_insert(cause);
+    }
+
+    /// Ends a run that cannot go on without a save: with [`Self::finish_persistence_error`]
+    /// when a write failed, and with `reason` alone when none was made.
+    fn finish_unsaved(&mut self, reason: &str, write_error: Option<String>) {
+        match write_error {
+            Some(cause) => self.finish_persistence_error(reason, cause),
+            None => self.finish_error(reason.to_owned()),
+        }
     }
 
     /// Draws the batch that completed after an SDK checkpoint (A6) before the request that
