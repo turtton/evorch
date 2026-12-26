@@ -1919,6 +1919,7 @@ jobs:
         workbench-client
         workbench-protocol
         sandbox
+        storage
         renderer-ipc
         test-socket-dir
         browser-cef
@@ -1962,6 +1963,10 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
+        # storage accepts only a long-named database path; the runner's TEMP is a short name.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           read -ra crates <<<"$WINDOWS_CRATES"
           cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \

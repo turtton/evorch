@@ -112,7 +112,7 @@ impl Database {
     /// file must first be opened (and so migrated) by the current evorch.
     pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open_with_flags(
-            path,
+            crate::db::checked_db_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         Self::checked(conn)
@@ -129,6 +129,7 @@ impl Database {
     /// # Errors
     /// Fails like [`Database::open_read_only`].
     pub fn open_read_only_immutable(path: &Path) -> Result<Self, StorageError> {
+        let path = crate::db::checked_db_path(path)?;
         let text = path
             .to_str()
             .ok_or(StorageError::OutOfRange("database path is not UTF-8"))?;
@@ -171,7 +172,8 @@ impl Database {
     /// so the side files are found next to the file that was checked.
     ///
     /// # Errors
-    /// Fails like [`Database::open_read_only`], and when the side files are not there.
+    /// Fails like [`Database::open_read_only`], and when the side files are not there. Refused
+    /// on platforms other than Unix.
     pub fn open_live_read_only(path: &Path) -> Result<Self, StorageError> {
         Self::open_live_read_only_with(path, || {})
     }
@@ -186,6 +188,14 @@ impl Database {
         Self::open_live_read_only_with(path, after_checks)
     }
 
+    #[cfg(not(unix))]
+    fn open_live_read_only_with(_: &Path, _: impl FnOnce()) -> Result<Self, StorageError> {
+        Err(StorageError::OutOfRange(
+            "reading a live database is not supported on this platform",
+        ))
+    }
+
+    #[cfg(unix)]
     fn open_live_read_only_with(
         path: &Path,
         after_checks: impl FnOnce(),
