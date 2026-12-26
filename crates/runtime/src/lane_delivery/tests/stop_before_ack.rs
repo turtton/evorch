@@ -93,29 +93,84 @@ fn assert_stopped_drive(outcome: LaneDeliveryOutcome) {
     );
 }
 
+/// How often a group line is in the lead's durable history.
+fn group_lines_in_history(f: &Fixture, lead: RunId) -> usize {
+    let record = f
+        .runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_record(lead)
+        .unwrap()
+        .unwrap();
+    serde_json::from_str::<Vec<Message>>(&record.messages_json)
+        .unwrap()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if text.starts_with(NOTICE_PREFIX) => Some(text),
+            _ => None,
+        })
+        .flat_map(|text| text.lines())
+        .filter(|line| line.starts_with(r#"{"question_group":"#))
+        .count()
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    ReadyReport,
+    QuestionGroup,
+}
+
 #[tokio::test]
 async fn stop_between_receipt_and_ack_keeps_notice_pending_until_explicit_resume_reclaims_it() {
     integration::MANUAL_SOURCES
-        .scope((), stop_between_receipt_and_ack(false))
+        .scope((), stop_between_receipt_and_ack(false, Source::ReadyReport))
         .await;
 }
 
 #[tokio::test]
 async fn shutdown_stop_between_receipt_and_ack_keeps_notice_pending_across_cold_restart() {
     integration::MANUAL_SOURCES
-        .scope((), stop_between_receipt_and_ack(true))
+        .scope((), stop_between_receipt_and_ack(true, Source::ReadyReport))
+        .await;
+}
+
+#[tokio::test]
+async fn a_question_group_accepted_before_a_stop_is_presented_once() {
+    integration::MANUAL_SOURCES
+        .scope(
+            (),
+            stop_between_receipt_and_ack(false, Source::QuestionGroup),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn a_question_group_accepted_before_a_shutdown_is_presented_once_after_a_cold_restart() {
+    integration::MANUAL_SOURCES
+        .scope(
+            (),
+            stop_between_receipt_and_ack(true, Source::QuestionGroup),
+        )
         .await;
 }
 
 /// `cold`: the shutdown Stop path, then a new process whose user continue is the
 /// resume. Otherwise an operator Stop and a continue in the same process.
-async fn stop_between_receipt_and_ack(cold: bool) {
+async fn stop_between_receipt_and_ack(cold: bool, source: Source) {
     // Manual sources: only the drives below claim, so the barrier owns the
     // receipt → Stop → ACK order and no scheduled drive can ACK in between.
     let mut f = Fixture::new();
     let (lead, host) = f.lead().await;
     let lane = f.lane(lead, "stop-before-ack").await;
-    f.report(&lane, Some(1), LaneStatus::Ready);
+    match source {
+        Source::ReadyReport => f.report(&lane, Some(1), LaneStatus::Ready),
+        Source::QuestionGroup => {
+            f.ask_group(&lane, 0, 2);
+        }
+    }
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     let drive = AFTER_RECEIPT_BARRIER.scope(
         gate.clone(),
@@ -173,6 +228,13 @@ async fn stop_between_receipt_and_ack(cold: bool) {
     assert_eq!(f.receipts(), 1);
     assert!(!pending_destination(&f));
     assert_eq!(presented_in_history(&f, lead), 1);
+    assert_eq!(
+        group_lines_in_history(&f, lead),
+        match source {
+            Source::ReadyReport => 0,
+            Source::QuestionGroup => 1,
+        }
+    );
     assert_never_duplicated_in_requests(&f);
     f.runtime.stop(lead, crate::StopScope::SelfOnly).unwrap();
     f.runtime.wait(lead).await.unwrap();
