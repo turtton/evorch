@@ -1835,6 +1835,10 @@ mod unreadable_rows {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_secret_shaped_lane_id_is_counted_and_neither_the_reply_nor_the_log_shows_it() {
+        // With only one dispatcher, tracing-core can cache Interest::never if another
+        // test reaches the same warning first without a subscriber. Keep a second
+        // dispatcher alive so registration considers our thread-local subscriber too.
+        let _unscoped = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let (logs, _guard) = capture_logs();
         let f = Fixture::new(2).await;
         let broken = f.lanes[0].lane_id.clone();
