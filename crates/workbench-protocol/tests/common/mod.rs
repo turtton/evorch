@@ -604,6 +604,7 @@ pub fn message(content: MessageContent) -> CommittedMessage {
         role: MessageRole::Assistant,
         content,
         tool: None,
+        submission_id: None,
         context_len: None,
         compaction: None,
         reminder: None,

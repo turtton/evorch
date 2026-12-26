@@ -271,6 +271,7 @@ fn older_history_prepends_but_refresh_replaces_without_reordering_old_pages() {
             text: index.to_string(),
         },
         tool: None,
+        submission_id: None,
         context_len: None,
         presentation: None,
         compaction: None,

@@ -719,6 +719,11 @@ pub struct CommittedMessage {
     pub index: Sequence,
     pub role: MessageRole,
     pub content: MessageContent,
+    /// The submission this user row was accepted as: the id of the core's input receipt, which is
+    /// the composer's `SendChat::submission_id` for a message a client sent. Present only on `User`
+    /// rows read from an input receipt; absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<SubmissionId>,
     /// Non-system messages through this turn; present exactly on `TurnBoundary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_len: Option<MessageCount>,
@@ -739,6 +744,12 @@ pub struct CommittedMessage {
 impl CommittedMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.content.validate("content")?;
+        if self.submission_id.is_some() && self.role != MessageRole::User {
+            return Err(ValidationError::Inconsistent {
+                field: "submission_id",
+                reason: "only a user row is a submission",
+            });
+        }
         match (self.role, &self.reminder) {
             (MessageRole::Reminder, Some(delivery)) if delivery.receiver_run == self.run => {}
             (MessageRole::Reminder, _) | (_, Some(_)) => {
