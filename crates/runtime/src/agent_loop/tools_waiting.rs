@@ -384,7 +384,7 @@ impl LoopState {
     /// Nothing is sent here and no call is dispatched.
     ///
     /// A summary that cannot be made leaves the history as it was and ends the run with the
-    /// reason, the user's message staying in its history.
+    /// reason, the input staying in its history.
     async fn summarize_finished_run(&mut self) -> bool {
         use crate::sdk_finished as finished;
         let Some(plan) = self.sdk_finished.take() else {
@@ -456,6 +456,10 @@ impl LoopState {
         }
         let reason = match error {
             crate::compaction::CompactionError::Finished(reason) => reason,
+            other if self.task.parent.is_some() => {
+                let shown = other.to_string();
+                finished::refused_child_summary(&run, &shown, stop_refusal_guidance(&shown, false))
+            }
             other => {
                 let shown = other.to_string();
                 let unconfirmed =

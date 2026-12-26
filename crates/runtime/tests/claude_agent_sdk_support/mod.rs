@@ -906,6 +906,59 @@ impl Rig {
     }
 }
 
+/// Has the live `parent` chat call its own `send` tool to `child` with `text`, and returns what
+/// the tool returned to the parent's model. The `]` of the arguments are escaped, so that the
+/// mock takes the whole of them as the one call's input.
+pub async fn parent_tool_send(
+    rig: &Rig,
+    events: &mut event_bus::EventReceiver,
+    parent: RunId,
+    child: RunId,
+    text: &str,
+) -> String {
+    let args = json!({"run_id": child.to_string(), "message": text})
+        .to_string()
+        .replace(']', "\\u005d");
+    let before = rig.mock.requests().len();
+    rig.runtime
+        .send_message(parent, format!("relay [call-tool:send:{args}]"))
+        .expect("the parent takes its input");
+    loop {
+        until_phase(events, parent, AgentRunPhase::Waiting).await;
+        if let Some(output) = sent_tool_output(&rig.mock.requests()[before..], text) {
+            return output;
+        }
+    }
+}
+
+/// The result of the `send` call that carried `text`, in the latest request that holds it.
+fn sent_tool_output(requests: &[mock::Recorded], text: &str) -> Option<String> {
+    requests.iter().rev().find_map(|request| {
+        let blocks: Vec<&Value> = request.body["messages"]
+            .as_array()?
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .collect();
+        let call = blocks.iter().rev().find(|block| {
+            block["type"] == "tool_use"
+                && block["name"] == "mcp__evorch__send"
+                && block["input"]["message"] == text
+        })?;
+        let result = blocks
+            .iter()
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == call["id"])?;
+        Some(match &result["content"] {
+            Value::String(output) => output.clone(),
+            parts => parts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+        })
+    })
+}
+
 /// Waits for the next approval request of a tool call.
 pub async fn until_approval(events: &mut event_bus::EventReceiver) {
     loop {

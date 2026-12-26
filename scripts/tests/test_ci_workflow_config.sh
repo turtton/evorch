@@ -52,6 +52,10 @@
 #     attempt, decides and saves, after the guard tests and the upload; the one
 #     job that retires generations (sccache-prune) is the only one with
 #     actions: write and is not part of the `ci` gate.
+# 11. One RUSTFLAGS value: every workflow entry is the same, and the dev shell of
+#     flake.nix appends its mold flag only when no linker is named yet, so it
+#     leaves CI's value alone and applying it twice changes nothing. A different
+#     string makes cargo check or build the same source again.
 # Each check also fails on a mutated copy of the real files.
 # shellcheck disable=SC2016 # the workflow expression is matched literally
 set -euo pipefail
@@ -340,7 +344,7 @@ check_scheduling() { # <ci.yml>
   # docs-schema starts after the producer, browser-e2e after quick-checks; every
   # other job keeps the needs it had.
   declare -A expected=(
-    [ci]='docs-schema dylint lint macos-core-lifecycle macos-core-product macos-seatbelt otel product-artifact quick-checks release-expiry scope-gate tests windows-lower-layers '
+    [ci]='docs-schema dylint lint macos-core-lifecycle macos-core-product macos-scope macos-seatbelt otel product-artifact quick-checks release-expiry scope-gate tests windows-lower-layers '
     [dylint]=''
     [release-expiry]='scope-gate '
     [docs-schema]='product-artifact '
@@ -675,7 +679,8 @@ sccache_action=.github/actions/sccache/action.yml
 sccache_script=scripts/sccache-ci.sh
 # The steps that may set the compiler wrapper: "<job>|<step name>". A later
 # purpose adds its build steps here.
-sccache_wrapper_steps='product-artifact|Build and seal the product artifact
+sccache_wrapper_steps='macos-core-product|Seal the darwin product
+product-artifact|Build and seal the product artifact
 release-expiry|Build the release expiry test binaries and check their cells (no product needed)
 tests|Prepare real caller SIGKILL matrix dependencies
 tests|Build and list the runtime test inventory'
@@ -893,8 +898,8 @@ check_sccache_workflow() { # <ci.yml>
     bad=1
   fi
   # Only the intended jobs mention sccache at all (the other jobs and groups stay as they were).
-  if [[ "$(grep -lE 'actions/sccache|scripts/sccache-(ci|generations)\.sh|SCCACHE_|RUSTC_WRAPPER' "$dir"/* | sed 's|.*/||' | sort | tr '\n' ' ')" != 'product-artifact release-expiry sccache-prune tests ' ]]; then
-    echo "sccache appears in jobs other than product-artifact, release-expiry, sccache-prune and tests" >&2
+  if [[ "$(grep -lE 'actions/sccache|scripts/sccache-(ci|generations)\.sh|SCCACHE_|RUSTC_WRAPPER' "$dir"/* | sed 's|.*/||' | sort | tr '\n' ' ')" != 'macos-core-product product-artifact release-expiry sccache-prune tests ' ]]; then
+    echo "sccache appears in jobs other than macos-core-product, product-artifact, release-expiry, sccache-prune and tests" >&2
     bad=1
   fi
   if grep -q 'sccache' .github/workflows/core-gui-visual.yml; then
@@ -913,9 +918,13 @@ check_sccache_workflow() { # <ci.yml>
     "matrix.group == 'runtime'" "always() && matrix.group == 'runtime'" "$push_first && matrix.group == 'runtime' && matrix.shard == 1" \
     'scripts/wait-product-artifact.sh' 'name: Remaining tests' 'name: test-inventory-${{ matrix.group }}' || bad=1
   check_sccache_tests "$dir/tests" || bad=1
+  # The darwin product: the core build only (the CLI and the test binaries do not use sccache),
+  # saved after the product's tests.
+  check_sccache_writer "$dir/macos-core-product" darwin-release 'name: Seal the darwin product' 'scripts/product-artifact.sh build' 2 - 'always()' "$push_first" \
+    'name: Build the evorch CLI' 'name: Cold cache scenarios on macOS' || bad=1
   # The one cache save of each writer; nothing else saves a cache.
-  if [[ "$(grep -c 'actions/cache/save@' "$ci")" != 3 ]]; then
-    echo "the cache saves of the workflow are the three sccache saves of product-artifact, release-expiry and the tests job" >&2
+  if [[ "$(grep -c 'actions/cache/save@' "$ci")" != 4 ]]; then
+    echo "the cache saves of the workflow are the four sccache saves of product-artifact, release-expiry, the tests job and macos-core-product" >&2
     bad=1
   fi
   # The debug CEF helper and renderer never see the wrapper or the server settings.
@@ -939,7 +948,7 @@ check_sccache_workflow() { # <ci.yml>
   if grep -q 'pull_request_target' "$ci"; then echo "the workflow must not run on pull_request_target" >&2; bad=1; fi
   [[ "$(grep -E '^    if:' "$f")" == "    if: \${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}" ]] \
     || { echo "sccache-prune must run exactly for a main push that was not cancelled" >&2; bad=1; }
-  [[ "$(job_needs "$f")" == 'product-artifact release-expiry tests ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact, release-expiry, tests)" >&2; bad=1; }
+  [[ "$(job_needs "$f")" == 'macos-core-product product-artifact release-expiry tests ' ]] || { echo "sccache-prune must need the writer jobs (macos-core-product, product-artifact, release-expiry, tests)" >&2; bad=1; }
   if grep -E '^    needs:' "$dir/ci" | grep -q 'sccache-prune'; then echo "the ci gate must not need sccache-prune" >&2; bad=1; fi
   [[ "$(grep -c '^      - ' "$f")" == 2 ]] || { echo "sccache-prune must be a checkout and the prune step only" >&2; bad=1; }
   if grep -qE '^ *ref:' "$f"; then echo "sccache-prune must check out the main commit it runs for, not another ref" >&2; bad=1; fi
@@ -965,7 +974,62 @@ check_one_sccache_composite() {
   [[ "$(find .github/actions -mindepth 1 -maxdepth 1 -name '*sccache*' | wc -l | tr -d ' ')" == 1 ]]
 }
 
+check_rustflags_agree() { # <workflow>...
+  local file values bad=0
+  for file in "$@"; do
+    # One grep on the file: piped into `grep -q`, pipefail would turn the early
+    # exit into a miss. Comment lines do not count.
+    if grep -Eq '^[[:space:]]*(RUSTFLAGS=|[^#[:space:]].*RUSTFLAGS=)' "$file"; then
+      echo "$file: RUSTFLAGS is assigned in a command; set the common value in env" >&2
+      bad=1
+    fi
+  done
+  values=$(sed -n 's/^ *RUSTFLAGS: *//p' "$@" | sort -u)
+  if [[ -z "$values" || "$(wc -l <<< "$values")" -ne 1 ]]; then
+    echo "the workflows do not use one RUSTFLAGS value:" >&2
+    sed 's/^/  /' <<< "$values" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# The shell lines of the dev shell's mold addition, with Nix's ''${ unescaped.
+mold_snippet() { # <flake.nix>
+  sed -n '/# evorch:mold-rustflags:begin/,/# evorch:mold-rustflags:end/p' "$1" | sed "s/''\\\${/\\\${/g"
+}
+
+check_mold_rustflags() { # <flake.nix> <ci.yml>
+  local flake=$1 ci=$2 snippet ci_flags dev=' -C link-args=-fuse-ld=mold' case_ input want got bad=0
+  local assignment='(^|[^_A-Z])RUSTFLAGS='
+  snippet=$(mold_snippet "$flake")
+  [[ -n "$snippet" ]] || { echo "no mold snippet between the markers in $flake" >&2; return 1; }
+  grep -q 'optionalString pkgs.stdenv.hostPlatform.isLinux' <<< "$(grep -B1 'evorch:mold-rustflags:begin' "$flake")" \
+    || { echo "the mold snippet must stay Linux only" >&2; bad=1; }
+  [[ "$(grep -cE "$assignment" "$flake")" == "$(grep -cE "$assignment" <<< "$snippet")" ]] \
+    || { echo "$flake assigns RUSTFLAGS outside the mold snippet" >&2; bad=1; }
+  ci_flags=$(sed -n 's/^ *RUSTFLAGS: *"\(.*\)"$/\1/p' "$ci" | sed -n 1p)
+  [[ -n "$ci_flags" ]] || { echo "no RUSTFLAGS in $ci" >&2; return 1; }
+  # "<value on entry>|<value in the dev shell>"
+  for case_ in \
+    "$ci_flags|$ci_flags" \
+    "|${dev# }" \
+    "-Zsanitizer=address|-Zsanitizer=address$dev" \
+    "-C link-arg=-fuse-ld=lld|-C link-arg=-fuse-ld=lld" \
+    "-C linker=clang -C link-arg=--ld-path=/opt/ld|-C linker=clang -C link-arg=--ld-path=/opt/ld"; do
+    input=${case_%%|*}
+    want=${case_#*|}
+    # A shell entered from inside the dev shell runs the lines again.
+    got=$(env -i RUSTFLAGS="$input" "$BASH" -euc "$snippet"$'\n'"$snippet"$'\n''printf %s "${RUSTFLAGS-}"')
+    if [[ "$got" != "$want" ]]; then
+      echo "dev shell RUSTFLAGS for '$input': '$got', expected '$want'" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
 ci=.github/workflows/ci.yml
+visual=.github/workflows/core-gui-visual.yml
 groups=scripts/ci-test-groups.json
 fails=0
 ok() { # <description> <command...>
@@ -1004,6 +1068,8 @@ ok "there is one sccache composite" check_one_sccache_composite
 ok "the sccache composite restores and starts, pinned, without saving or writing GITHUB_ENV" check_sccache_action "$sccache_action" "$sccache_script"
 ok "sccache: wrapper, order, statistics, save decision and retirement are wired as intended" check_sccache_workflow "$ci"
 ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes "$ci" "$sccache_script" scripts/sccache-generations.sh
+ok "the workflows use one RUSTFLAGS value" check_rustflags_agree .github/workflows/*.yml
+ok "the dev shell keeps CI's RUSTFLAGS and adds mold only once" check_mold_rustflags flake.nix "$ci"
 
 # The same checks reject drift.
 mutate() { # <name> <sed-script> <file>
@@ -1073,16 +1139,18 @@ mutate ci-browser-quick.yml 's/needs: \[scope-gate, quick-checks\]/needs: scope-
 rejects "browser-e2e without quick-checks" check_scheduling "$work/ci-browser-quick.yml"
 awk '/^  tests:/ { on = 1 } on && /^    needs: scope-gate$/ && !done { print "    needs: [scope-gate, quick-checks]"; done = 1; next } { print }' "$ci" > "$work/ci-tests-needs.yml"
 rejects "another job gaining a needs" check_scheduling "$work/ci-tests-needs.yml"
-mutate ci-agg-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
+mutate ci-agg-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
 rejects "an aggregate that stops needing tests" check_scheduling "$work/ci-agg-needs.yml"
-mutate ci-agg-expiry.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
+mutate ci-agg-expiry.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
 rejects "an aggregate that stops needing release-expiry" check_scheduling "$work/ci-agg-expiry.yml"
-mutate ci-agg-macos.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
+mutate ci-agg-macos.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-core-lifecycle, macos-core-product, windows-lower-layers]/' "$ci"
 rejects "an aggregate that stops needing macos-seatbelt" check_scheduling "$work/ci-agg-macos.yml"
-mutate ci-agg-lifecycle.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-product, windows-lower-layers]/' "$ci"
+mutate ci-agg-lifecycle.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-product, windows-lower-layers]/' "$ci"
 rejects "an aggregate that stops needing macos-core-lifecycle" check_scheduling "$work/ci-agg-lifecycle.yml"
 mutate ci-agg-product.yml 's/macos-core-lifecycle, macos-core-product, windows-lower-layers\]/macos-core-lifecycle, windows-lower-layers]/' "$ci"
 rejects "an aggregate that stops needing macos-core-product" check_scheduling "$work/ci-agg-product.yml"
+mutate ci-agg-macos-scope.yml 's/release-expiry, macos-scope, macos-seatbelt/release-expiry, macos-seatbelt/' "$ci"
+rejects "an aggregate that stops needing macos-scope" check_scheduling "$work/ci-agg-macos-scope.yml"
 mutate ci-agg-dylint.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema/needs: [quick-checks, scope-gate, lint, docs-schema/' "$ci"
 rejects "an aggregate that stops needing dylint" check_scheduling "$work/ci-agg-dylint.yml"
 awk '/^  dylint:/ { on = 1 } on && /^    runs-on: / && !done { print "    needs: scope-gate"; done = 1 } { print }' "$ci" > "$work/ci-dylint-needs.yml"
@@ -1314,7 +1382,7 @@ mutate ci-sc-save-extra.yml "s/if: \${{ steps.sccache-gate.outputs.save == 'true
 rejects "a save condition widened with ||" check_sccache_workflow "$work/ci-sc-save-extra.yml"
 mutate ci-sc-prune-ref.yml 's|^          persist-credentials: false$|          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}|' "$ci"
 rejects "a retirement job that checks out another ref" check_sccache_workflow "$work/ci-sc-prune-ref.yml"
-mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers, sccache-prune]/' "$ci"
+mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, macos-scope, macos-seatbelt, macos-core-lifecycle, macos-core-product, windows-lower-layers, sccache-prune]/' "$ci"
 rejects "the ci gate needing the retirement job" check_sccache_workflow "$work/ci-sc-prune-needs.yml"
 rejects "the ci gate needing the retirement job (scheduling)" check_scheduling "$work/ci-sc-prune-needs.yml"
 mutate ci-sc-prune-run.yml 's|run: scripts/sccache-generations.sh prune|run: gh cache delete --all|' "$ci"
@@ -1359,9 +1427,11 @@ mutate_job ci-sx-purpose.yml release-expiry 's/purpose: expiry/purpose: product-
 rejects "expiry: the purpose of the other writer" check_sccache_workflow "$work/ci-sx-purpose.yml"
 mutate_job ci-sx-env.yml release-expiry 's|run: scripts/sccache-ci.sh finish expiry|run: scripts/sccache-ci.sh finish expiry \&\& echo X=1 >> "$GITHUB_ENV"|' "$ci"
 rejects "expiry: one more GITHUB_ENV write" check_sccache_workflow "$work/ci-sx-env.yml"
-mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, tests]/' "$ci"
+mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [macos-core-product, product-artifact, tests]/' "$ci"
 rejects "a retirement job that does not follow release-expiry" check_sccache_workflow "$work/ci-sx-prune-needs.yml"
-mutate_job ci-sx-prune-tests.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, release-expiry]/' "$ci"
+mutate_job ci-sd-prune-needs.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [product-artifact, release-expiry, tests]/' "$ci"
+rejects "a retirement job that does not follow macos-core-product" check_sccache_workflow "$work/ci-sd-prune-needs.yml"
+mutate_job ci-sx-prune-tests.yml sccache-prune 's/needs: \[macos-core-product, product-artifact, release-expiry, tests\]/needs: [macos-core-product, product-artifact, release-expiry]/' "$ci"
 rejects "a retirement job that does not follow the tests job (the runtime-debug writer)" check_sccache_workflow "$work/ci-sx-prune-tests.yml"
 
 
@@ -1456,8 +1526,22 @@ mutate sc-action-path.yml 's|^        path: \${{ steps.plan.outputs.dir }}$|    
 rejects "a restore path that differs from the plan" check_sccache_action "$work/sc-action-path.yml" "$sccache_script"
 mutate sc-script-version.sh 's/^version=0.18.0$/version=0.19.0/' "$sccache_script"
 rejects "an sccache version other than the pinned one" check_sccache_action "$sccache_action" "$work/sc-script-version.sh"
-mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release expiry runtime-debug)$/installed_purposes=(product-release expiry runtime-debug nix-check)/' scripts/sccache-generations.sh
+mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release expiry runtime-debug darwin-release)$/installed_purposes=(product-release expiry runtime-debug darwin-release nix-check)/' scripts/sccache-generations.sh
 rejects "a retirement that knows a purpose CI does not use" check_sccache_purposes "$ci" "$sccache_script" "$work/sc-gen-purposes.sh"
+
+# A step-level value that the cache wiring check does not look at, and a second workflow.
+mutate ci-flags-step.yml 's|^          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"$|          RUSTFLAGS: "-C link-args=-fuse-ld=mold"|' "$ci"
+rejects "a step with other RUSTFLAGS" check_rustflags_agree "$work/ci-flags-step.yml"
+mutate visual-flags.yml 's|^      RUSTFLAGS: .*$|      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"|' "$visual"
+rejects "a second workflow with other RUSTFLAGS" check_rustflags_agree "$ci" "$work/visual-flags.yml"
+mutate ci-flags-run.yml 's|^        run: cargo clippy --workspace |        run: RUSTFLAGS=-Dwarnings cargo clippy --workspace |' "$ci"
+rejects "RUSTFLAGS assigned in a command" check_rustflags_agree "$work/ci-flags-run.yml"
+mutate flake-always.nix 's/\*-fuse-ld=\* | \*--ld-path=\*) ;;/never) ;;/' flake.nix
+rejects "an unconditional mold append" check_mold_rustflags "$work/flake-always.nix" "$ci"
+mutate flake-mold-only.nix 's/\*-fuse-ld=\* | \*--ld-path=\*) ;;/*-fuse-ld=mold*) ;;/' flake.nix
+rejects "a mold append that overrides another linker" check_mold_rustflags "$work/flake-mold-only.nix" "$ci"
+mutate flake-second.nix 's/^\( *\)# evorch:mold-rustflags:end$/&\n\1export RUSTFLAGS="$RUSTFLAGS -C link-args=-fuse-ld=mold"/' flake.nix
+rejects "a second RUSTFLAGS assignment in the dev shell" check_mold_rustflags "$work/flake-second.nix" "$ci"
 
 
 if ((fails > 0)); then

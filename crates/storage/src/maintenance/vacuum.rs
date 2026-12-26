@@ -88,6 +88,12 @@ pub(super) fn vacuum_with(
     if !path.is_file() {
         return Err(invalid("database does not exist"));
     }
+    crate::db::checked_db_path(path)?;
+    if options.apply
+        && let Some(backup) = &options.backup
+    {
+        offline::check_new_backup(path, backup)?;
+    }
     let _lease = if options.apply {
         let lease = offline::lease_file(path)?;
         lease.try_lock().map_err(|error| {
@@ -135,7 +141,10 @@ pub(super) fn vacuum_with(
         return Ok(summary);
     }
     drop(conn);
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = Connection::open_with_flags(
+        crate::db::checked_db_path(path)?,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
     conn.busy_timeout(Duration::ZERO)?;
     conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
     conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")

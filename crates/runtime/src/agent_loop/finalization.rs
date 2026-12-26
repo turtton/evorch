@@ -97,6 +97,8 @@ impl LoopState {
                         self.finalization_error(format!(
                             "terminal context snapshot failed: {error}"
                         ));
+                        self.persistence_failure
+                            .get_or_insert_with(|| error.to_string());
                     }
                     (
                         crate::checkpoint::SnapshotReference::none(
@@ -108,10 +110,13 @@ impl LoopState {
             }
         };
         if uncertain && !saved {
-            self.finalization_error(
-                "unobserved shell effects require a durable terminal snapshot; resources retained"
-                    .into(),
-            );
+            let refused =
+                "unobserved shell effects require a durable terminal snapshot; resources retained";
+            // This replaces the reason set above, so it has to keep the storage error.
+            self.finalization_error(match &self.persistence_failure {
+                Some(cause) => format!("{refused}: {cause}"),
+                None => refused.into(),
+            });
         }
         // Never clear active authority when shell effects cannot be recorded.
         if self.run_state.phase() == event_bus::AgentRunPhase::Error
@@ -121,6 +126,7 @@ impl LoopState {
                 &self.lane_failure_episode,
                 storage::lane_delivery::RUNTIME_FAILED,
                 self.interrupted() != Some(crate::InterruptKind::Cancel),
+                self.persistence_failure.as_deref(),
             )
         {
             runtime.lane_delivery_diagnostic(

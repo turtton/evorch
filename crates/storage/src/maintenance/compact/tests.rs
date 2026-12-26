@@ -686,6 +686,8 @@ fn compression_uses_writer_policy_and_recomputes_accounting() {
     }
 }
 
+// providers does not build on Windows yet (#1954).
+#[cfg(unix)]
 #[test]
 fn compaction_leaves_saved_conversations_byte_identical_and_foreign_keys_intact() {
     // Conversations are `run_messages` rows whose skeletons are compressed when written,
@@ -1045,7 +1047,8 @@ fn accounting_days_and_invalid_wall_clocks_are_independent_delta_boundaries() {
     }
     db.conn
         .execute_batch(
-            "UPDATE events SET wall_clock_ns=CASE id WHEN 1 THEN -2 WHEN 2 THEN -1
+            // Multiples of 100 ns: Windows `SystemTime` cannot hold anything finer.
+            "UPDATE events SET wall_clock_ns=CASE id WHEN 1 THEN -200 WHEN 2 THEN -100
          WHEN 3 THEN 0 ELSE 86400000000000 END;",
         )
         .unwrap();

@@ -34,6 +34,7 @@ use crate::queries::{Pager, error, protected_text, revision, storage_error, text
 pub struct ExecutionArea {
     runtime: Option<AgentRuntime>,
     pager: Pager,
+    plan_links: plan::PlanLinkSkips,
     projection: Option<ProjectionSource>,
     side_questions: Option<side_commands::SideQuestions>,
 }
@@ -157,7 +158,7 @@ impl ExecutionArea {
         let runtime = self.runtime()?;
         q.validate(&workbench_protocol::handshake::WireLimits::default())
             .map_err(WorkbenchError::from)?;
-        if let Some(reply) = plan::query(runtime, q)? {
+        if let Some(reply) = plan::query(runtime, &self.plan_links, q)? {
             return Ok(QueryReply::Execution(reply));
         }
         let reply = match q {

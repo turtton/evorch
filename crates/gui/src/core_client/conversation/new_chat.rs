@@ -80,6 +80,20 @@ pub(super) fn new_chat(
                         .response
                         .rect
                         .height();
+                    if io.web_outbox.desktop() {
+                        let held = pane
+                            .held
+                            .as_ref()
+                            .filter(|held| held.thread == *thread)
+                            .map(|held| held.text.as_str());
+                        crate::core_client::web_shell::outbox::show_desktop(
+                            ui,
+                            io.web_outbox,
+                            thread,
+                            held,
+                            effects,
+                        );
+                    }
                     super::new_conversation_wall(ui);
                     // What /help and a usage error answer, which no transcript is here to show.
                     if let Some(notices) = pane.notices.get(thread.as_str()) {

@@ -1469,7 +1469,7 @@
           "const": "auto"
         },
         {
-          "description": "Skips execution review for shell escalation, out-of-boundary file operations,\nweb_fetch, browser_navigate, and browser_upload_file. Sandbox, network,\nand upload checks remain active, as do independent consent requirements.",
+          "description": "Skips execution review for shell escalation, out-of-boundary file operations,\nweb_fetch, browser_navigate, and browser_upload_file. Agent shell commands run\nwithout the sandbox or its CPU quota, and web_fetch and web_search without\nNetworkGuard's HTTPS and link-local/CGNAT/fe80 address checks. Tool policy Deny,\nthe browser and MCP network checks, upload checks, size limits, credential checks\nand independent consent requirements remain.",
           "type": "string",
           "const": "yolo"
         }

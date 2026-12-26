@@ -21,6 +21,15 @@ slow-timeout = { period = "240s", terminate-after = 1, grace-period = "30s" }
 filter = 'binary(=core_browser_expiry)'
 slow-timeout = { period = "420s", terminate-after = 1, grace-period = "30s" }
 
+# crates/providers/tests/claude_agent_sdk_bridge
+# the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest: the ignored effort
+# measurement runs 201 real Claude Code turns (40 launch models at 5 levels, 4 at a time); on the
+# 3-vCPU macOS runner it took 141 to 177 s when it passed and was cut at 180 s five times between
+# 2026-12-25 and 12-26. Hang detection stays with the runner, only later. Only this test.
+[[profile.default.overrides]]
+filter = 'binary(=claude_agent_sdk_bridge) & test(=the_pinned_cli_carries_the_levels_it_reports_and_the_guard_names_the_rest)'
+slow-timeout = { period = "600s", terminate-after = 1, grace-period = "30s" }
+
 # crates/providers/tests/claude_agent_sdk_real_account: the ignored real-account check of ADR 0053
 # step 6 waits up to 30 minutes for the owner to give the sign-in code, then runs one turn.
 [[profile.default.overrides]]

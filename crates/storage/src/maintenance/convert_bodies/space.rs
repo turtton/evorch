@@ -35,7 +35,10 @@ pub(super) fn place(directory: &Path) -> Result<Place<'_>, StorageError> {
             .map_err(|error| StorageError::Io(error.to_string()))?
             .dev()
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let volume = windows_security::volume_serial(directory)
+        .map_err(crate::maintenance::writer_leases::io)?;
+    #[cfg(not(any(unix, windows)))]
     let volume = 0;
     Ok(Place { directory, volume })
 }
@@ -146,8 +149,12 @@ pub(super) fn require(needs: &[VolumeNeed]) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Where SQLite puts scratch files (`SQLITE_TMPDIR`, then `TMPDIR`, else `/var/tmp`).
+/// Where SQLite puts scratch files (`SQLITE_TMPDIR`, then `TMPDIR`, else `/var/tmp`; on
+/// Windows the temporary directory of the process).
 pub(super) fn scratch_directory() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::temp_dir();
+    }
     for name in ["SQLITE_TMPDIR", "TMPDIR"] {
         if let Some(path) = std::env::var_os(name).map(PathBuf::from)
             && path.is_dir()

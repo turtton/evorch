@@ -947,6 +947,7 @@ mod tests {
             revision: workbench_protocol::wire::Revision(3),
             progress: progress(3, 2, 1, 1, 8),
             updated_at_unix_ms: None,
+            lane_leaves: 0,
         };
         assert_eq!(
             band_label(Some(&summary)),
@@ -962,6 +963,7 @@ mod tests {
             revision: workbench_protocol::wire::Revision(0),
             progress: PlanProgress::default(),
             updated_at_unix_ms: None,
+            lane_leaves: 0,
         };
         assert_eq!(band_label(Some(&summary)), NOT_PLANNED);
         assert_eq!(band_label(None), NOT_PLANNED);

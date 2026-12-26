@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::envelope::parse_envelope;
 use super::error::SearchError;
 use crate::mcp::wire::{accept_headers, request};
-use crate::network_guard::{NetworkGuard, NetworkGuardError};
+use crate::network_guard::{DestinationChecks, NetworkGuard, NetworkGuardError};
 
 /// 単発 design lock における JSON-RPC request id。
 pub const REQUEST_ID: i64 = 1;
@@ -39,6 +39,17 @@ pub trait McpTransport: Send + Sync {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpToolSuccess, SearchError>;
+
+    /// [`McpTransport::call_tool`] with the caller's destination checks. A transport that
+    /// does not go through a [`NetworkGuard`] has none to apply.
+    async fn call_tool_with(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        _checks: DestinationChecks,
+    ) -> Result<McpToolSuccess, SearchError> {
+        self.call_tool(tool_name, arguments).await
+    }
 }
 
 /// [`NetworkGuard`] 経由で MCP endpoint に単発 tools/call を送る transport。
@@ -70,6 +81,16 @@ impl McpTransport for NetworkGuardMcpTransport {
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpToolSuccess, SearchError> {
+        self.call_tool_with(tool_name, arguments, DestinationChecks::Enforced)
+            .await
+    }
+
+    async fn call_tool_with(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        checks: DestinationChecks,
+    ) -> Result<McpToolSuccess, SearchError> {
         let body = request(
             REQUEST_ID,
             "tools/call",
@@ -81,7 +102,7 @@ impl McpTransport for NetworkGuardMcpTransport {
         let headers = accept_headers(self.extra_headers.clone());
         let response = self
             .guard
-            .post_json(&self.endpoint, headers, &body)
+            .post_json_with(&self.endpoint, headers, &body, checks)
             .await
             .map_err(map_guard_error)?;
         if !response.status.is_success() {

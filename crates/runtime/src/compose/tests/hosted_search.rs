@@ -177,6 +177,7 @@ async fn an_unreported_search_usage_is_absent_not_zero() {
         .unwrap();
     let options = SearchOptions {
         max_results: Some(1),
+        ..Default::default()
     };
 
     let result = provider.search("unreported", &options).await.unwrap();
@@ -217,6 +218,7 @@ async fn concurrent_searches_retain_each_runs_profile_auth_model_and_effort() {
         .unwrap();
     let options = SearchOptions {
         max_results: Some(1),
+        ..Default::default()
     };
     let (a, b) = tokio::join!(a.search("alpha", &options), b.search("beta", &options));
     for result in [a.unwrap(), b.unwrap()] {

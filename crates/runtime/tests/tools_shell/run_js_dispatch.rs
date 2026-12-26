@@ -1633,3 +1633,72 @@ async fn without_the_stop_the_same_run_acknowledges_the_command_and_ends_cleanly
             .all(|call| call.call_id != "unobserved-shell-jobs")
     }));
 }
+
+/// Runs commands directly and counts the starts it was asked to wrap.
+#[derive(Default)]
+struct CountingSandbox(std::sync::atomic::AtomicUsize);
+
+impl sandbox::Sandbox for CountingSandbox {
+    fn wrap(
+        &self,
+        spec: sandbox::CommandSpec,
+    ) -> Result<sandbox::WrappedCommand, sandbox::SandboxError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DirectSandbox::new_unchecked().wrap(spec)
+    }
+}
+
+// Given: a run_js program that starts a shell command / When: it runs in yolo, or in auto
+// Then: the child command runs on the host only in yolo, and nothing is reviewed
+#[tokio::test]
+async fn a_child_shell_follows_yolo_and_stays_isolated_otherwise() {
+    let script = format!(
+        r#"printf '%s\n' '{{"type":"tool_call","id":1,"name":"shell","args":{{"command":"true"}}}}'
+read -r reply
+{DONE_WITH_REPLY}"#
+    );
+    for (mode, wraps) in [
+        (config::EscalationApproval::Yolo, (0, 1)),
+        (config::EscalationApproval::Auto, (1, 0)),
+    ] {
+        let bus = Arc::new(EventBus::new(256));
+        let run_sandbox = Arc::new(CountingSandbox::default());
+        let host = Arc::new(CountingSandbox::default());
+        let mut executor = ToolExecutor::with_standard_tools(Arc::clone(&bus), run_sandbox.clone());
+        executor
+            .register(Arc::new(RunJs::with_launcher(worker(&script))))
+            .unwrap();
+        let executor = Arc::new(executor);
+        let model = Arc::new(ScriptedModel::new(
+            [run_js_call("js-1"), finish()].into_iter().map(Ok),
+        ));
+        let runtime = AgentRuntime::new(Arc::clone(&bus), executor.clone(), model.clone());
+        executor.set_shell_escalation(runtime.shell_escalation_gate(), host.clone());
+        runtime.set_run_js_settings(enabled());
+        runtime.set_sandbox_escalation(mode, false);
+
+        let events = run(
+            &Fixture {
+                runtime,
+                bus,
+                model: model.clone(),
+            },
+            Role::Worker,
+        )
+        .await;
+
+        assert_eq!(
+            started(&events, "shell")
+                .iter()
+                .map(|(_, parent)| *parent)
+                .collect::<Vec<_>>(),
+            [Some("js-1")],
+            "{mode:?}"
+        );
+        let count = |sandbox: &CountingSandbox| sandbox.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((count(&run_sandbox), count(&host)), wraps, "{mode:?}");
+        assert_eq!(model.observed().await.len(), 2, "no review request");
+        let reply = result_text(&model, "js-1").await;
+        assert!(reply.contains(r#""exit_code":0"#), "{reply}");
+    }
+}

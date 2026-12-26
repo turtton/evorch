@@ -34,6 +34,57 @@ fn answer_presentation_fits_the_claim_reserves() {
 }
 
 #[tokio::test]
+async fn a_waiting_report_about_notified_questions_adds_no_milestone() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "asking").await;
+    f.finish(lead).await;
+    let group = f.ask_group(&lane, 0, 2);
+    f.waiting(&lane, vec![group]);
+
+    assert_eq!(
+        f.drive().await,
+        LaneDeliveryOutcome::Delivered { notifications: 2 }
+    );
+    f.runtime.wait(lead).await.unwrap();
+
+    let kinds: Vec<String> = f
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if text.starts_with(LANE_NOTICE_HEADER) => Some(text),
+            _ => None,
+        })
+        .flat_map(|text| text.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| v["kind"]["kind"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(kinds, ["question", "question"]);
+    let listed = f
+        .storage
+        .handle()
+        .lane_list(storage::lanes::LaneListRequest {
+            lead_thread_id: "delivery-lead".into(),
+            policy: None,
+            cursor: None,
+            limit: 20,
+            include_closed: false,
+        })
+        .unwrap()
+        .items;
+    assert_eq!(
+        listed[0].latest_report.as_ref().unwrap().status,
+        LaneStatus::Waiting
+    );
+}
+
+#[tokio::test]
 async fn unavailable_forwarded_answer_is_receipted_with_other_input_and_not_replayed() {
     super::integration::MANUAL_SOURCES
         .scope((), unavailable_answer_receipt_repair())

@@ -19,7 +19,7 @@
   };
   # No `follows`: it keeps its own nixpkgs / fenix / crane so that the cargo
   # package is the derivation turtton/cargo pushes to attic.
-  inputs.turtton-cargo.url = "github:turtton/cargo/v0.103.0-9-turtton.6";
+  inputs.turtton-cargo.url = "github:turtton/cargo/v0.103.0-9-turtton.7";
 
   outputs =
     { self, nixpkgs, flake-utils, crane, fenix, ... }@inputs:
@@ -1066,7 +1066,16 @@
             ''}
             # devShell 内だけ mold でリンクする(nix 外のビルドには影響しない)。
             # 呼び出し元の既存 RUSTFLAGS(sanitizer 等)は保持して追記する。
-            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "export RUSTFLAGS=\"\${RUSTFLAGS:+$RUSTFLAGS }-C link-args=-fuse-ld=mold\""}
+            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              # evorch:mold-rustflags:begin (run by scripts/tests/test_ci_workflow_config.sh)
+              # リンカの指定(CI の mold 指定や別のリンカ)が既にあれば追記しない:
+              # RUSTFLAGS が1文字でも違うと同じソースを再び check / build する。
+              case "''${RUSTFLAGS-}" in
+                *-fuse-ld=* | *--ld-path=*) ;;
+                *) export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C link-args=-fuse-ld=mold" ;;
+              esac
+              # evorch:mold-rustflags:end
+            ''}
             # 各 worktree は自分の target/ を使い、コンパイル結果は sccache で共有する
             # (場所と容量は sccache の既定値: Linux は ~/.cache/sccache、10 GiB)。
             # incremental な workspace crate はキャッシュされず、依存 crate が再利用される。

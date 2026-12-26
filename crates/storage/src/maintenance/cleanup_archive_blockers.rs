@@ -14,7 +14,8 @@
 mod apply;
 mod backup;
 mod sidebar;
-#[cfg(test)]
+// Windows refuses both commands until they are ported (#1954, unit W1b).
+#[cfg(all(test, unix))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,14 +254,26 @@ pub(super) fn require_current_schema(conn: &Connection) -> Result<u32, StorageEr
     Ok(version)
 }
 
+/// Both commands are refused on Windows before any file is touched: their plan and backup
+/// handling is not ported yet (#1954, unit W1b).
+pub(super) fn require_supported_platform() -> Result<(), StorageError> {
+    if cfg!(windows) {
+        return Err(invalid(
+            "cleanup-archive-blockers is not supported on Windows yet",
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the plan's subject read-only and returns the plan. Nothing is created or changed.
 ///
 /// # Errors
-/// The database is in use, has a non-empty WAL, is not at the current schema, or a file
-/// changed while it was read.
+/// The platform is Windows, the database is in use, has a non-empty WAL, is not at the current
+/// schema, or a file changed while it was read.
 pub fn preview_archive_blocker_cleanup(
     options: &CleanupPreviewOptions,
 ) -> Result<CleanupPlan, StorageError> {
+    require_supported_platform()?;
     let _lease = preview_lease(&options.db)?;
     let (conn, files) = read_only_preview_connection(&options.db)?;
     let schema_version = require_current_schema(&conn)?;

@@ -9,6 +9,8 @@
 mod claude_agent_sdk_support;
 #[path = "claude_agent_sdk_summary/false_checkpoint.rs"]
 mod false_checkpoint;
+#[path = "claude_agent_sdk_summary/finished_child.rs"]
+mod finished_child;
 #[path = "claude_agent_sdk_summary/finished_continuation.rs"]
 mod finished_continuation;
 #[path = "claude_agent_sdk_summary/finished_redo.rs"]
@@ -3311,12 +3313,14 @@ async fn a_saved_run_whose_sdk_record_cannot_be_looked_for_is_refused_not_compac
     };
     assert_eq!(run_id, saved.run.to_string());
     saved.assert_nothing_changed(&mut events);
+    // Subscribed before the resume: a `Waiting` published before the subscription would never
+    // reach this receiver, and the wait below would hang.
+    let mut live = saved.process.bus.subscribe();
     saved
         .process
         .runtime
         .resume_chat(saved.run, run_config())
         .unwrap();
-    let mut live = saved.process.bus.subscribe();
     until_phase(&mut live, saved.run, AgentRunPhase::Waiting).await;
     saved
         .process

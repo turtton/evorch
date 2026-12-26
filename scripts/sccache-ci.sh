@@ -4,7 +4,7 @@
 # a main push is saved. The generations (the listing of saved archives and
 # their retirement) are scripts/sccache-generations.sh.
 #
-# Usage (purpose: product-release, expiry or runtime-debug):
+# Usage (purpose: product-release, expiry, runtime-debug or darwin-release):
 #   sccache-ci.sh plan <purpose>      print the action outputs: version, dir, size, prefix, key
 #   sccache-ci.sh start <purpose>     start the sccache server with the purpose's directory and limit
 #   sccache-ci.sh checkpoint <purpose> <label>
@@ -41,6 +41,7 @@ limit_mib() {
     product-release) echo 320 ;;
     expiry) echo 184 ;;
     runtime-debug) echo 344 ;;
+    darwin-release) echo 320 ;;
     *) return 1 ;;
   esac
 }
@@ -49,6 +50,7 @@ reserve_mib() {
     product-release) echo 328 ;;
     expiry) echo 192 ;;
     runtime-debug) echo 352 ;;
+    darwin-release) echo 328 ;;
     *) return 1 ;;
   esac
 }
@@ -107,6 +109,14 @@ checkpoint() {
   echo "sccache running totals ($purpose) $line" >> "$summary" || echo "sccache-ci: the summary could not be written" >&2
 }
 
+du_bytes() { # <dir>: "<bytes>\t<dir>"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    du -sk "$1" | awk -F '\t' '{ printf "%d\t%s\n", $1 * 1024, $2 }'
+  else
+    du -sb "$1"
+  fi
+}
+
 finish() {
   local stats="$RUNNER_TEMP/sccache-$purpose-stats.json" known=false stopped=false stop_error='' size_bytes size_error du_out stop_out
   : "${SCCACHE_DIR:?SCCACHE_DIR is required}"
@@ -127,7 +137,9 @@ finish() {
   [[ -z "$stop_error" ]] || echo "sccache-ci: $stop_error" >&2
   # Only a measurement that succeeded is a size; a failed one is recorded as such
   # and keeps the archive from being saved, never counting as an empty directory.
-  if du_out=$(du -sb "$SCCACHE_DIR" 2>&1) && size_bytes=$(cut -f1 <<< "$du_out") && [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
+  # The BSD du of macOS has no -b: there the size is the allocated KiB, an upper
+  # bound of the apparent size, so the reservation check stays on the safe side.
+  if du_out=$(du_bytes "$SCCACHE_DIR" 2>&1) && size_bytes=$(cut -f1 <<< "$du_out") && [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
     size_error=''
   else
     size_bytes=null

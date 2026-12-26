@@ -36,10 +36,10 @@ use sha2::{Digest, Sha256};
 pub mod links;
 pub mod reminder;
 pub use links::{
-    LANE_OPENING_RELATION, LaneLinkRequest, LaneLinked, PlanLinkBind, PlanLinkKind,
-    PlanLinkOutcome, PlanLinkProjection, PlanLinkSource, PlanLinkTarget, PlanLinkView,
-    ProjectionGuard, lane_link_source_id, lane_of_link_source, lane_plan_status,
-    lane_plan_terminal,
+    CurrentPlanLink, LANE_OPENING_RELATION, LaneLinkRequest, LaneLinked, PlanLinkBind,
+    PlanLinkKind, PlanLinkOutcome, PlanLinkProjection, PlanLinkSource, PlanLinkTarget,
+    PlanLinkView, PlanNodeLinkRead, PlanSummaryWithLinks, PlanTreeWithLinks, ProjectionGuard,
+    lane_link_source_id, lane_of_link_source, lane_plan_status, lane_plan_terminal,
 };
 pub use reminder::{PlanLeafFollow, PlanOpenLeaf, PlanReminderDetail, PlanReminderRead};
 

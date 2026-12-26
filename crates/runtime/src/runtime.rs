@@ -360,6 +360,9 @@ pub(crate) struct Shared {
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
     terminal_probe: OnceLock<restart_test_support::TerminalProbe>,
+    /// Completed attempts to wake each finished subagent for its held messages.
+    #[cfg(feature = "recovery-test-support")]
+    subagent_wakes: watch::Sender<std::collections::BTreeMap<RunId, usize>>,
     next_reference_token: AtomicU64,
     pub(crate) runs: Mutex<RunRegistry>,
     sent: Mutex<HashMap<String, SentRecord>>,
@@ -1148,6 +1151,8 @@ impl AgentRuntime {
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
                 terminal_probe: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                subagent_wakes: Default::default(),
                 next_reference_token: AtomicU64::new(1),
                 runs: Mutex::new(RunRegistry::default()),
                 sent: Mutex::new(HashMap::new()),
@@ -1633,6 +1638,8 @@ impl AgentRuntime {
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
                 terminal_probe: OnceLock::new(),
+                #[cfg(feature = "recovery-test-support")]
+                subagent_wakes: Default::default(),
                 next_reference_token: AtomicU64::new(1),
                 runs: Mutex::new(RunRegistry::default()),
                 sent: Mutex::new(HashMap::new()),
@@ -4708,6 +4715,35 @@ impl AgentRuntime {
     ) -> Result<String, RuntimeError> {
         let _retention_admission = self.retention_run_admission(recipient);
         let _sender_admission = self.retention_run_admission(sender);
+        self.send_with(sender, None, recipient, kind, content.into(), reply_to)
+    }
+
+    /// [`Self::send_agent_message`] as the `send` tool of `sender`'s execution. Only such a send,
+    /// proved by that execution's fence, continues a finished Claude Agent SDK child.
+    pub(crate) fn send_agent_message_as(
+        &self,
+        sender: RunId,
+        sender_execution: &cancellation::PublicationToken,
+        recipient: RunId,
+        kind: AgentMessageKind,
+        content: impl Into<String>,
+        reply_to: Option<String>,
+    ) -> Result<String, RuntimeError> {
+        let _retention_admission = self.retention_run_admission(recipient);
+        let _sender_admission = self.retention_run_admission(sender);
+        let proof = Some(sender_execution);
+        self.send_with(sender, proof, recipient, kind, content.into(), reply_to)
+    }
+
+    fn send_with(
+        &self,
+        sender: RunId,
+        proof: Option<&cancellation::PublicationToken>,
+        recipient: RunId,
+        kind: AgentMessageKind,
+        content: String,
+        reply_to: Option<String>,
+    ) -> Result<String, RuntimeError> {
         self.deny_deleted_run(&recipient.to_string())?;
         self.deny_deleted_run(&sender.to_string())?;
         let _dispatch = self.dispatch_registration_guard()?;
@@ -4722,17 +4758,18 @@ impl AgentRuntime {
             });
         let (message_id, message, disposition) = if live {
             self.validate_run_mutation(recipient)?;
-            self.prepare_delivery(sender, recipient, kind, content.into(), reply_to)?
+            self.prepare_delivery(sender, proof, recipient, kind, content, reply_to)?
         } else {
             self.restore_and_deliver(
                 sender,
+                proof,
                 recipient,
                 AgentMessage {
                     message_id: String::new(),
                     sender_run_id: sender.to_string(),
                     recipient_run_id: recipient.to_string(),
                     kind,
-                    content: content.into(),
+                    content,
                     reply_to,
                 },
             )?
@@ -4749,6 +4786,7 @@ impl AgentRuntime {
     fn prepare_delivery(
         &self,
         sender: RunId,
+        proof: Option<&cancellation::PublicationToken>,
         recipient: RunId,
         kind: AgentMessageKind,
         content: String,
@@ -4763,6 +4801,7 @@ impl AgentRuntime {
         ) {
             Err(RuntimeError::RunTerminated { .. }) => self.restore_and_deliver(
                 sender,
+                proof,
                 recipient,
                 AgentMessage {
                     message_id: String::new(),

@@ -293,8 +293,9 @@ pub(crate) fn input_in_place(messages: &[Message], input: &AcceptedInput, raw_fr
 
 const WAS_SERVED: &str = "this run was served by the Claude Agent SDK backend and";
 
-/// Why a finished run is not continued by a delivery that is no message of its user (a lane's
-/// wake, a retained wait, a parent's send): its SDK session ended with it.
+/// Why a finished run is not continued by a delivery that is no message of its user or, for a
+/// child, of its parent (a lane's wake, a retained wait, a report held for a child): its SDK
+/// session ended with it.
 pub(crate) const BLOCKED: &str = "this run was served by the Claude Agent SDK backend and has finished; its SDK session ended with it. Send a message to the root conversation to continue (nothing was sent now), or start a new run or thread";
 
 /// A restore refused over a continuation that was started and never taken over, on a finished
@@ -364,6 +365,24 @@ pub(crate) fn no_input_follows(run: &str) -> String {
 pub(crate) fn does_not_fit(run: &str, tokens: u64, window: u64) -> String {
     format!(
         "{run} could not be continued on the Claude Agent SDK backend: the first request of its new session is estimated at {tokens} tokens, which does not fit the context window of {window} tokens, so nothing was sent and no tool was run again. Start a new run or thread and include what is still needed (its history stays readable)."
+    )
+}
+
+/// A parent's send to its finished child while the stop of the child's old session cannot be
+/// confirmed: nothing was recorded, and the parent sends again.
+#[must_use]
+pub(crate) fn child_stop_unconfirmed(run: &str, refusal: &str) -> String {
+    format!(
+        "{run} was not continued on the Claude Agent SDK backend: {refusal} Nothing was sent and the message was not recorded in the run; no tool was run again. Send it again from this parent once the old processes are gone; if it keeps being refused for the same reason, start a new run (its history stays readable)."
+    )
+}
+
+/// The host summary that continues a finished child was refused: the parent's message is in the
+/// child's history, and the parent's next one takes it along.
+#[must_use]
+pub(crate) fn refused_child_summary(run: &str, error: &str, guidance: &str) -> String {
+    format!(
+        "{run} could not be continued on the Claude Agent SDK backend: the host summary that starts a new SDK session for this finished run was refused ({error}).{guidance} The parent's message stays in this run's history and nothing was sent for it; no tool was run again. The parent's next message continues the run with every message it holds, once the old session's stop can be confirmed."
     )
 }
 

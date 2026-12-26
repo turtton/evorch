@@ -2147,7 +2147,10 @@ fn the_button_stays_off_for_a_moment_after_a_send() {
     let mut screen = composer();
     screen.type_message("follow-up");
     screen.harness.get_by_label("Queue");
-    screen.press(Key::Enter);
+    // One step only: the send takes a second pass, and each pass of the harness advances
+    // egui's time.
+    screen.harness.key_press(Key::Enter);
+    screen.harness.step();
     screen.accept("thr-1");
     assert!(screen.harness.query_by_label("Queue").is_none());
     assert!(is_disabled(&screen, "Stop"));

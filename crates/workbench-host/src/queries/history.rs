@@ -961,7 +961,9 @@ fn unreadable() -> storage::StorageError {
     storage::StorageError::Io("unreadable committed history".into())
 }
 
-/// Folds `run` through `through` and returns the inputs no committed row has taken yet.
+/// Folds `run` through `through` and returns the inputs no committed row has taken yet, or
+/// `None` when a committed row of the run cannot be read. That concerns this run alone,
+/// unlike an error, which is a failure of the storage itself.
 fn fold_run(
     db: &storage::Database,
     run: &str,
@@ -969,23 +971,20 @@ fn fold_run(
     inputs: Vec<storage::host_input::DeliveredHostInput>,
     mut emit: impl FnMut(Order, RawMessage, &Digest),
 ) -> Result<
-    (
+    Option<(
         RunFold,
         std::collections::VecDeque<storage::host_input::DeliveredHostInput>,
-    ),
+    )>,
     storage::StorageError,
 > {
     let mut fold = RunFold::new(run);
     let mut inputs = by_acceptance(inputs);
-    let mut failure = None;
+    let mut failed = false;
     db.for_each_committed_event_of_run(run, through, |row| match row {
-        storage::DeferredRow::Failed(_) => failure = Some(unreadable()),
+        storage::DeferredRow::Failed(_) => failed = true,
         storage::DeferredRow::Event(row) => fold.row(db, &row, &mut inputs, &mut emit),
     })?;
-    match failure {
-        Some(e) => Err(e),
-        None => Ok((fold, inputs)),
-    }
+    Ok((!failed).then_some((fold, inputs)))
 }
 
 const ANCHORS: usize = 8;
@@ -1000,13 +999,20 @@ type Shown = (u64, Digest);
 #[allow(clippy::large_enum_variant)]
 enum Slot {
     Cold(Vec<Header>),
-    Hot { fold: RunFold, published: Shown },
+    Hot {
+        fold: RunFold,
+        published: Shown,
+    },
+    /// A committed row of the run cannot be read. The run publishes nothing and is not read
+    /// again until the scanner is cut again or re-created, or the run is listed anew.
+    Unreadable,
 }
 
 #[allow(clippy::large_enum_variant)]
 enum Next {
     Hot(Option<RunFold>, Shown),
     Cold(Option<Vec<Header>>),
+    Unreadable,
 }
 
 /// Only fold state, counts and a chained prefix digest are retained, not the historical bodies.
@@ -1024,14 +1030,16 @@ pub(crate) struct Changes {
     /// The published history changed in a way no single thread can repair.
     pub resync: bool,
     /// Threads whose published rows were renumbered by a late delivery; the rows `visit`
-    /// received for them are only the ones committed after what was published.
+    /// received for them are only the ones committed after what was published. Also the
+    /// threads of runs that just became unreadable, for which `visit` received no row.
     pub invalidated: Vec<ThreadId>,
 }
 
 struct Step {
     cut: i64,
     rewritten: bool,
-    /// Runs renumbered only by a delivery that is older than rows already published.
+    /// Runs renumbered only by a delivery that is older than rows already published, and runs
+    /// that just became unreadable.
     invalidated: std::collections::BTreeSet<String>,
     anchors: VecDeque<(i64, storage::EventStamp)>,
     slots: std::collections::BTreeMap<String, Next>,
@@ -1153,10 +1161,13 @@ fn hydrate(
     run: &str,
     cut: i64,
     baseline: VecDeque<Input>,
-) -> Result<(RunFold, VecDeque<Input>, Shown), storage::StorageError> {
-    let (fold, rest) = fold_run(db, run, cut, baseline.into(), |_, _, _| {})?;
-    let published = tentative(&fold, rest.clone(), &mut |_, _, _| {});
-    Ok((fold, rest, published))
+) -> Result<Option<(RunFold, VecDeque<Input>, Shown)>, storage::StorageError> {
+    Ok(
+        fold_run(db, run, cut, baseline.into(), |_, _, _| {})?.map(|(fold, rest)| {
+            let published = tentative(&fold, rest.clone(), &mut |_, _, _| {});
+            (fold, rest, published)
+        }),
+    )
 }
 
 impl CommitScanner {
@@ -1184,14 +1195,16 @@ impl CommitScanner {
     fn hot(&self, run: &str) -> &RunFold {
         match &self.slots[run] {
             Slot::Hot { fold, .. } => fold,
-            Slot::Cold(_) => unreachable!("a Cold run is hydrated before it is folded"),
+            Slot::Cold(_) | Slot::Unreadable => {
+                unreachable!("a Cold run is hydrated before it is folded")
+            }
         }
     }
 
     fn baseline(&self, run: &str) -> &[Header] {
         match &self.slots[run] {
             Slot::Cold(baseline) => baseline,
-            Slot::Hot { .. } => unreachable!("only a Cold run has a baseline"),
+            Slot::Hot { .. } | Slot::Unreadable => unreachable!("only a Cold run has a baseline"),
         }
     }
 
@@ -1250,7 +1263,16 @@ impl CommitScanner {
         let mut cold = BTreeSet::<&str>::new();
         let mut thawing = BTreeMap::<&str, Vec<Header>>::new();
         let mut listed = BTreeMap::<&str, Vec<Header>>::new();
+        // Runs that are unreadable already, joined by those this step finds so.
+        let mut unreadable: BTreeSet<&str> = runs
+            .iter()
+            .map(String::as_str)
+            .filter(|run| matches!(self.slots.get(*run), Some(Slot::Unreadable)))
+            .collect();
         for run in runs {
+            if unreadable.contains(run.as_str()) {
+                continue;
+            }
             let inputs = headers.remove(run).unwrap_or_default();
             if let Some(Slot::Cold(baseline)) = self.slots.get(run) {
                 if *baseline == inputs {
@@ -1263,8 +1285,15 @@ impl CommitScanner {
         }
         let mut thawed = BTreeMap::<&str, (RunFold, Shown)>::new();
         for (run, baseline) in with_texts(db, thawing)? {
-            let (fold, _, published) = hydrate(db, run, cut, baseline)?;
-            thawed.insert(run, (fold, published));
+            match hydrate(db, run, cut, baseline)? {
+                Some((fold, _, published)) => {
+                    thawed.insert(run, (fold, published));
+                }
+                None => {
+                    listed.remove(run);
+                    unreadable.insert(run);
+                }
+            }
         }
 
         let mut collector = Collector::default();
@@ -1306,6 +1335,7 @@ impl CommitScanner {
         let ranged: HashSet<&str> = runs
             .iter()
             .map(String::as_str)
+            .filter(|run| !unreadable.contains(run))
             .filter(|run| floor == 0 || !rebuild.contains(run))
             .collect();
         let mut staged = BTreeMap::<&str, RunFold>::new();
@@ -1320,10 +1350,14 @@ impl CommitScanner {
             }
         }
         let mut woken = BTreeMap::<&str, Vec<Box<storage::DeferredStoredEvent>>>::new();
-        let mut failure = None;
         let newest =
             db.for_each_committed_event_after(&ranged, floor, through, |row| match row {
-                storage::DeferredRow::Failed(_) => failure = Some(unreadable()),
+                // Storage hands a failed row over only when its column names a ranged run.
+                storage::DeferredRow::Failed(row) => {
+                    if let Some(run) = row.run_id.as_deref().and_then(|run| ranged.get(run)) {
+                        unreadable.insert(run);
+                    }
+                }
                 storage::DeferredRow::Event(row) => {
                     let Some(run) = row
                         .run_id
@@ -1349,9 +1383,7 @@ impl CommitScanner {
                     });
                 }
             })?;
-        if let Some(e) = failure {
-            return Err(e);
-        }
+        woken.retain(|run, _| !unreadable.contains(run));
         // Every window since the cut started at or above it, so a Cold run has no rows
         // between the cut and this window: fold it up to the cut, then on.
         let baselines = woken
@@ -1359,7 +1391,10 @@ impl CommitScanner {
             .map(|run| (*run, self.baseline(run).to_vec()))
             .collect();
         for (run, baseline) in with_texts(db, baselines)? {
-            let (mut fold, mut rest, published) = hydrate(db, run, cut, baseline)?;
+            let Some((mut fold, mut rest, published)) = hydrate(db, run, cut, baseline)? else {
+                unreadable.insert(run);
+                continue;
+            };
             collector.resume(run, published, (fold.reducer.next, fold.chain));
             for row in woken.remove(run).unwrap_or_default() {
                 if row.id > fold.last_id {
@@ -1372,9 +1407,13 @@ impl CommitScanner {
         }
         for run in rebuild.iter().filter(|run| !ranged.contains(*run)) {
             let inputs = pending.remove(run).unwrap_or_default().into();
-            let (fold, rest) = fold_run(db, run, through, inputs, |o, m, c: &Digest| {
+            let Some((fold, rest)) = fold_run(db, run, through, inputs, |o, m, c: &Digest| {
                 collector.emit(o, m, c)
-            })?;
+            })?
+            else {
+                unreadable.insert(run);
+                continue;
+            };
             staged.insert(run, fold);
             pending.insert(run, rest);
         }
@@ -1382,6 +1421,10 @@ impl CommitScanner {
         let mut rewritten = false;
         let mut invalidated = std::collections::BTreeSet::new();
         for run in runs {
+            if unreadable.contains(run.as_str()) {
+                slots.insert(run.clone(), Next::Unreadable);
+                continue;
+            }
             if cold.contains(run.as_str()) {
                 slots.insert(run.clone(), Next::Cold(None));
                 continue;
@@ -1413,6 +1456,15 @@ impl CommitScanner {
                     .filter(|(_, message)| invalidated.contains(&message.run)),
             );
         }
+        // An unreadable run publishes none of this step's rows, not even those read before the
+        // bad one. Its thread is told once, when the run turns unreadable.
+        fresh.retain(|(_, message)| !unreadable.contains(message.run.as_str()));
+        invalidated.extend(
+            unreadable
+                .into_iter()
+                .filter(|run| !matches!(self.slots.get(*run), Some(Slot::Unreadable)))
+                .map(str::to_owned),
+        );
         fresh.sort_by(|a, b| a.0.cmp(&b.0));
         let mut anchors = anchors;
         if let Some(newest) = newest {
@@ -1450,6 +1502,16 @@ impl CommitScanner {
                     }
                     (Next::Cold(Some(baseline)), _)
                     | (Next::Cold(None), Some(Slot::Cold(baseline))) => Slot::Cold(baseline),
+                    (Next::Unreadable, old) => {
+                        if !matches!(old, Some(Slot::Unreadable)) {
+                            // No payload or decoder message: either may quote stored text.
+                            tracing::warn!(
+                                run_id = %run,
+                                "committed history of a run cannot be read; its live rows stop"
+                            );
+                        }
+                        Slot::Unreadable
+                    }
                     _ => unreachable!("every listed run is staged or retained"),
                 };
                 (run, slot)
@@ -1470,7 +1532,8 @@ fn committed_messages(
     let mut emit = |order, message, _: &Digest| ordered.push((order, message));
     for run in runs {
         let inputs = db.delivered_host_input_history(run)?;
-        let (mut fold, rest) = fold_run(db, run, high_water, inputs, &mut emit)?;
+        let (mut fold, rest) =
+            fold_run(db, run, high_water, inputs, &mut emit)?.ok_or_else(unreadable)?;
         fold.trailing(rest, &mut emit);
     }
     // Each run's messages are already in order: this is their k-way merge.
@@ -1481,6 +1544,8 @@ fn committed_messages(
 #[cfg(test)]
 mod paging_tests;
 mod presentation;
+#[cfg(test)]
+mod quarantine_tests;
 #[cfg(test)]
 mod tests;
 

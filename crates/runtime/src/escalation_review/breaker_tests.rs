@@ -153,7 +153,7 @@ impl Fixture {
 
 fn describe(decision: &EscalationDecision) -> &str {
     match decision {
-        EscalationDecision::Approve => "approved",
+        EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => "approved",
         EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => reason,
         EscalationDecision::Shutdown(_) => panic!("unexpected shutdown"),
     }
@@ -276,7 +276,7 @@ async fn yolo_approval_neither_counts_nor_resets_and_ignores_suspension() {
             .gate
             .decide(&fixture.ctx, "inspection", "inspect")
             .await,
-        EscalationDecision::Approve
+        EscalationDecision::ApproveWithoutSandbox
     ));
     assert_eq!((fixture.reviewed(), fixture.asked()), (reviewed, asked));
 

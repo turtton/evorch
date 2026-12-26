@@ -104,10 +104,10 @@ fn the_band_shows_at_400_ms_and_not_at_399() {
 
 // Given: a replacement shorter than the time it takes to be shown, and a typed message
 // When: Enter is pressed
-// Then: nothing is sent, the draft is kept, the person is told it was not sent, and nothing
-//       is drawn; the same Enter after the new cut is installed is sent
+// Then: nothing is sent and no band is drawn; the words wait as not sent with the reason, and
+//       once restored the same Enter after the new cut is installed is sent
 #[test]
-fn a_short_replacement_refuses_a_send_and_draws_nothing() {
+fn a_message_refused_while_the_session_is_read_again_is_not_sent_with_its_reason() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     type_message(&mut screen, "hello there");
@@ -125,12 +125,19 @@ fn a_short_replacement_refuses_a_send_and_draws_nothing() {
     assert!(!band(&screen));
     {
         let shared = screen.shared.lock().unwrap();
-        assert_eq!(shared.drafts["thr-1"].text, "hello there");
         assert!(!shared.sending.contains("thr-1"));
         assert_eq!(shared.status, NOT_SENT_SYNCING);
     }
+    screen
+        .harness
+        .get_by_label_contains("Not sent: the session was read again before it went out");
 
     super::history_refresh::replace_with_snapshot(&screen, |_| {});
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Restore to composer").click();
+    screen.harness.run_steps(2);
+    assert_eq!(screen.draft("thr-1"), "hello there");
+    screen.harness.get_by_label("Message").focus();
     screen.harness.run_steps(2);
     screen.harness.key_press(Key::Enter);
     screen.harness.run_steps(2);

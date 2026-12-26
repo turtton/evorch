@@ -23,7 +23,8 @@ pub fn production_sandbox(config: SandboxConfig) -> Result<Arc<dyn Sandbox>, San
 
 /// ADR 0021 の承認済みエスカレーション例外として非隔離経路を構築します。
 ///
-/// 呼び出しごとの明示的な審査・承認を経た opt-out 専用です。
+/// 呼び出しごとの明示的な審査・承認を経た opt-out と、審査を省く yolo モードの shell
+/// 専用です（ADR 0055）。
 /// `production_sandbox` の検出失敗時のフォールバックには使いません。
 /// evorch のプロセス環境（HOME、認証設定、agent socket 等）を継承し、
 /// `CommandSpec::extra_env` を上書きとして適用します。シェル設定は読み込みません。

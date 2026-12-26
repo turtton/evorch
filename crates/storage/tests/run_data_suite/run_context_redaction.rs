@@ -204,6 +204,7 @@ fn persisted_tool_event_copy_masks_arguments_output_and_metadata() {
     assert!(serde_json::to_string(&events[1]).unwrap().contains(SECRET));
 }
 
+#[cfg(unix)] // providers does not build on Windows yet (#1954).
 mod responses_reasoning {
     use super::*;
     use providers::{

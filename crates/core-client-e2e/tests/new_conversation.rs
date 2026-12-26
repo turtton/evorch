@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use egui::Key;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -15,6 +15,7 @@ use gui::core_client::{
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::commands::Command;
 use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::views::{MessageContent, MessageRole};
 
 /// Hands every request to the test, then answers at once.
 struct Recorder(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);
@@ -168,13 +169,16 @@ fn user_text(messages: &[providers::Message]) -> Vec<&str> {
         .collect()
 }
 
-// Given: a desktop on a core with a project and no thread
-// When: the plus button is pressed and a message typed, and then sent
-// Then: nothing reaches the core before the send; the send creates the thread once, the
-//       model is asked with the message, the thread's own screen replaces the new one, and
-//       the next message is sent to that thread, not created again
-#[tokio::test(flavor = "multi_thread")]
-async fn the_first_message_creates_the_thread_and_the_next_one_reaches_it() {
+/// A desktop window over the production core composition, on a project with no thread.
+struct World {
+    desktop: Desktop,
+    model: tokio::sync::mpsc::UnboundedReceiver<Vec<providers::Message>>,
+    // The core lives in these.
+    _boot: BootstrappedHost,
+    _dir: test_socket_dir::SplitDir,
+}
+
+async fn world() -> World {
     let dir = test_socket_dir::SplitDir::new();
     let root_dir = dir.path().canonicalize().unwrap();
     std::fs::write(
@@ -182,7 +186,7 @@ async fn the_first_message_creates_the_thread_and_the_next_one_reaches_it() {
         serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[],"threads":[]}).to_string(),
     )
     .unwrap();
-    let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
+    let (requests, model) = tokio::sync::mpsc::unbounded_channel();
     let boot = BootstrappedHost::open_with_test_seams(
         BootstrapOptions {
             config_dir: root_dir.clone(),
@@ -236,7 +240,28 @@ async fn the_first_message_creates_the_thread_and_the_next_one_reaches_it() {
         egui::Context::default(),
     ));
 
-    let mut desktop = Desktop::new(shared.clone(), actions);
+    World {
+        desktop: Desktop::new(shared, actions),
+        model,
+        _boot: boot,
+        _dir: dir,
+    }
+}
+
+// Given: a desktop on a core with a project and no thread
+// When: the plus button is pressed and a message typed, and then sent
+// Then: nothing reaches the core before the send; the send creates the thread once, the
+//       model is asked with the message, the thread's own screen replaces the new one, and
+//       the next message is sent to that thread, not created again
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_message_creates_the_thread_and_the_next_one_reaches_it() {
+    let World {
+        mut desktop,
+        mut model,
+        _boot,
+        _dir,
+    } = world().await;
+    let shared = desktop.shared.clone();
     desktop.until(|d| d.shows_part("New thread in")).await;
     let name = {
         let state = shared.lock().unwrap();
@@ -333,5 +358,130 @@ async fn the_first_message_creates_the_thread_and_the_next_one_reaches_it() {
         first[..],
         "the first turn is the prefix"
     );
+    assert_eq!(desktop.creations(), 1);
+}
+
+const BUBBLE: &str = "Message not yet in the conversation";
+
+impl Desktop {
+    /// The bubbles of messages that show `part`.
+    fn bubbles_with(&self, part: &str) -> usize {
+        self.harness
+            .query_all_by_label(BUBBLE)
+            .filter(|bubble| bubble.query_all_by_label_contains(part).next().is_some())
+            .count()
+    }
+
+    /// What shows `part` inside the conversation log.
+    fn in_log_with(&self, part: &str) -> usize {
+        let log = gui::core_client::conversation_log_rect(&self.harness.ctx)
+            .expect("the conversation log is drawn");
+        self.harness
+            .query_all_by_label_contains(part)
+            .filter(|node| log.contains(node.rect().center()))
+            .count()
+    }
+
+    fn user_rows_with(&self, thread: &str, part: &str) -> usize {
+        let state = self.shared.lock().unwrap();
+        state
+            .cache
+            .history
+            .get(thread)
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.role == MessageRole::User
+                    && matches!(&row.content, MessageContent::Inline { text } if text.contains(part))
+            })
+            .count()
+    }
+
+    /// Sends `text` and follows it to its row: one bubble in the frame of the key press, none
+    /// once the core accepted it, and one committed row in the end.
+    async fn send_and_follow(&mut self, text: &str) {
+        self.harness.get_by_label("Message").focus();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Message").type_text(text);
+        self.flush().await;
+        let before = self.commands.len();
+
+        // Nothing is relayed to the connection between the key press and the look at it.
+        self.harness.get_by_label("Message").focus();
+        self.harness.run_steps(2);
+        self.harness.key_down(Key::Enter);
+        self.harness.step();
+        assert_eq!(
+            self.bubbles_with(text),
+            1,
+            "in the frame of the key press: {text}"
+        );
+        self.harness.key_up(Key::Enter);
+        self.harness.step();
+        assert_eq!(self.commands.len(), before);
+
+        self.flush().await;
+        let (thread, submission) = self.commands[before..]
+            .iter()
+            .find_map(|command| match command {
+                Command::Conversation(
+                    ConversationCommand::SendChat(chat)
+                    | ConversationCommand::CreateExecution(chat),
+                ) => Some((chat.thread.to_string(), chat.submission_id.to_string())),
+                _ => None,
+            })
+            .expect("the message was sent");
+        self.until(|d| {
+            let state = d.shared.lock().unwrap();
+            !state.sending.contains(&thread)
+                && state
+                    .web_outbox
+                    .entries()
+                    .iter()
+                    .all(|entry| entry.submission.as_deref() != Some(submission.as_str()))
+        })
+        .await;
+        self.harness.step();
+        assert_eq!(self.bubbles_with(text), 0, "once the core accepted it");
+
+        self.until(|d| d.user_rows_with(&thread, text) > 0).await;
+        self.flush().await;
+        assert_eq!(self.user_rows_with(&thread, text), 1);
+        assert_eq!(self.bubbles_with(text), 0);
+        assert_eq!(self.in_log_with(text), 1);
+    }
+}
+
+// Given: a desktop on a core with a project and no thread
+// When: a new conversation's first message is sent, and then a second one to that thread
+// Then: each shows as one bubble in the frame of the key press and ends as one committed row
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_message_shows_one_bubble_in_the_click_frame_and_ends_with_one_committed_row() {
+    let World {
+        mut desktop,
+        model: _model,
+        _boot,
+        _dir,
+    } = world().await;
+    desktop.until(|d| d.shows_part("New thread in")).await;
+    desktop
+        .harness
+        .query_all_by_label_contains("New thread in")
+        .next()
+        .unwrap()
+        .click();
+    // The heading can precede the project's review default. Until the shield is enabled,
+    // Enter defers the first send instead of showing a sending bubble.
+    desktop
+        .until(|d| {
+            d.shows_part("What should we do in ")
+                && d.harness
+                    .query_all_by_label_contains("Sandbox review: ")
+                    .any(|shield| !shield.accesskit_node().is_disabled())
+        })
+        .await;
+
+    desktop.send_and_follow("first nonce 7f3a").await;
+    desktop.send_and_follow("second nonce c91d").await;
     assert_eq!(desktop.creations(), 1);
 }

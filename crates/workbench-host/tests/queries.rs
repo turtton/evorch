@@ -2061,13 +2061,13 @@ fn new_run_after_cut_publishes_from_zero() {
     );
 }
 #[test]
-fn unreadable_committed_row_errs_without_advancing() {
+fn unreadable_committed_row_isolates_its_run_only() {
     let f = current_thread_fixture();
+    f.thread("thread-2", "run-2", "Second");
     let mut sub = f.subscribe();
     saved_event(&f, 10, answer("run-1", "zero"));
     f.host.projection().refresh().unwrap();
     assert_eq!(next_message(&f, &mut sub).index, Sequence(0));
-    let rows = row_meter(&f);
     let broken = saved_event(&f, 20, answer("run-1", "one"));
     let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
     let payload: rusqlite::types::Value = db
@@ -2080,22 +2080,31 @@ fn unreadable_committed_row_errs_without_advancing() {
         [broken],
     )
     .unwrap();
-    for _ in 0..2 {
-        assert!(f.host.projection().refresh().is_err());
-    }
-    assert_eq!(rows.counts().rows_fetched, 2);
-    expect_resync(&f, &mut sub);
+    saved_event(&f, 30, answer("run-2", "other"));
+    // The same subscription is told to reread the one thread, and the other run goes on.
+    f.host.projection().refresh().unwrap();
+    expect_invalidated(&f, &mut sub, "thread-1");
+    assert_eq!(inline(&next_message(&f, &mut sub)), "other");
+    let reread = f.host.handle_query(
+        &SessionId::new("session").unwrap(),
+        &history(PageRequest {
+            cursor: None,
+            limit: 200,
+        }),
+        &workbench_host::provenance::local_desktop(),
+    );
+    assert!(reread.is_err());
+
+    // A repair is visible to a history read, not to the running scanner.
     db.execute(
         "UPDATE events SET payload=?1 WHERE id=?2",
         rusqlite::params![payload, broken],
     )
     .unwrap();
+    saved_event(&f, 40, answer("run-1", "two"));
+    saved_event(&f, 50, answer("run-2", "more"));
     f.host.projection().refresh().unwrap();
-    let mut sub = f.subscribe();
-    saved_event(&f, 30, answer("run-1", "two"));
-    f.host.projection().refresh().unwrap();
-    let next = next_message(&f, &mut sub);
-    assert_eq!((next.index, inline(&next)), (Sequence(2), "two"));
+    assert_eq!(inline(&next_message(&f, &mut sub)), "more");
     let texts: Vec<_> = messages(&f).iter().map(|m| inline(m).to_owned()).collect();
     assert_eq!(texts, ["zero", "one", "two"]);
 }

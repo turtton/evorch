@@ -105,6 +105,7 @@ async fn exa_maps_query_and_max_results_to_num_results() -> TestResult {
             "evorch",
             &SearchOptions {
                 max_results: Some(5),
+                ..Default::default()
             },
         )
         .await?;
@@ -124,7 +125,13 @@ async fn exa_omits_num_results_when_unset() -> TestResult {
     let provider = ExaKeylessProvider::new(stub.clone());
 
     provider
-        .search("evorch", &SearchOptions { max_results: None })
+        .search(
+            "evorch",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     let (tool_name, arguments) = stub.last_call();
@@ -144,6 +151,7 @@ async fn tavily_maps_query_and_max_results_to_max_results_key() -> TestResult {
             "evorch",
             &SearchOptions {
                 max_results: Some(5),
+                ..Default::default()
             },
         )
         .await?;
@@ -163,7 +171,13 @@ async fn exa_counts_golden_format_results() -> TestResult {
     let provider = ExaKeylessProvider::new(stub);
 
     let results = provider
-        .search("q", &SearchOptions { max_results: None })
+        .search(
+            "q",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(results.result_count, 2);
@@ -178,7 +192,13 @@ async fn tavily_counts_golden_format_results_with_answer_prefix() -> TestResult 
     let provider = TavilyKeylessProvider::new(stub);
 
     let results = provider
-        .search("q", &SearchOptions { max_results: None })
+        .search(
+            "q",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(results.result_count, 2);
@@ -192,7 +212,13 @@ async fn empty_results_text_counts_zero() -> TestResult {
     let provider = ExaKeylessProvider::new(stub);
 
     let results = provider
-        .search("q", &SearchOptions { max_results: None })
+        .search(
+            "q",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(results.result_count, 0);
@@ -209,7 +235,13 @@ async fn passes_usage_through_to_results() -> TestResult {
     let provider = ExaKeylessProvider::new(stub);
 
     let results = provider
-        .search("q", &SearchOptions { max_results: None })
+        .search(
+            "q",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(results.usage, Some(json!({"searchTime": 42})));
@@ -223,7 +255,13 @@ async fn passes_fallback_trigger_error_through_unchanged() -> TestResult {
     let provider = ExaKeylessProvider::new(stub);
 
     let error = provider
-        .search("q", &SearchOptions { max_results: None })
+        .search(
+            "q",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect_err("429 はそのまま伝播する");
 
@@ -258,7 +296,13 @@ async fn tavily_provider_headers_reach_the_wire() -> TestResult {
     let provider = TavilyKeylessProvider::new(transport);
 
     let results = provider
-        .search("wire", &SearchOptions { max_results: None })
+        .search(
+            "wire",
+            &SearchOptions {
+                max_results: None,
+                ..Default::default()
+            },
+        )
         .await?;
 
     assert_eq!(results.result_count, 1);
@@ -331,6 +375,7 @@ async fn openai_shapes_public_request_and_bounds_unique_citations() -> TestResul
             "evorch",
             &SearchOptions {
                 max_results: Some(1),
+                ..Default::default()
             },
         )
         .await?;

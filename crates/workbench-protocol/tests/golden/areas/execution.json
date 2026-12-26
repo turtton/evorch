@@ -137,6 +137,7 @@
   "query_reply/execution/conversation_plan": {
     "payload": {
       "payload": {
+        "lane_leaves": 1,
         "plan_id": "plan-1",
         "progress": {
           "leaf_count": 1,
@@ -281,6 +282,10 @@
           {
             "child_count": 0,
             "depth": 1,
+            "link": {
+              "kind": "run",
+              "run": "run-1"
+            },
             "parent_id": null,
             "position": 0,
             "progress_ppm": {
@@ -293,6 +298,27 @@
             "status": "pending",
             "task_id": "task-1",
             "title": "test",
+            "weight": 1
+          },
+          {
+            "child_count": 0,
+            "depth": 1,
+            "link": {
+              "kind": "lane",
+              "lane": "lane-1"
+            },
+            "parent_id": null,
+            "position": 1,
+            "progress_ppm": {
+              "blocked": 0,
+              "completed": 0,
+              "in_progress": 0,
+              "interrupted": 0,
+              "pending": 1000000
+            },
+            "status": "in_progress",
+            "task_id": "task-2",
+            "title": "lane",
             "weight": 1
           }
         ],
