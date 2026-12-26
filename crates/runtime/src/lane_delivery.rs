@@ -2593,6 +2593,17 @@ impl crate::agent_loop::LoopState {
         } else {
             HashMap::new()
         };
+        let groups = if missing
+            .iter()
+            .any(|n| matches!(n.kind, LaneNotificationKind::Question { .. }))
+        {
+            store
+                .handle
+                .lane_delivery_unreceived_question_groups(claim.clone(), host.now_ns())
+                .map_err(|_| LaneDeliveryNack::StorageFailed)?
+        } else {
+            HashMap::new()
+        };
         let mut candidate = self.context.clone();
         let mut body = String::from(LANE_NOTICE_HEADER);
         if missing
@@ -2656,11 +2667,22 @@ impl crate::agent_loop::LoopState {
                     answers.get(&notice.notification_id).map(String::as_str),
                 );
             }
+            // The claim reserved this line and its newline; this only guards the page.
+            if let Some(group) = groups.get(&notice.notification_id)
+                && body.len() + group.len() < storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES
+            {
+                body.push_str(group);
+                body.push('\n');
+            }
         }
         let mut observed = Vec::new();
         for (notice, read) in missing.iter().zip(&reports) {
-            // A hand-over is its reference line: its short summary is already there.
-            if matches!(notice.kind, LaneNotificationKind::Handover { .. }) {
+            // A hand-over is its reference line: its short summary is already there. A
+            // question's detail is the group line under its reference.
+            if matches!(
+                notice.kind,
+                LaneNotificationKind::Handover { .. } | LaneNotificationKind::Question { .. }
+            ) {
                 continue;
             }
             let mut value = serde_json::json!({"notification":notice});

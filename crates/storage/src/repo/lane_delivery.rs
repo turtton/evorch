@@ -7,11 +7,13 @@ use sha2::{Digest, Sha256};
 
 mod delivery;
 mod guards;
+mod question_groups;
 mod recovery;
 mod user_answers;
 mod waiting;
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
+pub(crate) use question_groups::unreceived_question_groups;
 pub(crate) use recovery::*;
 pub(crate) use user_answers::unreceived_user_answers;
 
@@ -222,6 +224,40 @@ pub(super) fn enqueue(
     Ok(notice.notification_id)
 }
 
+/// Queues the question notices of one group at one routing revision. `template` is such a
+/// notice; `members` are the group's `(question ID, group index)` pairs. A local lead gets
+/// one notice, naming the member with the lowest index; the journal of a remote lead keeps
+/// one row per member.
+pub(super) fn enqueue_question_group(
+    conn: &Connection,
+    template: &LaneNotification,
+    members: &[(&str, u32)],
+) -> Result<(), StorageError> {
+    let LaneNotificationKind::Question {
+        routing_revision, ..
+    } = template.kind
+    else {
+        return Err(conflict("unsupported_notification"));
+    };
+    let remote =
+        crate::repo::federation::peer_of_proxy(conn, &template.destination_thread_id)?.is_some();
+    let first = members.iter().min_by_key(|(_, index)| *index);
+    let named = if remote {
+        members
+    } else {
+        first.map_or(&[][..], std::slice::from_ref)
+    };
+    for (question_id, _) in named {
+        let mut notice = template.clone();
+        notice.kind = LaneNotificationKind::Question {
+            question_id: (*question_id).into(),
+            routing_revision,
+        };
+        enqueue(conn, notice)?;
+    }
+    Ok(())
+}
+
 /// Within the transaction that stores a user's answer to a question the lead routed to
 /// the user, queues one body-less reference for the lane's current lead.
 ///
@@ -393,11 +429,38 @@ pub(crate) fn create_questions(
     }
     let lead = crate::repo::federation::answering_lead(&tx, &current)?;
     let responder = binding.responder(current.policy, lead.as_deref());
+    let mut created = Vec::with_capacity(questions.len());
     for (question, payload) in questions.iter_mut().zip(payloads) {
         if let Some(payload) = payload {
             user_questions::insert(&tx, question, &payload)?;
-            insert_question_route(&tx, &current, question, &requester, &responder, at_ns)?;
+            insert_question_route(&tx, &current, question, &requester, &responder)?;
+            created.push((question.id.clone(), question.group_index));
         }
+    }
+    if let QuestionResponder::Lead { thread_id } = &responder
+        && !created.is_empty()
+    {
+        let members: Vec<_> = created
+            .iter()
+            .map(|(question_id, index)| (question_id.as_str(), *index))
+            .collect();
+        enqueue_question_group(
+            &tx,
+            &LaneNotification {
+                notification_id: String::new(),
+                lane_id: current.lane_id.clone(),
+                management_revision: current.management_revision,
+                source_thread_id: current.thread_id.clone(),
+                destination_thread_id: thread_id.clone(),
+                kind: LaneNotificationKind::Question {
+                    question_id: String::new(),
+                    routing_revision: 1,
+                },
+                report_seq: None,
+                created_at_ns: at_ns,
+            },
+            &members,
+        )?;
     }
     tx.commit()?;
     Ok(LaneQuestionCreated::Created(questions))
@@ -409,7 +472,6 @@ fn insert_question_route(
     question: &mut UserQuestion,
     requester: &QuestionRequester,
     responder: &QuestionResponder,
-    at_ns: i64,
 ) -> Result<(), StorageError> {
     let lane_id = &current.lane_id;
     let route = QuestionRouting {
@@ -431,24 +493,6 @@ fn insert_question_route(
         return Err(conflict("question_exceeds_page_bytes"));
     }
     save_projection(conn, question)?;
-    if let QuestionResponder::Lead { thread_id } = &route.responder {
-        enqueue(
-            conn,
-            LaneNotification {
-                notification_id: String::new(),
-                lane_id: lane_id.clone(),
-                management_revision: route.management_revision,
-                source_thread_id: current.thread_id.clone(),
-                destination_thread_id: thread_id.clone(),
-                kind: LaneNotificationKind::Question {
-                    question_id: question.id.clone(),
-                    routing_revision: 1,
-                },
-                report_seq: None,
-                created_at_ns: at_ns,
-            },
-        )?;
-    }
     Ok(())
 }
 
