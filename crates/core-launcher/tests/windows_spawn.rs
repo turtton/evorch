@@ -136,7 +136,7 @@ impl Events {
                 .expect("events")
                 .push((stage.clone(), pid, value));
             self.added.notify_waiters();
-            held.wait_for(|held| !held.contains(&stage.as_str()))
+            held.wait_for(|held| !held.iter().any(|h| *h == stage))
                 .await
                 .expect("the rig is alive");
             line.clear();

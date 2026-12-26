@@ -818,6 +818,17 @@ mod tests {
         }
     }
 
+    /// `names` below `/cfg/eval`, spelled as this platform joins them.
+    fn under(names: &[&str]) -> String {
+        let mut path = PathBuf::from("/cfg/eval");
+        path.extend(names);
+        path.display().to_string()
+    }
+
+    fn report_line(name: &str) -> String {
+        format!("Report in {}", under(&[name, "report.md"]))
+    }
+
     #[test]
     fn a_finished_run_says_where_its_results_and_report_are() {
         let mut view = job(OperationState::Ready, EvaluationJobKind::Run);
@@ -825,8 +836,9 @@ mod tests {
         view.reports = vec!["out".into()];
         view.warnings = vec!["workspace x was not removed".into()];
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap();
-        assert!(text.starts_with("Results in /cfg/eval/out\n"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        let results = format!("Results in {}\n", under(&["out"]));
+        assert!(text.starts_with(&results), "{text}");
+        assert!(text.contains(&report_line("out")), "{text}");
         assert!(
             text.contains("warning: workspace x was not removed"),
             "{text}"
@@ -850,8 +862,9 @@ mod tests {
         view.reports = vec!["out".into()];
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
         assert!(text.starts_with("evaluation preflight failed"), "{text}");
-        assert!(text.contains("unknown; look at /cfg/eval/out"), "{text}");
-        assert!(text.contains("Report in /cfg/eval/out/report.md"), "{text}");
+        let unknown = format!("unknown; look at {}", under(&["out"]));
+        assert!(text.contains(&unknown), "{text}");
+        assert!(text.contains(&report_line("out")), "{text}");
 
         view.effect = EvaluationJobEffect::Partial;
         view.operation.state = OperationState::Cancelled {
@@ -860,10 +873,8 @@ mod tests {
         view.message = None;
         let text = render_run(&view, Path::new("/cfg/eval"), true).unwrap_err();
         assert!(text.starts_with("the evaluation was cancelled"), "{text}");
-        assert!(
-            text.contains("written so far stay in /cfg/eval/out"),
-            "{text}"
-        );
+        let partial = format!("written so far stay in {}", under(&["out"]));
+        assert!(text.contains(&partial), "{text}");
     }
 
     #[test]
@@ -878,7 +889,11 @@ mod tests {
         let text = render_report(&view, Path::new("/cfg/eval"), false).unwrap();
         assert_eq!(
             text,
-            "Report in /cfg/eval/a/report.md\nReport in /cfg/eval/b/report.md\n| thread | a | b |"
+            format!(
+                "{}\n{}\n| thread | a | b |",
+                report_line("a"),
+                report_line("b")
+            )
         );
     }
 
@@ -892,9 +907,12 @@ mod tests {
             truncated: false,
         });
         let text = render_report(&view, Path::new("/cfg/eval"), true).unwrap();
+        let graded = under(&["a"]);
         assert_eq!(
             text,
-            "Checks graded in /cfg/eval/a\nthread-1 (checks pinned at the start): checks-abc.md"
+            format!(
+                "Checks graded in {graded}\nthread-1 (checks pinned at the start): checks-abc.md"
+            )
         );
     }
 
