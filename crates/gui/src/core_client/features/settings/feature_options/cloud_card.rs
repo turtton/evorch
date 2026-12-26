@@ -52,7 +52,9 @@ fn token_row(ui: &mut egui::Ui, cloud: &mut CloudToken, action: &mut Option<Clou
                 muted(icons::with_icon(icons::CHECK_CIRCLE, "stored")).color(palette().SUCCESS),
             );
         }
-        let width = (ui.available_width() - 160.0).max(120.0);
+        // Room for the buttons after the field: Replace and Remove, or Store alone.
+        let buttons = if set { 200.0 } else { 100.0 };
+        let width = (ui.available_width() - buttons).max(120.0);
         ui.add_enabled(
             !busy,
             egui::TextEdit::singleline(&mut cloud.token)

@@ -590,6 +590,14 @@ fn a_refusing_receipt_after_a_lost_reply_is_shown() {
 fn a_remove_is_asked_first_and_sent_once() {
     let mut screen = opened(CloudTokenState::Set);
     let question = "Remove the stored Fly.io token? Nothing else is changed.";
+    // With the app's theme and fonts, as the product draws it, the row of a stored token fits
+    // the modal.
+    crate::theme::install(&screen.ctx);
+    screen.run_steps(8);
+    let label = button("Remove");
+    let remove = screen.get_by_role_and_label(Role::Button, &label).rect();
+    let close = screen.get_by_role_and_label(Role::Button, "Close").rect();
+    assert!(remove.right() <= close.right(), "{remove:?} {close:?}");
     click(&mut screen, "Remove");
     assert!(says(&screen, question));
     click(&mut screen, "Keep");
