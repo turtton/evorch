@@ -96,8 +96,9 @@ fn deliver(
         Ok(recipient) => recipient,
         Err(message) => return error(message),
     };
-    match runtime.send_agent_message(
+    match runtime.send_agent_message_as(
         state.caller_run_id(),
+        &state.task.publication,
         recipient,
         instruction.kind,
         instruction.message,

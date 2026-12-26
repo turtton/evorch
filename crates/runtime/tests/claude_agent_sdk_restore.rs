@@ -1302,6 +1302,45 @@ async fn a_child_asked_while_its_end_is_pending_is_served_after_it() {
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
 }
 
+// Given: a finished child whose retirement is held and whose SDK session record is gone, so
+//        that only a host summary could continue it
+// When: its parent sends it a message with its `send` tool while the end is pending
+// Then: it is refused as still being released, and no mark is written that the end's reclaim of
+//       the directory would race; nothing is sent to the child
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_child_being_retired_takes_no_continuation_mark() {
+    const CHILD: &str = "CCCC-7012";
+    let HeldChild {
+        rig,
+        mut events,
+        parent,
+        child,
+        release,
+    } = child_finished_while_retiring(CHILD, "7012").await;
+    let dir = sdk::run_copy_dir(&child.to_string()).expect("the run dir");
+    std::fs::remove_file(dir.join("binding.json")).expect("the session record was written");
+    let sent = requests_of(&rig, CHILD).len();
+
+    let output = parent_tool_send(&rig, &mut events, parent, child, "continue").await;
+    assert!(output.contains("still being released"), "{output}");
+    assert!(!dir.join("intent.json").exists(), "no mark");
+    assert_eq!(requests_of(&rig, CHILD).len(), sent);
+
+    drop(release);
+    sdk::wait_retired().await;
+    sdk::retire_with_proc_source_for_tests(None);
+    assert!(
+        !dir.join("intent.json").exists(),
+        "no mark after the reclaim"
+    );
+    assert_eq!(requests_of(&rig, CHILD).len(), sent);
+    stop(&rig, &mut events, parent).await;
+    rig.settle().await;
+    sdk::forget_run(&child.to_string());
+    sdk::wait_retired().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+}
+
 // Given: a finished child that keeps its copy, whose parent then ends
 // When: the parent's subtree is cancelled
 // Then: the parent's ending alone left the copy (no process, no slot); the cancellation ends it, and
