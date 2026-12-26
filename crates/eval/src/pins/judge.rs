@@ -1,7 +1,8 @@
 //! The judge settings an evaluation keeps for its later reports: the judge's
 //! binding and the provider settings it is composed from. Credentials are held
-//! only as references, as in the configuration; a `base_url` that could carry
-//! one itself is refused rather than kept.
+//! only as references, as in the configuration. No provider's `base_url` is
+//! kept, only its hash: a report takes the URL from the current configuration
+//! and is refused when it is another one.
 
 use std::collections::BTreeMap;
 
@@ -24,9 +25,18 @@ pub struct JudgeSnapshotV1 {
     /// Where the binding came from, as [`BindingSummary::source`].
     source: String,
     binding: RoleBindingConfig,
-    providers: BTreeMap<String, ProviderProfileConfig>,
+    providers: BTreeMap<String, PinnedProvider>,
     model_presets: BTreeMap<String, ModelPresetConfig>,
     routing: RoutingConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinnedProvider {
+    /// SHA-256 of the `base_url` as configured.
+    base_url_sha256: String,
+    /// The profile, its `base_url` empty.
+    profile: ProviderProfileConfig,
 }
 
 impl JudgeSnapshotV1 {
@@ -37,27 +47,30 @@ impl JudgeSnapshotV1 {
             version: VERSION,
             source: summary.source.clone(),
             binding: config.agents.orchestrator.clone(),
-            providers: config.providers.clone(),
+            providers: config
+                .providers
+                .iter()
+                .map(|(name, provider)| {
+                    let mut profile = provider.clone();
+                    profile.base_url.clear();
+                    let base_url_sha256 = sha256_hex(provider.base_url.as_bytes());
+                    (
+                        name.clone(),
+                        PinnedProvider {
+                            base_url_sha256,
+                            profile,
+                        },
+                    )
+                })
+                .collect(),
             model_presets: config.model_presets.clone(),
             routing: config.routing.clone(),
         }
     }
 
     /// # Errors
-    /// A provider's `base_url` may carry a credential, or the snapshot cannot
-    /// be serialized or is larger than [`MAX_BYTES`].
+    /// It cannot be serialized, or is larger than [`MAX_BYTES`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        // Userinfo, a query and a fragment each need one of these, however the
-        // URL is written or misspelt. The URL itself is never repeated.
-        if let Some(name) = self.providers.iter().find_map(|(name, provider)| {
-            provider.base_url.contains(['@', '?', '#']).then_some(name)
-        }) {
-            return Err(format!(
-                "the base_url of provider `{name}` contains `@`, `?` or `#`, which can carry a \
-                 credential that the evaluation would keep on disk; remove it from the URL and \
-                 name the credential in `credential`"
-            ));
-        }
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         if bytes.len() > MAX_BYTES {
             return Err(format!(
@@ -93,10 +106,33 @@ impl JudgeSnapshotV1 {
     }
 
     /// The judge's configuration and summary: these settings over `live`, every
-    /// other setting staying live.
-    pub fn apply_to(&self, live: &Config) -> (Config, BindingSummary) {
+    /// other setting, and each provider's `base_url`, staying live.
+    ///
+    /// # Errors
+    /// A kept provider is not in `live`, or has another `base_url` there. The
+    /// reason names every such provider and no URL.
+    pub fn apply_to(&self, live: &Config) -> Result<(Config, BindingSummary), String> {
         let mut config = live.clone();
-        config.providers = self.providers.clone();
+        config.providers.clear();
+        let mut changed = Vec::new();
+        for (name, pinned) in &self.providers {
+            match live.providers.get(name) {
+                Some(now) if sha256_hex(now.base_url.as_bytes()) == pinned.base_url_sha256 => {
+                    let mut profile = pinned.profile.clone();
+                    profile.base_url.clone_from(&now.base_url);
+                    config.providers.insert(name.clone(), profile);
+                }
+                _ => changed.push(format!("`{name}`")),
+            }
+        }
+        if !changed.is_empty() {
+            return Err(format!(
+                "the judge the evaluation kept cannot be used: these providers are missing from \
+                 the current configuration or have another base_url than at the start: {}; \
+                 restore them to report this evaluation",
+                changed.join(", ")
+            ));
+        }
         config.model_presets = self.model_presets.clone();
         config.routing = self.routing.clone();
         config.agents.orchestrator = self.binding.clone();
@@ -104,7 +140,7 @@ impl JudgeSnapshotV1 {
             source: self.source.clone(),
             binding: self.binding.clone(),
         };
-        (config, summary)
+        Ok((config, summary))
     }
 }
 
@@ -161,10 +197,12 @@ mod tests {
         assert_eq!(read, pinned);
 
         let mut live = config();
-        live.providers.clear();
         live.eval.judge = None;
         live.eval.repeat_target = 9;
-        let (applied, summary) = read.apply_to(&live);
+        live.providers.get_mut("primary").unwrap().default_model = "later".into();
+        live.providers
+            .insert("added".into(), ProviderProfileConfig::default());
+        let (applied, summary) = read.apply_to(&live).unwrap();
         assert_eq!(summary.source, "eval.judge");
         assert_eq!(applied.providers, config().providers);
         assert_eq!(applied.routing, config().routing);
@@ -188,30 +226,46 @@ mod tests {
     }
 
     #[test]
-    fn a_base_url_that_may_carry_a_secret_is_refused_without_repeating_it() {
-        // Given: a provider no route uses, with a secret written into its URL.
+    fn a_snapshot_keeps_no_url_of_any_provider() {
+        // Given: URLs with a token in the path, a query, userinfo and no scheme.
         for base_url in [
-            "https://user:hunter2@host.example/v1",
-            "https://hunter2@host.example/v1",
-            "https://:hunter2@host.example/v1",
-            "user:hunter2@host.example/v1",
-            "https://user:hunter2@[not-an-address/v1",
-            "https://host.example/v1?api-key=hunter2",
-            "https://host.example/v1#hunter2",
+            "https://proxy.example/api-key/hunter2/v1",
+            "https://proxy.example/v1?api-version=1&key=hunter2",
+            "https://user:hunter2@proxy.example/v1#part",
+            "proxy.example/hunter2",
         ] {
-            let mut config = config();
-            config.providers.get_mut("keyring").unwrap().base_url = base_url.into();
+            let mut live = config();
+            live.providers.get_mut("keyring").unwrap().base_url = base_url.into();
 
             // When: the settings are made into the bytes an evaluation keeps.
-            let reason = JudgeSnapshotV1::project(&judge_config(&config))
-                .to_bytes()
-                .unwrap_err();
+            let pinned = JudgeSnapshotV1::project(&judge_config(&live));
+            let text = String::from_utf8(pinned.to_bytes().unwrap()).unwrap();
 
-            // Then: there are none, and the reason names the provider only.
-            assert!(reason.contains("provider `keyring`"), "{reason}");
-            assert!(!reason.contains("hunter2"), "{reason}");
-            assert!(!reason.contains("host.example"), "{reason}");
+            // Then: no part of a URL is in them, the default one of `primary` included.
+            for part in ["://", "proxy.example", "hunter2", "api.anthropic.com"] {
+                assert!(!text.contains(part), "{part}: {text}");
+            }
+            // And: the same URL lets the settings be applied, as it was.
+            let (applied, _) = pinned.apply_to(&live).unwrap();
+            assert_eq!(applied.providers, live.providers);
         }
+    }
+
+    #[test]
+    fn another_url_or_a_missing_provider_refuses_the_settings_by_name_only() {
+        // Given: kept settings.
+        let pinned = JudgeSnapshotV1::project(&judge_config(&config()));
+
+        // When: one provider has another URL and another one is gone.
+        let mut live = config();
+        live.providers.get_mut("primary").unwrap().base_url = "https://other.example/v1".into();
+        live.providers.remove("keyring");
+        let reason = pinned.apply_to(&live).unwrap_err();
+
+        // Then: both are named, and no URL is.
+        assert!(reason.contains("`keyring`, `primary`"), "{reason}");
+        assert!(!reason.contains("://"), "{reason}");
+        assert!(!reason.contains("other.example"), "{reason}");
     }
 
     #[test]

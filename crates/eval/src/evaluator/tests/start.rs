@@ -1100,45 +1100,23 @@ async fn starts(fixture: &Fixture) {
     let _ = fixture.notice().await;
 }
 
-/// The first file under `dir` that holds `needle`, the user's `config.toml` aside.
-fn written(dir: &Path, needle: &str) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(dir).unwrap().find_map(|entry| {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            return written(&path, needle);
-        }
-        let holds = entry.file_name() != "config.toml"
-            && std::fs::read(&path)
-                .unwrap()
-                .windows(needle.len())
-                .any(|window| window == needle.as_bytes());
-        holds.then_some(path)
-    })
-}
-
 #[tokio::test]
-async fn a_provider_url_with_an_embedded_credential_refuses_the_start_and_is_not_kept() {
-    // Given: a provider no chain uses, with a password written into its URL.
-    let leaky = "\n[providers.spare]\nprovider_type = \"openai-compatible\"\n\
-                 base_url = \"https://user:hunter2@host.example/v1\"\n";
-    let fixture = configured(&format!("{ROUTED}{leaky}")).await;
+async fn a_custom_provider_url_with_userinfo_a_query_or_a_fragment_starts() {
+    // Given: custom providers whose URLs carry `@`, `?` and `#`.
+    let providers = [
+        ("userinfo", "https://user:hunter2@host.example/v1"),
+        ("query", "https://host.example/v1?api-version=1"),
+        ("fragment", "https://host.example/v1#part"),
+    ]
+    .map(|(name, url)| {
+        format!(
+            "\n[providers.{name}]\nprovider_type = \"openai-compatible\"\nbase_url = \"{url}\"\n"
+        )
+    })
+    .concat();
+    let fixture = configured(&format!("{ROUTED}{providers}")).await;
 
-    // When: the evaluation is started.
-    let reason = refused(&fixture, CANDIDATE).await;
-
-    // Then: the provider is named, the secret is not, and no file holds it.
-    assert!(
-        reason.contains("cannot pin the inputs of thread-1")
-            && reason.contains("base_url of provider `spare`"),
-        "{reason}"
-    );
-    assert!(!reason.contains("hunter2"), "{reason}");
-    assert_eq!(written(fixture.user.path(), "hunter2"), None);
-
-    // And: the same provider without the credential in its URL does not stop it.
-    let clean = leaky.replace("user:hunter2@", "");
-    write_config(&fixture, &format!("{CONFIG}{ROUTED}{clean}"));
+    // When / Then: the evaluation starts.
     starts(&fixture).await;
 }
 

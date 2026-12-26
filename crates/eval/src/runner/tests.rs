@@ -2047,6 +2047,11 @@ credential = {{ type = "env", var = "KEY" }}
 default_model = "{agent}"
 models = ["{agent}", "{judge}"]
 
+[providers.spare]
+provider_type = "openai-compatible"
+base_url = "http://127.0.0.1:1/api-key/hunter2/v1?key=hunter2"
+credential = {{ type = "env", var = "KEY" }}
+
 [routing.routes]
 worker = [{{ profile = "primary", model = "{agent}" }}]
 reviewer = [{{ profile = "primary", model = "{agent}" }}]
@@ -2140,6 +2145,14 @@ fn mock(
 }
 
 async fn judged(fixture: &Fixture, dir: &Path) -> crate::Report {
+    try_judged(fixture, dir, false).await.unwrap()
+}
+
+async fn try_judged(
+    fixture: &Fixture,
+    dir: &Path,
+    rejudge: bool,
+) -> Result<crate::Report, EvalError> {
     let deps = crate::ReportDeps {
         env: Arc::new(routing::MapEnv::from_iter([("KEY", "fixture-secret")])),
         judge: None,
@@ -2152,9 +2165,11 @@ async fn judged(fixture: &Fixture, dir: &Path) -> crate::Report {
     let args = crate::ReportArgs {
         dirs: vec![dir.to_path_buf()],
         user_config_dir: Some(fixture.user.path().into()),
-        ..Default::default()
+        rejudge,
     };
-    crate::report(args, &deps).await.unwrap().remove(0)
+    crate::report(args, &deps)
+        .await
+        .map(|mut reports| reports.remove(0))
 }
 
 #[tokio::test]
@@ -2217,8 +2232,31 @@ async fn a_pinned_evaluation_keeps_its_models_while_the_configuration_changes() 
     );
     let manifest = read_json(&evaluation.dir.join(output::MANIFEST_FILE));
     assert_eq!(manifest["pins"]["judge_snapshot"], judge_digest.as_str());
+    // And: no URL of any provider is in them.
+    let text = std::fs::read_to_string(&kept).unwrap();
+    for part in ["://", "127.0.0.1", "hunter2"] {
+        assert!(!text.contains(part), "{part}: {text}");
+    }
 
-    // When: it is reported after the change.
+    // When / Then: the provider now has another URL, so a report and a rejudge are
+    // refused by its name, before anything is written or asked.
+    let refused = |result: Result<crate::Report, EvalError>| {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, EvalError::Usage(text)
+                if text.contains("`primary`") && !text.contains("`spare`") && !text.contains("://")),
+            "{error}"
+        );
+    };
+    for rejudge in [false, true] {
+        refused(try_judged(&fixture, &evaluation.dir, rejudge).await);
+    }
+    assert!(!evaluation.dir.join(output::REPORT_JSON_FILE).exists());
+    assert_eq!(inferences(&first).len(), 4);
+    assert_eq!(inferences(&second), []);
+
+    // When: the URL is the first one again, everything else still changed.
+    pinnable_config(&fixture, first.base_url(), CHANGED, changed);
     let report = judged(&fixture, &evaluation.dir).await;
 
     // Then: the pinned judge judged it.
@@ -2227,7 +2265,17 @@ async fn a_pinned_evaluation_keeps_its_models_while_the_configuration_changes() 
     let sent = inferences(&first);
     assert_eq!(sent.len(), 7, "{sent:?}");
     assert!(sent[4..].iter().all(|(model, _)| model == PINNED[1]));
+    first.enqueue(judge_script(PINNED[1]));
+    let report = try_judged(&fixture, &evaluation.dir, true).await.unwrap();
+    assert!(report.pairs[0].judging_error.is_none(), "{report:?}");
+    let sent = inferences(&first);
+    assert_eq!(sent.len(), 10, "{sent:?}");
+    assert!(sent[7..].iter().all(|(model, _)| model == PINNED[1]));
     assert_eq!(inferences(&second), []);
+
+    // When / Then: the other URL again, which the cached judgments do not excuse.
+    pinnable_config(&fixture, second.base_url(), CHANGED, changed);
+    refused(try_judged(&fixture, &evaluation.dir, false).await);
 
     // When: a new evaluation is pinned after the change.
     second.enqueue(replay_script(CHANGED[0]));
@@ -2241,7 +2289,7 @@ async fn a_pinned_evaluation_keeps_its_models_while_the_configuration_changes() 
     assert_eq!(sent.len(), 4, "{sent:?}");
     assert_eq!(sent[0], (CHANGED[0].to_owned(), Some(0.9)), "{sent:?}");
     assert_eq!(sent[2], (CHANGED[0].to_owned(), Some(0.2)), "{sent:?}");
-    assert_eq!(inferences(&first).len(), 7);
+    assert_eq!(inferences(&first).len(), 10);
 
     // When: the first evaluation's judge settings can no longer be read.
     second.enqueue(judge_script(CHANGED[1]));
@@ -2260,7 +2308,7 @@ async fn a_pinned_evaluation_keeps_its_models_while_the_configuration_changes() 
     let sent = inferences(&second);
     assert_eq!(sent.len(), 7, "{sent:?}");
     assert!(sent[4..].iter().all(|(model, _)| model == CHANGED[1]));
-    assert_eq!(inferences(&first).len(), 7);
+    assert_eq!(inferences(&first).len(), 10);
 }
 
 #[tokio::test]

@@ -265,7 +265,15 @@ impl Context<'_> {
     /// Judge `dir` with the settings its evaluation kept, when it recorded a
     /// snapshot that reads back as recorded; else with the current ones, saying
     /// so when a snapshot was recorded.
-    async fn use_judge(&mut self, dir: &output::PinnedDir, manifest: &Manifest) {
+    ///
+    /// # Errors
+    /// The snapshot reads back, but the current configuration does not have its
+    /// providers at the same URLs.
+    async fn use_judge(
+        &mut self,
+        dir: &output::PinnedDir,
+        manifest: &Manifest,
+    ) -> Result<(), EvalError> {
         let recorded = manifest
             .pins
             .as_ref()
@@ -273,11 +281,12 @@ impl Context<'_> {
         let Some(digest) = recorded else {
             (self.judge_config, self.judge_summary) = self.live.clone();
             self.judge_origin = None;
-            return;
+            return Ok(());
         };
         match read_judge_snapshot(dir, digest.clone()).await {
             Ok(snapshot) => {
-                (self.judge_config, self.judge_summary) = snapshot.apply_to(&self.live.0);
+                (self.judge_config, self.judge_summary) =
+                    snapshot.apply_to(&self.live.0).map_err(EvalError::Usage)?;
                 self.judge_origin = Some(("pinned", digest));
             }
             Err(reason) => {
@@ -292,6 +301,7 @@ impl Context<'_> {
                 ));
             }
         }
+        Ok(())
     }
 
     /// `identity` as a judgment's cache key: what was asked, and which judge
@@ -602,7 +612,7 @@ async fn report_dir(
 ) -> Result<Report, EvalError> {
     let manifest: Manifest = read_json_in(dir, output::MANIFEST_FILE)
         .map_err(|error| EvalError::Usage(format!("not an evaluation directory: {error}")))?;
-    context.use_judge(dir, &manifest).await;
+    context.use_judge(dir, &manifest).await?;
     let mut runs = Vec::new();
     let mut warnings = Vec::new();
     let mut preflight_failure = None;
