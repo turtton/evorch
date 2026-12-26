@@ -171,8 +171,7 @@ fn drive_with_origin(
     };
     let old_pid = old.pid();
     let old_build = changed_catalog.then(|| {
-        let path = format!("/proc/{old_pid}/exe");
-        let build = core_instance::handoff::elf_identity(Path::new(&path)).unwrap();
+        let build = super::product_exec::artifact::running_identity(old_pid).unwrap();
         assert_ne!(build, artifact.manifest.elf_sha256);
         build
     });

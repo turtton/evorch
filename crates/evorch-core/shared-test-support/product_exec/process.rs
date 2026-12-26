@@ -21,11 +21,21 @@
 //!
 //! Cleanup does not depend on the test reaching its end: dropping the value
 //! kills the family, reaps it and joins the readers.
+//!
+//! On macOS the reaper is `reaper_darwin.rs`: the control pipe is a Unix socket
+//! that also carries the leader's pipes (`SCM_RIGHTS`), the leader is signalled
+//! through the reaper (which keeps it unreaped), and the reaper itself is
+//! reaped only after the harness has decided whether to kill it, so that no pid
+//! is signalled after it may have been reaped.
 use super::{observe, reaper};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixStream;
 use std::{
     io::{BufRead, BufReader, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::OwnedFd,
         unix::process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, ExitStatus, Stdio},
@@ -33,6 +43,12 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+/// The harness's end of the reaper's control channel.
+#[cfg(target_os = "linux")]
+type Control = std::process::ChildStdin;
+#[cfg(target_os = "macos")]
+type Control = UnixStream;
 
 /// One stdout line and the instant the reader thread received it.
 #[derive(Debug, Clone)]
@@ -76,6 +92,7 @@ const READER_JOIN_BOUND: Duration = Duration::from_secs(10);
 const REPLY_WATCHDOG: Duration = Duration::from_secs(60);
 const STDERR_LIMIT: usize = 256 * 1024;
 
+#[cfg(target_os = "linux")]
 /// Which step of a spawn fails, to test that a failure takes the family back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SpawnFault {
@@ -88,6 +105,7 @@ pub enum SpawnFault {
     ReaperPidfd,
 }
 
+#[cfg(target_os = "linux")]
 thread_local! {
     /// (reaper pid, leader pid) of the last family a failed spawn on this thread
     /// took back.
@@ -100,14 +118,17 @@ struct Events {
     replies: mpsc::Receiver<(String, serde_json::Value)>,
 }
 
+#[cfg(target_os = "linux")]
 /// Test hook of the cleanup, given the reaper's pidfd.
 type SnapshotHook = Box<dyn FnOnce(std::os::fd::BorrowedFd<'_>) + Send>;
 
 pub struct ManagedProcess {
     pid: i32,
     reaper: Option<Child>,
+    #[cfg(target_os = "linux")]
     reaper_fd: OwnedFd,
-    control: Option<std::process::ChildStdin>,
+    control: Option<Control>,
+    #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
     spawned_at: Instant,
     lines: mpsc::Receiver<Line>,
@@ -124,6 +145,7 @@ pub struct ManagedProcess {
     /// Replies that arrived while another one was awaited.
     stash: Vec<(String, serde_json::Value)>,
     /// Test hook run between the snapshot and the kill of a cleanup.
+    #[cfg(target_os = "linux")]
     after_snapshot: Option<SnapshotHook>,
     finished: bool,
 }
@@ -221,6 +243,7 @@ impl LaunchSpec {
 /// pidfd that was opened while the reaper was still unreaped; no pid is used
 /// after the wait may have reaped it, and the wait is not joined after the
 /// bound.
+#[cfg(target_os = "linux")]
 fn abort_spawn(
     mut reaper: Child,
     reaper_fd: OwnedFd,
@@ -244,12 +267,262 @@ fn abort_spawn(
     }
 }
 
+type Reader = (JoinHandle<()>, mpsc::Receiver<()>);
+
+/// The reaper's events: the leader's start or spawn failure, its exit, and the replies.
+fn read_events(
+    events_out: impl std::io::Read + Send + 'static,
+    leader_tx: mpsc::Sender<Result<serde_json::Value, String>>,
+    exit_tx: mpsc::Sender<ExitStatus>,
+    reply_tx: mpsc::Sender<(String, serde_json::Value)>,
+    output_wake: mpsc::SyncSender<()>,
+) -> Reader {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        for line in BufReader::new(events_out).lines() {
+            let Ok(line) = line else { break };
+            let Some(body) = line.strip_prefix(reaper::EVENT_PREFIX) else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(body) else {
+                continue;
+            };
+            let data = event["data"].clone();
+            match event["kind"].as_str().unwrap_or_default() {
+                "LEADER" => {
+                    let _ = leader_tx.send(Ok(data));
+                }
+                "SPAWN_FAILED" => {
+                    let _ = leader_tx.send(Err(data.to_string()));
+                }
+                "EXITED" => {
+                    let raw = data.as_i64().unwrap_or(0) as i32;
+                    let _ = exit_tx.send(ExitStatus::from_raw(raw));
+                    let _ = output_wake.try_send(());
+                }
+                kind => {
+                    let _ = reply_tx.send((kind.to_owned(), data));
+                }
+            }
+        }
+        drop(exit_tx);
+        let _ = output_wake.try_send(());
+        let _ = done_tx.send(());
+    });
+    (handle, done_rx)
+}
+
+/// Keeps up to `STDERR_LIMIT` bytes of a stream.
+fn read_capped(stream: impl std::io::Read + Send + 'static, kept: Arc<Mutex<Vec<u8>>>) -> Reader {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut chunk = Vec::new();
+        loop {
+            chunk.clear();
+            match reader.read_until(b'\n', &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let mut kept = kept.lock().unwrap();
+                    if kept.len() < STDERR_LIMIT {
+                        kept.extend_from_slice(&chunk);
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    (handle, done_rx)
+}
+
+/// The leader's stdout, line by line, each with the instant it was received.
+fn read_lines(
+    leader_out: impl std::io::Read + Send + 'static,
+    line_tx: mpsc::Sender<Line>,
+    output_wake: mpsc::SyncSender<()>,
+) -> Reader {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        for line in BufReader::new(leader_out).lines() {
+            let Ok(text) = line else { break };
+            let line = Line {
+                at: Instant::now(),
+                text,
+            };
+            if line_tx.send(line).is_err() {
+                break;
+            }
+            let _ = output_wake.try_send(());
+        }
+        drop(line_tx);
+        let _ = output_wake.try_send(());
+        let _ = done_tx.send(());
+    });
+    (handle, done_rx)
+}
+
+/// Waits for the reaper's exit without reaping it, then reaps it only once the caller allowed it:
+/// a reaper that does not end within `bound` is killed by pid first, and no reap can have freed
+/// that pid before the kill. True when the reaper did not end within the bound.
+#[cfg(target_os = "macos")]
+fn retire_reaper(mut reaper: Child, bound: Duration) -> bool {
+    let pid = reaper.id() as i32;
+    let (exited_tx, exited) = mpsc::channel();
+    let (permit_tx, permit) = mpsc::channel::<()>();
+    let waiter = std::thread::spawn(move || {
+        loop {
+            // SAFETY: a zeroed siginfo is a valid output buffer.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waits for this process's own child and leaves it unreaped (WNOWAIT).
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if waited == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        let _ = exited_tx.send(());
+        let _ = permit.recv();
+        let _ = reaper.wait();
+    });
+    let lost = exited.recv_timeout(bound).is_err();
+    if lost {
+        // SAFETY: the reaper is this process's child, and the waiter reaps it only after the
+        // permit below.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    let _ = permit_tx.send(());
+    if !lost {
+        let _ = waiter.join();
+    }
+    lost
+}
+
 impl ManagedProcess {
+    #[cfg(target_os = "linux")]
     pub fn spawn(spec: LaunchSpec) -> std::io::Result<Self> {
         Self::spawn_faulty(spec, SpawnFault::None)
     }
 
+    /// Starts the reaper with one end of a Unix socket pair as its stdin; the reaper sends the
+    /// leader's three pipes over it before it reports the leader.
+    #[cfg(target_os = "macos")]
+    pub fn spawn(spec: LaunchSpec) -> std::io::Result<Self> {
+        let spec = spec.into_reaper_spec();
+        let (control, theirs) = UnixStream::pair()?;
+        let mut starter = Command::new(std::env::current_exe()?);
+        starter
+            .args(["--ignored", "--exact", reaper::ROLE_TEST, "--nocapture"])
+            .env(reaper::ENV_SPEC, serde_json::to_string(&spec)?)
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let spawned = starter.spawn();
+        // The command holds the reaper's end until it is dropped: the end of the control
+        // socket must be the reaper's alone.
+        drop(starter);
+        let mut reaper = spawned?;
+        let events_out = reaper.stdout.take().expect("piped stdout");
+        let reaper_err = reaper.stderr.take().expect("piped stderr");
+        let (leader_tx, leader_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (output_wake, output_changed) = mpsc::sync_channel(1);
+        let reaper_stderr = Arc::new(Mutex::new(Vec::new()));
+        let mut readers = vec![
+            read_events(
+                events_out,
+                leader_tx,
+                exit_tx,
+                reply_tx,
+                output_wake.clone(),
+            ),
+            read_capped(reaper_err, reaper_stderr.clone()),
+        ];
+        let leader = match leader_rx.recv_timeout(REPLY_WATCHDOG) {
+            Ok(Ok(data)) => data,
+            Ok(Err(why)) => {
+                drop(control);
+                retire_reaper(reaper, Duration::from_secs(30));
+                return Err(std::io::Error::other(format!(
+                    "the reaper could not start the leader: {why}"
+                )));
+            }
+            Err(_) => {
+                drop(control);
+                retire_reaper(reaper, Duration::from_secs(30));
+                return Err(std::io::Error::other(
+                    "the reaper did not report a leader (is the f4p_family_reaper role declared in this test binary?)",
+                ));
+            }
+        };
+        let spawned_at = Instant::now();
+        let pid = leader["pid"].as_i64().unwrap_or(0) as i32;
+        let pipes = test_support::darwin_family::recv_fds(&control).and_then(|fds| {
+            let [stdin, stdout, stderr]: [OwnedFd; 3] = fds
+                .try_into()
+                .map_err(|_| std::io::Error::other("the reaper sent other than three pipes"))?;
+            Ok((
+                std::fs::File::from(stdin),
+                std::fs::File::from(stdout),
+                std::fs::File::from(stderr),
+            ))
+        });
+        let acked = pipes.is_ok() && writeln!(&control, "ACK").is_ok();
+        let (leader_in, leader_out, leader_err) = match pipes {
+            Ok(pipes) if acked => pipes,
+            Ok(_) => {
+                drop(control);
+                retire_reaper(reaper, Duration::from_secs(30));
+                return Err(std::io::Error::other(
+                    "the reaper's control socket is closed",
+                ));
+            }
+            Err(error) => {
+                drop(control);
+                retire_reaper(reaper, Duration::from_secs(30));
+                return Err(error);
+            }
+        };
+        let (line_tx, lines) = mpsc::channel();
+        readers.push(read_lines(leader_out, line_tx, output_wake));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        readers.push(read_capped(leader_err, stderr.clone()));
+        Ok(Self {
+            pid,
+            reaper: Some(reaper),
+            control: Some(control),
+            spawned_at,
+            lines,
+            output_changed,
+            events: Events {
+                leader: leader_rx,
+                exit: exit_rx,
+                replies: reply_rx,
+            },
+            status: None,
+            stdin: Some(leader_in),
+            stderr,
+            reaper_stderr,
+            readers,
+            reader_bound: READER_JOIN_BOUND,
+            reply_bound: REPLY_WATCHDOG,
+            reaper_bound: Duration::from_secs(30),
+            stash: Vec::new(),
+            finished: false,
+        })
+    }
+
     /// `spawn`, failing at `fault` when it is not `None` (tests only).
+    #[cfg(target_os = "linux")]
     pub fn spawn_faulty(spec: LaunchSpec, fault: SpawnFault) -> std::io::Result<Self> {
         let spec = spec.into_reaper_spec();
         let mut starter = Command::new(std::env::current_exe()?);
@@ -274,66 +547,17 @@ impl ManagedProcess {
         let (reply_tx, reply_rx) = mpsc::channel();
         // Coalesce wakeups: stdout and exit state remain in their own queues.
         let (output_wake, output_changed) = mpsc::sync_channel(1);
-        let mut readers = Vec::new();
-        {
-            let output_wake = output_wake.clone();
-            let (done_tx, done_rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                for line in BufReader::new(events_out).lines() {
-                    let Ok(line) = line else { break };
-                    let Some(body) = line.strip_prefix(reaper::EVENT_PREFIX) else {
-                        continue;
-                    };
-                    let Ok(event) = serde_json::from_str::<serde_json::Value>(body) else {
-                        continue;
-                    };
-                    let data = event["data"].clone();
-                    match event["kind"].as_str().unwrap_or_default() {
-                        "LEADER" => {
-                            let _ = leader_tx.send(Ok(data));
-                        }
-                        "SPAWN_FAILED" => {
-                            let _ = leader_tx.send(Err(data.to_string()));
-                        }
-                        "EXITED" => {
-                            let raw = data.as_i64().unwrap_or(0) as i32;
-                            let _ = exit_tx.send(ExitStatus::from_raw(raw));
-                            let _ = output_wake.try_send(());
-                        }
-                        kind => {
-                            let _ = reply_tx.send((kind.to_owned(), data));
-                        }
-                    }
-                }
-                drop(exit_tx);
-                let _ = output_wake.try_send(());
-                let _ = done_tx.send(());
-            });
-            readers.push((handle, done_rx));
-        }
         let reaper_stderr = Arc::new(Mutex::new(Vec::new()));
-        {
-            let kept = reaper_stderr.clone();
-            let (done_tx, done_rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let mut reader = BufReader::new(reaper_err);
-                let mut chunk = Vec::new();
-                loop {
-                    chunk.clear();
-                    match reader.read_until(b'\n', &mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let mut kept = kept.lock().unwrap();
-                            if kept.len() < STDERR_LIMIT {
-                                kept.extend_from_slice(&chunk);
-                            }
-                        }
-                    }
-                }
-                let _ = done_tx.send(());
-            });
-            readers.push((handle, done_rx));
-        }
+        let mut readers = vec![
+            read_events(
+                events_out,
+                leader_tx,
+                exit_tx,
+                reply_tx,
+                output_wake.clone(),
+            ),
+            read_capped(reaper_err, reaper_stderr.clone()),
+        ];
 
         // The reaper is our own unreaped child, so this pidfd names it.
         let reaper_fd = match fault {
@@ -441,49 +665,9 @@ impl ManagedProcess {
         }
 
         let (line_tx, lines) = mpsc::channel();
-        {
-            let (done_tx, done_rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                for line in BufReader::new(leader_out).lines() {
-                    let Ok(text) = line else { break };
-                    let line = Line {
-                        at: Instant::now(),
-                        text,
-                    };
-                    if line_tx.send(line).is_err() {
-                        break;
-                    }
-                    let _ = output_wake.try_send(());
-                }
-                drop(line_tx);
-                let _ = output_wake.try_send(());
-                let _ = done_tx.send(());
-            });
-            readers.push((handle, done_rx));
-        }
+        readers.push(read_lines(leader_out, line_tx, output_wake));
         let stderr = Arc::new(Mutex::new(Vec::new()));
-        {
-            let kept = stderr.clone();
-            let (done_tx, done_rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let mut reader = BufReader::new(leader_err);
-                let mut chunk = Vec::new();
-                loop {
-                    chunk.clear();
-                    match reader.read_until(b'\n', &mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let mut kept = kept.lock().unwrap();
-                            if kept.len() < STDERR_LIMIT {
-                                kept.extend_from_slice(&chunk);
-                            }
-                        }
-                    }
-                }
-                let _ = done_tx.send(());
-            });
-            readers.push((handle, done_rx));
-        }
+        readers.push(read_capped(leader_err, stderr.clone()));
         Ok(Self {
             pid,
             reaper: Some(reaper),
@@ -519,6 +703,7 @@ impl ManagedProcess {
 
     /// Runs `hook` (given the reaper's pidfd) during the cleanup, after the
     /// snapshot and before the kill command is written (tests only).
+    #[cfg(target_os = "linux")]
     pub fn set_after_snapshot_hook(
         &mut self,
         hook: impl FnOnce(std::os::fd::BorrowedFd<'_>) + Send + 'static,
@@ -677,8 +862,19 @@ impl ManagedProcess {
     }
 
     /// Signals the leader through its pidfd. False when it is gone.
+    #[cfg(target_os = "linux")]
     pub fn signal(&self, signal: rustix::process::Signal) -> bool {
         rustix::process::pidfd_send_signal(&self.pidfd, signal).is_ok()
+    }
+
+    /// Signals the leader through the reaper, whose unreaped child it is. False when the reaper
+    /// cannot be told.
+    #[cfg(target_os = "macos")]
+    pub fn signal(&self, signal: rustix::process::Signal) -> bool {
+        self.control.as_ref().is_some_and(|control| {
+            let mut control: &UnixStream = control;
+            writeln!(control, "SIGNAL {}", signal.as_raw()).is_ok()
+        })
     }
 
     fn command(&mut self, text: &str) -> bool {
@@ -767,6 +963,7 @@ impl ManagedProcess {
         } else {
             lost = true;
         }
+        #[cfg(target_os = "linux")]
         if let Some(hook) = self.after_snapshot.take() {
             hook(self.reaper_fd.as_fd());
         }
@@ -787,6 +984,11 @@ impl ManagedProcess {
         }
         self.control = None;
         self.stdin = None;
+        #[cfg(target_os = "macos")]
+        if let Some(reaper) = self.reaper.take() {
+            lost |= retire_reaper(reaper, self.reaper_bound);
+        }
+        #[cfg(target_os = "linux")]
         if let Some(mut reaper) = self.reaper.take() {
             // After REAPED (or when the reaper was lost) its exit is imminent
             // or already happened. The wait runs in a thread so that a reaper

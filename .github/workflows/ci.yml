@@ -1549,7 +1549,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p test-support --lib
-          -E 'test(/^darwin_family::/)'
+          -E 'test(/^darwin_family::/) | test(/^product_artifact::tests::only_a_thin_arm64_mach_o/)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3 (D2): an ordinary owned child leaves the ledger as reaped only after
       # its killed group was confirmed empty, on every path that retires one.
@@ -1614,7 +1614,7 @@ jobs:
   # path filter is macos-core-lifecycle's plus the web UI scripts.
   macos-core-product:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       run: ${{ steps.scope.outputs.run }}
     steps:
@@ -1674,6 +1674,9 @@ jobs:
           web=$((SECONDS - started))
           scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > "$RUNNER_TEMP/product-env"
           grep -E '^EVORCH_PRODUCT_(CORE_EXE|MANIFEST)=' "$RUNNER_TEMP/product-env" >> "$GITHUB_ENV"
+          # A restart or Update target must be a thin arm64 Mach-O (ADR 0054 owner decision 6).
+          lipo "$RUNNER_TEMP/evorch-product/evorch-core" -verify_arch arm64
+          test "$(lipo -archs "$RUNNER_TEMP/evorch-product/evorch-core")" = arm64
           {
             echo "### Darwin product artifact"
             echo
@@ -1696,6 +1699,14 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p core-client-e2e --test product_core_admin
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3d: the cache contract across a clean stop and a cold start, the second with
+      # the old-catalog predecessor build, through the darwin product-exec fixture.
+      - name: Cold cache scenarios on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
+          --test public_restart_cache
           --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real

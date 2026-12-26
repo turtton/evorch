@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! The published restart must not disturb what the provider has already been
 //! sent. The product is driven from outside (a desktop client's run, then a
 //! management client's restart, then follow-ups on the successor) and the
@@ -10,43 +10,58 @@
 //! before it, settings and instructions unchanged, across the restart too. A
 //! different build with changed tools may use a tools-only boundary once,
 //! including on a cold adoption without planned exec.
+#[cfg(target_os = "linux")]
 #[path = "public_restart_cache/forced.rs"]
 mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
+// On macOS only the two cold cache scenarios use these (ADR 0054 step 3).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "../shared-test-support/public_clean_stop.rs"]
 mod public_clean_stop;
+#[cfg(target_os = "linux")]
 #[path = "../shared-test-support/public_cold_approval.rs"]
 mod public_cold_approval;
+// On macOS only the two cold cache scenarios use these (ADR 0054 step 3).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "../shared-test-support/public_cold_cache.rs"]
 mod public_cold_cache;
+#[cfg(target_os = "linux")]
 #[path = "../shared-test-support/public_restart_archive.rs"]
 mod public_restart_archive;
+#[cfg(target_os = "linux")]
 #[path = "../shared-test-support/public_restart_lanes.rs"]
 mod public_restart_lanes;
 #[path = "../shared-test-support/public_restart_product.rs"]
 mod public_restart_product;
+#[cfg(target_os = "linux")]
 #[path = "../shared-test-support/public_saved_children.rs"]
 mod public_saved_children;
 #[path = "renderer_support/without_artifact_tool.rs"]
 mod without_artifact_tool;
 
+#[cfg(target_os = "linux")]
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use product_exec::artifact::ProductArtifact;
+#[cfg(target_os = "linux")]
 use serde_json::Value;
+#[cfg(target_os = "linux")]
 use workbench_protocol::views::InputReceiptState;
 
+#[cfg(target_os = "linux")]
 fn messages(request: &Value) -> &Vec<Value> {
     request["messages"].as_array().expect("chat messages")
 }
 
 /// A loopback proxy that refuses every CONNECT and remembers what was asked
 /// for, so a product that reaches for an outside address never gets there.
+#[cfg(target_os = "linux")]
 struct RefusingProxy {
     url: String,
     connects: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(target_os = "linux")]
 impl RefusingProxy {
     fn start() -> Self {
         use std::io::{BufRead, BufReader, Write};
@@ -85,6 +100,7 @@ impl RefusingProxy {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check(evidence: public_restart_product::Evidence) {
     let requests = &evidence.requests;
     assert_eq!(
@@ -120,6 +136,7 @@ fn check(evidence: public_restart_product::Evidence) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_with(
@@ -128,11 +145,13 @@ fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_empty_core_exits_and_reopens_the_same_config_in_a_new_process() {
     public_clean_stop::empty_cycle(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sigterm_cold_resumes_the_lane_and_its_child_after_the_original_shell_finishes() {
     public_restart_lanes::drive_cold(
@@ -141,6 +160,7 @@ fn sigterm_cold_resumes_the_lane_and_its_child_after_the_original_shell_finishes
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cold_adopts_lane_and_child_after_oversize_event() {
     public_restart_lanes::drive_cold(
@@ -149,6 +169,7 @@ fn cold_adopts_lane_and_child_after_oversize_event() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
     public_restart_lanes::drive_cold(
@@ -157,6 +178,7 @@ fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn only_the_observing_connection_can_end_natural_wait_and_seal() {
     public_restart_lanes::drive_cold(
@@ -165,6 +187,7 @@ fn only_the_observing_connection_can_end_natural_wait_and_seal() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
     // The shipped process uses its real 45-second grace; only its exit is
@@ -175,11 +198,13 @@ fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn user_stop_is_durable_and_the_run_does_not_resume_on_cold_boot() {
     public_clean_stop::explicit_stop_survives_cold(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cold_boot_requires_a_new_approval_and_rejects_the_previous_token() {
     public_cold_approval::drive(&ProductArtifact::require());
@@ -190,16 +215,19 @@ fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_tur
     public_cold_cache::drive(&ProductArtifact::require(), false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_core_started_without_providers_cold_resumes_a_run_after_its_first_provider() {
     public_cold_cache::drive_first_provider_after_boot(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph() {
     public_cold_cache::drive_from_planned_successor(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_core_that_cold_activated_a_clean_stop_accepts_a_planned_restart_and_continues_the_run() {
     public_cold_cache::drive_cold_then_planned_restart(&ProductArtifact::require());
@@ -216,12 +244,14 @@ fn cold_catalog_predecessor() {
     public_cold_cache::predecessor::run().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement only: serial empty-core cold cycles"]
 fn measure_empty_core_cold_cycles() {
     public_clean_stop::measure_empty_cycles(&ProductArtifact::require_for_measurement());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement only: serial lane and shell clean-stop cycles"]
 fn measure_clean_lane_cycles() {
@@ -231,6 +261,7 @@ fn measure_clean_lane_cycles() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement only: serial lane and held shell interrupted-stop cycles"]
 fn measure_interrupted_lane_cycles() {
@@ -240,6 +271,7 @@ fn measure_interrupted_lane_cycles() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement only: serial lane and shell planned-exec cycles"]
 fn measure_planned_lane_cycles() {
@@ -249,6 +281,7 @@ fn measure_planned_lane_cycles() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_with(
@@ -257,6 +290,7 @@ fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_resolved(
@@ -264,11 +298,13 @@ fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn archived_waiting_survives_two_public_restarts_without_repeating_provider_input() {
     public_restart_archive::drive(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn archived_waiting_explicit_stop_retires_without_wake_but_clean_stop_carries_it() {
     let artifact = ProductArtifact::require();
@@ -277,6 +313,7 @@ fn archived_waiting_explicit_stop_retires_without_wake_but_clean_stop_carries_it
     public_restart_archive::stop_retained(&artifact, RetainedStop::ColdCarry);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn failed_retained_retirement_is_rejected_and_cold_boot_does_not_wake() {
     let artifact = ProductArtifact::require();
@@ -286,6 +323,7 @@ fn failed_retained_retirement_is_rejected_and_cold_boot_does_not_wake() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_close_authority() {
     public_restart_lanes::drive(&ProductArtifact::require(), false);
@@ -295,6 +333,7 @@ fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_clos
 // When: the core is stopped cold
 // Then: the cancelled child does not exclude the lane graph, the successor restores the lane with
 //       its live child's report, and the cancelled child is never asked again
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_a_cold_stop() {
     public_restart_lanes::drive_cancelled_child(
@@ -307,6 +346,7 @@ fn a_lane_with_a_cancelled_child_survives_a_cold_stop() {
 // When: the successor restores it
 // Then: the restored cancelled child (with the lane identity its siblings carry) is a finished
 //       endpoint that is never asked again, and the lane resumes
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_a_public_restart() {
     public_restart_lanes::drive_cancelled_child(
@@ -319,6 +359,7 @@ fn a_lane_with_a_cancelled_child_survives_a_public_restart() {
 // When: the successor is stopped cold again
 // Then: the second stop captures the graph (no excluded run) and the lane, its lead and its
 //       live child come back again
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_two_cold_stops_in_a_row() {
     public_restart_lanes::drive_cancelled_child_then_second_stop(
@@ -331,6 +372,7 @@ fn a_lane_with_a_cancelled_child_survives_two_cold_stops_in_a_row() {
 // Given: the same graph restored by a public restart
 // When: the successor is stopped cold
 // Then: the second stop captures the restored graph as well
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_a_public_restart_then_a_cold_stop() {
     public_restart_lanes::drive_cancelled_child_then_second_stop(
@@ -344,6 +386,7 @@ fn a_lane_with_a_cancelled_child_survives_a_public_restart_then_a_cold_stop() {
 // When: a public restart is requested of the restored core
 // Then: the restart is admitted (recovery left no goal mark) and handed off, and the successor
 //       restores the lane, its lead and its live child
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_with_a_cancelled_child_survives_a_cold_stop_then_a_public_restart() {
     public_restart_lanes::drive_cancelled_child_then_second_stop(
@@ -353,11 +396,13 @@ fn a_lane_with_a_cancelled_child_survives_a_cold_stop_then_a_public_restart() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn planned_restart_preserves_the_lane_and_child_after_oversize_event() {
     public_restart_lanes::drive_planned_oversize(&ProductArtifact::require());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lane_waiting_on_its_child_and_shell_resumes_once_in_the_same_public_restart() {
     public_restart_lanes::drive(&ProductArtifact::require(), true);
@@ -373,6 +418,7 @@ fn f4p_family_reaper() {
 // restore its words. That must still hold on the successor of a planned restart, which is
 // told nothing by the test: the receipt, its preview and the words come from the successor's
 // own storage and wire.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
     let artifact = ProductArtifact::require();
@@ -406,16 +452,19 @@ fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
     assert_eq!(Some(&draft.run), receipt.run.as_ref());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn excluded_worker_is_observable_after_full_seal_refusal_and_restarts_only_on_send() {
     public_saved_children::drive(&ProductArtifact::require(), false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn excluded_worker_is_observable_beside_an_adopted_component_and_restarts_only_on_send() {
     public_saved_children::drive(&ProductArtifact::require(), true);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
     use mock_openai::{ResponseGate, ScriptedResponse};

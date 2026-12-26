@@ -12,15 +12,20 @@
 //!    `evorch core stop` stops the core again.
 //!
 //! Every wait is for an event: a line the core or the CLI prints, or a process's exit. A hang is
-//! ended by the test runner.
+//! ended by the test runner. The core runs under the product-exec fixture's reaper, a process
+//! group of its own that the runner's kill does not reach: when this test is killed, the reaper
+//! sees its control socket end and kills and reaps the core's family.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use std::io::{BufRead, BufReader, Read};
+#[path = "../../evorch-core/shared-test-support/product_exec.rs"]
+mod product_exec;
+
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
-use test_support::darwin_family::Family;
+use product_exec::process::{LaunchSpec, ManagedProcess};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
 use workbench_protocol::commands::{Command as UiCommand, ComposerRole, SendChat};
 use workbench_protocol::handshake::BuildInfo;
@@ -55,18 +60,18 @@ impl Dirs {
         self.root.join("project")
     }
     /// The environment the core and the CLI share, so that the CLI finds this core.
-    fn env(&self, command: &mut Command) {
-        command
-            .env("HOME", self.root.join("home"))
-            .env("XDG_STATE_HOME", self.root.join("state"))
-            .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.sockets.path())
-            .env(
+    fn vars(&self) -> Vec<(&'static str, OsString)> {
+        vec![
+            ("HOME", self.root.join("home").into()),
+            ("XDG_STATE_HOME", self.root.join("state").into()),
+            ("XDG_CACHE_HOME", self.root.join("cache").into()),
+            ("XDG_RUNTIME_DIR", self.sockets.path().into()),
+            (
                 "DBUS_SESSION_BUS_ADDRESS",
-                test_support::absent_user_bus(self.sockets.path()),
-            )
-            .env("TOKIO_WORKER_THREADS", "2")
-            .current_dir(&self.root);
+                test_support::absent_user_bus(self.sockets.path()).into(),
+            ),
+            ("TOKIO_WORKER_THREADS", "2".into()),
+        ]
     }
     fn write_config(&self, base_url: &str) {
         let config = self.config();
@@ -114,77 +119,53 @@ context_window_tokens = 1000000
     }
 }
 
-/// A running product core: the leader of its own process group, which a failing test kills and
-/// confirms empty.
+/// A running product core, the leader of a family its reaper takes back on drop.
 struct Core {
-    family: Option<Family>,
-    stdout: BufReader<std::process::ChildStdout>,
+    process: ManagedProcess,
     socket: PathBuf,
 }
 
 impl Core {
     fn start(dirs: &Dirs) -> Self {
         let artifact = test_support::product_artifact::require_from_env();
-        let mut command = Command::new(&artifact.exe);
-        dirs.env(&mut command);
-        command
-            .arg("--config-dir")
+        let mut spec = LaunchSpec::new(&artifact.exe);
+        spec.arg("--config-dir")
             .arg(dirs.config())
             .env(KEY_ENV, "offline")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut family = Family::spawn(&mut command).unwrap();
-        let mut stdout = BufReader::new(family.leader().stdout.take().unwrap());
-        let socket = loop {
-            let mut line = String::new();
-            if stdout.read_line(&mut line).unwrap() == 0 {
-                panic!("the core ended before Ready: {}", stderr(family.leader()));
-            }
-            if let Ok(ready) = serde_json::from_str::<serde_json::Value>(&line)
-                && ready["status"] == "ready"
-            {
-                break PathBuf::from(ready["socket"].as_str().unwrap());
-            }
-        };
-        Self {
-            family: Some(family),
-            stdout,
-            socket,
+            .current_dir(&dirs.root);
+        for (name, value) in dirs.vars() {
+            spec.env(name, value);
         }
+        let mut process = ManagedProcess::spawn(spec).unwrap();
+        let (socket, _) = process
+            .wait_for_event(|line| {
+                let ready: serde_json::Value = serde_json::from_str(line).ok()?;
+                if ready["status"] != "ready" {
+                    return None;
+                }
+                ready["socket"].as_str().map(PathBuf::from)
+            })
+            .unwrap_or_else(|error| panic!("the core ended before Ready: {error:?}"));
+        Self { process, socket }
     }
 
     fn exited(mut self) -> (std::process::ExitStatus, String) {
-        let mut family = self.family.take().unwrap();
-        let mut rest = String::new();
-        self.stdout.read_to_string(&mut rest).unwrap();
-        let status = family.leader().wait().unwrap();
-        (status, stderr(family.leader()))
+        let status = self.process.wait_exit_event().expect("the core's exit");
+        let report = self.process.join();
+        assert!(
+            report.orphans.is_empty() && !report.reaper_lost,
+            "{report:?}"
+        );
+        (status, report.stderr)
     }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        if let Some(family) = self.family.take() {
-            let _ = family.kill_and_confirm();
-        }
-    }
-}
-
-fn stderr(child: &mut std::process::Child) -> String {
-    let mut text = String::new();
-    if let Some(mut stream) = child.stderr.take() {
-        stream.read_to_string(&mut text).unwrap();
-    }
-    text
 }
 
 fn cli(dirs: &Dirs, args: &[&str]) -> (i32, String) {
     let exe = std::env::var_os(CLI_ENV)
         .unwrap_or_else(|| panic!("{CLI_ENV} must name the `evorch` CLI executable"));
-    let mut command = Command::new(exe);
-    dirs.env(&mut command);
-    let output = command
+    let output = Command::new(exe)
+        .envs(dirs.vars())
+        .current_dir(&dirs.root)
         .arg("core")
         .args(args)
         .arg("--user-config")
@@ -255,6 +236,12 @@ fn listed_id(output: &str) -> String {
 }
 
 #[test]
+#[ignore = "role: the reaper of one supervised family (product_exec::reaper)"]
+fn f4p_family_reaper() {
+    product_exec::reaper::run();
+}
+
+#[test]
 fn the_cli_revokes_a_quarantined_graph_and_stops_a_running_product_core() {
     let dirs = Dirs::new();
     let provider = StreamingMockOpenAi::spawn(vec![ScriptedResponse::text_stream(
@@ -290,6 +277,22 @@ fn the_cli_revokes_a_quarantined_graph_and_stops_a_running_product_core() {
 
     // 3. The restarted core lists the quarantined graph, and the CLI discards it.
     let core = Core::start(&dirs);
+    let tx = storage::Database::open_read_only(&storage.db_path)
+        .unwrap()
+        .restart_transaction(&seal)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tx.failure_reason.as_deref(),
+        Some(
+            format!(
+                "clean stop seal storage_version mismatch: sealed={}, current={current}",
+                current - 1
+            )
+            .as_str()
+        ),
+        "the graph is quarantined for the storage version, not for a build identity: {tx:?}"
+    );
     let (code, before) = cli(&dirs, &["quarantine", "list"]);
     assert_eq!(code, 0, "{before}");
     assert!(before.starts_with("1 quarantined graph(s)"), "{before}");

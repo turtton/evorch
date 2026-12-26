@@ -244,9 +244,36 @@ pub fn require_from_env() -> ProductArtifact {
 /// inside a Cargo `target` directory, a manifest that is not the contract of
 /// this module, a feature or argument that differs from the distribution, a
 /// size or SHA-256 that differs from the manifest, or a copy that is writable
-/// or not executable.
+/// or not executable. On macOS also an executable that is not a thin arm64
+/// Mach-O, the only kind a restart or Update target may be (ADR 0054 owner
+/// decision 6).
 pub fn verify(exe: &Path, manifest_path: &Path) -> Result<ProductArtifact, String> {
-    verify_for(exe, manifest_path, cfg!(target_os = "linux"))
+    let artifact = verify_for(exe, manifest_path, cfg!(target_os = "linux"))?;
+    #[cfg(target_os = "macos")]
+    check_thin_arm64(exe)?;
+    Ok(artifact)
+}
+
+/// `MH_MAGIC_64` and `CPU_TYPE_ARM64` at the start of the file, little-endian.
+#[cfg(target_os = "macos")]
+fn check_thin_arm64(exe: &Path) -> Result<(), String> {
+    use std::io::Read;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    let mut header = [0_u8; 8];
+    std::fs::File::open(exe)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|error| format!("cannot read the header of {}: {error}", exe.display()))?;
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let cpu = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if magic == MH_MAGIC_64 && cpu == CPU_TYPE_ARM64 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is not a thin arm64 Mach-O (magic {magic:#x}, cpu {cpu:#x})",
+            exe.display()
+        ))
+    }
 }
 
 /// [`verify`] for a platform that has the helper (`linux`) or not.
@@ -819,6 +846,28 @@ mod tests {
             0o444,
         );
         product
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_thin_arm64_mach_o_passes_the_darwin_header_check() {
+        let dir = tempfile::tempdir().unwrap();
+        check_thin_arm64(&std::env::current_exe().unwrap()).unwrap();
+        for (name, header) in [
+            ("script", b"#!/bin/sh\n".to_vec()),
+            (
+                "x86_64",
+                [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0, 0, 0x01].to_vec(),
+            ),
+            (
+                "universal",
+                [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x02].to_vec(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, header).unwrap();
+            assert!(check_thin_arm64(&path).is_err(), "{name}");
+        }
     }
 
     #[test]
