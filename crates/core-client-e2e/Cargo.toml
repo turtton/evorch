@@ -60,7 +60,7 @@ runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test
 event-bus = { path = "../event-bus" }
 providers = { path = "../providers" }
 tools = { path = "../tools" }
-storage = { path = "../storage", features = ["test-support"] }
+storage = { path = "../storage", features = ["test-support", "recovery-test-support"] }
 recorder = { path = "../recorder" }
 sandbox = { path = "../sandbox" }
 async-trait = { workspace = true }

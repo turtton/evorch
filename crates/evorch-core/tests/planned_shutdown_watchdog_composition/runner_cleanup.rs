@@ -1,8 +1,9 @@
 //! Test-parent signal cleanup only; no product signal policy or mask is changed.
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::{
     ffi::c_int,
     io,
-    os::unix::process::CommandExt,
     process::{Child, Command},
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
@@ -12,6 +13,10 @@ unsafe extern "C" {
     fn signal(number: c_int, handler: usize) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn __errno_location() -> *mut c_int;
+    #[cfg(target_os = "macos")]
+    #[link_name = "__error"]
     fn __errno_location() -> *mut c_int;
     fn _exit(code: c_int) -> !;
 }
@@ -64,9 +69,13 @@ impl Drop for Registration {
     }
 }
 pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
+    // macOS has no parent-death signal. The worker stays in this process's group instead, so the
+    // test runner's group kill on a timeout reaches it as well.
+    #[cfg(target_os = "linux")]
     let parent = rustix::process::getpid();
     // SAFETY: dedicated harness main is single-threaded at spawn. The child
     // closure uses only direct, async-signal-safe OS calls before exec.
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
             rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;

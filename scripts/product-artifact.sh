@@ -62,6 +62,10 @@ refuse_target_dir() {
 sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
 size_of() { wc -c < "$1" | tr -d ' '; }
 regular() { [[ -f "$1" && ! -L "$1" ]] || die "$1 is not a regular file"; }
+# Permission bits in octal, from GNU stat or, where it is absent (macOS), BSD stat.
+mode_of() {
+  stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"
+}
 
 # Checks the content of <dir>/{evorch-core,product-manifest.json} and, on Linux,
 # of the helper and the bundle against the contract, whatever their modes are.
@@ -121,8 +125,8 @@ verify_content() {
 verify_dir() {
   local dir=$1
   verify_content "$dir"
-  [[ "$(stat -c %a "$dir/$exe_name")" == 555 ]] || die "$dir/$exe_name is not mode 0555"
-  [[ "$(stat -c %a "$dir/$manifest_name")" == 444 ]] || die "$dir/$manifest_name is not mode 0444"
+  [[ "$(mode_of "$dir/$exe_name")" == 555 ]] || die "$dir/$exe_name is not mode 0555"
+  [[ "$(mode_of "$dir/$manifest_name")" == 444 ]] || die "$dir/$manifest_name is not mode 0444"
   if [[ "$linux" == true ]]; then
     "$guard_tool" verify "$dir/$bundle_name" || die "the guard bundle in $dir is refused"
   fi

@@ -1,10 +1,10 @@
 //! Separate-process internal-stop ingress; the shipped core has no test argv.
-use core_instance::{ConfigIdentity, Instance, LaunchGuard, handoff::BlockedShutdownSignals};
+use core_instance::{ConfigIdentity, Instance, LaunchGuard};
 use evorch_core::{
     backend::HostBackend,
     lifecycle::{
         LifecycleDriver, OperatorSignals,
-        product_exit::{ProductExitContext, ProductOptions},
+        product_exit::{EntryMask, ProductExitContext, ProductOptions},
     },
     restart::clean_stop::CleanStopProgress,
 };
@@ -52,10 +52,16 @@ impl runtime::SandboxFactory for Direct {
 }
 
 pub(super) fn child(case: &str) -> Result<(), BootstrapError> {
-    let mask = Arc::new(BlockedShutdownSignals::at_entry()?);
+    let mask = Arc::new(EntryMask::at_entry()?);
+    // As the product's entry does, while this process is still single-threaded.
+    #[cfg(target_os = "macos")]
+    core_instance::platform::darwin::image::running()?;
     evorch_core::logging::init();
     evorch_core::logging::start();
-    let root = std::path::PathBuf::from(std::env::var_os("EVORCH_WATCHDOG_ROOT").unwrap());
+    // Canonical, so that the run's project is the startup project with the test model: on macOS
+    // the temporary directory is below a symbolic link (`/var` to `/private/var`).
+    let root = std::path::PathBuf::from(std::env::var_os("EVORCH_WATCHDOG_ROOT").unwrap())
+        .canonicalize()?;
     let sockets = std::path::PathBuf::from(std::env::var_os("EVORCH_WATCHDOG_SOCKETS").unwrap());
     let config = root.join("config");
     let project = root.join("project");
