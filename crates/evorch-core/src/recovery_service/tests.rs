@@ -225,6 +225,24 @@ async fn accepts_manual_requests_after_the_retry_set_becomes_empty() {
     ));
 }
 
+#[tokio::test]
+async fn a_refused_manual_resume_keeps_the_automatic_capacity_retry() {
+    let fixture = Fixture::new();
+    let mut services = BackgroundServices::default();
+    let diagnostics = CoreGraphRecovery
+        .start(fixture.startup_inputs(), &mut services)
+        .await
+        .unwrap();
+    let port = diagnostics.recovery_admin();
+    // Both requests are queued before the actor runs, so no retry tick falls between them.
+    let retried = port.retry_automatic("waiting".into()).unwrap();
+    let resumed = port.resume(fixture.request("waiting")).unwrap();
+    retried.await.unwrap();
+    assert_eq!(resumed.await, Err(RecoveryAdminError::Unavailable));
+    assert!(diagnostics.automatic_retry_pending("waiting"));
+    services.shutdown().await.unwrap();
+}
+
 struct ParkedHandler {
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), StartupBlocked>>>>,
     release: std::sync::Barrier,

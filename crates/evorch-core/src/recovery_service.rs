@@ -262,10 +262,12 @@ fn start_recovery<'a>(
                                     let id = request.manifest_id.clone();
                                     let context = RecoveryAdminContext::for_job(&coordinator, &inputs.host);
                                     let result = admin::run_job(context, handler.clone(), request, &output.jobs, &inputs.work_changed).await;
-                                    // Unsupported performs no write; preserve the old automatic
-                                    // retry when the unregistered leaf returns its reservation.
-                                    if was_retry && result == Err(workbench_host::bootstrap::core_startup::RecoveryAdminError::Unsupported) {
+                                    // A refused manual Resume hands the graph back to the
+                                    // capacity retry; one that wrote manual_idle is then
+                                    // dropped by the next tick as Contended.
+                                    if was_retry && result.is_err() {
                                         retry.insert(id);
+                                        output.publish_retry(&retry);
                                     }
                                     admin::reconcile(&inputs.runtime).await;
                                     admin::reconcile_manual(
