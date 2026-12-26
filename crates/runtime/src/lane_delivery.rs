@@ -2620,6 +2620,14 @@ impl crate::agent_loop::LoopState {
         let Some(pending) = pending else {
             return Ok(false);
         };
+        // A woken finished lane root receives its lane input only in its summary step.
+        debug_assert!(
+            pending.claim.lane().is_none()
+                || self
+                    .sdk_finished
+                    .is_none_or(|plan| plan.lane != crate::sdk_finished::LaneAccept::OnReceipt),
+            "a lane claim reached a woken finished lane root before its summary"
+        );
         let accepted = match &pending.claim {
             DeliveryClaim::Lane(claim) => self
                 .accept_lane_batch(&runtime, claim, false)
