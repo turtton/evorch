@@ -4,6 +4,8 @@
 
 Accepted (2026-08-30).
 
+Amended on 2026-12-26: in `yolo`, every agent `shell` command runs on the host, without the sandbox ([ADR 0055](0055-yolo-without-sandbox-and-destination-checks.md)).
+
 ## Context
 
 [ADR 0008](0008-threat-model-phased-adoption.md) required a sandbox with a two-layer split

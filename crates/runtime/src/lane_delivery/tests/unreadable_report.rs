@@ -7,19 +7,26 @@ use storage::lane_delivery::LaneDestinationAction;
 
 /// A later report row that does not decode becomes the lane's latest (reports are immutable, so
 /// a bad row can only be appended as a later one). It creates no notification.
-fn append_undecodable_report(f: &Fixture, lane_id: &str) {
+/// A well-formed value of the wrong type: it does not decode as any reference.
+pub(super) const MISMATCH: &str = r#"[{"kind":"pull_request","repo":"o/n","number":"7"}]"#;
+
+/// What the stored references of a damaged report can be: not JSON at all, or JSON of the wrong
+/// type.
+pub(super) const DAMAGE: [&str; 2] = ["not json", MISMATCH];
+
+fn append_undecodable_report(f: &Fixture, lane_id: &str, damage: &str) {
     f.sql(&format!(
         "INSERT INTO lane_reports(lane_id,report_seq,management_revision,brief_revision,status,\
              summary,artifact_refs_json,needs_human,question_refs_json,producer,created_at_ns) \
          SELECT lane_id,latest_report_seq+1,management_revision,brief_revision,'working','s',\
-             'not json',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
+             '{damage}',0,'[]','lane_agent',4 FROM lanes WHERE lane_id='{lane_id}';
          UPDATE lanes SET latest_report_seq=latest_report_seq+1 WHERE lane_id='{lane_id}';"
     ));
 }
 
 /// Makes the stored report `seq` of the lane undecodable in place, as another build's row would
 /// be. The immutability trigger is dropped and restored in one transaction, never left off.
-fn damage_report_in_place(f: &Fixture, lane_id: &str, seq: u64) {
+pub(super) fn damage_report_in_place(f: &Fixture, lane_id: &str, seq: u64, damage: &str) {
     let mut conn = rusqlite::Connection::open(&f.config.db_path).unwrap();
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -35,8 +42,8 @@ fn damage_report_in_place(f: &Fixture, lane_id: &str, seq: u64) {
         .unwrap();
     assert_eq!(
         tx.execute(
-            "UPDATE lane_reports SET artifact_refs_json='not json' WHERE lane_id=?1 AND report_seq=?2",
-            rusqlite::params![lane_id, seq],
+            "UPDATE lane_reports SET artifact_refs_json=?3 WHERE lane_id=?1 AND report_seq=?2",
+            rusqlite::params![lane_id, seq, damage],
         )
         .unwrap(),
         1
@@ -47,13 +54,19 @@ fn damage_report_in_place(f: &Fixture, lane_id: &str, seq: u64) {
 
 #[tokio::test]
 async fn one_undecodable_latest_report_leaves_the_other_lanes_collectable_closable_and_resumable() {
+    for damage in DAMAGE {
+        leaves_the_other_lanes_usable(damage).await;
+    }
+}
+
+async fn leaves_the_other_lanes_usable(damage: &str) {
     let mut f = Fixture::new();
     let (lead, _) = f.lead().await;
     let a = f.lane(lead, "broken").await;
     let b = f.lane(lead, "healthy").await;
     f.report(&a, Some(1), LaneStatus::Ready);
     f.report(&b, Some(1), LaneStatus::Ready);
-    append_undecodable_report(&f, &a.lane_id);
+    append_undecodable_report(&f, &a.lane_id, damage);
     let handle = f.storage.handle();
 
     // The broken lane stays managed and is not terminal, so wait keeps it.
@@ -135,6 +148,12 @@ async fn one_undecodable_latest_report_leaves_the_other_lanes_collectable_closab
 
 #[tokio::test]
 async fn a_batch_with_an_undecodable_report_still_delivers_the_others() {
+    for damage in DAMAGE {
+        delivers_the_others(damage).await;
+    }
+}
+
+async fn delivers_the_others(damage: &str) {
     let mut f = Fixture::new();
     let (lead, host) = f.lead().await;
     let a = f.lane(lead, "broken").await;
@@ -157,8 +176,8 @@ async fn a_batch_with_an_undecodable_report_still_delivers_the_others() {
             .report_seq,
         Some(seq)
     );
-    damage_report_in_place(&f, &a.lane_id, seq);
-    let error = handle.lane_reports(&a.lane_id, seq - 1, 1).unwrap_err();
+    damage_report_in_place(&f, &a.lane_id, seq, damage);
+    let error = handle.lane_report(&a.lane_id, seq).unwrap_err();
     assert!(error.is_data_decode_error(), "{error:?}");
 
     // One claim holds both notices; the broken detail is dropped, nothing else.
@@ -207,6 +226,15 @@ async fn a_batch_with_an_undecodable_report_still_delivers_the_others() {
         ),
         "A stays delivered by reference"
     );
+    // The reference says A's report is unreadable; B's, which was merely read, says nothing.
+    let reference = |id: &str| {
+        lines
+            .iter()
+            .find(|line| line["lane_id"] == id && line["notification_id"].is_string())
+            .unwrap()
+    };
+    assert_eq!(reference(&a.lane_id)["report_err"], "decode");
+    assert!(reference(&b.lane_id).get("report_err").is_none());
 
     // B was credited by its detail; A was not, so it still has to be collected.
     let mut budget = crate::budget_tracker::BudgetCounters::default();

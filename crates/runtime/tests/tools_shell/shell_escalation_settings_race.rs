@@ -4,7 +4,10 @@ use config::EscalationApproval;
 use event_bus::{DiagnosticSeverity, EventBus, EventKind, ToolEvent};
 use providers::{ChatResponse, FinishReason, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
-use sandbox::{CommandSpec, DirectSandbox, Sandbox, SandboxError, WrappedCommand};
+use sandbox::{
+    ApprovalPolicy, CommandSpec, DirectSandbox, PolicyDecision, Sandbox, SandboxError,
+    WrappedCommand,
+};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Barrier;
 use tools::{ToolExecutionContext, ToolExecutor};
@@ -330,4 +333,233 @@ async fn a_threads_own_setting_judges_its_calls_whatever_the_global_setting_says
         assert_eq!(!result.is_error, runs);
         assert_eq!(*host.0.lock().expect("probe"), usize::from(runs));
     }
+}
+
+struct Routes {
+    runtime: AgentRuntime,
+    executor: Arc<ToolExecutor>,
+    run: Arc<ProbeSandbox>,
+    host: Arc<ProbeSandbox>,
+    events: event_bus::EventReceiver,
+    bus: Arc<EventBus>,
+}
+
+/// The real gate and shell, with the run's sandbox and the host path told apart.
+fn routes(policy: ApprovalPolicy) -> Routes {
+    let bus = Arc::new(EventBus::new(256));
+    let events = bus.subscribe();
+    let run = Arc::new(ProbeSandbox::default());
+    let host = Arc::new(ProbeSandbox::default());
+    let executor =
+        Arc::new(ToolExecutor::with_standard_tools(bus.clone(), run.clone()).with_policy(policy));
+    let model = Arc::new(support::ScriptedModel::new([]));
+    let runtime = AgentRuntime::new(bus.clone(), executor.clone(), model);
+    executor.set_shell_escalation(runtime.shell_escalation_gate(), host.clone());
+    Routes {
+        runtime,
+        executor,
+        run,
+        host,
+        events,
+        bus,
+    }
+}
+
+impl Routes {
+    fn wraps(&self) -> (usize, usize) {
+        (
+            *self.run.0.lock().expect("probe"),
+            *self.host.0.lock().expect("probe"),
+        )
+    }
+
+    async fn shell(&self, args: serde_json::Value) -> tools::ToolResult {
+        let ctx = ToolExecutionContext {
+            run_id: "run".into(),
+            thread_id: Some("t1".into()),
+            ..Default::default()
+        };
+        self.executor
+            .execute(&ctx, "shell", "call", args)
+            .await
+            .expect("execute")
+    }
+}
+
+fn job_id(result: &tools::ToolResult) -> String {
+    result.detail.as_ref().expect("detail")["shell_job"]["job_id"]
+        .as_str()
+        .expect("job handle")
+        .to_owned()
+}
+
+// Given: every pair of a global mode and a thread's own setting
+// When: the thread's shell runs an isolated command
+// Then: it leaves the sandbox only when the effective mode is yolo, with no review either way
+#[tokio::test]
+async fn an_isolated_call_leaves_the_sandbox_only_when_its_threads_mode_is_yolo() {
+    use EscalationApproval::{Auto, Off, User, Yolo};
+    for global in [Auto, User, Off, Yolo] {
+        for pin in [None, Some(Auto), Some(User), Some(Off), Some(Yolo)] {
+            let mut routes = routes(ApprovalPolicy::allow_all());
+            routes.runtime.set_sandbox_escalation(global, false);
+            routes
+                .runtime
+                .set_thread_sandbox_review("t1", pin.map(|mode| (mode, false)));
+            let yolo = pin.unwrap_or(global) == Yolo;
+
+            let result = routes
+                .shell(serde_json::json!({"command":"printf ok"}))
+                .await;
+
+            assert!(!result.is_error, "{global:?}/{pin:?}: {}", result.content);
+            assert_eq!(
+                routes.wraps(),
+                if yolo { (0, 1) } else { (1, 0) },
+                "{global:?}/{pin:?}"
+            );
+            let events = routes.events.drain_pending_snapshot();
+            let diagnostics: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::Diagnostic(d) if d.code == "escalation_review" => {
+                        Some(d.detail.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = if yolo {
+                &[event_bus::event::ESCALATION_VERDICT_YOLO_UNSANDBOXED]
+            } else {
+                &[]
+            };
+            assert_eq!(diagnostics, expected, "{global:?}/{pin:?}");
+            assert!(!events.iter().any(|event| matches!(
+                event.kind,
+                EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+            )));
+        }
+    }
+}
+
+// Given: yolo / When: tool policy denies shell, or the output carries a credential shape
+// Then: nothing runs, and the output is redacted
+#[tokio::test]
+async fn yolo_keeps_shell_policy_deny_and_output_redaction() {
+    let denied = routes(ApprovalPolicy::allow_all().with_override("shell", PolicyDecision::Deny));
+    denied
+        .runtime
+        .set_sandbox_escalation(EscalationApproval::Yolo, false);
+    let ctx = ToolExecutionContext {
+        run_id: "run".into(),
+        ..Default::default()
+    };
+    let refused = denied
+        .executor
+        .execute(
+            &ctx,
+            "shell",
+            "call",
+            serde_json::json!({"command":"printf ok"}),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(denied.wraps(), (0, 0));
+
+    let allowed = routes(ApprovalPolicy::allow_all());
+    allowed
+        .runtime
+        .set_sandbox_escalation(EscalationApproval::Yolo, false);
+    let marker = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    let end = marker.replace("BEGIN", "END");
+    let result = allowed
+        .shell(serde_json::json!({
+            "command": format!("printf '%s\\n' '{marker}' c2VjcmV0LWtleS1ib2R5 '{end}'")
+        }))
+        .await;
+    assert_eq!(allowed.wraps(), (0, 1));
+    assert!(
+        !result.content.contains("c2VjcmV0LWtleS1ib2R5"),
+        "{}",
+        result.content
+    );
+}
+
+// Given: shell calls around a mode switch / When: each switch happens at a known point
+// Then: a pending review is refused, a running yolo job's input follows the new mode, and a
+// running sandboxed job stays where it started
+#[tokio::test]
+async fn shell_mode_switches_resolve_at_sync_points() {
+    use EscalationApproval::{Auto, Off, User, Yolo};
+    // A switch to yolo while a person is asked voids that approval.
+    let mut pending = routes(ApprovalPolicy::allow_all());
+    pending.runtime.set_sandbox_escalation(User, false);
+    let approve_after_switch = async {
+        loop {
+            if let EventKind::Tool(ToolEvent::ApprovalRequested { call_id, .. }) =
+                pending.events.recv().await.expect("event").kind
+            {
+                pending.runtime.set_sandbox_escalation(Yolo, false);
+                sandbox::approval::ApprovalRegistry::for_bus(&pending.bus)
+                    .resolve_presented(&call_id, true, sandbox::approval::ApprovalProvenance::CLI)
+                    .expect("resolve live approval");
+                break;
+            }
+        }
+    };
+    let ctx = ToolExecutionContext {
+        run_id: "run".into(),
+        ..Default::default()
+    };
+    let call = pending.executor.execute(
+        &ctx,
+        "shell",
+        "call",
+        serde_json::json!({
+            "command":"printf ok", "sandbox_access":"unsandboxed", "justification":"inspect"
+        }),
+    );
+    let (result, ()) = async { tokio::join!(call, approve_after_switch) }.await;
+    let result = result.expect("execute");
+    assert!(
+        result.content.contains("settings changed during review"),
+        "{}",
+        result.content
+    );
+    assert_eq!(*pending.host.0.lock().expect("probe"), 0);
+
+    // A job started in yolo keeps running after the switch; its input is judged by it.
+    let started_in_yolo = routes(ApprovalPolicy::allow_all());
+    started_in_yolo.runtime.set_sandbox_escalation(Yolo, false);
+    let job = started_in_yolo
+        .shell(serde_json::json!({"command":"read value", "yield_ms":0}))
+        .await;
+    started_in_yolo.runtime.set_sandbox_escalation(Off, false);
+    let input = started_in_yolo
+        .shell(serde_json::json!({"action":"stdin", "job_id":job_id(&job), "input":"x\n"}))
+        .await;
+    assert!(input.is_error);
+    assert!(input.content.contains("is disabled"), "{}", input.content);
+    started_in_yolo.executor.cancel_shell_jobs("run");
+
+    // A job started in the sandbox stays there; only the next start leaves it.
+    let started_in_sandbox = routes(ApprovalPolicy::allow_all());
+    started_in_sandbox
+        .runtime
+        .set_sandbox_escalation(Auto, false);
+    let job = started_in_sandbox
+        .shell(serde_json::json!({"command":"read value", "yield_ms":0}))
+        .await;
+    started_in_sandbox
+        .runtime
+        .set_sandbox_escalation(Yolo, false);
+    let input = started_in_sandbox
+        .shell(serde_json::json!({"action":"stdin", "job_id":job_id(&job), "input":"x\n"}))
+        .await;
+    assert!(!input.is_error, "{}", input.content);
+    assert_eq!(started_in_sandbox.wraps(), (1, 0));
+    started_in_sandbox
+        .shell(serde_json::json!({"command":"printf ok"}))
+        .await;
+    assert_eq!(started_in_sandbox.wraps(), (1, 1));
 }

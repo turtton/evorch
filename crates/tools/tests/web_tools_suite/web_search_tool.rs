@@ -4,16 +4,20 @@
 //! detail metadata の運搬・制御マーカのエスケープ・第三 provider の合成を
 //! 実サーフェス（executor 経由の実行）で検証する。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use event_bus::{Event, EventBus, EventKind, EventReceiver, ToolEvent};
 use serde_json::json;
 use tools::{
-    ContentOrigin, ExaKeylessProvider, SearchError, SearchOptions, SearchProvider, SearchResults,
-    TavilyKeylessProvider, ToolExecutionContext, ToolExecutor, WebSearch,
+    ContentOrigin, DestinationChecks, ExaKeylessProvider, NetworkGuard, NetworkGuardMcpTransport,
+    NetworkGuardResponsesTransport, OpenAiResponsesProvider, OpenAiSearchCredential, SearchError,
+    SearchOptions, SearchProvider, SearchResults, TavilyKeylessProvider, ToolExecutionContext,
+    ToolExecutor, WebSearch,
 };
+
+use crate::plain_http::PlainHttpServer;
 
 /// 呼び出し回数を数える stub provider。
 struct StubSearchProvider {
@@ -344,4 +348,129 @@ fn keyless_default_builds_without_env_or_config() {
         TavilyKeylessProvider::ENDPOINT,
         "https://mcp.tavily.com/mcp/"
     );
+}
+
+/// Runs `web_search` the way the agent loop does, with the destination checks it chose.
+async fn search_with(
+    executor: &Arc<ToolExecutor>,
+    checks: DestinationChecks,
+    provider: Option<Arc<dyn SearchProvider>>,
+) -> Result<tools::ToolResult, tools::ToolError> {
+    let mut call = executor
+        .validate_call(
+            ToolExecutionContext {
+                run_id: "run".into(),
+                ..Default::default()
+            },
+            "web_search".into(),
+            "call".into(),
+            json!({ "query": "evorch" }),
+        )?
+        .scope_approved()
+        .with_web_destination_checks(checks);
+    if let Some(provider) = provider {
+        call = call.with_search_provider(provider);
+    }
+    call.execute().await
+}
+
+fn search_executor(tool: WebSearch) -> Arc<ToolExecutor> {
+    Arc::new(setup_executor(tool).0)
+}
+
+#[tokio::test]
+async fn guarded_search_transports_follow_the_calls_destination_checks() {
+    let server = PlainHttpServer::start().await.expect("server");
+    let guard = Arc::new(NetworkGuard::new().expect("guard"));
+    let mcp: Arc<dyn SearchProvider> = Arc::new(ExaKeylessProvider::new(Arc::new(
+        NetworkGuardMcpTransport::new(guard.clone(), server.url("/mcp"), Default::default()),
+    )));
+    let credential =
+        OpenAiSearchCredential::resolve(|_| Some("dummy".to_owned())).expect("dummy credential");
+    let responses: Arc<dyn SearchProvider> = Arc::new(OpenAiResponsesProvider::new(
+        Arc::new(
+            NetworkGuardResponsesTransport::new(guard, server.url("/v1/responses"), credential)
+                .expect("transport"),
+        ),
+        "model",
+    ));
+    for (provider, request) in [
+        (mcp, "POST /mcp HTTP/1.1"),
+        (responses, "POST /v1/responses HTTP/1.1"),
+    ] {
+        let executor = search_executor(WebSearch::for_providers(provider.clone(), provider));
+
+        search_with(&executor, DestinationChecks::LimitsOnly, None)
+            .await
+            .expect("the failed search is a tool result");
+        assert_eq!(server.take(), [request]);
+
+        search_with(&executor, DestinationChecks::Enforced, None)
+            .await
+            .expect("the failed search is a tool result");
+        executor
+            .execute(
+                &ToolExecutionContext {
+                    run_id: "run".into(),
+                    web_destination_checks: DestinationChecks::LimitsOnly,
+                    ..Default::default()
+                },
+                "web_search",
+                "direct",
+                json!({ "query": "evorch" }),
+            )
+            .await
+            .expect("the failed search is a tool result");
+        assert!(server.take().is_empty());
+    }
+}
+
+/// Records the destination checks it is given, then fails in a way that moves the search on.
+struct RecordsChecks(
+    &'static str,
+    Arc<Mutex<Vec<(&'static str, DestinationChecks)>>>,
+);
+
+#[async_trait]
+impl SearchProvider for RecordsChecks {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    async fn search(
+        &self,
+        _query: &str,
+        options: &SearchOptions,
+    ) -> Result<SearchResults, SearchError> {
+        self.1
+            .lock()
+            .unwrap()
+            .push((self.0, options.destination_checks));
+        Err(SearchError::Timeout)
+    }
+}
+
+#[tokio::test]
+async fn primary_and_fallback_get_the_same_destination_checks() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider =
+        |name| -> Arc<dyn SearchProvider> { Arc::new(RecordsChecks(name, seen.clone())) };
+    let tool = WebSearch::for_providers(provider("primary"), provider("fallback"))
+        .with_hosted_search_fallback(provider("hosted-fallback"));
+    let executor = search_executor(tool);
+
+    for checks in [DestinationChecks::LimitsOnly, DestinationChecks::Enforced] {
+        for (hosted, names) in [
+            (None, ["primary", "fallback"]),
+            (Some(provider("hosted")), ["hosted", "hosted-fallback"]),
+        ] {
+            search_with(&executor, checks, hosted)
+                .await
+                .expect("the failed search is a tool result");
+            assert_eq!(
+                std::mem::take(&mut *seen.lock().unwrap()),
+                names.map(|name| (name, checks))
+            );
+        }
+    }
 }

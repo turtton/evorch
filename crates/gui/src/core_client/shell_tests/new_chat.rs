@@ -13,7 +13,7 @@ const HEADING: &str = "What should we do in evorch?";
 const ROUTED_MODEL: &str = "fixture/default";
 
 impl Screen {
-    fn open_new_conversation(&mut self, project: &str) -> Vec<Action> {
+    pub(super) fn open_new_conversation(&mut self, project: &str) -> Vec<Action> {
         self.harness
             .get_by_label(&format!("New thread in {project}"))
             .click();
@@ -22,7 +22,7 @@ impl Screen {
         actions
     }
 
-    fn select_thread(&mut self, title: &str) {
+    pub(super) fn select_thread(&mut self, title: &str) {
         self.harness.get_by_label(title).click();
         self.settle();
         self.harness.run_steps(2);
@@ -35,7 +35,7 @@ impl Screen {
         self.harness.run_steps(2);
     }
 
-    fn new_thread_of(&self, project: &str) -> String {
+    pub(super) fn new_thread_of(&self, project: &str) -> String {
         let shared = self.shared.lock().unwrap();
         shared.new_conversations[&ProjectId::new(project).unwrap()].to_string()
     }

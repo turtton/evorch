@@ -1,4 +1,5 @@
 //! The real client against the real server with a fake backend.
+#![cfg(unix)]
 
 mod common;
 

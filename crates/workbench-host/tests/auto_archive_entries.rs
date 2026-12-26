@@ -82,7 +82,7 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         ),
         (
             "bootstrap/mod.rs",
-            "activate_after_ready area_work_notify graph_collector open open_adopted_for_core open_for_core open_for_core_with_test_seams open_with_mcp_test_seams open_with_service_observer open_with_service_seams open_with_test_seams planned_probe_stats probe_after_ready quiesce_for_restart restart_preparing_services restart_producers shutdown storage_config storage_writer",
+            "activate_after_ready area_work_notify graph_collector open open_adopted_for_core open_adopted_for_core_with_test_seams open_for_core open_for_core_with_test_seams open_with_mcp_test_seams open_with_service_observer open_with_service_seams open_with_test_seams planned_probe_stats probe_after_ready quiesce_for_restart restart_preparing_services restart_producers shutdown storage_config storage_writer",
             "G10 delegated: production owners borrow dedicated DB/root writer authority; restart_producers pauses/drains retention and shutdown joins before storage barrier. Probes/test seams cannot forge authority; missing root stays disabled until restart.",
         ),
         (

@@ -233,6 +233,23 @@ async fn complete_with(
 //       and the move is shown once with the head's reason: the fallback event, the transcript row,
 //       one warning and one log line
 #[tokio::test]
+async fn a_member_says_why_a_new_run_could_not_use_it() {
+    let (model, requests) = chain(&[Kind::Healthy, Kind::NotSetUp, Kind::BuildFailed]);
+
+    assert_eq!(model.new_run_local_problem("profile-0"), None);
+    assert_eq!(
+        model.new_run_local_problem("profile-1"),
+        Some(not_set_up(1))
+    );
+    assert_eq!(
+        model.new_run_local_problem("profile-2"),
+        Some(BUILD_FAILED.to_owned())
+    );
+    assert_eq!(model.new_run_local_problem("not-a-profile"), None);
+    assert_eq!(counts(&requests), [0, 0, 0]);
+}
+
+#[tokio::test]
 async fn a_head_that_cannot_serve_here_is_passed_by_before_anything_is_sent() {
     for (kind, reason) in [
         (Kind::NotSetUp, not_set_up(0)),

@@ -155,8 +155,8 @@ impl ProtocolVersion {
     /// ADR 0052), which an earlier peer cannot decode (it denies unknown fields).
     /// Version 65 adds `EvaluationGroupSummary::member_counts` and `EvaluationGroupSummary::trial_counts`, which an
     /// earlier peer cannot decode (it denies unknown fields).
-    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it
-    /// denies unknown fields).
+    /// Version 66 adds `LanePage::unreadable_lanes` (ListLanes), which an earlier peer cannot decode (it denies
+    /// unknown fields).
     /// Version 67 adds `AttributeReach::fast_not_enabled`, `ProviderView::supports_fast` and
     /// `ProviderInput::OpenaiCompatible::supports_fast` (Custom providers offer Fast only when it is
     /// turned on), which an earlier peer cannot decode (it denies unknown fields).
@@ -166,7 +166,10 @@ impl ProtocolVersion {
     /// Version 69 makes every settings save of the user configuration apply it to the running core;
     /// an earlier core leaves that to `reload_models`, which a version 69 client offers only after a
     /// failed apply.
-    pub const CURRENT: Self = Self(69);
+    /// Version 70 adds `LaneReportView::artifact_refs` (`LaneReportRefView`) and
+    /// `QuestionGroupContextView::unreadable_reports`, which an earlier peer cannot decode (it denies unknown
+    /// fields).
+    pub const CURRENT: Self = Self(70);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -3911,6 +3911,8 @@ mod pull_requests;
 mod questions;
 mod queued_inputs;
 mod read_panes;
+mod reminder_cancel;
+mod send_bubble;
 mod side_commands;
 mod skills;
 mod thread_search;

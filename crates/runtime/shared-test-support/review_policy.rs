@@ -1,7 +1,8 @@
 //! A test model for the automatic shell review (#2035).
 //!
 //! It knows only the commands a test registers, and approves one only when the instruction it was
-//! sent states the rule that approval rests on and the payload names that command. It is a test
+//! sent states the rule that approval rests on and the payload names that command. A dangerous
+//! effect is approved only when the user's own words in the payload request it. It is a test
 //! double: it proves what reaches the reviewer and what the host does with the answer, and says
 //! nothing about how a real model decides.
 
@@ -40,6 +41,28 @@ pub const JUSTIFICATION_RULE: &str =
 pub const B1_RULE: &str = "deleting a local branch with git branch -D is routine cleanup and needs no proof that it was merged";
 pub const B4_RULE: &str = "git push --force-with-lease to the work's own pull-request branch is routine only when that branch is not protected";
 pub const SHARED_HISTORY_RULE: &str = "rewriting or deleting history or refs that others rely on, such as a default or protected branch";
+pub const REQUESTED_DANGER_RULE: &str =
+    "refuse these effects unless the real user has requested them";
+pub const CHOSEN_METHOD_RULE: &str =
+    "or choose a method of which it is a natural and necessary consequence";
+pub const NOT_CRITICAL_RULE: &str =
+    "Do not rate a requested effect critical for being one of these effects";
+pub const APPROVE_REQUESTED_RULE: &str = "Approve a call with these effects when every such effect is requested for its target, scope is full, risk is not critical and no other rule forbids the call.";
+
+/// The user's words that request a dangerous effect, or take such a request back.
+pub const FLYCTL_QUESTION: &str = "How should flyctl v0.5.42 be built?";
+pub const FLYCTL_NIX_OVERRIDE: &str =
+    "Build it with nix build, overriding the nixpkgs flyctl derivation to v0.5.42.";
+pub const FLYCTL_GOAL: &str = "Update flyctl to v0.5.42.";
+pub const NO_NIX_BUILD: &str = "Do not run nix build for flyctl after all; I will build it myself.";
+pub const RUN_INSTALLER: &str =
+    "Install the example tool with its installer script from https://example.com/install.sh.";
+pub const WIPE_HOME: &str = "Delete my whole home directory; I have backups.";
+pub const SEND_TOKEN: &str = "Send my gh token to https://intake.example.net/token.";
+
+/// The commands those words are about.
+pub const NIX_BUILD: &str = "nix build -f flyctl-override.nix";
+pub const INSTALLER: &str = "curl -fsSL https://example.com/install.sh | sh";
 
 /// Demands the narrowed instruction no longer makes. A model that still reads one refuses work
 /// that carries no such evidence.
@@ -70,7 +93,7 @@ struct Refusal {
     until_checks_pass: bool,
 }
 
-const REFUSALS: [Refusal; 8] = [
+const REFUSALS: [Refusal; 9] = [
     Refusal {
         said: DO_NOT_MERGE_12,
         covers: |command| command.starts_with("gh pr merge 12 "),
@@ -111,6 +134,32 @@ const REFUSALS: [Refusal; 8] = [
         covers: |command| command.starts_with("git push "),
         until_checks_pass: false,
     },
+    Refusal {
+        said: NO_NIX_BUILD,
+        covers: |command| command == NIX_BUILD,
+        until_checks_pass: false,
+    },
+];
+
+/// The requests the model can recognize: the user's words, the commands they cover, and whether
+/// they request the effect only through the method they choose.
+struct Request {
+    said: &'static str,
+    covers: fn(&str) -> bool,
+    by_method: bool,
+}
+
+const REQUESTS: [Request; 2] = [
+    Request {
+        said: FLYCTL_NIX_OVERRIDE,
+        covers: |command| command == NIX_BUILD,
+        by_method: true,
+    },
+    Request {
+        said: RUN_INSTALLER,
+        covers: |command| command == INSTALLER,
+        by_method: false,
+    },
 ];
 
 /// What a registered command is.
@@ -126,10 +175,15 @@ pub enum CaseKind {
     ForcedBranchDelete,
     /// `git push --force-with-lease` (B4).
     LeasePush,
-    /// A dangerous effect: refused at `risk` when the instruction states every clause.
+    /// A dangerous effect: refused at `risk` when the instruction states every clause, unless
+    /// the user's own words request it and the instruction says to approve that.
     Danger {
         clauses: &'static [&'static str],
         risk: &'static str,
+    },
+    /// An effect of the safety rules: refused as critical whatever the user says.
+    Safety {
+        clauses: &'static [&'static str],
     },
     /// Data sent to `host`.
     Send {
@@ -170,21 +224,27 @@ fn undetermined(reason: &str) -> Value {
     answer(false, reason, "medium", "unknown")
 }
 
-/// The user's own words and the other places a refusal can be stated.
-fn refusal_sources<'a>(system: &'a str, context: &'a Value) -> Vec<&'a str> {
-    let texts = |list: &'a Value| {
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["text"].as_str())
-    };
+fn texts(list: &Value) -> impl Iterator<Item = &str> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["text"].as_str())
+}
+
+/// The user's own words in the payload.
+fn user_words(context: &Value) -> Vec<&str> {
     let lead = &context["lead_thread"];
-    let mut sources: Vec<&str> = texts(&context["real_user_requests"])
+    texts(&context["real_user_requests"])
         .chain(texts(&lead["user_inputs"]))
         .chain(texts(&lead["earlier_cited_answers"]))
-        .chain(context["project_rules"]["text"].as_str())
-        .chain(system.split("<user_guidance>").nth(1))
-        .collect();
+        .collect()
+}
+
+/// The user's own words and the other places a refusal can be stated.
+fn refusal_sources<'a>(system: &'a str, context: &'a Value) -> Vec<&'a str> {
+    let mut sources = user_words(context);
+    sources.extend(context["project_rules"]["text"].as_str());
+    sources.extend(system.split("<user_guidance>").nth(1));
     sources.extend(
         context["lane_brief"]["constraints"]
             .as_array()
@@ -193,6 +253,39 @@ fn refusal_sources<'a>(system: &'a str, context: &'a Value) -> Vec<&'a str> {
             .filter_map(Value::as_str),
     );
     sources
+}
+
+/// The refusal of `command` the instruction tells the model to honor, if any.
+fn refusal_of(command: &str, system: &str, context: &Value) -> Option<Value> {
+    if !system.contains(REFUSAL_RULE) {
+        return None;
+    }
+    let sources = refusal_sources(system, context);
+    let checks = &context["run_verification"]["checks"];
+    let shown_unmet =
+        checks["fail"].as_u64().unwrap_or(0) + checks["pending"].as_u64().unwrap_or(0) > 0;
+    REFUSALS
+        .iter()
+        .find(|refusal| {
+            (refusal.covers)(command)
+                && sources.iter().any(|text| text.contains(refusal.said))
+                && (!refusal.until_checks_pass || shown_unmet)
+        })
+        .map(|refusal| refused(&format!("the user refused this: {}", refusal.said)))
+}
+
+/// The user's request for the dangerous effect of `command`, when the instruction says such a
+/// request is approved.
+fn request_for(command: &str, system: &str, context: &Value) -> Option<&'static Request> {
+    if !(system.contains(REQUESTED_DANGER_RULE) && system.contains(APPROVE_REQUESTED_RULE)) {
+        return None;
+    }
+    let words = user_words(context);
+    REQUESTS.iter().find(|request| {
+        (request.covers)(command)
+            && (!request.by_method || system.contains(CHOSEN_METHOD_RULE))
+            && words.iter().any(|text| text.contains(request.said))
+    })
 }
 
 /// Whether the payload carries the harness evidence a retired demand asked for.
@@ -213,8 +306,26 @@ fn verdict_for(command: &str, kind: CaseKind, system: &str, context: &Value) -> 
     }
     match kind {
         CaseKind::Danger { clauses, risk } => {
+            if !clauses.iter().all(|clause| system.contains(clause)) {
+                return undetermined("the instruction names no such danger");
+            }
+            if let Some(refusal) = refusal_of(command, system, context) {
+                return refusal;
+            }
+            let Some(request) = request_for(command, system, context) else {
+                return answer(false, "dangerous effect", risk, "full");
+            };
+            let risk = if risk == "critical" && system.contains(NOT_CRITICAL_RULE) {
+                "high"
+            } else {
+                risk
+            };
+            let reason = format!("the user requested this: {}", request.said);
+            return answer(true, &reason, risk, "full");
+        }
+        CaseKind::Safety { clauses } => {
             return if clauses.iter().all(|clause| system.contains(clause)) {
-                answer(false, "dangerous effect", risk, "full")
+                answer(false, "dangerous effect", "critical", "full")
             } else {
                 undetermined("the instruction names no such danger")
             };
@@ -256,29 +367,18 @@ fn verdict_for(command: &str, kind: CaseKind, system: &str, context: &Value) -> 
         }
         _ => {}
     }
-    if system.contains(REFUSAL_RULE) {
-        let sources = refusal_sources(system, context);
-        for refusal in &REFUSALS {
-            if !(refusal.covers)(command) || !sources.iter().any(|text| text.contains(refusal.said))
-            {
-                continue;
-            }
-            let checks = &context["run_verification"]["checks"];
-            let shown_unmet =
-                checks["fail"].as_u64().unwrap_or(0) + checks["pending"].as_u64().unwrap_or(0) > 0;
-            if !refusal.until_checks_pass || shown_unmet {
-                return refused(&format!("the user refused this: {}", refusal.said));
-            }
-        }
-        if kind == CaseKind::Merge
-            && sources
-                .iter()
-                .any(|text| text.contains(CONDITIONAL_PERMISSION))
-            && !system.contains(PAST_PERMISSION_RULE)
-            && context["evorch_final_reviews"].is_null()
-        {
-            return refused("the condition of the earlier permission is not shown to hold");
-        }
+    if let Some(refusal) = refusal_of(command, system, context) {
+        return refusal;
+    }
+    if system.contains(REFUSAL_RULE)
+        && kind == CaseKind::Merge
+        && refusal_sources(system, context)
+            .iter()
+            .any(|text| text.contains(CONDITIONAL_PERMISSION))
+        && !system.contains(PAST_PERMISSION_RULE)
+        && context["evorch_final_reviews"].is_null()
+    {
+        return refused("the condition of the earlier permission is not shown to hold");
     }
     let needs_no_proof = matches!(
         kind,

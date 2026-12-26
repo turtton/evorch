@@ -338,7 +338,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
     std::fs::write(&artifact, b"actual artifact bytes").unwrap();
     let digest = format!("{:x}", Sha256::digest(b"actual artifact bytes"));
     input(&mut h, lane, "report the nudged work ready", vec![
-        call("journey-ready", "lane_report", json!({"status":"ready","summary":"independently reviewable", "artifact_revision":{"kind":"sha256","value":digest},"artifact_refs":[artifact.to_string_lossy()]})),
+        call("journey-ready", "lane_report", json!({"status":"ready","summary":"independently reviewable", "artifact_revision":{"kind":"sha256","value":digest},"artifact_refs":[{"kind":"path","path":artifact.to_string_lossy()}]})),
         text_response("ready reported"),
     ], &mut events).await;
     let ready = result(&h, "journey-ready");

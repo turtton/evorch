@@ -7,7 +7,9 @@ use std::{
 
 #[cfg(test)]
 use config::EscalationApproval;
-use event_bus::event::{ESCALATION_VERDICT_YOLO, diagnostic_codes};
+use event_bus::event::{
+    ESCALATION_VERDICT_YOLO, ESCALATION_VERDICT_YOLO_UNSANDBOXED, diagnostic_codes,
+};
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus};
 use sandbox::approval::{ApprovalGate, ApprovalOutcome, ApprovalWaitKind};
 use tools::{
@@ -404,7 +406,8 @@ impl SandboxEscalationGate {
 
     /// Applies `sandbox.escalation_approval` identically for every escalation
     /// kind: off denies, user asks, auto reviews and may fall back to the user,
-    /// yolo approves without review or prompt.
+    /// yolo approves without review or prompt and runs the call unsandboxed
+    /// ([`EscalationDecision::ApproveWithoutSandbox`]).
     /// Approval is void if the settings change while the decision is pending.
     /// After [`CONSECUTIVE_DENIAL_LIMIT`] consecutive reviewer denials, auto
     /// refuses without review until the user sends new input.
@@ -450,7 +453,7 @@ impl SandboxEscalationGate {
             // settings or context could invalidate, and the denial breaker is
             // left untouched: this approval is not evidence of a valid review.
             self.diagnose(ctx, DiagnosticSeverity::Info, ESCALATION_VERDICT_YOLO);
-            return EscalationDecision::Approve;
+            return EscalationDecision::ApproveWithoutSandbox;
         }
         let starting_stamp = self.input_stamp(ctx);
         let mut reviewed_stamp = None;
@@ -542,7 +545,10 @@ impl SandboxEscalationGate {
             .await;
         let decision = if let Some(reason) = invalidation {
             let original = counted.take();
-            if matches!(decision, EscalationDecision::Approve) {
+            if matches!(
+                decision,
+                EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox
+            ) {
                 EscalationDecision::Deny {
                     reason: original.map_or_else(
                         || reason.to_owned(),
@@ -565,9 +571,11 @@ impl SandboxEscalationGate {
             }
             match (&decision, &counted) {
                 // Only a valid final approval resets, in its starting generation.
-                (EscalationDecision::Approve, _) => shared
-                    .escalation_denials
-                    .record_approval(*run_id, *user_inputs),
+                (EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox, _) => {
+                    shared
+                        .escalation_denials
+                        .record_approval(*run_id, *user_inputs)
+                }
                 (
                     EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. },
                     Some(reason),
@@ -583,7 +591,9 @@ impl SandboxEscalationGate {
             }
         }
         match &decision {
-            EscalationDecision::Approve => self.diagnose(ctx, DiagnosticSeverity::Info, "approved"),
+            EscalationDecision::Approve | EscalationDecision::ApproveWithoutSandbox => {
+                self.diagnose(ctx, DiagnosticSeverity::Info, "approved")
+            }
             EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => self
                 .diagnose(
                     ctx,
@@ -598,6 +608,20 @@ impl SandboxEscalationGate {
 
 #[async_trait::async_trait]
 impl ShellEscalationGate for SandboxEscalationGate {
+    fn runs_without_sandbox(&self, ctx: &ToolExecutionContext) -> bool {
+        let yolo = self
+            .settings_snapshot(ctx)
+            .is_some_and(|settings| settings.mode == config::EscalationApproval::Yolo);
+        if yolo {
+            self.diagnose(
+                ctx,
+                DiagnosticSeverity::Info,
+                ESCALATION_VERDICT_YOLO_UNSANDBOXED,
+            );
+        }
+        yolo
+    }
+
     async fn decide(
         &self,
         ctx: &ToolExecutionContext,

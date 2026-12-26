@@ -8,15 +8,17 @@ use sandbox::{
     approval::{ApprovalProvenance, ApprovalRegistry},
 };
 use serde_json::json;
-use tools::{Permissions, Tool, ToolError, ToolExecutor};
+use tools::{DestinationChecks, Permissions, Tool, ToolError, ToolExecutionContext, ToolExecutor};
 
 use super::*;
 
 const URL: &str = "https://example.test/document";
 const THREAD: &str = "thread-under-review";
 
+type Checks = Arc<std::sync::Mutex<Vec<DestinationChecks>>>;
+
 // Stand-in at the fetch execution boundary; the real network guard has its own tests.
-struct Fetch(Arc<AtomicUsize>);
+struct Fetch(Arc<AtomicUsize>, Checks);
 
 #[async_trait::async_trait]
 impl Tool for Fetch {
@@ -33,6 +35,40 @@ impl Tool for Fetch {
         assert_eq!(input["url"], URL);
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(ToolResult::success("fetch fixture"))
+    }
+    async fn execute_with_context(
+        &self,
+        ctx: &ToolExecutionContext,
+        input: Value,
+    ) -> Result<ToolResult, ToolError> {
+        self.1.lock().unwrap().push(ctx.web_destination_checks);
+        self.execute(input).await
+    }
+}
+
+struct Search(Checks);
+
+#[async_trait::async_trait]
+impl Tool for Search {
+    fn name(&self) -> &str {
+        "web_search"
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object", "required":["query"]})
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::network()
+    }
+    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+        unreachable!("the executor passes a context")
+    }
+    async fn execute_with_context(
+        &self,
+        ctx: &ToolExecutionContext,
+        _: Value,
+    ) -> Result<ToolResult, ToolError> {
+        self.0.lock().unwrap().push(ctx.web_destination_checks);
+        Ok(ToolResult::success("search fixture"))
     }
 }
 
@@ -116,6 +152,8 @@ enum DuringApproval {
     OtherThread,
     /// The thread of the call is pinned to the pair it already has.
     SamePin,
+    /// The global mode changes.
+    Switch(config::EscalationApproval),
 }
 
 struct Execution {
@@ -123,6 +161,8 @@ struct Execution {
     runtime: crate::AgentRuntime,
     _cancel: watch::Sender<crate::RunInterrupt>,
     effects: Arc<AtomicUsize>,
+    /// The destination checks each web stand-in ran with.
+    checks: Checks,
     model: Arc<ScriptedModel>,
     workspace: tempfile::TempDir,
     target: Arc<Target>,
@@ -163,7 +203,11 @@ impl Execution {
         if boundary {
             executor.set_file_boundary(&SandboxBoundary::new(workspace.path().to_path_buf()));
         }
-        executor.register(Arc::new(Fetch(effects.clone()))).unwrap();
+        let checks = Checks::default();
+        executor
+            .register(Arc::new(Fetch(effects.clone(), checks.clone())))
+            .unwrap();
+        executor.register(Arc::new(Search(checks.clone()))).unwrap();
         state.shared.executor = Arc::new(executor);
         state.policy = runtime.execution_policy(crate::Role::WebResearcher);
         state
@@ -174,6 +218,7 @@ impl Execution {
             runtime,
             _cancel: cancel,
             effects,
+            checks,
             model,
             workspace,
             target,
@@ -221,6 +266,7 @@ impl Execution {
                                 }
                                 match pending_action {
                                     DuringApproval::Keep => {}
+                                    DuringApproval::Switch(mode) => self.runtime.set_sandbox_escalation(mode, false),
                                     DuringApproval::SwitchOff => self.runtime.set_sandbox_escalation(Off, false),
                                     DuringApproval::RoundTrip => {
                                         self.runtime.set_sandbox_escalation(Off, false);
@@ -842,4 +888,228 @@ async fn a_web_review_without_a_runtime_is_refused_before_the_model() {
     assert!(result.is_error);
     assert!(fixture.model.observed().await.is_empty());
     fixture.finish().await;
+}
+
+// Given: web calls on every route (review, policy Ask, tool-policy allow) / When: each runs
+// Then: it runs without the destination checks only when the call's own mode is yolo, with one
+// access decision either way
+#[tokio::test]
+async fn web_tools_follow_the_calls_snapshot_on_every_route() {
+    use DestinationChecks::{Enforced, LimitsOnly};
+    let pinned = |global, thread| (global, Some(thread));
+    let global = |mode| (mode, None);
+    for (name, ask, (mode, pin), verdict, human, replay, expected) in [
+        (
+            "web_fetch",
+            false,
+            global(Yolo),
+            None,
+            None,
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_fetch",
+            true,
+            global(Yolo),
+            None,
+            Some(true),
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_search",
+            false,
+            global(Yolo),
+            None,
+            None,
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_search",
+            true,
+            global(Yolo),
+            None,
+            Some(true),
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_fetch",
+            false,
+            pinned(Off, Yolo),
+            None,
+            None,
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_search",
+            false,
+            pinned(Off, Yolo),
+            None,
+            None,
+            false,
+            LimitsOnly,
+        ),
+        (
+            "web_fetch",
+            false,
+            global(Auto),
+            Some(true),
+            None,
+            false,
+            Enforced,
+        ),
+        (
+            "web_fetch",
+            false,
+            global(User),
+            None,
+            Some(true),
+            false,
+            Enforced,
+        ),
+        (
+            "web_search",
+            false,
+            global(Auto),
+            None,
+            None,
+            false,
+            Enforced,
+        ),
+        (
+            "web_search",
+            false,
+            global(User),
+            None,
+            None,
+            false,
+            Enforced,
+        ),
+        (
+            "web_search",
+            false,
+            global(Off),
+            None,
+            None,
+            false,
+            Enforced,
+        ),
+        (
+            "web_search",
+            false,
+            pinned(Yolo, Off),
+            None,
+            None,
+            false,
+            Enforced,
+        ),
+        (
+            "web_fetch",
+            true,
+            pinned(Yolo, Off),
+            None,
+            Some(true),
+            false,
+            Enforced,
+        ),
+        (
+            "web_fetch",
+            false,
+            global(Off),
+            Some(true),
+            None,
+            true,
+            Enforced,
+        ),
+    ] {
+        let policy = ApprovalPolicy::allow_all().with_override(
+            name,
+            if ask {
+                PolicyDecision::Ask
+            } else {
+                PolicyDecision::AutoAllow
+            },
+        );
+        let mut fixture = Execution::new(verdict, true, true, policy).await;
+        if replay {
+            let _ = fixture
+                .runtime
+                .clone()
+                .with_thread_replay_web_fetch_review();
+        }
+        fixture.runtime.set_sandbox_escalation(mode, false);
+        if let Some(pin) = pin {
+            fixture
+                .runtime
+                .set_thread_sandbox_review(THREAD, Some((pin, false)));
+            fixture.state.thread_id = Some(THREAD.to_owned());
+        }
+        let input = if name == "web_search" {
+            json!({"query":"evorch"})
+        } else {
+            json!({"url":URL})
+        };
+        let (ok, events) = fixture
+            .invoke(name, input, human, DuringApproval::Keep)
+            .await;
+        let route = format!("{name}/ask={ask}/{mode:?}/{pin:?}/replay={replay}");
+        assert!(ok, "{route}: {events:?}");
+        assert_eq!(*fixture.checks.lock().unwrap(), [expected], "{route}");
+        let audits = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::Diagnostic(d)
+                    if d.code == diagnostic_codes::TOOL_CALL_ACCESS)
+            })
+            .count();
+        assert_eq!(audits, 1, "{route}");
+        fixture.finish().await;
+    }
+}
+
+// Given: a web call waiting for a person / When: the mode changes before the answer
+// Then: a reviewed call is refused, and a policy-Ask call runs with the checks of the mode in
+// effect at dispatch
+#[tokio::test]
+async fn mode_switch_during_a_web_approval_uses_the_snapshot_after_it() {
+    use DestinationChecks::{Enforced, LimitsOnly};
+    for (mode, ask, next, expected) in [
+        (User, false, Yolo, None),
+        (Yolo, true, Auto, Some(Enforced)),
+        (Auto, true, Yolo, Some(LimitsOnly)),
+    ] {
+        let policy = ApprovalPolicy::allow_all().with_override(
+            "web_fetch",
+            if ask {
+                PolicyDecision::Ask
+            } else {
+                PolicyDecision::AutoAllow
+            },
+        );
+        let mut fixture = Execution::new(None, true, false, policy).await;
+        fixture.runtime.set_sandbox_escalation(mode, false);
+        let (ok, events) = fixture
+            .invoke(
+                "web_fetch",
+                json!({"url":URL}),
+                Some(true),
+                DuringApproval::Switch(next),
+            )
+            .await;
+        assert_eq!(ok, expected.is_some(), "{mode:?} -> {next:?}: {events:?}");
+        assert_eq!(
+            *fixture.checks.lock().unwrap(),
+            Vec::from_iter(expected),
+            "{mode:?} -> {next:?}"
+        );
+        if expected.is_none() {
+            assert!(events.iter().any(|event| matches!(&event.kind,
+                EventKind::Diagnostic(d) if d.detail.contains("settings changed during review"))));
+        }
+        fixture.finish().await;
+    }
 }

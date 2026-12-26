@@ -102,6 +102,28 @@ fn the_digest_follows_the_sample_the_overlays_the_configuration_and_the_presets(
 }
 
 #[test]
+fn inputs_of_given_configurations_follow_them_and_not_the_files_they_came_from() {
+    // Given: a configuration loaded from the user's files.
+    let user = user_dir();
+    let loaded = runner::load_config(Some(user.path()), Some(user.path()), None).unwrap();
+    let inputs =
+        |config: &Config| collect_from(Some(user.path()), None, None, None, config, None).unwrap();
+    let pinned = inputs(&loaded);
+
+    // When: the file changes after the load.
+    std::fs::write(
+        user.path().join("config.toml"),
+        "version = 3\n[agents.worker.generation]\ntemperature = 0.9\n",
+    )
+    .unwrap();
+
+    // Then: the given configuration hashes as before, and a fresh load does not.
+    assert_eq!(inputs(&loaded), pinned);
+    let fresh = runner::load_config(Some(user.path()), Some(user.path()), None).unwrap();
+    assert_ne!(inputs(&fresh), pinned);
+}
+
+#[test]
 fn the_guard_refuses_inputs_that_changed_after_they_were_pinned() {
     // Given: a guard pinned on the current inputs.
     let user = user_dir();
@@ -116,9 +138,11 @@ fn the_guard_refuses_inputs_that_changed_after_they_were_pinned() {
     .unwrap();
     let guard = Guard {
         user_config_dir: Some(user.path().into()),
-        project_root: user.path().into(),
-        common: None,
-        candidate: Some(candidate),
+        check: Check::Reload {
+            project_root: user.path().into(),
+            common: None,
+            candidate: Some(candidate),
+        },
         pinned,
         probe: None,
     };

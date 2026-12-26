@@ -10,10 +10,13 @@ use runtime::tool_descriptions::BuiltinCatalog;
 use serde::{Deserialize, Serialize};
 use storage::eval_sample::sha256_hex;
 
+use crate::report;
 use crate::roles::{self, ModelRef};
 use crate::runner;
 use crate::source::OriginalThread;
 use crate::workspace::{self, CommitIdentity};
+
+pub mod judge;
 
 /// An overlay as given: its text, and the parsed table.
 #[derive(Debug, Clone)]
@@ -124,37 +127,120 @@ pub fn collect(
     candidate: Option<&Overlay>,
 ) -> Result<Inputs, String> {
     let (baseline_overlay, candidate_overlay) = compose(common, candidate);
-    let side = |overlay: Option<&toml::Value>| -> Result<(String, String), String> {
-        let config = runner::load_config(user_config_dir, Some(project_root), overlay)
-            .map_err(|error| error.to_string())?;
-        let value = serde_json::to_value(&config).map_err(|error| error.to_string())?;
-        let sources = config::resolve_prompt_sources(&config, user_config_dir)
-            .map_err(|error| error.to_string())?;
-        Ok((
-            sha256_hex(value.to_string().as_bytes()),
-            sha256_hex(format!("{sources:?}").as_bytes()),
-        ))
+    let side = |overlay: Option<&toml::Value>| {
+        runner::load_config(user_config_dir, Some(project_root), overlay)
+            .map_err(|error| error.to_string())
     };
-    let (baseline_config_hash, baseline_prompts_hash) = side(baseline_overlay.as_ref())?;
-    let candidate_side = candidate_overlay
+    let baseline = side(baseline_overlay.as_ref())?;
+    let candidate_config = candidate_overlay
         .as_ref()
-        .map(|overlay| side(Some(overlay)));
-    let (candidate_config_hash, candidate_prompts_hash) = match candidate_side {
-        Some(side) => {
-            let (config, prompts) = side?;
-            (Some(config), Some(prompts))
-        }
-        None => (None, None),
+        .map(|overlay| side(Some(overlay)))
+        .transpose()?;
+    collect_from(
+        user_config_dir,
+        sample_hash,
+        common,
+        candidate,
+        &baseline,
+        candidate_config.as_ref(),
+    )
+}
+
+/// [`collect`] over configurations already loaded, so that what is hashed is
+/// exactly what a caller checks and runs.
+///
+/// # Errors
+/// A preset cannot be resolved.
+pub fn collect_from(
+    user_config_dir: Option<&Path>,
+    sample_hash: Option<String>,
+    common: Option<&Overlay>,
+    candidate: Option<&Overlay>,
+    baseline: &Config,
+    candidate_config: Option<&Config>,
+) -> Result<Inputs, String> {
+    let config_hash = |config: &Config| {
+        serde_json::to_value(config)
+            .map(|value| sha256_hex(value.to_string().as_bytes()))
+            .map_err(|error| error.to_string())
     };
     Ok(Inputs {
         sample_hash,
         common_hash: common.map(|overlay| sha256_hex(overlay.text.as_bytes())),
         candidate_hash: candidate.map(|overlay| sha256_hex(overlay.text.as_bytes())),
-        baseline_config_hash,
-        candidate_config_hash,
-        baseline_prompts_hash,
-        candidate_prompts_hash,
+        baseline_config_hash: config_hash(baseline)?,
+        candidate_config_hash: candidate_config.map(config_hash).transpose()?,
+        baseline_prompts_hash: prompts_hash(baseline, user_config_dir)?,
+        candidate_prompts_hash: candidate_config
+            .map(|config| prompts_hash(config, user_config_dir))
+            .transpose()?,
     })
+}
+
+/// A hash of the prompt and preset texts `config` resolves to now.
+///
+/// # Errors
+/// A preset cannot be resolved.
+pub fn prompts_hash(config: &Config, user_config_dir: Option<&Path>) -> Result<String, String> {
+    let sources = config::resolve_prompt_sources(config, user_config_dir)
+        .map_err(|error| error.to_string())?;
+    Ok(sha256_hex(format!("{sources:?}").as_bytes()))
+}
+
+/// What an evaluation that `eval_start` checked runs on, held in the core's
+/// memory from the start to the job that runs it.
+#[derive(Debug, Clone)]
+pub struct PinnedRun {
+    /// The thread the evaluation replays.
+    pub thread_id: String,
+    pub inputs: Inputs,
+    /// The user's own configuration: the simulator, the budget and the judge.
+    pub user: Config,
+    pub baseline: Config,
+    pub candidate: Option<Config>,
+    /// The bytes of the [`judge::JudgeSnapshotV1`] later reports are made with.
+    pub judge_bytes: Vec<u8>,
+    /// The approval the job carries.
+    pub digest: String,
+}
+
+impl PinnedRun {
+    /// Pin the configurations of one evaluation. The digest covers both sides
+    /// (through `inputs`), the judge settings and the simulator's binding.
+    ///
+    /// # Errors
+    /// The judge settings or the simulator's binding cannot be serialized, or
+    /// the judge settings are too large to keep.
+    pub fn new(
+        thread_id: String,
+        inputs: Inputs,
+        user: Config,
+        baseline: Config,
+        candidate: Option<Config>,
+    ) -> Result<Self, String> {
+        let judge_bytes =
+            judge::JudgeSnapshotV1::project(&report::judge_config(&user)).to_bytes()?;
+        let simulator = serde_json::to_vec(&runner::simulator_config(&user).1)
+            .map_err(|error| error.to_string())?;
+        let digest = sha256_hex(
+            format!(
+                "evorch-eval-pinned-v1\n{}\n{}\n{}",
+                inputs.digest(),
+                sha256_hex(&judge_bytes),
+                sha256_hex(&simulator)
+            )
+            .as_bytes(),
+        );
+        Ok(Self {
+            thread_id,
+            inputs,
+            user,
+            baseline,
+            candidate,
+            judge_bytes,
+            digest,
+        })
+    }
 }
 
 /// What this build is: the evaluation code's version, a hash of the tool
@@ -258,6 +344,10 @@ pub struct Pins {
     /// The models each side's starting role resolves to in its configuration;
     /// what the replays actually used is recorded per run.
     pub configured_models: BTreeMap<String, Vec<ModelRef>>,
+    /// SHA-256 of the [`judge::FILE`] the evaluation kept for its reports;
+    /// `None` when it kept none, and reports use the current configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_snapshot: Option<String>,
 }
 
 impl Pins {
@@ -282,6 +372,7 @@ impl Pins {
             inputs,
             build,
             configured_models,
+            judge_snapshot: None,
         }
     }
 }
@@ -289,25 +380,57 @@ impl Pins {
 /// Re-checks the pinned inputs before each replay.
 pub struct Guard {
     pub user_config_dir: Option<PathBuf>,
-    pub project_root: PathBuf,
-    pub common: Option<Overlay>,
-    pub candidate: Option<Overlay>,
     pub pinned: Inputs,
+    pub check: Check,
     /// Keeps the rebuilt project on disk while the replays re-check it.
     pub probe: Option<std::sync::Arc<Probe>>,
+}
+
+/// What a [`Guard`] can find changed.
+pub enum Check {
+    /// The run loaded its configuration itself: everything is loaded again.
+    Reload {
+        project_root: PathBuf,
+        common: Option<Overlay>,
+        candidate: Option<Overlay>,
+    },
+    /// The run holds the configuration it runs on; only the preset texts it
+    /// resolves are read while it runs.
+    Presets {
+        baseline: Box<Config>,
+        candidate: Option<Box<Config>>,
+    },
 }
 
 impl Guard {
     /// # Errors
     /// An input differs from the pinned one, or cannot be read.
     pub fn verify(&self) -> Result<(), String> {
-        let now = collect(
-            self.user_config_dir.as_deref(),
-            &self.project_root,
-            self.pinned.sample_hash.clone(),
-            self.common.as_ref(),
-            self.candidate.as_ref(),
-        )?;
+        let user = self.user_config_dir.as_deref();
+        let now = match &self.check {
+            Check::Reload {
+                project_root,
+                common,
+                candidate,
+            } => collect(
+                user,
+                project_root,
+                self.pinned.sample_hash.clone(),
+                common.as_ref(),
+                candidate.as_ref(),
+            )?,
+            Check::Presets {
+                baseline,
+                candidate,
+            } => Inputs {
+                baseline_prompts_hash: prompts_hash(baseline, user)?,
+                candidate_prompts_hash: candidate
+                    .as_ref()
+                    .map(|config| prompts_hash(config, user))
+                    .transpose()?,
+                ..self.pinned.clone()
+            },
+        };
         match self.pinned.differences(&now).as_slice() {
             [] => Ok(()),
             changed => Err(format!(

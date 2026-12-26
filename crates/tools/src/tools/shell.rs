@@ -143,6 +143,9 @@ pub struct Shell {
     default_cwd: Arc<Mutex<Option<PathBuf>>>,
     escalation: Arc<RwLock<Option<ShellEscalation>>>,
     jobs: Arc<jobs::JobRegistry>,
+    /// Whether each launch so far was placed under the CPU quota.
+    #[cfg(test)]
+    placements: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Shell {
@@ -163,6 +166,8 @@ impl Shell {
             default_cwd: Arc::new(Mutex::new(None)),
             escalation: Arc::new(RwLock::new(None)),
             jobs: Arc::new(jobs::JobRegistry::default()),
+            #[cfg(test)]
+            placements: Arc::default(),
         }
     }
 
@@ -495,22 +500,14 @@ impl Shell {
         };
         let mut escalated_input = None;
         let mut pinned: Option<(PinnedLaunch, Vec<String>)> = None;
+        // The boundary the job starts in; `None` is the run's isolated sandbox.
+        let route;
         let sandbox = if let Some(access) = access {
             if args.justification.trim().is_empty() {
                 return Ok(ToolResult::error(
                     "shell escalation denied: justification is required",
                 ));
             }
-            // Build the network-only variant from the existing sandbox so its
-            // filesystem mounts and private HOME remain identical.
-            let network_sandbox = if access == ShellAccess::Network {
-                match self.sandbox.with_network_access() {
-                    Ok(sandbox) => Some(sandbox),
-                    Err(error) => return Ok(ToolResult::error(error.to_string())),
-                }
-            } else {
-                None
-            };
             // 審査中にロックを保持せず、gate と実行経路を同じスナップショットから使う。
             let escalation = self.escalation.read().ok().and_then(|slot| slot.clone());
             let Some(escalation) = escalation else {
@@ -565,7 +562,21 @@ impl Shell {
                     .await
             };
             match decision {
-                EscalationDecision::Approve => {
+                decision @ (EscalationDecision::Approve
+                | EscalationDecision::ApproveWithoutSandbox) => {
+                    let (sandbox, started) = if access == ShellAccess::Network
+                        && matches!(decision, EscalationDecision::Approve)
+                    {
+                        // Build the network-only variant from the existing sandbox so its
+                        // filesystem mounts and private HOME remain identical.
+                        match self.sandbox.with_network_access() {
+                            Ok(sandbox) => (sandbox, ShellAccess::Network),
+                            Err(error) => return Ok(ToolResult::error(error.to_string())),
+                        }
+                    } else {
+                        (escalation.unsandboxed, ShellAccess::Host)
+                    };
+                    route = Some(started);
                     escalated_input = Some(jobs::EscalatedInput {
                         gate: escalation.gate,
                         command: shell_args[1].clone(),
@@ -575,9 +586,9 @@ impl Shell {
                             .as_ref()
                             .map_or_else(|| cwd.clone(), |(launch, _)| Some(launch.cwd.clone())),
                         workspace_root: root.clone(),
-                        access,
+                        access: started,
                     });
-                    network_sandbox.unwrap_or(escalation.unsandboxed)
+                    sandbox
                 }
                 EscalationDecision::Shutdown(shutdown) => return Err(shutdown.into()),
                 decision @ (EscalationDecision::Deny { .. }
@@ -590,8 +601,35 @@ impl Shell {
                 }
             }
         } else {
-            Arc::clone(&self.sandbox)
+            let escalation = self.escalation.read().ok().and_then(|slot| slot.clone());
+            match escalation.filter(|escalation| {
+                // A confined executor never asks: it shares this shell and its gate.
+                !ctx.host_access_denied && escalation.gate.runs_without_sandbox(ctx)
+            }) {
+                Some(escalation) => {
+                    route = Some(ShellAccess::Host);
+                    escalated_input = Some(jobs::EscalatedInput {
+                        gate: escalation.gate,
+                        command: shell_args[1].clone(),
+                        justification: args.justification.clone(),
+                        cwd: cwd.clone(),
+                        workspace_root: root.clone(),
+                        access: ShellAccess::Host,
+                    });
+                    escalation.unsandboxed
+                }
+                None => {
+                    route = None;
+                    Arc::clone(&self.sandbox)
+                }
+            }
         };
+        let cpu = launch_placement(route, cpu);
+        #[cfg(test)]
+        self.placements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(cpu.is_some());
         let (wrapped, pinned_env) = if let Some((launch, pinned_args)) = pinned {
             // The gate fixed the program, arguments, directory and environment.
             let wrapped = WrappedCommand {
@@ -655,15 +693,19 @@ impl Shell {
                     escalated: escalated_input,
                     pinned_env,
                     sandbox,
-                    cpu: if access == Some(ShellAccess::Host) {
-                        None
-                    } else {
-                        cpu
-                    },
+                    cpu,
                 },
             )
             .await
     }
+}
+
+/// The CPU quota of a launch: a command on the host runs without one.
+fn launch_placement(
+    route: Option<ShellAccess>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
+) -> Option<sandbox::ShellCpuPlacement> {
+    cpu.filter(|_| route != Some(ShellAccess::Host))
 }
 
 fn build_shell_command(command: &str, args: &[String]) -> String {

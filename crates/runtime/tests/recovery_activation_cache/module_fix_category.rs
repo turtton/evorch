@@ -27,8 +27,13 @@ pub(super) fn model_id(e: Effective) -> &'static str {
     }
 }
 
+/// The tool and call id of the call the previous build made, whose dispatch is audited.
+pub(super) type Audited = (&'static str, &'static str);
+
+pub(super) const AUDITED: Audited = ("inbox", "old-inbox");
+
 pub(super) fn legacy_call() -> ScriptedResponse {
-    call("old-inbox", "inbox", json!({}))
+    call(AUDITED.1, AUDITED.0, json!({}))
 }
 
 fn history_key(wire: Wire) -> &'static str {
@@ -39,26 +44,35 @@ fn history_key(wire: Wire) -> &'static str {
     }
 }
 
-fn dispatches(audit: &mut EventReceiver, run: RunId) -> usize {
+fn dispatches(audited: Audited, audit: &mut EventReceiver, run: RunId) -> usize {
     let (events, lag) = audit.drain_pending_snapshot_counting_lag();
     assert_eq!(lag, 0, "the dispatch audit must not drop events");
-    dispatch_count(&events, &run.to_string(), "inbox", "old-inbox")
+    dispatch_count(&events, &run.to_string(), audited.0, audited.1)
 }
 
 /// The old build dispatched the call once; this one never did. Used before a refused restart
 /// returns, where no request exists to hold a ToolResult.
-pub(super) fn assert_dispatched_once_before(
+pub(super) fn assert_dispatched_once_before_for(
+    audited: Audited,
     run: RunId,
     old: &mut EventReceiver,
     new: &mut EventReceiver,
 ) {
-    assert_eq!(dispatches(old, run), 1, "the old build dispatched once");
-    assert_eq!(dispatches(new, run), 0, "the successor dispatched nothing");
+    assert_eq!(
+        dispatches(audited, old, run),
+        1,
+        "the old build dispatched once"
+    );
+    assert_eq!(
+        dispatches(audited, new, run),
+        0,
+        "the successor dispatched nothing"
+    );
 }
 
 /// What the call left in the history of each request: nothing in the first, one ToolResult in
 /// every later one.
-fn assert_old_result_once(wire: Wire, requests: &[Value]) {
+fn assert_old_result_once(audited: Audited, wire: Wire, requests: &[Value]) {
     for (index, request) in requests.iter().enumerate() {
         let results = request[history_key(wire)]
             .as_array()
@@ -66,9 +80,9 @@ fn assert_old_result_once(wire: Wire, requests: &[Value]) {
             .iter()
             .filter(|message| match wire {
                 Wire::ChatCompletions => {
-                    message["role"] == "tool" && message["tool_call_id"] == "old-inbox"
+                    message["role"] == "tool" && message["tool_call_id"] == audited.1
                 }
-                _ => message["type"] == "function_call_output" && message["call_id"] == "old-inbox",
+                _ => message["type"] == "function_call_output" && message["call_id"] == audited.1,
             })
             .count();
         assert_eq!(results, usize::from(index != 0), "wire request {index}");
@@ -83,8 +97,20 @@ pub(super) fn assert_reexecution_absent(
     new: &mut EventReceiver,
     remaining_scripts: usize,
 ) {
-    assert_dispatched_once_before(run, old, new);
-    assert_old_result_once(wire, requests);
+    assert_reexecution_absent_for(AUDITED, wire, requests, run, old, new, remaining_scripts);
+}
+
+pub(super) fn assert_reexecution_absent_for(
+    audited: Audited,
+    wire: Wire,
+    requests: &[Value],
+    run: RunId,
+    old: &mut EventReceiver,
+    new: &mut EventReceiver,
+    remaining_scripts: usize,
+) {
+    assert_dispatched_once_before_for(audited, run, old, new);
+    assert_old_result_once(audited, wire, requests);
     assert_eq!(remaining_scripts, 0, "the script ran to its end");
 }
 

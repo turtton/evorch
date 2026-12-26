@@ -308,7 +308,7 @@ fn failed_restore_of_a_pending_answer_preserves_the_human_close() {
             .unwrap();
         current()
     });
-    let reports = h.lane_reports("lane-1", 0, 20).unwrap();
+    let reports = h.lane_reports("lane-1", 0, 20).unwrap().reports;
     assert_eq!(reports[0].reason_code.as_deref(), Some("restore_failed"));
     assert_eq!(
         observed,
@@ -388,7 +388,7 @@ fn a_runtime_failed_report_preserves_the_human_close() {
     failed.reason_code = Some(storage::lane_delivery::RUNTIME_FAILED.into());
     h.append_lane_report_with_delivery("lane-1".into(), 1, failed, 40)
         .unwrap();
-    let reports = h.lane_reports("lane-1", 0, 20).unwrap();
+    let reports = h.lane_reports("lane-1", 0, 20).unwrap().reports;
     assert_eq!(reports[0].reason_code.as_deref(), Some("runtime_failed"));
     assert_eq!(current(), Some(closed.close_id));
     assert_ne!(
@@ -419,7 +419,7 @@ fn lane_failure_report_outbox_and_attempt_are_atomic_and_ready_cannot_be_overwri
             assert!(f.h().record_lane_recovery_failure(c, a, 12).is_err());
             assert_eq!(f.h().lane("lane-1").unwrap().unwrap().latest_report_seq, 1);
             assert_eq!(
-                f.h().lane_reports("lane-1", 0, 20).unwrap()[0].status,
+                f.h().lane_reports("lane-1", 0, 20).unwrap().reports[0].status,
                 LaneStatus::Ready
             );
         } else {
@@ -980,7 +980,7 @@ fn a_named_refusal_is_in_the_failed_report_and_changes_nothing_else() {
             failure.episode.last_failure_class,
             plain.episode.last_failure_class
         );
-        let reports = f.h().lane_reports("lane-1", 0, 20).unwrap();
+        let reports = f.h().lane_reports("lane-1", 0, 20).unwrap().reports;
         assert_eq!(reports.len(), 1);
         let report = &reports[0];
         assert_eq!(report.status, LaneStatus::Failed);

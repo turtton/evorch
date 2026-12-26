@@ -80,6 +80,7 @@ fn restore_failed_reports(
         .handle()
         .lane_reports(&lane.lane_id, 0, 50)
         .unwrap()
+        .reports
         .into_iter()
         .filter(|report| report.reason_code.as_deref() == Some("restore_failed"))
         .collect()
@@ -541,4 +542,66 @@ async fn only_a_restore_failed_carries_the_refusal_out_of_the_wake() {
         assert_eq!(explained, Err((nack, expected)));
         assert!(current_lane_wake().is_none());
     }
+}
+
+/// `run` is served by the SDK backend, its first request got no adopted answer (its saved history
+/// holds its input only) and no session is left.
+fn first_request_unanswered(f: &Fixture, run: RunId) {
+    let store = f.runtime.shared.run_store.get().unwrap();
+    let mut record = store.restore_record(run).unwrap().unwrap();
+    let mut descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    descriptor.route_pins = vec![pin("@backend", 0, "agent-sdk")];
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    messages.retain(|message| {
+        message.role != providers::Role::Assistant && !crate::sdk_finished::has_tool_result(message)
+    });
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    f.storage.handle().upsert_run_context(&record).unwrap();
+    f.model.sdk_runs.lock().unwrap().insert(run.to_string());
+}
+
+// Given: a lane root whose first SDK request got no adopted answer, with a deliverable input
+//        queued for it
+// When: its delivery is driven three times
+// Then: each is refused before any admission or request of the root, the input is kept, and the
+//       one Failed report says that only a message to the root conversation continues it
+#[tokio::test(start_paused = true)]
+async fn a_lane_root_whose_first_sdk_request_got_no_answer_is_not_woken() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let mut f = Fixture::new();
+            let (lead, _) = f.lead().await;
+            let lane = f.lane(lead, "sdk-unanswered").await;
+            let root = lane.root_run_id;
+            f.finish(root).await;
+            f.model.finish.store(false, Ordering::SeqCst);
+            first_request_unanswered(&f, root);
+            queue_delivery(&f, lead, &lane, "again");
+            let host = Arc::new(LaneHost {
+                targets: Mutex::new(HashMap::from([(lane.thread_id.clone(), target(root))])),
+                restores: Mutex::default(),
+            });
+            *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+            f.model.admission_required.store(true, Ordering::SeqCst);
+            let before = asked_of_model(&f, root);
+
+            for _ in 0..3 {
+                assert_eq!(
+                    f.runtime
+                        .drive_lane_deliveries(&lane.thread_id)
+                        .await
+                        .unwrap(),
+                    LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+                );
+                assert_eq!(asked_of_model(&f, root), before);
+            }
+
+            assert!(pending(&f, &lane.thread_id) > 0, "the input is kept");
+            let reports = restore_failed_reports(&f, &lane);
+            assert_eq!(reports.len(), 1);
+            assert_reason_reported(&reports[0].summary, root);
+        })
+        .await;
 }

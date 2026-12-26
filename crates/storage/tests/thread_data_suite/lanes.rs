@@ -6,8 +6,8 @@ use event_bus::LedgerEvent as Ev;
 use rusqlite::Connection;
 use storage::StorageError;
 use storage::lanes::{
-    LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LANE_LIST_SNAPSHOTS_PER_LEAD, LaneBrief,
-    LaneConflictReason, LaneCursorError, LaneListPage, LaneListRequest, LanePolicy,
+    LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LANE_LIST_SNAPSHOTS_PER_LEAD, LaneArtifactRef,
+    LaneBrief, LaneConflictReason, LaneCursorError, LaneListPage, LaneListRequest, LanePolicy,
     LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneValidationKind,
     LaneWorkspaceDeclaration, NewLane,
 };
@@ -466,7 +466,11 @@ fn reports_are_numbered_by_the_ledger_in_order_and_never_change() {
         statuses.push(appended.report.status);
     }
 
-    let stored = f.database().lane_reports("lane-001", 0, 50).unwrap();
+    let stored = f
+        .database()
+        .lane_reports("lane-001", 0, 50)
+        .unwrap()
+        .reports;
     assert_eq!(
         stored.iter().map(|r| r.report_seq).collect::<Vec<_>>(),
         [1, 2, 3]
@@ -479,6 +483,7 @@ fn reports_are_numbered_by_the_ledger_in_order_and_never_change() {
         f.database()
             .lane_reports("lane-001", 2, 50)
             .unwrap()
+            .reports
             .iter()
             .map(|r| r.summary.clone())
             .collect::<Vec<_>>(),
@@ -508,7 +513,7 @@ fn oversized_empty_or_secret_reports_are_errors_and_leave_no_trace() {
             && matches!(e.kind, LaneValidationKind::TooLarge { max: 1024, actual: 1025 })
     ));
     long.summary = "ok".into();
-    long.artifact_refs = vec!["a".into(); 9];
+    long.artifact_refs = vec![path_ref("a"); 9];
     assert!(matches!(
         handle.append_lane_report("lane-001", 1, long, 12).unwrap_err(),
         StorageError::LaneInvalid(ref e)
@@ -547,6 +552,7 @@ fn oversized_empty_or_secret_reports_are_errors_and_leave_no_trace() {
         f.database()
             .lane_reports("lane-001", 0, 50)
             .unwrap()
+            .reports
             .is_empty()
     );
     let first = handle
@@ -1034,7 +1040,7 @@ fn a_page_stops_at_sixteen_kib_and_the_rest_follows_through_the_cursor() {
     for n in 1..=20 {
         handle.create_lane(new_lane(n, i64::from(n))).unwrap();
         let mut big = report(LaneStatus::Working, &"s".repeat(1024));
-        big.artifact_refs = vec!["a".repeat(256); 6];
+        big.artifact_refs = vec![path_ref(&"a".repeat(233)); 6];
         big.question_refs = vec!["q".repeat(256)];
         big.reason_code = Some("r".repeat(64));
         handle
@@ -1209,7 +1215,7 @@ fn a_report_is_limited_by_its_serialized_size_and_a_refusal_leaves_the_history_a
     // Texts that each fit and sum to 3,840 bytes (below 4 KiB), but whose serialized
     // report is over: the limit is on the report, not on the sum of its texts.
     let mut by_sum = report(LaneStatus::Working, &"x".repeat(1024));
-    by_sum.artifact_refs = vec!["y".repeat(256); 8];
+    by_sum.artifact_refs = vec![path_ref(&"y".repeat(233)); 8];
     by_sum.question_refs = vec!["q".repeat(256); 3];
     // Escapes inflate a text once serialized: 2,048 quotes become 4,096 bytes.
     let mut escaped = report(LaneStatus::Working, &"\"".repeat(1024));
@@ -1229,6 +1235,7 @@ fn a_report_is_limited_by_its_serialized_size_and_a_refusal_leaves_the_history_a
         f.database()
             .lane_reports("lane-001", 0, 50)
             .unwrap()
+            .reports
             .is_empty()
     );
     assert_eq!(
@@ -1249,7 +1256,7 @@ fn a_report_is_limited_by_its_serialized_size_and_a_refusal_leaves_the_history_a
     let mut refused_at = None;
     for length in 1..=256 {
         let mut candidate = report(LaneStatus::Working, &"x".repeat(1024));
-        candidate.artifact_refs = vec!["y".repeat(256); 8];
+        candidate.artifact_refs = vec![path_ref(&"y".repeat(233)); 8];
         candidate.question_refs = vec!["q".repeat(length); 3];
         match handle.append_lane_report("lane-001", 1, candidate, 12) {
             Ok(appended) => {
@@ -1297,7 +1304,7 @@ fn a_workspace_that_serializes_large_is_refused_so_a_list_entry_stays_small() {
         };
         handle.create_lane(lane).unwrap();
         let mut big = report(LaneStatus::Working, &"\"".repeat(400));
-        big.artifact_refs = vec!["a".repeat(256); 6];
+        big.artifact_refs = vec![path_ref(&"a".repeat(233)); 6];
         big.question_refs = vec!["q".repeat(200)];
         handle
             .append_lane_report(&format!("lane-{n:03}"), 1, big, 1_000 + i64::from(n))
@@ -1355,6 +1362,7 @@ fn a_write_that_fails_half_way_leaves_nothing_behind() {
         f.database()
             .lane_reports("lane-001", 0, 50)
             .unwrap()
+            .reports
             .is_empty()
     );
 
@@ -1813,7 +1821,7 @@ fn a_closed_lane_the_size_budget_moves_to_the_next_page_does_not_stale_this_one(
     for n in 1..=20 {
         handle.create_lane(new_lane(n, i64::from(n))).unwrap();
         let mut big = report(LaneStatus::Working, &"s".repeat(1024));
-        big.artifact_refs = vec!["a".repeat(256); 6];
+        big.artifact_refs = vec![path_ref(&"a".repeat(233)); 6];
         big.question_refs = vec!["q".repeat(256)];
         big.reason_code = Some("r".repeat(64));
         handle
@@ -2125,3 +2133,7 @@ fn management_projection_is_pending_from_a_detach_until_a_saved_repair_acks_it()
 }
 
 mod unreadable_rows;
+
+fn path_ref(path: &str) -> LaneArtifactRef {
+    LaneArtifactRef::Path { path: path.into() }
+}

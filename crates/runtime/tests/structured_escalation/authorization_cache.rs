@@ -99,7 +99,6 @@ async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache
     use event_bus::{LifecycleEvent, ToolEvent};
 
     const FIRST: &str = "https://100.64.0.1/first";
-    const SECOND: &str = "https://100.64.0.2/second";
     let tool = |id: &str, url: &str| {
         ScriptedResponse::tool_call(
             id,
@@ -115,11 +114,23 @@ async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache
             tool("first", FIRST),
             ScriptedResponse::text_stream("review", MODEL, [APPROVE]),
             ScriptedResponse::text_stream("first-done", MODEL, ["first done"]),
-            tool("second", SECOND),
-            ScriptedResponse::text_stream("second-done", MODEL, ["second done"]),
         ],
         vec![MODEL.to_owned()],
     );
+    // Plain HTTP on loopback: NetworkGuard refuses it outside yolo. `GET /models` is answered
+    // without consuming a scripted response.
+    let second = format!("{}/models", mock.base_url());
+    mock.enqueue([
+        tool("second", &second),
+        ScriptedResponse::text_stream("second-done", MODEL, ["second done"]),
+    ]);
+    let model_lists = || {
+        mock.recorded_requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == "/v1/models")
+            .count()
+    };
+    let mut model_lists_before = 0;
     let harness = harness(&mock.base_url(), false, Duration::from_secs(5));
     let mut events = harness.bus.subscribe();
     let executor = Arc::new(
@@ -172,9 +183,10 @@ async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache
             }
         }
         if turn == 0 {
+            model_lists_before = model_lists();
             runtime.set_sandbox_escalation(Yolo, false);
             runtime
-                .continue_goal(run, format!("Now fetch {SECOND}."), config.clone())
+                .continue_goal(run, format!("Now fetch {second}."), config.clone())
                 .unwrap();
         }
     }
@@ -192,22 +204,29 @@ async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache
     for pair in main.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, pair[0], pair[1]).unwrap();
     }
-    for (request, id, marker) in [
-        (main[1], "first", "100.64.0.1"),
-        (main[3], "second", "100.64.0.2"),
-    ] {
-        let result = request["messages"]
+    let result = |request: &Value, id: &str| {
+        request["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find(|m| m["tool_call_id"] == id)
-            .unwrap();
-        let content = result["content"].as_str().unwrap();
-        assert!(
-            content.contains("遮断対象 IP") && content.contains(marker),
-            "{content}"
-        );
-    }
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let refused = result(main[1], "first");
+    assert!(
+        refused.contains("遮断対象 IP") && refused.contains("100.64.0.1"),
+        "{refused}"
+    );
+    let fetched = result(main[3], "second");
+    assert!(fetched.contains(MODEL), "{fetched}");
+    assert_eq!(
+        model_lists() - model_lists_before,
+        1,
+        "the fetch reached the server"
+    );
     assert_eq!(usage.len(), main.len());
     assert_eq!(usage[0].1, 0);
     for pair in usage.windows(2) {

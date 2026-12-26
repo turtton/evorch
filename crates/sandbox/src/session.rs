@@ -13,10 +13,10 @@ pub enum SessionError {
     Io(#[from] io::Error),
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use raw::StdioSession;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod raw {
     use std::{
         io,

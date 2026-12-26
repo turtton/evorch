@@ -41,9 +41,9 @@ evorch_error_cause_stringified	crates/eval/src/evaluator.rs	evaluator::parse	arg
 evorch_error_cause_stringified	crates/eval/src/judge.rs	judge::Judge::ask	other: JudgeError::Model(error.to_string()) [in closure > for attempt in 1..=ATTEMPTS (exits: break in arm Ok(Ok(response)) > arm Ok(value)) > arm Ok(Err(error))]	1
 evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::read_common	arg: EvalError::Common(format!("{}: {error}", path.display())) [in closure]	1
 evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::read_overlay	arg: EvalError::Overlay(format!("{}: {error}", path.display())) [in closure]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Comparison(error.to_string()) [in closure > closure #8]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Overlay(error.to_string()) [in closure > arm Some(value) > closure #9]	1
-evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	other: EvalError::Common(error.to_string()) [in closure > closure #7 > arm Some(_)]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Comparison(error.to_string()) [in closure > closure #10]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	arg: EvalError::Overlay(error.to_string()) [in closure > arm None #2 > closure #8 > closure #9]	1
+evorch_error_cause_stringified	crates/eval/src/runner.rs	runner::run_with_cleanup	other: EvalError::Common(error.to_string()) [in closure > arm None #2 > closure #7 > arm Some(_)]	1
 evorch_error_cause_stringified	crates/eval/src/simulator.rs	simulator::UserSimulator::decide	other: SimulatorError::Model(error.to_string()) [in closure > for attempt in 1..=ATTEMPTS (exits: return in arm Ok(Ok(response)) > arm Ok(decision)) > arm Ok(Err(error))]	1
 evorch_error_cause_stringified	crates/evorch-core/src/restart/finalization.rs	restart::finalization::<impl restart::RestartCoordinator>::drive_finalization	arg: RuntimeError::Model { reason: e.to_string(), } [in closure > closure #9 > if let Some(session) = session.take(): else > closure #11]	1
 evorch_error_cause_stringified	crates/evorch-core/src/restart/preparing.rs	restart::preparing::<impl restart::RestartCoordinator>::observe_and_begin	arg: RuntimeError::Model { reason: e.to_string(), } [in closure > if let Some(recipes) = recipes: then > closure #4]	1
@@ -335,7 +335,6 @@ evorch_error_cause_stringified	crates/tools/src/executor.rs	executor::ToolExecut
 evorch_error_cause_stringified	crates/tools/src/executor/workspace_boundary.rs	executor::workspace_boundary::io_error	tail: ToolError::Io { detail: error.to_string(), }	1
 evorch_error_cause_stringified	crates/tools/src/network_guard/dns.rs	<network_guard::dns::HickoryResolver as network_guard::dns::DnsResolver>::resolve	arg: NetworkGuardError::DnsResolutionFailed { host: host.to_owned(), detail: error.to_string(), } [in closure > closure #4]	1
 evorch_error_cause_stringified	crates/tools/src/network_guard/dns.rs	<network_guard::dns::HickoryResolver as network_guard::dns::DnsResolver>::resolve	tail: NetworkGuardError::DnsResolverInitialization(error.to_string()) [in closure > arm None > closure #3]	1
-evorch_error_cause_stringified	crates/tools/src/network_guard/https.rs	network_guard::https::upgrade_to_https	arg: NetworkGuardError::InvalidUrl(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/tools/src/network_guard/mod.rs	network_guard::redirect_target	arg: NetworkGuardError::RedirectLocationInvalid(error.to_string()) [in closure #2]	1
 evorch_error_cause_stringified	crates/tools/src/network_guard/mod.rs	network_guard::redirect_target	arg: NetworkGuardError::RedirectLocationInvalid(error.to_string()) [in closure #3]	1
 evorch_error_cause_stringified	crates/tools/src/network_guard/size.rs	network_guard::size::decode	arg: NetworkGuardError::DecompressionFailed(error.to_string()) [in closure #2]	1
@@ -363,7 +362,6 @@ evorch_error_cause_stringified	crates/tools/src/tools/read.rs	tools::read::Read:
 evorch_error_cause_stringified	crates/tools/src/tools/read.rs	tools::read::io_error	tail: ToolError::Io { detail: format!("{path} の読み取りに失敗しました: {error}"), }	1
 evorch_error_cause_stringified	crates/tools/src/tools/shell.rs	tools::shell::Shell::execute_with_cpu	arg: ToolError::InvalidArgs { detail: error.to_string(), } [in closure > closure #4]	1
 evorch_error_cause_stringified	crates/tools/src/tools/shell.rs	tools::shell::Shell::execute_with_cpu	arg: ToolError::InvalidArgs { detail: error.to_string(), } [in closure > if args .get("action") .and_then(serde_json::Value::as_str) .is_some_and(|action| a…: then > closure #3]	1
-evorch_error_cause_stringified	crates/tools/src/tools/web_fetch/mod.rs	<tools::web_fetch::WebFetch as tool::Tool>::execute	arg: ToolError::InvalidArgs { detail: format!("web_fetch の引数を解析できませんでした: {error}"), } [in closure > closure #2]	1
 evorch_error_cause_stringified	crates/tools/src/tools/web_search.rs	tools::web_search::WebSearch::execute_search	arg: ToolError::InvalidArgs { detail: format!("web_search の引数を解析できませんでした: {error}"), } [in closure > closure #2]	1
 evorch_error_cause_stringified	crates/tools/src/tools/write.rs	tools::write::Write::run	arg: ToolError::Io { detail: format!( "対象を安全に確定できないため、何も変更していません: {error}" ), } [in closure > arm Some(selection) > closure #2]	1
 evorch_error_cause_stringified	crates/workbench-client/src/transport.rs	transport::framing_error	other: TransportError::ProtocolViolation(other.to_string()) [in arm other]	1

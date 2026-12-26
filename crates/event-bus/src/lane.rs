@@ -239,6 +239,138 @@ pub struct LaneVerificationRequirements {
     pub pull_request: bool,
 }
 
+/// A typed artifact reference of a lane report. It is a claim: storing, validating or showing
+/// it opens, stats, fetches and runs nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaneArtifactRef {
+    /// A stored artifact: `artifact-` and 32 hex digits.
+    Artifact { id: String },
+    /// A pull request: `owner/name` and a number in `1..=u32::MAX`.
+    PullRequest { repo: String, number: u64 },
+    /// A file path as the lane wrote it.
+    Path { path: String },
+    /// An `http://` or `https://` address.
+    Url { url: String },
+}
+
+/// One stored artifact reference: a typed one, or the plain string an earlier build stored and
+/// that is read and written back byte for byte (never produced by this build).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LaneReportArtifactRef {
+    Typed(LaneArtifactRef),
+    Text(String),
+}
+
+impl LaneReportArtifactRef {
+    /// The reference as one line of text, for consumers that take strings: the stored text, the
+    /// artifact id, `owner/name#N`, or the path or URL.
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Typed(LaneArtifactRef::Artifact { id }) => id.clone(),
+            Self::Typed(LaneArtifactRef::PullRequest { repo, number }) => {
+                format!("{repo}#{number}")
+            }
+            Self::Typed(LaneArtifactRef::Path { path }) => path.clone(),
+            Self::Typed(LaneArtifactRef::Url { url }) => url.clone(),
+        }
+    }
+
+    /// The text a SHA-256 check may treat as a file path: a plain stored string or a `path`
+    /// reference. URLs, artifacts and pull requests are never files here.
+    #[must_use]
+    pub fn verification_path(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Typed(LaneArtifactRef::Path { path }) => Some(path),
+            Self::Typed(_) => None,
+        }
+    }
+}
+
+impl From<LaneArtifactRef> for LaneReportArtifactRef {
+    fn from(typed: LaneArtifactRef) -> Self {
+        Self::Typed(typed)
+    }
+}
+
+impl LaneArtifactRef {
+    /// Every text of the reference, for the secret guard.
+    fn texts(&self) -> Vec<&str> {
+        match self {
+            Self::Artifact { id } => vec![id],
+            Self::PullRequest { repo, .. } => vec![repo],
+            Self::Path { path } => vec![path],
+            Self::Url { url } => vec![url],
+        }
+    }
+
+    fn validate(&self) -> Result<(), LaneValidationError> {
+        let invalid = |reason: &'static str| {
+            LaneValidationError::new("artifact_refs", LaneValidationKind::Invalid(reason))
+        };
+        for text in self.texts() {
+            required_text("artifact_refs", text, LANE_REF_MAX_BYTES)?;
+        }
+        match self {
+            Self::Artifact { id } => {
+                let valid = id.strip_prefix("artifact-").is_some_and(|hex| {
+                    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                if !valid {
+                    return Err(invalid("artifact id must be artifact- and 32 hex digits"));
+                }
+            }
+            Self::PullRequest { repo, number } => {
+                if !(1..=u64::from(u32::MAX)).contains(number) {
+                    return Err(invalid("pull request number must be 1 to 4294967295"));
+                }
+                if !is_repository(repo) {
+                    return Err(invalid("pull request repo must be owner/name"));
+                }
+            }
+            Self::Path { .. } => {}
+            Self::Url { url } => {
+                let rest = ["http://", "https://"].iter().find_map(|scheme| {
+                    url.get(..scheme.len())
+                        .filter(|head| head.eq_ignore_ascii_case(scheme))
+                        .map(|_| &url[scheme.len()..])
+                });
+                match rest {
+                    Some(rest)
+                        if !rest.is_empty()
+                            && !rest.chars().any(|c| c.is_whitespace() || c.is_control()) => {}
+                    _ => return Err(invalid("url must be http:// or https:// without spaces")),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `owner/name` with the characters GitHub allows, as written (no trimming, no case folding).
+fn is_repository(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    owner_ok && name_ok
+}
+
 /// A report as the runtime accepts it: everything but the identity and sequence the
 /// ledger assigns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +384,7 @@ pub struct LaneReportInput {
     pub status: LaneStatus,
     pub summary: String,
     #[serde(default)]
-    pub artifact_refs: Vec<String>,
+    pub artifact_refs: Vec<LaneArtifactRef>,
     #[serde(default)]
     pub needs_human: bool,
     #[serde(default)]
@@ -274,7 +406,7 @@ pub struct LaneReport {
     pub report_seq: u64,
     pub status: LaneStatus,
     pub summary: String,
-    pub artifact_refs: Vec<String>,
+    pub artifact_refs: Vec<LaneReportArtifactRef>,
     pub needs_human: bool,
     pub question_refs: Vec<String>,
     pub reason_code: Option<String>,
@@ -411,12 +543,18 @@ impl LaneReportInput {
             required_text("failure_episode", episode, 256)?;
         }
         required_text("summary", &self.summary, LANE_SUMMARY_MAX_BYTES)?;
-        text_list(
-            "artifact_refs",
-            &self.artifact_refs,
-            LANE_ARTIFACT_REFS_MAX,
-            LANE_REF_MAX_BYTES,
-        )?;
+        if self.artifact_refs.len() > LANE_ARTIFACT_REFS_MAX {
+            return Err(LaneValidationError::new(
+                "artifact_refs",
+                LaneValidationKind::TooMany {
+                    max: LANE_ARTIFACT_REFS_MAX,
+                    actual: self.artifact_refs.len(),
+                },
+            ));
+        }
+        self.artifact_refs
+            .iter()
+            .try_for_each(LaneArtifactRef::validate)?;
         text_list(
             "question_refs",
             &self.question_refs,
@@ -459,7 +597,8 @@ impl LaneReportInput {
         texts.extend(
             self.artifact_refs
                 .iter()
-                .map(|text| ("artifact_refs", text.as_str())),
+                .flat_map(LaneArtifactRef::texts)
+                .map(|text| ("artifact_refs", text)),
         );
         texts.extend(
             self.question_refs
@@ -624,6 +763,12 @@ mod tests {
         }
     }
 
+    const ARTIFACT: &str = "artifact-0123456789abcdef0123456789ABCDEF";
+
+    fn path(path: &str) -> LaneArtifactRef {
+        LaneArtifactRef::Path { path: path.into() }
+    }
+
     fn brief() -> LaneBrief {
         LaneBrief {
             verification_requirements: Default::default(),
@@ -643,10 +788,10 @@ mod tests {
         let mut long_summary = report();
         long_summary.summary = "x".repeat(LANE_SUMMARY_MAX_BYTES + 1);
         let mut many_refs = report();
-        many_refs.artifact_refs = vec!["a".into(); LANE_ARTIFACT_REFS_MAX + 1];
+        many_refs.artifact_refs = vec![path("a"); LANE_ARTIFACT_REFS_MAX + 1];
         let mut whole = report();
         whole.summary = "x".repeat(LANE_SUMMARY_MAX_BYTES);
-        whole.artifact_refs = vec!["y".repeat(LANE_REF_MAX_BYTES); LANE_ARTIFACT_REFS_MAX];
+        whole.artifact_refs = vec![path(&"y".repeat(LANE_REF_MAX_BYTES)); LANE_ARTIFACT_REFS_MAX];
         whole.question_refs = vec!["q".repeat(LANE_REF_MAX_BYTES); LANE_QUESTION_REFS_MAX];
 
         // Then: each is refused with the field that overflowed.
@@ -668,23 +813,202 @@ mod tests {
         // And: the limits themselves are accepted.
         let mut at_limit = report();
         at_limit.summary = "x".repeat(LANE_SUMMARY_MAX_BYTES);
-        at_limit.artifact_refs = vec!["y".into(); LANE_ARTIFACT_REFS_MAX];
+        at_limit.artifact_refs = vec![path("y"); LANE_ARTIFACT_REFS_MAX];
         assert_eq!(at_limit.validate(), Ok(()));
     }
 
     #[test]
+    fn each_artifact_ref_kind_round_trips_as_json_and_a_stored_string_is_text() {
+        for (typed, json) in [
+            (
+                LaneArtifactRef::Artifact {
+                    id: ARTIFACT.into(),
+                },
+                format!(r#"{{"kind":"artifact","id":"{ARTIFACT}"}}"#),
+            ),
+            (
+                LaneArtifactRef::PullRequest {
+                    repo: "turtton/evorch".into(),
+                    number: 1930,
+                },
+                r#"{"kind":"pull_request","repo":"turtton/evorch","number":1930}"#.into(),
+            ),
+            (
+                path("out/report.html"),
+                r#"{"kind":"path","path":"out/report.html"}"#.into(),
+            ),
+            (
+                LaneArtifactRef::Url {
+                    url: "https://example.test/a".into(),
+                },
+                r#"{"kind":"url","url":"https://example.test/a"}"#.into(),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&typed).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<LaneArtifactRef>(&json).unwrap(),
+                typed
+            );
+            let stored: LaneReportArtifactRef = serde_json::from_str(&json).unwrap();
+            assert_eq!(stored, LaneReportArtifactRef::Typed(typed));
+            assert_eq!(serde_json::to_string(&stored).unwrap(), json);
+        }
+        // An earlier build's plain string is read as text and written back byte for byte.
+        let old = r#"["artifact:one","https://example.test/pull/1"]"#;
+        let stored: Vec<LaneReportArtifactRef> = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            stored,
+            vec![
+                LaneReportArtifactRef::Text("artifact:one".into()),
+                LaneReportArtifactRef::Text("https://example.test/pull/1".into()),
+            ]
+        );
+        assert_eq!(serde_json::to_string(&stored).unwrap(), old);
+    }
+
+    #[test]
+    fn an_artifact_ref_that_is_not_one_of_the_four_kinds_does_not_decode() {
+        // Writing takes typed references only.
+        for bad in [
+            r#""plain string""#,
+            r#"{"kind":"video","url":"https://example.test"}"#,
+            r#"{"kind":"path","path":"a","extra":1}"#,
+            r#"{"kind":"pull_request","repo":"o/n","number":"7"}"#,
+            r#"{"kind":"pull_request","repo":"o/n"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<LaneArtifactRef>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        // Reading stored references has no catch-all for an unknown kind or a bad number.
+        for bad in [
+            r#"{"kind":"video","url":"https://example.test"}"#,
+            r#"{"kind":"pull_request","repo":"o/n","number":"7"}"#,
+            r#"{"kind":"path","path":"a","extra":1}"#,
+            "7",
+        ] {
+            assert!(
+                serde_json::from_str::<LaneReportArtifactRef>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_artifact_ref_violation_is_refused_on_the_artifact_refs_field() {
+        let pr = |repo: &str, number: u64| LaneArtifactRef::PullRequest {
+            repo: repo.into(),
+            number,
+        };
+        let url = |url: &str| LaneArtifactRef::Url { url: url.into() };
+        let bad = [
+            LaneArtifactRef::Artifact {
+                id: "artifact-123".into(),
+            },
+            LaneArtifactRef::Artifact {
+                id: format!("artifact-{}", "g".repeat(32)),
+            },
+            pr("turtton/evorch", 0),
+            pr("turtton/evorch", u64::from(u32::MAX) + 1),
+            pr("no-slash", 1),
+            pr(" turtton/evorch", 1),
+            pr("turtton/evorch ", 1),
+            pr("a/b/c", 1),
+            pr("o/..", 1),
+            pr(&format!("{}/n", "o".repeat(40)), 1),
+            url("ftp://example.test/a"),
+            url("https://"),
+            url("https://exa mple.test"),
+            url("https://example.test/\u{7}"),
+            path(""),
+            path("  "),
+            path(&"p".repeat(LANE_REF_MAX_BYTES + 1)),
+        ];
+        for typed in bad {
+            let mut input = report();
+            input.artifact_refs = vec![typed.clone()];
+            let error = input.validate().unwrap_err();
+            assert_eq!(error.field, "artifact_refs", "{typed:?}");
+        }
+        let good = [
+            LaneArtifactRef::Artifact {
+                id: ARTIFACT.into(),
+            },
+            pr("turtton/evorch", 1),
+            pr("Turtton/Evorch.rs", u64::from(u32::MAX)),
+            url("HTTPS://example.test/a?b=c#d"),
+            url("http://127.0.0.1:8080/x"),
+            path("relative/out.bin"),
+            path(&"p".repeat(LANE_REF_MAX_BYTES)),
+        ];
+        for typed in good {
+            let mut input = report();
+            input.artifact_refs = vec![typed.clone()];
+            assert_eq!(input.validate(), Ok(()), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn display_text_and_the_verification_path_follow_the_kind() {
+        let text = |s: &str| LaneReportArtifactRef::Text(s.into());
+        let typed = |t: LaneArtifactRef| LaneReportArtifactRef::Typed(t);
+        let artifact = typed(LaneArtifactRef::Artifact {
+            id: ARTIFACT.into(),
+        });
+        let pr = typed(LaneArtifactRef::PullRequest {
+            repo: "o/n".into(),
+            number: 7,
+        });
+        let url = typed(LaneArtifactRef::Url {
+            url: "https://example.test".into(),
+        });
+        assert_eq!(text("legacy").display_text(), "legacy");
+        assert_eq!(artifact.display_text(), ARTIFACT);
+        assert_eq!(pr.display_text(), "o/n#7");
+        assert_eq!(typed(path("p")).display_text(), "p");
+        assert_eq!(url.display_text(), "https://example.test");
+        assert_eq!(text("legacy").verification_path(), Some("legacy"));
+        assert_eq!(typed(path("p")).verification_path(), Some("p"));
+        for not_a_file in [artifact, pr, url] {
+            assert_eq!(not_a_file.verification_path(), None);
+        }
+    }
+
+    #[test]
+    fn every_artifact_ref_text_reaches_the_secret_guard() {
+        let mut input = report();
+        input.artifact_refs = vec![
+            path("a"),
+            LaneArtifactRef::PullRequest {
+                repo: "o/n".into(),
+                number: 7,
+            },
+        ];
+        let guarded: Vec<_> = input
+            .guarded_texts()
+            .into_iter()
+            .filter(|(field, _)| *field == "artifact_refs")
+            .collect();
+        assert_eq!(
+            guarded,
+            vec![("artifact_refs", "a"), ("artifact_refs", "o/n")]
+        );
+    }
+
+    #[test]
     fn the_report_limit_counts_the_serialized_report_not_the_sum_of_its_texts() {
-        // Given: texts that each fit and sum to 3,840 bytes, below the old 4 KiB sum.
+        // Given: texts that each fit and sum to 3,712 bytes, below the 4 KiB sum.
         let mut sum_fits = report();
         sum_fits.summary = "x".repeat(LANE_SUMMARY_MAX_BYTES);
-        sum_fits.artifact_refs = vec!["y".repeat(LANE_REF_MAX_BYTES); LANE_ARTIFACT_REFS_MAX];
+        sum_fits.artifact_refs = vec![path(&"y".repeat(232)); LANE_ARTIFACT_REFS_MAX];
         sum_fits.question_refs = vec!["q".repeat(LANE_REF_MAX_BYTES); 3];
         let texts: usize = sum_fits.summary.len()
             + sum_fits
-                .artifact_refs
+                .guarded_texts()
                 .iter()
-                .chain(&sum_fits.question_refs)
-                .map(String::len)
+                .filter(|(field, _)| *field != "summary")
+                .map(|(_, text)| text.len())
                 .sum::<usize>();
         assert!(texts < LANE_REPORT_MAX_BYTES);
         // Then: the report body alone still fits, but the report as stored and returned
@@ -724,7 +1048,12 @@ mod tests {
         };
         assert_eq!(stored("s".into()).validate_size(), Ok(()));
         let mut big = stored(sum_fits.summary.clone());
-        big.artifact_refs = sum_fits.artifact_refs.clone();
+        big.artifact_refs = sum_fits
+            .artifact_refs
+            .iter()
+            .cloned()
+            .map(LaneReportArtifactRef::Typed)
+            .collect();
         big.question_refs = sum_fits.question_refs.clone();
         assert_eq!(big.validate_size().unwrap_err().field, "report");
     }

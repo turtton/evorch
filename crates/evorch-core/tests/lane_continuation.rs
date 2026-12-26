@@ -403,7 +403,7 @@ impl Core {
             ContentBlock::ToolUse {
                 id: format!("report-{summary}"),
                 name: "lane_report".into(),
-                input: serde_json::json!({"status":"ready","summary":summary,"artifact_refs":["artifact:one"]}),
+                input: serde_json::json!({"status":"ready","summary":summary,"artifact_refs":[{"kind":"path","path":"artifact:one"}]}),
             },
             "report your result",
         );

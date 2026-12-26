@@ -53,7 +53,9 @@ impl AgentRuntime {
             prompt_id: message_id,
             text,
         };
-        self.finished_plan(basis, record, descriptor, restored, Some(accepted))
+        // Only a child whose SDK adopted an answer needs a host summary: one with no adopted
+        // answer to its first request is restored ordinarily, never as that recovery.
+        self.finished_plan(basis, false, record, descriptor, restored, Some(accepted))
     }
 
     /// Proves, from the saved record and before any notice or the input is added to it, what the
@@ -62,10 +64,12 @@ impl AgentRuntime {
     /// changes nothing.
     ///
     /// `restored` is the history as the restore made it (with the notices of calls whose outcome
-    /// is unknown), and the input, if any, is not in it yet.
+    /// is unknown), and the input, if any, is not in it yet. `unanswered_first` is what the
+    /// first-request gate judged of the saved record.
     pub(super) fn finished_plan(
         &self,
         basis: Basis,
+        unanswered_first: bool,
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
         restored: &RestoredState,
@@ -78,7 +82,18 @@ impl AgentRuntime {
         };
         let saved: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
             .map_err(|_| refuse(finished::inconsistent("its saved history cannot be read")))?;
-        if !finished::first_answer_saved(&saved, &descriptor.route_pins) {
+        if unanswered_first {
+            // The history the summary is made from must agree with the record the gate judged.
+            if !(crate::restore::holds_no_answer(&saved)
+                && crate::restore::holds_no_answer(&restored.messages)
+                && restored.checkpoints.is_empty())
+            {
+                return Err(refuse(finished::inconsistent(
+                    "its history holds an answer or a checkpoint, though no answer to its first \
+                     SDK request was adopted",
+                )));
+            }
+        } else if !finished::first_answer_saved(&saved, &descriptor.route_pins) {
             return Err(refuse(finished::FIRST_ANSWER_UNSAVED.into()));
         }
         let phase = finished::phase_of(&record.terminal_phase)
@@ -97,10 +112,12 @@ impl AgentRuntime {
                 "the point its turn was proved complete at is not in its history",
             )));
         }
-        let unknown = match basis {
-            Basis::Input => finished::last_request_unknown(run, completed),
-            Basis::Confirmed(_) => pending.as_ref().is_some_and(|held| held.unknown),
-        };
+        // Nothing proves that a first request which got no adopted answer was not processed.
+        let unknown = unanswered_first
+            || match basis {
+                Basis::Input => finished::last_request_unknown(run, completed),
+                Basis::Confirmed(_) => pending.as_ref().is_some_and(|held| held.unknown),
+            };
         match basis {
             Basis::Input => {
                 let accepted = accepted.ok_or_else(|| {
@@ -139,6 +156,7 @@ impl AgentRuntime {
             phase,
             unknown,
             completed,
+            unanswered_first,
         })
     }
 }

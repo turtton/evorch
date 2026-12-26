@@ -1549,7 +1549,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p test-support --lib
-          -E 'test(/^darwin_family::/)'
+          -E 'test(/^darwin_family::/) | test(/^product_artifact::tests::only_a_thin_arm64_mach_o/)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3 (D2): an ordinary owned child leaves the ledger as reaped only after
       # its killed group was confirmed empty, on every path that retires one.
@@ -1614,7 +1614,7 @@ jobs:
   # path filter is macos-core-lifecycle's plus the web UI scripts.
   macos-core-product:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       run: ${{ steps.scope.outputs.run }}
     steps:
@@ -1674,6 +1674,9 @@ jobs:
           web=$((SECONDS - started))
           scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > "$RUNNER_TEMP/product-env"
           grep -E '^EVORCH_PRODUCT_(CORE_EXE|MANIFEST)=' "$RUNNER_TEMP/product-env" >> "$GITHUB_ENV"
+          # A restart or Update target must be a thin arm64 Mach-O (ADR 0054 owner decision 6).
+          lipo "$RUNNER_TEMP/evorch-product/evorch-core" -verify_arch arm64
+          test "$(lipo -archs "$RUNNER_TEMP/evorch-product/evorch-core")" = arm64
           {
             echo "### Darwin product artifact"
             echo
@@ -1696,6 +1699,14 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: >-
           cargo nextest run --locked -p core-client-e2e --test product_core_admin
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 3d: the cache contract across a clean stop and a cold start, the second with
+      # the old-catalog predecessor build, through the darwin product-exec fixture.
+      - name: Cold cache scenarios on macOS
+        if: steps.scope.outputs.run == 'true'
+        run: >-
+          cargo nextest run --locked -p evorch-core --features bootstrap-test-support
+          --test public_restart_cache
           --success-output immediate --no-tests fail
 
   # ADR 0052 step 4a: the hosted macOS runner runs the Seatbelt cases with real
@@ -1960,6 +1971,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: never
+      # The crates of this job, one per line: a later unit adds its line here only.
+      # renderer-ipc, test-socket-dir and process-guard are still empty on Windows.
+      # browser-cef is compiled without `cef`, and its tests do not run here.
+      WINDOWS_CRATES: >-
+        windows-security
+        core-instance
+        core-launcher
+        workbench-authority
+        workbench-client
+        workbench-protocol
+        sandbox
+        renderer-ipc
+        test-socket-dir
+        browser-cef
+        process-guard
     steps:
       # The image checks out CRLF by default; the protocol goldens compare LF.
       - run: git config --global core.autocrlf false
@@ -1972,20 +1998,24 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Clippy (all targets)
-        run: >-
-          cargo clippy --locked --keep-going --all-targets
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          cargo clippy --locked --keep-going --all-targets "${crates[@]/#/--package=}" -- -D warnings
       # Own target dir: the lint config must not mix with the cached results above.
       - name: No process start in the Windows product targets (D-NOPROC)
         if: ${{ !cancelled() }}
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-noproc
           CARGO_TARGET_DIR: target/windows-noproc
-        run: >-
-          cargo clippy --locked --keep-going --lib
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol -- -D warnings
+        # Not process-guard: clippy also lints its build script, which starts rustc on the
+        # build host, and its library is empty on Windows.
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          packages=()
+          for crate in "${crates[@]}"; do
+            [[ $crate == process-guard ]] || packages+=("--package=$crate")
+          done
+          cargo clippy --locked --keep-going --lib "${packages[@]}" -- -D warnings
       - name: Both cross-process launch cases are present
         if: ${{ !cancelled() }}
         run: |
@@ -1995,10 +2025,10 @@ jobs:
       # Hang detection: the nextest default profile (.config/nextest.toml), not the tests.
       - name: Tests
         if: ${{ !cancelled() }}
-        run: >-
-          cargo nextest run --locked --no-tests fail
-          -p windows-security -p core-instance -p core-launcher
-          -p workbench-authority -p workbench-client -p workbench-protocol
+        run: |
+          read -ra crates <<<"$WINDOWS_CRATES"
+          cargo nextest run --locked --no-tests fail "${crates[@]/#/--package=}" \
+            --features sandbox/keychain -E 'not package(browser-cef)'
 
   # The real ten-second planned-shutdown expiry cells (B3-07, D-3a2 B3-08b):
   # six ignored tests of two RELEASE test binaries of evorch-core, `core_expiry`

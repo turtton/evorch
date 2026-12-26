@@ -50,6 +50,10 @@ pub const SUSPENSION_GUIDANCE: &str =
 /// 明示的な隔離解除の審査結果。拒否理由にはエージェント向けガイダンスを含めない。
 pub enum EscalationDecision {
     Approve,
+    /// Approved with no review because the gate runs this call unsandboxed (yolo mode).
+    /// A shell start takes the host path whatever access it asked for; file tools and
+    /// shell stdin treat it like [`EscalationDecision::Approve`].
+    ApproveWithoutSandbox,
     Deny {
         reason: String,
     },
@@ -64,7 +68,7 @@ impl EscalationDecision {
     /// Keep agent-only instructions separate from the auditable reason.
     pub fn denial(&self) -> Option<(&str, &'static str)> {
         match self {
-            Self::Approve | Self::Shutdown(_) => None,
+            Self::Approve | Self::ApproveWithoutSandbox | Self::Shutdown(_) => None,
             Self::Deny { reason } => Some((reason, DENIAL_GUIDANCE)),
             Self::Suspended { reason } => Some((reason, SUSPENSION_GUIDANCE)),
         }
@@ -164,6 +168,13 @@ pub struct FileAccessRequest {
 /// both follow the same `sandbox.escalation_approval` settings.
 #[async_trait::async_trait]
 pub trait ShellEscalationGate: Send + Sync {
+    /// Whether an `isolated` shell start of this call runs on the host instead (yolo mode).
+    /// Read once per start. Gates without such a mode keep the sandbox, and a gate that
+    /// cannot read its settings must answer `false`.
+    fn runs_without_sandbox(&self, _ctx: &ToolExecutionContext) -> bool {
+        false
+    }
+
     /// Gates without a file-access review deny every request.
     async fn decide_file_access(
         &self,

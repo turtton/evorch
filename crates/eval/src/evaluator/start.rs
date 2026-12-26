@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -9,10 +9,10 @@ use super::groups::{self, Launch, Purpose};
 use super::{Shared, parse, thread_cost};
 use crate::changes;
 use crate::cost::{Cost, PriceTable};
-use crate::pins::{self, Overlay};
+use crate::pins::{self, Overlay, PinnedRun};
 use crate::report;
 use crate::roles;
-use crate::runner;
+use crate::runner::{self, preflight};
 use crate::source::{ChatThread, OriginalThread};
 use config::{Config, EvalBudgetConfig};
 
@@ -37,6 +37,10 @@ struct StartArgs {
 
 pub(super) struct Planned {
     pub thread_id: String,
+    /// The role the thread started with, which its replays start with.
+    pub role: runtime::Role,
+    /// The sample as it was when planned.
+    pub sample_hash: String,
     pub purpose: Purpose,
     pub problem: String,
     pub repeat: u32,
@@ -211,54 +215,94 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
 
 pub(super) struct StartEvaluation(pub(super) Arc<Shared>);
 
-impl StartEvaluation {
-    /// What each planned thread's evaluation is pinned to, hashed from the
-    /// sample, overlays, configuration and presets as they are now. The runner
-    /// refuses to run on inputs that no longer hash to it.
-    async fn digests(
-        &self,
-        plan: &[Planned],
-        common: Option<&Overlay>,
-        candidate: &Overlay,
-    ) -> Result<Vec<String>, String> {
-        let user = self.0.context.user_config_dir.clone();
-        let thread_ids: Vec<String> = plan
-            .iter()
-            .map(|planned| planned.thread_id.clone())
-            .collect();
-        let hashes = self
-            .0
-            .read(move |database| {
-                thread_ids
-                    .iter()
-                    .map(|thread_id| {
-                        database
-                            .eval_sample(thread_id)
-                            .map_err(super::storage_error)?
-                            .map(|sample| sample.content_hash())
-                            .ok_or_else(|| {
-                                format!("thread {thread_id} is no longer an evaluation sample")
-                            })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
-            .await?;
-        plan.iter()
-            .zip(hashes)
-            .map(|(planned, hash)| {
-                pins::collect(
-                    Some(&user),
-                    &planned.project_root,
-                    Some(hash),
-                    common,
-                    Some(candidate),
-                )
-                .map(|inputs| inputs.digest())
-                .map_err(|error| format!("cannot pin the inputs of {}: {error}", planned.thread_id))
-            })
-            .collect()
-    }
+/// What one planned thread is checked and then pinned on.
+struct Checking {
+    thread_id: String,
+    role: runtime::Role,
+    sample_hash: String,
+    baseline: Config,
+    candidate: Config,
+}
 
+/// Everything `eval_start` refuses a start for that its configurations can
+/// say, and what each evaluation then runs on: the very values that were
+/// checked. Blocking: reads presets and credentials.
+fn check_and_pin(
+    host: &dyn super::EvaluatorHost,
+    user_config_dir: &Path,
+    own: &Config,
+    common: Option<&Overlay>,
+    candidate: &Overlay,
+    checking: Vec<Checking>,
+) -> Result<(changes::Changes, Vec<PinnedRun>), String> {
+    let builtin = runtime::tool_descriptions::BuiltinCatalog::for_evaluation()
+        .map_err(|error| error.to_string())?;
+    let mut first = None;
+    for side in &checking {
+        let changes =
+            changes::derive(&side.baseline, &side.candidate, &builtin).map_err(|reason| {
+                format!(
+                    "the comparison is not valid for thread {}'s project: {reason}",
+                    side.thread_id
+                )
+            })?;
+        first.get_or_insert(changes);
+    }
+    let access = match host.model_access() {
+        Some(access) => access,
+        None => super::ModelAccess {
+            credentials: sandbox::credential::open_default(user_config_dir.join("credentials"))
+                .map_err(|error| format!("the credential store cannot be opened: {error}"))?,
+            env: Arc::new(routing::ProcessEnv),
+        },
+    };
+    let samples: Vec<preflight::Sample<'_>> = checking
+        .iter()
+        .map(|side| preflight::Sample {
+            thread_id: &side.thread_id,
+            role: side.role,
+            baseline: &side.baseline,
+            candidate: &side.candidate,
+        })
+        .collect();
+    preflight::start_check(
+        &preflight::Composer {
+            user_config_dir,
+            credentials: &access.credentials,
+            env: &access.env,
+        },
+        own,
+        &samples,
+    )?;
+    drop(samples);
+    let pinned = checking
+        .into_iter()
+        .map(|side| {
+            let thread_id = side.thread_id;
+            pins::collect_from(
+                Some(user_config_dir),
+                Some(side.sample_hash),
+                common,
+                Some(candidate),
+                &side.baseline,
+                Some(&side.candidate),
+            )
+            .and_then(|inputs| {
+                PinnedRun::new(
+                    thread_id.clone(),
+                    inputs,
+                    own.clone(),
+                    side.baseline,
+                    Some(side.candidate),
+                )
+            })
+            .map_err(|error| format!("cannot pin the inputs of {thread_id}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((first.unwrap_or_default(), pinned))
+}
+
+impl StartEvaluation {
     async fn plan(&self, args: &StartArgs) -> Result<Vec<Planned>, String> {
         let user = self.0.context.user_config_dir.clone();
         let config = runner::load_config(Some(&user), None, None)
@@ -306,6 +350,8 @@ impl StartEvaluation {
                         let probe = std::sync::Arc::new(pins::Probe::prepare(&thread)?);
                         Ok(Planned {
                             thread_id,
+                            role: thread.role,
+                            sample_hash: sample.content_hash(),
                             purpose,
                             problem: sample.problem,
                             repeat,
@@ -384,6 +430,10 @@ impl Tool for StartEvaluation {
         if !self.0.lifecycle.producers.is_open() {
             return Ok(ToolResult::error("evaluation host is busy or stopping"));
         }
+        // Before anything reads a credential for it.
+        if let Err(reason) = self.0.context.host.authorize_run(&ctx.run_id) {
+            return Ok(ToolResult::error(reason));
+        }
         let args: StartArgs = parse(args)?;
         let user = self.0.context.user_config_dir.clone();
         let candidate = match runner::parse_overlay(&args.candidate, Some(&user)) {
@@ -435,21 +485,7 @@ impl Tool for StartEvaluation {
                 }
             }
         }
-        let (baseline, candidate_config) = &sides[0];
-        let builtin = match runtime::tool_descriptions::BuiltinCatalog::for_evaluation() {
-            Ok(builtin) => builtin,
-            Err(error) => return Ok(ToolResult::error(error.to_string())),
-        };
-        let changes = match changes::derive(baseline, candidate_config, &builtin) {
-            Ok(changes) => changes,
-            Err(reason) => {
-                return Ok(ToolResult::error(format!(
-                    "the comparison is not valid for thread {}'s project: {reason}",
-                    plan[0].thread_id
-                )));
-            }
-        };
-        let swapped = roles::swapped_roles(baseline, candidate_config);
+        let swapped = roles::swapped_roles(&sides[0].0, &sides[0].1);
         let prices = match self.0.prices().await {
             Ok(prices) => prices,
             Err(message) => return Ok(ToolResult::error(message)),
@@ -476,9 +512,40 @@ impl Tool for StartEvaluation {
             simulator,
             judge,
         });
-        let digests = match self.digests(&plan, common.as_ref(), &candidate).await {
-            Ok(digests) => digests,
-            Err(message) => return Ok(ToolResult::error(message)),
+        let checking: Vec<Checking> = plan
+            .iter()
+            .zip(sides)
+            .map(|(planned, (baseline, candidate))| Checking {
+                thread_id: planned.thread_id.clone(),
+                role: planned.role,
+                sample_hash: planned.sample_hash.clone(),
+                baseline,
+                candidate,
+            })
+            .collect();
+        let checked = {
+            let host = Arc::clone(&self.0.context.host);
+            let (user, common, candidate) = (user.clone(), common.clone(), candidate.clone());
+            tokio::task::spawn_blocking(move || {
+                check_and_pin(
+                    host.as_ref(),
+                    &user,
+                    &own,
+                    common.as_ref(),
+                    &candidate,
+                    checking,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+        };
+        let (changes, pinned) = match checked {
+            Ok(checked) => checked,
+            Err(reason) => {
+                return Ok(ToolResult::error(format!(
+                    "the evaluation cannot start: {reason}"
+                )));
+            }
         };
         let estimate = estimate_value(&plan);
         let cost_summary = format!(
@@ -487,13 +554,13 @@ impl Tool for StartEvaluation {
         );
         let launches = plan
             .into_iter()
-            .zip(digests)
-            .map(|(planned, approved_digest)| Launch {
+            .zip(pinned)
+            .map(|(planned, pinned)| Launch {
                 thread_id: planned.thread_id,
                 purpose: planned.purpose,
                 repeat: planned.repeat,
                 problem: planned.problem,
-                approved_digest,
+                pinned: Box::new(pinned),
             })
             .collect();
         let Some(producer) = self.0.lifecycle.producers.try_enter() else {

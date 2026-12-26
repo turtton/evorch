@@ -8,6 +8,7 @@ use super::*;
 use crate::cost::Unpriced;
 use crate::evaluator::start::{Planned, estimate_value};
 use crate::inspection::{GROUP_SCHEMA, GroupRecord, Member, ProcessExit, Purpose};
+use crate::pins::Overlay;
 
 const CANDIDATE: &str = "[agents.worker.generation]\ntemperature = 0.2\n";
 
@@ -194,6 +195,8 @@ fn estimates_multiply_each_original_cost_by_its_replays() {
     // whose original included subscription requests and an unpriced model.
     let planned = |thread_id: &str, purpose, repeat, cost| Planned {
         thread_id: thread_id.into(),
+        role: runtime::Role::Worker,
+        sample_hash: String::new(),
         purpose,
         problem: "slow".into(),
         repeat,
@@ -324,6 +327,7 @@ async fn an_evaluation_starts_without_approval_and_reports_its_cost_and_limits()
 async fn a_common_overlay_reaches_both_sides() {
     // Given: a pinned sample, a common overlay that fixes the worker's effort and a candidate.
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
     let common = "[agents.worker.generation]\nmax_tokens = 4000\n";
@@ -445,6 +449,7 @@ async fn a_description_only_candidate_is_started_as_a_description_change() {
 async fn an_evaluation_runs_every_sample_and_reports_once() {
     // Given: a pinned target sample and a pinned regression sample whose replay fails.
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.thread("fail-2").await;
     fixture.pin("thread-1", "skipped the failing test").await;
@@ -585,6 +590,7 @@ async fn an_evaluation_runs_every_sample_and_reports_once() {
 async fn a_group_is_registered_for_its_starter_before_any_process_starts_and_its_notice_follows() {
     // Given: a pinned sample.
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
     let mut events = fixture.bus.subscribe();
@@ -616,6 +622,7 @@ async fn a_group_is_registered_for_its_starter_before_any_process_starts_and_its
 async fn a_group_the_host_cannot_track_is_refused_before_anything_starts() {
     // Given: a host that refuses to register the group for the starting run.
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
     *fixture.host.watch_refusal.lock().unwrap() = Some("the run is gone".into());
@@ -639,6 +646,7 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
     // Given: a group whose replay is still running, and a group an earlier GUI
     // session left unfinished.
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("slow-1").await;
     fixture.pin("slow-1", "slow").await;
     let value = started(
@@ -978,6 +986,7 @@ async fn a_launched_group_is_seen_running_and_never_finished_without_its_notice_
     // Given: a launched group whose replay is held, read through the monitor of the service.
     use crate::inspection::{Artifact, EvaluationInspector, GroupPhase, MemberPhase};
     let fixture = Fixture::new();
+    fixture.with_routes();
     fixture.thread("slow-1").await;
     fixture.pin("slow-1", "slow").await;
     let mut events = fixture.bus.subscribe();
@@ -1046,4 +1055,363 @@ async fn a_launched_group_is_seen_running_and_never_finished_without_its_notice_
         restarted.notice.as_deref(),
         Some("notice delivered to run-7-root")
     );
+}
+
+const ROUTED: &str = "\n[routing.routes]\nworker = [{ profile = \"main\", model = \"gpt-test\" }]\norchestrator = [{ profile = \"main\", model = \"gpt-test\" }]\n";
+
+/// A fixture with the pinned sample `thread-1` under `CONFIG` followed by `extra`.
+async fn configured(extra: &str) -> Fixture {
+    let fixture = Fixture::new();
+    write_config(&fixture, &format!("{CONFIG}{extra}"));
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+    fixture
+}
+
+fn write_config(fixture: &Fixture, text: &str) {
+    std::fs::write(fixture.user.path().join("config.toml"), text).unwrap();
+}
+
+/// `eval_start` of thread-1 with `candidate` must refuse, having created no
+/// group, held nothing for a job and started no process.
+async fn refused(fixture: &Fixture, candidate: &str) -> String {
+    let result = fixture
+        .call_in_run(
+            "eval_start",
+            json!({"thread_id": "thread-1", "candidate": candidate}),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    assert!(!fixture.user.path().join("eval").exists());
+    assert!(fixture.service.pending_runs().is_empty());
+    result.content
+}
+
+async fn starts(fixture: &Fixture) {
+    let value = started(
+        &fixture
+            .call_in_run(
+                "eval_start",
+                json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 1}),
+            )
+            .await,
+    );
+    assert_eq!(value["started"], true);
+    let _ = fixture.notice().await;
+}
+
+#[tokio::test]
+async fn a_custom_provider_url_with_userinfo_a_query_or_a_fragment_starts() {
+    // Given: custom providers whose URLs carry `@`, `?` and `#`.
+    let providers = [
+        ("userinfo", "https://user:hunter2@host.example/v1"),
+        ("query", "https://host.example/v1?api-version=1"),
+        ("fragment", "https://host.example/v1#part"),
+    ]
+    .map(|(name, url)| {
+        format!(
+            "\n[providers.{name}]\nprovider_type = \"openai-compatible\"\nbase_url = \"{url}\"\n"
+        )
+    })
+    .concat();
+    let fixture = configured(&format!("{ROUTED}{providers}")).await;
+
+    // When / Then: the evaluation starts.
+    starts(&fixture).await;
+}
+
+#[tokio::test]
+async fn a_chain_that_does_not_resolve_fails_the_start_with_its_reason() {
+    // Given: no route for the worker.
+    let fixture = configured("").await;
+
+    // When / Then: the start names the thread and the route, and nothing was made.
+    let reason = refused(&fixture, CANDIDATE).await;
+    assert!(
+        reason.contains("the evaluation cannot start: thread thread-1 (baseline)")
+            && reason.contains("unknown logical model: worker"),
+        "{reason}"
+    );
+}
+
+const COMPLETIONS: &str = r#"version = 3
+
+[providers.main]
+provider_type = "openai-compatible"
+api_protocol = "openai-completions"
+base_url = "http://127.0.0.1:1/v1"
+credential = { type = "env", var = "OPENAI_API_KEY" }
+default_model = "gpt-test"
+models = [{ id = "gpt-test", enabled = true }]
+
+[routing.routes]
+orchestrator = [{ profile = "main" }]
+"#;
+
+#[tokio::test]
+async fn a_route_the_protocol_cannot_send_is_not_a_usable_member() {
+    // Given: the worker's only candidate asks for a tier its protocol cannot carry.
+    let fixture = Fixture::new();
+    let ultrafast = "worker = [{ profile = \"main\", speed = \"ultrafast\" }]\n";
+    write_config(&fixture, &format!("{COMPLETIONS}{ultrafast}"));
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+
+    // When / Then: it is refused although its provider can be signed in to.
+    let reason = refused(&fixture, CANDIDATE).await;
+    assert!(
+        reason.contains("no member of `worker` can be used") && reason.contains("ultrafast"),
+        "{reason}"
+    );
+
+    // When: the chain has another member that can be sent.
+    let both = "worker = [{ profile = \"main\", speed = \"ultrafast\" }, { profile = \"main\" }]\n";
+    write_config(&fixture, &format!("{COMPLETIONS}{both}"));
+
+    // Then: one usable member is enough.
+    starts(&fixture).await;
+}
+
+const NOT_SIGNED_IN: &str = r#"
+[providers.claude]
+type = "anthropic-subscription"
+credential = { type = "keyring", service = "evorch", account = "claude" }
+models = ["claude-sonnet-4-5"]
+default_model = "claude-sonnet-4-5"
+
+[routing.routes]
+worker = [{ profile = "main", model = "gpt-test" }]
+orchestrator = [{ profile = "main", model = "gpt-test" }]
+sdk = [{ profile = "claude" }]
+"#;
+
+#[tokio::test]
+async fn the_judge_needs_a_member_that_can_sign_in() {
+    // Given: a judge whose only member is a subscription that is not set up.
+    let only = "\n[eval.judge]\nmodels = [{ route = \"sdk\" }]\n";
+    let fixture = configured(&format!("{NOT_SIGNED_IN}{only}")).await;
+
+    // When / Then: it is refused, naming the judge and the profile.
+    let reason = refused(&fixture, CANDIDATE).await;
+    assert!(
+        reason.contains("the judge: no member of `orchestrator` can be used")
+            && reason.contains("claude/claude-sonnet-4-5"),
+        "{reason}"
+    );
+
+    // When: the chain goes on to a member that can.
+    let fallback = "\n[eval.judge]\nmodels = [{ route = \"sdk\" }, { route = \"orchestrator\" }]\n";
+    write_config(&fixture, &format!("{CONFIG}{NOT_SIGNED_IN}{fallback}"));
+
+    // Then: it starts.
+    starts(&fixture).await;
+}
+
+#[tokio::test]
+async fn the_simulator_and_the_judge_are_checked_on_the_users_own_configuration() {
+    for (section, who) in [
+        ("eval.user_simulator", "the user simulator"),
+        ("eval.judge", "the judge"),
+    ] {
+        // Given: that role bound to a route that does not exist.
+        let binding = format!("\n[{section}]\nmodels = [{{ route = \"missing\" }}]\n");
+        let fixture = configured(&format!("{ROUTED}{binding}")).await;
+
+        // When / Then: the start names it.
+        let reason = refused(&fixture, CANDIDATE).await;
+        assert!(
+            reason.contains(who) && reason.contains("missing"),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_sample_whose_comparison_is_invalid_refuses_the_whole_start() {
+    // Given: a role profile that replaces the agents, and a second sample whose
+    // project selects it, so the candidate changes nothing there.
+    let profile = "\n[role_profiles.frozen.routing.routes]\nworker = [{ profile = \"main\", model = \"gpt-test\" }]\n";
+    let fixture = configured(&format!("{ROUTED}{profile}")).await;
+    let app = fixture.project().join("app");
+    std::fs::create_dir_all(app.join(".agents/evorch")).unwrap();
+    std::fs::write(
+        app.join(".agents/evorch/config.toml"),
+        "role_profile = 'frozen'\n",
+    )
+    .unwrap();
+    fixture.recorded.conversation("thread-2", &app).await;
+    fixture.pin("thread-2", "slow").await;
+
+    // When: both are evaluated.
+    let result = fixture
+        .call_in_run(
+            "eval_start",
+            json!({
+                "thread_id": "thread-1",
+                "candidate": CANDIDATE,
+                "regression_thread_ids": ["thread-2"],
+            }),
+        )
+        .await;
+
+    // Then: nothing starts.
+    assert!(
+        result.is_error
+            && result.content.contains("thread thread-2's project")
+            && result.content.contains("changes nothing"),
+        "{}",
+        result.content
+    );
+    assert!(!fixture.user.path().join("eval").exists());
+}
+
+#[tokio::test]
+async fn a_candidate_with_an_undefined_review_route_fails_at_start() {
+    // Given: a configuration whose starting chains all resolve.
+    let fixture = configured(ROUTED).await;
+
+    // When: the candidate only binds the final review to a route that does not exist.
+    let reason = refused(
+        &fixture,
+        "[agents.worker]\nreview_models = [{ route = \"missing\" }]\n",
+    )
+    .await;
+
+    // Then: the reason names the review chain.
+    assert!(
+        reason.contains("worker.review_models") && reason.contains("missing"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_review_route_retargeted_to_an_unusable_model_fails_at_start() {
+    // Given: a final review on its own route.
+    let review = "review = [{ profile = \"main\", model = \"gpt-test\" }]\n\n[agents.worker]\nreview_models = [{ route = \"review\" }]\n";
+    let fixture = configured(&format!("{ROUTED}{review}")).await;
+
+    // When: the candidate leaves the chain as written and points its route at an
+    // image model, next to an ordinary change of the worker.
+    let candidate = format!(
+        "{CANDIDATE}\n[routing.routes]\nreview = [{{ profile = \"main\", model = \"gpt-image-1\" }}]\n"
+    );
+    let reason = refused(&fixture, &candidate).await;
+
+    // Then: the review chain is what is refused.
+    assert!(
+        reason.contains("worker.review_models") && reason.contains("gpt-image-1"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn an_evaluation_starts_only_for_a_run_of_this_host() {
+    // Given: a run the host does not own.
+    let fixture = configured(ROUTED).await;
+    *fixture.host.run_refusal.lock().unwrap() = Some("not this host's run".into());
+
+    // When / Then: it is refused before any credential is asked for.
+    let reason = refused(&fixture, CANDIDATE).await;
+    assert_eq!(reason, "not this host's run");
+    assert_eq!(fixture.host.model_accesses.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_start_check_composes_from_the_hosts_credentials_and_environment() {
+    // Given: a host whose environment holds no API key.
+    let fixture = configured(ROUTED).await;
+    fixture.host.keyless.store(true, Ordering::SeqCst);
+
+    // When / Then: the configuration cannot be built, and nothing was made.
+    let reason = refused(&fixture, CANDIDATE).await;
+    assert!(
+        reason.contains("its configuration cannot be built"),
+        "{reason}"
+    );
+    assert_eq!(fixture.host.model_accesses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_evaluation_started_after_a_change_pins_the_new_configuration() {
+    // Given: an evaluation that is running.
+    let fixture = Fixture::new();
+    fixture.with_routes();
+    for thread in ["slow-1", "slow-2"] {
+        fixture.thread(thread).await;
+        fixture.pin(thread, "slow").await;
+    }
+    let start = async |thread: &str| {
+        let value = started(
+            &fixture
+                .call_in_run(
+                    "eval_start",
+                    json!({"thread_id": thread, "candidate": CANDIDATE, "repeat": 1}),
+                )
+                .await,
+        );
+        let dir = PathBuf::from(value["evaluations"][0]["dir"].as_str().unwrap());
+        fixture
+            .service
+            .pending_runs()
+            .peek(dir.file_name().unwrap().to_str().unwrap())
+            .expect("pinned for its job")
+    };
+    let first = start("slow-1").await;
+
+    // When: the configuration is changed and another evaluation is started.
+    write_config(
+        &fixture,
+        &format!("{CONFIG}{ROUTED}\n[agents.worker.generation]\nmax_tokens = 77\n"),
+    );
+    let second = start("slow-2").await;
+
+    // Then: the new one holds the new configuration, each with its own approval.
+    assert_eq!(first.baseline.agents.worker.generation.max_tokens, None);
+    assert_eq!(
+        second.baseline.agents.worker.generation.max_tokens,
+        Some(77)
+    );
+    assert_eq!(second.user.agents.worker.generation.max_tokens, Some(77));
+    assert_ne!(first.digest, second.digest);
+    fixture.service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_approval_follows_the_simulators_binding_when_both_sides_hide_it() {
+    // Given: a common overlay that fixes the worker on both sides, with the
+    // simulator inheriting the user's own worker binding.
+    let worker = |temperature: &str| {
+        format!("{ROUTED}\n[agents.worker.generation]\ntemperature = {temperature}\n")
+    };
+    let fixture = configured(&worker("0.1")).await;
+    let common = "[agents.worker.generation]\ntemperature = 0.5\n";
+    let inputs = || {
+        let overlay = |text: &str| Overlay {
+            text: text.into(),
+            value: toml::from_str(text).unwrap(),
+        };
+        crate::pins::collect(
+            Some(fixture.user.path()),
+            fixture.user.path(),
+            None,
+            Some(&overlay(common)),
+            Some(&overlay(CANDIDATE)),
+        )
+        .unwrap()
+    };
+    let (inputs_before, (_, before)) = (
+        inputs(),
+        started_cost_and_digest(&fixture, Some(common)).await,
+    );
+
+    // When: only the user's own worker binding changes.
+    write_config(&fixture, &format!("{CONFIG}{}", worker("0.3")));
+    let (inputs_after, (_, after)) = (
+        inputs(),
+        started_cost_and_digest(&fixture, Some(common)).await,
+    );
+
+    // Then: the two sides hash alike, and the approval does not.
+    assert_eq!(inputs_before, inputs_after);
+    assert_ne!(before, after);
 }

@@ -565,9 +565,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 68 client refuses a version 67 core at the handshake.
 // Version 69 applies every settings save of the user configuration to the running core, so a version 69
 // client refuses a version 68 core, which leaves that to `reload_models`, at the handshake.
+// Version 70 adds typed lane report references and unreadable-report context, so a version 70 client
+// refuses a version 69 core at the handshake.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(69));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(70));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

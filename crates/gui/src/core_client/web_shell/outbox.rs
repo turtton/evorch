@@ -13,7 +13,12 @@
 //!
 //! The bubble of a message the core took in goes away; Dismiss and Restore to composer remove it
 //! too, and the record of it in storage.
+//!
+//! The desktop keeps bubbles too, in its own mode (see [`Outbox::desktop`]): they are found by
+//! the submission of the message only, are drawn by [`show_desktop`], and are never saved.
 use workbench_protocol::ids::{RequestId, ThreadId};
+
+use crate::core_client::conversation::Reattach;
 
 /// Where a message is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +51,9 @@ pub struct Entry {
     /// What the last Resend found, when it did not post (the core could not be asked, or is
     /// another one now).
     pub note: Option<String>,
+    /// What the composer still had to have attached again when the message was sent, given back
+    /// by Restore to composer. Empty for the Web's entries.
+    pub reattach: Reattach,
 }
 
 /// What the person pressed on a bubble.
@@ -58,8 +66,10 @@ pub enum Intent {
 
 #[derive(Debug, Default)]
 pub struct Outbox {
-    /// The tab sends through the Web adapter, so a message waits here. (The desktop never does.)
+    /// The tab sends through the Web adapter, so a message waits here.
     active: bool,
+    /// The desktop's window draws this state (see [`Outbox::desktop`]).
+    desktop: bool,
     next: u64,
     entries: Vec<Entry>,
     /// Records in storage that this page could not read at all, and so cannot show.
@@ -74,6 +84,78 @@ impl Outbox {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// The window is the desktop's (or, with `false`, the page at `/`).
+    pub fn set_desktop(&mut self, on: bool) {
+        self.desktop = on;
+    }
+
+    /// A desktop window keeps a bubble per composer message until the core accepts it. Never
+    /// while the Web adapter sends.
+    pub fn desktop(&self) -> bool {
+        self.desktop && !self.active
+    }
+
+    /// The desktop's bubble of the message of `submission`.
+    fn desktop_entry(&mut self, submission: &str) -> Option<&mut Entry> {
+        if !self.desktop() {
+            return None;
+        }
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.submission.as_deref() == Some(submission))
+    }
+
+    /// A message of the desktop's composer goes out. The entry is not `live`: what the Web's
+    /// methods do by thread never touches it.
+    pub fn begin_desktop(
+        &mut self,
+        thread: ThreadId,
+        text: String,
+        submission: String,
+        reattach: Reattach,
+    ) {
+        self.push(thread, text, State::Sending);
+        if let Some(entry) = self.entries.last_mut() {
+            entry.submission = Some(submission);
+            entry.reattach = reattach;
+        }
+    }
+
+    pub fn has_desktop(&self, submission: &str) -> bool {
+        self.desktop()
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.submission.as_deref() == Some(submission))
+    }
+
+    /// No answer came for the message of `submission`, which was sent as `request`.
+    pub fn desktop_unconfirmed(&mut self, submission: &str, request: &RequestId) {
+        if let Some(entry) = self.desktop_entry(submission)
+            && entry.state == State::Sending
+        {
+            entry.state = State::Unconfirmed;
+            entry.request = Some(request.clone());
+        }
+    }
+
+    /// The message of `submission` was not sent, or the core refused it for good.
+    pub fn desktop_refused(&mut self, submission: &str, reason: &str) {
+        if let Some(entry) = self.desktop_entry(submission)
+            && matches!(entry.state, State::Sending | State::Unconfirmed)
+        {
+            entry.state = State::NotSent(reason.to_owned());
+        }
+    }
+
+    /// The core accepted the message of `submission`: its bubble ends.
+    pub fn desktop_settled(&mut self, submission: &str) {
+        if self.desktop() {
+            self.entries
+                .retain(|entry| entry.submission.as_deref() != Some(submission));
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -106,6 +188,7 @@ impl Outbox {
             live: false,
             busy: false,
             note: None,
+            reattach: Reattach::default(),
         });
         self.next
     }
@@ -238,9 +321,9 @@ impl Outbox {
 }
 
 /// What a bubble says of where its message is.
-fn status(entry: &Entry) -> (String, egui::Color32) {
+fn status(state: &State) -> (String, egui::Color32) {
     let palette = crate::theme::tokens::palette();
-    match &entry.state {
+    match state {
         State::Sending => ("Sending…".to_owned(), palette.TEXT_MUTED),
         State::Unconfirmed => (
             "Unconfirmed: no answer came, so it is not known whether the core has this message. \
@@ -293,7 +376,7 @@ pub(in crate::core_client) fn show(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(egui::RichText::new(&entry.text)).wrap());
-                    let (line, colour) = status(entry);
+                    let (line, colour) = status(&entry.state);
                     ui.add(
                         egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
                             .wrap(),
@@ -341,6 +424,109 @@ pub(in crate::core_client) fn show(
     }
 }
 
+/// The accessible name of a desktop bubble.
+const DESKTOP_BUBBLE: &str = "Message not yet in the conversation";
+
+/// What a desktop bubble shows of one message: the one held until the next pass, or an entry.
+struct DesktopBubble<'a> {
+    /// `None` for the held message, which is not an entry yet.
+    id: Option<u64>,
+    text: &'a str,
+    state: &'a State,
+}
+
+/// Draws the desktop's bubbles of `thread`, and the message `held` for it until the next pass.
+///
+/// The pane around them is disabled while the window is not connected, and egui cannot enable a
+/// child of a disabled `Ui`: they are drawn into a root `Ui` of their own, on the same layer and
+/// clip, so that Restore to composer and Copy (which send nothing) keep working.
+pub(in crate::core_client) fn show_desktop(
+    ui: &mut egui::Ui,
+    outbox: &Outbox,
+    thread: &ThreadId,
+    held: Option<&str>,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    let mut bubbles = outbox
+        .of_thread(thread)
+        .map(|entry| DesktopBubble {
+            id: Some(entry.id),
+            text: &entry.text,
+            state: &entry.state,
+        })
+        .chain(held.map(|text| DesktopBubble {
+            id: None,
+            text,
+            state: &State::Sending,
+        }))
+        .peekable();
+    if bubbles.peek().is_none() {
+        return;
+    }
+    let area = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), f32::INFINITY),
+    );
+    let mut island = egui::Ui::new(
+        ui.ctx().clone(),
+        ui.unique_id().with("desktop-outbox"),
+        egui::UiBuilder::new()
+            .layer_id(ui.layer_id())
+            .style(ui.style().clone())
+            .max_rect(area)
+            .accessibility_parent(ui.unique_id()),
+    );
+    island.set_clip_rect(ui.clip_rect());
+    for bubble in bubbles {
+        desktop_bubble(&mut island, &bubble, effects);
+    }
+    ui.allocate_rect(island.min_rect(), egui::Sense::hover());
+}
+
+fn desktop_bubble(
+    ui: &mut egui::Ui,
+    bubble: &DesktopBubble<'_>,
+    effects: &mut Vec<crate::core_client::shell::Effect>,
+) {
+    use crate::core_client::shell::Effect;
+    use crate::theme::tokens::*;
+    let palette = palette();
+    let group = egui::UiBuilder::new()
+        .id_salt(("desktop-bubble", bubble.id))
+        .accessibility_label(DESKTOP_BUBBLE)
+        .accessibility_role(egui::accesskit::Role::Group);
+    ui.scope_builder(group, |ui| {
+        egui::Frame::new()
+            .fill(palette.SURFACE_RAISED)
+            .stroke(egui::Stroke::new(STATUS_STROKE, palette.BORDER))
+            .corner_radius(R_LG)
+            .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // An unconfirmed message is folded to its status: the core may have it, and the
+                // conversation may show it already.
+                if *bubble.state != State::Unconfirmed && !bubble.text.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(bubble.text)).wrap());
+                }
+                let (line, colour) = status(bubble.state);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(line).size(FONT_SMALL).color(colour))
+                        .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if let (Some(id), State::NotSent(_)) = (bubble.id, bubble.state)
+                        && ui.button("Restore to composer").clicked()
+                    {
+                        effects.push(Effect::Outbox(Intent::Restore(id)));
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(bubble.text.to_owned());
+                    }
+                });
+            });
+    });
+}
+
 /// Where the records of the messages in storage are kept, for Dismiss and Restore to composer to
 /// drop (the sending gate of the connection, in a page).
 pub trait Records {
@@ -373,5 +559,97 @@ pub fn forget(entry: &Entry) {
         (Some(request), _) => records.forget(request),
         (None, Some(submission)) => records.forget_submission(submission),
         (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread() -> ThreadId {
+        ThreadId::new("t").unwrap()
+    }
+
+    fn request(id: &str) -> RequestId {
+        RequestId::new(id).unwrap()
+    }
+
+    fn desktop() -> Outbox {
+        let mut outbox = Outbox::default();
+        outbox.set_desktop(true);
+        for submission in ["one", "two"] {
+            outbox.begin_desktop(
+                thread(),
+                "same words".into(),
+                submission.into(),
+                Reattach::default(),
+            );
+        }
+        outbox
+    }
+
+    fn states(outbox: &Outbox) -> Vec<(&str, &State)> {
+        outbox
+            .entries()
+            .iter()
+            .map(|entry| (entry.submission.as_deref().unwrap(), &entry.state))
+            .collect()
+    }
+
+    // Given: two waiting messages with the same words in one thread
+    // When: the second is unconfirmed, then settled, and the Web's by-thread methods run
+    // Then: only the entry of the submission changes
+    #[test]
+    fn desktop_methods_act_by_submission_only() {
+        let mut outbox = desktop();
+        outbox.settled("t");
+        outbox.refused("t", "no");
+        assert_eq!(outbox.unsent("t", "no", true), None);
+        outbox.unconfirmed("t", &request("r0"));
+        assert_eq!(
+            states(&outbox),
+            [("one", &State::Sending), ("two", &State::Sending)]
+        );
+        outbox.desktop_unconfirmed("two", &request("r2"));
+        assert_eq!(
+            states(&outbox),
+            [("one", &State::Sending), ("two", &State::Unconfirmed)]
+        );
+        outbox.desktop_settled("two");
+        assert_eq!(states(&outbox), [("one", &State::Sending)]);
+        assert!(outbox.has_desktop("one") && !outbox.has_desktop("two"));
+    }
+
+    #[test]
+    fn desktop_mode_is_off_while_the_web_outbox_is_active() {
+        let mut outbox = desktop();
+        outbox.activate();
+        assert!(!outbox.desktop() && !outbox.has_desktop("one"));
+        outbox.desktop_unconfirmed("one", &request("r1"));
+        outbox.desktop_refused("one", "no");
+        outbox.desktop_settled("two");
+        assert_eq!(
+            states(&outbox),
+            [("one", &State::Sending), ("two", &State::Sending)]
+        );
+    }
+
+    #[test]
+    fn a_refusal_only_moves_sending_or_unconfirmed_to_not_sent() {
+        let mut outbox = desktop();
+        outbox.desktop_unconfirmed("two", &request("r2"));
+        outbox.desktop_refused("one", "first");
+        outbox.desktop_refused("two", "second");
+        outbox.desktop_refused("one", "later");
+        assert_eq!(
+            states(&outbox),
+            [
+                ("one", &State::NotSent("first".into())),
+                ("two", &State::NotSent("second".into()))
+            ]
+        );
+        // Nor does a late lost reply make a refused message unconfirmed.
+        outbox.desktop_unconfirmed("one", &request("r1"));
+        assert_eq!(states(&outbox)[0].1, &State::NotSent("first".into()));
     }
 }

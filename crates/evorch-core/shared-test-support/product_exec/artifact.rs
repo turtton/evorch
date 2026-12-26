@@ -276,7 +276,7 @@ impl ProductArtifact {
         }
         Self::reject_harness_build(&path, lookup)?;
         let identity = FileIdentity::of(&path)?;
-        let actual = core_instance::handoff::elf_identity(&path)?;
+        let actual = build_identity_of(&path)?;
         if actual != manifest.elf_sha256 {
             return Err(ArtifactError::Mismatch(format!(
                 "hash {actual} != manifest {}",
@@ -348,7 +348,7 @@ impl ProductArtifact {
 
     /// Full re-hash, for the points where a launch must be provably this build.
     pub fn verify_hash(&self) -> Result<(), ArtifactError> {
-        let actual = core_instance::handoff::elf_identity(&self.path)?;
+        let actual = build_identity_of(&self.path)?;
         if actual == self.manifest.elf_sha256 {
             Ok(())
         } else {
@@ -360,6 +360,7 @@ impl ProductArtifact {
         &self.manifest.elf_sha256
     }
 
+    #[cfg(target_os = "linux")]
     /// `--describe-handoff`: the build identity the product itself reports.
     /// Runs the real entry; the output is parsed with the launcher's type.
     pub fn describe(&self) -> Result<core_launcher::handoff::HandoffDescription, String> {
@@ -374,6 +375,33 @@ impl ProductArtifact {
             ));
         }
         serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
+    }
+}
+
+/// The build identity of the executable at `path`, as the core records it: on Linux the SHA-256
+/// of the ELF; on macOS that of a restart target, which must be a thin arm64 Mach-O (ADR 0054
+/// owner decision 6), so a fat or foreign product is refused when it is opened.
+pub fn build_identity_of(path: &Path) -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        core_instance::handoff::elf_identity(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        core_instance::platform::darwin::image::target_identity(path)
+    }
+}
+
+/// The build identity of the image a running process `pid` was started from.
+pub fn running_identity(pid: i32) -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        core_instance::handoff::elf_identity(Path::new(&format!("/proc/{pid}/exe")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = super::observe::exe(pid).ok_or_else(std::io::Error::last_os_error)?;
+        core_instance::platform::darwin::image::image_identity(&std::fs::File::open(path)?)
     }
 }
 
@@ -439,7 +467,7 @@ pub fn describe_build(
         source_revision: revision,
         artifact: artifact_name.into(),
         elf_size: std::fs::metadata(elf).map_err(|e| e.to_string())?.len(),
-        elf_sha256: core_instance::handoff::elf_identity(elf).map_err(|e| e.to_string())?,
+        elf_sha256: build_identity_of(elf).map_err(|e| e.to_string())?,
         stripped: false,
     })
 }

@@ -616,3 +616,6 @@ async fn an_unsupported_graph_is_released_with_the_binding_its_detail_quoted() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "darwin_tests.rs"]
 mod darwin;
+
+#[path = "manual_resume_tests.rs"]
+mod manual_resume;

@@ -432,7 +432,7 @@ fn monitor_failure_cas_never_overwrites_ready_progress_or_new_report() {
                 "the harness report can clear a close"
             );
         }
-        let reports = f.h().lane_reports("lane-1", 0, 20).unwrap();
+        let reports = f.h().lane_reports("lane-1", 0, 20).unwrap().reports;
         if change == "ready" {
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].status, LaneStatus::Ready);

@@ -400,17 +400,11 @@ impl LoopState {
             ));
             return false;
         }
-        let carry = finished::carry_start(
-            &self.context.messages,
-            self.context
-                .latest_checkpoint()
-                .map(|checkpoint| checkpoint.range.1),
-            plan.completed,
-        );
-        if !finished::input_follows(
-            &self.context.messages,
-            finished::raw_from(&self.context.messages, carry),
-        ) {
+        let checkpoint_end = self
+            .context
+            .latest_checkpoint()
+            .map(|checkpoint| checkpoint.range.1);
+        if !finished::delivers_input(&self.context.messages, checkpoint_end, &plan) {
             self.finish_error(finished::no_input_follows(&run));
             return false;
         }
