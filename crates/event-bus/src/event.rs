@@ -2436,6 +2436,9 @@ pub enum CompactionEvent {
     },
     /// コンテキスト圧縮が完了した。
     Compacted {
+        /// Empty only in rows stored before operations had ids (#2142): such a row names no
+        /// operation. New events always carry one.
+        #[serde(default)]
         operation_id: String,
         /// 圧縮を実行した agent run の ID。
         run_id: String,
