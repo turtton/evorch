@@ -9,7 +9,8 @@
 pub const STATE_DIR: &str = ".evorch";
 /// The project checkout, a real directory the environment's builder creates.
 pub const CHECKOUT_DIR: &str = "project";
-/// Reserved for the environment's builder. This crate never inspects, creates or cleans it.
+/// Reserved for the U3c-3 manifest seed (archive + staging tree); U2 never reads, writes, or
+/// cleans it.
 pub const SEED_DIR: &str = ".evorch/seed";
 /// Sourced by the launcher before the executor starts, if present.
 pub const ACTIVATION_FILE: &str = ".evorch/activation.sh";
