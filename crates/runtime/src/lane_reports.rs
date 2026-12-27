@@ -5,6 +5,22 @@ use crate::{AgentRuntime, RunId, lanes::LaneError};
 thread_local! {
     pub(crate) static AFTER_LANE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// The refusal of an oversized report says the limit counts UTF-8 bytes and that nothing was
+/// stored, so the model shortens and resends. Other refusals keep the shared wording.
+pub(crate) fn report_rejection(error: &event_bus::LaneValidationError) -> String {
+    use event_bus::LaneValidationKind::TooLarge;
+    match (&error.kind, error.field) {
+        (TooLarge { .. }, "report") => format!(
+            "{error} (UTF-8 bytes of the report serialized as JSON, not characters). Nothing was stored: shorten the summary or drop references and call lane_report again."
+        ),
+        (TooLarge { .. }, _) => format!(
+            "{error} (UTF-8 bytes, not characters). Nothing was stored: shorten it and call lane_report again."
+        ),
+        _ => error.to_string(),
+    }
+}
+
 impl AgentRuntime {
     pub(crate) fn append_lane_agent_report(
         &self,
@@ -62,7 +78,26 @@ impl AgentRuntime {
                 report,
                 crate::run_store::review_time_ns(),
             )
-            .map_err(LaneError::from)
+            .map_err(|error| {
+                // The stored form (identity and counters added) can be over the limit even
+                // when the input was not.
+                let guidance = match &error {
+                    storage::StorageError::LaneInvalid(invalid)
+                        if matches!(
+                            invalid.kind,
+                            event_bus::LaneValidationKind::TooLarge { .. }
+                        ) =>
+                    {
+                        Some(report_rejection(invalid))
+                    }
+                    _ => None,
+                };
+                let mut lane_error = LaneError::from(error);
+                if let Some(message) = guidance {
+                    lane_error.message = message;
+                }
+                lane_error
+            })
             .inspect(|appended| self.sync_lane_plan(&appended.lane.lane_id))
     }
 }

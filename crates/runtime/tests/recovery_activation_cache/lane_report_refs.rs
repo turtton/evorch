@@ -17,7 +17,7 @@ use super::*;
 use providers::ToolSpec;
 
 #[path = "../lane_report_refs_fixture/mod.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 pub(super) const AUDITED: module_fix_category::Audited = ("lane_report", "old-lane-report");
 
@@ -107,11 +107,27 @@ async fn the_same_build_claiming_a_lane_report_difference_is_refused_without_a_r
 #[tokio::test]
 async fn non_handoff_lane_report_refs_restart_keeps_history_and_reuses_prefix() {
     for wire in WIRES {
-        non_handoff_case(wire).await;
+        non_handoff_case(
+            wire,
+            wait_schema::PredecessorCatalog {
+                lane_report_refs: true,
+                ..Default::default()
+            },
+            old_tools,
+            assert_transition,
+        )
+        .await;
     }
 }
 
-async fn non_handoff_case(wire: Wire) {
+/// A lane root restarted without a handoff onto this build's `lane_report`: `predecessor` is the
+/// previous build's catalog, `old_tools` states it and `assert_transition` checks the boundary.
+pub(super) async fn non_handoff_case(
+    wire: Wire,
+    predecessor: wait_schema::PredecessorCatalog,
+    old_tools: fn(&[ToolSpec]) -> Vec<ToolSpec>,
+    assert_transition: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
+) {
     let mut h = harness_with_catalog(
         wire,
         MODEL,
@@ -136,10 +152,7 @@ async fn non_handoff_case(wire: Wire) {
         ..Default::default()
     };
     let db = storage::Storage::open(config.clone()).unwrap();
-    let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-        lane_report_refs: true,
-        ..Default::default()
-    });
+    let predecessor = Arc::new(predecessor);
     let (old, _old_model, mut receiver) = process_with_catalog(
         &h,
         &current,
