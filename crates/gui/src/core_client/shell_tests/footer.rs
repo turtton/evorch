@@ -492,6 +492,19 @@ fn the_status_line_reads_english_in_every_connection_state() {
         ),
         (
             false,
+            auto_reconnect::launch_failure(&core_launcher::LaunchError::Unanswered),
+        ),
+        (
+            false,
+            crate::core_client::launch_progress::starting_text(
+                workbench_protocol::handshake::StartupStep::RestoringWork {
+                    current: 3,
+                    total: 12,
+                },
+            ),
+        ),
+        (
+            false,
             text::reconnect(Stage::RestartingToReady, Duration::from_secs(97)),
         ),
         (false, text::expired(Stage::ReadyToReconnect).to_owned()),

@@ -26,7 +26,7 @@ use workbench_protocol::{
     framing::{FrameDecoder, decode_payload, encode_frame},
     handshake::{
         ActivityCounts, BuildInfo, Capability, ClientHello, CoreState, CoreStatus, HandshakeReply,
-        ProtocolVersion, ServerHello, WireLimits,
+        ProtocolVersion, ServerHello, StartupStep, WireLimits,
     },
     ids::{CoreIdentity, RestartId, SnapshotId, SubscriptionId},
     namespaces::lifecycle::{
@@ -119,6 +119,17 @@ pub enum SaveMode {
     Failed(ErrorCode),
 }
 
+/// How a hello is answered: by a core that is ready, or one still starting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Startup {
+    #[default]
+    Ready,
+    /// Read the hello and say nothing, as an older core that is still starting.
+    Silent,
+    /// Say this step and hold the final reply until [`FakeCore::release_startup`].
+    Starting(StartupStep),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscribeMode {
     /// Replay when the cursor is of this epoch, a snapshot otherwise.
@@ -174,6 +185,12 @@ pub struct State {
     pub started: Vec<(usize, SubscriptionId)>,
     /// Handshakes accepted: one per connection a client made.
     pub handshakes: usize,
+    /// How the next hello is answered.
+    pub startup: Startup,
+    /// Hellos read, answered or not.
+    pub hellos: usize,
+    /// Connections told that the core is starting, which wait for the final reply.
+    pub starting: Vec<usize>,
     /// Read operation queries but never answer them.
     pub hold_operation_status: bool,
     pub blockers: Option<ShellBlockers>,
@@ -285,6 +302,9 @@ impl FakeCore {
                 snapshot_sequence: 1,
                 started: Vec::new(),
                 handshakes: 0,
+                startup: Startup::Ready,
+                hellos: 0,
+                starting: Vec::new(),
                 hold_operation_status: false,
                 blockers: None,
                 quarantine: None,
@@ -435,6 +455,24 @@ impl FakeCore {
             });
             if let Some((_, tx, _)) = connections.iter().find(|(conn, ..)| *conn == page.conn) {
                 let _ = tx.send(encode_frame(&frame, u32::MAX).unwrap());
+            }
+        }
+    }
+
+    /// The start is over: accept every held hello, and the later ones at once.
+    pub fn release_startup(&self) {
+        let held = {
+            let mut state = self.state();
+            state.startup = Startup::Ready;
+            std::mem::take(&mut state.starting)
+        };
+        let accepted =
+            encode_frame(&HandshakeReply::Accepted(hello(&self.shared)), u32::MAX).unwrap();
+        let connections = self.shared.connections.lock().unwrap();
+        for (conn, tx, _) in connections.iter() {
+            if held.contains(conn) {
+                self.state().handshakes += 1;
+                let _ = tx.send(accepted.clone());
             }
         }
     }
@@ -1124,6 +1162,26 @@ async fn serve(
                 while let Ok(Some(payload)) = decoder.next_payload() {
                     if !accepted {
                         let _: ClientHello = decode_payload(&payload).expect("a hello first");
+                        let startup = {
+                            let mut state = shared.state.lock().unwrap();
+                            state.hellos += 1;
+                            if matches!(state.startup, Startup::Starting(_)) {
+                                state.starting.push(conn);
+                            }
+                            state.startup
+                        };
+                        shared.changed.notify_waiters();
+                        match startup {
+                            Startup::Ready => {}
+                            Startup::Silent => continue,
+                            Startup::Starting(step) => {
+                                let frame = encode_frame(&HandshakeReply::Starting(step), u32::MAX).unwrap();
+                                if write.write_all(&frame).await.is_err() { return }
+                                // The client sends nothing until it is accepted.
+                                accepted = true;
+                                continue;
+                            }
+                        }
                         let reply = if shared.state.lock().unwrap().reject_handshake {
                             use workbench_protocol::handshake::{HandshakeRejected, RejectReason, RecommendedAction};
                             HandshakeReply::Rejected(HandshakeRejected {

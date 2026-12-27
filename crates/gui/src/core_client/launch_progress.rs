@@ -1,7 +1,8 @@
 //! What the window says while it waits for the core for the first time: the
 //! launcher's stages, then the session being read, until the first projection is
-//! in. It is client-only state: nothing here is a protocol endpoint, and the
-//! core's own maintenance progress is not shown.
+//! in. It is client-only state: nothing here is a protocol endpoint. Of the
+//! core's own progress only the startup steps of its handshake are shown; after
+//! the first projection they are on the footer, through `Shared::status`.
 //!
 //! * The splash covers the workspace only until this process has installed its
 //!   first projection (`Shared::projection`). A later loss or reconnect keeps the
@@ -21,6 +22,8 @@ use std::{
 #[cfg(not(target_arch = "wasm32"))]
 use core_launcher::LaunchStage;
 use egui::{Align, Id, Layout, Order, Rect, Sense, UiBuilder};
+#[cfg(not(target_arch = "wasm32"))]
+use workbench_protocol::handshake::StartupStep;
 
 use super::{Shared, connection::Action, shell::Effect};
 use crate::theme::{
@@ -86,6 +89,12 @@ impl LaunchProgress {
         self.phase == Phase::Failed
     }
 
+    /// Whether a starting core holds the handshake.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_core_starting(&self) -> bool {
+        matches!(self.phase, Phase::Launching(LaunchStage::CoreStarting(_)))
+    }
+
     /// Whether the splash is over the workspace: something is awaited and this
     /// process has not installed a projection yet.
     pub fn covers(&self, projection: u64) -> bool {
@@ -115,10 +124,28 @@ impl LaunchProgress {
             Phase::Launching(LaunchStage::AlreadyRunning) => {
                 "A core is already running. Connecting to it…".into()
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Phase::Launching(LaunchStage::CoreStarting(step)) => starting_text(step).into(),
             Phase::ReadingState => "Reading the core's state…".into(),
         })
     }
 }
+
+/// What a starting core is doing, on the splash and on the footer.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn starting_text(step: StartupStep) -> String {
+    match step {
+        StartupStep::PreparingRecovery => "The core is starting: checking interrupted work…".into(),
+        StartupStep::RestoringWork { current, total } => {
+            format!("The core is starting: restoring interrupted work ({current} of {total})…")
+        }
+        StartupStep::StartingServices => "The core is starting its services…".into(),
+    }
+}
+
+/// Under the splash of a starting core.
+pub(crate) const STARTING_NOTE: &str =
+    "The core accepted this window and is still starting; restoring many runs can take minutes.";
 
 /// Apply `change` to the launch progress, and publish only if it changed.
 pub(super) fn note(
@@ -139,13 +166,37 @@ pub(super) fn note(
     ctx.request_repaint();
 }
 
-/// The launcher's observer: it is called on every poll of the launcher.
+/// The launcher's observer: it is called on every poll of the launcher. A
+/// startup step also becomes the status, which a window that already shows its
+/// conversations reads on the footer.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn observer(
     shared: Arc<Mutex<Shared>>,
     ctx: egui::Context,
 ) -> impl Fn(LaunchStage) + Send + Sync {
-    move |stage| note(&shared, &ctx, |launch| launch.stage(stage))
+    move |stage| {
+        let changed = {
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut changed = state.launch.stage(stage);
+            if let LaunchStage::CoreStarting(step) = stage {
+                let text = starting_text(step);
+                if state.status != text {
+                    state.status = text;
+                    // The hover of an earlier failure does not belong to this step.
+                    state.status_detail = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            state.changed.clone()
+        };
+        changed.notify_waiters();
+        ctx.request_repaint();
+    }
 }
 
 /// Draw the splash over `rect` (the workspace, below the footer) when it covers
@@ -171,6 +222,10 @@ pub(super) fn show(ctx: &egui::Context, rect: Rect, shared: &Shared, effects: &m
                             ui.spinner();
                             ui.add_space(SP_2);
                             ui.label(h3(headline));
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if shared.launch.is_core_starting() {
+                                ui.label(muted(STARTING_NOTE));
+                            }
                         }
                         None => {
                             // As in the footer, the full error is only on hover.
