@@ -57,6 +57,7 @@ pub mod admin_audit;
 pub mod artifact_refs;
 mod body_ref;
 mod body_store;
+pub mod cloud_ledger;
 mod codec;
 pub mod config;
 pub mod conversation_plan;

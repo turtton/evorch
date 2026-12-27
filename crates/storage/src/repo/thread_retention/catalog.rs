@@ -403,6 +403,31 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "binding and destroy request of a cloud environment, which outlives its lane (ADR 0056)",
     ),
     (
+        "cloud_restores",
+        Keep,
+        "one row per core start; its epoch orders every other cloud record",
+    ),
+    (
+        "cloud_incarnations",
+        Keep,
+        "environment generations and their names, which outlive the lane",
+    ),
+    (
+        "cloud_start_ops",
+        Keep,
+        "starts recorded before they were sent; an unanswered one may still hold an environment",
+    ),
+    (
+        "cloud_start_outcomes",
+        Keep,
+        "what became of each start; without it a start counts again",
+    ),
+    (
+        "cloud_waivers",
+        Keep,
+        "waivers a human gave, with who gave them",
+    ),
+    (
         "federation_state",
         Keep,
         "the cluster instance id; peers fence every request on it",

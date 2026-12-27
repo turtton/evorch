@@ -737,6 +737,7 @@ fn opening_a_v69_database_adds_the_audit_tables_without_touching_other_data() {
     fixture.storage.close();
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../undo/undo_v125.sql"),
         include_str!("../undo/undo_v124.sql"),
         include_str!("../undo/undo_v123.sql"),
         include_str!("../undo/undo_v122.sql"),
@@ -803,5 +804,5 @@ fn opening_a_v69_database_adds_the_audit_tables_without_touching_other_data() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 124);
+    assert_eq!(version, 125);
 }

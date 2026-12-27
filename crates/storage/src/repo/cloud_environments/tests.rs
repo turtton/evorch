@@ -14,13 +14,13 @@ use crate::{Database, Storage, StorageConfig};
 const LEAD: &str = "lead";
 
 /// A file database with the lead thread the lanes are opened from.
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
-    pub(super) config: StorageConfig,
+    pub(crate) config: StorageConfig,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = StorageConfig {
             db_path: dir.path().join("cloud.db"),
@@ -42,7 +42,7 @@ impl Fixture {
     }
 
     /// Opens a new connection, so a test sees what an earlier one left behind.
-    pub(super) fn db(&self) -> Database {
+    pub(crate) fn db(&self) -> Database {
         Database::open(&self.config).unwrap()
     }
 
@@ -81,7 +81,7 @@ impl Fixture {
     }
 }
 
-pub(super) fn new_lane(n: u32, policy: LanePolicy) -> NewLane {
+pub(crate) fn new_lane(n: u32, policy: LanePolicy) -> NewLane {
     NewLane {
         lane_id: format!("lane-{n}"),
         thread_id: format!("thread-{n}"),
@@ -116,7 +116,7 @@ pub(super) fn retry_of(n: u32, policy: LanePolicy) -> NewLane {
     }
 }
 
-pub(super) fn cloud() -> NewCloudBinding {
+pub(crate) fn cloud() -> NewCloudBinding {
     NewCloudBinding {
         provider: ProviderTag::Fly,
         project_key: "/work/project".into(),
@@ -172,7 +172,7 @@ fn open(
     }
 }
 
-pub(super) fn count(conn: &Connection, from: &str) -> i64 {
+pub(crate) fn count(conn: &Connection, from: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |row| {
         row.get(0)
     })
@@ -561,7 +561,11 @@ fn a_federated_open_never_adopts_a_cloud_lane() {
     }
 }
 
-fn close_request(lane_id: &str, expected_request_revision: u64, at_ns: i64) -> CloseLane {
+pub(crate) fn close_request(
+    lane_id: &str,
+    expected_request_revision: u64,
+    at_ns: i64,
+) -> CloseLane {
     CloseLane {
         closer: LaneCloser::Human {
             surface: "test".into(),
@@ -578,7 +582,7 @@ fn close_request(lane_id: &str, expected_request_revision: u64, at_ns: i64) -> C
     }
 }
 
-fn close(db: &Database, lane_id: &str, revision: u64, at_ns: i64) -> LaneCloseResult {
+pub(crate) fn close(db: &Database, lane_id: &str, revision: u64, at_ns: i64) -> LaneCloseResult {
     let request = close_request(lane_id, revision, at_ns);
     crate::repo::lane_control::close_lane(&db.conn, request)
         .unwrap()

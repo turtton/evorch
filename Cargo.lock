@@ -6793,6 +6793,7 @@ name = "storage"
 version = "0.1.0"
 dependencies = [
  "event-bus",
+ "getrandom 0.3.4",
  "providers",
  "reminder-schedule",
  "rusqlite",

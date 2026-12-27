@@ -15,7 +15,7 @@ use crate::lanes::{LaneCreation, lane_id_is_nameable};
 #[cfg(all(test, feature = "plan-write-gate"))]
 mod plan_gate_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const PROJECT_KEY_MAX_BYTES: usize = 4096;
 const DESTROY_REASON_LANE_CLOSED: &str = "lane_closed";
@@ -23,21 +23,21 @@ const COLUMNS: &str = "thread_id, lane_id, provider, project_key, bound_at_ns, \
     destroy_requested_at_ns, destroy_reason, destroy_close_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProviderTag {
+pub enum ProviderTag {
     Fly,
     /// Test use only.
     Local,
 }
 
 impl ProviderTag {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Fly => "fly",
             Self::Local => "local",
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "fly" => Some(Self::Fly),
             "local" => Some(Self::Local),
@@ -55,13 +55,13 @@ pub(crate) struct NewCloudBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DestroyRequest {
+pub struct DestroyRequest {
     pub requested_at_ns: i64,
     pub close_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CloudBinding {
+pub struct CloudBinding {
     pub thread_id: String,
     pub lane_id: String,
     pub provider: ProviderTag,
@@ -74,7 +74,7 @@ pub(crate) struct CloudBinding {
 /// One ledger row. A row this build cannot decode may still stand for a cloud environment, so
 /// it is never treated as local, and it does not stop the other rows from being read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CloudBindingRead {
+pub enum CloudBindingRead {
     Bound(CloudBinding),
     Unreadable {
         /// `None` when the stored ID is not safe to name.
@@ -163,7 +163,6 @@ pub(crate) fn binding_for_thread(
 }
 
 /// Every row of the ledger, each decoded on its own.
-#[cfg_attr(not(test), expect(dead_code, reason = "read by the cloud lifecycle"))]
 pub(crate) fn all_bindings(conn: &Connection) -> Result<Vec<CloudBindingRead>, StorageError> {
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM cloud_environments ORDER BY thread_id"
