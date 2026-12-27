@@ -576,7 +576,7 @@ async fn a_waiting_restart_summary_leaves_the_line_for_a_clean_stop_and_waits_ag
     } = queued.restarted;
     drop(_keep);
 
-    let first_build = core_instance::handoff::running_elf_identity().unwrap();
+    let first_build = core_instance::running_build_identity().unwrap();
     let record = StopRecord {
         id: "sdk-cold-boot-again",
         epoch: 2,

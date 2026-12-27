@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! Core restarts of a run on the `agent-sdk` backend (ADR 0048 §3, PR 1B-b1): the repository's
 //! planned-handoff evidence (quiesce, capture, tool snapshot, adoption, the one-use tools-only
 //! boundary, recovery activation) driven over the real routing factory, the pinned bundle in
@@ -2715,7 +2715,7 @@ async fn assert_wait_summarized_of(
     }
     for again in 1..restarts {
         assert_eq!(how, How::Cold, "only a cold stop is repeated");
-        let first_build = core_instance::handoff::running_elf_identity().unwrap();
+        let first_build = core_instance::running_build_identity().unwrap();
         let Restarted {
             rig,
             process,
@@ -3190,7 +3190,7 @@ async fn assert_wait_summarized_after(
     let (old_build, new_build) = match how {
         How::Cold => (
             "predecessor-build".to_owned(),
-            core_instance::handoff::running_elf_identity().unwrap(),
+            core_instance::running_build_identity().unwrap(),
         ),
         How::Planned => (restarted.old_build.clone(), NEW_BUILD.to_owned()),
     };
@@ -4130,7 +4130,7 @@ async fn assert_b_after_summary(
         assert_eq!(transition["old_build"], "predecessor-build");
         assert_eq!(
             transition["new_build"],
-            core_instance::handoff::running_elf_identity().unwrap()
+            core_instance::running_build_identity().unwrap()
         );
     } else {
         assert_eq!(transition["old_build"], restarted.old_build);
@@ -6016,7 +6016,7 @@ async fn assert_wave_summarized(mut w: RestartedWave) {
     let (old_build, new_build) = match how {
         How::Cold => (
             "predecessor-build".to_owned(),
-            core_instance::handoff::running_elf_identity().unwrap(),
+            core_instance::running_build_identity().unwrap(),
         ),
         How::Planned => (r.old_build.clone(), NEW_BUILD.to_owned()),
     };

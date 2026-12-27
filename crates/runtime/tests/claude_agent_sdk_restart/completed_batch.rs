@@ -347,7 +347,7 @@ async fn assert_summarized(how: How, catalog: Catalog, compaction_disabled: bool
     let (old_build, new_build) = match how {
         How::Cold => (
             "predecessor-build".to_owned(),
-            core_instance::handoff::running_elf_identity().unwrap(),
+            core_instance::running_build_identity().unwrap(),
         ),
         How::Planned => (restarted.old_build.clone(), NEW_BUILD.to_owned()),
     };
