@@ -59,6 +59,8 @@ enum Operation {
 /// 操作と、その呼び出し専用の応答先。
 struct Request {
     operation: Operation,
+    /// The gate of this caller alone, asked together with the worker's own.
+    gate: Option<KeyringGate>,
     reply: mpsc::Sender<Result<Option<String>, CredentialError>>,
 }
 
@@ -142,6 +144,7 @@ impl KeyringCredentialStore {
                         &mut backend,
                         &mut reconnect,
                         gate.as_ref(),
+                        request.gate.as_ref(),
                         request.operation,
                         strict,
                     );
@@ -158,10 +161,18 @@ impl KeyringCredentialStore {
 
     /// 送受信の待機時間を制限し、期限超過・切断を利用不可へ変換する。
     /// 送信と応答は独立した budget のため、最悪の待ち時間は timeout の 2 倍。
-    fn dispatch(&self, operation: Operation) -> Result<Option<String>, CredentialError> {
+    fn dispatch(
+        &self,
+        operation: Operation,
+        gate: Option<&KeyringGate>,
+    ) -> Result<Option<String>, CredentialError> {
         let (reply, response) = mpsc::channel();
         let started = Instant::now();
-        let mut request = Request { operation, reply };
+        let mut request = Request {
+            operation,
+            gate: gate.cloned(),
+            reply,
+        };
         // std の SyncSender に send_timeout がないため、rendezvous を期限付きで試行する。
         loop {
             match self.requests.try_send(request) {
@@ -295,10 +306,11 @@ fn serve(
     backend: &mut Box<dyn KeyringBackend>,
     reconnect: &mut Option<Reconnect>,
     gate: Option<&KeyringGate>,
+    request_gate: Option<&KeyringGate>,
     operation: Operation,
     strict: bool,
 ) -> Result<Option<String>, CredentialError> {
-    let open = || gate.is_none_or(|gate| gate());
+    let open = || gate.is_none_or(|gate| gate()) && request_gate.is_none_or(|gate| gate());
     if !open() {
         return Err(CredentialError::KeychainCancelled);
     }
@@ -358,17 +370,38 @@ fn should_suppress_panic_output(thread_name: Option<&str>) -> bool {
 
 impl CredentialStore for KeyringCredentialStore {
     fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
-        self.dispatch(Operation::Get(key.to_owned()))
+        self.dispatch(Operation::Get(key.to_owned()), None)
             .map(|value| value.map(Secret::from))
     }
 
     fn set(&self, key: &str, value: &Secret) -> Result<(), CredentialError> {
-        self.dispatch(Operation::Set(key.to_owned(), value.expose().to_owned()))
-            .map(|_| ())
+        let operation = Operation::Set(key.to_owned(), value.expose().to_owned());
+        self.dispatch(operation, None).map(|_| ())
     }
 
     fn delete(&self, key: &str) -> Result<(), CredentialError> {
-        self.dispatch(Operation::Delete(key.to_owned())).map(|_| ())
+        self.dispatch(Operation::Delete(key.to_owned()), None)
+            .map(|_| ())
+    }
+
+    fn get_gated(&self, key: &str, gate: &KeyringGate) -> Result<Option<Secret>, CredentialError> {
+        self.dispatch(Operation::Get(key.to_owned()), Some(gate))
+            .map(|value| value.map(Secret::from))
+    }
+
+    fn set_gated(
+        &self,
+        key: &str,
+        value: &Secret,
+        gate: &KeyringGate,
+    ) -> Result<(), CredentialError> {
+        let operation = Operation::Set(key.to_owned(), value.expose().to_owned());
+        self.dispatch(operation, Some(gate)).map(|_| ())
+    }
+
+    fn delete_gated(&self, key: &str, gate: &KeyringGate) -> Result<(), CredentialError> {
+        self.dispatch(Operation::Delete(key.to_owned()), Some(gate))
+            .map(|_| ())
     }
 }
 
@@ -573,6 +606,7 @@ mod tests {
         drop(response);
         store.requests.send(Request {
             operation: Operation::Get("missing".into()),
+            gate: None,
             reply,
         })?;
         store.set("token", &Secret::from("retained".to_owned()))?;
@@ -1110,6 +1144,279 @@ mod tests {
             writer.join().unwrap(),
             Err(CredentialError::KeychainCancelled)
         ));
+        assert!(service.values.lock().unwrap().is_empty());
+    }
+
+    /// A request gate that follows `live`, and records the thread of every time it was asked.
+    fn request_gate(
+        live: &Arc<std::sync::atomic::AtomicBool>,
+        asked_on: &Arc<Mutex<Vec<Option<String>>>>,
+    ) -> KeyringGate {
+        let (live, asked_on) = (live.clone(), asked_on.clone());
+        Arc::new(move || {
+            let name = thread::current().name().map(str::to_owned);
+            asked_on.lock().unwrap().push(name);
+            live.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    // Given: a worker busy with an ungated request and a gated write behind it
+    // When: the caller's gate closes before the worker is free
+    // Then: the queued write is cancelled without a backend call, the gate having been asked on
+    // the worker, and the busy request is done as usual
+    #[test]
+    fn a_request_gate_closed_while_queued_stops_the_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Holding {
+            keys: Arc<Mutex<Vec<String>>>,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl KeyringBackend for Holding {
+            fn get(&mut self, _: String) -> Result<String, Error> {
+                Err(Error::NoEntry)
+            }
+            fn set(&mut self, key: String, _: String) -> Result<(), Error> {
+                if key == "held" {
+                    self.entered.send(()).unwrap();
+                    self.release.recv().unwrap();
+                }
+                self.keys.lock().unwrap().push(key);
+                Ok(())
+            }
+            fn delete(&mut self, _: String) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let store = KeyringCredentialStore::spawn(Holding {
+            keys: keys.clone(),
+            entered: entered_tx,
+            release: release_rx,
+        })
+        .unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let asked_on = Arc::<Mutex<Vec<Option<String>>>>::default();
+        let gate = request_gate(&live, &asked_on);
+
+        let busy = {
+            let store = store.clone();
+            thread::spawn(move || store.set("held", &Secret::from("first".to_owned())))
+        };
+        entered_rx.recv().unwrap();
+        let queued = {
+            let store = store.clone();
+            thread::spawn(move || {
+                store.set_gated("queued", &Secret::from("second".to_owned()), &gate)
+            })
+        };
+        live.store(false, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        busy.join().unwrap().unwrap();
+        assert!(matches!(
+            queued.join().unwrap(),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        assert_eq!(*keys.lock().unwrap(), ["held"]);
+        let asked_on = asked_on.lock().unwrap();
+        assert!(!asked_on.is_empty());
+        assert!(
+            asked_on
+                .iter()
+                .all(|name| name.as_deref() == Some("evorch-keyring"))
+        );
+    }
+
+    // Given: an open request gate, and a worker whose own gate is closed
+    // When: gated calls are made
+    // Then: an open gate reaches the backend as an ungated call does, and a closed worker gate
+    // refuses a call whose own gate is open
+    #[test]
+    fn a_request_gate_does_not_replace_the_worker_gate() -> Result<(), CredentialError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let open: KeyringGate = Arc::new(|| true);
+        let store = KeyringCredentialStore::spawn(FakeBackend::default())?;
+        store.set_gated("token", &Secret::from("kept".to_owned()), &open)?;
+        assert_eq!(store.get_gated("token", &open)?.unwrap().expose(), "kept");
+        store.delete_gated("token", &open)?;
+        assert_eq!(store.get("token")?, None);
+
+        let live = Arc::new(AtomicBool::new(true));
+        let worker_gate = request_gate(&live, &Arc::default());
+        let store = KeyringCredentialStore::probe_gated(FakeBackend::default(), worker_gate, None)?;
+        store.set("token", &Secret::from("kept".to_owned()))?;
+        live.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            store.set_gated("token", &Secret::from("late".to_owned()), &open),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        live.store(true, Ordering::SeqCst);
+        assert_eq!(store.get("token")?.unwrap().expose(), "kept");
+        Ok(())
+    }
+
+    /// A lost session whose first call also ends the caller's right to go on.
+    #[cfg(target_os = "linux")]
+    struct RevokingBackend {
+        inner: SessionBackend,
+        live: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl KeyringBackend for RevokingBackend {
+        fn get(&mut self, key: String) -> Result<String, Error> {
+            self.inner.get(key)
+        }
+        fn set(&mut self, key: String, value: String) -> Result<(), Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.live.store(false, Ordering::SeqCst);
+            self.inner.set(key, value)
+        }
+        fn delete(&mut self, key: String) -> Result<(), Error> {
+            self.inner.delete(key)
+        }
+    }
+
+    // Given: a lost session and a request gate that closes during the first attempt
+    // When: the worker would reconnect
+    // Then: no connection is opened and nothing is counted as a try, and the next ungated call
+    // reconnects once and succeeds
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_gate_closed_before_reconnecting_opens_no_connection() -> Result<(), CredentialError>
+    {
+        let service = FakeSecretService::new();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let limiter = Arc::<Mutex<ReconnectLimiter>>::default();
+        let connecting = service.clone();
+        let store = spawn_reconnecting(
+            RevokingBackend {
+                inner: service.session(),
+                live: live.clone(),
+                calls: calls.clone(),
+            },
+            move || connecting.connect(),
+            &TestClock::new(),
+            limiter.clone(),
+            None,
+        );
+        service.restart();
+        let gate = request_gate(&live, &Arc::default());
+
+        assert!(matches!(
+            store.set_gated("token", &Secret::from("late".to_owned()), &gate),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        assert_eq!(service.connects(), 0);
+        assert!(limiter.lock().unwrap().last.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(service.values.lock().unwrap().is_empty());
+
+        store.set("token", &Secret::from("after".to_owned()))?;
+        assert_eq!(service.connects(), 1);
+        assert_eq!(store.get("token")?.unwrap().expose(), "after");
+        Ok(())
+    }
+
+    // Given: a lost session and the shared reconnect limit held by someone else
+    // When: the request gate closes while the worker waits for it
+    // Then: no connection is opened and nothing is counted as a try, and the next ungated call
+    // reconnects once and succeeds
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_gate_closed_while_waiting_for_the_limit_opens_no_connection()
+    -> Result<(), CredentialError> {
+        let service = FakeSecretService::new();
+        let limiter = Arc::<Mutex<ReconnectLimiter>>::default();
+        let connecting = service.clone();
+        let store = spawn_reconnecting(
+            service.session(),
+            move || connecting.connect(),
+            &TestClock::new(),
+            limiter.clone(),
+            None,
+        );
+        service.restart();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate: KeyringGate = {
+            let live = live.clone();
+            Arc::new(move || {
+                // The second ask is the one right before reconnecting: the lock comes next.
+                if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+                    waiting_tx.send(()).unwrap();
+                    return true;
+                }
+                live.load(Ordering::SeqCst)
+            })
+        };
+
+        let held = limiter.lock().unwrap();
+        let writer = {
+            let store = store.clone();
+            thread::spawn(move || store.set_gated("token", &Secret::from("late".to_owned()), &gate))
+        };
+        waiting_rx.recv().unwrap();
+        live.store(false, Ordering::SeqCst);
+        drop(held);
+
+        assert!(matches!(
+            writer.join().unwrap(),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        assert_eq!(service.connects(), 0);
+        assert!(limiter.lock().unwrap().last.is_none());
+        assert!(service.values.lock().unwrap().is_empty());
+
+        store.set("token", &Secret::from("after".to_owned()))?;
+        assert_eq!(service.connects(), 1);
+        assert_eq!(store.get("token")?.unwrap().expose(), "after");
+        Ok(())
+    }
+
+    // Given: a worker without a gate of its own, reconnecting for a gated write
+    // When: the request gate alone closes while the connection is being opened
+    // Then: the reconnection is done, the retry is not, and the call ends as cancelled
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_gate_closed_while_reconnecting_stops_the_retry() {
+        let service = FakeSecretService::new();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let connect_service = service.clone();
+        let store = spawn_reconnecting(
+            service.session(),
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                connect_service.connect()
+            },
+            &TestClock::new(),
+            Arc::default(),
+            None,
+        );
+        service.restart();
+        let gate = request_gate(&live, &Arc::default());
+        let writer = {
+            let store = store.clone();
+            thread::spawn(move || store.set_gated("token", &Secret::from("late".to_owned()), &gate))
+        };
+        entered_rx.recv().unwrap();
+        live.store(false, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            writer.join().unwrap(),
+            Err(CredentialError::KeychainCancelled)
+        ));
+        assert_eq!(service.connects(), 1);
         assert!(service.values.lock().unwrap().is_empty());
     }
 

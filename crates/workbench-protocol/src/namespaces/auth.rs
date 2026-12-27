@@ -11,8 +11,9 @@
 //! * Every state-changing command is an operation with a client-chosen
 //!   [`OperationId`](crate::ids::OperationId), answered at once in state
 //!   `pending` (see [`crate::operation`]). Keychain access runs on a worker.
-//! * A secret is input only: [`SecretValue`] appears in exactly three commands
-//!   (`save_api_key`, `submit_login_input` and `store_project_discord_token`) and, as the key of a
+//! * A secret is input only: [`SecretValue`] appears in exactly four commands
+//!   (`save_api_key`, `submit_login_input`, `store_project_discord_token` and
+//!   `store_cloud_token`) and, as the key of a
 //!   provider that is saved or asked for models together with it, in the `settings` commands
 //!   `save_provider` and `fetch_provider_models`. It serializes only there, and has no `Debug`
 //!   output. No reply, event, query result, operation view, receipt
@@ -51,6 +52,9 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "store_project_discord_token",
     "remove_project_discord_token",
     "refresh_project_discord_credential",
+    "store_cloud_token",
+    "remove_cloud_token",
+    "refresh_cloud_credential",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "get_credential_status",
@@ -58,12 +62,14 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_auth_operation",
     "list_auth_operations",
     "get_project_discord_credential",
+    "get_cloud_credential",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "credential_status_changed",
     "login_changed",
     "auth_operation_completed",
     "project_discord_credential_changed",
+    "cloud_credential_changed",
 ];
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
 
@@ -232,6 +238,9 @@ pub enum AuthOperationKind {
     StoreDiscordToken,
     RemoveDiscordToken,
     RefreshDiscordCredential,
+    StoreCloudToken,
+    RemoveCloudToken,
+    RefreshCloudCredential,
 }
 
 /// An operation with what an auth client needs to explain its end. The
@@ -434,6 +443,63 @@ impl ProjectDiscordCredential {
     }
 }
 
+/// A cloud lane provider whose token the core can hold (ADR 0056 §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudProvider {
+    Fly,
+}
+
+/// What the core knows of a cloud provider token. `set` means that a value is stored; it was
+/// not checked with the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudTokenState {
+    /// Nobody asked the credential store since this core started. A status read never asks it,
+    /// because it can prompt the person.
+    Unchecked,
+    Unset,
+    Set,
+    /// The credential store could not be used.
+    Unavailable,
+}
+
+/// The answer to `get_cloud_credential`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudCredential {
+    pub provider: CloudProvider,
+    pub state: CloudTokenState,
+}
+
+/// Store the token of `provider` in the core's credential store, and only there. The core does
+/// not ask the provider about it. Needs a live verified local human.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreCloudToken {
+    pub operation_id: OperationId,
+    pub provider: CloudProvider,
+    pub value: SecretValue,
+}
+
+/// Remove the token of `provider` from the core's credential store. Needs a live verified local
+/// human.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveCloudToken {
+    pub operation_id: OperationId,
+    pub provider: CloudProvider,
+}
+
+/// Read the core's credential store for the token of `provider`, which may make the keyring
+/// prompt. The outcome is read with `get_cloud_credential`. Needs a live verified local human.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshCloudCredential {
+    pub operation_id: OperationId,
+    pub provider: CloudProvider,
+}
+
 /// Begin a browser login for `profile`. `operation_id` names the login too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -502,6 +568,9 @@ pub enum AuthCommand {
     StoreProjectDiscordToken(StoreProjectDiscordToken),
     RemoveProjectDiscordToken(RemoveProjectDiscordToken),
     RefreshProjectDiscordCredential(RefreshProjectDiscordCredential),
+    StoreCloudToken(StoreCloudToken),
+    RemoveCloudToken(RemoveCloudToken),
+    RefreshCloudCredential(RefreshCloudCredential),
 }
 
 fn check_shared(shared_with: &[String]) -> Result<(), ValidationError> {
@@ -520,7 +589,10 @@ impl AuthCommand {
         match self {
             Self::RefreshCredentials(_)
             | Self::CancelLogin(_)
-            | Self::RefreshProjectDiscordCredential(_) => Ok(()),
+            | Self::RefreshProjectDiscordCredential(_)
+            | Self::RemoveCloudToken(_)
+            | Self::RefreshCloudCredential(_) => Ok(()),
+            Self::StoreCloudToken(c) => c.value.validate("value"),
             Self::StoreProjectDiscordToken(c) => {
                 check_line("account", &c.account, MAX_NAME_BYTES, false)?;
                 check_shared(&c.shared_with)?;
@@ -586,6 +658,11 @@ pub enum AuthQuery {
     GetProjectDiscordCredential {
         project: ProjectId,
     },
+    /// What the core last learned of a cloud provider token. It never reads the credential
+    /// store: a state nobody asked for is `unchecked`. Needs a live verified local human.
+    GetCloudCredential {
+        provider: CloudProvider,
+    },
 }
 
 impl AuthQuery {
@@ -611,12 +688,14 @@ pub enum AuthReply {
     Operation(AuthOperationView),
     Operations { operations: Vec<AuthOperationView> },
     ProjectDiscordCredential(ProjectDiscordCredential),
+    CloudCredential(CloudCredential),
 }
 
 impl AuthReply {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::Status(status) => check_count("slots", status.slots.len(), MAX_SLOTS),
+            Self::CloudCredential(_) => Ok(()),
             Self::Login(login) => login.validate(),
             Self::ProjectDiscordCredential(credential) => credential.validate(),
             Self::Operation(operation) => operation.validate(),
@@ -647,6 +726,8 @@ pub enum AuthEvent {
     AuthOperationCompleted { operation: AuthOperationView },
     /// What the core knows of a project's Discord token changed; query it again.
     ProjectDiscordCredentialChanged { project: ProjectId },
+    /// What the core knows of a cloud provider token may have changed; query it again.
+    CloudCredentialChanged { provider: CloudProvider },
 }
 
 impl AuthEvent {
@@ -675,6 +756,12 @@ mod tests {
             value: SecretValue::new("sentinel-secret-value"),
         });
         assert!(!format!("{command:?}").contains("sentinel"));
+        let command = AuthCommand::StoreCloudToken(StoreCloudToken {
+            operation_id: OperationId::new("op").unwrap(),
+            provider: CloudProvider::Fly,
+            value: SecretValue::new("sentinel-secret-value"),
+        });
+        assert!(!format!("{command:?}").contains("sentinel"));
     }
 
     #[test]
@@ -683,6 +770,12 @@ mod tests {
             let command = AuthCommand::SubmitLoginInput(SubmitLoginInput {
                 login_id: OperationId::new("login").unwrap(),
                 input: SecretValue::new(bad),
+            });
+            assert!(command.validate().is_err(), "{bad:?}");
+            let command = AuthCommand::StoreCloudToken(StoreCloudToken {
+                operation_id: OperationId::new("op").unwrap(),
+                provider: CloudProvider::Fly,
+                value: SecretValue::new(bad),
             });
             assert!(command.validate().is_err(), "{bad:?}");
         }

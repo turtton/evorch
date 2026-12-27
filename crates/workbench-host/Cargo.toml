@@ -40,6 +40,7 @@ browser = { path = "../browser" }
 tools = { path = "../tools" }
 sandbox = { path = "../sandbox", features = ["keychain"] }
 catalog = { path = "../catalog" }
+cloud = { path = "../cloud" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -77,6 +78,10 @@ path = "tests/claude_sdk_setup.rs"
 [[test]]
 name = "claude_sdk_sign_in"
 path = "tests/claude_sdk_sign_in.rs"
+
+[[test]]
+name = "cloud_token"
+path = "tests/cloud_token.rs"
 
 [[test]]
 name = "commands_suite"

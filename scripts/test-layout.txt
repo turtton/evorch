@@ -24,6 +24,7 @@ workbench-host standalone admin_contracts pinned
 workbench-host standalone agent_observation_lifecycle ci-named
 workbench-host standalone claude_sdk_setup exact-reexec
 workbench-host standalone claude_sdk_sign_in ci-named
+workbench-host standalone cloud_token global-tracing
 workbench-host standalone conversation_plan_reads contract-filter
 workbench-host standalone owned_graphs_admin pinned
 workbench-host standalone q2_disposal_retention harness-false

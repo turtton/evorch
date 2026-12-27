@@ -21,7 +21,10 @@ use workbench_protocol::namespaces::settings::{
     WebAccessPatch, WebAccessStatus,
 };
 
+mod cloud_card;
 mod run_js;
+use crate::core_client::features::auth::cloud_token::{CloudAction, CloudToken};
+use cloud_card::cloud_card;
 use run_js::{RunJsDraft, run_js_card};
 
 /// Days a step starts with when it is turned on after being off.
@@ -451,6 +454,7 @@ impl SettingsFeature {
         self.features.confirm_close = false;
         self.features.config_file_after_discard = false;
         self.features.draft = None;
+        self.auth.cloud.closed();
     }
 
     /// The ends of a save that did not reach the core, or whose outcome was lost.
@@ -530,12 +534,22 @@ impl SettingsFeature {
         egui_ctx: &egui::Context,
         ctx: &mut FeatureContext<'_>,
     ) {
+        // Also with the modal closed, and before the field is drawn: a reconnect asks for this
+        // while nothing of the card is on screen.
+        self.auth.cloud.scrub(egui_ctx);
         if !self.features.open {
             return;
         }
         let busy = self.features.saving.is_some();
-        let action = draw_modal(egui_ctx, &mut self.features, busy, ctx.cache().tool_sandbox);
+        let action = draw_modal(
+            egui_ctx,
+            &mut self.features,
+            &mut self.auth.cloud,
+            busy,
+            ctx.cache().tool_sandbox,
+        );
         match action {
+            Some(Action::Cloud(action)) => self.auth.cloud_action(ctx, action),
             Some(Action::Close) => {
                 if self.features.confirm_close {
                     self.features.confirm_close = false;
@@ -642,6 +656,7 @@ enum Action {
     Restart,
     OpenConfigFile,
     RetryWeb,
+    Cloud(CloudAction),
 }
 
 /// The sections the band names, in the words of the cards.
@@ -1393,6 +1408,7 @@ fn band(ui: &mut egui::Ui, view: &FeatureSettingsView, dirty: bool) -> bool {
 fn draw_modal(
     egui_ctx: &egui::Context,
     options: &mut FeatureOptions,
+    cloud: &mut CloudToken,
     busy: bool,
     tool_sandbox: Option<ToolSandbox>,
 ) -> Option<Action> {
@@ -1421,7 +1437,7 @@ fn draw_modal(
             ui.painter().hline(frame.x_range(), header.max.y, line);
             ui.painter().hline(frame.x_range(), footer.min.y, line);
             draw_header(ui, header, busy, &mut action);
-            draw_body(ui, body, options, busy, &mut action, tool_sandbox);
+            draw_body(ui, body, options, cloud, busy, &mut action, tool_sandbox);
             draw_footer(ui, footer, options, busy, &mut action);
         });
     if !busy && modal.should_close() && action.is_none() {
@@ -1458,6 +1474,7 @@ fn draw_body(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     options: &mut FeatureOptions,
+    cloud: &mut CloudToken,
     busy: bool,
     action: &mut Option<Action>,
     tool_sandbox: Option<ToolSandbox>,
@@ -1511,6 +1528,9 @@ fn draw_body(
                     (pending(FeatureSection::WebAccess), !busy, dirty),
                     action,
                 );
+                if let Some(asked) = cloud_card(ui, cloud) {
+                    *action = Some(Action::Cloud(asked));
+                }
             });
         });
 }

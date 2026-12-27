@@ -4545,6 +4545,7 @@ mod account {
     }
 }
 
+mod cloud_token;
 mod codex;
 mod draft_key;
 mod initial_routing_review;

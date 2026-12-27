@@ -971,6 +971,10 @@ impl Feature for SettingsFeature {
         matches!(namespace, "settings" | "auth" | "conversation")
     }
 
+    fn disconnected(&mut self) {
+        self.auth.cloud_disconnected();
+    }
+
     fn event(&mut self, event: &UiEvent) {
         match event {
             UiEvent::Conversation(
@@ -1157,6 +1161,8 @@ impl Feature for SettingsFeature {
                 self.modal_tab() == Some(SettingsTab::Providers) || wanted,
                 !(self.setup.open && self.setup.from_failure),
             );
+            let shown = self.features_open();
+            self.auth.cloud_maintain(ctx, shown);
         }
         self.start_login_after_save(ctx);
         self.sync_draft_sign_in(ctx);

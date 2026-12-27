@@ -245,11 +245,11 @@ impl Screen {
 
 // Given: a core whose browser is saved on but runs off (a restart is waiting)
 // When: ⚙ → Features
-// Then: the eight cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
+// Then: the nine cards and nothing else are drawn, each with its one-line summary and an ⓘ, the band
 //       names the browser and offers the way to the Restart screen, the web tools, run_js and PR view
 //       say they apply now, and nothing is sent before Save
 #[test]
-fn the_features_modal_shows_eight_cards_and_the_restart_band() {
+fn the_features_modal_shows_nine_cards_and_the_restart_band() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let core = Core {
         current: view('a', values(true), &[FeatureSection::Browser]).into(),
@@ -268,11 +268,12 @@ fn the_features_modal_shows_eight_cards_and_the_restart_band() {
         "Thread cleanup",
         "Idle compaction",
         "Web access",
+        "Cloud (Fly.io)",
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
         harness.get_by_label(&format!("About {title}"));
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 6);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 7);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")

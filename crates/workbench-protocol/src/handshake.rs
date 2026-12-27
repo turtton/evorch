@@ -178,7 +178,11 @@ impl ProtocolVersion {
     /// Version 73 adds `CommittedMessage::submission_id`, which an earlier peer cannot decode (it denies unknown fields).
     /// Version 74 adds `MessageRole::AgentInput` and `CommittedMessage::agent_input` (`AgentInputView`), which an
     /// earlier peer cannot decode (it denies unknown variants and fields).
-    pub const CURRENT: Self = Self(74);
+    /// Version 75 adds the cloud provider token (`AuthCommand::{StoreCloudToken, RemoveCloudToken,
+    /// RefreshCloudCredential}`, `AuthQuery::GetCloudCredential`, `AuthReply::CloudCredential`,
+    /// `AuthEvent::CloudCredentialChanged` and three `AuthOperationKind` values), which an earlier
+    /// peer cannot decode (it denies unknown variants).
+    pub const CURRENT: Self = Self(75);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -8693,6 +8693,7 @@ dependencies = [
  "browser",
  "catalog",
  "chrono",
+ "cloud",
  "config",
  "core-instance",
  "eval",

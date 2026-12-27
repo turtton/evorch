@@ -17,6 +17,8 @@
 //! whose end was not seen. A command is never sent again by this feature.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod cloud_token;
+
 use super::{FeatureContext, FeatureReply};
 use crate::format::token_expiry;
 use crate::panes::provider_widgets::{API_KEY_EMPTY_HINT, API_KEY_STORED_HINT, manage_usage_link};
@@ -57,6 +59,8 @@ enum Pending {
     Operation(OperationId),
     Login(OperationId),
     Command(Sent),
+    /// A request of the cloud token card (see `cloud_token.rs`).
+    Cloud(cloud_token::Pending),
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +157,8 @@ pub struct AuthFeature {
     /// Counts the refreshes that began: a status asked in an older one is no proof.
     generation: u64,
     now: fn() -> u64,
+    /// The Fly.io token card, with its own table of operations.
+    pub(super) cloud: cloud_token::CloudToken,
 }
 
 impl Default for AuthFeature {
@@ -180,12 +186,18 @@ impl Default for AuthFeature {
             awaiting_status: false,
             generation: 0,
             now: unix_now,
+            cloud: cloud_token::CloudToken::default(),
         }
     }
 }
 
 #[cfg(test)]
 impl AuthFeature {
+    /// The sentence the provider credentials show.
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
     pub(super) fn with_clock(now: fn() -> u64) -> Self {
         Self {
             now,
@@ -367,7 +379,10 @@ impl AuthFeature {
                 AuthOperationKind::RefreshStatus
                 | AuthOperationKind::StoreDiscordToken
                 | AuthOperationKind::RemoveDiscordToken
-                | AuthOperationKind::RefreshDiscordCredential => String::new(),
+                | AuthOperationKind::RefreshDiscordCredential
+                | AuthOperationKind::StoreCloudToken
+                | AuthOperationKind::RemoveCloudToken
+                | AuthOperationKind::RefreshCloudCredential => String::new(),
             },
             // The core words what went wrong with an Agent SDK sign-in (the plan, the account,
             // the code); the general sentence of its code is about a port and does not fit.
@@ -1462,8 +1477,13 @@ impl AuthFeature {
         if let Some(session) = &mut self.session {
             session.view = None;
         }
-        self.pending
-            .retain(|_, pending| matches!(pending, Pending::Command(_)));
+        self.pending.retain(|_, pending| {
+            matches!(
+                pending,
+                Pending::Command(_) | Pending::Cloud(cloud_token::Pending::Command(_))
+            )
+        });
+        self.cloud.reset();
         for (id, view) in &self.operations {
             if !view.operation.state.is_final() && !self.lost.contains(id) {
                 self.to_check.insert(id.clone());
@@ -1472,6 +1492,9 @@ impl AuthFeature {
     }
 
     pub(super) fn event(&mut self, event: &UiEvent) {
+        if let Some(tag) = self.cloud.event(event) {
+            self.pending.remove(&tag);
+        }
         match event {
             UiEvent::Auth(AuthEvent::CredentialStatusChanged { .. }) => self.status_stale = true,
             UiEvent::Auth(AuthEvent::LoginChanged { login_id }) => {
@@ -1491,6 +1514,15 @@ impl AuthFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::Cloud(cloud), reply) => match self.cloud.reply(cloud, reply) {
+                cloud_token::Tags::Unchanged => {}
+                cloud_token::Tags::Keep(cloud) => {
+                    self.pending.insert(tag, Pending::Cloud(cloud));
+                }
+                cloud_token::Tags::Release(tag) => {
+                    self.pending.remove(&tag);
+                }
+            },
             (
                 Pending::Status {
                     after_refresh,
