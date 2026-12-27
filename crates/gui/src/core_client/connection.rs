@@ -638,7 +638,10 @@ pub async fn serve(
     let mut held = Vec::<HeldReply>::new();
     // The successor of a planned restart, already connected and with its session
     // read, found by a connect-only wait (see `wait_for_successor`).
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        allow(unused_mut)
+    )]
     let mut successor: Option<(core_launcher::ConnectedCore, Opened)> = None;
     // The update this window started, kept across the session loop: it outlives a connection.
     let mut update_flow: Option<super::update::actor::FlowHandle> = None;
@@ -1197,7 +1200,7 @@ pub async fn serve(
             });
         }
         orderly |= intentional_stop;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let evidence = (!reconnect_requested && !intentional_stop)
             .then(|| {
                 let epoch = client.server_hello().instance_epoch;
@@ -1209,9 +1212,9 @@ pub async fn serve(
                     .planned_restart(epoch, now)
             })
             .flatten();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let planned = evidence.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let planned = false;
         // Lost for real, with neither the core's goodbye nor restart evidence:
         // EOF alone is not a restart, but it is not an orderly stop either. A
@@ -1293,7 +1296,7 @@ pub async fn serve(
             auto.allow_start();
             continue;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         if let Some(evidence) = evidence {
             match wait_for_successor(&launcher, &evidence, &mut actions, &shared, &ctx).await {
                 Waited::Next(next) => {
@@ -1557,7 +1560,7 @@ fn stands_in(client: &WorkbenchClient, state: &Shared) -> bool {
 }
 
 /// The core's own evidence that it is restarting on purpose.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
     planned_restart_in(
@@ -1568,7 +1571,7 @@ fn planned_restart_seen(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
     let epoch = client.server_hello().instance_epoch;
@@ -1576,19 +1579,19 @@ fn planned_restart_in(client: &WorkbenchClient, state: &Shared) -> bool {
     state.features.planned_restart(epoch, now).is_some()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 #[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_seen(_client: &WorkbenchClient, _shared: &Arc<Mutex<Shared>>) -> bool {
     false
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 #[cfg(not(target_arch = "wasm32"))]
 fn planned_restart_in(_client: &WorkbenchClient, _state: &Shared) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 enum Waited {
     Next(Box<(core_launcher::ConnectedCore, Opened)>),
     /// The person asked to reconnect by hand.
@@ -1603,7 +1606,7 @@ enum Waited {
 /// windows (120 s for the successor to be ready, 30 s to rebuild this session)
 /// are the pure machine's; the session is read inside the second one. Whatever
 /// the person does meanwhile is refused as for any lost connection.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 async fn wait_for_successor(
     launcher: &core_launcher::Launcher,
     evidence: &workbench_client::restart::reconnect::PlannedEvidence,

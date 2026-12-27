@@ -6,7 +6,7 @@
 //!
 //! Real sockets and real time throughout: no paused clock. Every wait is on an
 //! event (the state the actor published); nextest owns hang detection.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
 #[path = "../../evorch/tests/restart_admin/fake_core.rs"]
 mod fake_core;
