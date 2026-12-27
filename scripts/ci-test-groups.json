@@ -41,6 +41,7 @@
         "browser",
         "js-engine",
         "cloud",
+        "cloud-lanes",
         "sandbox",
         "test-support",
         "test-socket-dir"
