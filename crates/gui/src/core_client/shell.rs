@@ -815,9 +815,15 @@ impl TabViewer for Viewer<'_, '_> {
                         .map(|settings| settings.applied_model_capabilities())
                         .unwrap_or_default(),
                     workspace.and_then(|w| thread.and_then(|t| w.model().details.get(t.as_str()))),
-                    workspace.is_some_and(|w| {
-                        thread.is_some_and(|t| w.model_choice_pending(t.as_str()))
-                    }),
+                    (
+                        workspace.is_some_and(|w| {
+                            thread.is_some_and(|t| w.model_choice_pending(t.as_str()))
+                        }),
+                        workspace
+                            .zip(thread)
+                            .map(|(w, t)| w.model_press(t.as_str()))
+                            .unwrap_or_default(),
+                    ),
                 );
                 let detail =
                     workspace.and_then(|w| thread.and_then(|t| w.model().details.get(t.as_str())));

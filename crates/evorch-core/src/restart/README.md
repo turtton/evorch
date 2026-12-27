@@ -793,7 +793,7 @@ watchdog described above; owned-child coverage remains the separate B follow-up.
 | Final signal restore, control/web request and delivery drain | `final_signal_restore_and_web_drain_matrix`: all 10 cells / 6 real signal deliveries; drain-only Release cells force real execve ENOENT after owner stop |
 | Stages 9–11 failure/Stop/shutdown and raw synchronous latch ordering | Three stage matrices plus `later::latch` tests |
 | Current command bindings reflect successful resumed roots, including owner retry | `startup_recovery` ordinary CommandHost follow-ups; `startup_owner_blocked_retry_binds_the_captured_root_before_ordinary_send` |
-| Activation/publication gap cannot create a new conversation | `workbench-host::recovery_bindings`: protocol Busy/SameRequest, unchanged submission retry, no new run; error/unwind/cancel unfence; newer-root non-overwrite |
+| Activation/publication gap cannot create a new conversation | `workbench-host::conversation_suite::recovery_bindings`: protocol Busy/SameRequest, unchanged submission retry, no new run; error/unwind/cancel unfence; newer-root non-overwrite |
 | Pre-ACK tools match provider-visible edit selection | `runtime::compose::tests::edit_tools::planned_preview_matches_provider_wire_for_edit_patch_switchable_readonly_and_child`: 10 HTTP cells, ordered names/descriptions/schemas; unresolved selection negative |
 | Same-build tools drift never grants a schema boundary | `startup_same_build_tools_difference_is_needs_attention_without_provider_admission` |
 | Missing predecessor tool evidence does not grant activation/binding | `startup_missing_predecessor_tool_evidence_never_activates_or_publishes_bindings` |

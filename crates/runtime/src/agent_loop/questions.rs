@@ -2,7 +2,7 @@ use event_bus::UserQuestion;
 #[cfg(test)]
 use providers::{ContentBlock, Role};
 
-use super::LoopState;
+use super::{LoopState, presented_inputs};
 
 /// Computed from one durable snapshot. In particular, an answer arriving after
 /// the last model request is work to consume, not permission to finish.
@@ -93,6 +93,9 @@ impl LoopState {
                     )
                 ) {
                     self.context.push_generated_user(&message);
+                    if let Some(source) = presented_inputs::answer_source(&question) {
+                        self.present_input(source, &message);
+                    }
                 } else {
                     self.context.push_user(&message);
                 }

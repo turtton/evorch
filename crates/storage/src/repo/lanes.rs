@@ -13,6 +13,7 @@ use crate::lanes::{
     LaneReportAppended, LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneUpdate,
     LatestReportUnreadable, NewLane, UnreadableLanes,
 };
+use crate::repo::cloud_environments::{self, NewCloudBinding};
 use event_bus::{
     LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LaneValidationError, LaneValidationKind,
 };
@@ -850,8 +851,18 @@ fn tombstone_check(
 }
 
 pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, StorageError> {
+    create_bound(conn, new, None)
+}
+
+/// [`create`] that also records the lane's cloud environment binding, in the same transaction.
+pub(crate) fn create_bound(
+    conn: &Connection,
+    new: &NewLane,
+    binding: Option<&NewCloudBinding>,
+) -> Result<LaneCreation, StorageError> {
     let tx = immediate(conn)?;
     let creation = create_in(&tx, new)?;
+    cloud_environments::bind_in(&tx, &creation, binding)?;
     tx.commit()?;
     Ok(creation)
 }

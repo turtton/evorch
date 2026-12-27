@@ -153,6 +153,13 @@ jobs:
         run: scripts/tests/test_run_contract_tests.sh
       - name: Harness runner and doctest coverage
         run: python3 scripts/tests/test_check_harness.py
+      # The crates of scripts/test-layout.txt keep their integration tests in
+      # the listed targets: a new file under tests/ must join a suite or be
+      # listed with its reason.
+      - name: Integration test layout
+        run: |
+          scripts/tests/test_check_test_layout.sh
+          scripts/check-test-layout.py
       # The consumer side of the product artifact: the wait for the producer job
       # (mock GitHub API, virtual clock, no network) and how the consumer jobs and
       # the tests matrix are wired to it and to scripts/ci-test-groups.json; the
@@ -1662,6 +1669,15 @@ jobs:
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_launch_fd
           -E 'package(=evorch-core) & binary(=darwin_launch_fd)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5 (D1): the planned-restart exec boundary of core-instance (prepare, the
+      # SETEXEC exec, entry inspection and adoption, the successor's refusals, the receipt) and the
+      # self-description entry of core-launcher.
+      - name: Planned-restart exec boundary on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib --test darwin_handoff
+          -E '(package(=core-instance) & binary(=darwin_handoff))
+          | (package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/))'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job

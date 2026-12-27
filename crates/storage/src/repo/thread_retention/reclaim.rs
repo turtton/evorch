@@ -2077,6 +2077,8 @@ mod lane_delivery_tests {
              VALUES ('lane',1,'supplement','instruction','{}','lead','lead-root',1,1,1,'notification',1);
              INSERT INTO lane_instruction_receipts(operation_id,lane_id,request_json,actor_json,result_json,created_at_ns)
              VALUES ('instruction','lane','{}','{}','{}',1);
+             INSERT INTO cloud_environments
+             VALUES ('source','lane','local','project',1,2,'lane_closed','close');
              INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns)
              VALUES ('source','family',10);",
         ).unwrap();
@@ -2098,6 +2100,16 @@ mod lane_delivery_tests {
             }
         }
         assert!(reclaimed_bytes >= 10);
+        // The cloud environment ledger outlives the lane, with its destroy request.
+        let kept: (String, String, i64, String) = conn
+            .query_row(
+                "SELECT thread_id,lane_id,destroy_requested_at_ns,destroy_close_id \
+                 FROM cloud_environments",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("source".into(), "lane".into(), 2, "close".into()));
         for table in [
             "lane_stall_episodes",
             "lane_verifications",

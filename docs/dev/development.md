@@ -17,9 +17,56 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Allowed canonical strict descendants of the process `HOME` are mirrored at the same relative paths under `/tmp/home` with the same access (explicit permissions still apply when automatic cache sharing is disabled).
 - Every Cargo sharing the pool must be `turtton.5` or newer: older GC can mistake an active host/sandbox symlink for a dangling link and delete it (fixed in [turtton/cargo v0.103.0-9-turtton.5](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.5)).
   - After updating the flake, re-enter the host dev shell and restart evorch from that shell.
-  - Check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.6` or newer.
+  - The current floor is [`v0.103.0-9-turtton.9`](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.9): check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.9` or newer.
   - Once all pool users are updated, this GC race no longer requires `CARGO_BUILD_GC_ENABLED=false`, serialized builds, or a fallback to `nix develop .#upstream-cargo`. Adjust job counts for CPU/memory separately.
+- Concurrent builds sharing the pool can rarely stop with an error containing `retry the build` (`… changed after this build checked it …`): another build rebuilt a unit after this build had checked it. Since `turtton.8` Cargo stops instead of linking the rebuilt unit, and nothing was built from the outdated check. Run the same command again to recover.
 - The sandbox does not inherit `RUSTC_WRAPPER` or `sccache` settings. When needed, run `RUSTC_WRAPPER= cargo ...` explicitly; `sccache` configuration and server access are not implicitly shared.
+
+### Early release of package locks (opt-in marker)
+
+Status (2026-12-27): the marker does not exist, so early release is **OFF**.
+
+`~/.cargo/targets/.cargo-gc-early-release` switches `turtton.9` to early release. Each Cargo process reads it once at startup and keeps that mode until it exits.
+
+- **OFF (no marker)**: locking and GC selection are identical to `turtton.8`. Tests run by `cargo test` are not protected from collection.
+- **ON (marker present)**: a build pins each unit it uses and releases the package GC locks before compiling, so unused units of those packages can be collected while it runs. Pins are held until the command ends, `cargo test` and doctests included.
+
+**With the marker ON, an older Cargo must never run on the pool.** That means `turtton.8` or older, and also a `turtton.9` process started before the marker was created. It ignores pins and is **worse off than today**: it loses the protection it had by accident, and its units can be evicted first. If this cannot be guaranteed, stay OFF.
+
+#### Enable
+
+1. Restart the evorch core from a `turtton.9` dev shell.
+2. Pause new Cargo launches (lane builds, terminals, editors) until step 5.
+3. Verify that **every launch path** reports `turtton/cargo 0.103.0-9-turtton.9,` in `cargo -V`: host shells and every sandbox, direnv and already-open dev shells, editors, `~/.cargo/bin`, the Nix profile, queued jobs, other projects using the pool, and **old worktrees**. `.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo -V` picks the dev shell from that worktree's own flake, so an old worktree can still start an old Cargo.
+   - Also run `stat -L -c '%d:%i' "${CARGO_HOME:-$HOME/.cargo}/targets"` on the host and in a sandbox of each pool access type (read-write: Worker and Reviewer; read-only: other roles). The same value means the shared pool. A different value is a private pool that the marker does not affect.
+4. Wait until every running Cargo has exited (`pgrep -a cargo` is empty), then `touch ~/.cargo/targets/.cargo-gc-early-release`.
+5. While still paused, run `test -e "${CARGO_HOME:-$HOME/.cargo}/targets/.cargo-gc-early-release"` on the host and in each sandbox that shares the pool, without starting Cargo. Lift the pause only if all of them see it; record the date, the paths checked and the `dev:ino` values here.
+   - If any check fails or cannot be run: stay paused, remove the marker, confirm with `test ! -e` in the same places, then resume in OFF mode. Fix the cause before trying again.
+
+#### Disable
+
+1. Pause new Cargo launches.
+2. Wait until every Cargo running in ON mode has exited.
+3. Remove the marker and confirm with `test ! -e` on the host and in each sharing sandbox.
+4. Optionally revert the `turtton-cargo` input.
+5. Resume.
+
+#### Residual risks
+
+- Tests run after Cargo has exited (`cargo nextest`, including through `with-dev-env.sh`) are not protected, and ON mode also removes their accidental protection. A collected binary makes the test fail with `ENOENT`. Do not rebuild the same targets in a worktree while its tests run.
+- `cargo clean -p` and removal of a whole idle project do not look at pins.
+- `Blocking waiting for writer` may appear briefly in ON mode while GC examines a unit.
+
+#### Expected steady state
+
+The configured targets are about 300 GiB for the evorch build directory, 50 GiB for `shared-deps` and 50 GiB for all other projects together (about 400 GiB). They are targets, not guarantees. The pool can exceed them because of:
+
+- output of builds running at the same time (the largest recorded single build is 111.66 GiB);
+- units pinned by running tests in ON mode;
+- GC running only after successful builds;
+- builds that do not see the host Cargo config and use the `auto` limit;
+- hard links from worktree `target/` directories (41.8 GiB across 9 worktrees when measured);
+- other projects built within the last 6 hours, which are not reclaimed.
 
 ## Cargo fork cache layout, invalidation rules, and cleanup
 
@@ -80,6 +127,39 @@ From `v0.103.0-9-turtton.7`, the fork also checks free space on the build direct
 ### Deployment record
 
 - 2026-12-26: merged ([#2082](https://github.com/turtton/evorch/pull/2082)), **not installed**. `M` = `9fd0af6154cd9d40d107277edad56ea2b7dbb1f8`, `H` = `37f89a4e3a39b7ce335d3b87cdfb1a1b5f1b4d08`, `D` = `a3af5d0cd03d6061b5d7f0b9143a6dd94925593a5d7092d18d2bcffe7503985a` (checked against `M`). Installed paths, their SHA-256 and the run checks are to be added after the install.
+
+## Debuginfo in test builds
+
+`[profile.test] debug = 0` in the root `Cargo.toml` builds tests, lib dependencies included, without debuginfo. `cargo build` and `cargo run` (`[profile.dev]`) keep line tables.
+
+- A failing test still reports the panic message with its `file:line`, and backtraces keep function names.
+- Backtrace frames no longer show `file:line`. The macOS CI jobs do not override debuginfo, so their logs change the same way.
+
+To rerun one test with more debuginfo (add `--features` and other options as your usual run does):
+
+```sh
+# file:line in every backtrace frame (enough for most failures)
+RUST_BACKTRACE=1 CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+  cargo test -p <crate> --test <target> <filter>
+RUST_BACKTRACE=1 CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+  cargo nextest run -p <crate> --test <target> <filter>
+
+# variable inspection in a debugger (full debuginfo, dependencies included)
+cargo test --profile debugging -p <crate> --test <target> <filter>
+cargo nextest run --cargo-profile debugging -p <crate> --test <target> <filter>
+```
+
+Both build separate artifacts, so the normal test artifacts stay valid, and `cargo nextest` reuses what `cargo test` built with the same setting.
+
+Measured in 2026-12 on one `runtime` integration test with `-j4` on a loaded 24-core host; expect times to vary with load:
+
+| | `line-tables-only` | `--profile debugging` |
+|---|---|---|
+| First run | 60–100 s, about +3 GiB | 145–160 s, about +5–9 GiB |
+| After a small `runtime` lib edit, incremental compilation on | 7–21 s | 8–9 s |
+| After a small `runtime` lib edit, incremental compilation off | about 40 s | about 60 s |
+
+The first `line-tables-only` run assumes a normal test run has already built the dependencies, so mainly workspace crates rebuild. The first `debugging` run rebuilds everything. Incremental compilation is off when `CI` is set or a Cargo config has `build.incremental = false`.
 
 ## CEF builds
 

@@ -8,6 +8,9 @@ pub(crate) mod index;
 #[cfg(test)]
 mod index_tests;
 pub(crate) mod meter;
+pub(crate) mod provenance;
+#[cfg(all(test, feature = "test-support"))]
+mod provenance_tests;
 pub mod read;
 #[cfg(test)]
 mod read_tests;
@@ -18,7 +21,7 @@ mod structured_tests;
 #[cfg(test)]
 mod tests;
 
-use event_bus::{EventKind, LifecycleEvent, MessageEvent};
+use event_bus::{EventKind, LifecycleEvent, MessageEvent, PresentedInput};
 pub use rows::{
     Committed, CompactionOrigin, CompactionRow, PresentationRow, PresentationText, PresentedRow,
     ToolInput, ToolRow,
@@ -53,6 +56,8 @@ pub enum Role {
     TurnBoundary,
     Compaction,
     Reminder,
+    /// Input the run's user did not type: another agent's message, a delivery or a delegated task.
+    AgentInput,
 }
 
 impl Role {
@@ -68,6 +73,7 @@ impl Role {
             Self::TurnBoundary => "turn_boundary",
             Self::Compaction => "compaction",
             Self::Reminder => "reminder",
+            Self::AgentInput => "agent_input",
         }
     }
 
@@ -83,6 +89,7 @@ impl Role {
             "turn_boundary" => Self::TurnBoundary,
             "compaction" => Self::Compaction,
             "reminder" => Self::Reminder,
+            "agent_input" => Self::AgentInput,
             _ => return None,
         })
     }
@@ -97,6 +104,7 @@ pub struct Message {
     pub presentation: Option<PresentationRow>,
     pub context_len: Option<u64>,
     pub compaction: Option<CompactionRow>,
+    pub agent_input: Option<PresentedInput>,
 }
 
 /// Merge adjacent plain parts; a deferred body reference always stands alone.
@@ -119,6 +127,7 @@ struct Extras {
     tool: Option<ToolRow>,
     presentation: Option<PresentationRow>,
     compaction: Option<CompactionRow>,
+    agent_input: Option<PresentedInput>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -132,17 +141,17 @@ pub struct Reducer {
 }
 
 impl Reducer {
-    /// `start` is the input of the `ToolStarted` that precedes a `ToolCompleted`.
+    /// `start` is the input of the `ToolStarted` that precedes a `ToolCompleted`, and
+    /// `resolved` what [`rows::parentless_prompt_run`] found in the database.
     pub fn observe(
         &mut self,
         kind: &EventKind,
         tokenized: bool,
         pending: &mut Option<PendingParts>,
         start: Option<ToolInput>,
+        resolved: Option<PresentedInput>,
     ) -> Option<Message> {
-        let mut tool = None;
-        let mut presentation = None;
-        let mut compaction = None;
+        let mut extras = Extras::default();
         let (role, parts) =
             if let EventKind::Message(MessageEvent::MessagePart {
                 text, index, total, ..
@@ -170,9 +179,13 @@ impl Reducer {
                 if let Some(count) = committed.context_len {
                     return self.turn_boundary(count);
                 }
-                tool = committed.tool;
-                presentation = committed.presentation;
-                compaction = committed.compaction;
+                let committed = rows::classify_initial_prompt(committed, kind, tokenized, resolved);
+                extras = Extras {
+                    tool: committed.tool,
+                    presentation: committed.presentation,
+                    compaction: committed.compaction,
+                    agent_input: committed.agent_input,
+                };
                 (committed.role, committed.parts)
             };
         let prompt = matches!(
@@ -182,11 +195,7 @@ impl Reducer {
         self.build(
             role,
             parts,
-            Extras {
-                tool,
-                presentation,
-                compaction,
-            },
+            extras,
             prompt,
             matches!(
                 kind,
@@ -215,6 +224,7 @@ impl Reducer {
                 tool: row.tool,
                 presentation: row.presentation,
                 compaction: row.compaction,
+                agent_input: row.agent_input,
             },
             false,
             false,
@@ -237,6 +247,7 @@ impl Reducer {
             presentation: None,
             context_len: Some(count),
             compaction: None,
+            agent_input: None,
         })
     }
     fn build(
@@ -251,6 +262,7 @@ impl Reducer {
             tool,
             presentation,
             compaction,
+            agent_input,
         } = extras;
         use sha2::{Digest, Sha256};
         let normalized = normalize(parts);
@@ -300,6 +312,7 @@ impl Reducer {
             presentation,
             context_len: None,
             compaction,
+            agent_input,
         };
         self.next += 1;
         Some(raw)

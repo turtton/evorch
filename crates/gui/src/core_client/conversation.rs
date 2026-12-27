@@ -37,7 +37,9 @@ use super::transcript::{self, Scope, TranscriptView};
 use super::{ClientAttachmentDraft, Draft};
 use crate::attachments::{AttachmentIo, Intake};
 use crate::composer_input::CompletionState;
-use crate::panes::goal_widgets::{GoalBandView, GoalCheckRow, GoalPhaseView, progress_band};
+use crate::panes::goal_widgets::{
+    GoalBandView, GoalCheckRow, GoalPhaseView, GoalPress, progress_band,
+};
 use crate::panes::phase_indicator::phase_circle;
 use crate::panes::pull_request_widgets;
 use crate::panes::tab_attention::run_phase;
@@ -52,6 +54,7 @@ use crate::theme::widgets::{
     metric_detailed, pane_root, pending_button, soft_frame,
 };
 
+mod body_place;
 mod btw;
 pub(super) mod compact_lane;
 mod composer;
@@ -87,6 +90,8 @@ pub struct ConversationPane {
     model_choice: workbench_protocol::commands::ModelChoice,
     model_thread: Option<ThreadId>,
     model_saving: bool,
+    /// The unsettled press of the model picker, or why the last one did nothing.
+    model_press: super::features::workspace::PressView,
     draft_model_choices: BTreeMap<String, workbench_protocol::commands::ModelChoice>,
     /// What the selected conversation's sandbox review looks like to the core, as of the last frame.
     review: review::ReviewView,
@@ -143,6 +148,7 @@ impl Default for ConversationPane {
             model_choice: Default::default(),
             model_thread: None,
             model_saving: false,
+            model_press: Default::default(),
             draft_model_choices: Default::default(),
             review: Default::default(),
             draft_reviews: Default::default(),
@@ -211,7 +217,7 @@ impl ConversationPane {
         catalog: Option<&workbench_protocol::namespaces::settings::ProjectModelChoices>,
         details: crate::panes::core_model_picker::ModelDetails,
         detail: Option<&workbench_protocol::namespaces::workspace::ThreadDetail>,
-        saving: bool,
+        (saving, press): (bool, super::features::workspace::PressView),
     ) {
         if self.model_thread.as_ref() != thread {
             self.model_picker.close();
@@ -220,6 +226,7 @@ impl ConversationPane {
         self.model_catalog = catalog.cloned();
         self.model_details = details;
         self.model_saving = saving;
+        self.model_press = press;
         self.model_choice = detail
             .map(|d| d.model_choice.clone())
             .or_else(|| thread.and_then(|t| self.draft_model_choices.get(t.as_str()).cloned()))
@@ -381,6 +388,8 @@ pub struct ConversationIo<'a> {
     /// The replacement has lasted long enough to be shown: the controls that change state
     /// are drawn disabled.
     pub sync_shown: bool,
+    /// The moment this frame is judged at, for the deadline of a bubble.
+    pub(crate) frame_at: web_time::Instant,
 }
 
 impl ConversationIo<'_> {
@@ -765,6 +774,19 @@ pub fn show(
                             });
                     });
                 layout_probe::record(ui.ctx(), layout_probe::Slot::Band, band_panel.response.rect);
+                // The panel is placed by last pass's height, which clips a queue line that just
+                // appeared: its words would be drawn nowhere, as their bubble is already hidden.
+                let key = composer_id.with("progress-height");
+                let height = band_panel.response.rect.height();
+                let changed = ui.data_mut(|data| {
+                    let prior = data.get_temp::<f32>(key);
+                    data.insert_temp(key, height);
+                    prior.is_none_or(|prior| (prior - height).abs() > 0.5)
+                });
+                if changed {
+                    ui.ctx().request_discard("progress band height changed");
+                    ui.ctx().request_repaint();
+                }
             }
             if matches!(&io.cache.legacy_questions, Some(crate::core_client::cache::LegacyQuestions::Loaded(found)) if found.iter().any(|entry| entry.thread.as_ref() == Some(&thread))) {
                 let panel = egui::Panel::bottom(composer_id.with("legacy-questions"))
@@ -1585,10 +1607,26 @@ fn thread_transcript(
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
             }
+            let place_of = |submission: &str| body_place::place(io, thread, submission);
             if io.web_outbox.desktop() {
-                super::web_shell::outbox::show_desktop(ui, io.web_outbox, thread, held, effects);
+                super::web_shell::outbox::show_desktop(
+                    ui,
+                    io.web_outbox,
+                    thread,
+                    held,
+                    &place_of,
+                    io.frame_at,
+                    effects,
+                );
             } else {
-                super::web_shell::outbox::show(ui, io.web_outbox, thread, effects);
+                super::web_shell::outbox::show(
+                    ui,
+                    io.web_outbox,
+                    thread,
+                    &place_of,
+                    io.frame_at,
+                    effects,
+                );
             }
         },
         effects,
@@ -1786,9 +1824,10 @@ fn progress(
     let cache = io.cache;
     let receipts = queued_receipts(cache, thread);
     let queue_shown = queue_visible(cache, thread, queue_view, &receipts);
-    let goal = band
-        .and_then(|band| band.goal)
-        .map(|goal| goal_view(thread, goal));
+    let goal = band.and_then(|band| {
+        band.goal
+            .map(|goal| goal_view(thread, goal, band.goal_press))
+    });
     let queue = queue_shown
         .then_some(|ui: &mut Ui| queue::queue_rows(ui, io, &receipts, thread, queue_view));
     let output = progress_band(
@@ -1848,7 +1887,11 @@ fn queue_visible(
         )
 }
 
-fn goal_view<'a>(thread: &'a ThreadId, goal: &'a GoalView) -> GoalBandView<'a> {
+fn goal_view<'a>(
+    thread: &'a ThreadId,
+    goal: &'a GoalView,
+    press: GoalPress<'a>,
+) -> GoalBandView<'a> {
     GoalBandView {
         thread_id: thread.as_str(),
         goal_id: goal.goal.as_str(),
@@ -1882,6 +1925,7 @@ fn goal_view<'a>(thread: &'a ThreadId, goal: &'a GoalView) -> GoalBandView<'a> {
         findings: &goal.findings,
         original_request: None,
         usage: None,
+        press,
     }
 }
 
@@ -1889,15 +1933,7 @@ fn queued_receipts<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a InputRece
     cache
         .receipts
         .values()
-        .filter(|r| {
-            &r.thread == thread
-                && matches!(
-                    r.state,
-                    InputReceiptState::Accepted
-                        | InputReceiptState::Dropped
-                        | InputReceiptState::Unknown
-                )
-        })
+        .filter(|r| queue::is_queued(r, thread))
         .collect()
 }
 
@@ -2898,6 +2934,7 @@ mod tests {
             continue_outcomes: &Default::default(),
             syncing: false,
             sync_shown: false,
+            frame_at: web_time::Instant::now(),
         };
         let mut harness = Harness::builder()
             .allow_missing_glyphs()
@@ -2986,6 +3023,7 @@ mod tests {
                         continue_outcomes: &outcomes,
                         syncing: false,
                         sync_shown: false,
+                        frame_at: web_time::Instant::now(),
                     };
                     let activity = Activity {
                         root_active,
@@ -3063,6 +3101,7 @@ mod tests {
                         continue_outcomes: &Default::default(),
                         syncing: false,
                         sync_shown: false,
+                        frame_at: web_time::Instant::now(),
                     };
                     let activity = activity(&cache, &thread, Some(&root));
                     let mut effects = Vec::new();

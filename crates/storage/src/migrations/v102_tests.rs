@@ -25,7 +25,6 @@ fn upgrade_and_undo_rebuild_the_index_without_modifying_events() {
     let before = generation();
 
     apply_up_to(&db, 102).unwrap();
-    assert_eq!(version(), crate::history::index::REDUCER_VERSION);
     assert_eq!(version(), 8);
     assert_eq!(phase(), 0);
     assert!(generation() > before);

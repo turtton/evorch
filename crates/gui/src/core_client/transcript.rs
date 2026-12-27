@@ -26,6 +26,7 @@ use crate::theme::tokens::*;
 use crate::theme::widgets::{compact_controls, ghost, ghost_icon_button};
 use egui_commonmark::{TextMarksFn, TextPiece};
 
+pub(super) mod agent_inputs;
 pub(super) mod artifacts;
 pub(super) mod branching;
 mod cards;
@@ -112,6 +113,29 @@ fn thread_rows<'a>(
 pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
     rows_match(cache, thread, &branching::inheritance(cache, thread), drawn)
         || !composing::shown(cache, Scope::Thread(thread)).is_empty()
+}
+
+/// Whether this cut draws, in the view of `thread`, the row of the message sent as
+/// `submission` with its words: a row whose body is not read yet shows only that it is loading.
+pub(super) fn shows_submission(cache: &Cache, thread: &ThreadId, submission: &str) -> bool {
+    cache
+        .history
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .rev()
+        .any(|message| {
+            message.role == MessageRole::User
+                && message
+                    .submission_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == submission)
+                && cache.shows_in_thread(message)
+                && match &message.content {
+                    MessageContent::Inline { .. } => true,
+                    MessageContent::Body(body) => cache.bodies.contains_key(body.body_id.as_str()),
+                }
+        })
 }
 
 fn rows_match(
@@ -690,7 +714,10 @@ pub(super) fn render_transcript(
                             };
                             message_row(ui, scope, &mut bodies, cache, marked, message, effects);
                             view.visit(message_key(message), top, ui.cursor().min.y, true);
-                            ui.add_space(SP_2);
+                            // The lines of inputs that follow each other read as one list.
+                            if message.role != MessageRole::AgentInput {
+                                ui.add_space(SP_2);
+                            }
                         });
                     }
                     Item::Tools { rows, folded } => {
@@ -709,6 +736,19 @@ pub(super) fn render_transcript(
                                 cards::rows(ui, &mut env, &rows, view);
                             }
                             ui.add_space(SP_1);
+                        });
+                    }
+                    Item::Inputs(rows) => {
+                        units.draw(ui, id, &mut view, |ui, view| {
+                            let mut env = cards::Env {
+                                transcript_id,
+                                bodies: &mut bodies,
+                                cache,
+                                polls: &polls,
+                                chips,
+                                effects,
+                            };
+                            agent_inputs::group(ui, &mut env, &rows, view);
                         });
                     }
                     Item::Footer(boundary) => {
@@ -985,6 +1025,9 @@ enum Item<'a> {
         rows: Vec<&'a CommittedMessage>,
         folded: bool,
     },
+    /// Consecutive lane notifications of one run, also when there is only one: another that
+    /// follows it joins it without giving it another place.
+    Inputs(Vec<&'a CommittedMessage>),
 }
 
 impl Item<'_> {
@@ -997,6 +1040,7 @@ impl Item<'_> {
                 rows,
                 folded: false,
             } => ("tools-unit", rows[0]),
+            Self::Inputs(rows) => ("inputs-unit", rows[0]),
         };
         transcript.with((kind, row.run.as_str(), row.index.get()))
     }
@@ -1169,6 +1213,7 @@ fn drawn(message: &CommittedMessage) -> bool {
         MessageRole::TurnBoundary => false,
         MessageRole::Compaction => message.compaction.is_some(),
         MessageRole::Reminder => message.reminder.is_some(),
+        MessageRole::AgentInput => message.agent_input.is_some(),
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             !matches!(&message.content, MessageContent::Inline { text } if text.is_empty())
         }
@@ -1179,7 +1224,7 @@ fn drawn(message: &CommittedMessage) -> bool {
 fn is_run_card(message: &CommittedMessage) -> bool {
     matches!(
         message.role,
-        MessageRole::Artifacts | MessageRole::Compaction
+        MessageRole::Artifacts | MessageRole::Compaction | MessageRole::AgentInput
     ) || discord_rows::report_of(message).is_some()
         || discord_rows::intake::proposal_of(message).is_some()
         || discord_rows::intake::report_of(message).is_some()
@@ -1245,6 +1290,13 @@ fn items_with<'a>(
                 items.push(Item::Footer(message));
             }
             _ if is_aside(message) && open_run => trailing.push(message),
+            MessageRole::AgentInput if agent_inputs::is_grouped(message) => {
+                items.extend(trailing.drain(..).map(Item::Message));
+                match items.last_mut() {
+                    Some(Item::Inputs(rows)) if rows[0].run == message.run => rows.push(message),
+                    _ => items.push(Item::Inputs(vec![message])),
+                }
+            }
             MessageRole::Assistant | MessageRole::User => {
                 // The cards its run showed between its calls do not end its turn: the groups
                 // on either side of them fold with the message.
@@ -1254,6 +1306,7 @@ fn items_with<'a>(
                         Item::Message(card) if is_run_card(card) && card.run == message.run => {
                             group -= 1;
                         }
+                        Item::Inputs(rows) if rows[0].run == message.run => group -= 1,
                         _ => break,
                     }
                 }
@@ -1271,6 +1324,7 @@ fn items_with<'a>(
                             }
                             Item::Message(card) if is_run_card(card) && card.run == message.run => {
                             }
+                            Item::Inputs(rows) if rows[0].run == message.run => {}
                             _ => break,
                         }
                     }
@@ -1475,6 +1529,17 @@ fn message_row(
             compaction::card(ui, &mut env, message);
         }
         MessageRole::Reminder => super::reminders::card(ui, message, effects),
+        MessageRole::AgentInput => {
+            let mut env = cards::Env {
+                transcript_id,
+                bodies,
+                cache,
+                polls: &shell_output::Polls::default(),
+                chips,
+                effects,
+            };
+            agent_inputs::row(ui, &mut env, message);
+        }
         MessageRole::Artifacts => {
             let mut env = cards::Env {
                 transcript_id,
@@ -1772,7 +1837,7 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 Item::Message(message) => message,
-                Item::Tools { .. } | Item::Footer(_) => panic!("unexpected item"),
+                Item::Tools { .. } | Item::Inputs(_) | Item::Footer(_) => panic!("unexpected item"),
             })
             .collect();
         assert_eq!(visible, [&before, &after]);
@@ -1799,6 +1864,7 @@ mod tests {
                 .iter()
                 .map(|item| match item {
                     Item::Tools { folded, .. } => format!("calls(folded={folded})"),
+                    Item::Inputs(_) => "inputs".to_owned(),
                     Item::Message(m) => format!("{:?}", m.role),
                     Item::Footer(m) => format!("footer@{}", m.index.get()),
                 })
@@ -1825,7 +1891,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 Item::Tools { rows, folded } => Some((rows.len(), *folded)),
-                Item::Message(_) | Item::Footer(_) => None,
+                Item::Message(_) | Item::Inputs(_) | Item::Footer(_) => None,
             })
             .collect()
     }
@@ -1900,6 +1966,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Tools { .. } => "calls".to_owned(),
+                Item::Inputs(_) => "inputs".to_owned(),
                 Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
             })
             .collect();
@@ -1963,6 +2030,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Tools { .. } => "calls".to_owned(),
+                Item::Inputs(_) => "inputs".to_owned(),
                 Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
             })
             .collect();
@@ -2333,6 +2401,42 @@ mod tests {
         harness.get_by_label_contains("Reasoning").click();
         harness.run_steps(3);
         assert!(harness.state().requested.contains("why"));
+    }
+
+    // Given: a child's task and a delivery the person did not type, the latter with a body
+    // Then: each is one line naming its kind, sender and summary; the text is neither drawn as a
+    //       person's message nor asked for
+    #[test]
+    fn input_the_person_did_not_type_is_a_line_and_never_their_message() {
+        use egui_kittest::kittest::Queryable;
+        let presented = |index: u64, source: serde_json::Value, content: serde_json::Value| {
+            serde_json::from_value::<CommittedMessage>(serde_json::json!({
+                "thread": "thr", "run": "r", "index": index.to_string(), "role": "agent_input",
+                "content": content, "agent_input": source,
+            }))
+            .unwrap()
+        };
+        let mut harness = harness(history(vec![
+            presented(
+                0,
+                serde_json::json!({"kind": "task_prompt", "sender_run": "run-1", "summary": "Inspect the parser"}),
+                serde_json::json!({"type": "inline", "payload": {"text": "the whole delegated task"}}),
+            ),
+            presented(
+                1,
+                serde_json::json!({"kind": "lane_notification", "lane": "lane-run-2"}),
+                body("delivery"),
+            ),
+        ]));
+        harness.run_steps(3);
+        harness.get_by_label_contains("Task from run-1: Inspect the parser");
+        harness.get_by_label_contains("Lane notification from lane-run-2");
+        assert!(
+            harness
+                .query_by_label_contains("the whole delegated task")
+                .is_none()
+        );
+        assert!(harness.state().requested.is_empty());
     }
 
     // Given: an assistant reply and a person's message, each written in markdown

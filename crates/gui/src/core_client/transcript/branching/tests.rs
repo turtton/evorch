@@ -609,3 +609,73 @@ fn rows_read_before_a_failure_are_read_back_after_the_newest_page_is_read_again(
     assert_eq!(pull(&cache, &child), None);
     assert!(!cache.regains("parent"));
 }
+
+fn lane_notice(thread: &str, run: &str, index: u64) -> CommittedMessage {
+    let mut notice = row(thread, run, index, "agent_input", None);
+    notice.agent_input = Some(
+        serde_json::from_value(serde_json::json!({
+            "kind": "lane_notification", "topic": "ready", "lane": "lane-run-2",
+        }))
+        .unwrap(),
+    );
+    notice
+}
+
+// G12. Given: a conversation whose lane notifications stand on both sides of a completed turn's
+//      boundary, and a branch made there that has a notification of its own
+// Then: the branch inherits the ones before the boundary and none after it, the group the
+//       boundary cuts holds only those, and the branch's own does not join it
+#[test]
+fn a_branch_inherits_the_agent_inputs_before_its_point_only() {
+    let mut cache = cache_with_parent();
+    let mut rows = vec![
+        row("parent", "run-p", 0, "user", None),
+        row("parent", "run-p", 1, "assistant", None),
+        lane_notice("parent", "run-p", 2),
+        lane_notice("parent", "run-p", 3),
+        row("parent", "run-p", 4, "turn_boundary", Some(4)),
+        lane_notice("parent", "run-p", 5),
+        row("parent", "run-p", 6, "assistant", None),
+    ];
+    cache.history_page("parent", page(rows.clone(), None), false);
+    let groups = |rows: &[&CommittedMessage]| {
+        super::super::items(rows)
+            .into_iter()
+            .filter_map(|item| match item {
+                super::super::Item::Inputs(rows) => Some(keys(&rows)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let whole: Vec<_> = rows.iter().collect();
+    assert_eq!(
+        groups(&whole),
+        [keyed(&[("run-p", 2), ("run-p", 3), ("run-p", 5)])]
+    );
+
+    add_branch(&mut cache, "child", "parent", "run-p", 4);
+    let child = id("child");
+    let (inherited, _) = ready(inheritance(&cache, &child));
+    assert_eq!(
+        inherited,
+        keyed(&(0..=4).map(|i| ("run-p", i)).collect::<Vec<_>>())
+    );
+
+    let own = lane_notice("child", "run-c", 0);
+    cache
+        .runs
+        .insert("run-c".into(), run("run-c", "child", "orchestrator", None));
+    cache.history_page("child", page(vec![own], None), false);
+    let inherited = inheritance(&cache, &child);
+    let shown: Vec<_> = super::super::thread_rows(&cache, &child, &inherited).collect();
+    assert_eq!(
+        groups(&shown),
+        [keyed(&[("run-p", 2), ("run-p", 3)]), keyed(&[("run-c", 0)])]
+    );
+
+    // What the parent is told later never reaches the branch.
+    rows.push(lane_notice("parent", "run-p", 7));
+    cache.history_page("parent", page(rows, None), false);
+    let (inherited, _) = ready(inheritance(&cache, &child));
+    assert_eq!(inherited.len(), 5);
+}

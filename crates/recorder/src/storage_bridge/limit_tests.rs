@@ -122,6 +122,156 @@ async fn oversized_secret_text_is_rejected_whole_instead_of_hidden_by_splitting(
     assert_eq!(monitor.snapshot().persisted_events, 0);
 }
 
+const DISPLAY_ROW_CAP: u64 = 4096;
+
+fn presented(run: &str, text: String) -> Event {
+    Event::new(event_bus::MessageEvent::InputPresented {
+        run_id: run.into(),
+        source: event_bus::PresentedInput {
+            kind: event_bus::PresentedInputKind::Send,
+            topic: None,
+            summary: Some("summary".into()),
+            sender_run_id: Some("run-sender".into()),
+            sender_thread_id: None,
+            lane_id: None,
+            item_id: Some("msg-1".into()),
+            truncated_from_bytes: None,
+        },
+        text,
+    })
+}
+
+fn stored_len(kind: &EventKind) -> u64 {
+    serde_json::to_vec(kind).unwrap().len() as u64
+}
+
+fn capped_config(dir: &tempfile::TempDir, max_event_bytes: u64) -> StorageConfig {
+    StorageConfig {
+        db_path: dir.path().join("display.db"),
+        hard_limits: storage::HardLimits {
+            max_event_bytes,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The stored text and the size it was shortened from.
+fn display_row(kind: &EventKind) -> (&str, Option<u64>) {
+    let EventKind::Message(event_bus::MessageEvent::InputPresented { source, text, .. }) = kind
+    else {
+        panic!("expected a presented input")
+    };
+    (text, source.truncated_from_bytes)
+}
+
+// Given: display copies at the row limit, one byte over it, and cut inside multibyte and escaped
+//        text
+// Then: only a copy over the limit is shortened, to the longest prefix the row holds, and records
+//       the full size; the size that counts is the stored kind's, not the whole event's
+#[tokio::test]
+async fn an_oversized_display_copy_is_shortened_to_the_stored_row_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = capped_config(&dir, DISPLAY_ROW_CAP);
+    let storage = Storage::open(config.clone()).unwrap();
+    let db = Database::open(&config).unwrap();
+    let bus = Arc::new(EventBus::new(32));
+    let bridge = StorageBridge::new(storage.handle(), "session");
+    let monitor = bridge.monitor();
+    let task = spawn_test_bridge(&bus, bridge, Duration::from_secs(3600));
+
+    let room = (DISPLAY_ROW_CAP - stored_len(&presented("exact", String::new()).kind)) as usize;
+    let exact = presented("exact", "a".repeat(room));
+    assert_eq!(stored_len(&exact.kind), DISPLAY_ROW_CAP);
+    // The whole event is over the limit while its kind is within it.
+    assert!(serde_json::to_vec(&exact).unwrap().len() as u64 > DISPLAY_ROW_CAP);
+    let over = presented("over1", "a".repeat(room + 1));
+    assert_eq!(stored_len(&over.kind), DISPLAY_ROW_CAP + 1);
+    let texts = [
+        "a".repeat(room + 1),
+        "あ🦀".repeat(2000),
+        "\"\\\n\u{1}é".repeat(2000),
+    ];
+    bus.emit(exact.clone());
+    bus.emit(over);
+    bus.emit(presented("multi", texts[1].clone()));
+    bus.emit(presented("escap", texts[2].clone()));
+    drop(bus);
+    task.await.unwrap();
+
+    let rows = db.events_all_ordered().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[0].event.kind, exact.kind,
+        "a fitting copy is unchanged"
+    );
+    for (row, full) in rows[1..].iter().zip(&texts) {
+        assert!(stored_len(&row.event.kind) <= DISPLAY_ROW_CAP);
+        let (text, from) = display_row(&row.event.kind);
+        assert_eq!(from, Some(full.len() as u64));
+        assert!(full.starts_with(text));
+        let next = full[text.len()..].chars().next().unwrap();
+        let grown = format!("{text}{next}");
+        let mut kind = row.event.kind.clone();
+        let EventKind::Message(event_bus::MessageEvent::InputPresented { text, .. }) = &mut kind
+        else {
+            panic!("expected a presented input")
+        };
+        *text = grown;
+        assert!(
+            stored_len(&kind) > DISPLAY_ROW_CAP,
+            "one more would not fit"
+        );
+    }
+    assert_eq!(monitor.snapshot().failed_events, 0);
+}
+
+// Given: an oversized display copy with a secret past the cut, and a limit no copy fits
+// Then: neither is shortened: storage refuses the whole event as it does any other
+#[test]
+fn a_display_copy_that_cannot_be_shortened_safely_is_refused_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = capped_config(&dir, DISPLAY_ROW_CAP);
+    let storage = Storage::open(config.clone()).unwrap();
+    let mut bridge = StorageBridge::new(storage.handle(), "session");
+    // Built here so no token-shaped literal is in the source.
+    let secret = ["sk", "-", &"a".repeat(80)].concat();
+    let text = format!("{} {secret}", " word".repeat(2000));
+    let error = bridge.handle_event(&presented("secret", text)).unwrap_err();
+    assert!(
+        matches!(error, storage::StorageError::SecretDetected { .. }),
+        "{error}"
+    );
+    storage.close();
+    assert!(
+        Database::open(&config)
+            .unwrap()
+            .events_all_ordered()
+            .unwrap()
+            .is_empty()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = capped_config(&dir, 64);
+    let storage = Storage::open(config.clone()).unwrap();
+    let mut bridge = StorageBridge::new(storage.handle(), "session");
+    let error = bridge
+        .handle_event(&presented("tiny", "text ".repeat(100)))
+        .unwrap_err();
+    assert!(
+        matches!(error, storage::StorageError::LimitExceeded { .. }),
+        "{error}"
+    );
+    storage.close();
+    assert!(
+        Database::open(&config)
+            .unwrap()
+            .events_all_ordered()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn small_storage_limit_keeps_a_burst_and_splits_the_oversized_original_without_loss() {
     // Given: a cap fitting exactly two escaped chunks when measured like storage.

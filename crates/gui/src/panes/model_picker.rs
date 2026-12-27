@@ -13,7 +13,7 @@ use crate::model::model_picker::{
 };
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::{primary_button, surface_frame, switch};
+use crate::theme::widgets::{button_spinner, hidden_text, primary_button, surface_frame, switch};
 
 #[derive(Clone, Copy)]
 pub struct ModelPickerContext<'a> {
@@ -53,6 +53,9 @@ pub struct ButtonStyle<'a> {
     pub max_width: Option<f32>,
     /// Appended to the button's hover text on its own line.
     pub hover_note: Option<&'a str>,
+    /// The last choice is not settled: the button is off and shows a spinner of this name for
+    /// its label.
+    pub progress: Option<&'a str>,
 }
 
 /// [`model_picker`] with the button's width capped and its hover text extended.
@@ -62,7 +65,7 @@ pub fn model_picker_with(
     state: &mut ModelPickerState,
     style: ButtonStyle<'_>,
 ) -> Option<Option<ModelPreference>> {
-    let enabled = context.enabled && !context.profiles.is_empty();
+    let enabled = context.enabled && !context.profiles.is_empty() && style.progress.is_none();
     let label = context
         .preference
         .map(|preference| selection_label(preference, context.profiles))
@@ -79,7 +82,11 @@ pub fn model_picker_with(
     if let Some(note) = style.hover_note {
         hover = format!("{hover}\n{note}");
     }
-    let button = egui::Button::new(&label).truncate();
+    let button = match style.progress {
+        Some(_) => egui::Button::new(hidden_text(&label)),
+        None => egui::Button::new(&label),
+    }
+    .truncate();
     let button = match style.max_width {
         // The slot is allocated in the row's own layout, so a button that does not
         // fit beside its neighbours moves to the next row of a wrapping one.
@@ -102,6 +109,13 @@ pub fn model_picker_with(
         None => ui.add_enabled(enabled, button),
     }
     .on_hover_text(hover);
+    let button = match style.progress {
+        Some(progress) => {
+            button_spinner(ui, &button, progress);
+            button.on_disabled_hover_text(progress)
+        }
+        None => button,
+    };
     if button.clicked() {
         state.open(context.preference, context.profiles);
     }

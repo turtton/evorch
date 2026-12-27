@@ -519,6 +519,7 @@ fn views_golden() {
             ("tool".into(), tool_message()),
             ("artifacts".into(), artifacts_message()),
             ("turn_boundary".into(), boundary_message()),
+            ("agent_input".into(), agent_input_message()),
             (
                 "compaction_manual".into(),
                 compaction_message(CompactionOrigin::Manual),

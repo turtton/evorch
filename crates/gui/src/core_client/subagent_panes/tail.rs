@@ -70,6 +70,11 @@ pub fn tail(cache: &Cache, thread: &ThreadId, run: &RunId) -> Tail {
             match message.role {
                 MessageRole::TurnBoundary | MessageRole::Compaction | MessageRole::Reminder => {}
                 MessageRole::Tool => newest_first.extend(card_line(message)),
+                MessageRole::AgentInput => {
+                    newest_first.extend(message.agent_input.as_deref().map(|input| {
+                        crate::core_client::transcript::agent_inputs::line(cache, input)
+                    }))
+                }
                 MessageRole::Artifacts => {
                     if message.presentation.is_some() {
                         newest_first.push("Artifacts".to_owned());
@@ -325,5 +330,34 @@ mod tests {
         );
         let cache = cache_with(vec![inline(0, "reply"), boundary]);
         assert_eq!(lines(&cache), ["reply"]);
+    }
+
+    // G8. Given: a message from an agent whose text is not read, after a reply
+    // When: the tail is taken
+    // Then: the input is one line as its transcript row says it, and its text is not asked for
+    #[test]
+    fn an_agent_input_is_one_line_and_its_text_is_not_read() {
+        let mut input = body(1, "body-1");
+        input.role = MessageRole::AgentInput;
+        input.agent_input = Some(
+            serde_json::from_value(json!({
+                "kind": "steering", "sender_run": "run-2", "summary": "Do not edit",
+            }))
+            .unwrap(),
+        );
+        let mut cache = cache_with(vec![inline(0, "reply"), input]);
+        let lead = json!({
+            "id": "run-2", "thread": "t1", "role": "orchestrator", "phase": "running",
+            "revision": "1",
+        });
+        cache
+            .runs
+            .insert("run-2".into(), serde_json::from_value(lead).unwrap());
+        assert_eq!(
+            lines(&cache),
+            ["reply", "Steering from orchestrator run-2: Do not edit"]
+        );
+        let (thread, run) = ids();
+        assert_eq!(tail(&cache, &thread, &run).state, State::Ready);
     }
 }

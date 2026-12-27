@@ -20,9 +20,12 @@ pub struct CoreModelPicker {
     opened_in_new_draft: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct PickerAvailability {
     pub enabled: bool,
     pub suggest_effort: bool,
+    /// A choice is not settled yet: the name of the spinner on the button.
+    pub progress: Option<&'static str>,
 }
 
 /// The core's choices joined with what the model lists say of their models. A model list
@@ -148,6 +151,7 @@ impl CoreModelPicker {
             super::model_picker::ButtonStyle {
                 max_width: Some(MAX_BUTTON_WIDTH),
                 hover_note: Some(hover_note),
+                progress: availability.progress,
             },
         )
         .map(choice);
@@ -225,6 +229,7 @@ mod tests {
                             PickerAvailability {
                                 enabled: true,
                                 suggest_effort: false,
+                                progress: None,
                             },
                         );
                     });
@@ -283,6 +288,7 @@ mod tests {
                                 PickerAvailability {
                                     enabled: true,
                                     suggest_effort: false,
+                                    progress: None,
                                 },
                             );
                         });

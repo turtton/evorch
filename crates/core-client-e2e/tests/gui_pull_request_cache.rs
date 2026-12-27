@@ -17,10 +17,9 @@
 //!   off, the one manual notice the person asks for, sent twice under one id).
 //! * The notice is committed while no window is open (the announcement is lost to every
 //!   client). A window that connects afterwards restores the history from the core: the
-//!   answers come back in order, the notice is in the saved model input exactly once, and
-//!   a second read and a reconnect change neither the history nor the saved input. (The
-//!   core's history does not carry the notice as a card; the embedded window's card
-//!   recovery has no counterpart in the protocol.)
+//!   answers come back in order, the notice is in the saved model input exactly once and
+//!   the history shows it as one row of the input the user did not type, and a second read
+//!   and a reconnect change neither the history nor the saved input.
 //!
 //! Every wait is for an event of the core's bus, the operation the core announces, or a
 //! change of the client's state. Nextest detects hangs.
@@ -51,6 +50,7 @@ use workbench_protocol::namespaces::pull_requests::{
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::views::{AgentInputKind, CommittedMessage, MessageContent, MessageRole};
 use workbench_protocol::wire::Revision;
 use workspace_state::{
     ProjectId as StateProject, SidebarDocument, SidebarStore, ThreadId as StateThread, ThreadRecord,
@@ -325,6 +325,45 @@ fn chat(submission: &str, text: &str) -> SendChat {
     }
 }
 
+/// The restored history shows the adopted notice `id` as one agent input row, between the run's
+/// pushes and the answer to the notice, with the text the model was sent.
+fn assert_one_notice_row(history: &[String], id: &str, saved_messages: &str) {
+    let rows: Vec<CommittedMessage> = history
+        .iter()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    let inputs: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.role == MessageRole::AgentInput)
+        .collect();
+    let [(at, row)] = inputs[..] else {
+        panic!("one row for the notice: {history:#?}");
+    };
+    assert!(
+        rows[at - 1].role == MessageRole::Tool && history[at + 1].contains("answer-two"),
+        "the notice keeps its place: {history:#?}"
+    );
+    let source = row.agent_input.as_deref().unwrap();
+    assert_eq!(source.kind, AgentInputKind::HarnessNotice);
+    assert_eq!(source.item_id.as_deref(), Some(id));
+    assert_eq!(
+        source.summary.as_deref(),
+        Some("github.com/owner/repo#7: checks failed")
+    );
+    assert_eq!(source.sender_run, None);
+    let MessageContent::Inline { text } = &row.content else {
+        panic!("the notice is short");
+    };
+    let sent: Vec<providers::Message> = serde_json::from_str(saved_messages).unwrap();
+    assert!(
+        sent.iter().flat_map(|message| &message.content).any(
+            |block| matches!(block, providers::ContentBlock::Text { text: input } if input == text)
+        ),
+        "the row shows the model's input: {text}"
+    );
+}
+
 /// The run of the next turn the core completes.
 async fn turn_completed(events: &mut event_bus::EventReceiver) -> String {
     loop {
@@ -595,6 +634,7 @@ auto_fix_enabled = {auto}
     // no window open, so no client is told of it.
     window.close().await;
     let answered = saved_input(&db, &run);
+    let mut adopted = Vec::new();
     if manual {
         gate.release_ok(failing(&head));
         loop {
@@ -609,8 +649,21 @@ auto_fix_enabled = {auto}
         }
         assert_eq!(completions(&mock).len(), 1, "a stored head sends nothing");
     } else {
+        let mut adoptions = core.runtime.event_bus().subscribe();
         gate.release_ok(failing(&head));
         turn_completed(&mut turns).await;
+        adopted.extend(
+            adoptions
+                .drain_pending_snapshot()
+                .into_iter()
+                .filter_map(|event| match event.kind {
+                    EventKind::Lifecycle(LifecycleEvent::HarnessNoticeDelivered {
+                        notification_id,
+                        ..
+                    }) => Some(notification_id),
+                    _ => None,
+                }),
+        );
         // TurnCompleted is live; the recorder may still be writing the rows the
         // restored window will query.
         core.flush_retention_events_for_test().unwrap();
@@ -641,19 +694,22 @@ auto_fix_enabled = {auto}
             position("answer-one").unwrap() < position("answer-two").unwrap(),
             "the answers are restored in order: {history:#?}"
         );
-        assert!(
-            history.iter().filter(|row| row.contains(MARKER)).count() <= 1,
-            "a notice shown in the history is shown once: {history:#?}"
-        );
-        assert_eq!(window.history().await, history, "a second read is the same");
+        let [notice] = &adopted[..] else {
+            panic!("one notice was adopted: {adopted:?}");
+        };
+        assert_one_notice_row(&history, notice, &saved.0);
+        let again = window.history().await;
+        assert_one_notice_row(&again, notice, &saved.0);
+        assert_eq!(again, history, "a second read is the same");
         let projections = window.shared.lock().unwrap().projection;
         window.actions.send(Action::Reconnect).await.unwrap();
         window
             .until(|state| state.connected && state.projection > projections)
             .await;
+        let reconnected = window.history().await;
+        assert_one_notice_row(&reconnected, notice, &saved.0);
         assert_eq!(
-            window.history().await,
-            history,
+            reconnected, history,
             "a reconnect restores the same history"
         );
         assert_eq!(

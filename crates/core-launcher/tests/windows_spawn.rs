@@ -359,8 +359,21 @@ async fn t1_a_started_core_adopts_the_election_and_is_connected() {
 async fn t2_racing_clients_start_one_core() {
     let rig = Rig::new();
     rig.events.hold("adopted");
+    // PipeListener::accept installs the next control pipe instance before we
+    // see client-start. Serialize only setup, then let both launchers race.
+    rig.events.hold("client-start");
     let mut a = rig.client("a");
+    tokio::select! {
+        () = rig.events.until(|e| e.count("client-start") == 1) => {}
+        () = a.ended_early() => {}
+    }
     let mut b = rig.client("b");
+    tokio::select! {
+        () = rig.events.until(|e| e.count("client-start") == 2) => {}
+        () = a.ended_early() => {}
+        () = b.ended_early() => {}
+    }
+    rig.events.release("client-start");
     // The winner's core waits with the election; the loser says it waits.
     tokio::select! {
         () = rig.events.until(|e| e.count("adopted") == 1 && e.count("waiting-launch") > 0) => {}

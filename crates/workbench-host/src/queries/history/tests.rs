@@ -110,6 +110,7 @@ impl LegacyScanner {
             compaction: None,
             reminder: None,
             discord_report: None,
+            agent_input: None,
         };
         *index += 1;
         Some(raw)
@@ -194,6 +195,7 @@ impl LegacyScanner {
             compaction: None,
             reminder: None,
             discord_report: None,
+            agent_input: None,
         };
         *index += 1;
         Some(raw)
@@ -370,6 +372,7 @@ fn fixed_digest_matches_vector_oracle_at_parts_boundaries() {
                         compaction: None,
                         reminder: None,
                         discord_report: None,
+                        agent_input: None,
                     });
                 assert_eq!(
                     serde_json::to_value(actual).unwrap(),
@@ -627,6 +630,8 @@ enum Op {
     /// Accepted at the clock of the next row.
     InputAtNext(&'static str),
     Reminder(&'static str),
+    /// The display copy of an input the runtime added to the run's context.
+    Presented(&'static str),
     Say(&'static str),
     Reason(&'static str),
     Compacted,
@@ -686,6 +691,24 @@ impl Transcript {
             Op::Input(id) => input(id, at),
             Op::InputAtNext(id) => input(id, at + 10),
             Op::Reminder(id) => self.remind(run, id, at),
+            Op::Presented(text) => append(
+                &self.store,
+                at,
+                MessageEvent::InputPresented {
+                    run_id: run.into(),
+                    source: event_bus::PresentedInput {
+                        kind: event_bus::PresentedInputKind::Send,
+                        topic: None,
+                        summary: None,
+                        sender_run_id: None,
+                        sender_thread_id: None,
+                        lane_id: None,
+                        item_id: None,
+                        truncated_from_bytes: None,
+                    },
+                    text: text.into(),
+                },
+            ),
             Op::Say(text) => append(
                 &self.store,
                 at,
@@ -938,6 +961,12 @@ fn inputs_follow_the_calls_running_when_they_were_accepted() {
             ],
             &["A", "reminder", "in", "x"],
         ),
+        // A shown input is not the model's output: the accepted input still waits for `A`.
+        (
+            "presented-while-running",
+            &[Start("A"), Input("in"), Presented("shown"), Done("A")],
+            &["shown", "A", "in"],
+        ),
     ];
     let t = Transcript::new();
     for (run, ops, _) in cases {
@@ -958,6 +987,31 @@ fn inputs_follow_the_calls_running_when_they_were_accepted() {
     scanner.commit(step);
     let committed = committed_messages(&t.db, &runs, through).unwrap();
     assert_eq!(per_run(&published), per_run(&committed));
+    // The index places the shown input and the accepted one as the folds above do.
+    t.store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "presented".into(),
+            root_run_id: Some("presented-while-running".into()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let HistoryRead::Indexed { page, .. } = read_history(
+        &t.db,
+        &Pager::default(),
+        &ReadCommittedHistory {
+            direction: Default::default(),
+            thread: ThreadId::new("presented").unwrap(),
+            run: None,
+            page: Default::default(),
+        },
+        "scope",
+    )
+    .unwrap() else {
+        panic!("the appended rows are indexed");
+    };
+    let indexed: Vec<RawMessage> = page.items.into_iter().map(RawMessage::from).collect();
+    assert_eq!(shown(&indexed), ["shown", "A", "in"]);
 }
 
 /// What a client of one run's scanner shows.

@@ -632,6 +632,7 @@ mod tests {
             wire::{Sequence, UnixMillis},
         };
         CommittedMessage {
+            agent_input: None,
             thread: ThreadId::new("thr-1").unwrap(),
             run: RunId::new("run-a").unwrap(),
             index: Sequence(index),

@@ -12,6 +12,7 @@ use crate::ids::{
     ApprovalId, BodyId, PageCursor, ProjectId, QuestionGroupId, QuestionId, RunId, SubmissionId,
     ThreadId,
 };
+use crate::lane_attention::LaneId;
 use crate::limits::{
     MAX_INLINE_MESSAGE_BYTES, MAX_LEAD_NOTE_BYTES, MAX_NAME_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS,
     MAX_PAGE_SIZE, MAX_QUESTION_BODY_BYTES, MAX_QUESTION_CONTEXT_REPORTS, MAX_QUESTION_GROUP_SIZE,
@@ -578,6 +579,70 @@ pub enum MessageRole {
     Compaction,
     /// An accepted scheduled input. The row carries its body and verified delivery metadata.
     Reminder,
+    /// Input the run's user did not type: another agent's message, a delivery or a delegated
+    /// task. The row carries an [`AgentInputView`].
+    AgentInput,
+}
+
+/// Where the text of a [`MessageRole::AgentInput`] row came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInputKind {
+    TaskPrompt,
+    LaneBrief,
+    Handoff,
+    Send,
+    Reply,
+    Steering,
+    CompletionNotice,
+    QuestionNotice,
+    ParentAnswer,
+    LaneAnswer,
+    LaneNotification,
+    WorkspaceUpdate,
+    HarnessNotice,
+    /// A kind this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// What a [`MessageRole::AgentInput`] row shows besides its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInputView {
+    pub kind: AgentInputKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// One line about the input; absent when the writer had nothing to build one from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<LaneId>,
+    /// The id of the delivered item, such as a message, question or notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// Present when the content is a shortened copy: the size of the full text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_from_bytes: Option<ByteOffset>,
+}
+
+impl AgentInputView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        for (field, value, max) in [
+            ("topic", &self.topic, MAX_NAME_BYTES),
+            ("summary", &self.summary, MAX_TITLE_BYTES),
+            ("item_id", &self.item_id, MAX_NAME_BYTES),
+        ] {
+            if let Some(value) = value {
+                check_bytes(field, value, max, false)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What started the compaction a [`MessageRole::Compaction`] row records.
@@ -739,11 +804,30 @@ pub struct CommittedMessage {
     /// Present exactly on `Reminder` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<Box<ReminderDeliveryView>>,
+    /// Present exactly on `AgentInput` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_input: Option<Box<AgentInputView>>,
 }
 
 impl CommittedMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.content.validate("content")?;
+        match (self.role, &self.agent_input) {
+            (MessageRole::AgentInput, Some(input)) => input.validate()?,
+            (MessageRole::AgentInput, None) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "agent_input",
+                    reason: "an agent input row must describe its source",
+                });
+            }
+            (_, Some(_)) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "agent_input",
+                    reason: "only an agent input row describes a source",
+                });
+            }
+            (_, None) => {}
+        }
         if self.submission_id.is_some() && self.role != MessageRole::User {
             return Err(ValidationError::Inconsistent {
                 field: "submission_id",

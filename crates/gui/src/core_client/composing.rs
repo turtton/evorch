@@ -127,6 +127,7 @@ mod tests {
     fn message(run: &str, role: MessageRole) -> CommittedMessage {
         let (thread, run) = ids(run);
         CommittedMessage {
+            agent_input: None,
             thread,
             run,
             role,

@@ -86,7 +86,8 @@ pub(super) async fn resend<T: HttpTransport, S: KvStore>(
     update(shared, ctx, |s| match outcome {
         Resend::Posted(Ok(_)) | Resend::Settled(Ok(_)) => {
             s.outcome_unknown.remove(request.as_str());
-            s.web_outbox.settled_request(&request);
+            s.web_outbox
+                .accepted_request(&request, web_time::Instant::now());
             s.status = "Accepted".into();
         }
         Resend::Posted(Err(ClientError::Transport(TransportError::OutcomeUnknown { .. }))) => {

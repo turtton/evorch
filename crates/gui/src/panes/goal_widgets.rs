@@ -11,7 +11,10 @@ use crate::panes::pull_request_widgets::{
     BarChoice, PullRequestBand, chip_cluster, description_max, drawer as drawer_in_band,
     paint_notch, pull_request_row,
 };
-use crate::theme::widgets::{icon_button, labeled};
+use crate::theme::widgets::{
+    accessible, icon_button, labeled, pending_button, pending_icon_button,
+    status_lines_keeping_room,
+};
 use crate::theme::{icons, tokens::*};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,18 @@ pub struct GoalBandView<'a> {
     pub findings: &'a [String],
     pub original_request: Option<&'a str>,
     pub usage: Option<GoalUsageView>,
+    pub press: GoalPress<'a>,
+}
+
+/// What the two switches show of presses that are not settled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GoalPress<'a> {
+    /// The review switch waits: the name of its spinner.
+    pub review: Option<&'static str>,
+    /// The goal checks switch waits: the name of its spinner.
+    pub checks: Option<&'static str>,
+    /// Why nothing happened, or that an outcome is not known.
+    pub lines: [Option<&'a str>; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,19 +338,18 @@ fn goal_row(
                 } else {
                     "Pause goal checks"
                 };
-                if icon_button(
-                    ui,
-                    if goal.checks_paused {
-                        icons::PLAY
-                    } else {
-                        icons::PAUSE
-                    },
-                    label,
-                )
-                .on_hover_text(
-                    "Controls completion checks and review. The working agent keeps running.",
-                )
-                .clicked()
+                let icon = if goal.checks_paused {
+                    icons::PLAY
+                } else {
+                    icons::PAUSE
+                };
+                if let Some(progress) = goal.press.checks {
+                    pending_icon_button(ui, icon, label, progress);
+                } else if icon_button(ui, icon, label)
+                    .on_hover_text(
+                        "Controls completion checks and review. The working agent keeps running.",
+                    )
+                    .clicked()
                 {
                     action = Some(GoalAction::ChecksPaused {
                         thread_id: goal.thread_id.to_owned(),
@@ -348,7 +362,9 @@ fn goal_row(
                 } else {
                     "Enable independent review before completion"
                 };
-                let color = if goal.review_enabled {
+                let color = if goal.press.review.is_some() {
+                    egui::Color32::TRANSPARENT
+                } else if goal.review_enabled {
                     palette().ACCENT_FG
                 } else {
                     palette().TEXT
@@ -360,6 +376,11 @@ fn goal_row(
                 )
                 .selected(goal.review_enabled)
                 .min_size(egui::vec2(ROW_DENSE - SP_1, ROW_DENSE - SP_1));
+                if let Some(progress) = goal.press.review {
+                    let response = pending_button(ui, button, progress);
+                    accessible(&response, label);
+                    return;
+                }
                 let response = labeled(ui.add(button), label);
                 ui.painter().text(
                     response.rect.center() + egui::vec2(0.0, 2.0),
@@ -390,6 +411,9 @@ fn goal_row(
             response.on_hover_text(goal.objective);
         });
     });
+    let waits = goal.press.review.is_some() || goal.press.checks.is_some();
+    let place = egui::Id::unique(("goal-lines", goal.thread_id, goal.goal_id));
+    status_lines_keeping_room(ui, place, goal.press.lines.into_iter().flatten(), waits);
     action
 }
 
@@ -465,6 +489,7 @@ mod tests {
             findings: &[],
             original_request: None,
             usage: None,
+            press: Default::default(),
         }
     }
 

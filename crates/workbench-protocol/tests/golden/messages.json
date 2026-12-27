@@ -1,4 +1,22 @@
 {
+  "agent_input": {
+    "agent_input": {
+      "item_id": "msg-4",
+      "kind": "completion_notice",
+      "sender_run": "run-2",
+      "summary": "finished: parser fixed"
+    },
+    "content": {
+      "payload": {
+        "text": "[agent-message id=msg-4]\nparser fixed"
+      },
+      "type": "inline"
+    },
+    "index": "20",
+    "role": "agent_input",
+    "run": "run-1",
+    "thread": "thr-1"
+  },
   "artifacts": {
     "content": {
       "payload": {
