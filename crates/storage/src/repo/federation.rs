@@ -889,6 +889,8 @@ pub fn open_lane(conn: &Connection, open: &FederatedOpen) -> Result<FederatedOpe
             return Err(reject("federation_requires_managed"));
         }
         let creation = crate::repo::lanes::create_in(tx, new)?;
+        // A peer never opens a cloud lane; a retry must not adopt one either.
+        crate::repo::cloud_environments::bind_in(tx, &creation, None)?;
         tx.execute(
             "INSERT OR IGNORE INTO federation_lanes(remote_lane_id,peer_id,local_lane_id,state) VALUES (?1,?2,?3,'active')",
             params![creation.lane.lane_id, peer, open.local_lane_id],
