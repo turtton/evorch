@@ -7,6 +7,12 @@ pub(crate) use imp::*;
 mod imp {
     use std::io;
 
+    use crate::sync::unix::case::CaseMode;
+
+    pub(crate) fn case_mode() -> Option<CaseMode> {
+        None
+    }
+
     pub(crate) fn before_open(_path: &[u8]) {}
 
     pub(crate) fn read_fault(_path: &[u8]) -> io::Result<()> {
@@ -22,6 +28,8 @@ mod imp {
     use std::collections::BTreeMap;
     use std::io;
 
+    use crate::sync::unix::case::CaseMode;
+
     /// What the walk of the current thread meets. Paths are relative to the root.
     #[derive(Default)]
     pub(crate) struct Hooks {
@@ -32,8 +40,10 @@ mod imp {
         pub(crate) fail_read: Option<String>,
         /// Runs before every read of the content of a file.
         pub(crate) on_chunk: Option<Box<dyn FnMut()>>,
-        /// Lines handed to the matcher, by ignore file.
+        /// Lines handed to the matchers, by ignore file; each once, however many matchers.
         pub(crate) pattern_lines: BTreeMap<String, u64>,
+        /// Takes the place of what the volume of the root answers.
+        pub(crate) case_mode: Option<CaseMode>,
     }
 
     thread_local! {
@@ -42,6 +52,10 @@ mod imp {
 
     pub(crate) fn with<T>(change: impl FnOnce(&mut Hooks) -> T) -> T {
         HOOKS.with_borrow_mut(change)
+    }
+
+    pub(crate) fn case_mode() -> Option<CaseMode> {
+        with(|hooks| hooks.case_mode)
     }
 
     pub(crate) fn before_open(path: &[u8]) {

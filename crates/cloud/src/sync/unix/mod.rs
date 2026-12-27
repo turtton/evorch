@@ -1,5 +1,6 @@
 //! The descriptor-relative walk behind [`super::enumerate`].
 
+pub(super) mod case;
 mod collector;
 pub(super) mod git;
 pub(super) mod hook;
@@ -25,7 +26,8 @@ pub(super) fn enumerate(
 ) -> Result<Enumeration, EnumerateError> {
     let root = root::open(path)?;
     let layout = git::Layout::new(PathBuf::from(root.identity.key.as_str()), &root.directory);
-    let mut rules = rules::RuleStack::default();
+    // Decided once, before any rule is compiled, and held for the whole enumeration.
+    let mut rules = rules::RuleStack::new(case::of(&root.directory.fd));
     // One for the enumeration: resolving the root below its repository lists names too.
     let mut names = list::NameBudget::default();
     let repo = repository(

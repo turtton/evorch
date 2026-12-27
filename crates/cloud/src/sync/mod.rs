@@ -11,6 +11,13 @@
 //! `.ignore` over `.gitignore`, the nearest directory first in each, then the `info/exclude` of
 //! the repository that holds the root. Only Unix is supported.
 //!
+//! Patterns match names as the volume of the root compares them, as far as that is known from
+//! the root itself (macOS `fpathconf`; the casefold flag on ext2, ext3, ext4 and f2fs). Where
+//! case is ignored, ASCII letters match without case, in `!` patterns too. Where it is not
+//! known, a path is sent only when both readings send it, so more is excluded than on a volume
+//! that is known to tell case apart. Volumes mixed below one root, letters outside ASCII and
+//! Unicode normalisation are not covered.
+//!
 //! A project whose git layout would put git metadata into the manifest is refused, even where
 //! the entry that shows it is ignored: a `.git` that is a link, a special file or a broken
 //! gitfile; a git or common directory inside the project other than below a `.git`; a root

@@ -775,6 +775,15 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/ci-shared
         run: scripts/guard-cargo.sh run -p runtime -p tools --test shell_escalation_sandboxed --test allowed_directories --test thread_read_dirs --test exec_suite --locked --run-ignored only -E 'binary(=shell_escalation_sandboxed) | binary(=allowed_directories) | binary(=thread_read_dirs) | (binary(=exec_suite) & (test(/^two_layer::/) | test(/^production_sandbox::/)))' --success-output immediate --no-tests fail
+      # ADR 0056: the cloud sync cases that need a volume that tells case apart. They are
+      # ignored elsewhere; each one first shows without the product that the volume does.
+      - name: Cloud sync cases on a case-sensitive volume (ADR 0056)
+        if: matrix.group == 'storage-tools' && matrix.shard == 1
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+        run: |
+          stat -f -c 'temporary filesystem: %T' "${TMPDIR:-/tmp}"
+          scripts/guard-cargo.sh run -p cloud --lib --locked --run-ignored only -E 'test(/^sync::tests::case::on_a_case_sensitive_volume::/)' --success-output immediate --no-tests fail
       - name: Remaining tests
         env:
           CARGO_TARGET_DIR: target/ci-shared
