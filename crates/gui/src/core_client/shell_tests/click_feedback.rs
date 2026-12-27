@@ -8,14 +8,16 @@ use web_time::Instant;
 use workbench_protocol::commands::{ApprovalDecision, Command, CommandReply};
 use workbench_protocol::envelope::{ReplyPayload, ReplyResult, RequestBody};
 use workbench_protocol::events::UiEvent;
-use workbench_protocol::ids::RunId;
+use workbench_protocol::ids::{ApprovalId, RunId};
 use workbench_protocol::namespaces::{
-    ApprovalsCommand, ConversationCommand, ExecutionCommand, ExecutionEvent, ExecutionQuery,
-    ExecutionReply, QuestionsCommand,
+    ApprovalsCommand, ApprovalsEvent, ConversationCommand, ExecutionCommand, ExecutionEvent,
+    ExecutionQuery, ExecutionReply, QuestionsCommand,
 };
 use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::views::ApprovalState;
 use workbench_protocol::wire::Revision;
 
+use super::super::click_ops::{Kind, Target};
 use super::super::connection::click_support::{
     Answer, apply, deliver, deliver_behind, deliver_read, read_refused,
 };
@@ -758,4 +760,90 @@ fn a_continue_that_no_event_settles_is_settled_by_one_read_of_the_run_it_named()
     judge_at(&mut screen, overdue());
     screen.harness.get_by_label("Continuing…");
     assert!(reads(&mut screen).is_empty());
+}
+
+fn approval_1() -> Target {
+    Target::Approval(ApprovalId::new("ap-1").unwrap())
+}
+
+fn approval_state(screen: &Screen) -> ApprovalState {
+    screen.shared.lock().unwrap().cache.approvals["ap-1"].state
+}
+
+/// The press is over and nothing says that the decision did or did not happen.
+fn decision_settled(screen: &Screen) {
+    {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.clicks.pending(&approval_1()), None);
+        assert_eq!(shared.clicks.note(&approval_1()), None);
+    }
+    for line in [
+        "not confirmed",
+        "unconfirmed",
+        "Not approved",
+        "Not rejected",
+    ] {
+        assert!(!shows(screen, line), "{line}");
+    }
+}
+
+// Given: a tool approval
+// When: a decision is accepted, with its event after the reply or before it
+// Then: the press waits for the event and settles by it; nothing is read or sent again
+#[test]
+fn an_accepted_decision_waits_for_its_event_and_is_never_read() {
+    for reply_first in [true, false] {
+        for (label, progress, kind, decided) in [
+            (
+                "Approve",
+                "Approving…",
+                Kind::Approve,
+                ApprovalState::Approved,
+            ),
+            ("Reject", "Rejecting…", Kind::Reject, ApprovalState::Denied),
+        ] {
+            let mut screen = open(RunPhase::WaitingForApproval);
+            let (command, _) = press(&mut screen, label, progress);
+            let mut approval = screen.shared.lock().unwrap().cache.approvals["ap-1"].clone();
+            approval.state = decided;
+            approval.revision = Revision(approval.revision.get() + 1);
+            let events = vec![UiEvent::Approvals(ApprovalsEvent::ApprovalChanged {
+                approval,
+            })];
+            if reply_first {
+                answer(&mut screen, command, Answer::Accept);
+                judge_at(&mut screen, overdue());
+                assert_eq!(
+                    screen.shared.lock().unwrap().clicks.pending(&approval_1()),
+                    Some(kind)
+                );
+                assert_eq!(approval_state(&screen), ApprovalState::Pending);
+                assert!(reads(&mut screen).is_empty());
+                apply(&screen.shared, events);
+            } else {
+                deliver_behind(&screen.shared, &screen.harness.ctx, command, events);
+            }
+            screen.harness.run_steps(8);
+
+            decision_settled(&screen);
+            assert_eq!(approval_state(&screen), decided);
+            assert!(reads(&mut screen).is_empty(), "reply first: {reply_first}");
+        }
+    }
+}
+
+// Given: a decision whose reply was lost
+// When: the state is read again and no longer has that approval, as it is no longer pending
+// Then: the press is over without saying what happened, and nothing is sent again
+#[test]
+fn a_lost_decision_whose_new_cut_has_no_such_approval_settles() {
+    let mut screen = open(RunPhase::WaitingForApproval);
+    let (command, _) = press(&mut screen, "Approve", "Approving…");
+    answer(&mut screen, command, Answer::Lose);
+
+    screen.shared.lock().unwrap().cache.approvals.remove("ap-1");
+    read_again(&mut screen);
+
+    decision_settled(&screen);
+    assert!(commands(&mut screen).is_empty());
 }

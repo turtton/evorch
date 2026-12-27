@@ -183,7 +183,14 @@ struct State {
     subscribers: Vec<Subscriber>,
     snapshots: VecDeque<Frozen>,
     answer_provenance: BTreeMap<String, Provenance>,
+    /// Approvals a command decided, with the generation of that command. Every refresh reads
+    /// them from the registry like the published ones until one that covers the generation
+    /// publishes, so a decision no refresh saw pending is not lost to a lag of the registry's
+    /// channel or to a read that runs before the model task (#2148).
+    decided: Vec<(sandbox::approval::ApprovalId, u64)>,
 }
+/// The registry keeps this many terminal tombstones: an older decision cannot be read again.
+const DECIDED_MAX: usize = 1024;
 impl State {
     fn expire_snapshots(&mut self) {
         let now = tokio::time::Instant::now();
@@ -796,6 +803,7 @@ impl Projection {
                 subscribers: vec![],
                 snapshots: VecDeque::new(),
                 answer_provenance: BTreeMap::new(),
+                decided: Vec::new(),
             }),
             background,
             tasks: tokio::sync::Mutex::default(),
@@ -834,7 +842,10 @@ impl Projection {
                 let change = tokio::select! {
                     biased;
                     _ = model_phase.wait_for(|phase| *phase == BackgroundPhase::Stopping) => break,
-                    () = tokio::time::sleep_until(if command_waits { tokio::time::Instant::now() } else { ready_at }), if pending.dirty => Change::Refresh,
+                    // A command's refresh takes no timer at all: a timer for "now" is not
+                    // ready until the next tick and loses to input that is.
+                    () = async move { if !command_waits { tokio::time::sleep_until(ready_at).await } },
+                        if pending.dirty => Change::Refresh,
                     change = async {
                         tokio::select! {
                             e = events.recv(), if !pending.closed && pending.activities.len() < MAX_REFRESH_WAKEUPS => Change::Event(e),
@@ -1074,6 +1085,20 @@ impl Projection {
         self.models_wake.notify_one();
     }
 
+    /// As `command_changed_models`, for a decided approval: the identity is recorded with the
+    /// command's generation under the one state lock, so a refresh that covers it reads it.
+    pub(crate) fn approval_decided(&self, id: sandbox::approval::ApprovalId) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.decided.len() >= DECIDED_MAX {
+                state.decided.remove(0);
+            }
+            let generation = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+            state.decided.push((id, generation));
+        }
+        self.models_wake.notify_one();
+    }
+
     fn has_unpublished_command(&self) -> bool {
         self.published.load(Ordering::SeqCst) < self.requested.load(Ordering::SeqCst)
     }
@@ -1199,12 +1224,6 @@ impl Projection {
         reader: Option<crate::areas::workspace::SidebarArchiveReader>,
     ) {
         self.model_refresh.lock().unwrap().reminder_archive = reader;
-    }
-    pub(crate) fn approval_changed(
-        &self,
-        id: &sandbox::approval::ApprovalId,
-    ) -> Result<(), WorkbenchError> {
-        self.refresh_models_observed(std::slice::from_ref(id))
     }
     fn refresh_models_observed(
         &self,
@@ -1378,6 +1397,7 @@ impl Projection {
                 value: old.id.as_str().to_owned(),
             })
             .chain(observed.iter().cloned())
+            .chain(state.decided.iter().map(|(id, _)| id.clone()))
         {
             if let Some(a) = self
                 .registry
@@ -1495,6 +1515,7 @@ impl Projection {
         state.models = next;
         state.models_ready = true;
         self.published.fetch_max(covers, Ordering::SeqCst);
+        state.decided.retain(|(_, generation)| *generation > covers);
         *self.status.lock().unwrap() = state.models.status();
         // Refresh, visibility, revocation and publication are one boundary: the
         // state lock is held throughout. A true removal supersedes the scoped

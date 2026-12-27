@@ -1243,10 +1243,12 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "ignore",
  "libc",
  "log",
  "rcgen",
  "reqwest 0.12.28",
+ "rustix 1.1.4",
  "sandbox",
  "secret-guard",
  "serde",
@@ -1271,6 +1273,8 @@ version = "0.1.0"
 dependencies = [
  "cloud",
  "config",
+ "storage",
+ "tempfile",
 ]
 
 [[package]]

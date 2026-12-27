@@ -220,20 +220,56 @@ impl Window {
         }
     }
 
-    fn until(&self, ready: impl Fn(&Shared) -> bool) {
+    /// Waits for `ready`. `step` is printed first, so that a test the runner cuts off names the
+    /// wait it stopped in.
+    fn until(&self, step: &str, ready: impl Fn(&Shared) -> bool) {
+        waiting(step);
         let shared = self.shared.clone();
-        self.runtime.block_on(async move {
-            let changed = shared.lock().unwrap().changed.clone();
-            loop {
-                let notified = changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if ready(&shared.lock().unwrap()) {
-                    return;
+        self.runtime.block_on(changes_until(shared, ready));
+    }
+
+    /// [`Self::until`] for a wait inside the update's flow: it fails, naming `step`, as soon as
+    /// the flow has ended or waits for a choice without `ready` having become true.
+    fn until_in_flow(&self, step: &str, ready: impl Fn(&Shared) -> bool) {
+        waiting(step);
+        let shared = self.shared.clone();
+        self.runtime.block_on(changes_until(shared, |s| {
+            ready(s) || stopped_flow(s).is_some()
+        }));
+        let state = self.shared.lock().unwrap();
+        if !ready(&state) {
+            panic!("{step}: {}", stopped_flow(&state).unwrap_or_default());
+        }
+    }
+
+    /// Opens `gate` for writing, which waits for the held script to open it for reading, and lets
+    /// the script go on. It fails, naming `step`, if the update's flow stops before.
+    fn open_gate(&self, step: &str, gate: &Path) {
+        waiting(step);
+        let (sender, opened) = tokio::sync::oneshot::channel();
+        let gate = gate.to_path_buf();
+        // Only the open waits here; `go` is written below, after the open was seen, so that the
+        // script cannot go on (and the update end) before this wait knows the gate was opened.
+        std::thread::spawn(move || {
+            let _ = sender.send(std::fs::OpenOptions::new().write(true).open(&gate));
+        });
+        let shared = self.shared.clone();
+        let opened = self.runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                file = opened => Ok(file.expect("the gate's opener ran").expect("the gate opened")),
+                () = changes_until(shared.clone(), |s| stopped_flow(s).is_some()) => {
+                    Err(stopped_flow(&shared.lock().unwrap()).unwrap_or_default())
                 }
-                notified.await;
             }
         });
+        match opened {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(b"go\n").expect("the gate was written");
+            }
+            Err(why) => panic!("{step}: the update stopped before the script read its gate: {why}"),
+        }
     }
 
     fn send(&self, action: UpdateAction) {
@@ -278,9 +314,11 @@ impl Window {
                 self.runtime
                     .spawn(serve(launcher, rx, shared, egui::Context::default())),
             );
-        self.until(|s| s.connected);
+        self.until("the window to connect", |s| s.connected);
         self.send(UpdateAction::Targets);
-        self.until(|s| s.update.targets.is_some() || s.update.unavailable);
+        self.until("the update targets", |s| {
+            s.update.targets.is_some() || s.update.unavailable
+        });
         {
             let state = self.shared.lock().unwrap();
             let targets = state
@@ -299,7 +337,9 @@ impl Window {
             target: "update".into(),
             serial,
         });
-        self.until(|s| matches!(s.update.view, View::Prepared(_)) || s.update.error.is_some());
+        self.until("the build of the target", |s| {
+            matches!(s.update.view, View::Prepared(_)) || s.update.error.is_some()
+        });
         assert!(
             matches!(self.shared.lock().unwrap().update.view, View::Prepared(_)),
             "build failed: {:?}",
@@ -317,7 +357,7 @@ impl Window {
             };
         }
         self.send(UpdateAction::Confirm { serial });
-        self.until(|s| {
+        self.until("the counts of the confirmation", |s| {
             matches!(
                 &s.update.view,
                 View::Confirming {
@@ -342,7 +382,9 @@ impl Window {
             serial,
             counts,
         });
-        self.until(|s| s.update.stop_operation.is_some());
+        self.until("the update's stop to be sent", |s| {
+            s.update.stop_operation.is_some()
+        });
         self.shared
             .lock()
             .unwrap()
@@ -359,12 +401,15 @@ impl Window {
 
     /// Let the held successor run the product; returns once it is the product.
     fn let_the_successor_start(&self) -> u32 {
-        // Opening the gate for writing waits for the script to be reading it.
-        std::fs::write(&self.build().core_gate, "go\n").unwrap();
+        self.open_gate(
+            "the successor core's script to read its gate",
+            &self.build().core_gate,
+        );
         Build::pid(&self.build().core_pid).expect("the successor wrote its id before it waited")
     }
 
     fn end(&mut self) {
+        waiting("the window's connection to shut down");
         let actions = self.actions.clone();
         self.runtime
             .block_on(async move { actions.send(Action::Shutdown).await.ok() });
@@ -372,6 +417,42 @@ impl Window {
             self.runtime.block_on(actor).ok();
         }
     }
+}
+
+fn waiting(step: &str) {
+    eprintln!("update_restart: waiting for {step}");
+}
+
+/// Returns once `ready` holds, checked at each change of the window's state.
+async fn changes_until(shared: Arc<Mutex<Shared>>, ready: impl Fn(&Shared) -> bool) {
+    let changed = shared.lock().unwrap().changed.clone();
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ready(&shared.lock().unwrap()) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Why the update's flow no longer goes on by itself, with what it shows: it ended, or it waits
+/// for a choice. `None` while it runs, and before it started.
+fn stopped_flow(s: &Shared) -> Option<String> {
+    let View::Flow(flow) = &s.update.view else {
+        return None;
+    };
+    let ended = s.update.choices.is_none();
+    if !ended && flow.choices.is_empty() {
+        return None;
+    }
+    let lines: Vec<_> = flow.lines.iter().map(|line| line.text.as_str()).collect();
+    Some(format!(
+        "the update {} ({})",
+        if ended { "ended" } else { "waits for a choice" },
+        lines.join("; ")
+    ))
 }
 
 impl Drop for Window {
@@ -388,7 +469,7 @@ impl UpdateReplace for Window {
 
     fn release(&mut self) -> u32 {
         let pid = self.let_the_successor_start();
-        self.until(Self::succeeded);
+        self.until_in_flow("the update to succeed", Self::succeeded);
         let exe = executable_of(pid);
         assert_eq!(
             exe.as_deref(),
@@ -469,9 +550,10 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
     let ready = old.wait_ready_event().unwrap();
     let mut window = Window::new(&artifact, NewWindow::Silent);
     window.run_update(&ready.socket, &env);
+    waiting("the old core to exit");
     old.process.wait_exit_event().unwrap();
     window.let_the_successor_start();
-    window.until(|s| {
+    window.until("the update to offer to end it", |s| {
         matches!(&s.update.view, View::Flow(flow)
             if flow.choices.iter().any(|b| b.choice == Choice::EndUpdate))
     });
@@ -484,7 +566,7 @@ fn a_new_window_that_does_not_report_leaves_this_window_and_offers_a_choice() {
         "nothing is recorded for it"
     );
     window.send_choice(Choice::EndUpdate);
-    window.until(|s| !s.update.running());
+    window.until("the update to end", |s| !s.update.running());
     window.children.end(Signal::TERM);
     window.end();
     let _ = old.finish();
@@ -535,6 +617,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
     let ready = old.wait_ready_event().unwrap();
     let mut window = Window::new(&artifact, NewWindow::Gated);
     window.run_update(&ready.socket, &env);
+    waiting("the old core to exit");
     old.process.wait_exit_event().unwrap();
     let links = env.config_dir().join("update/links");
     let own = || {
@@ -551,7 +634,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
     };
     window.let_the_successor_start();
     // The new window has not been started before the core answers: the core step is done.
-    window.until(|s| {
+    window.until_in_flow("the new core to answer", |s| {
         matches!(&s.update.view, View::Flow(flow)
             if matches!(flow.steps[1], gui::core_client::update::StepState::Done))
     });
@@ -559,6 +642,7 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         .enable_all()
         .build()
         .unwrap();
+    waiting("a second build of the target on the new core");
     let second = runtime.block_on(async {
         let client = connect(&ready.socket, "second-build", LocalSurface::Desktop).await;
         let epoch = RestartAdmin::new(&client)
@@ -592,8 +676,11 @@ fn a_build_made_while_the_new_window_starts_does_not_touch_the_updates_link() {
         "the update's link still names its build"
     );
     // The window may now report.
-    std::fs::write(&window.build().gui_gate, "go\n").unwrap();
-    window.until(Window::succeeded);
+    window.open_gate(
+        "the new window's script to read its gate",
+        &window.build().gui_gate,
+    );
+    window.until_in_flow("the update to succeed", Window::succeeded);
     let record = std::fs::read_to_string(env.config_dir().join("update/last.json")).unwrap();
     assert!(
         record.contains(&update_link.display().to_string()),

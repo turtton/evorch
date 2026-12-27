@@ -445,6 +445,11 @@ async fn t4_a_killed_core_is_counted_once_and_replaced() {
     let (first, first_pid) = rig.start(&launcher).await;
     let first_epoch = epoch(&first);
     drop(first);
+    // Dropping the client makes the harness report "closed". Killing it
+    // mid-report would leave a partial JSON line on the control pipe.
+    rig.events
+        .until(|e| !e.matching("closed", Some(first_pid)).is_empty())
+        .await;
     rig.kill_core(first_pid).await;
     assert!(rig.config.read_record().expect("record").is_some());
     let (next, next_pid) = rig.start(&launcher).await;

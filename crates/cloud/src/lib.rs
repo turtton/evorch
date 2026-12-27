@@ -2,7 +2,8 @@
 //!
 //! [`CloudProvider`] is the contract every provider implements, [`token`] handles the
 //! provider token in the core's credential store, [`FlyProvider`] is Fly Sprites and
-//! `local` (feature `test-support`) is the local provider of the contract tests.
+//! `local` (feature `test-support`) is the local provider of the contract tests. [`sync`] decides
+//! which files of a project a sync may send.
 
 mod error;
 mod exec;
@@ -10,6 +11,7 @@ mod fly;
 #[cfg(all(unix, feature = "test-support"))]
 pub mod local;
 mod provider;
+pub mod sync;
 pub mod token;
 mod upload;
 

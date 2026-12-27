@@ -521,6 +521,93 @@ async fn shutdown_with_a_trailing_dirty_does_not_wait_for_the_refresh_timer() {
     assert_eq!(tokio::time::Instant::now(), now);
 }
 
+fn fragment() -> Event {
+    Event::new(event_bus::MessageEvent::ReasoningDelta {
+        run_id: None,
+        delta: "fragment".into(),
+    })
+}
+
+// The paused clock advances only while nothing is runnable, so a refresh that waited for a
+// timer, even one for "now" off a millisecond boundary, would start later than the command.
+#[tokio::test(start_paused = true)]
+async fn a_command_refresh_waits_for_no_timer_tick() {
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 128, Default::default());
+    let mut completed = p.model_refreshes.subscribe();
+    bus.emit(wakeup(0));
+    completed.changed().await.unwrap();
+    assert_eq!(*completed.borrow_and_update(), 1);
+    let first_completed = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_micros(500)).await;
+    let commanded = tokio::time::Instant::now();
+    let (entered, release) = p.hold_next_refresh();
+    p.command_changed_models();
+    entered.await.unwrap();
+    assert_eq!(tokio::time::Instant::now(), commanded);
+    release.send(()).unwrap();
+    completed.changed().await.unwrap();
+    assert_eq!(*completed.borrow_and_update(), 2);
+
+    // The ordinary throttle still counts from the last refresh that was no command's.
+    let due = first_completed + MIN_REFRESH_INTERVAL;
+    bus.emit(wakeup(1));
+    tokio::time::advance(due - std::time::Duration::from_millis(1) - tokio::time::Instant::now())
+        .await;
+    tokio::task::yield_now().await;
+    assert_eq!(*completed.borrow(), 2);
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    completed.changed().await.unwrap();
+    assert_eq!(*completed.borrow_and_update(), 3);
+    assert_eq!(tokio::time::Instant::now(), due);
+}
+
+// Commands keep arriving faster than refreshes end. Neither the command nor the other input
+// may keep the other one waiting for good; a hang here is caught by the test runner.
+#[tokio::test]
+async fn a_command_refresh_and_other_input_both_progress_while_commands_keep_arriving() {
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 128, Default::default());
+    let mut read_ahead = p.read_ahead.subscribe();
+    let mut processed = p.model_event_batches.subscribe();
+    let (entered, first_release) = p.hold_next_refresh();
+    p.command_changed_models();
+    entered.await.unwrap();
+    bus.emit(fragment());
+    read_ahead.changed().await.unwrap();
+    processed.borrow_and_update();
+    p.command_changed_models();
+    let (mut entered, mut release) = p.hold_next_refresh();
+    first_release.send(()).unwrap();
+
+    let refresh_first = tokio::select! {
+        result = &mut entered => { result.unwrap(); true }
+        result = processed.changed() => { result.unwrap(); false }
+    };
+    if refresh_first {
+        // Another command is unpublished whenever a refresh ends, until the input is taken.
+        loop {
+            let (mut next, next_release) = p.hold_next_refresh();
+            p.command_changed_models();
+            release.send(()).unwrap();
+            release = next_release;
+            tokio::select! {
+                result = &mut next => result.unwrap(),
+                result = processed.changed() => { result.unwrap(); break; }
+            }
+        }
+    } else {
+        // More input whenever the last was taken, until the next refresh starts.
+        loop {
+            processed.borrow_and_update();
+            bus.emit(fragment());
+            tokio::select! {
+                result = &mut entered => { result.unwrap(); break; }
+                result = processed.changed() => result.unwrap(),
+            }
+        }
+    }
+    drop(release);
+}
+
 #[tokio::test]
 async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch() {
     use event_bus::MessageEvent;

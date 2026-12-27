@@ -353,8 +353,16 @@ fn assert_step(first: &Step, previous: &Step, next: &Step, notice: Option<&str>,
     );
 }
 
+// Write directly to stderr so nextest has the last stage even if it kills the test
+// before libtest releases its per-test output buffer.
+fn progress(stage: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "[sdk-federation] {stage}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_host_restart() {
+    progress("starting MCP rig and storage");
     let mut rig = Rig::start_observing_mcp().await.with_storage();
     let mut phases = rig.bus.subscribe();
     let mut ledger = rig.bus.subscribe();
@@ -373,6 +381,7 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         ..Default::default()
     };
     // A real tool call comes first: the host runs it and its result goes back to the model.
+    progress("opening lead");
     let lead = rig
         .runtime
         .delegate_chat(
@@ -382,7 +391,9 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
             authority.clone(),
         )
         .expect("the lead starts");
+    progress(format_args!("opening: awaiting Waiting for {lead}"));
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
+    progress("opening: checking tool round trip");
     let opening = rig.mock.requests();
     assert_eq!(opening.len(), 2, "the call, and the step after its result");
     assert_eq!(rig.executed.count(), 1, "the host ran the call once");
@@ -397,6 +408,7 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
     let host_tools = first.input.request.tools.clone();
     let host_list = mcp_tools(&host_tools);
 
+    progress("binding delivery host and registering lane");
     let store = rig.db.as_ref().expect("a run store").handle();
     // Only an explicit driver delivers: the worker must not race the test.
     if let Some(task) = rig.runtime.bind_lane_delivery_host(Arc::new(Host {
@@ -448,8 +460,11 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         accept(&store, &binding, &journal, 0),
         AcceptOutcome::Accepted { rows: 1, .. }
     ));
+    progress("A: presenting accepted notice");
     rig.runtime.federation_present().await;
+    progress("A: awaiting Waiting");
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
+    progress("A: checking prefix");
     steps.push(Step {
         request: rig.mock.requests()[2].clone(),
         input: host_input(&rig.runtime, lead),
@@ -460,7 +475,9 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
     // (b) A page that was read and never committed sends nothing; read again and accepted, it is
     // one turn, and the same page offered once more is no second notice.
     journal.append("notice-b", IDS[1]);
+    progress("B: presenting before page commit");
     rig.runtime.federation_present().await;
+    progress("B: checking uncommitted page and accepting refetch");
     assert_eq!(
         rig.mock.requests().len(),
         3,
@@ -475,8 +492,11 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         AcceptOutcome::Stale,
         "that page is already committed"
     );
+    progress("B: presenting refetched notice");
     rig.runtime.federation_present().await;
+    progress("B: awaiting Waiting");
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
+    progress("B: checking prefix");
     steps.push(Step {
         request: rig.mock.requests()[3].clone(),
         input: host_input(&rig.runtime, lead),
@@ -489,7 +509,9 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
     // while the lead has no live session, and presenting it restores the lead from the storage
     // and resumes the same SDK session.
     let copy = rig.copy_of(lead).expect("the run has its copy");
+    progress("restart: suspending SDK sessions");
     sdk::suspend_all().await;
+    progress("restart: settling SDK children");
     rig.settle().await;
     assert_eq!(sdk::live_sessions(), 0);
     let config = storage::StorageConfig {
@@ -497,9 +519,12 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         ..Default::default()
     };
     drop(store);
+    progress("restart: closing storage");
     rig.db.take().unwrap().close();
+    progress("restart: reopening storage");
     rig.db = Some(storage::Storage::open(config).unwrap());
     let store = rig.db.as_ref().unwrap().handle();
+    progress("restart: creating runtime and binding delivery host");
     let process = rig.next_process(false);
     let restarted = &process.runtime;
     if let Some(task) = restarted.bind_lane_delivery_host(Arc::new(Host {
@@ -524,8 +549,11 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         4,
         "nothing is sent to a restarted host"
     );
+    progress("C: presenting accepted notice on restarted host");
     restarted.federation_present().await;
+    progress("C: awaiting Waiting");
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
+    progress("C: checking prefix and session");
     assert_eq!(rig.mock.requests().len(), 5);
     steps.push(Step {
         request: rig.mock.requests()[4].clone(),
@@ -539,10 +567,13 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
     );
 
     // A normal turn follows, on the restarted host.
+    progress("follow-up: sending message");
     restarted
         .send_message(lead, "Continue after the cluster notices".into())
         .unwrap();
+    progress("follow-up: awaiting Waiting");
     until_phase(&mut phases, lead, AgentRunPhase::Waiting).await;
+    progress("follow-up: checking wire and host history");
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), 6);
     steps.push(Step {
@@ -605,6 +636,9 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
     let journaled: Vec<String> = journal.rows.iter().map(|r| r.notice_id.clone()).collect();
     let mut received = Vec::new();
     for (events, want) in [(&mut ledger, 2), (&mut ledger_after, 1)] {
+        progress(format_args!(
+            "ledger: awaiting {want} receipts; received so far: {received:?}"
+        ));
         let mut seen = 0;
         while seen < want {
             let event = events.recv().await.unwrap();
@@ -616,6 +650,9 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
             {
                 received.push(notice.notice_id);
                 seen += 1;
+                progress(format_args!(
+                    "ledger: {seen}/{want} receipts in this batch; received: {received:?}"
+                ));
             }
         }
     }
@@ -629,7 +666,11 @@ async fn notices_keep_the_prefix_of_a_resident_sdk_lead_through_a_refetch_and_a_
         .collect();
     assert_eq!(accepted, journaled, "accepted notices");
 
+    progress("shutdown: cancelling lead");
     restarted.cancel(lead).unwrap();
+    progress("shutdown: awaiting lead termination");
     restarted.wait(lead).await.unwrap();
+    progress("shutdown: settling SDK children");
     rig.settle().await;
+    progress("shutdown: dropping test fixtures");
 }

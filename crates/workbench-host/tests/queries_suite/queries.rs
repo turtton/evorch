@@ -4446,3 +4446,119 @@ fn the_full_text_of_a_discord_reply_confirmation_is_read_only_by_a_human_interfa
     };
     assert!(chunk.text.contains("OUTGOING-TEXT"));
 }
+
+/// A fixture whose model task runs only inside `block_on`, and an approval of `run-1` that
+/// was approved by a command before anything could see it pending.
+fn approved_before_any_refresh(
+    bus_capacity: usize,
+    before_the_decision: impl FnOnce(&Fixture),
+) -> (Fixture, sandbox::approval::PendingApproval) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut f = Fixture::with_runtime_and_bus_capacity(rt, bus_capacity);
+    before_the_decision(&f);
+    let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
+    let approval = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "unseen",
+                input: None,
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    let pending = registry.get(approval.id()).unwrap();
+    f.host
+        .handle_command(
+            Command::Approvals(ApprovalsCommand::DecideToolApproval(DecideToolApproval {
+                approval_id: ApprovalId::new(&pending.id.value).unwrap(),
+                core_epoch: InstanceEpoch(pending.id.core_epoch),
+                approval_revision: Revision(pending.revision),
+                decision: ApprovalDecision::Approve,
+            })),
+            common::web(),
+        )
+        .unwrap();
+    (f, approval)
+}
+
+fn assert_listed_as_approved(f: &Fixture, approval: &sandbox::approval::PendingApproval) {
+    let QueryReply::Approvals(ApprovalsReply::Approvals(page)) = f.query(Query::Approvals(
+        ApprovalsQuery::ListApprovals(PendingQuery {
+            thread: Some(ThreadId::new("thread-1").unwrap()),
+            pending_only: false,
+            page: PageRequest::default(),
+        }),
+    )) else {
+        panic!("approvals")
+    };
+    let view = page
+        .items
+        .iter()
+        .find(|view| view.id.as_str() == approval.id().value)
+        .expect("the decided approval is listed");
+    assert_eq!(
+        view.state,
+        workbench_protocol::views::ApprovalState::Approved
+    );
+    assert_eq!(
+        view.decided_by.as_ref().unwrap().surface,
+        workbench_protocol::envelope::Surface::Web
+    );
+}
+
+// Given: a model task that has not run since an approval was requested
+// When: it is approved and the approvals are listed before that task runs
+// Then: the decision is listed
+#[test]
+fn a_decision_no_refresh_saw_pending_is_listed_by_the_next_query() {
+    let (f, approval) = approved_before_any_refresh(64, |_| {});
+    assert_listed_as_approved(&f, &approval);
+}
+
+// Given: a decided approval whose change the model task has not received
+// When: enough further requests overflow that channel before the task runs
+// Then: after the resync the decision is still listed
+#[test]
+fn a_decided_approval_survives_a_lag_of_the_approval_channel() {
+    let mut sub = None;
+    // The event bus holds all of it, so only the approval channel (256) overflows.
+    let (f, approval) = approved_before_any_refresh(4096, |f| sub = Some(f.subscribe()));
+    let mut sub = sub.unwrap();
+    let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
+    let _others: Vec<_> = (0..300)
+        .map(|call| {
+            registry
+                .register(
+                    ApprovalRequest {
+                        kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                        run_id: "run-1",
+                        thread_id: None,
+                        tool_name: "shell",
+                        call_id: &format!("other-{call}"),
+                        input: None,
+                    },
+                    Duration::from_secs(3600),
+                )
+                .unwrap()
+        })
+        .collect();
+    f.rt.block_on(async {
+        loop {
+            let event = sub.recv().await.expect("a resync precedes the end");
+            if matches!(
+                event.event,
+                UiEvent::Projection(ProjectionEvent::ResyncRequired { .. })
+            ) {
+                break;
+            }
+        }
+    });
+    assert_listed_as_approved(&f, &approval);
+}

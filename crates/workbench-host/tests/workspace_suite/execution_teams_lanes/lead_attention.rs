@@ -22,6 +22,12 @@ struct L {
 }
 
 impl Fixture {
+    // Keep queued notices pending: the delivery worker's startup scan can otherwise bind
+    // the lead between stop_destination's epoch read and Stop, or claim the notices.
+    async fn with_manual_delivery() -> Self {
+        Self::build(0, false, true).await
+    }
+
     fn lead_page(
         &self,
         lead: &str,
@@ -278,7 +284,7 @@ async fn get_lane_lists_only_its_own_items() {
 // Then: `held` and the count describe the lead destination only; both Stops stay in the list
 #[tokio::test(flavor = "multi_thread")]
 async fn the_held_view_of_a_lane_describes_the_lead_destination_only() {
-    let f = Fixture::new(0).await;
+    let f = Fixture::with_manual_delivery().await;
     let lanes = f.ledger_lanes(2);
     let (own, other) = (&lanes[0], &lanes[1]);
     f.report_with_notice(&lanes[0], "blocked", "b");
@@ -643,7 +649,7 @@ async fn an_undecodable_close_is_named_and_does_not_fail_the_detail() {
 // Then: it succeeds, names delivery, and still reports the held notices from the Stop item
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undecodable_lead_destination_is_named_and_keeps_the_held_notices() {
-    let f = Fixture::new(0).await;
+    let f = Fixture::with_manual_delivery().await;
     let lanes = f.ledger_lanes(1);
     let id = lanes[0].lane_id.clone();
     f.report_with_notice(&lanes[0], "blocked", "needs help");

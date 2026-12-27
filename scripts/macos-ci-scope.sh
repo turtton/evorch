@@ -19,8 +19,9 @@ core='crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|c
 lifecycle="^($core|scripts/product-artifact\.sh$|$self)"
 product="^($core|scripts/(product-artifact|build-web-ui|web-ui-check|sccache-ci|sccache-generations)\.sh$|\.github/actions/sccache/|$self)"
 # macos-seatbelt (ADR 0053 D5): the sandbox, the tools, the runtime launch paths,
-# the crates the Claude Agent SDK path runs through, the bridge and the build.
-seatbelt="^(crates/(sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|crates/evorch-core/src/(restart|lifecycle)|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$|$self)"
+# the crates the Claude Agent SDK path runs through, the bridge and the build,
+# and the cloud sync walk (ADR 0056).
+seatbelt="^(crates/(cloud|sandbox|tools|runtime|process-guard|evorch-js-worker|js-engine)/|crates/(providers|routing|workbench-host|config)/|crates/evorch-core/src/(restart|lifecycle)|sidecars/claude-agent-sdk/|flake\.(nix|lock)$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$|$self)"
 
 emit() { # <lifecycle> <product> <seatbelt>
   echo "run_lifecycle=$1"
