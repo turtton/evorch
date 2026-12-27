@@ -4,7 +4,7 @@
 //! the matching rejection. The "would have hidden it" assertions prove that the
 //! damaged evidence passes under the shortcut the check must not take (pooling
 //! rounds, trimming outliers), so a test cannot succeed vacuously.
-#[path = "../shared-test-support/perf_gate/mod.rs"]
+#[path = "../../shared-test-support/perf_gate/mod.rs"]
 mod perf_gate;
 
 use perf_gate::*;

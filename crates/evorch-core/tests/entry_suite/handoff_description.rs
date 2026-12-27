@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-#[path = "../shared-test-support/exec_fixture.rs"]
+#[path = "../../shared-test-support/exec_fixture.rs"]
 mod exec_fixture;
 use core_launcher::handoff::HandoffDescription;
 use std::process::Command;

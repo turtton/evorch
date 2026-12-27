@@ -15,10 +15,7 @@ use event_bus::AgentRunPhase;
 use evorch_core::federation::bridge::{Bridge, Flow, LinkState};
 use runtime::RunId;
 
-#[path = "support/federation_fake.rs"]
-mod fake;
-#[path = "support/federation_lead.rs"]
-mod lead;
+use crate::{fake, lead};
 use lead::*;
 
 struct Wired {

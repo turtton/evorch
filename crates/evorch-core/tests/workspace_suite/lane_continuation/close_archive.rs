@@ -201,48 +201,48 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
         .unwrap();
         // Undo the newer schemas before replaying from v89.
         tx.execute_batch(concat!(
-            include_str!("../../../storage/undo/undo_v125.sql"),
-            include_str!("../../../storage/undo/undo_v124.sql"),
-            include_str!("../../../storage/undo/undo_v123.sql"),
-            include_str!("../../../storage/undo/undo_v122.sql"),
-            include_str!("../../../storage/undo/undo_v121.sql"),
-            include_str!("../../../storage/undo/undo_v120.sql"),
-            include_str!("../../../storage/undo/undo_v119.sql"),
-            include_str!("../../../storage/undo/undo_v118.sql"),
-            include_str!("../../../storage/undo/undo_v117.sql"),
-            include_str!("../../../storage/undo/undo_v116.sql"),
-            include_str!("../../../storage/undo/undo_v115.sql"),
-            include_str!("../../../storage/undo/undo_v114.sql"),
-            include_str!("../../../storage/undo/undo_v113.sql"),
-            include_str!("../../../storage/undo/undo_v112.sql"),
-            include_str!("../../../storage/undo/undo_v111.sql"),
-            include_str!("../../../storage/undo/undo_v110.sql"),
-            include_str!("../../../storage/undo/undo_v109.sql"),
-            include_str!("../../../storage/undo/undo_v108.sql"),
-            include_str!("../../../storage/undo/undo_v107.sql")
+            include_str!("../../../../storage/undo/undo_v125.sql"),
+            include_str!("../../../../storage/undo/undo_v124.sql"),
+            include_str!("../../../../storage/undo/undo_v123.sql"),
+            include_str!("../../../../storage/undo/undo_v122.sql"),
+            include_str!("../../../../storage/undo/undo_v121.sql"),
+            include_str!("../../../../storage/undo/undo_v120.sql"),
+            include_str!("../../../../storage/undo/undo_v119.sql"),
+            include_str!("../../../../storage/undo/undo_v118.sql"),
+            include_str!("../../../../storage/undo/undo_v117.sql"),
+            include_str!("../../../../storage/undo/undo_v116.sql"),
+            include_str!("../../../../storage/undo/undo_v115.sql"),
+            include_str!("../../../../storage/undo/undo_v114.sql"),
+            include_str!("../../../../storage/undo/undo_v113.sql"),
+            include_str!("../../../../storage/undo/undo_v112.sql"),
+            include_str!("../../../../storage/undo/undo_v111.sql"),
+            include_str!("../../../../storage/undo/undo_v110.sql"),
+            include_str!("../../../../storage/undo/undo_v109.sql"),
+            include_str!("../../../../storage/undo/undo_v108.sql"),
+            include_str!("../../../../storage/undo/undo_v107.sql")
         ))
         .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v106.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v106.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v105.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v105.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v104.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v104.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v103.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v103.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v102.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v102.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v101.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v101.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v100.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v100.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v99.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v99.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v98.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v98.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/src/migrations/v5.sql"))
+        tx.execute_batch(include_str!("../../../../storage/src/migrations/v5.sql"))
             .unwrap();
-        tx.execute_batch(include_str!("../../../storage/undo/undo_v96.sql"))
+        tx.execute_batch(include_str!("../../../../storage/undo/undo_v96.sql"))
             .unwrap();
         tx.execute_batch(
             "ALTER TABLE usage_requests DROP COLUMN context_tokens;

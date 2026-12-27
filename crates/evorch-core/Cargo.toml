@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [[bin]]
 name = "core-mcp-test-peer"
@@ -74,6 +75,226 @@ path = "tests/public_restart_product.rs"
 [[test]]
 name = "public_retained_restart_cache"
 path = "src/admin_composition/public_retained_restart_cache.rs"
+
+[[test]]
+name = "abandoned_ownership"
+path = "tests/abandoned_ownership.rs"
+
+[[test]]
+name = "agent_observation_cache"
+path = "tests/agent_observation_cache.rs"
+
+[[test]]
+name = "agent_observation_chromium"
+path = "tests/agent_observation_chromium.rs"
+
+[[test]]
+name = "agent_observation_restart"
+path = "tests/agent_observation_restart.rs"
+
+[[test]]
+name = "cli_continuity_cache"
+path = "tests/cli_continuity_cache.rs"
+
+[[test]]
+name = "cloud_token_process"
+path = "tests/cloud_token_process.rs"
+
+[[test]]
+name = "core_cache"
+path = "tests/core_cache.rs"
+
+[[test]]
+name = "core_cli_run_cache"
+path = "tests/core_cli_run_cache.rs"
+
+[[test]]
+name = "core_eval_cache"
+path = "tests/core_eval_cache.rs"
+
+[[test]]
+name = "core_federation_cache"
+path = "tests/core_federation_cache.rs"
+
+[[test]]
+name = "core_log_file"
+path = "tests/core_log_file.rs"
+
+[[test]]
+name = "core_mcp_cache"
+path = "tests/core_mcp_cache.rs"
+
+[[test]]
+name = "core_pr_cache"
+path = "tests/core_pr_cache.rs"
+
+[[test]]
+name = "core_renderer_cache"
+path = "tests/core_renderer_cache.rs"
+
+[[test]]
+name = "core_scratch_cache"
+path = "tests/core_scratch_cache.rs"
+
+[[test]]
+name = "core_settings_cache"
+path = "tests/core_settings_cache.rs"
+
+[[test]]
+name = "core_workspace_cache"
+path = "tests/core_workspace_cache.rs"
+
+[[test]]
+name = "darwin_launch_fd"
+path = "tests/darwin_launch_fd.rs"
+
+[[test]]
+name = "darwin_update_probe"
+path = "tests/darwin_update_probe.rs"
+
+[[test]]
+name = "discord_settings_ops"
+path = "tests/discord_settings_ops.rs"
+
+[[test]]
+name = "epoch_reason_log"
+path = "tests/epoch_reason_log.rs"
+
+[[test]]
+name = "f4_product_cache"
+path = "tests/f4_product_cache.rs"
+
+[[test]]
+name = "f4_product_cef"
+path = "tests/f4_product_cef.rs"
+
+[[test]]
+name = "f4_product_exec"
+path = "tests/f4_product_exec.rs"
+
+[[test]]
+name = "f4_product_fixture"
+path = "tests/f4_product_fixture.rs"
+
+[[test]]
+name = "federation_real"
+path = "tests/federation_real.rs"
+
+[[test]]
+name = "federation_stdio"
+path = "tests/federation_stdio.rs"
+
+[[test]]
+name = "lane_delivery"
+path = "tests/lane_delivery.rs"
+
+[[test]]
+name = "mcp_area_ops"
+path = "tests/mcp_area_ops.rs"
+
+[[test]]
+name = "mcp_services"
+path = "tests/mcp_services.rs"
+
+[[test]]
+name = "namespaces"
+path = "tests/namespaces.rs"
+
+[[test]]
+name = "ownerless_exclusion"
+path = "tests/ownerless_exclusion.rs"
+
+[[test]]
+name = "ownerless_stop"
+path = "tests/ownerless_stop.rs"
+
+[[test]]
+name = "planned_exec"
+path = "tests/planned_exec.rs"
+
+[[test]]
+name = "planned_exec_cache"
+path = "tests/planned_exec_cache.rs"
+
+[[test]]
+name = "planned_shutdown_watchdog"
+path = "tests/planned_shutdown_watchdog.rs"
+
+[[test]]
+name = "public_restart_cache"
+path = "tests/public_restart_cache.rs"
+
+[[test]]
+name = "public_restart_contracts"
+path = "tests/public_restart_contracts.rs"
+
+[[test]]
+name = "public_restart_coordinator"
+path = "tests/public_restart_coordinator.rs"
+
+[[test]]
+name = "recovery_disposal"
+path = "tests/recovery_disposal.rs"
+
+[[test]]
+name = "renderer_authorization"
+path = "tests/renderer_authorization.rs"
+
+[[test]]
+name = "renderer_authorization_uds"
+path = "tests/renderer_authorization_uds.rs"
+
+[[test]]
+name = "renderer_client_exit"
+path = "tests/renderer_client_exit.rs"
+
+[[test]]
+name = "renderer_data_plane_measure"
+path = "tests/renderer_data_plane_measure.rs"
+
+[[test]]
+name = "renderer_data_plane_uds"
+path = "tests/renderer_data_plane_uds.rs"
+
+[[test]]
+name = "renderer_owner"
+path = "tests/renderer_owner.rs"
+
+[[test]]
+name = "renderer_owner_cef"
+path = "tests/renderer_owner_cef.rs"
+
+[[test]]
+name = "restart_lifecycle"
+path = "tests/restart_lifecycle.rs"
+
+[[test]]
+name = "shell_cpu_quota"
+path = "tests/shell_cpu_quota.rs"
+
+[[test]]
+name = "startup_recovery"
+path = "tests/startup_recovery.rs"
+
+[[test]]
+name = "connection_suite"
+path = "tests/connection_suite/main.rs"
+
+[[test]]
+name = "entry_suite"
+path = "tests/entry_suite/main.rs"
+
+[[test]]
+name = "recovery_suite"
+path = "tests/recovery_suite/main.rs"
+
+[[test]]
+name = "services_suite"
+path = "tests/services_suite/main.rs"
+
+[[test]]
+name = "workspace_suite"
+path = "tests/workspace_suite/main.rs"
 
 [dependencies]
 sandbox = { path = "../sandbox" }

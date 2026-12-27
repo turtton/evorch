@@ -1,7 +1,7 @@
 //! #705 item 3: kill, disconnect, reconnect and a connection-closed callback
 //! that reaches the service late. Only the departing client's subscriptions
 //! end, and none of it closes or restamps the agent's page.
-use crate::harness::*;
+use super::harness::*;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use workbench_host::{

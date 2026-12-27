@@ -3,7 +3,7 @@
 //! see the file header for what a test can reach), the client id and the
 //! connection epoch the core derives from the connection, and the private
 //! single-use token.
-use crate::harness::*;
+use super::harness::*;
 use workbench_protocol::{
     commands::Command,
     envelope::{Provenance, ReplyResult, RequestBody, RequestEnvelope},
