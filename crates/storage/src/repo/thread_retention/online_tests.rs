@@ -349,17 +349,108 @@ fn a_family_above_1024_members_is_still_held_by_the_member_budget() {
 }
 
 #[test]
-fn a_1024_member_family_is_held_by_the_edge_budget_and_then_the_row_budget_not_the_member_budget() {
-    // One thread with 1,023 runs costs about 12 closure edges and 3 side-effect rows per run, so
-    // the default edge (2,048) and row (1,024) budgets end a family long before 1,024 members.
+fn the_default_budget_keeps_the_measured_limits() {
+    let budget = OnlineBudget::default();
+    assert_eq!(
+        (budget.members, budget.tasks, budget.edges),
+        (1_024, 256, 16_384)
+    );
+    assert_eq!(
+        (
+            budget.ledger_scan_rows,
+            budget.side_effect_rows,
+            budget.side_effect_bytes,
+        ),
+        (131_072, 4_096, 4 * 1024 * 1024)
+    );
+}
+
+#[test]
+fn a_1024_member_family_is_confirmed_by_default_and_held_by_the_previous_edge_or_row_limit() {
+    // One thread with 1,023 runs costs about 12 closure edges and 3 side-effect rows per run.
     let (db, mut req) = fixture();
     grow_to(&db, &mut req, 1_024);
-    assert_hold(&db, &req, OnlineBudget::default(), "ClosureEdgeBudget");
-    let edges_widened = OnlineBudget {
-        edges: u64::MAX / 4,
+    let previous_edges = OnlineBudget {
+        edges: 2_048,
         ..Default::default()
     };
-    assert_hold(&db, &req, edges_widened, "SideEffectRowBudget");
+    assert_hold(&db, &req, previous_edges, "ClosureEdgeBudget");
+    let previous_rows = OnlineBudget {
+        side_effect_rows: 1_024,
+        ..Default::default()
+    };
+    assert_hold(&db, &req, previous_rows, "SideEffectRowBudget");
+    assert!(matches!(
+        confirm(&db.conn, &req, OnlineBudget::default(), &Fence::default()).unwrap(),
+        OnlineOutcome::Confirmed(_)
+    ));
+}
+
+/// The shape of the largest family measured for #1517: one thread with 624 runs, 30-byte run
+/// IDs and 117 usage-ledger rows per run.
+#[test]
+fn the_largest_measured_family_shape_is_confirmed_only_with_all_four_raised_limits() {
+    const RUNS: usize = 624;
+    const ROWS_PER_RUN: usize = 117;
+    let (db, mut req) = fixture();
+    let runs: Vec<String> = (0..RUNS).map(|i| format!("run-{i:026}")).collect();
+    let root = &runs[0];
+    let last = RUNS - 1;
+    db.conn
+        .execute_batch(&format!(
+            "BEGIN;
+             DELETE FROM thread_runs;
+             DELETE FROM run_contexts;
+             UPDATE threads SET root_run_id='{root}' WHERE thread_id='a';
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<{last})
+             INSERT INTO thread_runs SELECT printf('run-%026d',i),'a','{root}',0 FROM n;
+             INSERT INTO run_contexts(run_id,role,name,parent_run_id,config_json,checkpoints_json,terminal_phase,restorable,updated_at_ns)
+             SELECT run_id,'worker','w',nullif('{root}',run_id),'{{}}','[]','done',1,0 FROM thread_runs;
+             WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<{ROWS_PER_RUN})
+             INSERT INTO usage_requests(request_id,at_ns,provider,model,run_id,parent_run_id,status)
+             SELECT run_id||'-'||i,0,'p','m',run_id,nullif('{root}',run_id),'ok' FROM thread_runs,s;
+             COMMIT;"
+        ))
+        .unwrap();
+    req.expected.runs = runs;
+    let default = OnlineBudget::default();
+    for (previous, reason) in [
+        (
+            OnlineBudget {
+                edges: 2_048,
+                ..default
+            },
+            "ClosureEdgeBudget",
+        ),
+        (
+            OnlineBudget {
+                ledger_scan_rows: 16_384,
+                ..default
+            },
+            "LedgerScanBudget",
+        ),
+        (
+            OnlineBudget {
+                side_effect_bytes: 1024 * 1024,
+                ..default
+            },
+            "SideEffectByteBudget",
+        ),
+        (
+            OnlineBudget {
+                side_effect_rows: 1_024,
+                ..default
+            },
+            "SideEffectRowBudget",
+        ),
+    ] {
+        assert_hold(&db, &req, previous, reason);
+    }
+    let outcome = confirm(&db.conn, &req, default, &Fence::default()).unwrap();
+    assert!(
+        matches!(outcome, OnlineOutcome::Confirmed(_)),
+        "{outcome:?}"
+    );
 }
 
 #[test]
@@ -513,7 +604,10 @@ fn excluded_escalation_lane_rows_are_metered_before_closure_filters() {
             COMMIT;")).unwrap();
         (db, request)
     }
-    let budget = OnlineBudget::default();
+    let budget = OnlineBudget {
+        side_effect_rows: 1_024,
+        ..Default::default()
+    };
     let (small, _) = populated(100);
     // These are deliberately excluded neighbors, not an oversized closure.
     assert_eq!(
