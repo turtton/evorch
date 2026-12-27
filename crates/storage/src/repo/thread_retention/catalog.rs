@@ -398,6 +398,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ),
     ("lane_closes", ReclaimThread, "immutable lane close history"),
     (
+        "cloud_environments",
+        Keep,
+        "binding and destroy request of a cloud environment, which outlives its lane (ADR 0056)",
+    ),
+    (
         "federation_state",
         Keep,
         "the cluster instance id; peers fence every request on it",

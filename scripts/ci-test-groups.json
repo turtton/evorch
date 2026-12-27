@@ -41,6 +41,7 @@
         "browser",
         "js-engine",
         "cloud",
+        "cloud-lanes",
         "remote-exec",
         "sandbox",
         "test-support",

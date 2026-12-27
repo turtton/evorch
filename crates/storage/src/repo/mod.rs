@@ -7,6 +7,7 @@ pub mod agent_run;
 pub(crate) mod artifact_refs;
 pub(crate) mod assistant_reference;
 pub mod catalog;
+pub(crate) mod cloud_environments;
 pub(crate) mod content_blobs;
 pub(crate) mod conversation_plan;
 pub(crate) mod discord_candidates;

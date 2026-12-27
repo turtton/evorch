@@ -426,11 +426,10 @@ async fn two_windows_edit_the_sidebar_through_the_core_and_converge_across_a_cor
     a.get_by_label("first").click_secondary();
     a.run_steps(4);
     click(&mut a, "Rename…", 0).await;
-    a.get_all_by_role(Role::TextInput).next().unwrap().click();
+    a.get_by_role_and_label(Role::TextInput, "Rename thread")
+        .click();
     a.run_steps(4);
-    a.get_all_by_role(Role::TextInput)
-        .next()
-        .unwrap()
+    a.get_by_role_and_label(Role::TextInput, "Rename thread")
         .type_text(" v2");
     a.run_steps(4);
     a.key_press(egui::Key::Enter);
