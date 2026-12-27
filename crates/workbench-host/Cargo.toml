@@ -80,6 +80,10 @@ name = "claude_sdk_sign_in"
 path = "tests/claude_sdk_sign_in.rs"
 
 [[test]]
+name = "cloud_token"
+path = "tests/cloud_token.rs"
+
+[[test]]
 name = "commands_suite"
 path = "tests/commands_suite/main.rs"
 
