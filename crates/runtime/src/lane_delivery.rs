@@ -2636,6 +2636,10 @@ impl AgentRuntime {
     }
 }
 
+/// Longest Harness failure summary: its cause may double when escaped and must stay within the
+/// whole-report limit.
+pub(crate) const HARNESS_FAILURE_SUMMARY_MAX_BYTES: usize = 1024;
+
 /// The harness failure sentence (or the `fixed` one of a refused continuation, with its run),
 /// followed by as much of the run's storage error as a summary holds. The error is redacted so
 /// that the secret guard cannot refuse the report for it.
@@ -2653,7 +2657,7 @@ fn harness_failure_summary(fixed: Option<(&str, RunId)>, cause: Option<&str>) ->
                 .chars()
                 .map(|c| if c.is_control() { ' ' } else { c }),
         );
-        summary.truncate(summary.floor_char_boundary(event_bus::LANE_SUMMARY_MAX_BYTES));
+        summary.truncate(summary.floor_char_boundary(HARNESS_FAILURE_SUMMARY_MAX_BYTES));
     }
     summary
 }

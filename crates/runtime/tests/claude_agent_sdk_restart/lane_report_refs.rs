@@ -1,7 +1,8 @@
-//! A lane root's `lane_report` took typed `artifact_refs` references, on the resident Claude Agent
-//! SDK backend: the root of a lane the previous build started keeps its SDK session, its System
-//! and its saved input across a restart onto this build; only the `lane_report` the model is shown
-//! changes, once, and the `read` call the previous build made is not made again.
+//! A lane root's `lane_report` changed (typed `artifact_refs` references, or a description that
+//! counts sizes in UTF-8 bytes), on the resident Claude Agent SDK backend: the root of a lane the
+//! previous build started keeps its SDK session, its System and its saved input across a restart
+//! onto this build; only the `lane_report` the model is shown changes, once, and the `read` call
+//! the previous build made is not made again.
 //!
 //! The run is the real root of a lane (`create_lane` and `recover_unstarted_lanes`), not a chat
 //! with a lane scope: its recipe and the authority it is restored under are the lane's, and a cold
@@ -17,14 +18,45 @@ use runtime::{SystemPromptCatalog, quiesce::ResumeIntent};
 
 const FAMILY: Effective = Effective::Claude;
 
+/// What `lane_report` changed from the stopped build to this one.
+#[derive(Clone, Copy)]
+enum Change {
+    /// String references became typed ones: schema and description.
+    Refs,
+    /// Only the description, which now counts sizes in UTF-8 bytes.
+    Description,
+}
+
+impl Change {
+    /// `lane_report` as the stopped build showed it to this backend.
+    fn predecessor(self) -> providers::ToolSpec {
+        match self {
+            Self::Refs => spec::predecessor_tool(),
+            Self::Description => providers::ToolSpec {
+                codex_nullable_closed_v1: true,
+                ..spec::previous_unmarked()
+            },
+        }
+    }
+
+    fn old_tools(self, successor: &[providers::ToolSpec]) -> Vec<providers::ToolSpec> {
+        match self {
+            Self::Refs => spec::old_tools(successor),
+            Self::Description => spec::old_description_tools(successor),
+        }
+    }
+}
+
 /// The runtime the stopped build ran: with `swap`, its model is shown the previous build's
 /// `lane_report`.
-async fn wrapped(swap: bool, instructions: Arc<SystemPromptCatalog>) -> Rig {
+async fn wrapped(swap: Option<Change>, instructions: Arc<SystemPromptCatalog>) -> Rig {
     Rig::start_observing_mcp_wrapped(
         move |inner| {
             DelegateSwapModel::wrap(
                 inner,
-                swap.then(|| Arc::new(|tools: &[providers::ToolSpec]| spec::old_tools(tools)) as _),
+                swap.map(|change| {
+                    Arc::new(move |tools: &[providers::ToolSpec]| change.old_tools(tools)) as _
+                }),
             )
         },
         instructions,
@@ -47,9 +79,9 @@ fn successor() -> providers::ToolSpec {
     clippy::ptr_arg,
     reason = "the shape of the restart fixture's catalog change"
 )]
-fn change(tools: &mut Vec<providers::ToolSpec>) {
+fn change_catalog(change: Change, tools: &mut Vec<providers::ToolSpec>) {
     let report = tools.iter_mut().find(|t| t.name == "lane_report").unwrap();
-    assert_eq!(*report, spec::predecessor_tool());
+    assert_eq!(*report, change.predecessor());
     *report = successor();
 }
 
@@ -111,10 +143,10 @@ async fn start_lane(rig: &Rig, events: &mut event_bus::EventReceiver) -> Lane {
     Lane { run, id, thread }
 }
 
-fn assert_predecessor(rig: &Rig, intent: &ResumeIntent) {
+fn assert_predecessor(rig: &Rig, intent: &ResumeIntent, change: Change) {
     let saved = &intent.provider_input.as_ref().unwrap().request.tools;
     let report = saved.iter().find(|t| t.name == "lane_report").unwrap();
-    assert_eq!(report, &spec::predecessor_tool());
+    assert_eq!(report, &change.predecessor());
     assert!(
         intent
             .route_pins
@@ -144,7 +176,7 @@ fn report_on_wire(wire: &[Value]) -> Value {
 
 /// `old` is the previous build's catalog and `new` the successor's: the recorded and the expected
 /// `lane_report`, the same tools in the same order, and nothing else different.
-fn assert_transition(old: &[providers::ToolSpec], new: &[providers::ToolSpec]) {
+fn assert_transition(change: Change, old: &[providers::ToolSpec], new: &[providers::ToolSpec]) {
     let find = |tools: &[providers::ToolSpec]| {
         tools
             .iter()
@@ -154,11 +186,18 @@ fn assert_transition(old: &[providers::ToolSpec], new: &[providers::ToolSpec]) {
     };
     assert_eq!(
         find(old),
-        spec::predecessor_tool(),
+        change.predecessor(),
         "the previous lane_report is the recorded one"
     );
     assert_eq!(find(new), successor(), "the successor's lane_report");
     assert_ne!(find(old), find(new));
+    if matches!(change, Change::Description) {
+        let new_text = providers::ToolSpec {
+            description: find(old).description,
+            ..find(new)
+        };
+        assert_eq!(new_text, find(old), "only the description differs");
+    }
     let names =
         |tools: &[providers::ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new), "the same tools in the same order");
@@ -169,7 +208,7 @@ fn assert_transition(old: &[providers::ToolSpec], new: &[providers::ToolSpec]) {
     }
 }
 
-async fn lane_report_refs(cold: bool) {
+async fn lane_report_change(cold: bool, kind: Change) {
     let instructions = fixture::production_prompts(None);
     let role = Role::Orchestrator;
     // The SDK rig sets no compaction, so the host adds no compaction guidance.
@@ -181,7 +220,8 @@ async fn lane_report_refs(cold: bool) {
         FAMILY,
         fixture::LANE_ROOT_NOTE,
     );
-    let rig = wrapped(true, instructions.clone()).await;
+    let change = move |tools: &mut Vec<providers::ToolSpec>| change_catalog(kind, tools);
+    let rig = wrapped(Some(kind), instructions.clone()).await;
     let mut events = rig.bus.subscribe();
     let lane = start_lane(&rig, &mut events).await;
     let (run, thread) = (lane.run, lane.thread.as_str());
@@ -195,7 +235,7 @@ async fn lane_report_refs(cold: bool) {
             .unwrap()
             .try_into()
             .expect("one stored intent");
-        assert_predecessor(rig, &intent);
+        assert_predecessor(rig, &intent, kind);
         *captured_pins.borrow_mut() = intent.route_pins;
         process
     };
@@ -284,7 +324,11 @@ async fn lane_report_refs(cold: bool) {
         [before_input, after_input, next_input],
         [&reply(&all[3]), &reply(&all[4])],
     );
-    assert_transition(&before_input.request.tools, &after_input.request.tools);
+    assert_transition(
+        kind,
+        &before_input.request.tools,
+        &after_input.request.tools,
+    );
     assert_eq!(next_input.request.tools, after_input.request.tools);
 
     for request in &all {
@@ -302,7 +346,7 @@ async fn lane_report_refs(cold: bool) {
     };
     assert_eq!(
         report_on_wire(&wire_tools(before)),
-        delegate_listed(&spec::predecessor_tool())
+        delegate_listed(&kind.predecessor())
     );
     assert_eq!(
         report_on_wire(&wire_tools(after)),
@@ -354,10 +398,21 @@ async fn lane_report_refs(cold: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_handoff_of_a_lane_root_onto_typed_report_refs_resumes_the_same_sdk_session() {
-    lane_report_refs(false).await;
+    lane_report_change(false, Change::Refs).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_boot_of_a_lane_root_onto_typed_report_refs_resumes_the_same_sdk_session() {
-    lane_report_refs(true).await;
+    lane_report_change(true, Change::Refs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_handoff_of_a_lane_root_onto_byte_counted_report_limits_resumes_the_same_sdk_session()
+ {
+    lane_report_change(false, Change::Description).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_boot_of_a_lane_root_onto_byte_counted_report_limits_resumes_the_same_sdk_session() {
+    lane_report_change(true, Change::Description).await;
 }

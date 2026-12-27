@@ -34,6 +34,7 @@ mod lane_close_archive_description;
 mod lane_detach_description;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
+mod lane_report_bytes;
 mod lane_report_refs;
 mod lane_revision_description;
 mod lane_send_schema;
@@ -131,6 +132,8 @@ enum SchemaCase {
     /// The `lane_report` of a lane root took typed `artifact_refs` instead of strings.
     LaneReportRefs,
     LaneReportRefsUnchanged,
+    /// The `lane_report` of a lane root got a description that counts sizes in UTF-8 bytes.
+    LaneReportBytes,
     LaneListClosed,
     Categories,
     CategoriesUnchanged,
@@ -525,6 +528,7 @@ async fn recover_case(
             | SchemaCase::PlanOmitLaneRoot
             | SchemaCase::LaneReportRefs
             | SchemaCase::LaneReportRefsUnchanged
+            | SchemaCase::LaneReportBytes
     )
     .then_some(event_bus::LaneScope::Lane);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -533,9 +537,12 @@ async fn recover_case(
     let lane_answer = matches!(schema_case, SchemaCase::LaneAnswer);
     let lane_close = matches!(schema_case, SchemaCase::LaneClose);
     let lane_report_refs = matches!(schema_case, SchemaCase::LaneReportRefs);
+    let lane_report_bytes = matches!(schema_case, SchemaCase::LaneReportBytes);
     let lane_report_refs_scenario = matches!(
         schema_case,
-        SchemaCase::LaneReportRefs | SchemaCase::LaneReportRefsUnchanged
+        SchemaCase::LaneReportRefs
+            | SchemaCase::LaneReportRefsUnchanged
+            | SchemaCase::LaneReportBytes
     );
     // The call the previous build made, and the one tool call whose dispatch is audited.
     let audited_call = if lane_report_refs_scenario {
@@ -612,6 +619,7 @@ async fn recover_case(
         || planner_delegate
         || lane_close
         || lane_report_refs
+        || lane_report_bytes
         || lane_detach
         || lane_answer
         || candidate_send
@@ -818,6 +826,7 @@ async fn recover_case(
             lane_answer,
             lane_close,
             lane_report_refs,
+            lane_report_bytes,
             lane_detach,
             candidate_send,
             module_fix: module_fix_change.then_some(module_fix_family),
@@ -1194,6 +1203,7 @@ async fn recover_case(
             || lane_answer
             || lane_close
             || lane_report_refs
+            || lane_report_bytes
             || lane_detach
             || candidate_send
             || module_fix_change
@@ -1290,6 +1300,7 @@ async fn recover_case(
                 || lane_answer
                 || lane_close
                 || lane_report_refs
+                || lane_report_bytes
                 || lane_detach
                 || candidate_send
                 || module_fix_change
@@ -1868,6 +1879,20 @@ async fn recover_case(
     }
     if lane_report_refs {
         lane_report_refs::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_report_bytes {
+        lane_report_bytes::assert_transition(
             h.wire,
             &requests,
             after_index,

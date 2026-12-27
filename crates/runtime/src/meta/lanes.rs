@@ -427,7 +427,10 @@ pub(super) fn report(
         producer: LaneReportProducer::LaneAgent,
     };
     if let Err(e) = report.validate() {
-        return failure(LaneError::new("invalid_report", e));
+        return failure(LaneError::new(
+            "invalid_report",
+            crate::lane_reports::report_rejection(&e),
+        ));
     }
     match runtime.append_lane_agent_report(state.caller_run_id(), report) {
         Ok(appended) => {
@@ -732,7 +735,11 @@ pub(super) fn list_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn report_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Append this lane root's bounded structured report (summary <=1 KiB, whole report <=4 KiB, at most 8 artifact refs, each an object of kind artifact {id}, pull_request {repo, number}, path {path} or url {url}; a ref is a claim, not permission, and is never opened or fetched). ready is an unverified claim, not completion/close. Important reports enter the durable delivery outbox; delivery requires a bound host. artifact_revision, when given, is an immutable commit SHA or SHA-256. For a ready report, pinning one (full commit SHA, a pull_request ref, or the SHA-256 of the single path ref in artifact_refs) is recommended, never required: the lead closes on its own judgement and keeps what you reported; if you cannot pin an artifact, say what and why in the summary. Failed episodes are assigned by runtime, not caller. Detached lanes do not report to a lead.",
+        &format!(
+            "Append this lane root's bounded structured report. Sizes are UTF-8 bytes, not characters (non-ASCII text such as Japanese takes 2-4 bytes per character): summary <={summary} bytes, whole report <={whole} bytes serialized as JSON; an oversized report is rejected, not stored: shorten it and call lane_report again. At most 8 artifact refs, each an object of kind artifact {{id}}, pull_request {{repo, number}}, path {{path}} or url {{url}}; a ref is a claim, not permission, and is never opened or fetched. ready is an unverified claim, not completion/close. Important reports enter the durable delivery outbox; delivery requires a bound host. artifact_revision, when given, is an immutable commit SHA or SHA-256. For a ready report, pinning one (full commit SHA, a pull_request ref, or the SHA-256 of the single path ref in artifact_refs) is recommended, never required: the lead closes on its own judgement and keeps what you reported; if you cannot pin an artifact, say what and why in the summary. Failed episodes are assigned by runtime, not caller. Detached lanes do not report to a lead.",
+            summary = event_bus::LANE_SUMMARY_MAX_BYTES,
+            whole = event_bus::LANE_REPORT_MAX_BYTES,
+        ),
         json!({"status":{"enum":["working","waiting","blocked","ready","failed"]},"summary":{"type":"string"},"artifact_refs":artifact_refs_schema(),"artifact_revision":{"type":"object","properties":{"kind":{"enum":["commit_sha","sha256"]},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false},"needs_human":{"type":"boolean"},"question_refs":strings(),"reason_code":{"type":"string"}}),
         &["status", "summary"],
     )

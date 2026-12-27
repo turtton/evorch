@@ -225,6 +225,9 @@ async fn a_batch_is_unchanged_and_each_notice_gets_its_own_lines() {
 //       the answer
 #[tokio::test]
 async fn a_milestone_whose_detail_does_not_fit_tells_no_status() {
+    // With these eight references the report is within its whole-report limit, and its detail
+    // still does not fit beside the answer.
+    const SUMMARY_BYTES: usize = 1024;
     let mut f = Fixture::new();
     let (lead, _) = f.lead().await;
     let lane = f.lane(lead, "full").await;
@@ -257,7 +260,7 @@ async fn a_milestone_whose_detail_does_not_fit_tells_no_status() {
             1,
             event_bus::LaneReportInput {
                 status: LaneStatus::Working,
-                summary: "s".repeat(event_bus::LANE_SUMMARY_MAX_BYTES),
+                summary: "s".repeat(SUMMARY_BYTES),
                 artifact_refs: vec![
                     event_bus::LaneArtifactRef::Path {
                         path: "p".repeat(240),
@@ -284,7 +287,7 @@ async fn a_milestone_whose_detail_does_not_fit_tells_no_status() {
     let mut published = f.runtime.event_bus().subscribe();
     deliver(&mut f, "delivery-lead", lead, 2).await;
 
-    assert!(!batch(&f).contains(&"s".repeat(event_bus::LANE_SUMMARY_MAX_BYTES)));
+    assert!(!batch(&f).contains(&"s".repeat(SUMMARY_BYTES)));
     let shown = rows(&mut published, lead);
     assert_eq!(shown.len(), 2);
     for (notice, (source, text)) in notices.iter().zip(&shown) {

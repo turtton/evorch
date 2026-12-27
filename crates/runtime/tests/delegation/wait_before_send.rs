@@ -3,7 +3,7 @@ use std::sync::Arc;
 use event_bus::{
     AgentMessageKind, AgentRunPhase, EventBus, EventKind, LifecycleEvent, ToolEvent, WaitingCause,
 };
-use providers::{ContentBlock, FinishReason, Message, ToolResultContent};
+use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolResultContent};
 use runtime::{AgentRuntime, Role, RunConfig, RunId};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -290,4 +290,240 @@ async fn wait_ignores_invalid_send_and_send_after_finish() {
         completions,
         [("wait".into(), false), ("invalid".into(), true)]
     );
+}
+
+/// A caller and a responder that is held until the test cancels it, with `batch` as the caller's
+/// first reply and a closing text after it.
+struct Pair {
+    runtime: AgentRuntime,
+    model: Arc<ScriptedModel>,
+    events: event_bus::EventReceiver,
+    caller: RunId,
+    responder: RunId,
+}
+
+impl Pair {
+    async fn start(batch: ChatResponse, caller_is_parent: bool, storage: &ReviewStorage) -> Self {
+        let bus = Arc::new(EventBus::new(128));
+        let events = bus.subscribe();
+        let model = Arc::new(ScriptedModel::new([]));
+        model.gate_key("RESPONDER", Arc::new(Notify::new())).await;
+        model
+            .add_keyed(
+                "CALLER",
+                [
+                    Ok(batch),
+                    Ok(text_response("caller done", FinishReason::Stop)),
+                ],
+            )
+            .await;
+        let runtime =
+            AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+                .with_sequential_run_ids();
+        storage.attach(&runtime);
+        let (parent_prompt, child_prompt) = if caller_is_parent {
+            ("CALLER", "RESPONDER")
+        } else {
+            ("RESPONDER", "CALLER")
+        };
+        let parent = runtime.delegate_background(
+            Role::Orchestrator,
+            parent_prompt.into(),
+            RunConfig::default(),
+        );
+        runtime.bind_thread_root("thread", parent).unwrap();
+        let child = runtime
+            .delegate_background_as_child(parent, Role::Worker, child_prompt, RunConfig::default())
+            .unwrap();
+        assert_eq!((parent, child), (RunId::new(1), RunId::new(2)));
+        let (caller, responder) = if caller_is_parent {
+            (parent, child)
+        } else {
+            (child, parent)
+        };
+        Self {
+            runtime,
+            model,
+            events,
+            caller,
+            responder,
+        }
+    }
+
+    /// Stops the held responder and returns every request the model was asked.
+    async fn finish(self) -> Vec<Vec<Message>> {
+        assert_eq!(
+            self.runtime.wait(self.caller).await,
+            Ok(AgentRunPhase::Done)
+        );
+        self.runtime.cancel(self.responder).unwrap();
+        assert_eq!(
+            self.runtime.wait(self.responder).await,
+            Ok(AgentRunPhase::Error)
+        );
+        self.model.observed().await
+    }
+
+    /// Reads events until the caller is done, failing at once if it parks in any `wait`: the
+    /// responder is held, so a parked wait would never end.
+    async fn done_without_waiting(&mut self) {
+        loop {
+            if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                waiting,
+                ..
+            }) = self.events.recv().await.unwrap().kind
+                && run_id == self.caller.to_string()
+            {
+                assert!(
+                    !matches!(waiting, Some(WaitingCause::WaitTool { .. })),
+                    "a refused wait parked"
+                );
+                if matches!(
+                    to,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                ) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// `call` fails, then the same batch waits for the responder: the wait is refused.
+async fn failed_delivery_then_wait(
+    call: &'static str,
+    input: serde_json::Value,
+    caller_is_parent: bool,
+) {
+    let responder = RunId::new(if caller_is_parent { 2 } else { 1 });
+    let storage = ReviewStorage::new();
+    let mut pair = Pair::start(
+        tool_responses([
+            ("request", call, input),
+            (
+                "reply-wait",
+                "wait",
+                json!({"run_id": responder.to_string()}),
+            ),
+        ]),
+        caller_is_parent,
+        &storage,
+    )
+    .await;
+    pair.done_without_waiting().await;
+    let observed = pair.finish().await;
+    let results = results_for(&observed, &["request", "reply-wait"]);
+    let [("request", true, _), ("reply-wait", true, refusal)] = results.as_slice() else {
+        panic!("expected the failed call and the refused wait: {results:?}");
+    };
+    assert!(
+        refusal.contains(&format!(
+            "{call} call request failed earlier in this tool batch"
+        )),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn wait_after_a_failed_send_is_refused() {
+    failed_delivery_then_wait("send", json!({"run_id":"run-99","message":"ready?"}), false).await;
+}
+
+#[tokio::test]
+async fn wait_after_a_malformed_send_message_is_refused() {
+    failed_delivery_then_wait("send_message", json!({"run_id":"run-2"}), true).await;
+}
+
+#[tokio::test]
+async fn wait_after_a_failed_answer_is_refused() {
+    failed_delivery_then_wait(
+        "answer_subagent_question",
+        json!({"group_id":"unknown","answers":[{"question_id":"unknown","answer":"Use A"}]}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_shared_call_id_still_refuses_the_wait() {
+    let storage = ReviewStorage::new();
+    let mut pair = Pair::start(
+        tool_responses([
+            ("dup", "send", json!({"run_id":"run-99","message":"ready?"})),
+            ("dup", "wait", json!({"run_id":"run-1"})),
+        ]),
+        false,
+        &storage,
+    )
+    .await;
+    pair.done_without_waiting().await;
+    let observed = pair.finish().await;
+    let results = results_for(&observed, &["dup"]);
+    let [("dup", true, _), ("dup", true, refusal)] = results.as_slice() else {
+        panic!("expected the failed send and the refused wait: {results:?}");
+    };
+    assert!(
+        refusal.contains("send call dup failed earlier in this tool batch"),
+        "{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_call_id_does_not_refuse_the_wait_after_a_successful_send() {
+    let storage = ReviewStorage::new();
+    let mut pair = Pair::start(
+        tool_responses([
+            ("same", "inspect_agent", json!({"run_id":"run-99"})),
+            ("same", "send", json!({"run_id":"run-1","message":"ready?"})),
+            ("w", "wait", json!({"run_id":"run-1"})),
+        ]),
+        false,
+        &storage,
+    )
+    .await;
+    let caller = pair.caller.to_string();
+    let mut request_id = None;
+    let reply_to = loop {
+        match pair.events.recv().await.unwrap().kind {
+            EventKind::AgentMessage(event_bus::AgentMessageEvent::Delivered {
+                message, ..
+            }) if message.sender_run_id == caller => request_id = Some(message.message_id),
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                waiting,
+                ..
+            }) if run_id == caller => {
+                if let Some(WaitingCause::WaitTool { call_id, .. }) = waiting {
+                    assert_eq!(call_id.as_deref(), Some("w"));
+                    break request_id.expect("send ran before the wait");
+                }
+                assert!(
+                    !matches!(
+                        to,
+                        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                    ),
+                    "the wait was refused: {to:?}"
+                );
+            }
+            _ => {}
+        }
+    };
+    pair.runtime
+        .send_agent_message(
+            pair.responder,
+            pair.caller,
+            AgentMessageKind::Reply,
+            "I am ready",
+            Some(reply_to),
+        )
+        .unwrap();
+    let observed = pair.finish().await;
+    let results = results_for(&observed, &["same", "w"]);
+    let [("same", true, _), ("same", false, _), ("w", false, reply)] = results.as_slice() else {
+        panic!("expected an error, a send and its reply: {results:?}");
+    };
+    assert!(reply.contains("I am ready"), "{reply}");
 }

@@ -6,10 +6,10 @@ use event_bus::LedgerEvent as Ev;
 use rusqlite::Connection;
 use storage::StorageError;
 use storage::lanes::{
-    LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LANE_LIST_SNAPSHOTS_PER_LEAD, LaneArtifactRef,
-    LaneBrief, LaneConflictReason, LaneCursorError, LaneListPage, LaneListRequest, LanePolicy,
-    LaneReportInput, LaneReportProducer, LaneScope, LaneStatus, LaneValidationKind,
-    LaneWorkspaceDeclaration, NewLane,
+    LANE_LIST_PAGE_MAX, LANE_LIST_PAGE_MAX_BYTES, LANE_LIST_SNAPSHOTS_PER_LEAD,
+    LANE_SUMMARY_MAX_BYTES, LaneArtifactRef, LaneBrief, LaneConflictReason, LaneCursorError,
+    LaneListPage, LaneListRequest, LanePolicy, LaneReportInput, LaneReportProducer, LaneScope,
+    LaneStatus, LaneValidationKind, LaneWorkspaceDeclaration, NewLane,
 };
 use storage::threads::{ThreadLineageKind, ThreadUpsert};
 use storage::{Database, Storage, StorageConfig, StorageHandle};
@@ -503,14 +503,18 @@ fn oversized_empty_or_secret_reports_are_errors_and_leave_no_trace() {
     handle.create_lane(new_lane(1, 10)).unwrap();
     let before = handle.lane("lane-001").unwrap().unwrap();
 
-    let mut long = report(LaneStatus::Working, &"x".repeat(1025));
+    let mut long = report(LaneStatus::Working, &"x".repeat(LANE_SUMMARY_MAX_BYTES + 1));
     let error = handle
         .append_lane_report("lane-001", 1, long.clone(), 11)
         .unwrap_err();
     assert!(matches!(
         error,
         StorageError::LaneInvalid(ref e) if e.field == "summary"
-            && matches!(e.kind, LaneValidationKind::TooLarge { max: 1024, actual: 1025 })
+            && matches!(
+                e.kind,
+                LaneValidationKind::TooLarge { max, actual }
+                    if max == LANE_SUMMARY_MAX_BYTES && actual == LANE_SUMMARY_MAX_BYTES + 1
+            )
     ));
     long.summary = "ok".into();
     long.artifact_refs = vec![path_ref("a"); 9];

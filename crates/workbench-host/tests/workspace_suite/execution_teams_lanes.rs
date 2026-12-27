@@ -1450,6 +1450,25 @@ fn report_input(
     .unwrap()
 }
 
+/// A summary longer than the view shows is stored whole and cut on a character boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lane_detail_cuts_a_long_japanese_summary_that_is_stored_whole() {
+    let f = Fixture::new(1).await;
+    let lane = f.lanes[0].lane_id.clone();
+    let summary = "あ".repeat(700);
+    assert_eq!(summary.len(), 2100);
+    f.storage
+        .handle()
+        .append_lane_report(&lane, 1, report_input(&summary, json!([]), &[]), 10)
+        .unwrap();
+    let detail = f.lane_detail(&lane);
+    let shown = &detail.latest_report.as_ref().unwrap().summary;
+    assert_eq!(*shown, "あ".repeat(341));
+    assert_eq!(detail.validate().map_err(|e| format!("{e:?}")), Ok(()));
+    let stored = f.storage.handle().lane_report(&lane, 1).unwrap().unwrap();
+    assert_eq!(stored.summary, summary);
+}
+
 /// An earlier build's string references are shown as `text`, and typed ones as their own kind.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lane_detail_shows_typed_references_and_an_earlier_builds_strings_as_text() {

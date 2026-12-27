@@ -148,8 +148,9 @@ impl StorageHandle {
     /// afterwards; the producer cannot choose the sequence.
     ///
     /// # Errors
-    /// An empty or oversized report (summary over 1 KiB, over 8 artifact references,
-    /// over 4 KiB in all), a secret-bearing text, `LaneNotFound` or a closed writer.
+    /// An empty or oversized report (summary over 3 KiB (3,072 UTF-8 bytes), over 8
+    /// artifact references, over 4 KiB serialized in all), a secret-bearing text,
+    /// `LaneNotFound` or a closed writer.
     pub fn append_lane_report(
         &self,
         lane_id: &str,

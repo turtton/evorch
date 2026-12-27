@@ -780,6 +780,48 @@ fn report() -> event_bus::LaneReportInput {
     }
 }
 #[tokio::test]
+async fn a_report_oversized_only_in_its_stored_form_is_refused_with_the_resend_guidance() {
+    let mut f = Fixture::new();
+    let (lead, _) = f.lead().await;
+    let lane = f.lane(lead, "report-stored-size").await;
+    // An input of exactly the whole-report limit: valid as given, over it once stored.
+    let mut input = report();
+    input.summary = "x".repeat(3000);
+    input.artifact_refs = vec![event_bus::LaneArtifactRef::Path { path: "p".into() }; 8];
+    let size = |input: &event_bus::LaneReportInput| serde_json::to_string(input).unwrap().len();
+    let mut short = event_bus::LANE_REPORT_MAX_BYTES - size(&input);
+    for reference in &mut input.artifact_refs {
+        let grow = short.min(200);
+        *reference = event_bus::LaneArtifactRef::Path {
+            path: "p".repeat(1 + grow),
+        };
+        short -= grow;
+    }
+    assert_eq!(size(&input), event_bus::LANE_REPORT_MAX_BYTES);
+    assert_eq!(input.validate(), Ok(()));
+
+    let error = f
+        .runtime
+        .append_lane_agent_report(lane.root_run_id, input)
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_brief");
+    for part in [
+        "report is ",
+        "at most 4096 are allowed",
+        "UTF-8 bytes of the report serialized as JSON",
+        "call lane_report again",
+    ] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    let stored = f
+        .storage
+        .handle()
+        .lane_reports(&lane.lane_id, 0, 20)
+        .unwrap();
+    assert!(stored.reports.is_empty());
+    shutdown(&f, &[lead, lane.root_run_id]).await;
+}
+#[tokio::test]
 async fn report_and_detach_commit_orders_cannot_save_under_the_new_management() {
     for report_first in [false, true] {
         let mut f = Fixture::new();
