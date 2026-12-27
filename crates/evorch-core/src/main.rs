@@ -4,6 +4,7 @@ use evorch_core::{
     instance::{ConfigIdentity, Instance, InstanceError, LaunchGuard},
     lifecycle::{LifecycleDriver, OperatorSignals},
     recovery_service::CoreGraphRecovery,
+    startup_timing::{ServeClock, Timeline},
 };
 use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
@@ -190,6 +191,7 @@ async fn serve(
         evorch_core::lifecycle::product_exit::EntryMask,
     >,
 ) -> Result<(), BootstrapError> {
+    let mut timeline = Timeline::new(ServeClock::start());
     // The runtime exists and the entry work that needs one thread is done.
     // From here the watchdog itself observes a pending signal. A signal during
     // a long boot therefore starts the 85 s shutdown budget before the stop is
@@ -201,6 +203,7 @@ async fn serve(
     evorch_core::logging::start();
     evorch_core::malloc_trim::spawn_periodic();
     let instance = Arc::new(Instance::acquire_default(&launch)?);
+    timeline.mark("instance_lock");
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let options =
         evorch_core::lifecycle::product_exit::ProductOptions::new(config_dir.clone(), web);
@@ -224,6 +227,7 @@ async fn serve(
         &instance.identity,
     )
     .await?;
+    timeline.mark("open_cold_product");
     // This serve path is cold-only; planned entry must not start collection before Ready.
     if let Err(error) = sandbox::scratch::request_orphan_scratch_cleanup() {
         tracing::warn!(%error, "orphan scratch collection request failed");
@@ -260,6 +264,7 @@ async fn serve(
             return Err(e.into());
         }
     };
+    timeline.mark("backend_web");
     let listener = match instance.bind().and_then(|l| {
         l.set_nonblocking(true)?;
         tokio::net::UnixListener::from_std(l)
@@ -284,6 +289,7 @@ async fn serve(
         host.shutdown().await?;
         return Err(e.into());
     }
+    timeline.mark("bind_publish");
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     if let Err(error) = host
         .activate_cold_product(&CoreGraphRecovery::for_cold_product(
@@ -301,6 +307,8 @@ async fn serve(
         host.shutdown().await?;
         return Err(error);
     }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    timeline.mark("activation");
     lifecycle.attach_web(web_inbox, web_access);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
@@ -310,12 +318,14 @@ async fn serve(
     evorch_core::admin_composition::install(&inputs);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     backend.finish_cold_startup();
+    timeline.mark("admin_install");
     drop(launch); // close only; never unlock the parent/child shared OFD
     // Explicit readiness AFTER both listeners bind. stdout is machine-readable.
     println!(
         "{}",
         serde_json::json!({"status":"ready", "socket":instance.socket, "core":instance.identity, "web":server.as_ref().map(|s| s.local_addr().to_string())})
     );
+    timeline.mark("ready");
     let outcome = lifecycle
         .run_owned_with_web(
             &mut host,

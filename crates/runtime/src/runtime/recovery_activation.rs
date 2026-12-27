@@ -284,7 +284,21 @@ impl AgentRuntime {
                 "run store must be attached before issuing message IDs for recovery",
             ));
         }
-        if !self.recovery_plan()?.components.contains(component) {
+        let started = std::time::Instant::now();
+        let candidate = self
+            .recovery_plan()
+            .map(|plan| plan.components.contains(component));
+        tracing::info!(
+            target: storage::STARTUP_TIMING_LOG_TARGET,
+            site = "activation.recovery_plan",
+            outcome = match &candidate {
+                Ok(true) => "ok",
+                Ok(false) => "not_candidate",
+                Err(_) => "err",
+            },
+            elapsed_us = started.elapsed().as_micros() as u64,
+        );
+        if !candidate? {
             return Err(error("component is no longer a recovery candidate"));
         }
         let store = self

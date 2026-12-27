@@ -76,7 +76,10 @@ pub(super) fn classify(
         0 => None,
         1 => {
             let seal = seals.pop().expect("one candidate");
-            let validation = db.validate_clean_stop_current(boot.storage_evidence(), &seal);
+            let validation =
+                storage::timed_startup_step("cold_classify.validate_clean_stop", None, || {
+                    db.validate_clean_stop_current(boot.storage_evidence(), &seal)
+                });
             match validation {
                 Ok(tx) => {
                     let mut whole_cut_changed = false;

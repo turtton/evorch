@@ -603,7 +603,9 @@ pub(in crate::recovery) fn guard_publication(
             "clean stop publication requires a pending adopted component".into(),
         ));
     }
-    match validate_pending_cut(conn, &tx) {
+    match crate::timed_startup_step("validate_pending_cut", None, || {
+        validate_pending_cut(conn, &tx)
+    }) {
         Ok(()) => (),
         Err(StorageError::Serialization(_) | StorageError::Tombstoned { .. }) => {
             let reason = "adopted clean stop pending state changed; transaction needs attention";

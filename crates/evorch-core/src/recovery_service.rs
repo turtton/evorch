@@ -8,6 +8,7 @@ use std::{
     },
     time::Duration,
 };
+use tracing::Instrument as _;
 use workbench_host::areas::workspace::SidebarArchiveLease;
 use workbench_host::bootstrap::{
     core_startup::{
@@ -209,12 +210,34 @@ fn start_recovery<'a>(
                 };
                 let mut report = RecoveryStartupReport { scan, components: vec![] };
                 let mut retry = BTreeSet::new();
-                for component in &report.scan.components {
-                    admin::reconcile(&inputs.runtime).await;
-                    let job = admin::JobGuard::start(&output.jobs, &inputs.work_changed);
-                    let outcome = attempt(&coordinator, &inputs.runtime, &inputs.host, component);
-                    admin::reconcile(&inputs.runtime).await;
-                    drop(job);
+                let total = report.scan.components.len();
+                for (index, component) in report.scan.components.iter().enumerate() {
+                    let group = tracing::info_span!(
+                        target: storage::STARTUP_TIMING_LOG_TARGET,
+                        "recovery_group",
+                        group = index + 1,
+                        total,
+                        manifest_id = component.manifest_id.as_str(),
+                        runs = component.runs.len(),
+                    );
+                    let outcome = async {
+                        let started = std::time::Instant::now();
+                        admin::reconcile(&inputs.runtime).await;
+                        let job = admin::JobGuard::start(&output.jobs, &inputs.work_changed);
+                        let outcome =
+                            attempt(&coordinator, &inputs.runtime, &inputs.host, component);
+                        admin::reconcile(&inputs.runtime).await;
+                        drop(job);
+                        tracing::info!(
+                            target: storage::STARTUP_TIMING_LOG_TARGET,
+                            site = "recovery_group",
+                            outcome = outcome.code(),
+                            elapsed_us = started.elapsed().as_micros() as u64,
+                        );
+                        outcome
+                    }
+                    .instrument(group)
+                    .await;
                     match outcome {
                         AutomaticAttempt::Finished(outcome) => {
                             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -352,6 +375,23 @@ pub(crate) enum AutomaticAttempt {
     Finished(RecoveryDiagnostic),
     Contended,
     Capacity,
+}
+
+impl AutomaticAttempt {
+    /// The fixed outcome code of a group's timing line.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Finished(diagnostic) => match diagnostic.state {
+                RecoveryState::Activated => "activated",
+                RecoveryState::Blocked => "blocked",
+                RecoveryState::Released => "released",
+                RecoveryState::Quarantined => "quarantined",
+                RecoveryState::Skipped => "skipped",
+            },
+            Self::Contended => "contended",
+            Self::Capacity => "capacity",
+        }
+    }
 }
 
 /// Keep the original graph slot until command binding publication has settled.

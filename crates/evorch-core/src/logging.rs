@@ -45,6 +45,9 @@ pub fn saved_targets() -> Targets {
         .with_target("evorch_core::lifecycle", Level::INFO)
         .with_target("clean_stop", Level::INFO)
         .with_target("evorch_core::logging", Level::INFO)
+        // How long the steps of a cold start and its recovery took: fixed sites and
+        // outcomes, generated ids, counts and elapsed times only.
+        .with_target(storage::STARTUP_TIMING_LOG_TARGET, Level::INFO)
         // One line per periodic malloc trim: byte counts, the return value and the time taken.
         .with_target("evorch_core::malloc_trim", Level::INFO)
         .with_target("runtime::archive_cache", Level::INFO)
@@ -212,6 +215,35 @@ mod tests {
             "{saved}"
         );
         assert!(!saved.contains("free text of another line"), "{saved}");
+    }
+
+    #[test]
+    fn the_saved_log_keeps_startup_timing_spans_and_sections_at_info_only() {
+        use crate::startup_timing::{ServeClock, Timeline};
+        let target = storage::STARTUP_TIMING_LOG_TARGET;
+        assert!(super::saved_targets().would_enable(target, &tracing::Level::INFO));
+        assert!(!super::saved_targets().would_enable(target, &tracing::Level::DEBUG));
+
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(super::file_layer(move || writer.clone())),
+        );
+        tracing::info_span!(target: storage::STARTUP_TIMING_LOG_TARGET, "recovery_group", group = 1)
+            .in_scope(|| {
+                storage::timed_startup_step("a.site", Some("capture/run-1"), || Err::<(), _>("text"))
+            })
+            .unwrap_err();
+        Timeline::new(ServeClock::start()).mark("bind_publish");
+        let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            saved.contains("recovery_group{group=1}: startup_timing: site=\"a.site\"")
+                && saved.contains("manifest_id=\"capture/run-1\" outcome=\"err\" elapsed_us=")
+                && saved.contains("site=\"serve.bind_publish\" step_ms=")
+                && saved.contains("since_serve_ms="),
+            "{saved}"
+        );
+        assert!(!saved.contains("text"), "{saved}");
     }
 
     #[test]

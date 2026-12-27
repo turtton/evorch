@@ -54,6 +54,8 @@
 //! ```
 
 pub mod admin_audit;
+mod startup_timing;
+pub use startup_timing::{STARTUP_TIMING_LOG_TARGET, timed_startup_step};
 pub mod artifact_refs;
 mod body_ref;
 mod body_store;
