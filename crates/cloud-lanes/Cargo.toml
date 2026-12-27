@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Decisions of the core about cloud lanes (ADR 0056): the environment cap."
+description = "Decisions of the core about cloud lanes (ADR 0056): the environment cap and its persisted ledger."
 
 [lib]
 name = "cloud_lanes"
@@ -12,3 +12,8 @@ name = "cloud_lanes"
 [dependencies]
 cloud = { path = "../cloud" }
 config = { path = "../config" }
+storage = { path = "../storage" }
+
+[dev-dependencies]
+storage = { path = "../storage", features = ["test-support"] }
+tempfile = { workspace = true }
