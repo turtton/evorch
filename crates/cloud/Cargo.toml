@@ -47,6 +47,10 @@ webpki-root-certs = "1"
 ignore = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 
+# Whether a volume tells names apart by case is asked with `fpathconf` (ADR 0056).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 cloud = { path = ".", features = ["test-support"] }
 httparse = "1"

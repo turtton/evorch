@@ -4,6 +4,11 @@
 //! An ignore file that is a link or a directory is not read, as git does not follow one. Any
 //! other file that cannot be applied in full refuses the enumeration, since a rule that is
 //! silently lost would send what the project excludes.
+//!
+//! The rules are read with or without the case of ASCII letters, as the [`CaseMode`] says.
+//! When it says both, each reading is evaluated through all rules on its own and an entry is
+//! excluded when either excludes it: a `!` of one reading does not bring back what the other
+//! excludes.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
@@ -15,32 +20,36 @@ use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sandbox::pinned::{ChildKind, is_path_changed, open_child_file, stat_child, stat_fd_meta};
 
+use super::case::CaseMode;
 use super::collector::display;
 use super::hook;
 use crate::sync::{EnumerateError, IgnoreProblem, LimitKind, Limits};
 
 const NAMES: [&str; 2] = [".ignore", ".gitignore"];
 
+/// The matchers of one ignore file, one for each reading of the [`CaseMode`].
+type Matchers = Vec<Gitignore>;
+
 /// The rules of one directory of the walk.
 struct Level {
     /// Where the path of an entry, relative to the root, continues below this directory.
     offset: usize,
     /// In the order of [`NAMES`].
-    matchers: [Option<Gitignore>; 2],
+    matchers: [Option<Matchers>; 2],
     bytes: u64,
     patterns: u64,
 }
 
 /// The `info/exclude` of the repository.
 struct Exclude {
-    matcher: Gitignore,
+    matchers: Matchers,
     /// The root relative to the top of the repository, ending in `/` unless it is the top.
     below: Vec<u8>,
 }
 
 /// The rules of the directories from the root down to the current one.
-#[derive(Default)]
 pub(super) struct RuleStack {
+    mode: CaseMode,
     exclude: Option<Exclude>,
     levels: Vec<Level>,
     /// What all held matchers were built from.
@@ -49,6 +58,16 @@ pub(super) struct RuleStack {
 }
 
 impl RuleStack {
+    pub(super) fn new(mode: CaseMode) -> Self {
+        Self {
+            mode,
+            exclude: None,
+            levels: Vec::new(),
+            bytes: 0,
+            patterns: 0,
+        }
+    }
+
     /// Reads the ignore files of `dir`, whose path relative to the root is `path`. Every
     /// successful call is paired with [`RuleStack::pop`].
     pub(super) fn push(
@@ -90,19 +109,19 @@ impl RuleStack {
         below: Vec<u8>,
         limits: &Limits,
     ) -> Result<(), EnumerateError> {
-        let matcher = self.compile(content, path, limits)?;
-        self.exclude = Some(Exclude { matcher, below });
+        let matchers = self.compile(content, path, limits)?;
+        self.exclude = Some(Exclude { matchers, below });
         Ok(())
     }
 
-    /// Builds the matcher of one ignore file once it is known to fit the budget, which it
-    /// then counts against.
+    /// Builds the matchers of one ignore file once it is known to fit the budget, which it
+    /// then counts against. The budget is of the file, however many readings there are.
     fn compile(
         &mut self,
         content: &[u8],
         path: &[u8],
         limits: &Limits,
-    ) -> Result<Gitignore, EnumerateError> {
+    ) -> Result<Matchers, EnumerateError> {
         let lines = lines(content, path)?;
         let patterns = lines.iter().filter(|line| is_pattern(line)).count() as u64;
         let bytes = content.len() as u64;
@@ -116,10 +135,18 @@ impl RuleStack {
         if self.patterns + patterns > limits.max_rule_patterns_held {
             return over(LimitKind::RulePatternsHeld, limits.max_rule_patterns_held);
         }
-        let matcher = build(&lines, path)?;
+        for _ in &lines {
+            hook::added_pattern_line(path);
+        }
+        let matchers = self
+            .mode
+            .readings()
+            .iter()
+            .map(|&ignore_case| build(&lines, path, ignore_case))
+            .collect::<Result<_, _>>()?;
         self.bytes += bytes;
         self.patterns += patterns;
-        Ok(matcher)
+        Ok(matchers)
     }
 
     pub(super) fn pop(&mut self) {
@@ -131,13 +158,18 @@ impl RuleStack {
 
     /// Whether the rules exclude the entry at `path`, relative to the root.
     pub(super) fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        (0..self.mode.readings().len()).any(|reading| self.ignored_in(reading, path, is_dir))
+    }
+
+    /// What one reading says, through all rules in their order of precedence.
+    fn ignored_in(&self, reading: usize, path: &[u8], is_dir: bool) -> bool {
         for kind in 0..NAMES.len() {
             for level in self.levels.iter().rev() {
-                let Some(matcher) = &level.matchers[kind] else {
+                let Some(matchers) = &level.matchers[kind] else {
                     continue;
                 };
                 let below = Path::new(OsStr::from_bytes(&path[level.offset..]));
-                match matcher.matched(below, is_dir) {
+                match matchers[reading].matched(below, is_dir) {
                     Match::Ignore(_) => return true,
                     Match::Whitelist(_) => return false,
                     Match::None => {}
@@ -147,7 +179,10 @@ impl RuleStack {
         self.exclude.as_ref().is_some_and(|exclude| {
             let below = [exclude.below.as_slice(), path].concat();
             let below = Path::new(OsStr::from_bytes(&below));
-            matches!(exclude.matcher.matched(below, is_dir), Match::Ignore(_))
+            matches!(
+                exclude.matchers[reading].matched(below, is_dir),
+                Match::Ignore(_)
+            )
         })
     }
 
@@ -160,7 +195,10 @@ impl RuleStack {
         let ends = exclude.below.iter().enumerate();
         ends.filter(|&(_, &byte)| byte == b'/').any(|(end, _)| {
             let directory = Path::new(OsStr::from_bytes(&exclude.below[..end]));
-            matches!(exclude.matcher.matched(directory, true), Match::Ignore(_))
+            exclude
+                .matchers
+                .iter()
+                .any(|matcher| matches!(matcher.matched(directory, true), Match::Ignore(_)))
         })
     }
 }
@@ -250,15 +288,19 @@ fn is_pattern(line: &str) -> bool {
     !line.starts_with('#') && !line.trim_end().is_empty()
 }
 
-fn build(lines: &[&str], path: &[u8]) -> Result<Gitignore, EnumerateError> {
+/// The matcher of one reading. `ignore_case` folds ASCII letters only, in `!` patterns too.
+fn build(lines: &[&str], path: &[u8], ignore_case: bool) -> Result<Gitignore, EnumerateError> {
     let refused = |problem| EnumerateError::IgnoreFile {
         path: display(path),
         problem,
     };
     // With the root `.` the matcher takes the paths it is given as they are.
     let mut builder = GitignoreBuilder::new(".");
+    // Before the first line, as it only changes the lines that follow.
+    builder
+        .case_insensitive(ignore_case)
+        .map_err(|_| refused(IgnoreProblem::TooLarge))?;
     for (text, line) in lines.iter().zip(1..) {
-        hook::added_pattern_line(path);
         builder
             .add_line(None, text)
             .map_err(|_| refused(IgnoreProblem::BadPattern { line }))?;
