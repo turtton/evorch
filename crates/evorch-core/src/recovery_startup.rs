@@ -6,7 +6,9 @@ use runtime::{
     AgentRuntime, CurrentRecoveryAuthority, PausedRecoveryComponent, RecoveryModels, RunId,
     quiesce::{RecoveryReport, RunRecoveryRecord},
 };
-use storage::recovery::{RecoveryClaimState, RecoveryManifestRecord};
+use storage::recovery::{
+    RecoveryClaimLoad, RecoveryClaimState, RecoveryGraphHeader, RecoveryManifestRecord,
+};
 use workbench_host::{
     bootstrap::{
         BootstrapOptions,
@@ -212,37 +214,8 @@ impl<'a> StartupCoordinator<'a> {
             } else {
                 None
             };
-            let disposition = if header.component.as_ref().is_some_and(|component| {
-                component.disposition == storage::recovery::restart::RestartDisposition::Quarantined
-            }) {
-                Disposition::NeedsAttention
-            } else if header.superseded {
-                Disposition::Superseded
-            } else {
-                match &record {
-                    Some(record) => match claims
-                        .iter()
-                        .find(|(manifest, _)| manifest == id)
-                        .map(|(_, claim)| claim.as_ref().map(|c| &c.state))
-                    {
-                        Some(Ok(RecoveryClaimState::Prepared))
-                            if self.inputs.runtime.require_recovery_manifest(id).is_ok() =>
-                        {
-                            Disposition::Prepared
-                        }
-                        Some(Ok(RecoveryClaimState::Prepared)) => Disposition::NeedsAttention,
-                        Some(Ok(RecoveryClaimState::Activated)) => Disposition::AlreadyActivated,
-                        Some(Ok(RecoveryClaimState::Released { .. })) => Disposition::Released,
-                        Some(Err(_)) => Disposition::NeedsAttention,
-                        None if record.superseded => Disposition::Superseded,
-                        None if plan.components.iter().any(|c| c.manifest_id == *id) => {
-                            Disposition::AwaitingAuthority
-                        }
-                        None => Disposition::NeedsAttention,
-                    },
-                    None => Disposition::NeedsAttention,
-                }
-            };
+            let candidate = plan.components.iter().any(|c| c.manifest_id == *id);
+            let disposition = self.disposition(&header, record, &claims, candidate);
             let runs = db
                 .recovery_manifest_run_ids(id)
                 .map_err(|_| StartupBlocked::StorageUnavailable)?
@@ -260,6 +233,46 @@ impl<'a> StartupCoordinator<'a> {
             components,
             unreadable_claims,
         })
+    }
+    /// The disposition of one header. `record` is its manifest when the header is
+    /// current and readable; `candidate` is whether the recovery plan lists it.
+    fn disposition(
+        &self,
+        header: &RecoveryGraphHeader,
+        record: Option<&RecoveryManifestRecord>,
+        claims: &[RecoveryClaimLoad],
+        candidate: bool,
+    ) -> Disposition {
+        let id = &header.manifest_id;
+        if header.component.as_ref().is_some_and(|component| {
+            component.disposition == storage::recovery::restart::RestartDisposition::Quarantined
+        }) {
+            Disposition::NeedsAttention
+        } else if header.superseded {
+            Disposition::Superseded
+        } else {
+            match record {
+                Some(record) => match claims
+                    .iter()
+                    .find(|(manifest, _)| manifest == id)
+                    .map(|(_, claim)| claim.as_ref().map(|c| &c.state))
+                {
+                    Some(Ok(RecoveryClaimState::Prepared))
+                        if self.inputs.runtime.require_recovery_manifest(id).is_ok() =>
+                    {
+                        Disposition::Prepared
+                    }
+                    Some(Ok(RecoveryClaimState::Prepared)) => Disposition::NeedsAttention,
+                    Some(Ok(RecoveryClaimState::Activated)) => Disposition::AlreadyActivated,
+                    Some(Ok(RecoveryClaimState::Released { .. })) => Disposition::Released,
+                    Some(Err(_)) => Disposition::NeedsAttention,
+                    None if record.superseded => Disposition::Superseded,
+                    None if candidate => Disposition::AwaitingAuthority,
+                    None => Disposition::NeedsAttention,
+                },
+                None => Disposition::NeedsAttention,
+            }
+        }
     }
     /// Read back a consumed activation handle and clean only coherent, local,
     /// unpublished Activated state. This never grants authority to retry/release.
