@@ -237,6 +237,12 @@ impl RestartCoordinator {
             .unwrap_or_else(|| "raw exec returned without replacement".into());
         {
             let mut state = self.0.state.lock().unwrap();
+            tracing::error!(
+                target: "restart_drain",
+                last_completed_stage = ?state.completed_stage,
+                error = %reason,
+                "planned M2 finalization failed before exec"
+            );
             if state.force.expired() && state.phase != RestartPhase::ShuttingDown {
                 self.record_preparation_failure(
                     &mut state,
