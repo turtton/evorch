@@ -54,7 +54,7 @@ fn published(env: &Env) -> Vec<String> {
 }
 
 async fn install_bundle(env: &Env) -> Result<(), InstallError> {
-    install(&env.provider, &env.id, bundle()).await
+    install(&*env.provider, &env.id, bundle()).await
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn t03_a_symlinked_helper_directory_and_a_broken_ready_layout_are_caught()
     let elsewhere = env.root().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     symlink(&elsewhere, dir.join(".evorch-guard")).unwrap();
-    let error = install(&env.provider, &env.id, &dev).await.unwrap_err();
+    let error = install(&*env.provider, &env.id, &dev).await.unwrap_err();
     assert!(
         matches!(error, InstallError::Layout { code: 95 }),
         "{error:?}"
@@ -342,10 +342,10 @@ async fn t04_shell_pipe_and_pty_and_git_diff_use_the_bundle_of_the_environment()
         };
         let bundle = bundle_with(&manifest);
         let env = Env::new().await;
-        install(&env.provider, &env.id, &bundle).await.unwrap();
+        install(&*env.provider, &env.id, &bundle).await.unwrap();
         fs::write(env.checkout().join("file"), "before\n").unwrap();
         git_repository(&env.checkout());
-        let connection = connect(&env.provider, &env.id, &bundle, ConnectOptions::default())
+        let connection = connect(&*env.provider, &env.id, &bundle, ConnectOptions::default())
             .await
             .unwrap();
         let expected = env.bundle_dir(&bundle).join("guard-bundle.json");
@@ -478,7 +478,7 @@ async fn t05_the_log_tail_reads_only_regular_files_below_real_directories() {
             let fifo = Fifo::new();
             fs::rename(fifo.path(), log.join("activation.log")).unwrap();
         }
-        let error = connect(&env.provider, &env.id, bundle(), ConnectOptions::default())
+        let error = connect(&*env.provider, &env.id, bundle(), ConnectOptions::default())
             .await
             .unwrap_err();
         let ConnectError::Launch {
@@ -520,7 +520,7 @@ async fn t05_an_activation_that_exits_or_hangs_is_reported_with_the_log() {
     let options = ConnectOptions {
         welcome_timeout: Duration::from_millis(100),
     };
-    let error = connect(&env.provider, &env.id, bundle(), options)
+    let error = connect(&*env.provider, &env.id, bundle(), options)
         .await
         .unwrap_err();
     assert!(
@@ -555,7 +555,7 @@ async fn t05_launcher_failures_arrive_as_codes_even_without_a_proven_exit() {
         if lose {
             env.provider.lose_exits();
         }
-        let error = connect(&env.provider, &env.id, bundle(), ConnectOptions::default())
+        let error = connect(&*env.provider, &env.id, bundle(), ConnectOptions::default())
             .await
             .unwrap_err();
         // Before the environment is removed.

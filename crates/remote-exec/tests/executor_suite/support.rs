@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cloud::local::{LocalOptions, LocalProvider};
 use cloud::{CloudProvider, CreateSpec, EnvironmentId, EnvironmentName, ExecControl};
@@ -78,16 +78,23 @@ pub fn id() -> String {
 /// One environment with a checkout.
 pub struct Env {
     _dir: tempfile::TempDir,
-    pub provider: Instrumented<LocalProvider>,
+    pub provider: Arc<Instrumented<LocalProvider>>,
     pub id: EnvironmentId,
 }
 
 impl Env {
     pub async fn new() -> Self {
+        Self::named("env-test").await
+    }
+
+    pub async fn named(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let provider = Instrumented::new(LocalProvider::new(dir.path(), LocalOptions::default()));
+        let provider = Arc::new(Instrumented::new(LocalProvider::new(
+            dir.path(),
+            LocalOptions::default(),
+        )));
         let spec = CreateSpec {
-            name: EnvironmentName::new("env-test").unwrap(),
+            name: EnvironmentName::new(name).unwrap(),
         };
         let id = provider.create(&spec).await.unwrap().id;
         let env = Self {
@@ -153,7 +160,7 @@ impl Env {
             self.preinstall(bundle(), &guard().manifest);
         }
         connect(
-            &self.provider,
+            &*self.provider,
             &self.id,
             bundle(),
             ConnectOptions::default(),

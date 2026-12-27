@@ -257,10 +257,10 @@ async fn t08f_sleeping_and_waking_the_environment_releases_nothing() {
     let mut client = env.client().await;
     let release = Release::new();
     let call = waiting(&mut client, &release).await;
-    cloud::CloudProvider::sleep(&env.provider, &env.id)
+    cloud::CloudProvider::sleep(&*env.provider, &env.id)
         .await
         .unwrap();
-    cloud::CloudProvider::wake(&env.provider, &env.id)
+    cloud::CloudProvider::wake(&*env.provider, &env.id)
         .await
         .unwrap();
     let mut next = env.client().await;
