@@ -325,11 +325,12 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
 - Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks.
 - Excluded, each with a counted reason in the preview:
   - any entry named `.git`, at any depth;
-  - paths matched by the project's own `.gitignore` or `.ignore` files. Only ignore files inside the project apply. Global config, `.git/info/exclude` and parent directories do not apply;
+  - paths matched by the project's own `.gitignore` or `.ignore` files, and, when the project root is inside a git repository, by that repository's `.git/info/exclude` (its patterns are relative to the repository root). Global git excludes (`core.excludesFile`) and ignore files in parent directories above the project root do not apply. In a non-git project only the project's own ignore files apply;
   - absolute symlinks or symlinks whose target leaves the project;
   - special files;
   - names that cannot be represented as `RelPath`;
   - empty directories.
+- Note (2026-12-27): `.git/info/exclude` of the containing repository is now read, on the user's decision (question-99b55db7a4a455e2f88d7ffa9184565c-0). Local-only excludes such as `.worktrees/`, `.claude/`, `.codegraph` and `.omo/` live only there, and without this rule all worktrees and local state would be synced. The change only narrows the synced set, so it needs no new consent.
 - The sync is refused when the file count, the total size or the per-file size exceeds its limit. It never truncates silently. Limit values are set by measurement (Not verified).
 
 **One manifest**
