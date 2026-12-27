@@ -1167,7 +1167,7 @@ mod progress_band {
     impl Screen {
         /// Answers the execution feature's goal and plan reads from the
         /// fixture; returns what was asked for, answered or not.
-        fn answer_execution(&mut self, actions: Vec<Action>) -> Vec<FeatureRequest> {
+        pub(super) fn answer_execution(&mut self, actions: Vec<Action>) -> Vec<FeatureRequest> {
             let mut asked = Vec::new();
             for action in actions {
                 let Action::Feature(FeatureAction {
@@ -1192,7 +1192,7 @@ mod progress_band {
         }
 
         /// Settles the workspace, then answers the execution reads until none is left.
-        fn settle_band(&mut self) -> Vec<FeatureRequest> {
+        pub(super) fn settle_band(&mut self) -> Vec<FeatureRequest> {
             let mut asked = Vec::new();
             for _ in 0..8 {
                 // What is pressed leaves in the execution feature's next pass.
@@ -1207,7 +1207,7 @@ mod progress_band {
         }
     }
 
-    fn shell_jobs_in_front() -> Screen {
+    pub(super) fn shell_jobs_in_front() -> Screen {
         shell_jobs_in_front_at(egui::vec2(1440.0, 900.0))
     }
 
@@ -3892,6 +3892,7 @@ mod band_eval;
 mod band_modes;
 mod branching;
 mod click_feedback;
+mod click_feedback_threads;
 mod close_confirm;
 mod compact_tabs;
 mod composer;

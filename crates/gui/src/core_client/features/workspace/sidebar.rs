@@ -11,6 +11,7 @@ use super::categories::draw::{CatUi, Entry};
 use super::discord::{self, row_mark};
 use super::lane_drag::{self, Candidate, LaneDrag, LaneDropSlot};
 use super::plan_bar;
+use super::presses::Control;
 use super::tree::{self, ThreadRow};
 use super::{
     Dialog, Intent, Requests, SidebarModel, THREAD_RENAME_FIELD, ThreadRename, WorkspaceFeature,
@@ -35,7 +36,8 @@ use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::{SP_1, SP_2, palette};
 use crate::theme::widgets::{
-    accessible, compact_row_with, empty_state, ghost, labeled, reason_label,
+    accessible, button_spinner, compact_row_with, empty_state, ghost, labeled, reason_label,
+    status_lines_in_view,
 };
 use workbench_protocol::lane_management::LaneManagementAction;
 use workbench_protocol::namespaces::settings::DiscordBindingStatus;
@@ -49,6 +51,7 @@ struct Scope<'a> {
     pull_requests: Option<&'a PullRequestMenu>,
     reminders: &'a crate::core_client::reminders::Model,
     learning: &'a super::learning::Learning,
+    presses: &'a super::presses::Presses,
     /// The intake thread of this project's Discord binding and the chip's guidance while its
     /// sync is incomplete.
     sync_incomplete: Option<(&'a str, discord::SyncGuidance)>,
@@ -85,6 +88,7 @@ impl WorkspaceFeature {
             learning,
             discord,
             layout,
+            presses,
             ..
         } = self;
         let cache = ctx.cache();
@@ -251,6 +255,7 @@ impl WorkspaceFeature {
                             pull_requests: pull_request_menu.as_ref(),
                             reminders,
                             learning,
+                            presses,
                             sync_incomplete: match discord.get(id) {
                                 Some(discord::DiscordState::Ready {
                                     status: DiscordBindingStatus::Binding(view),
@@ -512,25 +517,26 @@ fn draw_tree(
         };
         let active = scope.selection.thread.as_ref().map(ThreadId::as_str) == Some(row.id());
         ui.push_id(row.id(), |ui| {
-            // A lane (a nested row, or a detached one on its own) is picked up by its title.
-            let lane_drag = (!archived
-                && scope.lanes.is_some()
-                && row.summary.lane
-                && rename
+            // A rename that waits for the core keeps the field in the title's place.
+            let renamed = scope.presses.renaming(row.id());
+            let has_field = renamed.is_some()
+                || rename
                     .editing
                     .as_ref()
-                    .is_none_or(|edit| edit.thread != row.id()))
-            .then(|| LaneDrag {
-                thread: row.summary.id.clone(),
-                project: scope.project.clone(),
-                observed: row
-                    .summary
-                    .lead_thread
-                    .clone()
-                    .map_or(LaneObserved::Detached, LaneObserved::Lead),
-                pinned: row.pinned,
-                title: row.title.to_owned(),
-            });
+                    .is_some_and(|edit| edit.thread == row.id());
+            // A lane (a nested row, or a detached one on its own) is picked up by its title.
+            let lane_drag = (!archived && scope.lanes.is_some() && row.summary.lane && !has_field)
+                .then(|| LaneDrag {
+                    thread: row.summary.id.clone(),
+                    project: scope.project.clone(),
+                    observed: row
+                        .summary
+                        .lead_thread
+                        .clone()
+                        .map_or(LaneObserved::Detached, LaneObserved::Lead),
+                    pinned: row.pinned,
+                    title: row.title.to_owned(),
+                });
             let response = compact_row_with(ui, active, colors.map(|(_, tone)| tone), |ui| {
                 tree_row_lead(
                     ui,
@@ -547,10 +553,7 @@ fn draw_tree(
                     row.id(),
                 );
                 if let Some(progress) = row.summary.plan_progress
-                    && rename
-                        .editing
-                        .as_ref()
-                        .is_none_or(|edit| edit.thread != row.id())
+                    && !has_field
                 {
                     plan_bar::paint(ui, progress);
                 }
@@ -560,7 +563,8 @@ fn draw_tree(
                     }
                     let note = if archived {
                         ui.spacing_mut().item_spacing.x = SP_1;
-                        if row.display_root && restore_button(ui).clicked() {
+                        let restoring = scope.presses.progress(row.id(), Control::Archive);
+                        if row.display_root && restore_button(ui, restoring).clicked() {
                             requests
                                 .asks
                                 .push((row.id().to_owned(), Intent::Archive(false)));
@@ -578,6 +582,10 @@ fn draw_tree(
                                 // An unresolved row still cannot offer a family operation.
                                 family_running: row.family_running || !row.has_sidebar_record,
                                 pinned: row.pinned,
+                                archive_progress: scope
+                                    .presses
+                                    .progress(row.id(), Control::Archive),
+                                pin_progress: scope.presses.progress(row.id(), Control::Pin),
                             },
                         );
                         if clicks.archive {
@@ -646,7 +654,7 @@ fn draw_tree(
                         (note, colors.map(|(fg, _)| fg)),
                         rename,
                         requests,
-                        lane_drag.as_ref(),
+                        (lane_drag.as_ref(), renamed),
                     );
                 });
             });
@@ -689,6 +697,14 @@ fn draw_tree(
                 && let Some((thread, root)) = row.learning_source()
             {
                 requests.learning.push((thread.clone(), root.clone()));
+            }
+            if !scope.presses.is_quiet() {
+                let lines: Vec<&str> = [Control::Rename, Control::Archive, Control::Pin]
+                    .into_iter()
+                    .flat_map(|control| scope.presses.lines(row.id(), control))
+                    .collect();
+                let place = ui.scope_id().with("press-lines");
+                status_lines_in_view(ui, place, &lines);
             }
         });
         expansion.store(ui.ctx());
@@ -778,7 +794,7 @@ fn title(
     (note, color): (Option<&str>, Option<egui::Color32>),
     rename: &mut Rename<'_>,
     requests: &mut Requests,
-    lane_drag: Option<&LaneDrag>,
+    (lane_drag, renamed): (Option<&LaneDrag>, Option<(&str, &'static str)>),
 ) {
     let id = row.id();
     if let Some(edit) = rename.editing.as_mut()
@@ -816,6 +832,19 @@ fn title(
             }
             *rename.editing = None;
         }
+        return;
+    }
+    if let Some((title, progress)) = renamed {
+        // The field as it was confirmed, off and with a spinner for its text.
+        let mut text = title.to_owned();
+        let width = ui.available_width();
+        let field = ui.add_enabled(
+            false,
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(width)
+                .text_color(egui::Color32::TRANSPARENT),
+        );
+        button_spinner(ui, &field, progress);
         return;
     }
     let hover = match note {

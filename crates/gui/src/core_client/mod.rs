@@ -2561,6 +2561,17 @@ impl CoreClientScreen {
             // modal that was just opened reads its snapshot in it.
             ui.ctx().request_repaint();
         }
+        if effects.iter().any(|effect| {
+            matches!(
+                effect,
+                shell::Effect::Goal(_)
+                    | shell::Effect::CloseBtw(_)
+                    | shell::Effect::ModelChoice(..)
+            )
+        }) {
+            // This frame is drawn again, so that it shows the control as waiting.
+            ui.ctx().request_discard("show the press on its control");
+        }
         // The page cards in view in this frame, every frame: a frame with none clears what was
         // wanted, so a card that scrolled away or a tab that went behind is not worked for.
         let mut shown: Vec<_> = Vec::new();
