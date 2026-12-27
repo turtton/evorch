@@ -15,7 +15,7 @@ set -euo pipefail
 self='scripts/macos-ci-scope\.sh$'
 # macos-core-lifecycle (ADR 0054), and macos-core-product on the web UI scripts and the
 # sccache scripts and composite of its darwin-release build too.
-core='crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
+core='crates/(core-instance|core-launcher|evorch-core|storage|workbench-host)/|crates/gui/src/core_client/|crates/gui/tests/restart_actor\.rs$|crates/core-client-e2e/|crates/evorch/src/cli/|crates/evorch/tests/restart_admin|crates/sandbox/|crates/runtime/src/(quiesce|runtime|learning_jobs)|crates/runtime/tests/|crates/test-support/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
 lifecycle="^($core|scripts/product-artifact\.sh$|$self)"
 product="^($core|scripts/(product-artifact|build-web-ui|web-ui-check|sccache-ci|sccache-generations)\.sh$|\.github/actions/sccache/|$self)"
 # macos-seatbelt (ADR 0053 D5): the sandbox, the tools, the runtime launch paths,

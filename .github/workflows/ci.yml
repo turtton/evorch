@@ -1625,9 +1625,8 @@ jobs:
           | test(/^agent_loop::tools_waiting::tests::a_clean_stop_that_retires_a_waiting_restart_summary_ends_the_wait_without_an_acknowledgement$/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3c (D4): management on aarch64-darwin (since step 5 with the planned restart
-      # leaf, whose public gate stays closed until its cache, prefix and SDK scenarios run here)
-      # and the clean-stop ingress; the effects gate, the management CLI and its connect-only
-      # diagnostics.
+      # leaf and its public gate open, as on Linux) and the clean-stop ingress; the effects gate,
+      # the management CLI and its connect-only diagnostics.
       - name: Management on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
@@ -1680,6 +1679,23 @@ jobs:
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION --test darwin_physical_deadline
           -E 'package(=evorch-core) & binary(=darwin_physical_deadline)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5: a planned handoff to a different build with a changed catalog (a Mach-O
+      # predecessor copy of this test binary and a copy of the debug product): unchanged history
+      # and affinity, one tools-only boundary, prefix reuse on the next turn.
+      - name: Planned exec cache boundary on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --test planned_exec_cache
+          -E 'package(=evorch-core) & binary(=planned_exec_cache)
+          & test(=raw_exec_different_build_changed_catalog_has_one_tools_only_boundary)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 5: the desktop actor takes the core's own evidence of a planned restart, waits
+      # for the successor connect-only and starts no core. Its own selection: the GUI library is
+      # not part of the lifecycle selection.
+      - name: GUI planned-restart wait on macOS
+        run: >-
+          cargo nextest run --locked -p gui --test restart_actor
+          -E 'package(=gui) & binary(=restart_actor)'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
@@ -1788,8 +1804,9 @@ jobs:
           -E 'package(=core-client-e2e) & binary(=product_core_admin)'
           --success-output immediate --no-tests fail
       # ADR 0054 step 3d: the cache contract across a clean stop and a cold start, the second with
-      # the old-catalog predecessor build, through the darwin product-exec fixture.
-      - name: Cold cache scenarios on macOS
+      # the old-catalog predecessor build, through the darwin product-exec fixture; since step 5
+      # also across a same-build public planned restart.
+      - name: Cold and planned cache scenarios on macOS
         run: >-
           cargo nextest run --locked $PRODUCT_TEST_SELECTION --test public_restart_cache
           -E 'package(=evorch-core) & binary(=public_restart_cache)'
@@ -2045,7 +2062,7 @@ jobs:
         run: >-
           cargo nextest run --locked $SEATBELT_SELECTION --features "$SEATBELT_FEATURES"
           --test claude_agent_sdk_summary --test claude_agent_sdk_rejection
-          --test claude_agent_sdk_unsent
+          --test claude_agent_sdk_unsent --test claude_agent_sdk_restart
           -E 'package(=runtime)'
           --success-output never --no-tests fail
       # ADR 0053 D2: the storage gate (a)-(e) on the bundle's pinned CLI under a test Seatbelt

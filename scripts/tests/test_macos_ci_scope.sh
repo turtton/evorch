@@ -61,6 +61,7 @@ case_path "false false false" examples/benchmark/clamp/Cargo.lock
 # Each job's own paths.
 case_path "true true false" crates/core-instance/src/lib.rs
 case_path "true true false" crates/gui/src/core_client/mod.rs
+case_path "true true false" crates/gui/tests/restart_actor.rs
 case_path "true true false" crates/evorch/src/cli/mod.rs
 case_path "true true false" scripts/product-artifact.sh
 case_path "false true false" scripts/build-web-ui.sh
