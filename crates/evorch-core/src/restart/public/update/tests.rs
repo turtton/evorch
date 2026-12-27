@@ -1,7 +1,6 @@
 use super::*;
-use crate::restart::public::Requirements;
-use core_launcher::handoff::{CurrentElf, HandoffDescription, SchemaRange};
-use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+use core_launcher::handoff::{HandoffDescription, SchemaRange};
+use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::unix::pipe::{OpenOptions, Receiver, Sender},
@@ -14,13 +13,6 @@ use workbench_protocol::{
 
 const EPOCH: InstanceEpoch = InstanceEpoch(7);
 const RUNNING_SCHEMA: u32 = 10;
-
-fn current() -> Arc<CurrentElf> {
-    static CURRENT: OnceLock<Arc<CurrentElf>> = OnceLock::new();
-    CURRENT
-        .get_or_init(|| Arc::new(CurrentElf::record().unwrap()))
-        .clone()
-}
 
 fn executable(path: &Path, text: &[u8]) {
     fs::write(path, text).unwrap();
@@ -192,24 +184,17 @@ fn request(target: &str) -> PrepareUpdate {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    let targets = Arc::new(LocalTargets::new(
+    let targets = Arc::new(UpdateCatalog::new(
         root.clone(),
-        current(),
-        Requirements {
-            handoff: 1,
-            restart: 1,
-            snapshot: 1,
-            storage_schema: RUNNING_SCHEMA,
-            protocol: 34,
-            platform: format!("linux-{}", std::env::consts::ARCH),
-        },
+        RUNNING_SCHEMA,
+        format!("linux-{}", std::env::consts::ARCH),
         Default::default(),
     ));
     let ledger = SpawnLedger::default();
     let seen = ledger.clone();
     Rig {
         marker: root.join("started-count"),
-        service: Arc::new(UpdateService::with_ledger(
+        service: Arc::new(UpdateService::new(
             EPOCH,
             targets,
             Arc::new(move || Some(seen.clone())),

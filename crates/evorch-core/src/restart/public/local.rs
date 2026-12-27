@@ -22,13 +22,6 @@ pub(super) struct CommandPlan {
     pub(super) budget: Duration,
     preparation_timeout: Duration,
 }
-pub(super) struct UpdatePlan {
-    pub(super) argv: Vec<String>,
-    pub(super) gui_suffix: PathBuf,
-    pub(super) core_suffix: PathBuf,
-    pub(super) budget: Duration,
-    pub(super) hold_secs: u32,
-}
 pub struct Requirements {
     pub handoff: u32,
     pub restart: u32,
@@ -82,46 +75,6 @@ impl LocalTargets {
             catalog.settings = Some(settings.clone());
         }
         Ok((settings, catalog.revision))
-    }
-    /// Every call reads the file again: a target saved after the core started is usable at once.
-    pub(super) async fn update_targets(self: &Arc<Self>) -> Result<Vec<String>, AdminFailure> {
-        let (settings, _) = self.reload().await?;
-        Ok(settings
-            .targets
-            .iter()
-            .filter(|(_, target)| matches!(target, RestartTargetConfig::Update { .. }))
-            .map(|(name, _)| name.clone())
-            .collect())
-    }
-    pub(super) async fn update_target(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<Option<UpdatePlan>, AdminFailure> {
-        let (settings, _) = self.reload().await?;
-        Ok(match settings.targets.get(id) {
-            Some(RestartTargetConfig::Update {
-                argv,
-                gui_suffix,
-                core_suffix,
-                resolve_timeout_secs,
-            }) => Some(UpdatePlan {
-                argv: argv.clone(),
-                gui_suffix: gui_suffix.clone(),
-                core_suffix: core_suffix.clone(),
-                budget: Duration::from_secs(*resolve_timeout_secs),
-                hold_secs: u32::try_from(settings.update_hold_secs).map_err(|_| invalid())?,
-            }),
-            _ => None,
-        })
-    }
-    pub(super) fn directory(&self) -> &Path {
-        &self.directory
-    }
-    pub(super) fn running_schema(&self) -> u32 {
-        self.requirements.storage_schema
-    }
-    pub(super) fn platform(&self) -> &str {
-        &self.requirements.platform
     }
     pub(super) async fn targets(
         self: &Arc<Self>,

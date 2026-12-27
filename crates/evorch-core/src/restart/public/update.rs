@@ -5,8 +5,10 @@
 //! service, not to the request that asked for it: dropping the request cancels the build,
 //! but the slot stays `Busy` until the resolver child has been killed and reaped.
 //! A prepared output belongs to its connection and frees itself with it.
-use super::{local::UpdatePlan, resolver};
+use super::resolver;
 use crate::backend::error;
+pub use catalog::UpdateCatalog;
+use catalog::UpdatePlan;
 use core_launcher::{
     handoff::HandoffTarget,
     update_paths::{self, Entry},
@@ -34,11 +36,12 @@ use workbench_protocol::{
     wire::InstanceEpoch,
 };
 
-use super::local::LocalTargets;
+#[path = "update/catalog.rs"]
+mod catalog;
 
 const LINKS: &str = "update/links";
 
-type LedgerSource = Arc<dyn Fn() -> Option<SpawnLedger> + Send + Sync>;
+pub type LedgerSource = Arc<dyn Fn() -> Option<SpawnLedger> + Send + Sync>;
 
 struct Owner(VerifiedConnection);
 impl Owner {
@@ -76,7 +79,7 @@ enum Failure {
 }
 
 pub struct UpdateService {
-    targets: Arc<LocalTargets>,
+    targets: Arc<UpdateCatalog>,
     epoch: InstanceEpoch,
     ledger: LedgerSource,
     shared: Arc<Shared>,
@@ -114,22 +117,7 @@ fn unavailable() -> WorkbenchError {
 }
 
 impl UpdateService {
-    pub fn new(
-        core: crate::restart::RestartCoordinator,
-        epoch: InstanceEpoch,
-        targets: Arc<LocalTargets>,
-    ) -> Self {
-        Self::with_ledger(
-            epoch,
-            targets,
-            Arc::new(move || core.0.runtime.spawn_ledger()),
-        )
-    }
-    pub(crate) fn with_ledger(
-        epoch: InstanceEpoch,
-        targets: Arc<LocalTargets>,
-        ledger: LedgerSource,
-    ) -> Self {
+    pub fn new(epoch: InstanceEpoch, targets: Arc<UpdateCatalog>, ledger: LedgerSource) -> Self {
         Self {
             targets,
             epoch,
@@ -302,7 +290,7 @@ impl UpdateService {
 }
 
 struct Job {
-    targets: Arc<LocalTargets>,
+    targets: Arc<UpdateCatalog>,
     epoch: InstanceEpoch,
     target_id: AdminId,
     plan: UpdatePlan,

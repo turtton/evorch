@@ -45,13 +45,40 @@ fn install_darwin(inputs: &Inputs<'_>) {
     ));
     install_stop(inputs);
 }
+/// All or nothing: Update is installed only together with the planned-restart leaf.
 #[cfg(target_os = "linux")]
 fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
-    use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
-    use std::sync::Arc;
     let (handle, context) = inputs
         .finalization()
         .ok_or_else(finalization::unavailable)?;
+    let update = update_service(inputs, context.options().config_dir())?;
+    install_planned(inputs, handle, context)?;
+    inputs.backend.install_update(std::sync::Arc::new(update));
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn update_service(
+    inputs: &Inputs<'_>,
+    config_dir: &std::path::Path,
+) -> Result<crate::restart::public::UpdateService, workbench_host::admin::AdminFailure> {
+    use crate::restart::public::{UpdateCatalog, UpdateService};
+    let catalog = UpdateCatalog::running(config_dir.to_path_buf())
+        .map_err(|_| finalization::unavailable())?;
+    let runtime = inputs.host.runtime.clone();
+    Ok(UpdateService::new(
+        inputs.host.admin.epoch(),
+        std::sync::Arc::new(catalog),
+        std::sync::Arc::new(move || runtime.spawn_ledger()),
+    ))
+}
+#[cfg(target_os = "linux")]
+fn install_planned(
+    inputs: &Inputs<'_>,
+    handle: &crate::lifecycle::finalization::FinalizationHandle,
+    context: &crate::lifecycle::product_exit::ProductExitContext,
+) -> Result<(), workbench_host::admin::AdminFailure> {
+    use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
+    use std::sync::Arc;
     let current = Arc::new(
         core_launcher::handoff::CurrentElf::record().map_err(|_| finalization::unavailable())?,
     );
@@ -63,13 +90,6 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
         .map_err(|_| finalization::unavailable())?;
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
-    inputs
-        .backend
-        .install_update(Arc::new(crate::restart::public::UpdateService::new(
-            core.clone(),
-            epoch,
-            targets.clone(),
-        )));
     inputs
         .host
         .admin

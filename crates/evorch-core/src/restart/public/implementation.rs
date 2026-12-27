@@ -6,13 +6,9 @@ mod local;
 mod observation;
 #[path = "pending.rs"]
 mod pending;
-#[path = "resolver.rs"]
-mod resolver;
 #[path = "shell.rs"]
 mod shell;
-#[path = "update.rs"]
-mod update;
-use super::{RestartCoordinator, RestartId};
+use super::{RestartCoordinator, RestartId, resolver};
 use crate::restart::{
     PreparationFailure, PreparationPolicy, PreparationStage, resolution::ResolutionLease,
 };
@@ -35,7 +31,6 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-pub use update::UpdateService;
 use workbench_host::admin::*;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{

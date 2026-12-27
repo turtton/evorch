@@ -6,6 +6,14 @@ use super::{RestartCoordinator, RestartId, RestartPhase, State};
 mod implementation;
 #[cfg(target_os = "linux")]
 pub use implementation::*;
+#[cfg(target_os = "linux")]
+#[path = "public/resolver.rs"]
+mod resolver;
+#[cfg(target_os = "linux")]
+#[path = "public/update.rs"]
+mod update;
+#[cfg(target_os = "linux")]
+pub use update::{LedgerSource, UpdateCatalog, UpdateService};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "public/recipes.rs"]
 mod recipes;
