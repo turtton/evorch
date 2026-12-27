@@ -70,15 +70,15 @@ fn brief(objective: &str) -> event_bus::LaneBrief {
 
 impl Fixture {
     async fn new(lane_count: usize) -> Self {
-        Self::build(lane_count, false).await
+        Self::build(lane_count, false, false).await
     }
 
     /// A fixture whose runs are numbered `run-1`, `run-2`, ... as in scripted tests.
     async fn sequential() -> Self {
-        Self::build(0, true).await
+        Self::build(0, true, false).await
     }
 
-    async fn build(lane_count: usize, sequential: bool) -> Self {
+    async fn build(lane_count: usize, sequential: bool, manual_delivery: bool) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("host.db"),
@@ -142,6 +142,9 @@ impl Fixture {
             r#"{"version":2,"families":[]}"#,
         )
         .unwrap();
+        if manual_delivery {
+            runtime.lane_delivery_test_control(true, None);
+        }
         let host = host_for(&runtime, dir.path());
         Self {
             dir,
