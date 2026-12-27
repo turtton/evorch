@@ -42,7 +42,7 @@ impl crate::restart::RestartCoordinator {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl HostBackend {
     /// Install the management leaves the way the product's `main` does, for a fixture process
     /// that builds its own host, driver and exit context: the old-catalog predecessor of the
@@ -53,9 +53,12 @@ impl HostBackend {
         driver: &crate::lifecycle::LifecycleDriver,
         exit: &crate::lifecycle::product_exit::ProductExitContext,
     ) {
-        let inputs = Inputs::new(host, self)
-            .with_finalization(driver.finalization(), exit)
-            .with_stop(driver.stop_handle());
+        let inputs = Inputs::new(host, self);
+        #[cfg(target_os = "linux")]
+        let inputs = inputs.with_finalization(driver.finalization(), exit);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let inputs = inputs.with_config_dir(exit.options().config_dir());
+        let inputs = inputs.with_stop(driver.stop_handle());
         install(&inputs);
         self.finish_cold_startup();
     }
