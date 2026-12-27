@@ -37,7 +37,9 @@ use super::transcript::{self, Scope, TranscriptView};
 use super::{ClientAttachmentDraft, Draft};
 use crate::attachments::{AttachmentIo, Intake};
 use crate::composer_input::CompletionState;
-use crate::panes::goal_widgets::{GoalBandView, GoalCheckRow, GoalPhaseView, progress_band};
+use crate::panes::goal_widgets::{
+    GoalBandView, GoalCheckRow, GoalPhaseView, GoalPress, progress_band,
+};
 use crate::panes::phase_indicator::phase_circle;
 use crate::panes::pull_request_widgets;
 use crate::panes::tab_attention::run_phase;
@@ -88,6 +90,8 @@ pub struct ConversationPane {
     model_choice: workbench_protocol::commands::ModelChoice,
     model_thread: Option<ThreadId>,
     model_saving: bool,
+    /// The unsettled press of the model picker, or why the last one did nothing.
+    model_press: super::features::workspace::PressView,
     draft_model_choices: BTreeMap<String, workbench_protocol::commands::ModelChoice>,
     /// What the selected conversation's sandbox review looks like to the core, as of the last frame.
     review: review::ReviewView,
@@ -144,6 +148,7 @@ impl Default for ConversationPane {
             model_choice: Default::default(),
             model_thread: None,
             model_saving: false,
+            model_press: Default::default(),
             draft_model_choices: Default::default(),
             review: Default::default(),
             draft_reviews: Default::default(),
@@ -212,7 +217,7 @@ impl ConversationPane {
         catalog: Option<&workbench_protocol::namespaces::settings::ProjectModelChoices>,
         details: crate::panes::core_model_picker::ModelDetails,
         detail: Option<&workbench_protocol::namespaces::workspace::ThreadDetail>,
-        saving: bool,
+        (saving, press): (bool, super::features::workspace::PressView),
     ) {
         if self.model_thread.as_ref() != thread {
             self.model_picker.close();
@@ -221,6 +226,7 @@ impl ConversationPane {
         self.model_catalog = catalog.cloned();
         self.model_details = details;
         self.model_saving = saving;
+        self.model_press = press;
         self.model_choice = detail
             .map(|d| d.model_choice.clone())
             .or_else(|| thread.and_then(|t| self.draft_model_choices.get(t.as_str()).cloned()))
@@ -1818,9 +1824,10 @@ fn progress(
     let cache = io.cache;
     let receipts = queued_receipts(cache, thread);
     let queue_shown = queue_visible(cache, thread, queue_view, &receipts);
-    let goal = band
-        .and_then(|band| band.goal)
-        .map(|goal| goal_view(thread, goal));
+    let goal = band.and_then(|band| {
+        band.goal
+            .map(|goal| goal_view(thread, goal, band.goal_press))
+    });
     let queue = queue_shown
         .then_some(|ui: &mut Ui| queue::queue_rows(ui, io, &receipts, thread, queue_view));
     let output = progress_band(
@@ -1880,7 +1887,11 @@ fn queue_visible(
         )
 }
 
-fn goal_view<'a>(thread: &'a ThreadId, goal: &'a GoalView) -> GoalBandView<'a> {
+fn goal_view<'a>(
+    thread: &'a ThreadId,
+    goal: &'a GoalView,
+    press: GoalPress<'a>,
+) -> GoalBandView<'a> {
     GoalBandView {
         thread_id: thread.as_str(),
         goal_id: goal.goal.as_str(),
@@ -1914,6 +1925,7 @@ fn goal_view<'a>(thread: &'a ThreadId, goal: &'a GoalView) -> GoalBandView<'a> {
         findings: &goal.findings,
         original_request: None,
         usage: None,
+        press,
     }
 }
 

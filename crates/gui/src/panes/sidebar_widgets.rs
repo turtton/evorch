@@ -22,7 +22,7 @@ use crate::theme::tokens::{
     phase_hint,
 };
 use crate::theme::widgets::{
-    RowTone, accessible, compact_row, ghost, icon_button, icon_text, row_title,
+    RowTone, accessible, compact_row, ghost, icon_button, icon_text, pending_button, row_title,
 };
 
 /// Side of the square pin/archive action buttons.
@@ -728,8 +728,21 @@ pub fn hidden_count_badge(ui: &mut Ui, count: usize) {
     response.on_hover_text(label);
 }
 
-/// Brings an archived display root back to the main list.
-pub fn restore_button(ui: &mut Ui) -> Response {
+/// A row action whose press the core has not settled: off, the same size, with a spinner
+/// named `progress` for its icon.
+fn pending_action(ui: &mut Ui, icon: RichText, name: &str, progress: &str) -> Response {
+    let button =
+        ghost(icon.color(Color32::TRANSPARENT)).min_size(egui::vec2(ACTION_SIZE, ACTION_SIZE));
+    let response = pending_button(ui, button, progress);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, false, name));
+    response
+}
+
+/// Brings an archived display root back to the main list. `progress` while it waits.
+pub fn restore_button(ui: &mut Ui, progress: Option<&str>) -> Response {
+    if let Some(progress) = progress {
+        return pending_action(ui, icon_text(icons::ARROW_U_UP_LEFT), "Restore", progress);
+    }
     let response = ui.add(
         ghost(icon_text(icons::ARROW_U_UP_LEFT)).min_size(egui::vec2(ACTION_SIZE, ACTION_SIZE)),
     );
@@ -737,8 +750,11 @@ pub fn restore_button(ui: &mut Ui) -> Response {
     response.on_hover_text("Restore from archive")
 }
 
-/// Archives a display root; a pinned one must be unpinned first.
-pub fn archive_button(ui: &mut Ui, can_archive: bool) -> Response {
+/// Archives a display root; a pinned one must be unpinned first. `progress` while it waits.
+pub fn archive_button(ui: &mut Ui, can_archive: bool, progress: Option<&str>) -> Response {
+    if let Some(progress) = progress {
+        return pending_action(ui, icon_text(icons::ARCHIVE), "Archive", progress);
+    }
     let archive = ui
         .add_enabled(
             can_archive,
@@ -750,8 +766,8 @@ pub fn archive_button(ui: &mut Ui, can_archive: bool) -> Response {
     archive
 }
 
-/// Pins or unpins a display root: "★" when pinned, "☆" otherwise.
-pub fn pin_button(ui: &mut Ui, pinned: bool) -> Response {
+/// Pins or unpins a display root: "★" when pinned, "☆" otherwise. `progress` while it waits.
+pub fn pin_button(ui: &mut Ui, pinned: bool, progress: Option<&str>) -> Response {
     let (pin_icon, pin_label, pin_hint) = if pinned {
         (
             icons::filled(ui, icons::PUSH_PIN)
@@ -767,6 +783,9 @@ pub fn pin_button(ui: &mut Ui, pinned: bool) -> Response {
             "Pin",
         )
     };
+    if let Some(progress) = progress {
+        return pending_action(ui, pin_icon, pin_label, progress);
+    }
     let pin = ui.add(ghost(pin_icon).min_size(egui::vec2(ACTION_SIZE, ACTION_SIZE)));
     pin.widget_info(|| WidgetInfo::labeled(Role::Button, true, pin_label));
     pin.on_hover_text(pin_hint)
@@ -785,6 +804,9 @@ pub struct TrailingView {
     /// A member of the row's family runs, so it cannot be archived.
     pub family_running: bool,
     pub pinned: bool,
+    /// A press of Archive or Pin that waits for the core: the name of its spinner.
+    pub archive_progress: Option<&'static str>,
+    pub pin_progress: Option<&'static str>,
 }
 
 /// Which trailing control was clicked this frame.
@@ -806,6 +828,8 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
         display_root,
         family_running,
         pinned,
+        archive_progress,
+        pin_progress,
     } = view;
     let mut clicks = TrailingClicks::default();
     // Runtime/question indicators stay at the trailing edge.
@@ -816,8 +840,8 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
     // The slot before Pin holds Archive, or the running spinner in its
     // place, so Pin stays put when a run starts or ends. A running family
     // cannot be archived, so the two never compete for the slot.
-    if display_root && !family_running {
-        clicks.archive = archive_button(ui, !pinned).clicked();
+    if archive_progress.is_some() || (display_root && !family_running) {
+        clicks.archive = archive_button(ui, !pinned, archive_progress).clicked();
     } else if matches!(status, RowStatus::Running) {
         if own.external {
             running_spinner(
@@ -845,7 +869,7 @@ pub fn trailing_controls(ui: &mut Ui, view: TrailingView) -> TrailingClicks {
     // the displayed root has a Pin button. Children keep the slot empty so
     // the trailing columns stay aligned.
     if display_root {
-        clicks.pin = pin_button(ui, pinned).clicked();
+        clicks.pin = pin_button(ui, pinned, pin_progress).clicked();
     } else {
         ui.add_space(ACTION_SIZE);
     }
@@ -1702,6 +1726,7 @@ mod tests {
                             display_root: true,
                             family_running: false,
                             pinned: false,
+                            ..Default::default()
                         },
                     );
                 });
@@ -2026,6 +2051,7 @@ mod tests {
                                 display_root,
                                 family_running: true,
                                 pinned: false,
+                                ..Default::default()
                             },
                         );
                     });
