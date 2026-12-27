@@ -243,15 +243,7 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
         if rc == 0 && info.si_pid == child {
-            exit_status = if info.si_code == libc::CLD_EXITED {
-                match info.si_status {
-                    // A target's own exit must not masquerade as our deadline.
-                    EXIT_DEADLINE => EXIT_FAILURE,
-                    status => status,
-                }
-            } else {
-                128
-            };
+            exit_status = status(&info);
             break;
         }
         if rc < 0 && *libc::__error() != libc::EINTR {
@@ -285,11 +277,16 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
             }
             continue;
         }
-        // Control end of file or the core's exit ends the probe; the candidate's exit is read
-        // by `waitid` on the next round.
+        // Control end of file or the core's exit ends the probe.
         if event.filter == libc::EVFILT_READ
             || (event.filter == libc::EVFILT_PROC && event.ident == parent as usize)
         {
+            break;
+        }
+        if event.filter == libc::EVFILT_PROC && event.ident == child as usize {
+            if let Some(status) = noted_exit(child, libc::waitid) {
+                exit_status = status;
+            }
             break;
         }
     }
@@ -307,6 +304,51 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
         }
     }
     libc::_exit(exit_status);
+}
+
+/// `waitid` as the supervisor calls it. The tests pass one that holds the status back.
+type WaitId = unsafe extern "C" fn(
+    libc::idtype_t,
+    libc::id_t,
+    *mut libc::siginfo_t,
+    libc::c_int,
+) -> libc::c_int;
+
+/// The status of the candidate after its own exit note arrived. XNU posts `NOTE_EXIT` before the
+/// process is a zombie, so a non-blocking wait right after the note can still find no status, and
+/// with the one-shot watch spent the loop would sleep until the deadline. This wait blocks until
+/// the status can be read, without reaping it: cleanup owns the only reap. `None` when the status
+/// cannot be read.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn noted_exit(child: i32, waitid: WaitId) -> Option<i32> {
+    loop {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = waitid(
+            libc::P_PID,
+            child as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        );
+        if rc == 0 {
+            return (info.si_pid == child).then(|| status(&info));
+        }
+        if *libc::__error() != libc::EINTR {
+            return None;
+        }
+    }
+}
+
+/// The supervisor's exit status for the candidate's `waitid` record.
+fn status(info: &libc::siginfo_t) -> i32 {
+    if info.si_code == libc::CLD_EXITED {
+        match info.si_status {
+            // A target's own exit must not masquerade as our deadline.
+            EXIT_DEADLINE => EXIT_FAILURE,
+            status => status,
+        }
+    } else {
+        128
+    }
 }
 
 /// Kills the group led by the unreaped `leader` until no other member runs. The leader is first
@@ -447,3 +489,7 @@ unsafe fn monotonic_ms() -> i64 {
         .saturating_mul(1000)
         .saturating_add(time.tv_nsec / 1_000_000)
 }
+
+#[cfg(test)]
+#[path = "darwin/tests.rs"]
+mod tests;

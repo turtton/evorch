@@ -1,0 +1,101 @@
+//! Cloud sync enumeration (ADR 0056): which files of a project a sync may send, as one
+//! deterministic [`Manifest`]. Nothing is transferred, stored or consented to here.
+//!
+//! [`enumerate`] is the only producer of a manifest. It is a blocking function that needs no
+//! runtime; an async caller runs it inside `spawn_blocking`. Its descriptors, buffers and
+//! ignore matchers live for one call. It emits no log event, and its errors carry paths, line
+//! numbers and fixed kinds, never file content or a pattern.
+//!
+//! What is sent: regular files that no ignore rule of the project excludes. A `.git` entry and
+//! every symbolic link are excluded, links are neither followed nor read, and ignore rules are
+//! `.ignore` over `.gitignore`, the nearest directory first in each. Only Unix is supported.
+//!
+//! Git metadata is recognized by the name of the `.git` entry only: a gitfile or common
+//! directory that points back into the project is not yet judged, so nothing may send from a
+//! manifest before that check exists.
+
+mod error;
+mod excluded;
+mod limits;
+mod manifest;
+#[cfg(test)]
+mod tests;
+#[cfg(unix)]
+mod unix;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+pub use error::{EnumerateError, IgnoreProblem, MarkerProblem, RootError};
+pub use excluded::{ExcludeReason, Excluded, ExcludedEntry};
+pub use limits::{LimitKind, Limits};
+pub use manifest::{EntryKind, Manifest, ManifestDigest, ManifestEntry};
+
+/// The version of the rules that decide what is sent.
+pub const SYNC_RULES_VERSION: u32 = 1;
+/// The oldest rules version a consent may have been given under. A change that sends more than
+/// before (symbolic links, for one) raises it together with [`SYNC_RULES_VERSION`].
+pub const RECONSENT_FLOOR: u32 = 1;
+
+/// The name a project is known by: the absolute path of its root, which is UTF-8, at most
+/// 4096 bytes and free of links, `.` and `..`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectKey(String);
+
+impl ProjectKey {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The root that was enumerated: its name and the directory that name opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootIdentity {
+    pub key: ProjectKey,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// The git repository that holds the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInfo {
+    pub top: PathBuf,
+    pub exclude_file: Option<PathBuf>,
+}
+
+/// The result of one enumeration.
+#[derive(Debug, Clone)]
+pub struct Enumeration {
+    pub root: RootIdentity,
+    /// `None` until the repository that holds the root is looked up.
+    pub repo: Option<RepoInfo>,
+    pub manifest: Arc<Manifest>,
+    pub excluded: Excluded,
+}
+
+/// Enumerates what a sync of the project at `root` would send.
+///
+/// The walk opens every name below `root` relative to the descriptor of its directory and
+/// never follows a link. A limit that is exceeded refuses the whole enumeration; the manifest
+/// is never cut short. `cancel` is read before every name and at least once per MiB of a file.
+///
+/// # Errors
+/// [`EnumerateError`]. On a platform that is not Unix it is always
+/// [`EnumerateError::UnsupportedPlatform`], returned without any I/O.
+pub fn enumerate(
+    root: &Path,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Enumeration, EnumerateError> {
+    #[cfg(unix)]
+    {
+        unix::enumerate(root, limits, cancel)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, limits, cancel);
+        Err(EnumerateError::UnsupportedPlatform)
+    }
+}

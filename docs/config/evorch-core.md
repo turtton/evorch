@@ -74,6 +74,10 @@ directly. When the file cannot be read as the current settings, it can likewise 
 over the same verified local connection. Saving neither executes nor approves a restart, and
 the target list is re-read when a restart is prepared.
 
+The update kind of `core.restart.targets` (`argv`, `gui_suffix`, `core_suffix`) is read by the
+GUI's Update tab on Linux and on Apple Silicon Macs. On macOS the GUI offers no built-in target,
+so the table is written by hand; see [Updating evorch from the GUI](../update.md#on-a-mac-with-apple-silicon).
+
 ## Memory (glibc arena limit)
 
 On Linux/glibc, `evorch-core` calls `mallopt(M_ARENA_MAX, 1)` immediately after startup

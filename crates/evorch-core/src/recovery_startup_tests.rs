@@ -998,3 +998,332 @@ async fn corrupt_peer_claim_does_not_block_prepare_or_same_claim_adoption() {
     assert_eq!(model.admissions.load(Ordering::SeqCst), 2);
     adopted.release(&second).unwrap();
 }
+
+/// One captured parked chat per thread: independent groups of one planned
+/// transaction, with the current inputs a successor needs.
+struct ParkedGroups {
+    options: BootstrapOptions,
+    config: storage::StorageConfig,
+    storage: storage::Storage,
+    leases: storage::SharedLeases,
+    model: Arc<ParkedModel>,
+    projects: StaticProjects,
+    catalog: RecoveryCatalog,
+    groups: Vec<(RunId, String)>,
+    _dir: test_socket_dir::SplitDir,
+}
+impl ParkedGroups {
+    async fn new(threads: &[&str]) -> Self {
+        let dir = test_socket_dir::SplitDir::new();
+        let root = dir.path().canonicalize().unwrap();
+        let options = BootstrapOptions {
+            config_dir: root.clone(),
+            project_root: root.clone(),
+            ownership_root: dir.sockets().to_path_buf(),
+        };
+        let config = storage::StorageConfig {
+            db_path: root.join("events.db"),
+            ..Default::default()
+        };
+        let leases = storage::shared_with_wait(
+            &config.db_path,
+            &options.ownership_root,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let storage =
+            storage::Storage::open_with_lease(config.clone(), leases.db_lease().unwrap()).unwrap();
+        let writer = storage.handle();
+        let model = Arc::new(ParkedModel::default());
+        let source = runtime(&config, &writer, model.clone());
+        let mut recipes = BTreeMap::new();
+        let mut runs = vec![];
+        for thread in threads {
+            let run = source
+                .delegate_chat(
+                    thread,
+                    Role::Orchestrator,
+                    "park".into(),
+                    RunConfig {
+                        project_root: Some(root.clone()),
+                        interactive: true,
+                        keep_alive: true,
+                        conversation: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            model.entered.notified().await;
+            runs.push(run);
+            recipes.insert(
+                run,
+                RecoveryRecipe {
+                    settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                    policy: ResumePolicy::CoreOwned,
+                    goal_id: None,
+                    lane: None,
+                    descriptor: None,
+                },
+            );
+            writer
+                .upsert_thread_runtime(&storage::threads::ThreadUpsert {
+                    thread_id: (*thread).into(),
+                    project_root: Some(root.to_string_lossy().into_owned()),
+                    root_run_id: Some(run.to_string()),
+                    chat_role: Some(Role::Orchestrator.name().into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        source.request_quiesce();
+        model.release.add_permits(runs.len());
+        source.wait_quiesced().await.unwrap();
+        let fence = source.fence_dispatch_restart().await.unwrap();
+        source.drain_dispatch_tails(&fence).await.unwrap();
+        let records = source.capture_recovery_records(&fence, &recipes).unwrap();
+        source.save_recovery_graph("groups", &records).unwrap();
+        let loads = storage::Database::open(&config)
+            .unwrap()
+            .recovery_manifests()
+            .unwrap();
+        assert_eq!(loads.len(), runs.len());
+        let groups = runs
+            .into_iter()
+            .map(|run| {
+                let load = loads.iter().find(|load| {
+                    load.record.as_ref().is_ok_and(|record| {
+                        record.members.iter().any(|m| m.run_id == run.to_string())
+                    })
+                });
+                (run, load.unwrap().manifest_id.clone())
+            })
+            .collect();
+        let mut projects = StaticProjects::default();
+        projects.insert(
+            &workbench_protocol::ids::ProjectId::new("project").unwrap(),
+            root.clone(),
+        );
+        let catalog = available_catalog(&options).await;
+        Self {
+            options,
+            config,
+            leases,
+            storage,
+            model,
+            projects,
+            catalog,
+            groups,
+            _dir: dir,
+        }
+    }
+    fn runtime(&self) -> AgentRuntime {
+        runtime(&self.config, &self.storage.handle(), self.model.clone())
+    }
+    fn startup(&self) -> storage::RecoveryStartupComplete {
+        self.leases
+            .recovery_startup_complete(&self.config.db_path, &self.options.ownership_root)
+            .unwrap()
+    }
+    fn coordinator<'a>(
+        &'a self,
+        runtime: &'a AgentRuntime,
+        writer: &'a storage::StorageHandle,
+    ) -> StartupCoordinator<'a> {
+        StartupCoordinator::new(
+            StartupInputs {
+                runtime,
+                storage: &self.config,
+                writer,
+                options: &self.options,
+                projects: &self.projects,
+            },
+            self.startup(),
+            self.catalog.clone(),
+        )
+        .unwrap()
+    }
+    fn intent_revision(&self, run: RunId) -> u64 {
+        storage::Database::open(&self.config)
+            .unwrap()
+            .resume_intent_revision(&run.to_string())
+            .unwrap()
+            .unwrap()
+    }
+    fn claim_ids(&self, manifest: &str) -> Vec<String> {
+        storage::Database::open(&self.config)
+            .unwrap()
+            .recovery_claims()
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.manifest_id == manifest)
+            .map(|claim| claim.claim_id)
+            .collect()
+    }
+}
+fn scanned(coordinator: &StartupCoordinator<'_>, manifest: &str) -> Option<Disposition> {
+    coordinator
+        .scan()
+        .unwrap()
+        .components
+        .into_iter()
+        .find(|component| component.manifest_id == manifest)
+        .map(|component| component.disposition)
+}
+
+/// A group that stops being a candidate after the startup scan is refused when its
+/// turn comes, and its neighbours are still prepared.
+#[tokio::test]
+async fn a_group_changed_after_the_scan_is_refused_without_stopping_its_peers() {
+    let fixture = ParkedGroups::new(&["a", "b", "c"]).await;
+    let [(_, a), (run_b, b), (_, c)] = &fixture.groups[..] else {
+        unreachable!("one group per thread")
+    };
+    let writer = fixture.storage.handle();
+    let successor = fixture.runtime();
+    let coordinator = fixture.coordinator(&successor, &writer);
+    for manifest in [a, b, c] {
+        assert_eq!(
+            scanned(&coordinator, manifest),
+            Some(Disposition::AwaitingAuthority)
+        );
+    }
+    coordinator.prepare(a).unwrap();
+    let changed = rusqlite::Connection::open(&fixture.config.db_path)
+        .unwrap()
+        .execute(
+            "UPDATE resume_intents SET revision=revision+1 WHERE run_id=?1",
+            [run_b.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let revision = fixture.intent_revision(*run_b);
+    assert_eq!(
+        coordinator.prepare(b).err(),
+        Some(StartupBlocked::NeedsAttention)
+    );
+    assert!(fixture.claim_ids(b).is_empty());
+    assert_eq!(fixture.intent_revision(*run_b), revision);
+    for (manifest, expected) in [
+        (a, Disposition::Prepared),
+        (b, Disposition::NeedsAttention),
+        (c, Disposition::AwaitingAuthority),
+    ] {
+        assert_eq!(scanned(&coordinator, manifest), Some(expected));
+        assert_eq!(
+            coordinator.current_disposition(manifest).unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        coordinator.current_disposition("no-such-manifest").unwrap(),
+        None
+    );
+    coordinator.prepare(c).unwrap();
+}
+
+/// A claim another process takes between planning and preparation is seen by the
+/// group's re-check: no second claim, and the existing one is adopted.
+#[tokio::test]
+async fn a_claim_taken_after_planning_refuses_a_second_claim_of_the_group() {
+    let fixture = ParkedGroups::new(&["a"]).await;
+    let (run, group) = &fixture.groups[0];
+    let writer = fixture.storage.handle();
+    let first = fixture.runtime();
+    let first_coordinator = fixture.coordinator(&first, &writer);
+    let second = fixture.runtime();
+    let second_coordinator = fixture.coordinator(&second, &writer);
+    let component = first.recovery_plan_component(group).unwrap().unwrap();
+    let prepared = second_coordinator.prepare(group).unwrap();
+    let revision = fixture.intent_revision(*run);
+
+    assert_eq!(first.recovery_plan_component(group).unwrap(), None);
+    assert!(first.recovery_plan().unwrap().components.is_empty());
+    assert!(
+        first
+            .prepare_component(
+                &component,
+                fixture.startup(),
+                &fixture.options.ownership_root
+            )
+            .is_err()
+    );
+    assert!(
+        writer
+            .claim_recovery_manifest(storage::recovery::RecoveryClaimRequest {
+                claim_id: "another-claim".into(),
+                manifest_id: group.clone(),
+                incarnations: vec![(run.to_string(), "another-incarnation".into())],
+            })
+            .is_err()
+    );
+    assert_eq!(fixture.claim_ids(group), [prepared.claim_id()]);
+    assert_eq!(fixture.intent_revision(*run), revision);
+
+    assert_eq!(
+        scanned(&first_coordinator, group),
+        Some(Disposition::Prepared)
+    );
+    assert_eq!(
+        first_coordinator.current_disposition(group).unwrap(),
+        Some(Disposition::Prepared)
+    );
+    let adopted = first_coordinator.prepare(group).unwrap();
+    assert_eq!(adopted.claim_id(), prepared.claim_id());
+    assert_eq!(fixture.claim_ids(group), [prepared.claim_id()]);
+}
+
+#[derive(Clone, Default)]
+struct SavedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for SavedLog {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Preparing many groups plans the whole graph only for the startup scan and the
+/// lane fence; each group is then re-checked on its own.
+#[tokio::test]
+async fn preparing_each_group_plans_only_that_group() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let fixture = ParkedGroups::new(&["a", "b", "c", "d", "e", "f"]).await;
+    let saved = SavedLog::default();
+    let sink = saved.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(crate::logging::file_layer(move || sink.clone())),
+    );
+    let writer = fixture.storage.handle();
+    let successor = fixture.runtime();
+    let coordinator = fixture.coordinator(&successor, &writer);
+    assert_eq!(coordinator.scan().unwrap().components.len(), 6);
+    for (index, (_, group)) in fixture.groups.iter().enumerate() {
+        let plan = successor.recovery_plan().unwrap();
+        for (_, remaining) in &fixture.groups[index..] {
+            let component = successor.recovery_plan_component(remaining).unwrap();
+            assert!(component.is_some(), "{remaining}");
+            assert_eq!(
+                component.as_ref(),
+                plan.components.iter().find(|c| c.manifest_id == *remaining)
+            );
+        }
+        coordinator.prepare(group).unwrap();
+    }
+    let saved = String::from_utf8(saved.0.lock().unwrap().clone()).unwrap();
+    for (site, count) in [
+        ("startup.recovery_plan", 1),
+        ("lanes.recovery_plan", 1),
+        ("admission.recovery_plan", 0),
+        ("activation.recovery_plan", 0),
+        ("status.recovery_component", 6),
+        ("admission.recovery_component", 6),
+        ("activation.recovery_component", 6),
+    ] {
+        let field = format!("site=\"{site}\"");
+        let lines = saved.lines().filter(|line| line.contains(&field)).count();
+        assert_eq!(lines, count, "{site}: {saved}");
+    }
+}

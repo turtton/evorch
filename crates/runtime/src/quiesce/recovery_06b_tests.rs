@@ -95,6 +95,63 @@ fn adopt_for_stop(
         .unwrap()
 }
 
+/// `prepare_component` compares the whole component with the group's current
+/// state, not only that its manifest is still a candidate.
+#[tokio::test]
+async fn activation_rechecks_the_whole_component_against_current_state() {
+    for case in ["revision", "authority", "unchanged"] {
+        let f = Fixture::new(0);
+        let run = saved(&f).await;
+        let runtime = new_process(&f);
+        let manifest_id = runtime.recovery_plan().unwrap().components[0]
+            .manifest_id
+            .clone();
+        let mut component = runtime
+            .recovery_plan_component(&manifest_id)
+            .unwrap()
+            .unwrap();
+        match case {
+            "revision" => {
+                let changed = rusqlite::Connection::open(&f.config.db_path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE resume_intents SET revision=revision+1 WHERE run_id=?1",
+                        [run.to_string()],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }
+            // The stored candidate stays valid; only the caller's copy differs.
+            "authority" => component.required_authority.clear(),
+            _ => {}
+        }
+        let root = f._dir.path().join("ownership");
+        let leases =
+            storage::shared_with_wait(&f.config.db_path, &root, std::time::Duration::ZERO).unwrap();
+        let startup = leases
+            .recovery_startup_complete(&f.config.db_path, &root)
+            .unwrap();
+        let prepared = runtime.prepare_component(&component, startup, &root);
+        let claims = storage::Database::open(&f.config)
+            .unwrap()
+            .recovery_claims()
+            .unwrap();
+        if case == "unchanged" {
+            prepared.unwrap();
+            assert_eq!(claims.len(), 1);
+            assert_eq!(runtime.paused_recovery_run_ids(), [run]);
+        } else {
+            let error = prepared.err().unwrap().to_string();
+            assert!(
+                error.contains("no longer a recovery candidate"),
+                "{case}: {error}"
+            );
+            assert!(claims.is_empty(), "{case}");
+            assert!(runtime.paused_recovery_run_ids().is_empty(), "{case}");
+        }
+    }
+}
+
 #[test]
 fn graph_reservations_are_exclusive_bounded_and_released_on_drop() {
     let f = Fixture::new(0);

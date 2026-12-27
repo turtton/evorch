@@ -42,6 +42,11 @@ url = { workspace = true }
 uuid = { workspace = true }
 webpki-root-certs = "1"
 
+# The sync enumeration opens every file relative to a directory descriptor (ADR 0056).
+[target.'cfg(unix)'.dependencies]
+ignore = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 cloud = { path = ".", features = ["test-support"] }
 httparse = "1"

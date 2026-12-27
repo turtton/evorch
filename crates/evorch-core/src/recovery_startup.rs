@@ -6,7 +6,9 @@ use runtime::{
     AgentRuntime, CurrentRecoveryAuthority, PausedRecoveryComponent, RecoveryModels, RunId,
     quiesce::{RecoveryReport, RunRecoveryRecord},
 };
-use storage::recovery::{RecoveryClaimState, RecoveryManifestRecord};
+use storage::recovery::{
+    RecoveryClaimLoad, RecoveryClaimState, RecoveryGraphHeader, RecoveryManifestRecord,
+};
 use workbench_host::{
     bootstrap::{
         BootstrapOptions,
@@ -212,37 +214,8 @@ impl<'a> StartupCoordinator<'a> {
             } else {
                 None
             };
-            let disposition = if header.component.as_ref().is_some_and(|component| {
-                component.disposition == storage::recovery::restart::RestartDisposition::Quarantined
-            }) {
-                Disposition::NeedsAttention
-            } else if header.superseded {
-                Disposition::Superseded
-            } else {
-                match &record {
-                    Some(record) => match claims
-                        .iter()
-                        .find(|(manifest, _)| manifest == id)
-                        .map(|(_, claim)| claim.as_ref().map(|c| &c.state))
-                    {
-                        Some(Ok(RecoveryClaimState::Prepared))
-                            if self.inputs.runtime.require_recovery_manifest(id).is_ok() =>
-                        {
-                            Disposition::Prepared
-                        }
-                        Some(Ok(RecoveryClaimState::Prepared)) => Disposition::NeedsAttention,
-                        Some(Ok(RecoveryClaimState::Activated)) => Disposition::AlreadyActivated,
-                        Some(Ok(RecoveryClaimState::Released { .. })) => Disposition::Released,
-                        Some(Err(_)) => Disposition::NeedsAttention,
-                        None if record.superseded => Disposition::Superseded,
-                        None if plan.components.iter().any(|c| c.manifest_id == *id) => {
-                            Disposition::AwaitingAuthority
-                        }
-                        None => Disposition::NeedsAttention,
-                    },
-                    None => Disposition::NeedsAttention,
-                }
-            };
+            let candidate = plan.components.iter().any(|c| c.manifest_id == *id);
+            let disposition = self.disposition(&header, record, &claims, candidate);
             let runs = db
                 .recovery_manifest_run_ids(id)
                 .map_err(|_| StartupBlocked::StorageUnavailable)?
@@ -260,6 +233,89 @@ impl<'a> StartupCoordinator<'a> {
             components,
             unreadable_claims,
         })
+    }
+    /// The disposition `scan()` would list for this manifest, without planning or
+    /// reading the other groups' manifests. `None` where `scan()` lists none.
+    /// Headers and claims are read in full, so damage there blocks as in `scan()`.
+    pub(crate) fn current_disposition(
+        &self,
+        id: &str,
+    ) -> Result<Option<Disposition>, StartupBlocked> {
+        let db = storage::Database::open(self.inputs.storage)
+            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        let headers = db
+            .recovery_graph_headers()
+            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        let claims = db
+            .recovery_claim_loads()
+            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        let candidate = storage::timed_startup_step("status.recovery_component", Some(id), || {
+            self.inputs.runtime.recovery_plan_component(id)
+        })
+        .map_err(|_| StartupBlocked::NeedsAttention)?
+        .is_some();
+        let Some(header) = headers.iter().find(|header| header.manifest_id == id) else {
+            return Ok(None);
+        };
+        if header.restart.as_ref().is_some_and(|restart| {
+            restart.phase == storage::recovery::restart::RestartPhase::Completed
+        }) {
+            return Ok(None);
+        }
+        let load = if header.is_current() {
+            Some(
+                db.recovery_manifest(id)
+                    .map_err(|_| StartupBlocked::StorageUnavailable)?,
+            )
+        } else {
+            None
+        };
+        let record = load.as_ref().and_then(|load| load.record.as_ref().ok());
+        let disposition = self.disposition(header, record, &claims, candidate);
+        // `scan()` reads the run IDs of every listed group and fails on an error.
+        db.recovery_manifest_run_ids(id)
+            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        Ok(Some(disposition))
+    }
+    /// The disposition of one header. `record` is its manifest when the header is
+    /// current and readable; `candidate` is whether the recovery plan lists it.
+    fn disposition(
+        &self,
+        header: &RecoveryGraphHeader,
+        record: Option<&RecoveryManifestRecord>,
+        claims: &[RecoveryClaimLoad],
+        candidate: bool,
+    ) -> Disposition {
+        let id = &header.manifest_id;
+        if header.component.as_ref().is_some_and(|component| {
+            component.disposition == storage::recovery::restart::RestartDisposition::Quarantined
+        }) {
+            Disposition::NeedsAttention
+        } else if header.superseded {
+            Disposition::Superseded
+        } else {
+            match record {
+                Some(record) => match claims
+                    .iter()
+                    .find(|(manifest, _)| manifest == id)
+                    .map(|(_, claim)| claim.as_ref().map(|c| &c.state))
+                {
+                    Some(Ok(RecoveryClaimState::Prepared))
+                        if self.inputs.runtime.require_recovery_manifest(id).is_ok() =>
+                    {
+                        Disposition::Prepared
+                    }
+                    Some(Ok(RecoveryClaimState::Prepared)) => Disposition::NeedsAttention,
+                    Some(Ok(RecoveryClaimState::Activated)) => Disposition::AlreadyActivated,
+                    Some(Ok(RecoveryClaimState::Released { .. })) => Disposition::Released,
+                    Some(Err(_)) => Disposition::NeedsAttention,
+                    None if record.superseded => Disposition::Superseded,
+                    None if candidate => Disposition::AwaitingAuthority,
+                    None => Disposition::NeedsAttention,
+                },
+                None => Disposition::NeedsAttention,
+            }
+        }
     }
     /// Read back a consumed activation handle and clean only coherent, local,
     /// unpublished Activated state. This never grants authority to retry/release.
@@ -510,13 +566,10 @@ impl<'a> StartupCoordinator<'a> {
         } else {
             None
         };
-        let scan = self.scan()?;
-        let status = scan
-            .components
-            .iter()
-            .find(|c| c.manifest_id == id)
-            .ok_or(StartupBlocked::NeedsAttention)?;
-        match status.disposition {
+        match self
+            .current_disposition(id)?
+            .ok_or(StartupBlocked::NeedsAttention)?
+        {
             Disposition::AlreadyActivated => return Err(StartupBlocked::AlreadyActivated),
             Disposition::Released => return Err(StartupBlocked::Released),
             Disposition::Prepared | Disposition::AwaitingAuthority => {}
@@ -548,14 +601,12 @@ impl<'a> StartupCoordinator<'a> {
             if existing_only {
                 return Err(StartupBlocked::NeedsAttention);
             }
-            let component = storage::timed_startup_step("admission.recovery_plan", None, || {
-                self.inputs.runtime.recovery_plan()
-            })
-            .map_err(|_| StartupBlocked::NeedsAttention)?
-            .components
-            .into_iter()
-            .find(|component| component.manifest_id == id)
-            .ok_or(StartupBlocked::NeedsAttention)?;
+            let component =
+                storage::timed_startup_step("admission.recovery_component", Some(id), || {
+                    self.inputs.runtime.recovery_plan_component(id)
+                })
+                .map_err(|_| StartupBlocked::NeedsAttention)?
+                .ok_or(StartupBlocked::NeedsAttention)?;
             let paused = self
                 .inputs
                 .runtime

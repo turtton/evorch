@@ -59,6 +59,7 @@ pub use startup_timing::{STARTUP_TIMING_LOG_TARGET, timed_startup_step};
 pub mod artifact_refs;
 mod body_ref;
 mod body_store;
+pub mod cloud_ledger;
 mod codec;
 pub mod config;
 pub mod conversation_plan;

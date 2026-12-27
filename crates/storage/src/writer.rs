@@ -16,6 +16,7 @@ use crate::{
 pub(crate) mod admin_audit;
 mod admission;
 mod cleanup;
+mod cloud_ledger;
 mod conversation_plan;
 mod discord_candidates;
 mod discord_deletes;

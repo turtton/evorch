@@ -9,6 +9,8 @@ publish = false
 name = "storage"
 
 [dependencies]
+# The cloud ledger draws operation and waiver IDs at random instead of counting them.
+getrandom = { workspace = true }
 secret-guard = { path = "../secret-guard" }
 reminder-schedule = { path = "../reminder-schedule" }
 # Phase B revisions/counters are u64; out-of-range values fail instead of wrapping.

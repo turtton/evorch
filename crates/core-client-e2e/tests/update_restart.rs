@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! The window's Update replaces a running core with the product, end to end.
 //!
 //! The window is the real connection actor (`gui::core_client`) in this process, driven with the
@@ -79,14 +79,14 @@ impl Build {
         let core_pid = top.join("core.pid");
         let gui_gate = top.join("gui.gate");
         for gate in [&core_gate_path(&top), &gui_gate] {
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                gate,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .args(["-m", "600"])
+                    .arg(gate)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let core_gate = core_gate_path(&top);
         let mut spec = LaunchSpec::new("unused");
@@ -194,7 +194,8 @@ struct Window {
     actor: Option<tokio::task::JoinHandle<()>>,
     mode: NewWindow,
     build: Option<Build>,
-    /// The cores and windows the Update started, each named by a pidfd opened when it was started.
+    /// The cores and windows the Update started, each named by a descriptor (a pidfd on Linux, the
+    /// child's own handle and a kqueue exit on macOS) taken when it was started.
     children: ChildLog,
     artifact: ProductArtifact,
     config_dir: PathBuf,
@@ -388,7 +389,7 @@ impl UpdateReplace for Window {
     fn release(&mut self) -> u32 {
         let pid = self.let_the_successor_start();
         self.until(Self::succeeded);
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let exe = executable_of(pid);
         assert_eq!(
             exe.as_deref(),
             Some(self.artifact.path.as_path()),
@@ -404,6 +405,15 @@ impl UpdateReplace for Window {
             record.contains(&self.build().root.display().to_string()),
             "{record}"
         );
+        assert!(
+            gui::core_client::update::notice_view::NoticeState::load(&self.config_dir).is_some(),
+            "this old build, reopened, is told that the newer one is there: {record}"
+        );
+        assert_eq!(
+            gui::core_client::update::recorded_new_window(&self.config_dir),
+            Some(std::fs::canonicalize(env!("CARGO_BIN_EXE_e2e-update-gui")).unwrap()),
+            "the record names the new window's own executable, not what started it"
+        );
         assert_eq!(
             core_launcher::CrashBudget::recent_crashes(&self.config_dir).unwrap(),
             0,
@@ -412,6 +422,17 @@ impl UpdateReplace for Window {
         self.children.end(Signal::TERM);
         self.end();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn executable_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn executable_of(pid: u32) -> Option<PathBuf> {
+    core_instance::platform::darwin::image::process_path(pid)
+        .and_then(std::fs::canonicalize)
+        .ok()
 }
 
 #[test]

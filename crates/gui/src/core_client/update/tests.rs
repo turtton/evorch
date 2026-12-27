@@ -403,12 +403,12 @@ impl Drop for Rig {
     }
 }
 
-/// A window that reports the core it was told to expect. It writes through /proc/self/fd: a
+/// A window that reports the core it was told to expect. It writes through /dev/fd: a
 /// redirection to a descriptor number of ten or more is not portable across `sh`, and a test
 /// process under load has such numbers. The window stays until it is ended.
 pub(super) fn gui_reports(dir: &Path) -> String {
     format!(
-        "echo \"$*\" >> '{0}/gui-args'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\necho $PID > /proc/self/fd/$FD\nexec sleep 3600\n",
+        "echo \"$*\" >> '{0}/gui-args'\nFD=; PID=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; --expect-core-pid) PID=\"$2\"; shift;; esac; shift; done\necho $PID > /dev/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
@@ -416,7 +416,7 @@ pub(super) fn gui_reports(dir: &Path) -> String {
 /// A window that reports another pid.
 pub(super) fn gui_reports_other(dir: &Path) -> String {
     format!(
-        "echo x >> '{0}/gui-args'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\necho 1 > /proc/self/fd/$FD\nexec sleep 3600\n",
+        "echo x >> '{0}/gui-args'\nFD=\nwhile [ $# -gt 0 ]; do case \"$1\" in --update-handoff-fd) FD=\"$2\"; shift;; esac; shift; done\necho 1 > /dev/fd/$FD\nexec sleep 3600\n",
         dir.display()
     )
 }
@@ -1098,13 +1098,19 @@ mod panel_tests {
             ..UpdateState::default()
         };
         let (window, mut rx) = harness(state, env());
-        if crate::core_client::update::install::current()
-            == crate::core_client::update::install::Installation::Nix
+        use crate::core_client::update::preset_form::{CONFIGURE_TARGET, PRESET_OFFERED};
+        if PRESET_OFFERED
+            && crate::core_client::update::install::current()
+                == crate::core_client::update::install::Installation::Nix
         {
             return;
         }
         window.get_by_label("No update target");
-        window.get_by_label("Update needs Nix.");
+        window.get_by_label(if PRESET_OFFERED {
+            "Update needs Nix."
+        } else {
+            CONFIGURE_TARGET
+        });
         assert!(window.query_by_label("Build").is_none());
         assert!(window.query_by_label("Add Nix flake target…").is_none());
         assert!(only_reads(&mut rx));
@@ -1641,7 +1647,9 @@ mod link_tests {
     async fn a_prepared_build_that_is_dropped_takes_its_link_with_it() {
         for mode in ["discard", "the core goes", "close"] {
             let rig = Rig::new().await;
-            let links = record::links_dir(rig.path());
+            // The window's configuration directory is canonical; on macOS the temporary
+            // directory is reached through the `/var` symlink.
+            let links = record::links_dir(&std::fs::canonicalize(rig.path()).unwrap());
             std::fs::create_dir_all(&links).unwrap();
             let link = links.join("nix-1");
             let other = links.join("nix-2");

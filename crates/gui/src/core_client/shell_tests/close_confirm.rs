@@ -355,3 +355,19 @@ fn after_the_core_was_stopped_the_window_is_simply_closed() {
     assert!(closes(&mut screen));
     assert_eq!(clean_stops(&mut screen), 0);
 }
+
+// Given: an Update whose new window took over
+// When: the Update closes this window, and the close comes back as the root's close event
+// Then: the window closes without the question and asks the core for no stop of its own
+#[test]
+fn an_update_that_handed_over_closes_the_window_without_asking() {
+    let mut screen = started(|_| ());
+    screen.shared.lock().unwrap().update.close_window = true;
+    assert!(closes(&mut screen));
+
+    let back = close_requested(&mut screen);
+
+    assert!(!back.contains(&ViewportCommand::CancelClose));
+    assert!(!shown(&screen, HEADING));
+    assert_eq!(clean_stops(&mut screen), 0);
+}

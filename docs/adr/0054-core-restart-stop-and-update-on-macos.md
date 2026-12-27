@@ -13,6 +13,8 @@ Amended 2026-12-27: Update and the clean-stop ingress are registered independent
 planned-restart composition (plan step 4a), so step 6 (Update) builds on steps 3, 4 and 4a and does
 not need step 5.
 
+Done so far: plan steps 1 to 4, 4a and 6. The ADR is marked implemented once step 5 is done too.
+
 ## Threat model and guarantees
 
 This section comes first; the means below serve it and add nothing beyond it.
@@ -572,7 +574,8 @@ the step that enables its feature.
    only together with the planned-restart leaf, as before.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
    aarch64-darwin, together with a handoff format in the `darwin-aarch64` description that only a
-   build that can adopt advertises (the description itself is answered from step 6 on), the restart
+   build that can adopt advertises (the description itself is answered from step 6 on; if this step
+   lands first, it enables the darwin `--describe-handoff` itself), the restart
    leaf installed, and the restart's own gates opened
    (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
    `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and

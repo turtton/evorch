@@ -6,28 +6,31 @@ use super::*;
 use crate::projects::StaticProjects;
 use crate::subscriptions::Subscription;
 use runtime::{AgentRuntime, Role};
+use sandbox::approval::{ApprovalRequest, ApprovalWaitKind, PendingApproval};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use workbench_protocol::commands::{
-    AnswerUserQuestionGroup, Command, CommandDisposition, CommandReply, ComposerRole,
-    QuestionGroupAnswer, SendChat, StopChat,
+    AnswerUserQuestionGroup, ApprovalDecision, Command, CommandDisposition, CommandReply,
+    ComposerRole, DecideToolApproval, QuestionGroupAnswer, SendChat, StopChat,
 };
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::events::{SnapshotItem, Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::{
-    ClientId, ProjectId, QuestionGroupId, QuestionId, RequestId, SessionId, SubmissionId, ThreadId,
+    ApprovalId, ClientId, ProjectId, QuestionGroupId, QuestionId, RequestId, SessionId,
+    SubmissionId, ThreadId,
 };
 use workbench_protocol::namespaces::{
-    ConversationCommand, ConversationEvent, ConversationQuery, ConversationReply, ExecutionCommand,
-    ExecutionEvent, ProjectionQuery, ProjectionReply, QuestionsCommand, QuestionsEvent,
-    QuestionsQuery, QuestionsReply, WorkspaceEvent,
+    ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
+    ConversationEvent, ConversationQuery, ConversationReply, ExecutionCommand, ExecutionEvent,
+    ProjectionQuery, ProjectionReply, QuestionsCommand, QuestionsEvent, QuestionsQuery,
+    QuestionsReply, WorkspaceEvent,
 };
 use workbench_protocol::queries::{
     CommandReceiptState, PendingQuery, Query, QueryReply, ThreadQuery,
 };
-use workbench_protocol::views::RunPhase;
-use workbench_protocol::wire::Revision;
+use workbench_protocol::views::{ApprovalState, RunPhase, ThreadState};
+use workbench_protocol::wire::{InstanceEpoch, Revision};
 
 /// Never answers, and counts the requests it was sent.
 #[derive(Default)]
@@ -574,4 +577,173 @@ fn a_command_refresh_starts_no_throttle_window() {
         source.sidebar_summaries_changed();
         completed.changed().await.unwrap();
     });
+}
+
+/// Registers an approval of `thread`'s root run. Dropping the handle would cancel it.
+fn approval(host: &CommandHost, thread: &str, call: &str) -> PendingApproval {
+    let run = host.service.bindings.chat_runs[thread].to_string();
+    host.projection()
+        .approval_registry()
+        .register(
+            ApprovalRequest {
+                kind: ApprovalWaitKind::Prepared,
+                run_id: &run,
+                thread_id: Some(thread),
+                tool_name: "shell",
+                call_id: call,
+                input: Some(serde_json::json!({"command": "echo hi"})),
+            },
+            std::time::Duration::from_secs(3600),
+        )
+        .unwrap()
+}
+
+fn id_of(approval: &PendingApproval) -> ApprovalId {
+    ApprovalId::new(approval.id().value.clone()).unwrap()
+}
+
+fn decide(host: &CommandHost, approval: &PendingApproval, decision: ApprovalDecision) -> Command {
+    let saved = host
+        .projection()
+        .approval_registry()
+        .get(approval.id())
+        .unwrap();
+    Command::Approvals(ApprovalsCommand::DecideToolApproval(DecideToolApproval {
+        approval_id: id_of(approval),
+        core_epoch: InstanceEpoch(approval.id().core_epoch),
+        approval_revision: Revision(saved.revision),
+        decision,
+    }))
+}
+
+/// A host with a running conversation and two pending approvals of its root, published to
+/// the models before the model task starts.
+fn two_pending_approvals(world: &World) -> (CommandHost, PendingApproval, PendingApproval) {
+    let mut host = world.host(world.runtime(), true);
+    world.send(&mut host, "thread-a", "sub-a");
+    let a = approval(&host, "thread-a", "call-a");
+    let b = approval(&host, "thread-a", "call-b");
+    let sub = subscribe(&host, SubscriptionScope::All).unwrap();
+    for approval in [&a, &b] {
+        assert!(snapshot(&sub).iter().any(|item| matches!(
+            item,
+            SnapshotItem::Approval(view) if view.id == id_of(approval)
+        )));
+    }
+    (host, a, b)
+}
+
+// Given: two published pending approvals and a model refresh in flight, with a throttle that
+//        would keep any later refresh from running for an hour
+// When: one is approved and the other denied
+// Then: both reply while the refresh is held, and their events and the run's and the thread's
+//       state follow with one more refresh
+#[test]
+fn decisions_reply_while_a_refresh_is_held_and_their_events_follow() {
+    let world = World::new();
+    let (mut host, a, b) = two_pending_approvals(&world);
+    let root = host.service.bindings.chat_runs["thread-a"].to_string();
+    let mut events = subscribe(&host, SubscriptionScope::All).unwrap();
+    let projection = host.projection().clone();
+    projection.set_min_refresh_interval(std::time::Duration::from_secs(3600));
+    let mut refreshes = projection.completed_refreshes();
+    let (entered, release) = projection.hold_next_refresh();
+    // Every command is published, so what the model task reads first is no command refresh.
+    projection.start_background();
+    world.rt.block_on(entered).unwrap();
+    let held_at = *refreshes.borrow();
+
+    let approve = decide(&host, &a, ApprovalDecision::Approve);
+    host.handle_command(approve, web()).unwrap();
+    let deny = decide(&host, &b, ApprovalDecision::Deny);
+    host.handle_command(deny, web()).unwrap();
+    release.send(()).unwrap();
+
+    let (mut approved, mut denied, mut run, mut thread) = (false, false, false, false);
+    while !(approved && denied && run && thread) {
+        match world.recv(&mut events) {
+            UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) => {
+                if approval.id == id_of(&a) && approval.state == ApprovalState::Approved {
+                    assert_eq!(approval.decided_by.unwrap().surface, Surface::Web);
+                    approved = true;
+                } else if approval.id == id_of(&b) {
+                    denied |= approval.state == ApprovalState::Denied;
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::RunChanged { run: r }) => {
+                run |= r.id.as_str() == root && r.phase != RunPhase::WaitingForApproval;
+            }
+            UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread: t }) => {
+                thread |= t.id.as_str() == "thread-a" && t.state != ThreadState::WaitingForApproval;
+            }
+            _ => {}
+        }
+    }
+    world
+        .rt
+        .block_on(refreshes.wait_for(|count| *count >= held_at + 2))
+        .unwrap();
+    assert_eq!(*refreshes.borrow(), held_at + 2);
+}
+
+// Given: two published pending approvals and a model refresh in flight
+// When: one is approved and the conversation is subscribed to after the reply
+// Then: the snapshot does not show the decided one as pending, and its decision can be listed
+#[test]
+fn a_subscribe_after_a_decision_does_not_show_it_pending() {
+    let world = World::new();
+    let (mut host, a, b) = two_pending_approvals(&world);
+    let projection = host.projection().clone();
+    let (entered, release) = projection.hold_next_refresh();
+    projection.start_background();
+    world.rt.block_on(entered).unwrap();
+
+    let approve = decide(&host, &a, ApprovalDecision::Approve);
+    host.handle_command(approve, web()).unwrap();
+    let mut waits = projection.snapshot_waits();
+    let subscriber = {
+        let projection = projection.clone();
+        std::thread::spawn(move || {
+            projection.subscribe_with_snapshot(&Subscribe {
+                scope: thread_scope("thread-a"),
+                after: None,
+            })
+        })
+    };
+    world
+        .rt
+        .block_on(waits.wait_for(|count| *count >= 1))
+        .unwrap();
+    release.send(()).unwrap();
+
+    let sub = subscriber.join().unwrap().unwrap();
+    let pending: Vec<_> = snapshot(&sub)
+        .iter()
+        .filter_map(|item| match item {
+            SnapshotItem::Approval(view) => Some((view.id.clone(), view.state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pending, [(id_of(&b), ApprovalState::Pending)]);
+    let QueryReply::Approvals(ApprovalsReply::Approvals(listed)) = host
+        .handle_query(
+            &SessionId::new("session-1").unwrap(),
+            &Query::Approvals(ApprovalsQuery::ListApprovals(PendingQuery {
+                thread: None,
+                pending_only: false,
+                page: Default::default(),
+            })),
+            &web(),
+        )
+        .unwrap()
+    else {
+        panic!("approvals");
+    };
+    let decided = listed
+        .items
+        .iter()
+        .find(|view| view.id == id_of(&a))
+        .unwrap();
+    assert_eq!(decided.state, ApprovalState::Approved);
+    assert_eq!(decided.decided_by.as_ref().unwrap().surface, Surface::Web);
 }

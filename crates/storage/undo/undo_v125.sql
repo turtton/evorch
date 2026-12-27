@@ -1,0 +1,21 @@
+-- test-only reconstruction of the v124 schema (no cloud lane records), not a production compatibility path.
+DROP TRIGGER cloud_waivers_admit;
+DROP TRIGGER cloud_start_outcomes_admit;
+DROP TRIGGER cloud_start_ops_admit;
+DROP TRIGGER cloud_incarnations_admit;
+DROP TRIGGER cloud_restores_admit;
+DROP TRIGGER cloud_waivers_kept;
+DROP TRIGGER cloud_waivers_immutable;
+DROP TRIGGER cloud_start_outcomes_kept;
+DROP TRIGGER cloud_start_outcomes_immutable;
+DROP TRIGGER cloud_start_ops_kept;
+DROP TRIGGER cloud_start_ops_immutable;
+DROP TRIGGER cloud_incarnations_kept;
+DROP TRIGGER cloud_incarnations_immutable;
+DROP TRIGGER cloud_restores_kept;
+DROP TRIGGER cloud_restores_immutable;
+DROP TABLE cloud_waivers;
+DROP TABLE cloud_start_outcomes;
+DROP TABLE cloud_start_ops;
+DROP TABLE cloud_incarnations;
+DROP TABLE cloud_restores;

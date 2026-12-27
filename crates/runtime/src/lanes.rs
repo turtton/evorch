@@ -35,6 +35,9 @@ pub(crate) struct LaneRuntime {
     /// Unreadable lanes the recovery scan already reported. The empty string stands for those
     /// its warning only counted.
     recovery_unreadable: Mutex<HashSet<String>>,
+    /// Unreadable lanes a lead's reads already told the user about. The empty string stands
+    /// for those the warning only counted.
+    collection_unreadable: Mutex<HashSet<String>>,
     #[cfg(test)]
     activity_time: Mutex<Option<i64>>,
 }
@@ -54,6 +57,29 @@ pub const LANE_REVIEW_UNAVAILABLE: &str = "lane_review_unavailable";
 
 /// The diagnostic code of a lane the recovery scan could not start or could not read.
 pub const LANE_RECOVERY_FAILED: &str = "lane_recovery_failed";
+
+/// The diagnostic code of lanes a lead's reads left out because their row does not decode.
+pub(crate) const LANE_RECORDS_UNREADABLE: &str = "lane_records_unreadable";
+
+/// The lanes of `unreadable` that `reported` does not hold yet, which it holds afterwards;
+/// `None` when there is nothing new to tell.
+fn first_reports<'a>(
+    reported: &Mutex<HashSet<String>>,
+    unreadable: &'a storage::lanes::UnreadableLanes,
+) -> Option<Vec<&'a str>> {
+    let mut reported = reported
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let new: Vec<_> = unreadable
+        .lane_ids
+        .iter()
+        .filter(|lane_id| reported.insert((*lane_id).clone()))
+        .map(String::as_str)
+        .collect();
+    // Lanes the warning only counts share one report; no lane ID is empty.
+    let unnamed = unreadable.omitted > 0 && reported.insert(String::new());
+    (!new.is_empty() || unnamed).then_some(new)
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -289,7 +315,9 @@ impl AgentRuntime {
         // collection: the lead named its Ready to close it, or was notified of the close.
         // Like a detached lane it leaves the cohort; a later input or report clears the
         // close and makes it a candidate again.
-        for current in store.handle.lane_collection_view(&lead)? {
+        let (entries, unreadable) = store.handle.lane_collection_view(&lead)?;
+        self.report_unreadable_collection_lanes(caller, &unreadable);
+        for current in entries {
             if current.closed {
                 continue;
             }
@@ -324,6 +352,25 @@ impl AgentRuntime {
             managed.insert(lane.lane_id);
         }
         Ok((managed, terminal))
+    }
+
+    /// Tells the user once per process of lanes a lead's reads leave out. The lead reads the
+    /// same lanes as `unreadable_lanes` of `lane_list`.
+    pub(crate) fn report_unreadable_collection_lanes(
+        &self,
+        caller: RunId,
+        unreadable: &storage::lanes::UnreadableLanes,
+    ) {
+        let Some(new) = first_reports(&self.shared.lanes.collection_unreadable, unreadable) else {
+            return;
+        };
+        let detail = format!(
+            "lane records cannot be read, so these lanes are left out of lane reads: [{}], {} more unnamed",
+            new.join(", "),
+            unreadable.omitted
+        );
+        tracing::warn!("{detail}");
+        self.lane_delivery_diagnostic(Some(caller), LANE_RECORDS_UNREADABLE, &detail);
     }
 
     /// The key is supplied by the runtime tool-call envelope, not by the model.
@@ -476,7 +523,17 @@ impl AgentRuntime {
                     runtime.lane_recovery_exclusions(),
                     &runtime.failed_lane_recoveries(),
                 ) {
-                    Ok((pending, _)) if pending.is_empty() => return,
+                    Ok((pending, unreadable)) if pending.is_empty() => {
+                        // Rows behind a full batch of failures are first read here: report
+                        // them before ending. While admission is closed, wait for it.
+                        if !unreadable.is_empty() {
+                            let Some(_producer) = runtime.producer_gate().try_enter() else {
+                                continue;
+                            };
+                            runtime.report_unreadable_recovery_lanes(&unreadable);
+                        }
+                        return;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "lane startup recovery scan failed");
                         return;
@@ -591,25 +648,9 @@ impl AgentRuntime {
     /// A lane whose row does not decode has no record to report on: the user gets one
     /// diagnostic, and a lead that the row still names gets a failure notice.
     fn report_unreadable_recovery_lanes(&self, unreadable: &storage::lanes::UnreadableLanes) {
-        let mut new = Vec::new();
-        let unnamed = {
-            let mut reported = self
-                .shared
-                .lanes
-                .recovery_unreadable
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for lane_id in &unreadable.lane_ids {
-                if reported.insert(lane_id.clone()) {
-                    new.push(lane_id.as_str());
-                }
-            }
-            // Lanes the warning only counts share one diagnostic; no lane ID is empty.
-            unreadable.omitted > 0 && reported.insert(String::new())
-        };
-        if new.is_empty() && !unnamed {
+        let Some(new) = first_reports(&self.shared.lanes.recovery_unreadable, unreadable) else {
             return;
-        }
+        };
         let detail = format!(
             "lane records cannot be read, so these lanes were not started: [{}], {} more unnamed",
             new.join(", "),

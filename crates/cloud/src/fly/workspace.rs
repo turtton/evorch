@@ -129,7 +129,11 @@ mod tests {
         assert!(directory(&root, Some(&over)).is_err());
         assert_eq!(
             super::root(Some(Path::new("/base")), "name").unwrap(),
-            "/base/name/workspace"
+            Path::new("/base")
+                .join("name")
+                .join("workspace")
+                .to_str()
+                .unwrap()
         );
     }
 

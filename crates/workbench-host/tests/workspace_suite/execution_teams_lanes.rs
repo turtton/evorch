@@ -70,15 +70,15 @@ fn brief(objective: &str) -> event_bus::LaneBrief {
 
 impl Fixture {
     async fn new(lane_count: usize) -> Self {
-        Self::build(lane_count, false).await
+        Self::build(lane_count, false, false).await
     }
 
     /// A fixture whose runs are numbered `run-1`, `run-2`, ... as in scripted tests.
     async fn sequential() -> Self {
-        Self::build(0, true).await
+        Self::build(0, true, false).await
     }
 
-    async fn build(lane_count: usize, sequential: bool) -> Self {
+    async fn build(lane_count: usize, sequential: bool, manual_delivery: bool) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("host.db"),
@@ -142,6 +142,9 @@ impl Fixture {
             r#"{"version":2,"families":[]}"#,
         )
         .unwrap();
+        if manual_delivery {
+            runtime.lane_delivery_test_control(true, None);
+        }
         let host = host_for(&runtime, dir.path());
         Self {
             dir,
@@ -1804,6 +1807,31 @@ mod unreadable_rows {
         assert_eq!(first.items.len() + second.items.len(), 2);
         assert_eq!(named(&first), [broken.as_str()]);
         assert_eq!(named(&second), [broken.as_str()]);
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_change_still_announces_the_lanes_that_can_be_read() {
+        use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventKind};
+        let f = Fixture::new(2).await;
+        f.break_brief(&f.lanes[0].lane_id, "not json");
+        let delivery = EventKind::Diagnostic(DiagnosticEvent {
+            source: "lane_delivery".into(),
+            severity: DiagnosticSeverity::Info,
+            code: "changed".into(),
+            detail: String::new(),
+            run_id: None,
+            thread_id: Some("lead".into()),
+            call_id: None,
+        });
+
+        let changed = workbench_host::areas::lanes::changed_summaries(&f.runtime, &delivery);
+
+        let announced: Vec<_> = changed
+            .iter()
+            .map(|(lane, _)| lane.lane_id.as_str())
+            .collect();
+        assert_eq!(announced, [f.lanes[1].lane_id.as_str()]);
         f.stop().await;
     }
 

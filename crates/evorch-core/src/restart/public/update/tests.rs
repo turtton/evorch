@@ -1,9 +1,12 @@
 use super::*;
-use core_launcher::handoff::{HandoffDescription, SchemaRange};
+use core_launcher::{
+    handoff::{HandoffDescription, SchemaRange},
+    handoff_description::running_platform,
+};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::unix::pipe::{OpenOptions, Receiver, Sender},
+    net::unix::pipe::{Receiver, Sender},
 };
 use workbench_authority::test_support::{Lease, local, web};
 use workbench_protocol::{
@@ -13,6 +16,35 @@ use workbench_protocol::{
 
 const EPOCH: InstanceEpoch = InstanceEpoch(7);
 const RUNNING_SCHEMA: u32 = 10;
+
+/// Opened for reading and writing, so that neither end waits for the other to open.
+fn fifo(path: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+/// A small final image of this platform, never executed, and its identity.
+#[cfg(target_os = "linux")]
+fn described_image(path: &Path) -> String {
+    executable(path, b"\x7fELF fixture");
+    core_instance::handoff::elf_identity(path).unwrap()
+}
+/// A thin arm64 Mach-O header and a body: the target check reads only the header and hashes the
+/// file.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn described_image(path: &Path) -> String {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    let mut image = Vec::new();
+    image.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    image.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+    image.extend_from_slice(b"described fixture image");
+    executable(path, &image);
+    core_instance::platform::darwin::image::target_identity(path).unwrap()
+}
 
 fn executable(path: &Path, text: &[u8]) {
     fs::write(path, text).unwrap();
@@ -64,9 +96,9 @@ impl Rig {
         fs::create_dir_all(out.join("bin")).unwrap();
         fs::create_dir_all(out.join("libexec")).unwrap();
         let elf = root.join(format!("{name}.elf"));
-        executable(&elf, b"\x7fELF fixture");
+        let identity = described_image(&elf);
         let mut description = HandoffDescription::for_running_with_verified_identity(
-            core_instance::handoff::elf_identity(&elf).unwrap(),
+            identity,
             1,
             1,
             1,
@@ -94,7 +126,7 @@ impl Rig {
             "good",
             (RUNNING_SCHEMA - 5, RUNNING_SCHEMA),
             34,
-            &format!("linux-{}", std::env::consts::ARCH),
+            &running_platform(),
         )
     }
     /// A resolver that records its start, then runs `body` with the link as `$1`.
@@ -140,14 +172,8 @@ impl Rig {
             out.display(),
             out.display()
         ));
-        let receiver = OpenOptions::new()
-            .read_write(true)
-            .open_receiver(started)
-            .unwrap();
-        let sender = OpenOptions::new()
-            .read_write(true)
-            .open_sender(release)
-            .unwrap();
+        let receiver = Receiver::from_file(fifo(&started)).unwrap();
+        let sender = Sender::from_file(fifo(&release)).unwrap();
         (BufReader::new(receiver), sender)
     }
     async fn idle(&self) {
@@ -187,7 +213,7 @@ fn rig() -> Rig {
     let targets = Arc::new(UpdateCatalog::new(
         Arc::new(crate::restart::public::RestartSettings::new(root.clone())),
         RUNNING_SCHEMA,
-        format!("linux-{}", std::env::consts::ARCH),
+        running_platform(),
         Default::default(),
     ));
     let ledger = SpawnLedger::default();
@@ -370,7 +396,7 @@ async fn a_resolver_that_fails_or_reports_nonsense_prepares_nothing_and_frees_th
 async fn the_schema_of_the_new_build_decides_and_only_a_newer_maximum_is_an_upgrade() {
     let rig = rig();
     let (context, _lease) = desktop();
-    let own = format!("linux-{}", std::env::consts::ARCH);
+    let own = running_platform();
     let platform: &str = &own;
     // (name, schema range, protocol version, platform, expected upgrade or refusal)
     let cases = [

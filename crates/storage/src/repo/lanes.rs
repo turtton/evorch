@@ -322,12 +322,14 @@ fn records_lenient(
 /// Membership, current close and latest report of every lane `lead` manages. The caller
 /// runs this as one writer job, so the three facts describe the same ledger state. A
 /// close (`lead_closed`, `human_closed`, `discarded`) stands until a later input, report
-/// or brief/management change clears it.
+/// or brief/management change clears it. A lane whose row does not decode has no entry and is
+/// named in the returned warning, so it cannot stop the others from being read.
 pub(crate) fn collection_view(
     conn: &Connection,
     lead: &str,
-) -> Result<Vec<crate::lanes::LaneCollectionEntry>, StorageError> {
-    managed_lanes(conn, lead)?
+) -> Result<(Vec<crate::lanes::LaneCollectionEntry>, UnreadableLanes), StorageError> {
+    let (lanes, unreadable) = managed_lanes_lenient(conn, lead)?;
+    let entries = lanes
         .into_iter()
         .map(|lane| {
             let closed: bool = conn.query_row(
@@ -344,7 +346,8 @@ pub(crate) fn collection_view(
                 latest_report,
             })
         })
-        .collect()
+        .collect::<Result<_, StorageError>>()?;
+    Ok((entries, unreadable))
 }
 
 /// The lead of the lane's most recent reattach or move (NULL when it never had either), from the
@@ -477,14 +480,15 @@ pub(crate) struct LaneHeader {
     pub(crate) management_revision: u64,
     pub(crate) root_run_id: Option<String>,
     pub(crate) generation: u64,
+    pub(crate) lead_thread_id: Option<String>,
 }
 
 pub(crate) fn header(conn: &Connection, lane_id: &str) -> Result<Option<LaneHeader>, StorageError> {
     Ok(conn
         .query_row(
             &format!(
-                "SELECT thread_id, management_revision, root_run_id, generation FROM lanes \
-                 WHERE lane_id = ?1 AND {LIVE}"
+                "SELECT thread_id, management_revision, root_run_id, generation, lead_thread_id \
+                 FROM lanes WHERE lane_id = ?1 AND {LIVE}"
             ),
             [lane_id],
             |row| {
@@ -493,6 +497,7 @@ pub(crate) fn header(conn: &Connection, lane_id: &str) -> Result<Option<LaneHead
                     management_revision: count(row, 1)?,
                     root_run_id: row.get(2)?,
                     generation: count(row, 3)?,
+                    lead_thread_id: row.get(4)?,
                 })
             },
         )
