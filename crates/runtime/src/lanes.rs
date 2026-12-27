@@ -31,7 +31,10 @@ pub(crate) struct LaneRuntime {
     review_held: Mutex<HashSet<String>>,
     /// Lanes whose start failed in the recovery scan. Each is reported once and left to the
     /// next process, as a retry could repeat the same failure and its side effects every tick.
-    recovery_failed: Mutex<HashSet<String>>,
+    recovery_failed: Mutex<std::collections::BTreeSet<String>>,
+    /// Unreadable lanes the recovery scan already reported. The empty string stands for those
+    /// its warning only counted.
+    recovery_unreadable: Mutex<HashSet<String>>,
     #[cfg(test)]
     activity_time: Mutex<Option<i64>>,
 }
@@ -468,17 +471,12 @@ impl AgentRuntime {
                 let Some(store) = runtime.shared.run_store.get() else {
                     return;
                 };
-                match store
-                    .handle
-                    .unstarted_lanes_excluding_lenient(1000, runtime.lane_recovery_exclusions())
-                {
-                    Ok((pending, _))
-                        if pending
-                            .iter()
-                            .all(|lane| runtime.lane_recovery_has_failed(&lane.lane_id)) =>
-                    {
-                        return;
-                    }
+                match store.handle.unstarted_lanes_excluding_lenient(
+                    1,
+                    runtime.lane_recovery_exclusions(),
+                    &runtime.failed_lane_recoveries(),
+                ) {
+                    Ok((pending, _)) if pending.is_empty() => return,
                     Err(error) => {
                         tracing::warn!(%error, "lane startup recovery scan failed");
                         return;
@@ -507,14 +505,13 @@ impl AgentRuntime {
             LaneError::new("storage_unavailable", "lane ledger is not configured")
         })?;
         let mut recovered = Vec::new();
-        let (lanes, unreadable) = store
-            .handle
-            .unstarted_lanes_excluding_lenient(1000, self.lane_recovery_exclusions())?;
+        let (lanes, unreadable) = store.handle.unstarted_lanes_excluding_lenient(
+            1000,
+            self.lane_recovery_exclusions(),
+            &self.failed_lane_recoveries(),
+        )?;
         self.report_unreadable_recovery_lanes(&unreadable);
         for lane in lanes {
-            if self.lane_recovery_has_failed(&lane.lane_id) {
-                continue;
-            }
             match self.recover_lane(&lane) {
                 Ok(Some(id)) => recovered.push(id),
                 Ok(None) => {}
@@ -552,28 +549,25 @@ impl AgentRuntime {
         Ok(recovered)
     }
 
-    fn lane_recovery_has_failed(&self, lane_id: &str) -> bool {
+    fn failed_lane_recoveries(&self) -> std::collections::BTreeSet<String> {
         self.shared
             .lanes
             .recovery_failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(lane_id)
-    }
-
-    /// Marks `lane_id` as failed; true for the first time in this process.
-    fn note_lane_recovery_failure(&self, lane_id: &str) -> bool {
-        self.shared
-            .lanes
-            .recovery_failed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(lane_id.to_owned())
+            .clone()
     }
 
     /// Tells the user and the lane's lead once that `lane` could not be started.
     fn report_lane_recovery_failure(&self, lane: &LaneRecord, error: &LaneError) {
-        if !self.note_lane_recovery_failure(&lane.lane_id) {
+        if !self
+            .shared
+            .lanes
+            .recovery_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(lane.lane_id.clone())
+        {
             return;
         }
         tracing::warn!(lane_id = %lane.lane_id, %error, "lane startup recovery failed for this lane");
@@ -595,16 +589,24 @@ impl AgentRuntime {
     }
 
     /// A lane whose row does not decode has no record to report on: the user gets one
-    /// diagnostic, and the lead sees it in the unreadable warning of `lane_list`.
+    /// diagnostic, and a lead that the row still names gets a failure notice.
     fn report_unreadable_recovery_lanes(&self, unreadable: &storage::lanes::UnreadableLanes) {
         let mut new = Vec::new();
-        for lane_id in &unreadable.lane_ids {
-            if self.note_lane_recovery_failure(lane_id) {
-                new.push(lane_id.as_str());
+        let unnamed = {
+            let mut reported = self
+                .shared
+                .lanes
+                .recovery_unreadable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for lane_id in &unreadable.lane_ids {
+                if reported.insert(lane_id.clone()) {
+                    new.push(lane_id.as_str());
+                }
             }
-        }
-        // Lanes the warning only counts share one notice; no lane ID is empty.
-        let unnamed = unreadable.omitted > 0 && self.note_lane_recovery_failure("");
+            // Lanes the warning only counts share one diagnostic; no lane ID is empty.
+            unreadable.omitted > 0 && reported.insert(String::new())
+        };
         if new.is_empty() && !unnamed {
             return;
         }
@@ -615,6 +617,24 @@ impl AgentRuntime {
         );
         tracing::warn!("{detail}");
         self.lane_delivery_diagnostic(None, LANE_RECOVERY_FAILED, &detail);
+        let Some(store) = self.shared.run_store.get() else {
+            return;
+        };
+        match store.handle.notify_unreadable_unstarted_lanes(
+            self.lane_recovery_exclusions(),
+            crate::run_store::review_time_ns(),
+        ) {
+            Ok(leads) => {
+                for lead in leads {
+                    self.schedule_lane_deliveries(&lead);
+                }
+            }
+            Err(error) => self.lane_delivery_diagnostic(
+                None,
+                LANE_RECOVERY_FAILED,
+                &format!("the leads of unreadable lanes were not told: {error}"),
+            ),
+        }
     }
 
     /// Explicitly resumes an intent the operator stopped before its root started (the

@@ -573,7 +573,7 @@ impl OutboxNotice for LaneNotification {
         ) {
             live_thread(conn, &self.source_thread_id)?;
         }
-        let current = lane(conn, &self.lane_id)?;
+        let current = lane_header(conn, &self.lane_id)?;
         if matches!(self.kind, LaneNotificationKind::Nudge { .. })
             && (current.root_run_id.as_deref() != Some(&claim.owner.root_run_id)
                 || current.generation != claim.owner.generation)
@@ -598,7 +598,7 @@ impl OutboxNotice for LaneNotification {
         if !matches!(self.kind, LaneNotificationKind::Nudge { .. }) {
             resolve_recovery_destination(conn, &self.destination_thread_id)?;
         }
-        let source = lane(conn, &self.lane_id)?;
+        let source = lane_header(conn, &self.lane_id)?;
         // An instruction is neither new work nor a reason to retire evidence: the brief
         // trigger already did that at acceptance. Receipt alone is not progress.
         if source.thread_id == self.destination_thread_id

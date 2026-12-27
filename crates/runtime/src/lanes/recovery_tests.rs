@@ -545,3 +545,86 @@ async fn an_undecodable_lane_row_does_not_stop_the_others() {
     f.cancel(healthy).await;
     f.cancel(lead).await;
 }
+
+// Given: as many lanes that cannot start as one scan reads, ordered before a healthy lane
+// When: the startup scan runs twice
+// Then: the lanes that failed no longer fill the scan, so the second one starts the healthy lane
+#[tokio::test]
+async fn lanes_that_failed_do_not_fill_the_scan() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    for index in 0..200 {
+        unstarted_lane(&f, lead, &format!("a-broken-{index:03}"), "not json".into());
+    }
+    let healthy = healthy_lane(&f, lead, "b-healthy");
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [healthy]);
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}
+
+fn assert_held(f: &mut Fixture, lane_id: &str) {
+    assert_eq!(diagnostics(f, LANE_RECOVERY_FAILED), 0);
+    let lane = f.storage.handle().lane(lane_id).unwrap().unwrap();
+    assert_eq!(lane.latest_report_seq, 0);
+}
+
+// Given: a lane whose root this process already runs without the scan having opened it
+// When: the startup scan runs
+// Then: the lane is held without a failure, and the lane after it starts
+#[tokio::test]
+async fn a_lane_that_is_starting_elsewhere_is_held_without_a_failure() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let seed = serde_json::to_string(&StartSeed {
+        run_id: lead,
+        project_root: None,
+    })
+    .unwrap();
+    unstarted_lane(&f, lead, "a-elsewhere", seed);
+    let healthy = healthy_lane(&f, lead, "b-healthy");
+
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [healthy]);
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    assert_held(&mut f, "a-elsewhere");
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}
+
+// Given: an unstarted lane of a core whose dispatch is shutting down
+// When: the startup scan runs, and then the scan of the next core
+// Then: no failure of the lane is recorded, and the next core starts it
+#[tokio::test]
+async fn a_shutting_down_core_holds_an_unstarted_lane_for_the_next_one() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let run = healthy_lane(&f, lead, "a-healthy");
+    let _fence = f
+        .runtime
+        .fence_dispatch_shutdown(|| async { Ok::<_, String>(()) })
+        .await
+        .unwrap();
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    assert_held(&mut f, "a-healthy");
+
+    let (restarted, _model, mut events) = f.restarted();
+    assert_eq!(restarted.recover_unstarted_lanes().unwrap(), [run]);
+    loop {
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            reason,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
+            if to == AgentRunPhase::Waiting {
+                break;
+            }
+        }
+    }
+}

@@ -58,6 +58,16 @@ fn lane(conn: &Connection, lane_id: &str) -> Result<crate::lanes::LaneRecord, St
         lane_id: lane_id.into(),
     })
 }
+/// [`lane`] reading only the columns a delivery needs, so that a lane whose row does not decode
+/// can still be reported to its lead and does not fail the claim its notice is part of.
+fn lane_header(
+    conn: &Connection,
+    lane_id: &str,
+) -> Result<crate::repo::lanes::LaneHeader, StorageError> {
+    crate::repo::lanes::header(conn, lane_id)?.ok_or_else(|| StorageError::LaneNotFound {
+        lane_id: lane_id.into(),
+    })
+}
 fn management(current: u64, expected: u64) -> Result<(), StorageError> {
     if current != expected {
         return Err(StorageError::StaleRevision {
@@ -196,6 +206,16 @@ pub(super) fn enqueue(
     {
         return Err(conflict("invalid_artifact_revision"));
     }
+    insert_notice(conn, notice, event_kind, &key)
+}
+
+/// The dedupe key and the outbox row of a local lead's notice; the original ID on a retry.
+fn insert_notice(
+    conn: &Connection,
+    mut notice: LaneNotification,
+    event_kind: &str,
+    key: &str,
+) -> Result<String, StorageError> {
     let original: Option<String> = conn.query_row(
         "SELECT notification_id FROM lane_notifications WHERE lane_id=?1 AND management_revision=?2 AND event_kind=?3 AND semantic_key=?4",
         params![notice.lane_id, notice.management_revision, event_kind, key], |r| r.get(0)).optional()?;
@@ -222,6 +242,78 @@ pub(super) fn enqueue(
     conn.execute("INSERT OR IGNORE INTO lane_delivery_keys(lane_id,management_revision,event_kind,dedupe_key,ledger_revision,created_at_ns) VALUES (?1,?2,?3,?4,0,?5)", params![notice.lane_id, notice.management_revision, event_kind, key, notice.created_at_ns])?;
     conn.execute("INSERT INTO lane_notifications(notification_id,lane_id,management_revision,event_kind,semantic_key,source_thread_id,destination_thread_id,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.notification_id,notice.lane_id,notice.management_revision,event_kind,key,notice.source_thread_id,notice.destination_thread_id,payload])?;
     Ok(notice.notification_id)
+}
+
+/// The failure episode of the notice about an unstarted lane whose row does not decode. The
+/// notice has no report, so this is what tells the lead why the lane failed.
+const UNREADABLE_LANE_EPISODE: &str = "lane_record_unreadable_so_the_lane_was_not_started";
+
+/// Tells the lead of every unstarted lane whose row does not decode. Each lane is written on its
+/// own, so that one that cannot be told does not stop the others. Returns the local leads told.
+pub(crate) fn notify_unreadable_unstarted(
+    conn: &Connection,
+    excluded_runs: &std::collections::BTreeSet<String>,
+    at_ns: i64,
+) -> Result<Vec<String>, StorageError> {
+    let mut leads = std::collections::BTreeSet::new();
+    for lane in crate::repo::lanes::unreadable_unstarted(conn, excluded_runs)? {
+        match notify_unreadable(conn, &lane, at_ns) {
+            Ok(true) => {
+                leads.insert(lane.lead_thread_id);
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                lane_id = %lane.lane_id,
+                %error,
+                "the lead of an unreadable lane could not be told"
+            ),
+        }
+    }
+    Ok(leads.into_iter().collect())
+}
+
+/// True when a local lead has the notice and should be woken.
+fn notify_unreadable(
+    conn: &Connection,
+    lane: &crate::repo::lanes::UnreadableUnstarted,
+    at_ns: i64,
+) -> Result<bool, StorageError> {
+    let tx = transaction(conn)?;
+    if crate::repo::federation::peer_of_proxy(&tx, &lane.lead_thread_id)?.is_some() {
+        crate::repo::federation::start_failed(
+            &tx,
+            &lane.lane_id,
+            UNREADABLE_LANE_EPISODE,
+            true,
+            at_ns,
+        )?;
+        tx.commit()?;
+        return Ok(false);
+    }
+    live_thread(&tx, &lane.thread_id)?;
+    live_thread(&tx, &lane.lead_thread_id)?;
+    let kind = LaneNotificationKind::Failed {
+        episode: UNREADABLE_LANE_EPISODE.into(),
+        revision: None,
+    };
+    let (event_kind, key) = semantic(&kind)?;
+    insert_notice(
+        &tx,
+        LaneNotification {
+            notification_id: String::new(),
+            lane_id: lane.lane_id.clone(),
+            management_revision: lane.management_revision,
+            source_thread_id: lane.thread_id.clone(),
+            destination_thread_id: lane.lead_thread_id.clone(),
+            kind,
+            report_seq: None,
+            created_at_ns: at_ns,
+        },
+        event_kind,
+        &key,
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Queues the question notices of one group at one routing revision. `template` is such a

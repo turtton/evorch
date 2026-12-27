@@ -696,3 +696,39 @@ fn typed_references_travel_as_reported_and_earlier_strings_as_stored() {
         serde_json::json!(["x"])
     );
 }
+
+// Given: an unstarted lane a peer opened, whose row does not decode
+// When: the unreadable unstarted lanes are reported twice
+// Then: the peer has one start_failed journal row saying why, and there is no local notice
+#[test]
+fn a_remote_lead_is_told_once_of_an_unstarted_lane_that_cannot_be_read() {
+    let c = Cluster::new();
+    let lane = c.open(PEER, "fed-lane-1", "open-1");
+    c.sql()
+        .execute(
+            "UPDATE lanes SET brief_json='not json' WHERE lane_id=?1",
+            [&lane],
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        let woken = c
+            .h()
+            .notify_unreadable_unstarted_lanes(&Default::default(), 20)
+            .unwrap();
+        assert!(woken.is_empty(), "{woken:?}");
+    }
+
+    let rows = c.rows(PEER);
+    assert_eq!(kinds(&rows), ["start_failed"]);
+    let body: Value = serde_json::from_str(&rows[0].body_json).unwrap();
+    assert_eq!(
+        body["reason"],
+        "lane_record_unreadable_so_the_lane_was_not_started"
+    );
+    let outbox: u64 = c
+        .sql()
+        .query_row("SELECT COUNT(*) FROM lane_notifications", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outbox, 0);
+}

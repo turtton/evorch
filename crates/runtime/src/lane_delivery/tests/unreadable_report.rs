@@ -250,3 +250,115 @@ async fn delivers_the_others(damage: &str) {
     assert_eq!(host.restores.load(Ordering::SeqCst), 1);
     assert_eq!(f.model.requests.lock().unwrap().len(), sent);
 }
+
+/// A second core over the same ledger, with nothing remembered of the first.
+fn restarted_core(f: &Fixture) -> AgentRuntime {
+    let bus = Arc::new(EventBus::new(16384));
+    AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        f.model.clone(),
+    )
+    .with_run_store(crate::RunStore::open(&f.config, f.storage.handle()).unwrap())
+}
+
+/// A creation intent a crash left: a lane of the lead whose root never started.
+fn unstarted(f: &Fixture, lead: RunId, lane_id: &str) {
+    f.storage
+        .handle()
+        .create_lane(storage::lanes::NewLane {
+            lane_id: lane_id.into(),
+            thread_id: format!("{lane_id}-thread"),
+            origin_thread_id: "delivery-lead".into(),
+            origin_run_id: lead.to_string(),
+            creation_key: format!("{lane_id}-call"),
+            brief: event_bus::LaneBrief {
+                verification_requirements: Default::default(),
+                objective: lane_id.into(),
+                inputs: vec![],
+                deliverables: vec![],
+                acceptance_criteria: vec!["review".into()],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: event_bus::LanePolicy::Attached,
+            },
+            start_seed: format!(r#"{{"run_id":"{}"}}"#, f.runtime.shared.run_ids.next()),
+            project_id: None,
+            project_root: None,
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+}
+
+fn lead_inputs(f: &Fixture) -> String {
+    let requests = f.model.requests.lock().unwrap();
+    requests
+        .last()
+        .unwrap()
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices_of(f: &Fixture, lane_id: &str) -> usize {
+    rusqlite::Connection::open(&f.config.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM lane_notifications WHERE lane_id=?1",
+            [lane_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+// Given: before the core starts, an unstarted lane whose row does not decode, another such lane
+//        that is detached, and a healthy lane of the same lead with a Ready report
+// When: a restarted core runs its startup recovery and delivers what is pending
+// Then: the lead receives the failure of its unreadable lane along with the healthy report, is
+//       told nothing of the detached one, and is not told again by a later scan or core
+#[tokio::test]
+async fn the_lead_is_told_of_a_lane_that_was_unreadable_before_startup() {
+    let mut f = Fixture::new();
+    let (lead, host) = f.lead().await;
+    let healthy = f.lane(lead, "healthy").await;
+    f.finish(lead).await;
+    f.report(&healthy, Some(1), LaneStatus::Ready);
+    unstarted(&f, lead, "unreadable");
+    unstarted(&f, lead, "orphaned");
+    f.sql(
+        "UPDATE lanes SET brief_json='not json' WHERE lane_id IN ('unreadable','orphaned');
+         UPDATE lanes SET lead_thread_id=NULL, policy='detached' WHERE lane_id='orphaned';",
+    );
+
+    let restarted = restarted_core(&f);
+    assert!(restarted.recover_unstarted_lanes().unwrap().is_empty());
+    *restarted.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    restarted.drive_pending_lane_deliveries().await.unwrap();
+    restarted.wait(lead).await.unwrap();
+
+    assert_eq!(f.receipts(), 2);
+    let received = lead_inputs(&f);
+    assert!(received.contains(r#""lane_id":"unreadable""#), "{received}");
+    assert!(
+        received.contains("lane_record_unreadable_so_the_lane_was_not_started"),
+        "{received}"
+    );
+    assert!(received.contains(&healthy.lane_id), "{received}");
+    assert!(!received.contains("orphaned"), "{received}");
+    assert_eq!(notices_of(&f, "orphaned"), 0);
+
+    assert!(restarted.recover_unstarted_lanes().unwrap().is_empty());
+    let again = restarted_core(&f);
+    assert!(again.recover_unstarted_lanes().unwrap().is_empty());
+    *again.shared.lanes.delivery.host.lock().unwrap() = Some(host);
+    assert_eq!(
+        again.drive_lane_deliveries("delivery-lead").await.unwrap(),
+        LaneDeliveryOutcome::Empty
+    );
+    assert_eq!(notices_of(&f, "unreadable"), 1);
+}
