@@ -29,11 +29,12 @@ use std::{
     os::unix::fs::MetadataExt,
     process::{Child, Command, Stdio},
 };
+use tokio::{sync::mpsc, time::Instant};
 #[cfg(unix)]
 use workbench_client::UnixTransport;
 use workbench_client::{ClientConfig, ClientError, TransportError, WorkbenchClient};
 use workbench_protocol::{
-    handshake::{CoreState, RecommendedAction, RejectReason},
+    handshake::{CoreState, RecommendedAction, RejectReason, StartupStep},
     ids::CoreIdentity,
 };
 
@@ -61,6 +62,12 @@ pub enum LaunchError {
     Exited(std::process::ExitStatus),
     #[error("core not ready before diagnostic deadline; no lock was stolen and no core was killed")]
     NotReady,
+    /// A core accepted the connection and said nothing until the deadline: a core
+    /// before protocol-level startup progress does so while it still starts.
+    #[error(
+        "the core accepted the connection but did not answer before the diagnostic deadline; it may be an older core that is still starting. Reconnecting after it has finished starting will report an explicit version mismatch. No lock was stolen and no core was killed."
+    )]
+    Unanswered,
 }
 
 impl LaunchError {
@@ -73,6 +80,10 @@ impl LaunchError {
     /// cannot help, and nothing stops that core.
     pub fn is_incompatible(&self) -> bool {
         matches!(self, Self::Incompatible { .. })
+    }
+    /// A core took the connection and never answered the handshake.
+    pub fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Unanswered)
     }
 }
 
@@ -161,6 +172,8 @@ pub enum LaunchStage {
     Spawned(u32),
     LifetimeBusy,
     AlreadyRunning,
+    /// A core holds the handshake while it starts, and says where it is.
+    CoreStarting(StartupStep),
 }
 
 /// A control connection and the exact endpoint selected by discovery.
@@ -274,9 +287,25 @@ impl Launcher {
     /// up (see [`Probe::EpochMismatch`]) from no core at all. Never starts a core, takes
     /// no launch guard and touches no crash budget.
     pub async fn probe_existing(&self, within: Duration) -> Result<Probe, LaunchError> {
-        tokio::time::timeout(within, self.probe())
+        tokio::time::timeout(within, self.probe(&|_| (), None))
             .await
             .map_err(|_| LaunchError::NotReady)?
+    }
+    /// [`Self::connect_existing`] that reports a starting core to `observe` and
+    /// then waits for it: `within` bounds the answer, not the start it announced.
+    pub async fn connect_existing_observed(
+        &self,
+        within: Duration,
+        observe: impl Fn(LaunchStage),
+    ) -> Result<Option<ConnectedCore>, LaunchError> {
+        let (events, attempts) = mpsc::unbounded_channel();
+        let probe = self.probe(&observe, Some(&events));
+        Ok(
+            match hold_aware(probe, attempts, within, || LaunchError::NotReady).await? {
+                Probe::Connected(connected) => Some(connected),
+                Probe::NoCore | Probe::EpochMismatch { .. } => None,
+            },
+        )
     }
     /// Connect once, retaining the selected endpoint for subordinate data readers.
     pub async fn connect_or_start_with_endpoint(&self) -> Result<ConnectedCore, LaunchError> {
@@ -284,16 +313,26 @@ impl Launcher {
     }
     /// [`Self::connect_or_start_with_endpoint`] that reports each stage, for a
     /// client that shows the launch. The same stage is reported on every poll.
+    ///
+    /// The diagnostic deadline does not run while a starting core holds the
+    /// handshake; it starts again when that connection ends.
     pub async fn connect_or_start_with_endpoint_observed(
         &self,
         observe: impl Fn(LaunchStage),
     ) -> Result<ConnectedCore, LaunchError> {
-        tokio::time::timeout(self.diagnostic_after, self.run(&observe))
-            .await
-            .map_err(|_| LaunchError::NotReady)?
+        let (events, attempts) = mpsc::unbounded_channel();
+        let run = self.run(&observe, &events);
+        hold_aware(run, attempts, self.diagnostic_after, || {
+            LaunchError::Unanswered
+        })
+        .await
     }
-    async fn connect(&self) -> Result<Option<ConnectedCore>, LaunchError> {
-        Ok(match self.probe().await? {
+    async fn connect(
+        &self,
+        observe: &impl Fn(LaunchStage),
+        events: &Events,
+    ) -> Result<Option<ConnectedCore>, LaunchError> {
+        Ok(match self.probe(observe, Some(events)).await? {
             Probe::Connected(connected) => Some(connected),
             Probe::NoCore | Probe::EpochMismatch { .. } => None,
         })
@@ -313,7 +352,11 @@ impl Launcher {
         }
         Ok(candidates)
     }
-    async fn probe(&self) -> Result<Probe, LaunchError> {
+    async fn probe(
+        &self,
+        observe: &impl Fn(LaunchStage),
+        events: Option<&Events>,
+    ) -> Result<Probe, LaunchError> {
         let candidates = self.candidates()?;
         for (socket, epoch) in candidates {
             match validate_socket(&socket) {
@@ -344,7 +387,17 @@ impl Launcher {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let client = match WorkbenchClient::connect(transport, self.client.clone()).await {
+            let attempt = events.map(SentHello::new);
+            let on_starting = |step| {
+                if let Some(attempt) = &attempt {
+                    attempt.starting();
+                }
+                observe(LaunchStage::CoreStarting(step));
+            };
+            let answer =
+                WorkbenchClient::connect_observed(transport, self.client.clone(), on_starting)
+                    .await;
+            let client = match answer {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
                 // Reenter launch arbitration and reread discovery under it.
@@ -517,8 +570,12 @@ impl Launcher {
         self.remove_record()?;
         Ok(())
     }
-    async fn run(&self, observe: &impl Fn(LaunchStage)) -> Result<ConnectedCore, LaunchError> {
-        if let Some(client) = self.connect().await? {
+    async fn run(
+        &self,
+        observe: &impl Fn(LaunchStage),
+        events: &Events,
+    ) -> Result<ConnectedCore, LaunchError> {
+        if let Some(client) = self.connect(observe, events).await? {
             return Ok(client);
         }
         // Lock and filesystem changes have no portable async notification source.
@@ -531,7 +588,7 @@ impl Launcher {
                 Err(InstanceError::AlreadyRunning) => observe(LaunchStage::WaitingForLaunch),
                 Err(e) => return Err(e.into()),
             }
-            if let Some(client) = self.connect().await? {
+            if let Some(client) = self.connect(observe, events).await? {
                 return Ok(client);
             }
             tick.tick().await;
@@ -539,7 +596,7 @@ impl Launcher {
         let mut child: Option<Spawned> = None;
         let mut attempted_spawn = false;
         loop {
-            if let Some(client) = self.connect().await? {
+            if let Some(client) = self.connect(observe, events).await? {
                 drop(launch); // close only; child independently holds the same OFD
                 return Ok(client);
             }
@@ -572,6 +629,105 @@ impl Launcher {
         }
     }
 }
+/// What happens to one handshake, in order.
+#[derive(Debug, Clone, Copy)]
+enum AttemptEvent {
+    HelloSent,
+    Starting,
+    Ended { at: Instant },
+}
+type Events = mpsc::UnboundedSender<AttemptEvent>;
+
+/// Reports one handshake attempt, and its end however it ends.
+struct SentHello<'a>(&'a Events);
+impl<'a> SentHello<'a> {
+    fn new(events: &'a Events) -> Self {
+        // The receiver outlives the attempt; a closed one has no deadline left.
+        let _ = events.send(AttemptEvent::HelloSent);
+        Self(events)
+    }
+    fn starting(&self) {
+        let _ = self.0.send(AttemptEvent::Starting);
+    }
+}
+impl Drop for SentHello<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(AttemptEvent::Ended { at: Instant::now() });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Idle,
+    AwaitingReply,
+    /// A starting core holds the handshake: the deadline does not run.
+    Holding,
+}
+
+/// The diagnostic deadline of a connect, against the attempts it makes.
+#[derive(Debug)]
+struct Deadline {
+    attempt: Attempt,
+    after: Duration,
+}
+impl Deadline {
+    fn new(after: Duration) -> Self {
+        Self {
+            attempt: Attempt::Idle,
+            after,
+        }
+    }
+    /// The new expiry, when the event moves it. A connection that a starting
+    /// core held and then lost gets the whole time again.
+    fn apply(&mut self, event: AttemptEvent) -> Option<Instant> {
+        let held = self.attempt == Attempt::Holding;
+        self.attempt = match event {
+            AttemptEvent::HelloSent => Attempt::AwaitingReply,
+            AttemptEvent::Starting => Attempt::Holding,
+            AttemptEvent::Ended { .. } => Attempt::Idle,
+        };
+        match event {
+            // `MAX` is no deadline: there is nothing to move.
+            AttemptEvent::Ended { at } if held => at.checked_add(self.after),
+            _ => None,
+        }
+    }
+    fn runs(&self) -> bool {
+        self.attempt != Attempt::Holding
+    }
+}
+
+/// Drive `attempt` under a deadline of `after`, which does not run while a
+/// starting core holds the handshake. `on_silent` is the failure when the
+/// deadline finds a hello without any answer.
+async fn hold_aware<T>(
+    attempt: impl Future<Output = Result<T, LaunchError>>,
+    mut events: mpsc::UnboundedReceiver<AttemptEvent>,
+    after: Duration,
+    on_silent: fn() -> LaunchError,
+) -> Result<T, LaunchError> {
+    let mut deadline = Deadline::new(after);
+    let sleep = tokio::time::sleep(after);
+    tokio::pin!(attempt, sleep);
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut attempt => return outcome,
+            Some(event) = events.recv() => {
+                if let Some(expires_at) = deadline.apply(event) {
+                    sleep.as_mut().reset(expires_at);
+                }
+            }
+            () = &mut sleep, if deadline.runs() => {
+                return Err(match deadline.attempt {
+                    Attempt::AwaitingReply => on_silent(),
+                    Attempt::Idle | Attempt::Holding => LaunchError::NotReady,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn remove_sockets(sockets: &[PathBuf]) -> Result<(), LaunchError> {
     for socket in sockets {
@@ -612,5 +768,48 @@ impl Drop for Reap {
                 let _ = child.wait();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AFTER: Duration = Duration::from_secs(30);
+
+    // Every transition of the deadline against the events of the attempts.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_held_handshake_stops_the_deadline_and_its_end_restarts_it() {
+        let start = Instant::now();
+        let ended = |secs| AttemptEvent::Ended {
+            at: start + Duration::from_secs(secs),
+        };
+        let mut deadline = Deadline::new(AFTER);
+        assert_eq!((deadline.attempt, deadline.runs()), (Attempt::Idle, true));
+        // An attempt that ends without a startup step moves nothing.
+        assert_eq!(deadline.apply(AttemptEvent::HelloSent), None);
+        assert_eq!(
+            (deadline.attempt, deadline.runs()),
+            (Attempt::AwaitingReply, true)
+        );
+        assert_eq!(deadline.apply(ended(5)), None);
+        assert_eq!(deadline.attempt, Attempt::Idle);
+        assert_eq!(deadline.apply(AttemptEvent::HelloSent), None);
+        for _ in 0..2 {
+            assert_eq!(deadline.apply(AttemptEvent::Starting), None);
+            assert_eq!(
+                (deadline.attempt, deadline.runs()),
+                (Attempt::Holding, false)
+            );
+        }
+        assert_eq!(
+            deadline.apply(ended(400)),
+            Some(start + Duration::from_secs(400) + AFTER)
+        );
+        assert_eq!((deadline.attempt, deadline.runs()), (Attempt::Idle, true));
+        // No deadline stays no deadline.
+        let mut unbounded = Deadline::new(Duration::MAX);
+        unbounded.apply(AttemptEvent::Starting);
+        assert_eq!(unbounded.apply(ended(1)), None);
     }
 }

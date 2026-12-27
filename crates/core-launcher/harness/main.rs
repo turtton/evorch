@@ -135,6 +135,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = stage("config", ConfigIdentity::new(&config.unwrap()))?;
     #[cfg(unix)]
+    if let Ok(mode) = fs::read_to_string(config.config_dir().join("uncontrolled")) {
+        return uncontrolled_core(&config, fd, &mode);
+    }
+    #[cfg(unix)]
     if config.config_dir().join("ignore-sigterm").exists() {
         // Installed before the first control point, so a controller that has
         // seen the process report in knows SIGTERM can no longer end it.
@@ -202,6 +206,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             LaunchStage::WaitingForLaunch => control.point("waiting-launch", 0),
             LaunchStage::LifetimeBusy => control.point("lifetime-busy", 0),
             LaunchStage::AlreadyRunning => control.point("already-running", 0),
+            // The harness core never holds a handshake for a client it spawned.
+            LaunchStage::CoreStarting(_) => control.point("core-starting", 0),
         }));
         let connected = stage("connect", connected)?;
         control.point(
@@ -260,24 +266,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         let mut listener = stage("bind", instance.bind())?;
         let epoch = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
-        let mut hello = ServerHello {
-            protocol_version: ProtocolVersion::CURRENT,
-            capabilities: Capability::IMPLEMENTED.to_vec(),
-            server_build: BuildInfo {
-                name: "harness".into(),
-                version: "1".into(),
-                revision: None,
-            },
-            core: CoreIdentity::new(config.identity())?,
-            instance_epoch: InstanceEpoch(epoch),
-            limits: WireLimits::default(),
-            status: CoreStatus {
-                tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
-                state: CoreState::Ready,
-                retention_reasons: vec![],
-                running: ActivityCounts::default(),
-            },
-        };
+        let mut hello = server_hello(&config, epoch)?;
         if let Ok(data) = fs::read(config.config_dir().join("hello.json")) {
             let mut value = serde_json::to_value(&hello)?;
             let overrides: serde_json::Map<String, serde_json::Value> =
@@ -360,4 +349,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[allow(unreachable_code)]
         Ok::<(), Box<dyn std::error::Error>>(())
     })
+}
+
+fn server_hello(
+    config: &ConfigIdentity,
+    epoch: u64,
+) -> Result<ServerHello, Box<dyn std::error::Error>> {
+    Ok(ServerHello {
+        protocol_version: ProtocolVersion::CURRENT,
+        capabilities: Capability::IMPLEMENTED.to_vec(),
+        server_build: BuildInfo {
+            name: "harness".into(),
+            version: "1".into(),
+            revision: None,
+        },
+        core: CoreIdentity::new(config.identity())?,
+        instance_epoch: InstanceEpoch(epoch),
+        limits: WireLimits::default(),
+        status: CoreStatus {
+            tool_sandbox: workbench_protocol::handshake::ToolSandbox::Unavailable,
+            state: CoreState::Ready,
+            retention_reasons: vec![],
+            running: ActivityCounts::default(),
+        },
+    })
+}
+
+/// A core a test drives without control points, serving one connection:
+/// `die-while-starting` announces that it starts and then exits as a crash,
+/// anything else accepts the connection and exits once it closes.
+#[cfg(unix)]
+fn uncontrolled_core(
+    config: &ConfigIdentity,
+    fd: Option<i32>,
+    mode: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: owned inherited launch fd, at entry before runtime creation.
+    let launch = unsafe { LaunchGuard::adopt(config, fd.expect("spawned by a launcher"))? };
+    let runtime = PathBuf::from(fs::read_to_string(config.config_dir().join("runtime"))?);
+    let instance = Instance::acquire(&launch, &runtime)?;
+    let listener = instance.bind()?;
+    let epoch = 1;
+    instance.publish(epoch)?;
+    drop(launch);
+    let (mut socket, _) = listener.accept()?;
+    let mut length = [0; 4];
+    std::io::Read::read_exact(&mut socket, &mut length)?;
+    let mut hello = vec![0; u32::from_be_bytes(length) as usize];
+    std::io::Read::read_exact(&mut socket, &mut hello)?;
+    let die = mode == "die-while-starting";
+    let reply = if die {
+        HandshakeReply::Starting(StartupStep::PreparingRecovery)
+    } else {
+        HandshakeReply::Accepted(server_hello(config, epoch)?)
+    };
+    socket.write_all(&workbench_protocol::framing::encode_frame(
+        &reply,
+        1024 * 1024,
+    )?)?;
+    if die {
+        std::process::exit(1);
+    }
+    let mut rest = [0; 4096];
+    while std::io::Read::read(&mut socket, &mut rest)? != 0 {}
+    Ok(())
 }

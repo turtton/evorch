@@ -19,6 +19,8 @@
 
 endpoint recordはconfig内のatomicな発見ヒントであり生存証明ではない。PIDを記録・参照しない。異なるXDG_RUNTIME_DIRの旧socketもlifetime取得後にのみ掃除する。廃止した `.evorch-core.start` には触れない。
 
+起動中のコアは handshake を Ready まで保留して起動段階（`HandshakeReply::Starting`）を送る。その間は deadline を止め、切断されたらそこから数え直す。応答のないまま期限が来た場合は、起動中の旧コアの可能性があるので `LaunchError::Unanswered` を返す。
+
 既定30秒のdeadlineは診断だけで、子のkillやlock強奪はしない。起動役が死んでも、spawn前ならlaunch解放後に別クライアントが選出され、spawn後なら子が同一OFDを保持する。子は親のstdout pipeを使わないため親の死によるSIGPIPEにも依存しない。
 
 ## Windows (#1954)
