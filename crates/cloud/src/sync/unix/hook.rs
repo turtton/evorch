@@ -25,7 +25,8 @@ mod imp {
     /// What the walk of the current thread meets. Paths are relative to the root.
     #[derive(Default)]
     pub(crate) struct Hooks {
-        /// Runs once, after the file of this path was judged and before it is opened.
+        /// Runs once, after the name of this path was judged or listed and before it is opened
+        /// or looked up.
         pub(crate) before_open: Option<(String, Box<dyn FnOnce()>)>,
         /// Reading this path fails.
         pub(crate) fail_read: Option<String>,

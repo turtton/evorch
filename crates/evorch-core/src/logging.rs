@@ -217,6 +217,27 @@ mod tests {
         assert!(!saved.contains("free text of another line"), "{saved}");
     }
 
+    /// The cloud sync enumeration reads project files, and the libraries it matches ignore
+    /// patterns with log what they compile: none of it may reach the saved log at any level.
+    #[test]
+    fn the_saved_log_drops_the_cloud_sync_and_its_pattern_libraries_at_every_level() {
+        use tracing::Level;
+        for target in ["globset", "ignore", "cloud", "cloud::sync"] {
+            for level in [
+                Level::TRACE,
+                Level::DEBUG,
+                Level::INFO,
+                Level::WARN,
+                Level::ERROR,
+            ] {
+                assert!(
+                    !super::saved_targets().would_enable(target, &level),
+                    "{target} at {level}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_saved_log_keeps_startup_timing_spans_and_sections_at_info_only() {
         use crate::startup_timing::{ServeClock, Timeline};

@@ -67,6 +67,11 @@ impl Project {
     }
 }
 
+/// Enumerates `root`, which may be another directory than a [`Project`]'s.
+pub(super) fn run_at(root: impl AsRef<Path>) -> Result<Enumeration, EnumerateError> {
+    enumerate(root.as_ref(), &Limits::PROVISIONAL, &AtomicBool::new(false))
+}
+
 pub(super) fn paths(enumeration: &Enumeration) -> Vec<&str> {
     enumeration
         .manifest

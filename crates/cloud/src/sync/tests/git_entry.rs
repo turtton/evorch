@@ -37,7 +37,8 @@ fn git_metadata_stored_under_another_case_is_not_sent() {
 fn another_name_of_the_git_file_is_the_git_entry() {
     // Given: `.GIT` is the same file as `.git`, as a case-insensitive volume would show it.
     let project = Project::new();
-    project.write("sub/.git", "gitdir: elsewhere\n");
+    std::fs::create_dir(project.outer.join("elsewhere")).unwrap();
+    project.write("sub/.git", "gitdir: ../../elsewhere\n");
     project.write("sub/f", "f");
     std::fs::hard_link(project.path("sub/.git"), project.path("sub/.GIT")).unwrap();
     // When

@@ -86,7 +86,8 @@ fn git_entries_are_excluded_at_any_depth_and_not_entered() {
     let project = Project::new();
     project.write(".git/config", "c");
     project.write("sub/deep/.git/HEAD", "h");
-    project.write("other/.git", "gitdir: elsewhere\n");
+    std::fs::create_dir(project.outer.join("elsewhere")).unwrap();
+    project.write("other/.git", "gitdir: ../../elsewhere\n");
     project.write("other/f", "f");
     project.write("sub/deep/f", "f");
     // When
@@ -194,6 +195,25 @@ fn names_that_are_not_utf8_are_unrepresentable() {
             ("file\\xff", ExcludeReason::Unrepresentable, false),
         ]
     );
+}
+
+#[test]
+#[cfg_attr(
+    target_vendor = "apple",
+    ignore = "APFS refuses file names that are not UTF-8"
+)]
+fn a_symlink_whose_name_is_not_utf8_counts_as_a_symlink_only() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let project = Project::new();
+    project.write("f", "f");
+    project.link("f", OsStr::from_bytes(b"link\xff"));
+
+    let found = project.run();
+
+    assert_eq!(paths(&found), ["f"]);
+    assert_eq!(count(&found, ExcludeReason::Symlink), 1);
+    assert_eq!(count(&found, ExcludeReason::Unrepresentable), 0);
 }
 
 #[test]
