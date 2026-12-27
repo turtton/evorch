@@ -444,7 +444,7 @@ pub(crate) fn unstarted_excluding(
     excluded_runs: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<LaneRecord>, StorageError> {
     let limit = i64::try_from(scan_limit(limit)).unwrap_or(200);
-    let excluded = excluded_json(excluded_runs)?;
+    let excluded = excluded_json(excluded_runs);
     let mut statement = conn.prepare(&format!("{} LIMIT ?2", unstarted_sql()))?;
     Ok(statement
         .query_map(params![excluded, limit], from_row)?
@@ -460,7 +460,7 @@ pub(crate) fn unstarted_excluding_lenient(
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
     records_lenient(
         &mut conn.prepare(&unstarted_sql())?,
-        [excluded_json(excluded_runs)?],
+        [excluded_json(excluded_runs)],
         scan_limit(limit),
     )
 }
@@ -469,11 +469,8 @@ fn scan_limit(limit: usize) -> usize {
     limit.clamp(1, 200)
 }
 
-fn excluded_json(
-    excluded_runs: &std::collections::BTreeSet<String>,
-) -> Result<String, StorageError> {
-    serde_json::to_string(excluded_runs)
-        .map_err(|error| StorageError::Serialization(error.to_string()))
+fn excluded_json(excluded_runs: &std::collections::BTreeSet<String>) -> String {
+    serde_json::Value::from_iter(excluded_runs.iter().cloned()).to_string()
 }
 
 /// `?1` is the JSON array of excluded run IDs. A seed that is not JSON matches none of them

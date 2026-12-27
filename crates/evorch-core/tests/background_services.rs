@@ -477,7 +477,7 @@ async fn manual_and_background_lane_retries_share_one_core_admission_reservation
 }
 
 #[tokio::test]
-async fn partial_recovery_failure_drains_registered_roots_and_reserved_admissions() {
+async fn a_broken_lane_leaves_startup_running_and_shutdown_drains_the_recovered_lane() {
     for registered in [false, true] {
         let f = Fixture::new();
         f.seed();
@@ -487,7 +487,7 @@ async fn partial_recovery_failure_drains_registered_roots_and_reserved_admission
         model.hold_admission.store(true, Ordering::SeqCst);
         let audit = Arc::new(std::sync::Mutex::new(None));
         let capture = audit.clone();
-        let result = BootstrappedHost::open_with_service_observer(
+        let mut core = BootstrappedHost::open_with_service_observer(
             BootstrapOptions {
                 config_dir: f.root.clone(),
                 ownership_root: f.dir.sockets().to_path_buf(),
@@ -503,9 +503,20 @@ async fn partial_recovery_failure_drains_registered_roots_and_reserved_admission
             },
             move |runtime| *capture.lock().unwrap() = Some(runtime.clone()),
         )
-        .await;
-        assert!(result.err().unwrap().to_string().contains("restore_failed"));
+        .await
+        .unwrap();
+        if !registered {
+            model.admission.notified().await;
+        }
         assert_eq!(model.admissions_requested.load(Ordering::SeqCst), 1);
+        let report = core
+            .storage_writer()
+            .lane_current_report("zz-broken")
+            .unwrap()
+            .expect("the broken lane is reported to its lead");
+        assert_eq!(report.status, event_bus::LaneStatus::Failed);
+        core.shutdown().await.unwrap();
+        drop(core);
         let runtime = audit.lock().unwrap().take().unwrap();
         assert!(runtime.pending_lane_admissions().is_empty());
         assert!(!model.admitting.load(Ordering::SeqCst));
@@ -519,9 +530,6 @@ async fn partial_recovery_failure_drains_registered_roots_and_reserved_admission
         )));
         let weak = runtime.downgrade();
         drop(runtime);
-        assert!(
-            weak.upgrade().is_none(),
-            "failed bootstrap retains no runtime task"
-        );
+        assert!(weak.upgrade().is_none(), "shutdown retains no runtime task");
     }
 }
