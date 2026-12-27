@@ -45,31 +45,56 @@ fn install_darwin(inputs: &Inputs<'_>) {
     ));
     install_stop(inputs);
 }
+/// All or nothing: Update is installed only together with the planned-restart leaf.
 #[cfg(target_os = "linux")]
 fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::AdminFailure> {
-    use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
-    use std::sync::Arc;
     let (handle, context) = inputs
         .finalization()
         .ok_or_else(finalization::unavailable)?;
+    let description =
+        crate::handoff_description::describe().map_err(|_| finalization::unavailable())?;
+    let settings = std::sync::Arc::new(crate::restart::public::RestartSettings::new(
+        context.options().config_dir().to_path_buf(),
+    ));
+    let update = update_service(inputs, settings.clone(), &description);
+    install_planned(inputs, handle, context, settings, &description)?;
+    inputs.backend.install_update(std::sync::Arc::new(update));
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn update_service(
+    inputs: &Inputs<'_>,
+    settings: std::sync::Arc<crate::restart::public::RestartSettings>,
+    description: &core_launcher::handoff::HandoffDescription,
+) -> crate::restart::public::UpdateService {
+    use crate::restart::public::{UpdateCatalog, UpdateService};
+    let runtime = inputs.host.runtime.clone();
+    UpdateService::new(
+        inputs.host.admin.epoch(),
+        std::sync::Arc::new(UpdateCatalog::running(settings, description)),
+        std::sync::Arc::new(move || runtime.spawn_ledger()),
+    )
+}
+#[cfg(target_os = "linux")]
+fn install_planned(
+    inputs: &Inputs<'_>,
+    handle: &crate::lifecycle::finalization::FinalizationHandle,
+    context: &crate::lifecycle::product_exit::ProductExitContext,
+    settings: std::sync::Arc<crate::restart::public::RestartSettings>,
+    description: &core_launcher::handoff::HandoffDescription,
+) -> Result<(), workbench_host::admin::AdminFailure> {
+    use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
+    use std::sync::Arc;
     let current = Arc::new(
         core_launcher::handoff::CurrentElf::record().map_err(|_| finalization::unavailable())?,
     );
-    let targets = targets::build(context.options().config_dir().to_path_buf(), current)
-        .map_err(|_| finalization::unavailable())?;
+    let targets = targets::build(settings, current, description);
     let owner = finalization::ProductFinalizationOwner::new(inputs, handle.clone(), context)?;
     handle
         .install_environment_builder(finalization::environment)
         .map_err(|_| finalization::unavailable())?;
     let core = handle.coordinator().clone();
     let epoch = inputs.host.admin.epoch();
-    inputs
-        .backend
-        .install_update(Arc::new(crate::restart::public::UpdateService::new(
-            core.clone(),
-            epoch,
-            targets.clone(),
-        )));
     inputs
         .host
         .admin

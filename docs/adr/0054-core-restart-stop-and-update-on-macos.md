@@ -9,6 +9,10 @@ Seatbelt launcher and its process groups) and [ADR 0053](0053-claude-agent-sdk-c
 (retirement evidence of the SDK child). The owner accepted all eight
 recommendations on 2026-12-25; see [Owner decisions](#owner-decisions).
 
+Amended 2026-12-27: Update and the clean-stop ingress are registered independently of the
+planned-restart composition (plan step 4a), so step 6 (Update) builds on steps 3, 4 and 4a and does
+not need step 5.
+
 ## Threat model and guarantees
 
 This section comes first; the means below serve it and add nothing beyond it.
@@ -210,9 +214,21 @@ why it stays.
 ### D3. Update on aarch64-darwin
 
 The core's Update leaf, the resolver and the candidate probe run on aarch64-darwin; the probe uses
-the process-group supervisor (D1 table) and accepts a thin arm64 Mach-O. The GUI's Update panel,
-its planned-restart evidence and `wait_for_successor` are enabled on aarch64-darwin. The GUI keeps
-the launch guard from the stop to the start, as on Linux. As on Linux, the GUI rechecks the
+the process-group supervisor (D1 table) and accepts a thin arm64 Mach-O. The GUI's Update panel is
+enabled on aarch64-darwin. Update stops the old core with a clean stop and cold-starts the new one,
+so it does not use the planned-restart evidence of `core_client/connection.rs` or
+`wait_for_successor`. The GUI keeps the launch guard from the stop to the start, as on Linux.
+
+The Update leaf is registered without the planned-restart composition: it needs no finalization
+owner, environment builder, `CurrentElf` record or restart targets. It reads its targets from an
+`UpdateCatalog` (the Update entries of the local restart config, and the running core's schema and
+platform) and takes the runtime's spawn ledger. The Update and planned-restart readers share one
+settings snapshot and revision (`RestartSettings`), so a settings change that either reader sees
+moves the revision a planned-restart binding is checked against. The probe of the built core is
+the common one: it validates the whole `--describe-handoff` description (its format, the build
+identity and the final image), after which Update compares only the platform and the schema range
+with the running core. The flag and the description format stay as they are, because a running
+core of an older release probes a newer build through them. As on Linux, the GUI rechecks the
 prepared entries' file identity (`update_paths::recheck`: device, inode, size and change time,
 carried in `UpdatePrepared` as `FileIdentity`) immediately before each start; it does not recompute a
 digest, and the probe describes the final image reached from the entry, which may be a wrapper.
@@ -232,9 +248,10 @@ record names the replaced and the new GUI and a reopened old build is offered th
 
 `publish_with` receives "this platform can run the effects" instead of `cfg!(target_os = "linux")`:
 Linux, or aarch64-darwin once D2 is in. The all-or-nothing publication stays: every leaf is
-installed or nothing is advertised. When the planned restart leaf is not yet installed on macOS
-(between plan steps 3 and 5), the existing unsupported restart facade is the installed restart leaf
-and answers `UnsupportedCapability` with a reason; see [owner decision 5](#owner-decisions).
+installed or nothing is advertised. Where the planned restart leaf is not installed on macOS, the
+restart leaf installed there answers the management status (the epoch that a clean stop reads) and
+refuses planned-restart operations with `UnsupportedCapability` and a reason; see
+[owner decision 5](#owner-decisions).
 Publication is not the only gate: the workbench host's admin service refuses every management
 submission off Linux on its own (`workbench-host/src/admin/service.rs`, "management effects require
 Linux"), and the management CLI client is compiled for Linux only and exits with an error elsewhere
@@ -523,12 +540,13 @@ the step that enables its feature.
    (otherwise `AdminService::submit_clean_stop` stays unavailable and the public-stop scenarios
    cannot run). The restart facade installed in this step answers `status()` (the management epoch
    that the CLI's stop, graph release and resume, the GUI's clean stop and the public-stop fixture
-   read first) and refuses only planned-restart inspection, commit and cancellation until step 5; a
+   read first) and refuses only planned-restart inspection, commit and cancellation while no planned
+   restart leaf is installed; a
    test runs stop, graph release and resume against this intermediate facade. The internal pieces
    that a clean seal needs from the planned-restart code (`handoff_description::describe` with
    `HandoffDescription` for `ProductExitContext::clean_metadata`, and the recipe types that clean-stop
    recipe collection imports) are split out and compiled on aarch64-darwin here, without the public
-   `--describe-handoff` probe of step 5. The management CLI's connect-only diagnostics
+   `--describe-handoff` probe (steps 5 and 6). The management CLI's connect-only diagnostics
    (`core_launcher::handoff::diagnostics`: `ConnectTarget`, `ReconnectPolicy` and the receipts they
    read, used by `core_admin/flow.rs` and `core_admin/interrupt.rs`) move here as well, since the CLI
    needs them even for a graph disposal.
@@ -538,9 +556,24 @@ the step that enables its feature.
    answers no compatible description), so that no core can choose a build of this step as a
    planned-restart target before that build can adopt a handoff; a test checks that such a target
    is refused before capture.
+
+   Step 6 makes the product answer `--describe-handoff` on aarch64-darwin so that the Update probe
+   can read it. Answering the probe is not advertising a handoff the build can adopt: a darwin core
+   installs no planned restart leaf, so nothing takes a planned target from the description. Step 5
+   therefore has to make a build that can adopt distinguishable in its description (for example by
+   a handoff format that only an adopting darwin build reports) and refuse any other darwin build
+   before capture, including one of step 6.
+4a. **Update and clean stop independent of the planned restart** (both platforms, no behaviour
+   change): `admin_composition/restart.rs` registers the clean-stop ingress, the Update leaf and the
+   planned-restart leaf separately. The Update leaf takes an `UpdateCatalog` split out of
+   `LocalTargets` and the runtime's spawn ledger instead of the planned-restart coordinator and
+   targets; the two catalogs share one `RestartSettings` (settings snapshot and revision), and the
+   composition describes the running core once for both. On Linux the result stays all or nothing: Update and the clean-stop ingress are installed
+   only together with the planned-restart leaf, as before.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
-   aarch64-darwin, together with the product's `darwin-aarch64` `--describe-handoff` (advertised
-   only by a build that can adopt), the restart leaf installed, and the restart's own gates opened
+   aarch64-darwin, together with a handoff format in the `darwin-aarch64` description that only a
+   build that can adopt advertises (the description itself is answered from step 6 on), the restart
+   leaf installed, and the restart's own gates opened
    (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
    `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and
    connect-only successor wait (`core_client/connection.rs`), so that a GUI does not take a planned
@@ -552,15 +585,16 @@ the step that enables its feature.
    constructor of `shared-test-support/signal_entry.rs`); this step gives it a Mach-O path (a
    `__mod_init_func` constructor, Apple `strip`, and the darwin binding or none where the darwin
    guard has no bundle) so that its tools-only boundary assertions run on macOS.
-6. **Update** (D3): the Update leaf and the GUI panel on aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
+6. **Update** (D3, after steps 3, 4 and 4a): the Update leaf, the resolver, the product's darwin
+   `--describe-handoff` for the Update probe and the GUI panel on aarch64-darwin, the Update record's GUI identities through `proc_pidpath`; the GUI clean-stop
    update test and the reopened-old-build test on macOS, and the GUI Update path's cache scenarios
    from `core-client-e2e/tests/update_restart.rs`
    (`an_update_hands_the_conversation_to_the_product_without_disturbing_what_was_sent` and
    `an_update_from_an_older_catalog_has_one_tools_only_wire_boundary`), which drive the resolver,
    the launch guard and the successor start of a real Update with independent wire-prefix
    assertions; the built-in `#evorch-gui-cef` preset hidden on macOS (owner decision 8); the user documentation of the macOS level
-   and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
-   accepted and implemented.
+   and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`). This ADR is marked implemented
+   only once both step 5 and step 6 are done.
 
 ## Owner decisions
 

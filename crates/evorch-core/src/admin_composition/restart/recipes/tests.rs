@@ -404,10 +404,12 @@ impl Fixture {
         let before = core.snapshot().revision;
         let epoch = InstanceEpoch(1);
         let targets = super::super::targets::build(
-            self._dir.path().canonicalize().unwrap(),
+            Arc::new(crate::restart::public::RestartSettings::new(
+                self._dir.path().canonicalize().unwrap(),
+            )),
             Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
-        )
-        .unwrap();
+            &crate::handoff_description::describe().unwrap(),
+        );
         let leaf = PublicRestartCoordinator::new(
             core.clone(),
             epoch,

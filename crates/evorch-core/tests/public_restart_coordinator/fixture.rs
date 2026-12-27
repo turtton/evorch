@@ -425,7 +425,7 @@ impl Fixture {
         let recipes = Arc::new(RecipesSource::default());
         let finalizer = Arc::new(Finalizer::default());
         let targets = Arc::new(LocalTargets::new(
-            root,
+            Arc::new(RestartSettings::new(root)),
             current.clone(),
             Requirements {
                 handoff: 1,

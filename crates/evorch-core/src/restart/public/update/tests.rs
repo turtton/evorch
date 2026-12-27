@@ -1,7 +1,6 @@
 use super::*;
-use crate::restart::public::Requirements;
-use core_launcher::handoff::{CurrentElf, HandoffDescription, SchemaRange};
-use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+use core_launcher::handoff::{HandoffDescription, SchemaRange};
+use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::unix::pipe::{OpenOptions, Receiver, Sender},
@@ -14,13 +13,6 @@ use workbench_protocol::{
 
 const EPOCH: InstanceEpoch = InstanceEpoch(7);
 const RUNNING_SCHEMA: u32 = 10;
-
-fn current() -> Arc<CurrentElf> {
-    static CURRENT: OnceLock<Arc<CurrentElf>> = OnceLock::new();
-    CURRENT
-        .get_or_init(|| Arc::new(CurrentElf::record().unwrap()))
-        .clone()
-}
 
 fn executable(path: &Path, text: &[u8]) {
     fs::write(path, text).unwrap();
@@ -192,24 +184,17 @@ fn request(target: &str) -> PrepareUpdate {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    let targets = Arc::new(LocalTargets::new(
-        root.clone(),
-        current(),
-        Requirements {
-            handoff: 1,
-            restart: 1,
-            snapshot: 1,
-            storage_schema: RUNNING_SCHEMA,
-            protocol: 34,
-            platform: format!("linux-{}", std::env::consts::ARCH),
-        },
+    let targets = Arc::new(UpdateCatalog::new(
+        Arc::new(crate::restart::public::RestartSettings::new(root.clone())),
+        RUNNING_SCHEMA,
+        format!("linux-{}", std::env::consts::ARCH),
         Default::default(),
     ));
     let ledger = SpawnLedger::default();
     let seen = ledger.clone();
     Rig {
         marker: root.join("started-count"),
-        service: Arc::new(UpdateService::with_ledger(
+        service: Arc::new(UpdateService::new(
             EPOCH,
             targets,
             Arc::new(move || Some(seen.clone())),
@@ -563,43 +548,4 @@ async fn a_target_saved_after_start_is_listed_and_prepared_without_a_restart() {
     );
     let UpdateReply::Targets(listed) = rig.service.targets(&context).await.unwrap();
     assert!(listed.targets.is_empty());
-}
-
-#[tokio::test]
-async fn an_update_target_is_not_a_restart_target() {
-    use workbench_protocol::namespaces::lifecycle::restart::{
-        RestartBinding, RestartRefusalReason,
-    };
-    let rig = rig();
-    rig.link_resolver(&rig.good_output());
-    rig.write_config(&format!(
-        "{}[core.restart.targets.pinned]\npath = '/usr/bin/true'\n",
-        fs::read_to_string(rig.root().join("config.toml")).unwrap()
-    ));
-    let targets = &rig.service.targets;
-    let listed = targets.targets(EPOCH).await.unwrap();
-    assert_eq!(
-        listed
-            .targets
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect::<Vec<_>>(),
-        ["current", "pinned"]
-    );
-    let binding = RestartBinding {
-        target_id: AdminId::new("nix").unwrap(),
-        expected_core_epoch: EPOCH,
-        target_revision: listed.revision,
-        operation_id: AdminId::new("restart").unwrap(),
-        interrupt_on_timeout: false,
-    };
-    let refused = targets.prepare(&binding).await.err().unwrap();
-    assert_eq!(
-        refused.details,
-        Some(ErrorDetails::RestartRefusal {
-            reason: workbench_protocol::namespaces::lifecycle::restart::RestartRefusalReason::TargetChanged
-        })
-    );
-    let _ = RestartRefusalReason::TargetChanged;
-    assert_eq!(rig.starts(), 0);
 }

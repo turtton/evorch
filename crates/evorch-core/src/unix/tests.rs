@@ -566,7 +566,7 @@ async fn cancelled_job_is_logged_and_remains_a_connection_task_failure() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_the_desktop() {
-    use crate::restart::public::{LocalTargets, Requirements, UpdateService};
+    use crate::restart::public::{UpdateCatalog, UpdateService};
     use workbench_protocol::{
         handshake::LocalSurface,
         namespaces::lifecycle::{
@@ -596,22 +596,18 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
     f.host.admin.publish_for_test();
     let epoch = InstanceEpoch(5);
     let core = crate::restart::RestartCoordinator::new(&f.host);
+    let runtime = f.host.runtime.clone();
     f.backend.install_update(Arc::new(UpdateService::new(
-        core.clone(),
         epoch,
-        Arc::new(LocalTargets::new(
-            f.dir.path().into(),
-            Arc::new(core_launcher::handoff::CurrentElf::record().unwrap()),
-            Requirements {
-                handoff: 1,
-                restart: 1,
-                snapshot: 1,
-                storage_schema: 1,
-                protocol: 1,
-                platform: "linux-test".into(),
-            },
+        Arc::new(UpdateCatalog::new(
+            Arc::new(crate::restart::public::RestartSettings::new(
+                f.dir.path().into(),
+            )),
+            1,
+            "linux-test".into(),
             Default::default(),
         )),
+        Arc::new(move || runtime.spawn_ledger()),
     )));
     let targets = RequestBody::Query(Query::Lifecycle(LifecycleQuery::Update(
         UpdateQuery::Targets,

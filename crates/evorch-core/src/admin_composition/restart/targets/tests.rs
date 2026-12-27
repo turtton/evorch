@@ -57,7 +57,11 @@ async fn only_current_and_local_ids_are_listed_without_paths_or_probes() {
     let core = RestartCoordinator::new(&boot);
     let epoch = InstanceEpoch(1);
     let current = Arc::new(CurrentElf::record().unwrap());
-    let targets = build(root, current).unwrap();
+    let targets = build(
+        Arc::new(crate::restart::public::RestartSettings::new(root)),
+        current,
+        &crate::handoff_description::describe().unwrap(),
+    );
     let leaf = PublicRestartCoordinator::new(
         core.clone(),
         epoch,
