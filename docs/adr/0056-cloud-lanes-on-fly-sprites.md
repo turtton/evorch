@@ -4,7 +4,7 @@
 
 **Accepted** (2026-12-26). It adds a cloud execution target for lanes ([ADR 0044](0044-lane-threads.md)). Local lanes, the bubblewrap sandbox rules of [ADR 0021](0021-bwrap-linux-sandbox.md) and the one-core-per-configuration-directory model of [ADR 0045](0045-single-core-and-client-protocol.md) are unchanged. Option B of the design memo is deferred (section 12). It depends on [ADR 0050](0050-core-federation-for-cluster-lanes.md), which is still Proposed.
 
-**Amended by** the [2026-12-27 addendum](#addendum-2026-12-27-manifest-sync-replaces-the-git-seed-and-remote). Manifest sync replaces the git seed and the agent-facing git remote. The sentences it supersedes are listed in that addendum.
+**Amended by** the [2026-12-27 addendum](#addendum-2026-12-27-manifest-sync-replaces-the-git-seed-and-remote) and the [2026-12-27 v1 addendum](#addendum-2026-12-27-v1-sync-sends-no-symlinks-no-windows-fallback). Manifest sync replaces the git seed and the agent-facing git remote. The sentences they supersede are listed in those addenda.
 
 ## Context
 
@@ -322,11 +322,11 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
 **Sync rules**
 
 - The walk starts at the project root. It does not follow symlinks.
-- Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks.
+- Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks. [Superseded by the v1 addendum (2026-12-27): no symlink is sent in v1.]
 - Excluded, each with a counted reason in the preview:
   - any entry named `.git`, at any depth;
   - paths matched by the project's own `.gitignore` or `.ignore` files, and, when the project root is inside a git repository, by that repository's `.git/info/exclude` (its patterns are relative to the repository root, so for a project root inside a repository subdirectory they are applied to the project's paths as seen from the repository root). Global git excludes (`core.excludesFile`) and ignore files in parent directories above the project root do not apply. In a non-git project only the project's own ignore files apply;
-  - absolute symlinks or symlinks whose target leaves the project;
+  - absolute symlinks or symlinks whose target leaves the project; [Superseded by the v1 addendum (2026-12-27): every symlink is excluded, with reason `Symlink`.]
   - special files;
   - names that cannot be represented as `RelPath`;
   - empty directories.
@@ -446,3 +446,32 @@ Quoted exactly from this ADR and the template addendum. Where only part of a sen
 - `Cargo.toml:41` (`ignore = "0.4"`, a workspace dependency).
 - `docs/dev/development.md:30` (mtime fallback of the warm build).
 - AGENTS.md, "Cache correctness gate" (tools-only boundaries and E2E tests).
+
+## Addendum (2026-12-27): v1 sync sends no symlinks, no Windows fallback
+
+This addendum amends the Sync rules of the 2026-12-27 manifest addendum above. The sentences it supersedes are listed under "Superseded text". All other text is unchanged.
+
+### Context
+
+- The user made two decisions for the v1 manifest sync (question-be82573ffa2038338635ae79bc2fb98a-0 and question-be82573ffa2038338635ae79bc2fb98a-1).
+- The Sync rules of the 2026-12-27 addendum send in-project relative symlinks. The first decision below replaces that rule.
+
+### Decisions
+
+**Symlinks**
+
+- v1 manifest sync sends no symbolic links. Every symlink is excluded, whatever its target. Each one is shown in the preview only as a counted exclusion with reason `Symlink`.
+- Symlinks are never followed or read. Their targets are not resolved.
+- Sending symlinks in a later version widens the sync rules. A version that does so needs re-consent under Consent (U3c).
+
+**Platforms without rustix fs (Windows)**
+
+- On a platform without rustix fs support, enumeration returns an explicit unsupported-platform error.
+- There is no weaker path-based fallback.
+
+### Superseded text
+
+Quoted exactly from the 2026-12-27 manifest addendum (Sync rules). Where only part of a sentence is superseded, the stated remainder is kept.
+
+- "Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks." Superseded in part. The remainder "Sent: regular files (content and executable bit)." is kept.
+- "absolute symlinks or symlinks whose target leaves the project;" Superseded. Read it as: every symlink, whatever its target, is excluded with reason `Symlink`.
