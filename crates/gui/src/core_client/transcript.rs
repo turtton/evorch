@@ -714,7 +714,10 @@ pub(super) fn render_transcript(
                             };
                             message_row(ui, scope, &mut bodies, cache, marked, message, effects);
                             view.visit(message_key(message), top, ui.cursor().min.y, true);
-                            ui.add_space(SP_2);
+                            // The lines of inputs that follow each other read as one list.
+                            if message.role != MessageRole::AgentInput {
+                                ui.add_space(SP_2);
+                            }
                         });
                     }
                     Item::Tools { rows, folded } => {
@@ -733,6 +736,19 @@ pub(super) fn render_transcript(
                                 cards::rows(ui, &mut env, &rows, view);
                             }
                             ui.add_space(SP_1);
+                        });
+                    }
+                    Item::Inputs(rows) => {
+                        units.draw(ui, id, &mut view, |ui, view| {
+                            let mut env = cards::Env {
+                                transcript_id,
+                                bodies: &mut bodies,
+                                cache,
+                                polls: &polls,
+                                chips,
+                                effects,
+                            };
+                            agent_inputs::group(ui, &mut env, &rows, view);
                         });
                     }
                     Item::Footer(boundary) => {
@@ -1009,6 +1025,9 @@ enum Item<'a> {
         rows: Vec<&'a CommittedMessage>,
         folded: bool,
     },
+    /// Consecutive lane notifications of one run, also when there is only one: another that
+    /// follows it joins it without giving it another place.
+    Inputs(Vec<&'a CommittedMessage>),
 }
 
 impl Item<'_> {
@@ -1021,6 +1040,7 @@ impl Item<'_> {
                 rows,
                 folded: false,
             } => ("tools-unit", rows[0]),
+            Self::Inputs(rows) => ("inputs-unit", rows[0]),
         };
         transcript.with((kind, row.run.as_str(), row.index.get()))
     }
@@ -1204,7 +1224,7 @@ fn drawn(message: &CommittedMessage) -> bool {
 fn is_run_card(message: &CommittedMessage) -> bool {
     matches!(
         message.role,
-        MessageRole::Artifacts | MessageRole::Compaction
+        MessageRole::Artifacts | MessageRole::Compaction | MessageRole::AgentInput
     ) || discord_rows::report_of(message).is_some()
         || discord_rows::intake::proposal_of(message).is_some()
         || discord_rows::intake::report_of(message).is_some()
@@ -1270,6 +1290,13 @@ fn items_with<'a>(
                 items.push(Item::Footer(message));
             }
             _ if is_aside(message) && open_run => trailing.push(message),
+            MessageRole::AgentInput if agent_inputs::is_grouped(message) => {
+                items.extend(trailing.drain(..).map(Item::Message));
+                match items.last_mut() {
+                    Some(Item::Inputs(rows)) if rows[0].run == message.run => rows.push(message),
+                    _ => items.push(Item::Inputs(vec![message])),
+                }
+            }
             MessageRole::Assistant | MessageRole::User => {
                 // The cards its run showed between its calls do not end its turn: the groups
                 // on either side of them fold with the message.
@@ -1279,6 +1306,7 @@ fn items_with<'a>(
                         Item::Message(card) if is_run_card(card) && card.run == message.run => {
                             group -= 1;
                         }
+                        Item::Inputs(rows) if rows[0].run == message.run => group -= 1,
                         _ => break,
                     }
                 }
@@ -1296,6 +1324,7 @@ fn items_with<'a>(
                             }
                             Item::Message(card) if is_run_card(card) && card.run == message.run => {
                             }
+                            Item::Inputs(rows) if rows[0].run == message.run => {}
                             _ => break,
                         }
                     }
@@ -1501,9 +1530,15 @@ fn message_row(
         }
         MessageRole::Reminder => super::reminders::card(ui, message, effects),
         MessageRole::AgentInput => {
-            if let Some(input) = &message.agent_input {
-                agent_inputs::row(ui, input);
-            }
+            let mut env = cards::Env {
+                transcript_id,
+                bodies,
+                cache,
+                polls: &shell_output::Polls::default(),
+                chips,
+                effects,
+            };
+            agent_inputs::row(ui, &mut env, message);
         }
         MessageRole::Artifacts => {
             let mut env = cards::Env {
@@ -1802,7 +1837,7 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 Item::Message(message) => message,
-                Item::Tools { .. } | Item::Footer(_) => panic!("unexpected item"),
+                Item::Tools { .. } | Item::Inputs(_) | Item::Footer(_) => panic!("unexpected item"),
             })
             .collect();
         assert_eq!(visible, [&before, &after]);
@@ -1829,6 +1864,7 @@ mod tests {
                 .iter()
                 .map(|item| match item {
                     Item::Tools { folded, .. } => format!("calls(folded={folded})"),
+                    Item::Inputs(_) => "inputs".to_owned(),
                     Item::Message(m) => format!("{:?}", m.role),
                     Item::Footer(m) => format!("footer@{}", m.index.get()),
                 })
@@ -1855,7 +1891,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 Item::Tools { rows, folded } => Some((rows.len(), *folded)),
-                Item::Message(_) | Item::Footer(_) => None,
+                Item::Message(_) | Item::Inputs(_) | Item::Footer(_) => None,
             })
             .collect()
     }
@@ -1930,6 +1966,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Tools { .. } => "calls".to_owned(),
+                Item::Inputs(_) => "inputs".to_owned(),
                 Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
             })
             .collect();
@@ -1993,6 +2030,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Tools { .. } => "calls".to_owned(),
+                Item::Inputs(_) => "inputs".to_owned(),
                 Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
             })
             .collect();
