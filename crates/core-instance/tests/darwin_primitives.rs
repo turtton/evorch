@@ -527,6 +527,14 @@ fn wait_for_bytes(fd: RawFd, bytes: libc::intptr_t) -> RoleResult {
 /// the reader, latch every forwarded signal, and leave later signals pending.
 fn reader_flood() -> RoleResult {
     io(signals::block_at_entry(), "block")?;
+    // Observe without consuming. Darwin's EVFILT_SIGNAL gives counts, not sender PIDs
+    // or timestamps, so bracket delivery attempts by phase. Never fail on diagnostics.
+    let mut observer = signals::SignalObserver::at_entry();
+    let mut sigint = || match &mut observer {
+        Ok(observer) => observer.delivered().map(|counts| counts.of(libc::SIGINT)),
+        Err(error) => Err(std::io::Error::from(error.kind())),
+    };
+    let entry = sigint();
     let reader = io(signals::SignalReader::start(), "reader")?;
     let flooding = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flooder = {
@@ -539,7 +547,9 @@ fn reader_flood() -> RoleResult {
         })
     };
     wait_for_bytes(reader.as_fd().as_raw_fd(), PIPE_FULL)?;
+    let full = sigint();
     let (latched, consumed) = io(reader.stop(), "stop")?;
+    let stopped = sigint();
     flooding.store(false, std::sync::atomic::Ordering::SeqCst);
     flooder.join().map_err(|_| "flooder panicked")?;
     ensure(
@@ -549,7 +559,25 @@ fn reader_flood() -> RoleResult {
     ensure(
         latched.iter().all(|&signal| signal == libc::SIGTERM),
         "latched a signal other than SIGTERM",
-    )?;
+    )
+    .map_err(|message| {
+        let unexpected = latched
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, signal)| signal != libc::SIGTERM);
+        let sample: Vec<_> = unexpected.clone().take(16).collect();
+        format!(
+            "{message}: {} of {}; first mismatches (zero-based offset, byte) {sample:?}; \
+             SIGINT ({}) consumed={}, cumulative delivery attempts (sender unavailable): \
+             entry={entry:?}, pipe full={full:?}, stopped={stopped:?}, flooder joined={:?}",
+            unexpected.count(),
+            latched.len(),
+            libc::SIGINT,
+            consumed.of(libc::SIGINT),
+            sigint(),
+        )
+    })?;
     ensure(
         consumed.of(libc::SIGTERM) == latched.len() as u64,
         format!("consumed {consumed:?}"),
