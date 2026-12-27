@@ -2,6 +2,11 @@
 //! temporary file beside the destination and check its digest, then rename it onto the
 //! destination. Only a line the publishing script prints decides what happened to the
 //! destination.
+//!
+//! A provider that uses it has to return [`CloudError::NotFound`], [`CloudError::NotAwake`],
+//! [`CloudError::NotConfirmed`], [`CloudError::Unreachable`], [`CloudError::Unauthorized`],
+//! [`CloudError::RateLimited`] and a 4xx [`CloudError::Provider`] from `exec` only when the
+//! command did not start. See [`publish_not_started`].
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -86,7 +91,15 @@ async fn stage<P: CloudProvider + ?Sized>(
         stdin,
         mut stdout,
         mut control,
-    } = provider.exec(env, &spec).await?;
+    } = provider
+        .exec(env, &spec)
+        .await
+        .map_err(|error| match error {
+            // Staging never publishes, so a command that may have started rejects the
+            // upload. Its temporary file has no known name and stays.
+            CloudError::OutcomeUnknown { .. } => rejected(UploadReject::TransferFailed),
+            other => other,
+        })?;
     let result = async {
         let (line, rest) = path_line(&mut stdout).await?;
         *temporary = Some(temporary_path(dest, &line)?);
@@ -217,7 +230,13 @@ async fn publish<P: CloudProvider + ?Sized>(
         stdin,
         stdout,
         control: _control,
-    } = provider.exec(env, &spec).await?;
+    } = provider.exec(env, &spec).await.map_err(|error| {
+        if publish_not_started(&error) {
+            error
+        } else {
+            CloudError::OutcomeUnknown { op: Op::Upload }
+        }
+    })?;
     drop(stdin);
     let unknown = CloudError::OutcomeUnknown { op: Op::Upload };
     let mut output = Vec::new();
@@ -236,6 +255,29 @@ async fn publish<P: CloudProvider + ?Sized>(
         b"rejected chmod\n" | b"rejected mv\n" => Err(rejected(UploadReject::PublishFailed)),
         _ => Err(unknown),
     }
+}
+
+/// Whether an `exec` that failed to open proves that the publishing script never ran.
+///
+/// This follows from where the providers raise these errors, not from what the types mean
+/// in general. Anything else, a local I/O error among them, may follow a start.
+fn publish_not_started(error: &CloudError) -> bool {
+    matches!(
+        error,
+        CloudError::InvalidInput { .. }
+            | CloudError::TokenMissing
+            | CloudError::Credential(_)
+            | CloudError::NotFound { op: Op::Exec }
+            | CloudError::NotAwake { op: Op::Exec }
+            | CloudError::NotConfirmed { op: Op::Exec }
+            | CloudError::Unreachable { op: Op::Exec }
+            | CloudError::Unauthorized { op: Op::Exec }
+            | CloudError::RateLimited { op: Op::Exec, .. }
+            | CloudError::Provider {
+                op: Op::Exec,
+                status: Some(400..=499),
+            }
+    )
 }
 
 /// Best effort: a temporary file that stays behind is harmless.

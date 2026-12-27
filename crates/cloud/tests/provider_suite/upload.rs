@@ -1,39 +1,58 @@
 //! C3: the single-file upload, with its failures injected by wrapping the provider's exec.
+//! Every provider runs every case through [`upload_cases`].
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use cloud::local::{LocalOptions, LocalProvider};
 use cloud::{
     Capabilities, CheckpointId, CheckpointRef, CloudError, CloudProvider, CreateSpec,
-    EnvironmentId, EnvironmentInfo, ExecControl, ExecOutcome, ExecSpec, ExecStream, ProviderKind,
-    RelPath, SpendLimit, UploadReject, UsageQuery, UsageReport,
+    EnvironmentId, EnvironmentInfo, ExecControl, ExecOutcome, ExecSpec, ExecStream, Op,
+    ProviderKind, RelPath, SpendLimit, UploadReject, UsageQuery, UsageReport,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
-use crate::local::{local, local_with};
-use crate::{create, shell};
+use crate::{Harness, create, shell};
+
+/// What the upload cases need of a provider beyond the common harness.
+pub trait UploadHarness: Harness {
+    /// Where the file `rel` of an environment's workspace is on this machine.
+    fn file(&self, env: &EnvironmentId, rel: &str) -> PathBuf;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UploadFixture {
+    /// Searched before `PATH` for the commands of the environment.
+    pub path_prefix: Option<PathBuf>,
+}
 
 /// Which stage of the upload an exec belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Transfer,
     Publish,
+    Remove,
     Other,
 }
 
 fn stage_of(spec: &ExecSpec) -> Stage {
+    if spec.argv()[0] == "rm" {
+        return Stage::Remove;
+    }
     match spec.argv().get(2) {
         Some(script) if script.contains("mktemp") => Stage::Transfer,
         Some(script) if script.contains("published") => Stage::Publish,
         _ => Stage::Other,
     }
 }
+
+/// Makes the error an exec is answered with.
+type MakeError = fn() -> CloudError;
 
 enum Fault {
     /// Flips one byte of what is transferred.
@@ -46,20 +65,28 @@ enum Fault {
     ReplacePublishOutput(&'static [u8]),
     /// `mv` renames and then reports a failure.
     FailingAfterRename,
+    /// Publishes for real, reads all it prints, and then fails to open with this.
+    PublishStartUnknown(MakeError),
+    /// Fails to open the publishing exec without running it.
+    PublishStartRefused(MakeError),
+    /// The transfer may have started and is not run.
+    TransferStartUnknown,
 }
 
 struct Faulty<'a> {
-    inner: &'a LocalProvider,
+    inner: &'a dyn CloudProvider,
     fault: Fault,
     publishes: AtomicUsize,
+    removes: AtomicUsize,
 }
 
 impl<'a> Faulty<'a> {
-    fn new(inner: &'a LocalProvider, fault: Fault) -> Self {
+    fn new(inner: &'a dyn CloudProvider, fault: Fault) -> Self {
         Self {
             inner,
             fault,
             publishes: AtomicUsize::new(0),
+            removes: AtomicUsize::new(0),
         }
     }
 }
@@ -155,8 +182,14 @@ impl CloudProvider for Faulty<'_> {
 
     async fn exec(&self, env: &EnvironmentId, spec: &ExecSpec) -> Result<ExecStream, CloudError> {
         let stage = stage_of(spec);
-        if stage == Stage::Publish {
-            self.publishes.fetch_add(1, Ordering::SeqCst);
+        match stage {
+            Stage::Publish => {
+                self.publishes.fetch_add(1, Ordering::SeqCst);
+            }
+            Stage::Remove => {
+                self.removes.fetch_add(1, Ordering::SeqCst);
+            }
+            Stage::Transfer | Stage::Other => {}
         }
         match (stage, &self.fault) {
             (Stage::Transfer, Fault::CorruptTransfer) => {
@@ -201,6 +234,17 @@ impl CloudProvider for Faulty<'_> {
                 let mut argv = spec.argv().to_vec();
                 argv[2] = format!("mv() {{ command mv \"$@\"; return 1; }}\n{}", argv[2]);
                 self.inner.exec(env, &ExecSpec::new(argv)?).await
+            }
+            (Stage::Publish, Fault::PublishStartUnknown(error)) => {
+                let mut stream = self.inner.exec(env, spec).await?;
+                let mut printed = Vec::new();
+                stream.stdout.read_to_end(&mut printed).await.unwrap();
+                assert_eq!(printed, b"published\n");
+                Err(error())
+            }
+            (Stage::Publish, Fault::PublishStartRefused(error)) => Err(error()),
+            (Stage::Transfer, Fault::TransferStartUnknown) => {
+                Err(CloudError::OutcomeUnknown { op: Op::Exec })
             }
             _ => self.inner.exec(env, spec).await,
         }
@@ -268,16 +312,14 @@ async fn temporaries(provider: &dyn CloudProvider, env: &EnvironmentId) -> Strin
     shell(provider, env, "find . -name '.evorch-upload.*'").await
 }
 
-#[tokio::test]
-async fn content_and_mode_arrive_and_replace_the_file() {
-    let harness = local();
-    let provider = &harness.provider;
+pub async fn content_and_mode_arrive_and_replace_the_file(harness: &dyn UploadHarness) {
+    let provider = harness.provider();
     let env = create(provider, "c3").await;
     let data: Vec<u8> = (0..=255).cycle().take(300_000).collect();
     for dest in ["dir with space/nested/file", "-n"] {
         upload(provider, &env, dest, b"old").await.unwrap();
         upload(provider, &env, dest, &data).await.unwrap();
-        let file = provider.workspace(&env).join(dest);
+        let file = harness.file(&env, dest);
         assert!(std::fs::read(&file).unwrap() == data, "{dest}");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o640, "{dest}");
@@ -285,10 +327,8 @@ async fn content_and_mode_arrive_and_replace_the_file() {
     assert_eq!(temporaries(provider, &env).await, "");
 }
 
-#[tokio::test]
-async fn a_failing_source_publishes_nothing() {
-    let harness = local();
-    let provider = &harness.provider;
+pub async fn a_failing_source_publishes_nothing(harness: &dyn UploadHarness) {
+    let provider = harness.provider();
     let env = create(provider, "c3").await;
     upload(provider, &env, "file", b"old").await.unwrap();
     let result = provider
@@ -299,25 +339,21 @@ async fn a_failing_source_publishes_nothing() {
     assert_eq!(temporaries(provider, &env).await, "");
 }
 
-#[tokio::test]
-async fn a_digest_mismatch_stops_before_publishing() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
-    let provider = Faulty::new(&harness.provider, Fault::CorruptTransfer);
+pub async fn a_digest_mismatch_stops_before_publishing(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    let provider = Faulty::new(harness.provider(), Fault::CorruptTransfer);
     let result = upload(&provider, &env, "file", b"content").await;
     assert!(matches!(reason(result), UploadReject::DigestMismatch));
     assert_eq!(provider.publishes.load(Ordering::SeqCst), 0);
-    assert_eq!(shell(&harness.provider, &env, "ls -A").await, "");
+    assert_eq!(shell(harness.provider(), &env, "ls -A").await, "");
 }
 
-#[tokio::test]
-async fn an_endless_first_line_is_read_only_to_the_limit() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
+pub async fn an_endless_first_line_is_read_only_to_the_limit(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
     let taken = std::sync::Arc::new(AtomicUsize::new(0));
     let answer: Box<dyn AsyncRead + Send + Unpin> = Box::new(Counted(taken.clone(), 1 << 20));
     let provider = Faulty::new(
-        &harness.provider,
+        harness.provider(),
         Fault::TransferAnswer(Mutex::new(Some(answer))),
     );
     let result = upload(&provider, &env, "file", b"content").await;
@@ -326,10 +362,8 @@ async fn an_endless_first_line_is_read_only_to_the_limit() {
     assert_eq!(provider.publishes.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn a_path_outside_the_destination_directory_is_refused() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
+pub async fn a_path_outside_the_destination_directory_is_refused(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
     for line in [
         "/etc/.evorch-upload.AAAAAAAAAA\n",
         "./sub/.evorch-upload.AAAAAAAAAA\n",
@@ -339,7 +373,7 @@ async fn a_path_outside_the_destination_directory_is_refused() {
         let answer: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(io::Cursor::new(line.as_bytes().to_vec()));
         let provider = Faulty::new(
-            &harness.provider,
+            harness.provider(),
             Fault::TransferAnswer(Mutex::new(Some(answer))),
         );
         let result = upload(&provider, &env, "file", b"content").await;
@@ -351,49 +385,46 @@ async fn a_path_outside_the_destination_directory_is_refused() {
     }
 }
 
-#[tokio::test]
-async fn output_while_the_input_is_not_read_does_not_stall_the_upload() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
-    let provider = Faulty::new(&harness.provider, Fault::FloodingTransfer(Mutex::new(None)));
+pub async fn output_while_the_input_is_not_read_does_not_stall_the_upload(
+    harness: &dyn UploadHarness,
+) {
+    let env = create(harness.provider(), "c3").await;
+    let provider = Faulty::new(
+        harness.provider(),
+        Fault::FloodingTransfer(Mutex::new(None)),
+    );
     // Far more than the unread input pipe holds.
     let result = upload(&provider, &env, "file", vec![0; 1 << 20]).await;
     assert!(matches!(reason(result), UploadReject::ResponseTooLarge));
     assert_eq!(provider.publishes.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn a_lost_publication_line_is_an_unknown_outcome() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
+pub async fn a_lost_publication_line_is_an_unknown_outcome(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
     for (replacement, content) in [(&b""[..], "first"), (&b"publ"[..], "second")] {
-        let provider = Faulty::new(&harness.provider, Fault::ReplacePublishOutput(replacement));
+        let provider = Faulty::new(harness.provider(), Fault::ReplacePublishOutput(replacement));
         let result = upload(&provider, &env, "file", content).await;
         assert!(
             matches!(result, Err(CloudError::OutcomeUnknown { .. })),
             "{result:?}"
         );
-        assert_eq!(shell(&harness.provider, &env, "cat file").await, content);
+        assert_eq!(shell(harness.provider(), &env, "cat file").await, content);
     }
 }
 
-#[tokio::test]
-async fn an_mv_that_fails_after_renaming_is_an_unknown_outcome() {
-    let harness = local();
-    let env = create(&harness.provider, "c3").await;
-    let provider = Faulty::new(&harness.provider, Fault::FailingAfterRename);
+pub async fn an_mv_that_fails_after_renaming_is_an_unknown_outcome(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    let provider = Faulty::new(harness.provider(), Fault::FailingAfterRename);
     let result = upload(&provider, &env, "file", b"content").await;
     assert!(
         matches!(result, Err(CloudError::OutcomeUnknown { .. })),
         "{result:?}"
     );
-    assert_eq!(shell(&harness.provider, &env, "cat file").await, "content");
+    assert_eq!(shell(harness.provider(), &env, "cat file").await, "content");
 }
 
-#[tokio::test]
-async fn a_directory_destination_is_refused_and_left_alone() {
-    let harness = local();
-    let provider = &harness.provider;
+pub async fn a_directory_destination_is_refused_and_left_alone(harness: &dyn UploadHarness) {
+    let provider = harness.provider();
     let env = create(provider, "c3").await;
     shell(provider, &env, "mkdir dest && echo kept > dest/kept").await;
     let result = upload(provider, &env, "dest", b"content").await;
@@ -402,17 +433,18 @@ async fn a_directory_destination_is_refused_and_left_alone() {
     assert_eq!(temporaries(provider, &env).await, "");
 }
 
-#[tokio::test]
-async fn an_mv_without_atomic_replacement_publishes_nothing() {
+pub async fn an_mv_without_atomic_replacement_publishes_nothing(
+    make: impl AsyncFnOnce(UploadFixture) -> Box<dyn UploadHarness>,
+) {
     let tools = tempfile::tempdir().unwrap();
     let mv = tools.path().join("mv");
     std::fs::write(&mv, "#!/bin/sh\nexit 64\n").unwrap();
     std::fs::set_permissions(&mv, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let harness = local_with(LocalOptions {
+    let harness = make(UploadFixture {
         path_prefix: Some(tools.path().to_owned()),
-        ..LocalOptions::default()
-    });
-    let provider = &harness.provider;
+    })
+    .await;
+    let provider = harness.provider();
     let env = create(provider, "c3").await;
     shell(provider, &env, "printf old > file").await;
     let result = upload(provider, &env, "file", b"new").await;
@@ -421,10 +453,8 @@ async fn an_mv_without_atomic_replacement_publishes_nothing() {
     assert_eq!(temporaries(provider, &env).await, "");
 }
 
-#[tokio::test]
-async fn concurrent_uploads_leave_one_whole_file() {
-    let harness = local();
-    let provider = &harness.provider;
+pub async fn concurrent_uploads_leave_one_whole_file(harness: &dyn UploadHarness) {
+    let provider = harness.provider();
     let env = create(provider, "c3").await;
     let (first, second) = (vec![b'a'; 500_000], vec![b'b'; 400_000]);
     let (one, two) = tokio::join!(
@@ -433,7 +463,139 @@ async fn concurrent_uploads_leave_one_whole_file() {
     );
     one.unwrap();
     two.unwrap();
-    let content = std::fs::read(provider.workspace(&env).join("file")).unwrap();
+    let content = std::fs::read(harness.file(&env, "file")).unwrap();
     assert!(content == first || content == second);
     assert_eq!(temporaries(provider, &env).await, "");
 }
+
+/// An exec that may have started the publication makes the outcome of the upload unknown,
+/// and nothing is sent again or removed.
+pub async fn a_publish_that_may_have_started_is_an_unknown_outcome(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    let starts: [(MakeError, &str); 2] = [
+        (
+            || CloudError::Io {
+                op: Op::Exec,
+                source: io::Error::other("after the start"),
+            },
+            "first",
+        ),
+        (|| CloudError::OutcomeUnknown { op: Op::Exec }, "second"),
+    ];
+    for (start, content) in starts {
+        let provider = Faulty::new(harness.provider(), Fault::PublishStartUnknown(start));
+        let result = upload(&provider, &env, "file", content).await;
+        assert!(
+            matches!(result, Err(CloudError::OutcomeUnknown { op: Op::Upload })),
+            "{result:?}"
+        );
+        assert_eq!(shell(harness.provider(), &env, "cat file").await, content);
+        assert_eq!(provider.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.removes.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The error of a publishing exec that did not start is returned as it is.
+pub async fn a_publish_that_did_not_start_keeps_its_error(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    upload(harness.provider(), &env, "file", b"old")
+        .await
+        .unwrap();
+    let refusals: [MakeError; 5] = [
+        || CloudError::NotConfirmed { op: Op::Exec },
+        || CloudError::Unreachable { op: Op::Exec },
+        || CloudError::Unauthorized { op: Op::Exec },
+        || CloudError::NotAwake { op: Op::Exec },
+        || CloudError::Provider {
+            op: Op::Exec,
+            status: Some(400),
+        },
+    ];
+    for refusal in refusals {
+        let provider = Faulty::new(harness.provider(), Fault::PublishStartRefused(refusal));
+        let error = upload(&provider, &env, "file", b"new").await.unwrap_err();
+        assert_eq!(format!("{error:?}"), format!("{:?}", refusal()));
+        assert_eq!(shell(harness.provider(), &env, "cat file").await, "old");
+    }
+}
+
+/// What is not known to precede the start is taken as possibly after it.
+pub async fn an_unlisted_publish_error_is_an_unknown_outcome(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    upload(harness.provider(), &env, "file", b"old")
+        .await
+        .unwrap();
+    let errors: [MakeError; 2] = [
+        || CloudError::Provider {
+            op: Op::Exec,
+            status: Some(503),
+        },
+        || CloudError::Provider {
+            op: Op::Exec,
+            status: None,
+        },
+    ];
+    for error in errors {
+        let provider = Faulty::new(harness.provider(), Fault::PublishStartRefused(error));
+        let result = upload(&provider, &env, "file", b"new").await;
+        assert!(
+            matches!(result, Err(CloudError::OutcomeUnknown { op: Op::Upload })),
+            "{result:?}"
+        );
+        assert_eq!(shell(harness.provider(), &env, "cat file").await, "old");
+    }
+}
+
+pub async fn a_transfer_that_may_have_started_publishes_nothing(harness: &dyn UploadHarness) {
+    let env = create(harness.provider(), "c3").await;
+    let provider = Faulty::new(harness.provider(), Fault::TransferStartUnknown);
+    let result = upload(&provider, &env, "file", b"content").await;
+    assert!(matches!(reason(result), UploadReject::TransferFailed));
+    assert_eq!(provider.publishes.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.removes.load(Ordering::SeqCst), 0);
+}
+
+/// One test for every upload case, over the harness `$harness` builds from a fixture.
+macro_rules! upload_cases {
+    ($harness:ident) => {
+        crate::upload::upload_case!(
+            $harness,
+            content_and_mode_arrive_and_replace_the_file,
+            a_failing_source_publishes_nothing,
+            a_digest_mismatch_stops_before_publishing,
+            an_endless_first_line_is_read_only_to_the_limit,
+            a_path_outside_the_destination_directory_is_refused,
+            output_while_the_input_is_not_read_does_not_stall_the_upload,
+            a_lost_publication_line_is_an_unknown_outcome,
+            an_mv_that_fails_after_renaming_is_an_unknown_outcome,
+            a_directory_destination_is_refused_and_left_alone,
+            concurrent_uploads_leave_one_whole_file,
+            a_publish_that_may_have_started_is_an_unknown_outcome,
+            a_publish_that_did_not_start_keeps_its_error,
+            an_unlisted_publish_error_is_an_unknown_outcome,
+            a_transfer_that_may_have_started_publishes_nothing,
+        );
+
+        #[tokio::test]
+        async fn an_mv_without_atomic_replacement_publishes_nothing() {
+            crate::upload::an_mv_without_atomic_replacement_publishes_nothing(async |fixture| {
+                Box::new($harness(fixture).await) as Box<dyn crate::upload::UploadHarness>
+            })
+            .await;
+        }
+    };
+}
+
+macro_rules! upload_case {
+    ($harness:ident, $($name:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                crate::upload::$name(&$harness(crate::upload::UploadFixture::default()).await)
+                    .await;
+            }
+        )+
+    };
+}
+
+pub(crate) use {upload_case, upload_cases};

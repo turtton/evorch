@@ -1,4 +1,5 @@
-//! The provider contract (ADR 0056 §9), run against the local test provider.
+//! The provider contract (ADR 0056 §9), run against the local test provider and against the
+//! Fly provider over a local fake.
 //!
 //! [`contract`] holds what every provider must satisfy; [`Expect`] adds the guarantees a
 //! particular implementation gives on top. Another provider reuses the cases with its own
@@ -6,7 +7,16 @@
 #![cfg(unix)]
 
 mod contract;
+mod fly;
+mod fly_tls;
+mod fly_ws;
 mod local;
+mod support {
+    pub mod fly_fake;
+}
+// It reads `/proc`.
+#[cfg(target_os = "linux")]
+mod token_isolation;
 // The default upload needs GNU coreutils on the far side (`mv -T`, `sha256sum`), which only
 // the Linux test host has.
 #[cfg(target_os = "linux")]
@@ -25,6 +35,7 @@ pub struct Expect {
     pub reports_not_found: bool,
     pub kills_exec_on_sleep: bool,
     pub command_runs_locally: bool,
+    pub confirms_destroy: bool,
 }
 
 pub trait Harness: Send + Sync {

@@ -42,7 +42,7 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(3_600);
 /// The wait for the next NDJSON line.
 const LINE_TIMEOUT: Duration = Duration::from_secs(600);
 
-const MAX_ERROR_BODY: usize = 64 * 1024;
+pub(super) const MAX_ERROR_BODY: usize = 64 * 1024;
 pub(super) const MAX_JSON: usize = 1024 * 1024;
 /// A list page and a usage report.
 pub(super) const MAX_PAGE: usize = 4 * 1024 * 1024;
@@ -91,7 +91,7 @@ impl FlyClient {
     }
 
     /// A client of a loopback fake.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn for_test(origin: &str) -> Self {
         Self::at(origin).expect("test client")
     }
@@ -283,7 +283,12 @@ async fn refusal(op: Op, response: Response, deadline: Instant) -> CloudError {
 /// The allow-listed code of an error body, from `error.code` or the top-level `code`.
 async fn error_code(response: Response, deadline: Instant) -> Option<&'static str> {
     let body = read_body(response, MAX_ERROR_BODY, deadline).await.ok()?;
-    let body: Value = serde_json::from_slice(&body).ok()?;
+    allowed_code(&body)
+}
+
+/// The allow-listed code in the bytes of an error body.
+pub(super) fn allowed_code(body: &[u8]) -> Option<&'static str> {
+    let body: Value = serde_json::from_slice(body).ok()?;
     let code = body
         .get("error")
         .and_then(|error| error.get("code"))
@@ -292,7 +297,7 @@ async fn error_code(response: Response, deadline: Instant) -> Option<&'static st
     CODES.into_iter().find(|known| *known == code)
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
     if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

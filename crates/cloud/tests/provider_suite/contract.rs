@@ -4,7 +4,8 @@ use std::time::SystemTime;
 
 use cloud::{
     Capability, CheckpointId, CheckpointRef, CloudError, CloudProvider, CreateSpec, EnvState,
-    EnvironmentId, EnvironmentName, ExecOutcome, ExecSpec, ExecStream, MachineCheck, UsageQuery,
+    EnvironmentId, EnvironmentName, ExecOutcome, ExecSpec, ExecStream, MachineCheck, Op,
+    UsageQuery,
 };
 use tokio::io::AsyncReadExt;
 
@@ -194,12 +195,21 @@ async fn assert_exec_never_exits(harness: &dyn Harness, env: &EnvironmentId) {
     }
 }
 
-/// C6: a destroyed environment is gone, and destroy ends what was running.
+/// C6: a destroyed environment is gone, and destroy ends what was running. A provider that
+/// cannot confirm a destroy says so and claims nothing more.
 pub async fn destroyed_environment_is_gone(harness: &dyn Harness) {
     let provider = harness.provider();
     let env = create(provider, "c6").await;
     let mut stream = long_running(provider, &env).await;
-    provider.destroy(&env).await.unwrap();
+    let destroyed = provider.destroy(&env).await;
+    if !harness.expect().confirms_destroy {
+        assert!(
+            matches!(destroyed, Err(CloudError::NotConfirmed { op: Op::Destroy })),
+            "{destroyed:?}"
+        );
+        return;
+    }
+    destroyed.unwrap();
     if harness.expect().kills_exec_on_sleep {
         let outcome = stream.control.wait().await.unwrap();
         assert_eq!(outcome, ExecOutcome::TransportEnded);

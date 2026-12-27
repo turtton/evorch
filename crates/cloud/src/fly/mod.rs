@@ -1,16 +1,18 @@
-//! The REST control plane of Fly Sprites (ADR 0056), private to this crate.
-//!
-//! It classifies every control operation; the provider over it (with exec and upload) is
-//! the next step (#2109).
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "FlyProvider wires this in PR2b (#2109)")
-)]
+//! Fly Sprites (ADR 0056): the provider, its REST control plane and exec over WebSocket.
 
 mod ids;
 mod ops;
+mod provider;
 mod rest;
 mod wire;
+mod workspace;
+mod ws;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "test-support")]
+pub use provider::FlyTestEndpoints;
+pub use provider::{FlyOptions, FlyProvider};
+#[cfg(feature = "test-support")]
+pub use ws::{ExecProbe, ProbeEvent, SessionKind, WsConnect, WsStream};
