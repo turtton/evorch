@@ -286,6 +286,7 @@ mod tests {
 
     fn row(run: &str, index: u64, role: MessageRole, operation: Option<&str>) -> CommittedMessage {
         CommittedMessage {
+            agent_input: None,
             thread: ThreadId::new("thr").unwrap(),
             run: RunId::new(run).unwrap(),
             index: Sequence(index),

@@ -423,9 +423,13 @@ fn reasoning_neither_counts_as_a_reply_nor_survives_empty() {
             text: text.into(),
         })
     };
-    assert!(reducer.observe(&kind(""), false, &mut None, None).is_none());
+    assert!(
+        reducer
+            .observe(&kind(""), false, &mut None, None, None)
+            .is_none()
+    );
     let row = reducer
-        .observe(&kind("why"), false, &mut None, None)
+        .observe(&kind("why"), false, &mut None, None, None)
         .unwrap();
     assert_eq!((row.index, row.role), (0, Role::Reasoning));
     assert!(reducer.last_assistant.is_none());

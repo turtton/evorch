@@ -117,8 +117,11 @@ mod tests {
 
     #[test]
     fn a_regular_file_an_open_writer_and_an_empty_pipe_are_refused() {
-        let file = tempfile::tempfile().unwrap();
-        assert!(read(OwnedFd::from(file)).is_err());
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, b"{}").unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let error = read(OwnedFd::from(file)).unwrap_err();
+        assert_eq!(error.to_string(), "the handoff ticket is not a pipe");
 
         let mut fds = [-1; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);

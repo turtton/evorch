@@ -81,6 +81,39 @@ From `v0.103.0-9-turtton.7`, the fork also checks free space on the build direct
 
 - 2026-12-26: merged ([#2082](https://github.com/turtton/evorch/pull/2082)), **not installed**. `M` = `9fd0af6154cd9d40d107277edad56ea2b7dbb1f8`, `H` = `37f89a4e3a39b7ce335d3b87cdfb1a1b5f1b4d08`, `D` = `a3af5d0cd03d6061b5d7f0b9143a6dd94925593a5d7092d18d2bcffe7503985a` (checked against `M`). Installed paths, their SHA-256 and the run checks are to be added after the install.
 
+## Debuginfo in test builds
+
+`[profile.test] debug = 0` in the root `Cargo.toml` builds tests, lib dependencies included, without debuginfo. `cargo build` and `cargo run` (`[profile.dev]`) keep line tables.
+
+- A failing test still reports the panic message with its `file:line`, and backtraces keep function names.
+- Backtrace frames no longer show `file:line`. The macOS CI jobs do not override debuginfo, so their logs change the same way.
+
+To rerun one test with more debuginfo (add `--features` and other options as your usual run does):
+
+```sh
+# file:line in every backtrace frame (enough for most failures)
+RUST_BACKTRACE=1 CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+  cargo test -p <crate> --test <target> <filter>
+RUST_BACKTRACE=1 CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+  cargo nextest run -p <crate> --test <target> <filter>
+
+# variable inspection in a debugger (full debuginfo, dependencies included)
+cargo test --profile debugging -p <crate> --test <target> <filter>
+cargo nextest run --cargo-profile debugging -p <crate> --test <target> <filter>
+```
+
+Both build separate artifacts, so the normal test artifacts stay valid, and `cargo nextest` reuses what `cargo test` built with the same setting.
+
+Measured in 2026-12 on one `runtime` integration test with `-j4` on a loaded 24-core host; expect times to vary with load:
+
+| | `line-tables-only` | `--profile debugging` |
+|---|---|---|
+| First run | 60–100 s, about +3 GiB | 145–160 s, about +5–9 GiB |
+| After a small `runtime` lib edit, incremental compilation on | 7–21 s | 8–9 s |
+| After a small `runtime` lib edit, incremental compilation off | about 40 s | about 60 s |
+
+The first `line-tables-only` run assumes a normal test run has already built the dependencies, so mainly workspace crates rebuild. The first `debugging` run rebuilds everything. Incremental compilation is off when `CI` is set or a Cargo config has `build.incremental = false`.
+
 ## CEF builds
 
 - `gui` links no CEF; `evorch-renderer` and `browser-cef` (its `cef` feature) do, so cargo builds of them need the CEF distribution.

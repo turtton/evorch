@@ -149,7 +149,8 @@ pub(crate) fn apply_event(state: &mut ProjectionState, stored: &StoredEvent) {
         },
         // 観測専用の最終結果はセッションの応答差分へ混ぜず、events から再生する。
         EventKind::Message(
-            MessageEvent::FinalResultPublished { .. }
+            MessageEvent::InputPresented { .. }
+            | MessageEvent::FinalResultPublished { .. }
             | MessageEvent::MessageCompleted { .. }
             | MessageEvent::ReasoningCompleted { .. }
             | MessageEvent::MessagePart { .. }

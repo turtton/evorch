@@ -74,6 +74,8 @@ pub struct Descriptor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<super::CompactionRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_input: Option<event_bus::PresentedInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reminder: Option<crate::reminders::Reminder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_report: Option<crate::host_input::DiscordReport>,
@@ -588,6 +590,7 @@ fn inputs(
                 presentation: None,
                 context_len: None,
                 compaction: None,
+                agent_input: None,
                 reminder,
                 discord_report,
             };
@@ -822,6 +825,7 @@ impl PreparedHistory<'_> {
                         presentation: None,
                         context_len: None,
                         compaction: None,
+                        agent_input: None,
                         reminder: Some(reminder),
                         discord_report: None,
                     });
@@ -841,6 +845,7 @@ impl PreparedHistory<'_> {
                         presentation: None,
                         context_len: None,
                         compaction: None,
+                        agent_input: None,
                         reminder: None,
                         discord_report: Some(report),
                     });
@@ -864,6 +869,7 @@ impl PreparedHistory<'_> {
                     presentation: None,
                     context_len: None,
                     compaction: None,
+                    agent_input: None,
                     reminder: None,
                     discord_report: None,
                 })
@@ -918,7 +924,16 @@ impl PreparedHistory<'_> {
                             }
                             None => None,
                         };
+                        let resolved = super::rows::parentless_prompt_run(&first)
+                            .map(|run| super::provenance::initial_prompt(self.conn, run))
+                            .transpose()?
+                            .flatten();
                         let mut row = super::rows::committed(&first, tokenized, start)
+                            .map(|row| {
+                                super::rows::classify_initial_prompt(
+                                    row, &first, tokenized, resolved,
+                                )
+                            })
                             .filter(|row| row.role == header.role)
                             .ok_or_else(invalid)?;
                         if let Some(tool) = row.tool.as_mut()
@@ -940,6 +955,7 @@ impl PreparedHistory<'_> {
                     presentation: message.presentation,
                     context_len: message.context_len,
                     compaction: message.compaction,
+                    agent_input: message.agent_input,
                     reminder: None,
                     discord_report: None,
                 })

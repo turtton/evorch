@@ -21,6 +21,7 @@ use crate::core_client::features::execution::queued_input::{
     Guard, Intent, Kind, Poll, Polled, QueueView, Request, Stage,
 };
 use crate::core_client::shell::Effect;
+use crate::core_client::web_shell::outbox::Place;
 use crate::core_client::{Draft, Shared, enqueue};
 use crate::theme::icons;
 use crate::theme::text::muted;
@@ -285,7 +286,11 @@ fn queue_lines(
         pressed = Some(super::send_queued_sooner(thread));
     }
     for receipt in receipts {
-        if let Some(effect) = row(ui, receipt, thread, view, &guard, free, acts) {
+        // The words are on the line only while no other place of the screen draws them.
+        let preview = preview_text(receipt).filter(|_| {
+            super::body_place::place(io, thread, receipt.submission_id.as_str()) == Place::Queue
+        });
+        if let Some(effect) = row(ui, (receipt, preview), thread, view, &guard, free, acts) {
             pressed = Some(effect);
         }
     }
@@ -396,7 +401,7 @@ fn actions_row<R>(
 
 fn row(
     ui: &mut Ui,
-    receipt: &InputReceipt,
+    (receipt, preview): (&InputReceipt, Option<String>),
     thread: &ThreadId,
     view: &QueueView,
     guard: &Guard,
@@ -451,7 +456,7 @@ fn row(
                 Stage::TakingBack => "Taking it back…",
             }));
         }
-        if let Some(text) = preview_text(receipt) {
+        if let Some(text) = preview {
             ui.add(egui::Label::new(muted(text)).truncate());
         }
     };
@@ -536,6 +541,15 @@ fn row(
     let pressed = actions(&mut content);
     content.with_layout(egui::Layout::left_to_right(egui::Align::Center), state);
     pressed
+}
+
+/// Whether `receipt` has a line in the queue of `thread`.
+pub(super) fn is_queued(receipt: &InputReceipt, thread: &ThreadId) -> bool {
+    &receipt.thread == thread
+        && matches!(
+            receipt.state,
+            InputReceiptState::Accepted | InputReceiptState::Dropped | InputReceiptState::Unknown
+        )
 }
 
 /// The words of a queued follow-up on its line: its first line, marked when there is more, and

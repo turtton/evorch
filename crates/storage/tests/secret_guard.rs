@@ -412,3 +412,58 @@ fn known_credential_is_protected_only_inside_responses_ciphertext() {
         serde_json::to_string(&value).unwrap()
     });
 }
+
+#[test]
+fn every_text_field_of_a_presented_input_is_secret_checked() {
+    let temp = TempDir::new().expect("temp dir");
+    let storage = Storage::open(config(&temp)).expect("open storage");
+    let handle = storage.handle();
+    // Built at run time so that no token-shaped literal is committed.
+    let token = format!("{}{}", "ghp_", "B".repeat(36));
+    let fields = [
+        "topic",
+        "summary",
+        "sender_run_id",
+        "sender_thread_id",
+        "lane_id",
+        "item_id",
+        "text",
+    ];
+    for field in fields {
+        let mut source = event_bus::PresentedInput {
+            kind: event_bus::PresentedInputKind::Send,
+            topic: None,
+            summary: None,
+            sender_run_id: None,
+            sender_thread_id: None,
+            lane_id: None,
+            item_id: None,
+            truncated_from_bytes: None,
+        };
+        let mut text = "hello".to_owned();
+        *match field {
+            "topic" => source.topic.get_or_insert_default(),
+            "summary" => source.summary.get_or_insert_default(),
+            "sender_run_id" => source.sender_run_id.get_or_insert_default(),
+            "sender_thread_id" => source.sender_thread_id.get_or_insert_default(),
+            "lane_id" => source.lane_id.get_or_insert_default(),
+            "item_id" => source.item_id.get_or_insert_default(),
+            _ => &mut text,
+        } = token.clone();
+        let result = handle.append_event(
+            Some("s"),
+            &event(
+                MessageEvent::InputPresented {
+                    run_id: "run-1".to_owned(),
+                    source,
+                    text,
+                }
+                .into(),
+            ),
+        );
+        assert!(
+            matches!(result, Err(StorageError::SecretDetected { .. })),
+            "{field}: {result:?}"
+        );
+    }
+}
