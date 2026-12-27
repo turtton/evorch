@@ -331,6 +331,7 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
   - names that cannot be represented as `RelPath`;
   - empty directories.
 - Note (2026-12-27): `.git/info/exclude` of the containing repository is now read, on the user's decision (question-99b55db7a4a455e2f88d7ffa9184565c-0). Local-only excludes such as `.worktrees/`, `.claude/`, `.codegraph` and `.omo/` live only there, and without this rule all worktrees and local state would be synced. The change only narrows the synced set, so it needs no wider consent scope (re-consent is only for widening rules); as usual, if the manifest differs from the granted digest before the first transfer, the preview is shown again.
+- Known limitation (D-16), 2026-12-27: the manifest enumerator finds the repository by stopping at the nearest `.git` marker. If the sync root lies inside an outer repository's git directory that itself contains a nested repository (for example an outer `.git` gitfile `gitdir: meta` where `meta/` also holds a `.git/`), the outer metadata is not detected and its files (including `config`) can enter the manifest. Until https://github.com/turtton/evorch/issues/2200 is fixed (the safety check walks all ancestors; the nearest-repo search stays for exclude rules), the manifest transfer path must not be wired.
 - The sync is refused when the file count, the total size or the per-file size exceeds its limit. It never truncates silently. Limit values are set by measurement (Not verified).
 
 **One manifest**
