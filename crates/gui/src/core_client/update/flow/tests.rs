@@ -80,6 +80,10 @@ async fn a_sealed_stop_starts_one_core_and_one_window_and_this_window_closes() {
     assert_eq!(record.gui, gui);
     assert_eq!(rig.view().steps, [StepState::Done; 3]);
     assert!(
+        rig.shared.lock().unwrap().update.close_window,
+        "this window is closed by the screen, past its close question"
+    );
+    assert!(
         !rig.guard_is_free(),
         "the guard is held until this window is gone"
     );

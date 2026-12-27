@@ -251,6 +251,31 @@ fn terminal_retirement_retry_never_updates_a_replacement() {
     }
 }
 
+/// For every stored manifest, and for an ID with none, the single-manifest plan is
+/// the component the full plan lists.
+pub(super) fn assert_component_matches_plan(runtime: &crate::AgentRuntime) {
+    let plan = runtime.recovery_plan().unwrap();
+    let loads = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .with_database(|db| db.recovery_manifests())
+        .unwrap();
+    let mut ids: Vec<_> = loads.into_iter().map(|load| load.manifest_id).collect();
+    ids.push("no-such-manifest".into());
+    for id in ids {
+        assert_eq!(
+            runtime.recovery_plan_component(&id).unwrap(),
+            plan.components
+                .iter()
+                .find(|c| c.manifest_id == id)
+                .cloned(),
+            "{id}"
+        );
+    }
+}
+
 fn recipe(policy: ResumePolicy) -> RecoveryRecipe {
     RecoveryRecipe {
         settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
@@ -401,6 +426,7 @@ async fn root_policy_is_inherited_and_unfinished_wait_is_blocked_in_06a() {
             .iter()
             .any(|b| b.reason == RecoveryReason::UnfinishedWaitUnsupportedIn06a)
     );
+    assert_component_matches_plan(&f.runtime);
     f.cleanup(root).await;
     f.cleanup(child).await;
 }
@@ -435,6 +461,7 @@ async fn unknown_ownership_cli_and_orphan_intents_never_become_candidates() {
             RecoveryReason::CliContinuityRequired
         };
         assert!(plan.report.blocked.iter().any(|b| b.reason == expected));
+        assert_component_matches_plan(&f.runtime);
         f.cleanup(run).await;
     }
 }
@@ -460,6 +487,7 @@ async fn prepared_claim_after_reopen_is_not_misdecoded_as_a_new_incarnation() {
         .unwrap();
     assert_eq!(f.intent(run), before);
     f._storage.close();
+    assert_component_matches_plan(&f.runtime);
     let plan = f.runtime.recovery_plan().unwrap();
     assert!(plan.components.is_empty());
     assert!(
@@ -554,6 +582,7 @@ async fn file_backed_reopen_isolates_bad_member_payload_attributes_edges_and_int
         assert_eq!(plan.components.len(), 1, "{damage}: {plan:?}");
         assert_eq!(plan.components[0].runs, vec![healthy]);
         assert!(!plan.report.blocked.is_empty());
+        assert_component_matches_plan(&f.runtime);
         if damage == "intent" {
             let captured = f
                 .runtime
@@ -822,6 +851,7 @@ async fn stopped_child_with_interrupted_tool_does_not_block_its_report_recipient
             .iter()
             .any(|s| s.runs == [child] && s.reason == RecoveryReason::OperatorStopped)
     );
+    assert_component_matches_plan(&f.runtime);
     // A separate runtime prepares; a second reopen must still adopt the parent
     // while preserving the stopped endpoint and its interrupted-tool evidence.
     let first = super::recovery_06b_tests::new_process(&f);
@@ -1060,6 +1090,7 @@ async fn a_consumed_receipt_does_not_merge_independent_live_components() {
         2
     );
     assert_eq!(f.runtime.recovery_plan().unwrap().components.len(), 2);
+    assert_component_matches_plan(&f.runtime);
     f.cleanup(sender).await;
     f.cleanup(recipient).await;
 }
@@ -1118,6 +1149,7 @@ async fn blocked_component_reports_all_members_without_orphan_double_accounting(
                 .any(|s| s.reason == RecoveryReason::NoCommittedManifest),
             "{plan:?}"
         );
+        assert_component_matches_plan(&f.runtime);
         f.cleanup(root).await;
         f.cleanup(child).await;
     }
@@ -1150,6 +1182,7 @@ async fn unknown_settings_selector_is_held_without_execution_or_claim() {
                 .is_empty()
         );
         assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+        assert_component_matches_plan(&f.runtime);
         f.cleanup(run).await;
     }
 }

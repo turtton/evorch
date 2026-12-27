@@ -19,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 pub use observed::ChildLog;
 
 /// How long closing the window waits for a core it killed to be gone before it lets go of
@@ -35,7 +38,10 @@ struct Inner {
     task: Option<tokio::task::AbortHandle>,
     core_spawns: usize,
     gui_spawns: usize,
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+    ))]
     log: Option<ChildLog>,
 }
 
@@ -134,7 +140,10 @@ impl Slot {
 
     /// Record every child this slot starts in `log` from now on (see [`ChildLog`]). Only a fixture
     /// that asks for it is observed.
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+    ))]
     pub fn observe(&self, log: ChildLog) {
         self.lock().log = Some(log);
     }
@@ -153,10 +162,13 @@ impl Slot {
         };
         let successor = start(&guard).map_err(SpawnError::Launch)?;
         inner.core = Some(successor.handle());
-        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "test-support"),
+            any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+        ))]
         if let Some(log) = &inner.log {
             // Still under the lock and before anyone else can reap it: its number is this process.
-            log.core(successor.pid());
+            log.core(&successor.handle());
         }
         inner.core_spawns += 1;
         Ok(successor)
@@ -178,7 +190,10 @@ impl Slot {
         }
         let gui = start().map_err(SpawnError::Io)?;
         inner.gui = Some(gui.clone());
-        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "test-support"),
+            any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+        ))]
         if let Some(log) = &inner.log {
             log.gui(&gui);
         }
@@ -286,8 +301,8 @@ mod observed {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
-        pub(super) fn core(&self, pid: u32) {
-            let Some(fd) = pidfd(pid) else {
+        pub(super) fn core(&self, core: &core_launcher::successor::CoreChild) {
+            let Some(fd) = pidfd(core.pid()) else {
                 return;
             };
             let mut entries = self.lock();
@@ -366,6 +381,160 @@ mod observed {
                 let mut one = [PollFd::new(fd, PollFlags::IN)];
                 // The exit is the event; a hung child is the runner's to cut off.
                 let _ = poll(&mut one, None);
+            }
+            self.lock().gone.extend(cores);
+        }
+    }
+}
+
+/// The aarch64-darwin [`ChildLog`]. macOS has no pidfd: each child is held by its own handle,
+/// which signals it only while it is unreaped, and its exit is registered with the log's kqueue
+/// in the critical section that registers the child, while its number still names it.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod observed {
+    use super::GuiChild;
+    use core_launcher::successor::CoreChild;
+    use rustix::{
+        event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue},
+        process::{Pid, Signal},
+    };
+    use std::{
+        mem::MaybeUninit,
+        os::fd::OwnedFd,
+        sync::{Arc, Mutex, MutexGuard},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct Entries {
+        ended: bool,
+        cores: Vec<CoreChild>,
+        guis: Vec<GuiChild>,
+        /// The cores that were ended; kept so that a test can still read that they exited.
+        gone: Vec<CoreChild>,
+        exits: Option<Arc<OwnedFd>>,
+        /// Exits registered with `exits` and not yet read.
+        pending: usize,
+    }
+
+    /// The children registered by the slots that were given this log.
+    #[derive(Clone, Default)]
+    pub struct ChildLog(Arc<Mutex<Entries>>);
+
+    impl Entries {
+        fn watch(&mut self, pid: u32) {
+            let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+                return;
+            };
+            if self.exits.is_none() {
+                self.exits = kqueue().ok().map(Arc::new);
+            }
+            let Some(exits) = &self.exits else {
+                return;
+            };
+            let change = Event::new(
+                EventFilter::Proc {
+                    pid,
+                    flags: ProcessEvents::EXIT,
+                },
+                EventFlags::ADD | EventFlags::ONESHOT,
+                std::ptr::null_mut(),
+            );
+            let mut none: [MaybeUninit<Event>; 0] = [];
+            // SAFETY: the change names a process, not a descriptor.
+            if unsafe { kevent(&**exits, &[change], &mut none[..], Some(Duration::ZERO)) }.is_ok() {
+                self.pending += 1;
+            }
+        }
+    }
+
+    impl ChildLog {
+        fn lock(&self) -> MutexGuard<'_, Entries> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        pub(super) fn core(&self, core: &CoreChild) {
+            let mut entries = self.lock();
+            entries.watch(core.pid());
+            if entries.ended {
+                // Registered after the test ended its children: not left behind.
+                core.kill_now();
+            }
+            entries.cores.push(core.clone());
+        }
+
+        pub(super) fn gui(&self, gui: &GuiChild) {
+            let mut entries = self.lock();
+            entries.watch(gui.id());
+            if entries.ended {
+                gui.signal(Signal::KILL);
+            }
+            entries.guis.push(gui.clone());
+        }
+
+        /// How many cores were started and registered, ended or not.
+        pub fn cores(&self) -> usize {
+            let entries = self.lock();
+            entries.gone.len() + entries.cores.len()
+        }
+
+        /// Signal every registered core that is still there (a fault injected into the test).
+        pub fn signal_cores(&self, signal: Signal) {
+            for core in &self.lock().cores {
+                core.signal(signal);
+            }
+        }
+
+        /// Whether the `index`th registered core has exited.
+        pub fn core_exited(&self, index: usize) -> bool {
+            let entries = self.lock();
+            entries
+                .gone
+                .iter()
+                .chain(&entries.cores)
+                .nth(index)
+                .expect("a registered core")
+                .has_exited()
+        }
+
+        /// End every registered child with `signal` and wait, on the kqueue, until each exit
+        /// registered so far has been reported. From now on a child registered afterwards is
+        /// killed at once. Nothing the log does not name is touched, and a second call finds
+        /// nothing to do. Nothing is awaited while the log (or a slot) is locked.
+        pub fn end(&self, signal: Signal) {
+            let (cores, guis, exits, pending) = {
+                let mut entries = self.lock();
+                entries.ended = true;
+                (
+                    std::mem::take(&mut entries.cores),
+                    std::mem::take(&mut entries.guis),
+                    entries.exits.clone(),
+                    std::mem::take(&mut entries.pending),
+                )
+            };
+            for core in &cores {
+                core.signal(signal);
+            }
+            for gui in &guis {
+                gui.signal(signal);
+            }
+            if let Some(exits) = exits {
+                let mut reported = 0;
+                while reported < pending {
+                    let mut events = [MaybeUninit::<Event>::uninit(); 8];
+                    // SAFETY: no change is passed. The exit is the event; a hung child is the
+                    // runner's to cut off.
+                    match unsafe { kevent(&*exits, &[], &mut events[..], None) } {
+                        Ok((ready, _)) => reported += ready.len(),
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(_) => break,
+                    }
+                }
             }
             self.lock().gone.extend(cores);
         }

@@ -175,8 +175,11 @@ fn count_text(counts: &Counts) -> String {
 
 /// Why Build is not available, or `None`.
 fn disabled_reason(env: &Env, state: &UpdateState) -> Option<&'static str> {
-    if !cfg!(target_os = "linux") {
-        Some("Update is available on Linux only.")
+    if !cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) {
+        Some("Update is available on Linux and on Apple Silicon Macs only.")
     } else if !env.connected {
         Some("Connect to the core to use Update.")
     } else if env.syncing {
@@ -561,7 +564,12 @@ pub(super) fn show_with_installation(
     installation: install::Installation,
     stopping: impl FnOnce(&mut egui::Ui),
 ) {
-    let usable = env.connected && env.available && cfg!(target_os = "linux");
+    let usable = env.connected
+        && env.available
+        && cfg!(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        ));
     if usable && state.targets_asked != Some(state.serial) {
         state.targets_asked = Some(state.serial);
         send(tx, UpdateAction::Targets);

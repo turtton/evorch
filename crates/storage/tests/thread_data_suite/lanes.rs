@@ -2068,7 +2068,8 @@ fn a_lane_with_an_undecodable_latest_report_is_listed_as_unreadable_and_the_othe
     assert_eq!(seen.len(), 3);
     assert_eq!(seen.iter().collect::<BTreeSet<_>>().len(), 3);
 
-    let view = handle.lane_collection_view("lead").unwrap();
+    let (view, unreadable) = handle.lane_collection_view("lead").unwrap();
+    assert!(unreadable.is_empty(), "only a report is damaged");
     assert_eq!(view.len(), 3);
     for entry in &view {
         assert_eq!(

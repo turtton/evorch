@@ -149,7 +149,6 @@ pub fn spawn_gui(notice: &Notice, config_dir: &Path) -> io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    #[cfg(target_os = "linux")]
     core_launcher::successor::EnvPolicy::current().apply(&mut command);
     command.spawn()
 }

@@ -7,7 +7,9 @@ an update after it is done.
 ## Adding an update target
 
 The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, `gui_suffix`,
-`core_suffix`, optional `resolve_timeout_secs`). When there is none, the tab says so.
+`core_suffix`, optional `resolve_timeout_secs`). When there is none, the tab says so. The two
+cases below are for Linux; a Mac writes its target by hand (see
+[On a Mac with Apple Silicon](#on-a-mac-with-apple-silicon)).
 
 - **Installed with Nix.** evorch looks at where the running GUI lives. If it is under
   `/nix/store`, the tab offers **Add Nix flake target…**. The form starts with
@@ -24,6 +26,38 @@ The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, 
   to build a matching GUI and core.
 
 Update targets cannot be saved from the web; edit `config.toml` or use the GUI.
+
+### On a Mac with Apple Silicon
+
+Update works on Apple Silicon Macs (aarch64-darwin) as it does on Linux: the tab builds the
+target, the core checks the new core before anything is stopped, the core stops cleanly, and the
+new core and window start. Intel Macs have no Update.
+
+- **No built-in target.** The flake has no macOS GUI package, so the tab does not offer
+  **Add Nix flake target…** and says to add a target to the configuration instead. Write the
+  update kind by hand, with an `argv` that builds a matching GUI and core for this Mac:
+
+  ```toml
+  [core.restart.targets.mac]
+  argv = ["/path/to/your/build-script", "{out_link}"]
+  gui_suffix = "bin/evorch-gui"
+  core_suffix = "bin/evorch-core"
+  ```
+
+  The build prints the output directory; `gui_suffix` and `core_suffix` name the two
+  executables below it. `{out_link}` is a path under `<config dir>/update/links/` that does not
+  exist yet. To keep the result after the Update (see [Cleaning up](#cleaning-up)), the script
+  creates a symbolic link to the output directory at that path, as `nix build --out-link` does;
+  a script that only prints the directory works too, and leaves no link.
+- **What is checked before the stop.** The new core is started once in a mode that only
+  describes itself (its platform and the database versions it can open), so a core that macOS
+  refuses to run (an invalid signature, a quarantined download) fails there, before anything
+  stops. The new GUI is only checked as a file, as on Linux; a GUI that macOS refuses to run fails
+  after the new core is up, and this window stays open and says so.
+- **What a stop guarantees on macOS.** A clean stop confirms that every process that stayed in a
+  tool's process group is gone, not that no process left its group
+  ([ADR 0054](adr/0054-core-restart-stop-and-update-on-macos.md)), the same level as
+  [the macOS sandbox](config/evorch-core.md#the-macos-sandbox-seatbelt).
 
 ## Restarting the core in place
 
@@ -62,7 +96,8 @@ from.
 
 ## Cleaning up
 
-Each successful Update leaves a link to its result under `<config dir>/update/links/`. It keeps
+Each successful Update leaves a link to its result under `<config dir>/update/links/` (a target
+written by hand leaves one only when its script creates the `{out_link}` symbolic link). It keeps
 the new build from being garbage collected, so the swap survives `nix-collect-garbage`. The next
 Update removes the previous link. To drop the last one yourself, delete the link and then run
 `nix-collect-garbage`; the link of an interrupted Update is left behind and can be deleted the

@@ -133,15 +133,19 @@ pub fn target_identity(path: &Path) -> io::Result<String> {
 /// # Errors
 /// The kernel did not answer.
 pub fn own_path() -> io::Result<PathBuf> {
+    process_path(std::process::id())
+}
+
+/// The path of the executable a process of this user was started from (`proc_pidpath`).
+///
+/// # Errors
+/// The process is gone or the kernel did not answer.
+pub fn process_path(pid: u32) -> io::Result<PathBuf> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?;
     let mut buffer = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the kernel writes at most `buffer.len()` bytes and NUL-terminates them.
-    let length = cvt(unsafe {
-        libc::proc_pidpath(
-            libc::getpid(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
-        )
-    })?;
+    let length =
+        cvt(unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) })?;
     if length <= 0 {
         return Err(io::Error::last_os_error());
     }

@@ -2198,6 +2198,13 @@ impl AgentRuntime {
         self.schedule_lane_deliveries(&thread);
         self.discord_owner_acted(&thread);
         self.candidate_owner_acted(&thread, run);
+        // The input was accepted although a lane of this lead may not be readable.
+        let (_, unreadable) = store
+            .handle
+            .lane_collection_view(&thread)
+            .map_err(LaneError::from)
+            .map_err(fail)?;
+        self.report_unreadable_collection_lanes(run, &unreadable);
         Ok(())
     }
     pub(crate) fn persist_lane_delivery_stop(&self, run: RunId) -> Result<(), crate::RuntimeError> {

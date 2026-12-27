@@ -2,10 +2,20 @@
 use super::*;
 use crate::quiesce::*;
 use std::collections::{BTreeMap, BTreeSet};
-use storage::recovery::{RecoveryManifestRecord, RecoveryMemberRecord};
+use storage::recovery::{
+    RecoveryClaimLoad, RecoveryLoad, RecoveryManifestRecord, RecoveryMemberRecord,
+};
 
 fn graph_error(reason: impl ToString) -> RuntimeError {
     crate::quiesce::runtime::error(reason)
+}
+fn planned_runs(store: &crate::RunStore, manifest_id: &str) -> Result<Vec<RunId>, RuntimeError> {
+    Ok(store
+        .with_database(|db| db.recovery_manifest_run_ids(manifest_id))
+        .map_err(graph_error)?
+        .into_iter()
+        .filter_map(|id| id.parse::<RunId>().ok())
+        .collect())
 }
 pub(super) fn snapshot_receipt(intent: &ResumeIntent) -> Option<storage::RunContextReceipt> {
     intent
@@ -545,15 +555,14 @@ impl AgentRuntime {
     }
     /// Read-only: candidates still require CURRENT authority. No automatic
     /// registration, provider call, claim consumption or activation occurs.
+    ///
+    /// A manifest's component does not depend on other manifests' candidate
+    /// results. Checks over a whole restart transaction belong to the adoption
+    /// proof (`require_recovery_manifest`) and run here and in
+    /// `recovery_plan_component` alike. A candidate condition added here that
+    /// spans groups must also be added there.
     pub fn recovery_plan(&self) -> Result<RecoveryPlan, RuntimeError> {
-        if !self.shared.dispatch_tails.capture_valid() {
-            return Err(graph_error("capture invalidated by terminal handoff"));
-        }
-        let store = self
-            .shared
-            .run_store
-            .get()
-            .ok_or_else(|| graph_error("no run store"))?;
+        let store = self.planning_store()?;
         let mut plan = RecoveryPlan::default();
         let mut covered = BTreeSet::new();
         let loads = store
@@ -563,221 +572,11 @@ impl AgentRuntime {
             .with_database(|db| db.recovery_claim_loads())
             .map_err(graph_error)?;
         for load in loads {
-            let id = load.manifest_id;
-            let component_runs: Vec<_> = store
-                .with_database(|db| db.recovery_manifest_run_ids(&id))
-                .map_err(graph_error)?
-                .into_iter()
-                .filter_map(|id| id.parse::<RunId>().ok())
-                .collect();
+            let component_runs = planned_runs(store, &load.manifest_id)?;
             if !load.record.as_ref().is_ok_and(|m| m.superseded) {
                 covered.extend(component_runs.iter().copied());
             }
-            let mut candidates = Vec::new();
-            let mut required = vec![RequiredRecoveryAuthority::CurrentConfiguration];
-            let check = (|| -> Result<(), RecoveryReason> {
-                let manifest = load.record.map_err(|problem| {
-                    if problem == storage::recovery::RecoveryProblem::UnsupportedFormat {
-                        RecoveryReason::UnknownSchema
-                    } else {
-                        RecoveryReason::CorruptComponent
-                    }
-                })?;
-                if manifest.superseded {
-                    return Err(RecoveryReason::SupersededManifest);
-                }
-                if !manifest.committed {
-                    return Err(RecoveryReason::PartialManifest);
-                }
-                if manifest.schema_version != 2 {
-                    return Err(RecoveryReason::UnknownSchema);
-                }
-                let records = manifest
-                    .members
-                    .iter()
-                    .map(|m| {
-                        serde_json::from_str::<RunRecoveryRecord>(&m.record_json)
-                            .map_err(|_| RecoveryReason::CorruptComponent)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if edges(&records) != manifest.edges {
-                    return Err(RecoveryReason::MissingEdge);
-                }
-                // A durable paused Stop increments the old revision. Identity and
-                // explicit Stop win over that expected conflict or PendingClaim.
-                for member in manifest.members.iter().filter(|m| m.resume) {
-                    let intent = store
-                        .with_database(|db| db.resume_intent(&member.run_id))
-                        .map_err(|_| RecoveryReason::CorruptComponent)?
-                        .ok_or(RecoveryReason::CorruptComponent)?;
-                    let intent = ResumeIntent::decode(intent)
-                        .map_err(|_| RecoveryReason::CorruptComponent)?;
-                    if intent.incarnation == member.incarnation {
-                        match intent.stop_reason {
-                            Some(StopReason::OperatorStopped) => {
-                                return Err(RecoveryReason::OperatorStopped);
-                            }
-                            Some(StopReason::Cancelled) => return Err(RecoveryReason::Cancelled),
-                            Some(StopReason::CliDisconnected) => {
-                                return Err(RecoveryReason::CliDisconnected);
-                            }
-                            _ => {}
-                        }
-                        if !intent.active {
-                            return Err(RecoveryReason::Terminal);
-                        }
-                    }
-                }
-                for (_, claim) in claims.iter().filter(|(manifest, _)| manifest == &id) {
-                    let claim = claim
-                        .as_ref()
-                        .map_err(|_| RecoveryReason::CorruptComponent)?;
-                    if !matches!(claim.state, RecoveryClaimState::Released { .. }) {
-                        return Err(RecoveryReason::PendingClaim);
-                    }
-                }
-                for (member, r) in manifest.members.iter().zip(&records) {
-                    if r.version != 1
-                        || member.run_id != r.run_id.to_string()
-                        || member.incarnation != r.old_incarnation
-                        || member.intent_revision != r.intent_revision
-                    {
-                        return Err(RecoveryReason::CorruptComponent);
-                    }
-                    let (row, revision, snapshot) = store
-                        .with_database(|db| {
-                            Ok((
-                                db.resume_intent(&member.run_id)?,
-                                db.resume_intent_revision(&member.run_id)?,
-                                db.run_context(&member.run_id)?,
-                            ))
-                        })
-                        .map_err(|_| RecoveryReason::CorruptComponent)?;
-                    let intent = ResumeIntent::decode(row.ok_or(RecoveryReason::CorruptComponent)?)
-                        .map_err(|_| RecoveryReason::CorruptComponent)?;
-                    if revision != Some(member.intent_revision)
-                        || intent.incarnation != member.incarnation
-                    {
-                        return Err(RecoveryReason::IntentRevisionConflict);
-                    }
-                    if !intent.active || intent.stop_reason.is_some() {
-                        let reason = match intent.stop_reason {
-                            Some(StopReason::OperatorStopped) => RecoveryReason::OperatorStopped,
-                            Some(StopReason::Cancelled) => RecoveryReason::Cancelled,
-                            Some(StopReason::CliDisconnected) => RecoveryReason::CliDisconnected,
-                            _ => RecoveryReason::Terminal,
-                        };
-                        plan.report.skipped.push(RecoveryOutcome {
-                            manifest_id: Some(id.clone()),
-                            runs: vec![r.run_id],
-                            reason,
-                        });
-                        continue;
-                    }
-                    if !member.resume {
-                        return Err(RecoveryReason::CorruptComponent);
-                    }
-                    if intent.parent_run_id != r.parent || intent.role != r.role {
-                        return Err(RecoveryReason::CorruptComponent);
-                    }
-                    if !intent.tool_intent.is_empty() {
-                        return Err(RecoveryReason::UnconfirmedEffects);
-                    }
-                    if intent.checkpoint.as_ref().is_some_and(|c| {
-                        c.boundary == crate::checkpoint::CheckpointBoundary::ToolsWaiting
-                    }) != !r.waits.is_empty()
-                    {
-                        return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
-                    }
-                    if !r.waits.is_empty() && snapshot.is_none() {
-                        return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
-                    }
-                    if let Some(receipt) = &member.snapshot {
-                        let snapshot = snapshot.ok_or(RecoveryReason::MissingSnapshot)?;
-                        if crate::restore::validate_recovery_waits(&snapshot, &r.waits).is_err() {
-                            return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
-                        }
-                        if !receipt.matches(&snapshot) {
-                            return Err(RecoveryReason::MissingSnapshot);
-                        }
-                        let d: crate::restore::RunRestoreDescriptor =
-                            serde_json::from_str(&snapshot.config_json)
-                                .map_err(|_| RecoveryReason::CorruptComponent)?;
-                        if d.non_restorable_reason.as_deref() == Some("snapshot_consumed") {
-                            return Err(RecoveryReason::SnapshotConsumed);
-                        }
-                    } else if intent.initial_input.is_none() {
-                        return Err(RecoveryReason::MissingSnapshot);
-                    }
-                    let root = records
-                        .iter()
-                        .find(|root| root.run_id == r.root && root.parent.is_none())
-                        .ok_or(RecoveryReason::MissingEdge)?;
-                    if r.recipe.policy != root.recipe.policy {
-                        return Err(RecoveryReason::CorruptComponent);
-                    }
-                    match &root.recipe.policy {
-                        ResumePolicy::CoreOwned | ResumePolicy::CoreOwnedArchivedWaiting { .. } => {
-                        }
-                        ResumePolicy::CliInvocation { .. } => {
-                            required.push(RequiredRecoveryAuthority::CliContinuity);
-                            return Err(RecoveryReason::CliContinuityRequired);
-                        }
-                        ResumePolicy::Unsupported => return Err(RecoveryReason::UnknownOwnership),
-                    }
-                    if r.recipe.settings_reference
-                        != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE
-                    {
-                        return Err(RecoveryReason::CurrentSettingsRequired);
-                    }
-                    candidates.push(r.run_id);
-                }
-                Ok(())
-            })();
-            match check {
-                Ok(()) => {
-                    if !candidates.is_empty()
-                        && !store
-                            .with_database(|db| db.restart_for_manifest(&id))
-                            .is_ok_and(|tx| tx.is_none())
-                        && self.require_recovery_manifest(&id).is_err()
-                    {
-                        plan.report.blocked.push(RecoveryOutcome {
-                            manifest_id: Some(id),
-                            runs: component_runs,
-                            reason: RecoveryReason::PlannedAdoptionRequired,
-                        });
-                    } else if !candidates.is_empty() {
-                        plan.components.push(RecoveryComponent {
-                            manifest_id: id,
-                            runs: candidates,
-                            required_authority: required,
-                        });
-                    }
-                }
-                Err(reason)
-                    if matches!(
-                        reason,
-                        RecoveryReason::SupersededManifest
-                            | RecoveryReason::IntentRevisionConflict
-                            | RecoveryReason::OperatorStopped
-                            | RecoveryReason::Cancelled
-                            | RecoveryReason::CliDisconnected
-                            | RecoveryReason::Terminal
-                    ) =>
-                {
-                    plan.report.skipped.push(RecoveryOutcome {
-                        manifest_id: Some(id),
-                        runs: component_runs,
-                        reason,
-                    });
-                }
-                Err(reason) => plan.report.blocked.push(RecoveryOutcome {
-                    manifest_id: Some(id),
-                    runs: component_runs,
-                    reason,
-                }),
-            }
+            self.plan_manifest(store, load, component_runs, &claims, &mut plan);
         }
         // Legacy/crash intents without a committed manifest are never candidates.
         // Every stored row is still decoded (a corrupt row must be reported even when a
@@ -806,5 +605,249 @@ impl AgentRuntime {
             })
             .map_err(graph_error)?;
         Ok(plan)
+    }
+    /// The component `recovery_plan()` would list for this manifest, through the
+    /// same per-manifest check. It does not depend on other manifests' candidate
+    /// results, but keeps the whole-transaction checks the manifest's adoption
+    /// proof requires (`require_recovery_manifest`: planned capture digest /
+    /// adopted clean stop). It reports nothing: intents without a committed
+    /// manifest are only reported by `recovery_plan()`.
+    pub fn recovery_plan_component(
+        &self,
+        manifest_id: &str,
+    ) -> Result<Option<RecoveryComponent>, RuntimeError> {
+        let store = self.planning_store()?;
+        let load = store
+            .with_database(|db| db.recovery_manifest(manifest_id))
+            .map_err(graph_error)?;
+        let claims = store
+            .with_database(|db| db.recovery_claim_loads())
+            .map_err(graph_error)?;
+        let component_runs = planned_runs(store, manifest_id)?;
+        let mut plan = RecoveryPlan::default();
+        self.plan_manifest(store, load, component_runs, &claims, &mut plan);
+        Ok(plan.components.pop())
+    }
+    fn planning_store(&self) -> Result<&crate::RunStore, RuntimeError> {
+        if !self.shared.dispatch_tails.capture_valid() {
+            return Err(graph_error("capture invalidated by terminal handoff"));
+        }
+        self.shared
+            .run_store
+            .get()
+            .ok_or_else(|| graph_error("no run store"))
+    }
+    /// Judges one manifest of a plan and appends what it finds to `plan`.
+    fn plan_manifest(
+        &self,
+        store: &crate::RunStore,
+        load: RecoveryLoad,
+        component_runs: Vec<RunId>,
+        claims: &[RecoveryClaimLoad],
+        plan: &mut RecoveryPlan,
+    ) {
+        let id = load.manifest_id;
+        let mut candidates = Vec::new();
+        let mut required = vec![RequiredRecoveryAuthority::CurrentConfiguration];
+        let check = (|| -> Result<(), RecoveryReason> {
+            let manifest = load.record.map_err(|problem| {
+                if problem == storage::recovery::RecoveryProblem::UnsupportedFormat {
+                    RecoveryReason::UnknownSchema
+                } else {
+                    RecoveryReason::CorruptComponent
+                }
+            })?;
+            if manifest.superseded {
+                return Err(RecoveryReason::SupersededManifest);
+            }
+            if !manifest.committed {
+                return Err(RecoveryReason::PartialManifest);
+            }
+            if manifest.schema_version != 2 {
+                return Err(RecoveryReason::UnknownSchema);
+            }
+            let records = manifest
+                .members
+                .iter()
+                .map(|m| {
+                    serde_json::from_str::<RunRecoveryRecord>(&m.record_json)
+                        .map_err(|_| RecoveryReason::CorruptComponent)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if edges(&records) != manifest.edges {
+                return Err(RecoveryReason::MissingEdge);
+            }
+            // A durable paused Stop increments the old revision. Identity and
+            // explicit Stop win over that expected conflict or PendingClaim.
+            for member in manifest.members.iter().filter(|m| m.resume) {
+                let intent = store
+                    .with_database(|db| db.resume_intent(&member.run_id))
+                    .map_err(|_| RecoveryReason::CorruptComponent)?
+                    .ok_or(RecoveryReason::CorruptComponent)?;
+                let intent =
+                    ResumeIntent::decode(intent).map_err(|_| RecoveryReason::CorruptComponent)?;
+                if intent.incarnation == member.incarnation {
+                    match intent.stop_reason {
+                        Some(StopReason::OperatorStopped) => {
+                            return Err(RecoveryReason::OperatorStopped);
+                        }
+                        Some(StopReason::Cancelled) => return Err(RecoveryReason::Cancelled),
+                        Some(StopReason::CliDisconnected) => {
+                            return Err(RecoveryReason::CliDisconnected);
+                        }
+                        _ => {}
+                    }
+                    if !intent.active {
+                        return Err(RecoveryReason::Terminal);
+                    }
+                }
+            }
+            for (_, claim) in claims.iter().filter(|(manifest, _)| manifest == &id) {
+                let claim = claim
+                    .as_ref()
+                    .map_err(|_| RecoveryReason::CorruptComponent)?;
+                if !matches!(claim.state, RecoveryClaimState::Released { .. }) {
+                    return Err(RecoveryReason::PendingClaim);
+                }
+            }
+            for (member, r) in manifest.members.iter().zip(&records) {
+                if r.version != 1
+                    || member.run_id != r.run_id.to_string()
+                    || member.incarnation != r.old_incarnation
+                    || member.intent_revision != r.intent_revision
+                {
+                    return Err(RecoveryReason::CorruptComponent);
+                }
+                let (row, revision, snapshot) = store
+                    .with_database(|db| {
+                        Ok((
+                            db.resume_intent(&member.run_id)?,
+                            db.resume_intent_revision(&member.run_id)?,
+                            db.run_context(&member.run_id)?,
+                        ))
+                    })
+                    .map_err(|_| RecoveryReason::CorruptComponent)?;
+                let intent = ResumeIntent::decode(row.ok_or(RecoveryReason::CorruptComponent)?)
+                    .map_err(|_| RecoveryReason::CorruptComponent)?;
+                if revision != Some(member.intent_revision)
+                    || intent.incarnation != member.incarnation
+                {
+                    return Err(RecoveryReason::IntentRevisionConflict);
+                }
+                if !intent.active || intent.stop_reason.is_some() {
+                    let reason = match intent.stop_reason {
+                        Some(StopReason::OperatorStopped) => RecoveryReason::OperatorStopped,
+                        Some(StopReason::Cancelled) => RecoveryReason::Cancelled,
+                        Some(StopReason::CliDisconnected) => RecoveryReason::CliDisconnected,
+                        _ => RecoveryReason::Terminal,
+                    };
+                    plan.report.skipped.push(RecoveryOutcome {
+                        manifest_id: Some(id.clone()),
+                        runs: vec![r.run_id],
+                        reason,
+                    });
+                    continue;
+                }
+                if !member.resume {
+                    return Err(RecoveryReason::CorruptComponent);
+                }
+                if intent.parent_run_id != r.parent || intent.role != r.role {
+                    return Err(RecoveryReason::CorruptComponent);
+                }
+                if !intent.tool_intent.is_empty() {
+                    return Err(RecoveryReason::UnconfirmedEffects);
+                }
+                if intent.checkpoint.as_ref().is_some_and(|c| {
+                    c.boundary == crate::checkpoint::CheckpointBoundary::ToolsWaiting
+                }) != !r.waits.is_empty()
+                {
+                    return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
+                }
+                if !r.waits.is_empty() && snapshot.is_none() {
+                    return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
+                }
+                if let Some(receipt) = &member.snapshot {
+                    let snapshot = snapshot.ok_or(RecoveryReason::MissingSnapshot)?;
+                    if crate::restore::validate_recovery_waits(&snapshot, &r.waits).is_err() {
+                        return Err(RecoveryReason::UnfinishedWaitUnsupportedIn06a);
+                    }
+                    if !receipt.matches(&snapshot) {
+                        return Err(RecoveryReason::MissingSnapshot);
+                    }
+                    let d: crate::restore::RunRestoreDescriptor =
+                        serde_json::from_str(&snapshot.config_json)
+                            .map_err(|_| RecoveryReason::CorruptComponent)?;
+                    if d.non_restorable_reason.as_deref() == Some("snapshot_consumed") {
+                        return Err(RecoveryReason::SnapshotConsumed);
+                    }
+                } else if intent.initial_input.is_none() {
+                    return Err(RecoveryReason::MissingSnapshot);
+                }
+                let root = records
+                    .iter()
+                    .find(|root| root.run_id == r.root && root.parent.is_none())
+                    .ok_or(RecoveryReason::MissingEdge)?;
+                if r.recipe.policy != root.recipe.policy {
+                    return Err(RecoveryReason::CorruptComponent);
+                }
+                match &root.recipe.policy {
+                    ResumePolicy::CoreOwned | ResumePolicy::CoreOwnedArchivedWaiting { .. } => {}
+                    ResumePolicy::CliInvocation { .. } => {
+                        required.push(RequiredRecoveryAuthority::CliContinuity);
+                        return Err(RecoveryReason::CliContinuityRequired);
+                    }
+                    ResumePolicy::Unsupported => return Err(RecoveryReason::UnknownOwnership),
+                }
+                if r.recipe.settings_reference != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE {
+                    return Err(RecoveryReason::CurrentSettingsRequired);
+                }
+                candidates.push(r.run_id);
+            }
+            Ok(())
+        })();
+        match check {
+            Ok(()) => {
+                if !candidates.is_empty()
+                    && !store
+                        .with_database(|db| db.restart_for_manifest(&id))
+                        .is_ok_and(|tx| tx.is_none())
+                    && self.require_recovery_manifest(&id).is_err()
+                {
+                    plan.report.blocked.push(RecoveryOutcome {
+                        manifest_id: Some(id),
+                        runs: component_runs,
+                        reason: RecoveryReason::PlannedAdoptionRequired,
+                    });
+                } else if !candidates.is_empty() {
+                    plan.components.push(RecoveryComponent {
+                        manifest_id: id,
+                        runs: candidates,
+                        required_authority: required,
+                    });
+                }
+            }
+            Err(reason)
+                if matches!(
+                    reason,
+                    RecoveryReason::SupersededManifest
+                        | RecoveryReason::IntentRevisionConflict
+                        | RecoveryReason::OperatorStopped
+                        | RecoveryReason::Cancelled
+                        | RecoveryReason::CliDisconnected
+                        | RecoveryReason::Terminal
+                ) =>
+            {
+                plan.report.skipped.push(RecoveryOutcome {
+                    manifest_id: Some(id),
+                    runs: component_runs,
+                    reason,
+                });
+            }
+            Err(reason) => plan.report.blocked.push(RecoveryOutcome {
+                manifest_id: Some(id),
+                runs: component_runs,
+                reason,
+            }),
+        }
     }
 }

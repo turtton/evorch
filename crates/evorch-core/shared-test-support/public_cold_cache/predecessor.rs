@@ -170,8 +170,7 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                 driver.control_drain(),
                 ProductOptions::new(config.clone(), false),
             );
-            // The Update that needs it is Linux-only (ADR 0054 step 6).
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             if std::env::var_os(ADMIN_ENV).is_some() {
                 backend.install_management_for_fixture(&host, &driver, &exit);
             }
