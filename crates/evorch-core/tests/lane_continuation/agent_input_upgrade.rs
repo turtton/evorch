@@ -42,7 +42,7 @@ fn history_query(thread: &str, run: Option<RunId>) -> RequestBody {
 }
 
 impl Core {
-    fn history(&self, thread: &str, run: Option<RunId>) -> Vec<CommittedMessage> {
+    pub(super) fn history(&self, thread: &str, run: Option<RunId>) -> Vec<CommittedMessage> {
         let reply = self.request("history", history_query(thread, run));
         let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::CommittedHistory(
             page,
@@ -67,7 +67,7 @@ impl Core {
     }
 
     /// Waits for the child `parent` delegates to, until it and its parent are both idle.
-    async fn idle_child_of(&mut self, parent: RunId) -> RunId {
+    pub(super) async fn idle_child_of(&mut self, parent: RunId) -> RunId {
         let parent = parent.to_string();
         let mut child = None;
         let mut idle = std::collections::HashSet::new();
@@ -104,7 +104,7 @@ impl Core {
 
     /// Receives events until `run` was sent a request containing `needle` and its turn is over.
     /// A child restored by its parent's message ends after that turn instead of waiting again.
-    async fn turn_with(&mut self, run: RunId, needle: &str) {
+    pub(super) async fn turn_with(&mut self, run: RunId, needle: &str) {
         let run = run.to_string();
         loop {
             if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
