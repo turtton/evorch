@@ -442,6 +442,27 @@ fn s06_waiving_leaves_a_running_environment_counted() {
 }
 
 #[test]
+fn s06_an_outcome_after_a_waiver_still_applies() {
+    for resolving in [Evidence::DefinitiveEffect, Evidence::ProvenNoOp] {
+        let (mut bench, a) = unknown_create(QUEUE);
+        let id = ObligationId::Start(a.clone());
+        bench.waive(&id).expect("unknown");
+
+        bench.apply(vec![outcome(&a, Evidence::Unknown)]);
+        assert_eq!(bench.total(), 0, "the waiver stays");
+        bench.apply(vec![outcome(&a, resolving)]);
+        assert!(
+            bench.book.snapshot().obligations.is_empty(),
+            "{resolving:?}"
+        );
+        assert_eq!(
+            bench.rejected(vec![outcome(&a, resolving)]),
+            EventError::UnknownStart
+        );
+    }
+}
+
+#[test]
 fn s06b_another_obligation_of_the_same_name_keeps_counting() {
     let mut bench = Bench::new(FixedLimits::new(1, QUEUE));
     let (first, reservation) = bench.start("a", "x", "env-a");
