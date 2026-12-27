@@ -529,7 +529,6 @@ fn each_protection_still_holds_the_representative_family_and_no_protection_confi
     );
 }
 
-const MIB2: usize = 2 * 1024 * 1024;
 fn returned_at_least(len: usize) -> bool {
     observed()
         .iter()
@@ -543,21 +542,23 @@ fn started_with_prefix(prefix: &str) -> bool {
 
 #[test]
 fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_followed() {
-    let huge = "h".repeat(MIB2);
-    // (a) a child of ra with a 2 MiB run ID
+    // Larger than the whole default byte budget.
+    let huge_len = OnlineBudget::default().side_effect_bytes as usize + 1024 * 1024;
+    let huge = "h".repeat(huge_len);
+    // (a) a child of ra with an oversized run ID
     let (db, _) = fixture();
     ledger(&db, Some(&huge), Some("ra"), 1);
     let over = got(&db, "a", OnlineBudget::default()).over();
     assert_eq!(over.reason, "SideEffectByteBudget");
     assert_eq!((over.table, over.key), ("usage_requests", "run_id"));
-    assert!(limit_used(&over).1 >= MIB2 as u64);
-    assert!(!returned_at_least(MIB2));
+    assert!(limit_used(&over).1 >= huge_len as u64);
+    assert!(!returned_at_least(huge_len));
     assert!(!started_with_prefix("hhhh"));
     // The nodes expanded before it were completed.
     assert!(observed().contains(&Observed::Walk("ra".into())));
     held_without_a_seal(&db, "a", OnlineBudget::default(), "SideEffectByteBudget");
 
-    // (b) the ledger parent of a member is 2 MiB
+    // (b) the ledger parent of a member is oversized
     let (db, _) = fixture();
     saved(&db, "c1", Some("ra"));
     bind(&db, "c1", "a");
@@ -565,19 +566,19 @@ fn an_oversized_identifier_is_refused_per_target_without_being_returned_or_follo
     let over = got(&db, "a", OnlineBudget::default()).over();
     assert_eq!(over.reason, "SideEffectByteBudget");
     assert_eq!((over.table, over.key), ("usage_requests", "parent_run_id"));
-    assert!(limit_used(&over).1 >= MIB2 as u64);
-    assert!(!returned_at_least(MIB2));
+    assert!(limit_used(&over).1 >= huge_len as u64);
+    assert!(!returned_at_least(huge_len));
     assert!(!started_with_prefix("hhhh"));
     held_without_a_seal(&db, "a", OnlineBudget::default(), "SideEffectByteBudget");
 
-    // (c) the seed is a lane thread whose root's ledger parent is 2 MiB
+    // (c) the seed is a lane thread whose root's ledger parent is oversized
     let (db, _) = fixture();
     lane(&db, "lt", "lr");
     ledger(&db, Some("lr"), Some(&huge), 1);
     let over = got(&db, "lt", OnlineBudget::default()).over();
     assert_eq!(over.reason, "SideEffectByteBudget");
     assert_eq!((over.table, over.key), ("usage_requests", "parent_run_id"));
-    assert!(!returned_at_least(MIB2));
+    assert!(!returned_at_least(huge_len));
     assert!(!started_with_prefix("hhhh"));
     held_without_a_seal(&db, "lt", OnlineBudget::default(), "SideEffectByteBudget");
 }

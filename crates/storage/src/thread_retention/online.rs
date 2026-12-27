@@ -13,15 +13,17 @@ pub struct OnlineBudget {
     /// (reverse links and walk fallbacks); each run is read at most once per evaluation.
     pub ledger_scan_rows: u64,
 }
+/// The edge, ledger-row and side-effect limits were measured on real families (#1517 P0).
+/// Measure again before changing them.
 impl Default for OnlineBudget {
     fn default() -> Self {
         Self {
             members: 1_024,
-            edges: 2_048,
+            edges: 16_384,
             tasks: 256,
-            side_effect_rows: 1_024,
-            side_effect_bytes: 1024 * 1024,
-            ledger_scan_rows: 16_384,
+            side_effect_rows: 4_096,
+            side_effect_bytes: 4 * 1024 * 1024,
+            ledger_scan_rows: 131_072,
         }
     }
 }
