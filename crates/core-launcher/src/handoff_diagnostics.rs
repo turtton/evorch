@@ -9,10 +9,10 @@ pub mod reconnect;
 #[cfg(test)]
 #[path = "handoff_diagnostics/reconnect_tests.rs"]
 mod reconnect_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use core_instance::{ConfigIdentity, handoff::receipt::RestartBootReceipt};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum BootDiagnostic {
     Missing,
@@ -21,7 +21,7 @@ pub enum BootDiagnostic {
     Historical(RestartBootReceipt),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub fn read_boot_diagnostic(
     config: &ConfigIdentity,
     transaction_id: &str,
@@ -42,7 +42,10 @@ pub fn read_boot_diagnostic(
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod tests {
     use super::*;
     #[test]
@@ -63,6 +66,14 @@ mod tests {
             read_boot_diagnostic(&config, "old", 1, 2),
             BootDiagnostic::Historical(receipt.clone())
         );
+        // Each of the transaction and the two epochs alone makes the receipt historical.
+        for (transaction, predecessor, successor) in [("old", 1, 2), ("tx", 2, 2), ("tx", 1, 3)] {
+            assert_eq!(
+                read_boot_diagnostic(&config, transaction, predecessor, successor),
+                BootDiagnostic::Historical(receipt.clone()),
+                "{transaction} {predecessor} {successor}"
+            );
+        }
         assert_eq!(
             read_boot_diagnostic(&config, "tx", 2, 3),
             BootDiagnostic::Historical(receipt)
