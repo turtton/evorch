@@ -22,6 +22,7 @@ pub mod restart;
 ))]
 #[path = "../shared-test-support/signal_entry.rs"]
 pub(crate) mod signal_test_entry;
+pub mod startup_gate;
 pub mod startup_timing;
 // The shared entry shim names the darwin mask by crate name, in this crate's tests and in the
 // integration tests alike.

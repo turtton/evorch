@@ -1,12 +1,15 @@
 use super::*;
+use crate::startup_gate::Progress;
 use std::collections::{BTreeMap, BTreeSet};
 use storage::recovery::restart::clean_stop::ColdSealRejection;
 use storage::recovery::restart::{RestartDisposition, RestartMutation};
 use workbench_host::bootstrap::BootstrapError;
+use workbench_protocol::handshake::StartupStep;
 
 struct ProductColdRecovery(
     Arc<core_instance::Instance>,
     crate::lifecycle::shutdown_watchdog::Observer,
+    Progress,
 );
 
 impl CoreGraphRecovery {
@@ -16,7 +19,22 @@ impl CoreGraphRecovery {
         instance: Arc<core_instance::Instance>,
         teardown: crate::lifecycle::shutdown_watchdog::Observer,
     ) -> impl CoreStartupHook {
-        ProductColdRecovery(instance, teardown)
+        // Reported to nobody: no connection subscribes to it.
+        let unobserved = Progress::new(
+            crate::startup_timing::ServeClock::start(),
+            StartupStep::PreparingRecovery,
+        );
+        Self::for_cold_product_with_progress(instance, teardown, unobserved)
+    }
+
+    /// [`Self::for_cold_product`] that reports the recovery to `progress`, and
+    /// fails it as the internal cleanup of a failed activation begins.
+    pub fn for_cold_product_with_progress(
+        instance: Arc<core_instance::Instance>,
+        teardown: crate::lifecycle::shutdown_watchdog::Observer,
+        progress: Progress,
+    ) -> impl CoreStartupHook {
+        ProductColdRecovery(instance, teardown, progress)
     }
 }
 
@@ -26,10 +44,17 @@ impl CoreStartupHook for ProductColdRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, product_resume(), Some(self.0.clone()))
+        start_recovery(
+            inputs,
+            services,
+            product_resume(),
+            Some(self.0.clone()),
+            Some(self.2.clone()),
+        )
     }
     fn teardown_started(&self) {
         self.1.teardown_started();
+        self.2.fail();
     }
 }
 
@@ -294,8 +319,11 @@ fn adopt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::HostBackend;
     use crate::lifecycle::shutdown_watchdog::test_clock::{self, TestClock};
+    use crate::startup_gate::{EarlyAccept, tests::Client};
     use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost};
+    use workbench_protocol::handshake::HandshakeReply;
 
     #[tokio::test]
     async fn product_cold_start_records_an_old_seals_storage_version_mismatch() {
@@ -666,9 +694,29 @@ mod tests {
             Ok(())
         });
         let observer = TestClock::default().observer();
-        let hook = CoreGraphRecovery::for_cold_product(instance, observer.clone());
+        let progress = startup_progress();
+        let backend = Arc::new(HostBackend::new(
+            host.host.clone(),
+            instance.identity.clone(),
+        ));
+        let path = dir.sockets().join("startup.sock");
+        let early = EarlyAccept::start(
+            tokio::net::UnixListener::bind(&path).unwrap(),
+            backend.clone(),
+            progress.subscribe(),
+        );
+        let mut held = Client::hello(&path, "held").await;
+        held.starting().await;
+        let hook = CoreGraphRecovery::for_cold_product_with_progress(
+            instance.clone(),
+            observer.clone(),
+            progress,
+        );
         let (activation, armed) = tokio::join!(host.activate_cold_product(&hook), async {
             started.await.unwrap();
+            // The cleanup is still held open: the connection has already ended,
+            // without an answer.
+            assert_eq!(held.reply().await, None);
             let armed = test_clock::deadline(&observer);
             release.send(()).unwrap();
             armed
@@ -678,6 +726,124 @@ mod tests {
             test_clock::parts(armed),
             (test_clock::NORMAL_NS, test_clock::Kind::Normal)
         );
+        early.abort().await;
+        assert_eq!(Arc::strong_count(&backend), 1);
+    }
+
+    fn startup_progress() -> Progress {
+        Progress::new(
+            crate::startup_timing::ServeClock::start(),
+            StartupStep::PreparingRecovery,
+        )
+    }
+
+    /// The number of components in the steps of one whole start.
+    fn assert_recovery_steps(steps: &[StartupStep]) -> usize {
+        let [
+            StartupStep::PreparingRecovery,
+            restoring @ ..,
+            StartupStep::StartingServices,
+        ] = steps
+        else {
+            panic!("unexpected steps: {steps:?}");
+        };
+        let total = restoring.len();
+        for (index, step) in restoring.iter().enumerate() {
+            assert_eq!(
+                *step,
+                StartupStep::RestoringWork {
+                    current: u32::try_from(index + 1).unwrap(),
+                    total: u32::try_from(total).unwrap(),
+                }
+            );
+        }
+        total
+    }
+
+    #[tokio::test]
+    async fn a_cold_start_with_nothing_to_restore_reports_no_component() {
+        let dir = test_socket_dir::SplitDir::new();
+        let (instance, mut host) = open_cold(&dir).await;
+        let progress = startup_progress();
+        let hook = CoreGraphRecovery::for_cold_product_with_progress(
+            instance,
+            TestClock::default().observer(),
+            progress.clone(),
+        );
+        host.activate_cold_product(&hook).await.unwrap();
+        assert_eq!(assert_recovery_steps(&progress.recorded()), 0);
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cold_start_reports_each_component_it_restores() {
+        let dir = test_socket_dir::SplitDir::new();
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let storage = storage::StorageConfig {
+            db_path: dir.path().join("evorch-events.db"),
+            ..Default::default()
+        };
+        let current = *storage::supported_schema_versions().unwrap().end();
+        let previous = storage::Storage::open(storage).unwrap();
+        let unreadable = String::from("{\"unknown\":\"format\"}");
+        seal_fixture(
+            &previous.handle(),
+            config.identity(),
+            current,
+            &[
+                (77, "first-component", unreadable.clone()),
+                (78, "second-component", unreadable),
+            ],
+        );
+        previous.close();
+        let (instance, mut host) = open_cold(&dir).await;
+        let progress = startup_progress();
+        let hook = CoreGraphRecovery::for_cold_product_with_progress(
+            instance,
+            TestClock::default().observer(),
+            progress.clone(),
+        );
+        host.activate_cold_product(&hook).await.unwrap();
+        assert!(assert_recovery_steps(&progress.recorded()) > 0);
+        host.shutdown().await.unwrap();
+    }
+
+    // With one async worker, the synchronous recovery leaves it free: a client
+    // is accepted and answered while the scan is blocked. Running the scan in
+    // place would never deliver the step, and the test would not finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocked_recovery_scan_does_not_stop_the_startup_handshake() {
+        let dir = test_socket_dir::SplitDir::new();
+        let (instance, mut host) = open_cold(&dir).await;
+        let progress = startup_progress();
+        let backend = Arc::new(HostBackend::new(
+            host.host.clone(),
+            instance.identity.clone(),
+        ));
+        let path = dir.sockets().join("startup.sock");
+        let early = EarlyAccept::start(
+            tokio::net::UnixListener::bind(&path).unwrap(),
+            backend,
+            progress.subscribe(),
+        );
+        let (at_scan, release) = progress.hold_before_scan();
+        let hook = CoreGraphRecovery::for_cold_product_with_progress(
+            instance,
+            TestClock::default().observer(),
+            progress,
+        );
+        let (activation, ()) = tokio::join!(host.activate_cold_product(&hook), async {
+            at_scan.await.unwrap();
+            let mut client = Client::hello(&path, "during-scan").await;
+            assert_eq!(
+                client.reply().await,
+                Some(HandshakeReply::Starting(StartupStep::PreparingRecovery))
+            );
+            release.send(()).unwrap();
+        });
+        activation.unwrap();
+        early.abort().await;
+        host.shutdown().await.unwrap();
     }
 
     async fn open_cold(

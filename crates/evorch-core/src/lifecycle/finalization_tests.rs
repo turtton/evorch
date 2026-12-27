@@ -664,3 +664,159 @@ async fn control_drain_stops_endpoint_republishing_before_the_handoff() {
     assert_eq!(record.epoch, booted);
     host.shutdown().await.unwrap();
 }
+
+/// A held connection, as `serve()` accepts it while the core starts.
+async fn held_startup(
+    dir: &test_socket_dir::SplitDir,
+    backend: &Arc<HostBackend>,
+    progress: &crate::startup_gate::Progress,
+) -> (
+    crate::startup_gate::EarlyAccept,
+    std::path::PathBuf,
+    crate::startup_gate::tests::Client,
+) {
+    let path = dir.sockets().join("startup.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let early =
+        crate::startup_gate::EarlyAccept::start(listener, backend.clone(), progress.subscribe());
+    let mut client = crate::startup_gate::tests::Client::hello(&path, "held").await;
+    client.starting().await;
+    (early, path, client)
+}
+fn startup_progress() -> crate::startup_gate::Progress {
+    crate::startup_gate::Progress::new(
+        crate::startup_timing::ServeClock::start(),
+        workbench_protocol::handshake::StartupStep::PreparingRecovery,
+    )
+}
+
+// A connection handed over keeps the loop's rules: it ends with the loop's
+// shutdown, and a panic while starting fails the control drain's reply only.
+#[tokio::test]
+async fn adopted_connections_end_with_the_loop_and_their_panic_fails_only_the_drain() {
+    use crate::startup_gate::tests::Client;
+    use workbench_protocol::handshake::HandshakeReply;
+    if masked_child().await {
+        return;
+    }
+    let dir = test_socket_dir::SplitDir::new();
+    let mut host = boot(&dir).await;
+    let mut driver = LifecycleDriver::new(&host);
+    let (context, signals, backend) = context(&dir, &host, &driver);
+    let progress = startup_progress();
+    let (early, path, mut held) = held_startup(&dir, &backend, &progress).await;
+    progress.panic_next_held_connection();
+    let mut panicked = Client::hello(&path, "panicked").await;
+    assert_eq!(panicked.reply().await, None);
+    // Accepting another one first reaps the panicked task.
+    let mut later = Client::hello(&path, "later").await;
+    later.starting().await;
+    let (listener, adopted) = early.finish().await.unwrap();
+    assert!(adopted.failure.is_some());
+    driver.adopt_connections(adopted);
+    progress.ready();
+    let control = driver.control_drain();
+    let (reply, drained) = oneshot::channel();
+    let action = async {
+        assert!(matches!(
+            held.reply().await,
+            Some(HandshakeReply::Accepted(_))
+        ));
+        control
+            .0
+            .send(crate::lifecycle::control::Request {
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+                reply,
+            })
+            .unwrap();
+        assert!(
+            drained.await.unwrap().is_err(),
+            "the drain reports the panic"
+        );
+        signal();
+        // Frames of the goodbye may precede the end of the stream.
+        tokio::io::copy(&mut held.0, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    };
+    let running = driver.run_owned_with_web(&mut host, backend, listener, None, signals, &context);
+    let (outcome, ()) = tokio::join!(running, action);
+    outcome.unwrap();
+    host.shutdown().await.unwrap();
+}
+
+// The loop refuses to start after `ready`: a handed-over connection may be
+// running a job, which the reaping waits for instead of detaching it.
+#[tokio::test]
+async fn reaping_unstarted_connections_waits_for_their_running_job() {
+    use workbench_protocol::{
+        envelope::{RequestBody, RequestEnvelope},
+        framing::encode_frame,
+        handshake::HandshakeReply,
+        ids::{RequestId, SessionId},
+        namespaces::LifecycleQuery,
+        queries::Query,
+    };
+    if masked_child().await {
+        return;
+    }
+    let dir = test_socket_dir::SplitDir::new();
+    let mut host = boot(&dir).await;
+    let mut driver = LifecycleDriver::new(&host);
+    let (context, signals, backend) = context(&dir, &host, &driver);
+    let progress = startup_progress();
+    let (early, _path, mut client) = held_startup(&dir, &backend, &progress).await;
+    let (listener, adopted) = early.finish().await.unwrap();
+    driver.adopt_connections(adopted);
+    progress.ready();
+    assert!(matches!(
+        client.reply().await,
+        Some(HandshakeReply::Accepted(_))
+    ));
+    let gate = backend
+        .blocking_hooks
+        .lock()
+        .unwrap()
+        .hold(crate::blocking::Job::Request, false);
+    let request = RequestEnvelope {
+        request_id: RequestId::new("held-job").unwrap(),
+        session_id: SessionId::new("startup-session").unwrap(),
+        body: RequestBody::Query(Query::Lifecycle(LifecycleQuery::GetCoreStatus)),
+    };
+    tokio::io::AsyncWriteExt::write_all(&mut client.0, &encode_frame(&request, 1 << 20).unwrap())
+        .await
+        .unwrap();
+    gate.started.await.unwrap();
+    driver.finalization_inbox.take();
+    assert!(
+        driver
+            .run_owned_with_web(
+                &mut host,
+                backend.clone(),
+                listener,
+                None,
+                signals,
+                &context
+            )
+            .await
+            .is_err()
+    );
+    {
+        let reaping = driver.reap_unstarted(&backend);
+        tokio::pin!(reaping);
+        pending(reaping.as_mut()).await;
+        // An aborted connection task would be gone once the others have run.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        pending(reaping.as_mut()).await;
+        gate.release.send(()).unwrap();
+        reaping.await;
+    }
+    gate.completed.await.unwrap();
+    tokio::io::copy(&mut client.0, &mut tokio::io::sink())
+        .await
+        .unwrap();
+    assert!(driver.adopted.is_none());
+    host.shutdown().await.unwrap();
+}

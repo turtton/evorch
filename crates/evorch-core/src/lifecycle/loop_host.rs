@@ -4,7 +4,7 @@ use super::finalization::{FinalizationHandle, FinalizationInbox, PreparedFinaliz
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use super::product_exit::ProductExitContext;
 use workbench_host::bootstrap::BootstrappedHost;
-pub(super) trait Listener {
+pub(crate) trait Listener {
     fn accept(
         &self,
     ) -> impl std::future::Future<

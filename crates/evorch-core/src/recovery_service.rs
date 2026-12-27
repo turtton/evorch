@@ -1,5 +1,6 @@
 //! Graph startup and bounded activation jobs.
 use crate::recovery_startup::*;
+use crate::startup_gate::Progress;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -18,6 +19,7 @@ use workbench_host::bootstrap::{
     recovery::catalog::RecoveryCatalog,
     services::BackgroundServices,
 };
+use workbench_protocol::handshake::StartupStep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,7 +96,7 @@ impl CoreStartupHook for CoreGraphRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, product_resume(), None)
+        start_recovery(inputs, services, product_resume(), None, None)
     }
 }
 /// The manual Resume of the product: an existing Prepared claim only, under the authority checks
@@ -117,7 +119,7 @@ impl CoreStartupHook for CoreGraphRecoveryWithAdmin {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, self.0.clone(), None)
+        start_recovery(inputs, services, self.0.clone(), None, None)
     }
 }
 fn start_recovery<'a>(
@@ -125,6 +127,7 @@ fn start_recovery<'a>(
     services: &'a mut BackgroundServices,
     handler: Arc<dyn RecoveryAdminHandler>,
     cold_instance: Option<Arc<core_instance::Instance>>,
+    progress: Option<Progress>,
 ) -> CoreStartupFuture<'a> {
     Box::pin(async move {
         match inputs.mode {
@@ -167,12 +170,15 @@ fn start_recovery<'a>(
         };
         let output = diagnostics.clone();
         let (ready, started) = tokio::sync::oneshot::channel();
+        let services_progress = progress.clone();
         services.start("graph-recovery", |mut stop| async move {
-                let coordinator = match StartupCoordinator::new(StartupInputs {
+                let product_cold = cold_instance.is_some();
+                let start_inputs = inputs.startup.try_clone()?;
+                let coordinator = match first_pass(product_cold, || StartupCoordinator::new(StartupInputs {
                     runtime: &inputs.runtime,
                     storage: &inputs.storage, writer: &inputs.writer,
                     options: &inputs.options, projects: &inputs.projects,
-                }, inputs.startup.try_clone()?, catalog) {
+                }, start_inputs, catalog)) {
                     Ok(coordinator) => coordinator,
                     Err(reason) => {
                         let _ = ready.send(Err(format!("graph startup fence: {reason:?}")));
@@ -180,10 +186,8 @@ fn start_recovery<'a>(
                     }
                 };
                 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-                let product_cold = cold_instance.is_some();
-                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 let refused = match cold_instance {
-                    Some(instance) => match clean_cold::classify(&inputs, &coordinator, instance) {
+                    Some(instance) => match first_pass(product_cold, || clean_cold::classify(&inputs, &coordinator, instance)) {
                         Ok(refused) => refused,
                         Err(error) => {
                             let _ = ready.send(Err(format!("cold graph classification: {error}")));
@@ -196,12 +200,16 @@ fn start_recovery<'a>(
                 if product_cold {
                     // The one rebuild of a product cold start: the seal is adopted
                     // and every classify write is acknowledged, no attempt has run.
-                    if let Err(error) = inputs.runtime.rebuild_graph_observation() {
+                    if let Err(error) = first_pass(product_cold, || inputs.runtime.rebuild_graph_observation()) {
                         let _ = ready.send(Err(format!("cold graph observation: {error}")));
                         return Ok(());
                     }
                 }
-                let scan = match coordinator.scan() {
+                #[cfg(test)]
+                if let Some(progress) = &progress {
+                    first_pass(product_cold, || progress.before_scan());
+                }
+                let scan = match first_pass(product_cold, || coordinator.scan()) {
                     Ok(scan) => scan,
                     Err(reason) => {
                         let _ = ready.send(Err(format!("graph startup scan: {reason:?}")));
@@ -220,12 +228,19 @@ fn start_recovery<'a>(
                         manifest_id = component.manifest_id.as_str(),
                         runs = component.runs.len(),
                     );
+                    if let Some(progress) = &progress {
+                        progress.set(StartupStep::RestoringWork {
+                            current: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                            total: u32::try_from(total).unwrap_or(u32::MAX),
+                        });
+                    }
                     let outcome = async {
                         let started = std::time::Instant::now();
                         admin::reconcile(&inputs.runtime).await;
                         let job = admin::JobGuard::start(&output.jobs, &inputs.work_changed);
-                        let outcome =
-                            attempt(&coordinator, &inputs.runtime, &inputs.host, component);
+                        let outcome = first_pass(product_cold, || {
+                            attempt(&coordinator, &inputs.runtime, &inputs.host, component)
+                        });
                         admin::reconcile(&inputs.runtime).await;
                         drop(job);
                         tracing::info!(
@@ -251,6 +266,8 @@ fn start_recovery<'a>(
                         AutomaticAttempt::Contended => {}
                     }
                 }
+                // The retries below are not part of the start.
+                drop(progress);
                 output.publish_retry(&retry);
                 *output.report.write().unwrap_or_else(std::sync::PoisonError::into_inner) = report.clone();
                 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -367,8 +384,21 @@ fn start_recovery<'a>(
         started
             .await?
             .map_err(|reason| -> workbench_host::bootstrap::BootstrapError { reason.into() })?;
+        if let Some(progress) = services_progress {
+            progress.set(StartupStep::StartingServices);
+        }
         Ok(Arc::new(diagnostics) as Arc<dyn CoreStartupDiagnostics>)
     })
+}
+
+/// The synchronous steps of the first pass. A product cold start runs them off
+/// the async workers, so the connections of the startup are served meanwhile.
+fn first_pass<T>(product_cold: bool, work: impl FnOnce() -> T) -> T {
+    if product_cold {
+        crate::startup_gate::off_executor(work)
+    } else {
+        work()
+    }
 }
 
 pub(crate) enum AutomaticAttempt {

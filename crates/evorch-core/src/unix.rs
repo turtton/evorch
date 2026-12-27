@@ -2,6 +2,7 @@
 use crate::backend::{HostBackend, error};
 use crate::blocking::Job;
 use crate::connection_log::ConnectionLog;
+use crate::startup_gate::Gate;
 use std::{collections::BTreeMap, io, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -11,6 +12,7 @@ use tokio::{
 };
 use workbench_protocol::{envelope::*, errors::ErrorCode, framing::encode_frame, handshake::*};
 use workbench_web::WorkbenchBackend;
+mod startup;
 mod stop;
 
 async fn payload(read: &mut (impl AsyncRead + Unpin), max: u32) -> io::Result<Vec<u8>> {
@@ -122,7 +124,21 @@ pub async fn connection(
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let log = ConnectionLog::new(&shutdown);
-    let result = serve_connection(stream, backend, shutdown, &log).await;
+    let result = serve_connection(stream, backend, shutdown, None, &log).await;
+    log.finished(&result);
+    result
+}
+
+/// [`connection`] accepted before the core finished starting: the handshake is
+/// held behind `gate`.
+pub(crate) async fn connection_during_startup(
+    stream: UnixStream,
+    backend: Arc<HostBackend>,
+    shutdown: watch::Receiver<bool>,
+    gate: Gate,
+) -> io::Result<()> {
+    let log = ConnectionLog::new(&shutdown);
+    let result = serve_connection(stream, backend, shutdown, Some(gate), &log).await;
     log.finished(&result);
     result
 }
@@ -131,12 +147,23 @@ async fn serve_connection(
     stream: UnixStream,
     backend: Arc<HostBackend>,
     mut shutdown: watch::Receiver<bool>,
+    mut gate: Option<Gate>,
     log: &ConnectionLog,
 ) -> io::Result<()> {
     let verified_peer = workbench_authority::verify_unix_peer(&stream)?;
-    let (mut read, write) = stream.into_split();
+    let (mut read, mut write) = stream.into_split();
     let max_frame_bytes = backend.wire_limits().max_frame_bytes;
     let first = tokio::select! { r = payload(&mut read, max_frame_bytes) => r?, _ = shutdown.changed() => return Ok(()) };
+    let mut starting_frames = 0;
+    if let Some(gate) = gate.as_mut() {
+        let held =
+            startup::hold_until_ready(&first, &mut read, &mut write, &backend, &mut shutdown, gate)
+                .await?;
+        let Some(sent) = held else {
+            return Ok(());
+        };
+        starting_frames = sent;
+    }
     let Some((mut read, mut write)) =
         crate::renderer::route(&first, read, write, &backend, &mut shutdown).await?
     else {
@@ -165,6 +192,14 @@ async fn serve_connection(
     tokio::select! { r = write.write_all(&frame) => r?, _ = shutdown.changed() => return Ok(()) }
     if matches!(reply, HandshakeReply::Rejected(_)) {
         return Ok(());
+    }
+    if let Some(gate) = gate.filter(|_| starting_frames > 0) {
+        tracing::info!(
+            target: storage::STARTUP_TIMING_LOG_TARGET,
+            site = "startup.accepted_after_starting",
+            starting_frames,
+            since_serve_ms = gate.clock.since_serve_ms(),
+        );
     }
     let mut tasks = JoinSet::new();
     let mut pumps = JoinSet::new();
