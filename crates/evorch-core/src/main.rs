@@ -393,7 +393,14 @@ mod tests {
         assert_eq!(production.matches(call).count(), 1);
         let position = |needle: &str| production.find(needle).unwrap();
         assert!(position("BlockedShutdownSignals::at_entry()") < position(call));
-        assert!(position(call) < position("EntryOptions::parse("));
+        // The Linux parse: on aarch64-darwin the entry options are read before the mask, which a
+        // self-description does not take.
+        assert!(
+            position(call)
+                < position(
+                    "#[cfg(target_os = \"linux\")]\n    let entry = core_instance::handoff::entry::EntryOptions::parse("
+                )
+        );
         assert!(position(call) < position("planned_entry::run("));
     }
 }
