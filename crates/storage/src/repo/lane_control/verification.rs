@@ -626,6 +626,12 @@ pub(crate) fn close_lane_in(
             bounded(&result, 32768)?,
         ],
     )?;
+    crate::repo::cloud_environments::request_destroy_on_close(
+        tx,
+        &l.thread_id,
+        &result.close_id,
+        r.at_ns,
+    )?;
     // An explicit close starts the grace before the lane is archived; the history row stays
     // without a reason. A maintenance close has no grace start and never archives.
     tx.execute(

@@ -17,6 +17,7 @@ use crate::conversation_plan::{
 };
 use crate::entity::SecretGuard;
 use crate::lenient::{Lenient, Skipped};
+use crate::repo::cloud_environments::NewCloudBinding;
 use crate::repo::event::EventAccounting;
 use crate::{HardLimits, StorageError};
 
@@ -421,11 +422,14 @@ pub(crate) fn create_lane_linked(
     conn: &Connection,
     new: &crate::lanes::NewLane,
     request: &crate::conversation_plan::LaneLinkRequest,
+    binding: Option<&NewCloudBinding>,
     limits: &HardLimits,
     accounting: &mut EventAccounting,
 ) -> Result<(crate::conversation_plan::LaneLinked, u64, u64), StorageError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let creation = crate::repo::lanes::create_in(&tx, new)?;
+    // Before the leaf's savepoint and every commit below, so no path keeps one without the other.
+    crate::repo::cloud_environments::bind_in(&tx, &creation, binding)?;
     let lane = &creation.lane;
     let follows = lane.policy.is_managed()
         && lane.lead_thread_id.as_deref() == Some(new.origin_thread_id.as_str())
