@@ -565,6 +565,42 @@ async fn lanes_that_failed_do_not_fill_the_scan() {
     f.cancel(lead).await;
 }
 
+// Given: as many lanes that cannot start as one scan reads, followed only by a lane row that
+//        does not decode
+// When: the startup scan and its retry future run, twice
+// Then: the retry future reports the unread row before ending, and reports it only once
+#[tokio::test]
+async fn an_undecodable_row_behind_a_full_batch_of_failures_is_reported_once() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    for index in 0..200 {
+        unstarted_lane(&f, lead, &format!("a-broken-{index:03}"), "not json".into());
+    }
+    unstarted_lane(&f, lead, "b-unreadable", "{}".into());
+    sql(&f)
+        .execute(
+            "UPDATE lanes SET brief_json = 'not json' WHERE lane_id = 'b-unreadable'",
+            [],
+        )
+        .unwrap();
+
+    let told = |f: &mut Fixture| {
+        f.events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::Diagnostic(d)
+                    if d.code == LANE_RECOVERY_FAILED && d.detail.contains("b-unreadable"))
+            })
+            .count()
+    };
+    f.runtime.prepare_lane_recovery().unwrap().await;
+    assert_eq!(told(&mut f), 1);
+    f.runtime.prepare_lane_recovery().unwrap().await;
+    assert_eq!(told(&mut f), 0);
+    f.cancel(lead).await;
+}
+
 fn assert_held(f: &mut Fixture, lane_id: &str) {
     assert_eq!(diagnostics(f, LANE_RECOVERY_FAILED), 0);
     let lane = f.storage.handle().lane(lane_id).unwrap().unwrap();

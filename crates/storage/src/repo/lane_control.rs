@@ -102,7 +102,13 @@ pub(crate) fn input_progress(
     conn.execute("UPDATE lanes SET request_revision=request_revision+?2,progress_epoch=progress_epoch+?3,current_close_id=CASE WHEN ?2 THEN NULL ELSE current_close_id END WHERE lane_id=?1",params![lane_id,invalidate,progress])?;
     if progress {
         resolve_episodes(conn, lane_id, at)?;
-        let current = lane(conn, lane_id)?;
+        // Columns only: a lead's input walks every lane it manages, and one row that does
+        // not decode must not refuse the input.
+        let current = crate::repo::lanes::header(conn, lane_id)?.ok_or_else(|| {
+            StorageError::LaneNotFound {
+                lane_id: lane_id.into(),
+            }
+        })?;
         crate::repo::lane_delivery::resolve_recovery_destination_keeping_chat_resume(
             conn,
             &current.thread_id,
