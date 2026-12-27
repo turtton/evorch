@@ -325,12 +325,12 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
 - Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks.
 - Excluded, each with a counted reason in the preview:
   - any entry named `.git`, at any depth;
-  - paths matched by the project's own `.gitignore` or `.ignore` files, and, when the project root is inside a git repository, by that repository's `.git/info/exclude` (its patterns are relative to the repository root). Global git excludes (`core.excludesFile`) and ignore files in parent directories above the project root do not apply. In a non-git project only the project's own ignore files apply;
+  - paths matched by the project's own `.gitignore` or `.ignore` files, and, when the project root is inside a git repository, by that repository's `.git/info/exclude` (its patterns are relative to the repository root, so for a project root inside a repository subdirectory they are applied to the project's paths as seen from the repository root). Global git excludes (`core.excludesFile`) and ignore files in parent directories above the project root do not apply. In a non-git project only the project's own ignore files apply;
   - absolute symlinks or symlinks whose target leaves the project;
   - special files;
   - names that cannot be represented as `RelPath`;
   - empty directories.
-- Note (2026-12-27): `.git/info/exclude` of the containing repository is now read, on the user's decision (question-99b55db7a4a455e2f88d7ffa9184565c-0). Local-only excludes such as `.worktrees/`, `.claude/`, `.codegraph` and `.omo/` live only there, and without this rule all worktrees and local state would be synced. The change only narrows the synced set, so it needs no new consent.
+- Note (2026-12-27): `.git/info/exclude` of the containing repository is now read, on the user's decision (question-99b55db7a4a455e2f88d7ffa9184565c-0). Local-only excludes such as `.worktrees/`, `.claude/`, `.codegraph` and `.omo/` live only there, and without this rule all worktrees and local state would be synced. The change only narrows the synced set, so it needs no wider consent scope (re-consent is only for widening rules); as usual, if the manifest differs from the granted digest before the first transfer, the preview is shown again.
 - The sync is refused when the file count, the total size or the per-file size exceeds its limit. It never truncates silently. Limit values are set by measurement (Not verified).
 
 **One manifest**
@@ -436,7 +436,7 @@ Quoted exactly from this ADR and the template addendum. Where only part of a sen
 - Whether the environment has `tar`. The upload path already relies on `sh`, `mktemp`, `sha256sum` and GNU `mv`.
 - Whether the sync keeps mtimes. The template's warm build uses an mtime fallback (`docs/dev/development.md:30`). If mtimes are lost, that fallback may rebuild more.
 - Whether worktrees under the project root are ignored. If they are not, every worktree is sent.
-- Whether matching `.gitignore` and `.ignore` files only inside the project gives the same set in git and non-git projects.
+- Whether matching the project's `.gitignore` and `.ignore` files plus the containing repository's `.git/info/exclude` gives the same set in git and non-git projects.
 - The cost of paged preview for very large lists.
 - Consent behaviour when the tree changes between the grant and the first transfer.
 
