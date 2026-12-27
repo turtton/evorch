@@ -42,8 +42,32 @@ impl Harness for Local {
             reports_not_found: true,
             kills_exec_on_sleep: true,
             command_runs_locally: true,
+            confirms_destroy: true,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+mod upload {
+    use cloud::EnvironmentId;
+
+    use super::{Local, LocalOptions, local_with};
+    use crate::upload::{UploadFixture, UploadHarness, upload_cases};
+
+    impl UploadHarness for Local {
+        fn file(&self, env: &EnvironmentId, rel: &str) -> std::path::PathBuf {
+            self.provider.workspace(env).join(rel)
+        }
+    }
+
+    async fn harness(fixture: UploadFixture) -> Local {
+        local_with(LocalOptions {
+            path_prefix: fixture.path_prefix,
+            ..LocalOptions::default()
+        })
+    }
+
+    upload_cases!(harness);
 }
 
 macro_rules! contract_cases {
