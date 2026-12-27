@@ -1904,8 +1904,11 @@ jobs:
           --success-output immediate --no-tests fail
       # ADR 0056: the cloud sync walk on APFS, including the cases that need a
       # case-insensitive volume; those that need the other kind are ignored here.
+      # The binary checks that an enumeration logs no project content.
       - name: Cloud sync enumeration cases
-        run: cargo nextest run --locked -p cloud -E 'test(/^sync::/)' --no-tests fail
+        run: >-
+          cargo nextest run --locked -p cloud
+          -E 'test(/^sync::/) | binary(=sync_log_boundary)' --no-tests fail
       # The real-process suites shared with bubblewrap (ADR 0052 step 8b), built through the
       # platform harness. The Cargo fork pool case needs Nix store binaries this runner lacks.
       - name: Shared sandbox suites against Seatbelt

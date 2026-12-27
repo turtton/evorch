@@ -6,7 +6,7 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::Dir;
+use rustix::fs::{Dir, FileType};
 
 use crate::sync::{EnumerateError, LimitKind, Limits};
 
@@ -23,14 +23,15 @@ pub(super) struct NameBudget {
 }
 
 impl NameBudget {
-    /// The names of `dir` without `.` and `..`, in byte order. The caller hands the count back
-    /// with [`NameBudget::release`] once it has dropped them.
+    /// The names of `dir` without `.` and `..`, in byte order, each with the type the listing
+    /// gives, which may be unknown. The caller hands the count back with
+    /// [`NameBudget::release`] once it has dropped them.
     pub(super) fn list(
         &mut self,
         dir: &impl AsFd,
         limits: &Limits,
         cancel: &AtomicBool,
-    ) -> Result<Vec<OsString>, ListError> {
+    ) -> Result<Vec<(OsString, FileType)>, ListError> {
         let io = |error: rustix::io::Errno| ListError::Io(io::Error::from(error).kind());
         let over = |limit, max| ListError::Refused(EnumerateError::LimitExceeded { limit, max });
         let mut listing = Dir::read_from(dir).map_err(io)?;
@@ -52,9 +53,9 @@ impl NameBudget {
             if self.pending > limits.max_pending_names {
                 return Err(over(LimitKind::PendingNames, limits.max_pending_names));
             }
-            names.push(OsString::from_vec(name.to_vec()));
+            names.push((OsString::from_vec(name.to_vec()), entry.file_type()));
         }
-        names.sort_unstable();
+        names.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         Ok(names)
     }
 

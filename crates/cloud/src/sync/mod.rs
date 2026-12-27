@@ -8,11 +8,14 @@
 //!
 //! What is sent: regular files that no ignore rule of the project excludes. A `.git` entry and
 //! every symbolic link are excluded, links are neither followed nor read, and ignore rules are
-//! `.ignore` over `.gitignore`, the nearest directory first in each. Only Unix is supported.
+//! `.ignore` over `.gitignore`, the nearest directory first in each, then the `info/exclude` of
+//! the repository that holds the root. Only Unix is supported.
 //!
-//! Git metadata is recognized by the name of the `.git` entry only: a gitfile or common
-//! directory that points back into the project is not yet judged, so nothing may send from a
-//! manifest before that check exists.
+//! A project whose git layout would put git metadata into the manifest is refused, even where
+//! the entry that shows it is ignored: a `.git` that is a link, a special file or a broken
+//! gitfile; a git or common directory inside the project other than below a `.git`; a root
+//! inside git metadata. Ordinary repositories, subdirectories of them, linked worktrees and
+//! submodules are accepted. Git is not run.
 
 mod error;
 mod excluded;
@@ -69,7 +72,7 @@ pub struct RepoInfo {
 #[derive(Debug, Clone)]
 pub struct Enumeration {
     pub root: RootIdentity,
-    /// `None` until the repository that holds the root is looked up.
+    /// `None` when no repository holds the root.
     pub repo: Option<RepoInfo>,
     pub manifest: Arc<Manifest>,
     pub excluded: Excluded,

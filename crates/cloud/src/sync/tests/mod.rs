@@ -5,7 +5,11 @@ mod fixture;
 #[cfg(unix)]
 mod git_entry;
 #[cfg(unix)]
+mod git_layout;
+#[cfg(unix)]
 mod limits;
+#[cfg(unix)]
+mod repository;
 #[cfg(unix)]
 mod root;
 #[cfg(unix)]

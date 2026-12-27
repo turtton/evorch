@@ -165,6 +165,27 @@ fn a_file_that_grows_after_it_was_judged_is_bounded_by_what_is_read() {
 }
 
 #[test]
+fn a_file_that_vanished_counts_against_no_path_bound() {
+    // Given: room for one path of one byte, and `a` is gone before it is opened.
+    let project = Project::new();
+    project.write("a", "a");
+    project.write("b", "b");
+    let path = project.path("a");
+    hook::with(|hooks| {
+        hooks.before_open = Some((
+            "a".to_owned(),
+            Box::new(move || std::fs::remove_file(path).unwrap()),
+        ));
+    });
+    let limits = Limits {
+        max_path_bytes_total: 1,
+        ..BASE
+    };
+    // When / Then
+    assert_eq!(paths(&project.try_run(&limits).unwrap()), ["b"]);
+}
+
+#[test]
 fn only_the_excluded_list_is_cut_short_and_the_counts_stay_exact() {
     // Given: three ignored files with names of two bytes.
     let project = Project::new();

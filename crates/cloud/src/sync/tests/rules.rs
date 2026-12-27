@@ -1,4 +1,4 @@
-//! T1, T7 (g) to (j) and T10: which rules apply, their budget and the files they come from.
+//! T1, T7 (g) to (k) and T10: which rules apply, their budget and the files they come from.
 
 use std::io;
 
@@ -187,6 +187,27 @@ fn an_ignore_file_replaced_after_it_was_judged_refuses_the_enumeration() {
     );
 }
 
+#[test]
+fn an_ignore_file_that_vanishes_after_it_was_judged_refuses_the_enumeration() {
+    let project = Project::new();
+    project.write(".gitignore", "f\n");
+    project.write("f", "f");
+    let path = project.path(".gitignore");
+    hook::with(|hooks| {
+        hooks.before_open = Some((
+            ".gitignore".to_owned(),
+            Box::new(move || std::fs::remove_file(path).unwrap()),
+        ));
+    });
+
+    assert_eq!(
+        project.error(),
+        EnumerateError::ChangedDuringWalk {
+            path: ".gitignore".to_owned()
+        }
+    );
+}
+
 /// The lines of `file` that reached a matcher since the last call.
 fn pattern_lines(file: &str) -> u64 {
     hook::with(|hooks| hooks.pattern_lines.remove(file).unwrap_or(0))
@@ -248,6 +269,33 @@ fn the_rules_held_at_the_same_time_are_bounded_together() {
         project.try_run(&bytes(4)).unwrap();
         project.try_run(&patterns(2)).unwrap();
     }
+}
+
+#[test]
+fn the_exclude_file_counts_against_the_rules_held() {
+    // Given: `info/exclude` and the root `.gitignore`, 2 bytes and one pattern each.
+    let project = Project::new();
+    project.write(".git/info/exclude", "a\n");
+    project.write(".gitignore", "b\n");
+    let exclude = project.path(".git/info/exclude");
+    let exclude = exclude.to_str().unwrap();
+    let bytes = |max_rule_bytes_held| Limits {
+        max_rule_bytes_held,
+        ..BASE
+    };
+    let patterns = |max_rule_patterns_held| Limits {
+        max_rule_patterns_held,
+        ..BASE
+    };
+    // When / Then: the file that crosses the bound never reaches a matcher.
+    assert_eq!(project.over(bytes(1)), (LimitKind::RuleBytesHeld, 1));
+    assert_eq!(pattern_lines(exclude), 0);
+    assert_eq!(project.over(bytes(3)), (LimitKind::RuleBytesHeld, 3));
+    assert_eq!(pattern_lines(".gitignore"), 0);
+    assert_eq!(project.over(patterns(1)), (LimitKind::RulePatternsHeld, 1));
+    assert_eq!(pattern_lines(".gitignore"), 0);
+    project.try_run(&bytes(4)).unwrap();
+    project.try_run(&patterns(2)).unwrap();
 }
 
 #[test]

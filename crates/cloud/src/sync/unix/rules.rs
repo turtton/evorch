@@ -1,5 +1,5 @@
 //! The ignore rules that apply where the walk is: `.ignore` over `.gitignore`, and in each
-//! the nearest directory first.
+//! the nearest directory first; then the `info/exclude` of the repository that holds the root.
 //!
 //! An ignore file that is a link or a directory is not read, as git does not follow one. Any
 //! other file that cannot be applied in full refuses the enumeration, since a rule that is
@@ -31,10 +31,19 @@ struct Level {
     patterns: u64,
 }
 
+/// The `info/exclude` of the repository.
+struct Exclude {
+    matcher: Gitignore,
+    /// The root relative to the top of the repository, ending in `/` unless it is the top.
+    below: Vec<u8>,
+}
+
 /// The rules of the directories from the root down to the current one.
 #[derive(Default)]
 pub(super) struct RuleStack {
+    exclude: Option<Exclude>,
     levels: Vec<Level>,
+    /// What all held matchers were built from.
     bytes: u64,
     patterns: u64,
 }
@@ -63,27 +72,54 @@ impl RuleStack {
             let Some(content) = read(dir, name, &file, limits)? else {
                 continue;
             };
-            let lines = lines(&content, &file)?;
-            let patterns = lines.iter().filter(|line| is_pattern(line)).count() as u64;
-            let bytes = content.len() as u64;
-            let over = |limit, max| Err(EnumerateError::LimitExceeded { limit, max });
-            if patterns > limits.max_rule_file_patterns {
-                return over(LimitKind::RuleFilePatterns, limits.max_rule_file_patterns);
-            }
-            if self.bytes + bytes > limits.max_rule_bytes_held {
-                return over(LimitKind::RuleBytesHeld, limits.max_rule_bytes_held);
-            }
-            if self.patterns + patterns > limits.max_rule_patterns_held {
-                return over(LimitKind::RulePatternsHeld, limits.max_rule_patterns_held);
-            }
-            *slot = Some(build(&lines, &file)?);
-            level.bytes += bytes;
-            level.patterns += patterns;
-            self.bytes += bytes;
-            self.patterns += patterns;
+            let held = (self.bytes, self.patterns);
+            *slot = Some(self.compile(&content, &file, limits)?);
+            level.bytes += self.bytes - held.0;
+            level.patterns += self.patterns - held.1;
         }
         self.levels.push(level);
         Ok(())
+    }
+
+    /// Adds the `info/exclude` at `path` for the whole walk. `below` is the root relative to
+    /// the top of the repository, ending in `/` unless it is empty.
+    pub(super) fn set_exclude(
+        &mut self,
+        content: &[u8],
+        path: &[u8],
+        below: Vec<u8>,
+        limits: &Limits,
+    ) -> Result<(), EnumerateError> {
+        let matcher = self.compile(content, path, limits)?;
+        self.exclude = Some(Exclude { matcher, below });
+        Ok(())
+    }
+
+    /// Builds the matcher of one ignore file once it is known to fit the budget, which it
+    /// then counts against.
+    fn compile(
+        &mut self,
+        content: &[u8],
+        path: &[u8],
+        limits: &Limits,
+    ) -> Result<Gitignore, EnumerateError> {
+        let lines = lines(content, path)?;
+        let patterns = lines.iter().filter(|line| is_pattern(line)).count() as u64;
+        let bytes = content.len() as u64;
+        let over = |limit, max| Err(EnumerateError::LimitExceeded { limit, max });
+        if patterns > limits.max_rule_file_patterns {
+            return over(LimitKind::RuleFilePatterns, limits.max_rule_file_patterns);
+        }
+        if self.bytes + bytes > limits.max_rule_bytes_held {
+            return over(LimitKind::RuleBytesHeld, limits.max_rule_bytes_held);
+        }
+        if self.patterns + patterns > limits.max_rule_patterns_held {
+            return over(LimitKind::RulePatternsHeld, limits.max_rule_patterns_held);
+        }
+        let matcher = build(&lines, path)?;
+        self.bytes += bytes;
+        self.patterns += patterns;
+        Ok(matcher)
     }
 
     pub(super) fn pop(&mut self) {
@@ -108,7 +144,24 @@ impl RuleStack {
                 }
             }
         }
-        false
+        self.exclude.as_ref().is_some_and(|exclude| {
+            let below = [exclude.below.as_slice(), path].concat();
+            let below = Path::new(OsStr::from_bytes(&below));
+            matches!(exclude.matcher.matched(below, is_dir), Match::Ignore(_))
+        })
+    }
+
+    /// Whether `info/exclude` excludes the root or a directory between the top of the
+    /// repository and the root. The walk never asks about them, as it starts at the root.
+    pub(super) fn excludes_root(&self) -> bool {
+        let Some(exclude) = &self.exclude else {
+            return false;
+        };
+        let ends = exclude.below.iter().enumerate();
+        ends.filter(|&(_, &byte)| byte == b'/').any(|(end, _)| {
+            let directory = Path::new(OsStr::from_bytes(&exclude.below[..end]));
+            matches!(exclude.matcher.matched(directory, true), Match::Ignore(_))
+        })
     }
 }
 
@@ -143,9 +196,15 @@ fn read(
         Err(error) => return Err(failed(error)),
     }
     hook::before_open(path);
+    // A file that is gone now was there a moment ago: reading on without its rules would
+    // send what it excluded.
     let file = match open_child_file(dir, name) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(EnumerateError::ChangedDuringWalk {
+                path: display(path),
+            });
+        }
         Err(error) => return Err(failed(error)),
     };
     if stat_fd_meta(&file).map_err(failed)?.kind != ChildKind::File {
