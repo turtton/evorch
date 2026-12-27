@@ -2,7 +2,7 @@
 //!
 //! Pure data and arithmetic. No process, clock, file or product code, so the
 //! rules that decide pass/fail are unit-tested apart from the runner
-//! (tests/perf_gate_aggregate.rs) and the runner cannot soften them.
+//! (tests/entry_suite/perf_gate_aggregate.rs) and the runner cannot soften them.
 //!
 //! This is an order-of-magnitude check on a fixed host with no artificial load, not a
 //! latency gate (the parent's reduced scope, question-41eda9b4579b24b09e86a96a7e751928):

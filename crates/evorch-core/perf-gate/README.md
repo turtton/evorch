@@ -15,7 +15,7 @@ build, not a toggled one.
 | `perf-gate/spec.json` | the frozen counts, workloads and limits (committed before the measurement) |
 | `examples/perf_gate/{main,arm,provider,fixture,cells,conditions}.rs` | runner |
 | `shared-test-support/perf_gate/mod.rs` | aggregator and conditions check |
-| `tests/perf_gate_aggregate.rs` | negative tests (run in CI, no timing) |
+| `tests/entry_suite/perf_gate_aggregate.rs` | negative tests (run in CI, no timing) |
 | `scripts/perf-gate.sh` | driver: `conditions`, `run`, `aggregate`, `smoke` |
 
 ## What is measured
@@ -57,7 +57,7 @@ duration; a ratio above the limit; a kill p99 at or over 1 s, a lost sample or t
 median or p95 above its limit, an unreadable guard, a wrong guard count or a short hold; and
 conditions that are incomplete. Quantiles are nearest-rank, every sample the runner recorded is
 used (no outlier is removed), and rounds are judged one by one and never pooled
-(`tests/perf_gate_aggregate.rs` proves each).
+(`tests/entry_suite/perf_gate_aggregate.rs` proves each).
 
 ## Running
 

@@ -262,7 +262,7 @@ next_wave_scopes=(pr16a2f4p pr16a2f4e pr16bov1 pr16bov2 pr16bov3)
 owned_samples=(
   "$T/src/product_exec.rs $T/src/product_exec/fixture.rs $C/shared-test-support/product_exec.rs $C/shared-test-support/product_exec/launch.rs $C/tests/renderer_support/product_exec.rs $C/tests/renderer_support/product_exec/launch.rs $C/tests/f4_product_fixture.rs $C/measurements/f4-product/manifest.json $C/measurements/f4-product/report/summary.md"
   "$C/tests/f4_product_exec.rs $C/tests/f4_product_exec/handoff.rs $C/tests/f4_product_cef.rs $C/tests/f4_product_cache.rs"
-  "$C/tests/agent_observation_transport.rs $C/tests/agent_observation_transport/auth.rs $H/tests/agent_observation_lifecycle.rs $H/src/areas/browser/observation/source.rs $H/src/areas/browser/observation/source/lifecycle.rs"
+  "$C/tests/connection_suite/agent_observation_transport.rs $C/tests/connection_suite/agent_observation_transport/auth.rs $H/tests/agent_observation_lifecycle.rs $H/src/areas/browser/observation/source.rs $H/src/areas/browser/observation/source/lifecycle.rs"
   "$C/tests/agent_observation_chromium.rs $X/tests/agent_observation_gui.rs $X/tests/agent_observation_gui/frames.rs $G/src/core_client/features/browser/observation.rs $G/src/core_client/features/browser/observation/view.rs"
   "$C/tests/agent_observation_restart.rs $C/tests/agent_observation_restart/reconnect.rs $C/tests/agent_observation_cache.rs"
 )
@@ -287,7 +287,7 @@ for i in "${!next_wave_scopes[@]}"; do
   done
 done
 # A neighbour of a registered leaf is not part of it.
-files $C/tests/agent_observation_transport_extra.rs
+files $C/tests/connection_suite/agent_observation_transport_extra.rs
 expect fail "O-V1 does not own a sibling of its transport leaf" "$central" --scope pr16bov1 --files-from "$work/files"
 files $C/tests/f4_product_cache/other.rs
 expect fail "F4-E owns the cache binary file only, not a directory of it" "$central" --scope pr16a2f4e --files-from "$work/files"
