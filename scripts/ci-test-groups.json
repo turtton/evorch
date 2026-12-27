@@ -41,13 +41,16 @@
         "browser",
         "js-engine",
         "cloud",
+        "remote-exec",
         "sandbox",
         "test-support",
         "test-socket-dir"
       ],
       "features": [
         "storage/test-support",
-        "sandbox/keychain"
+        "sandbox/keychain",
+        "remote-exec/test-support",
+        "remote-exec/fault-injection"
       ],
       "allow_empty_suites": []
     },

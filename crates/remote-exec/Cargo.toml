@@ -1,0 +1,41 @@
+[package]
+name = "remote-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The tool executor that runs inside a cloud lane environment, its stream protocol and its ledger (ADR 0056)."
+
+[lib]
+name = "remote_exec"
+
+[[bin]]
+name = "evorch-tool-executor"
+path = "src/bin/evorch-tool-executor.rs"
+
+[features]
+# Provider wrappers for the tests of this crate. No product build enables it.
+test-support = []
+# Failure points, shorter deadlines and test tools inside the executor. No product build
+# enables it; `evorch-tool-executor --build-info` reports it.
+fault-injection = []
+
+[dependencies]
+async-trait = { workspace = true }
+cloud = { path = "../cloud" }
+event-bus = { path = "../event-bus" }
+rustix = { version = "1", features = ["fs"] }
+sandbox = { path = "../sandbox" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tools = { path = "../tools" }
+uuid = { workspace = true }
+
+[dev-dependencies]
+cloud = { path = "../cloud", features = ["test-support"] }
+remote-exec = { path = ".", features = ["test-support"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }

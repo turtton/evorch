@@ -5801,6 +5801,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "remote-exec"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cloud",
+ "event-bus",
+ "remote-exec",
+ "rustix 1.1.4",
+ "sandbox",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tools",
+ "uuid",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
