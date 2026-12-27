@@ -1011,9 +1011,9 @@ impl CommandHost {
                 },
             )
             .map_err(approval_error)?;
-        if let Err(error) = self.projection.approval_changed(&decided.id) {
-            tracing::warn!(code = ?error.code, "approval resolved; projection refresh failed");
-        }
+        // The reply does not wait for the models (#2148, as #2103): the decided identity is
+        // recorded with this command's generation, so every later refresh reads it.
+        self.projection.approval_decided(decided.id);
         Ok(CommandReply::accepted())
     }
 
