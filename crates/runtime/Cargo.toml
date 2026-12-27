@@ -85,6 +85,10 @@ tracing = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 socket2 = "0.6"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Observe SDK child exits via pidfds while the launch still owns the session.
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 # A live SDK launch redirected to a loopback stand-in, for the default-backend and diagnostics tests.
 # `test-support` (with routing's) is the single-use send limit of the live review check: a

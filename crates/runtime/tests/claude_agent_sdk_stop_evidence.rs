@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use claude_agent_sdk_support::mock::Mock;
 use claude_agent_sdk_support::observed_bundle_dir;
+use claude_agent_sdk_support::proc_tree;
 use providers::{
     ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient, Role,
     provider::claude_agent_sdk::{
@@ -406,8 +407,35 @@ async fn a_tree_that_could_not_be_taken_is_not_evidence_until_a_launch_takes_it(
     wait_retired().await;
 }
 
-// Given: a launch A held before its final record, the run ended in between (which frees the
-//        run), and a launch B of the same run held where its child is about to be spawned
+async fn stop_held_launch(ledger: &SpawnLedger) {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let own = std::process::id();
+    let mut tree = proc_tree::process_tree(own).unwrap();
+    tree.retain(|p| p.pid != own);
+    assert!(!tree.is_empty());
+    assert!(ledger.stop_all_children() > 0);
+    for process in &tree {
+        let pid = Pid::from_raw(process.pid.try_into().unwrap()).unwrap();
+        let fd = match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => continue,
+            Err(error) => panic!("cannot observe {}: {error}", process.label()),
+        };
+        // The original process may have exited and its PID been reused before pidfd_open.
+        if !proc_tree::still_running(std::slice::from_ref(process))
+            .unwrap()
+            .is_empty()
+        {
+            let fd = tokio::io::unix::AsyncFd::new(fd).unwrap();
+            let _exit = fd.readable().await.unwrap();
+        }
+    }
+    assert!(proc_tree::still_running(&tree).unwrap().is_empty());
+}
+
+// Given: launch A held before its final record with its processes stopped, the run ended
+//        in between, and launch B of the same run held just before spawn
 // When: A is let go and finishes
 // Then: A's final record does not replace B's marker (`launching` with B's ID, byte for byte),
 //       and it stays so when B is abandoned: an earlier launch never replaces a later marker
@@ -425,6 +453,10 @@ async fn an_earlier_launch_that_finishes_after_a_later_one_marked_leaves_the_lat
     }
     let a_marker = launch_json(RUN);
     assert_eq!(a_marker["state"], "launching");
+    // A already captured its tree. Keep its final write pending, but stop the SDK writers
+    // before B removes the same run directory. Retirement cannot start while A owns the
+    // session, so observe process exit directly rather than waiting for a reap.
+    stop_held_launch(&rig.ledger).await;
     release_run(RUN);
 
     let spawn_hold = hold_spawns_for_tests(true).unwrap();
@@ -450,6 +482,7 @@ async fn an_earlier_launch_that_finishes_after_a_later_one_marked_leaves_the_lat
     // B's fresh launch removed A's working directories. Cancel both at their holds:
     // A's final write is complete, and no inference on that session is needed.
     drop(b);
+    assert_eq!(launch_bytes(RUN).as_deref(), Some(b_marker.as_slice()));
     drop(a);
     hold_spawns_for_tests(false);
     hold_launch_records_for_tests(false);
