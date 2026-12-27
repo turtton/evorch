@@ -9,6 +9,14 @@ use storage::recovery::{
 fn graph_error(reason: impl ToString) -> RuntimeError {
     crate::quiesce::runtime::error(reason)
 }
+fn planned_runs(store: &crate::RunStore, manifest_id: &str) -> Result<Vec<RunId>, RuntimeError> {
+    Ok(store
+        .with_database(|db| db.recovery_manifest_run_ids(manifest_id))
+        .map_err(graph_error)?
+        .into_iter()
+        .filter_map(|id| id.parse::<RunId>().ok())
+        .collect())
+}
 pub(super) fn snapshot_receipt(intent: &ResumeIntent) -> Option<storage::RunContextReceipt> {
     intent
         .checkpoint
@@ -547,15 +555,14 @@ impl AgentRuntime {
     }
     /// Read-only: candidates still require CURRENT authority. No automatic
     /// registration, provider call, claim consumption or activation occurs.
+    ///
+    /// A manifest's component does not depend on other manifests' candidate
+    /// results. Checks over a whole restart transaction belong to the adoption
+    /// proof (`require_recovery_manifest`) and run here and in
+    /// `recovery_plan_component` alike. A candidate condition added here that
+    /// spans groups must also be added there.
     pub fn recovery_plan(&self) -> Result<RecoveryPlan, RuntimeError> {
-        if !self.shared.dispatch_tails.capture_valid() {
-            return Err(graph_error("capture invalidated by terminal handoff"));
-        }
-        let store = self
-            .shared
-            .run_store
-            .get()
-            .ok_or_else(|| graph_error("no run store"))?;
+        let store = self.planning_store()?;
         let mut plan = RecoveryPlan::default();
         let mut covered = BTreeSet::new();
         let loads = store
@@ -565,12 +572,7 @@ impl AgentRuntime {
             .with_database(|db| db.recovery_claim_loads())
             .map_err(graph_error)?;
         for load in loads {
-            let component_runs: Vec<_> = store
-                .with_database(|db| db.recovery_manifest_run_ids(&load.manifest_id))
-                .map_err(graph_error)?
-                .into_iter()
-                .filter_map(|id| id.parse::<RunId>().ok())
-                .collect();
+            let component_runs = planned_runs(store, &load.manifest_id)?;
             if !load.record.as_ref().is_ok_and(|m| m.superseded) {
                 covered.extend(component_runs.iter().copied());
             }
@@ -603,6 +605,37 @@ impl AgentRuntime {
             })
             .map_err(graph_error)?;
         Ok(plan)
+    }
+    /// The component `recovery_plan()` would list for this manifest, through the
+    /// same per-manifest check. It does not depend on other manifests' candidate
+    /// results, but keeps the whole-transaction checks the manifest's adoption
+    /// proof requires (`require_recovery_manifest`: planned capture digest /
+    /// adopted clean stop). It reports nothing: intents without a committed
+    /// manifest are only reported by `recovery_plan()`.
+    pub fn recovery_plan_component(
+        &self,
+        manifest_id: &str,
+    ) -> Result<Option<RecoveryComponent>, RuntimeError> {
+        let store = self.planning_store()?;
+        let load = store
+            .with_database(|db| db.recovery_manifest(manifest_id))
+            .map_err(graph_error)?;
+        let claims = store
+            .with_database(|db| db.recovery_claim_loads())
+            .map_err(graph_error)?;
+        let component_runs = planned_runs(store, manifest_id)?;
+        let mut plan = RecoveryPlan::default();
+        self.plan_manifest(store, load, component_runs, &claims, &mut plan);
+        Ok(plan.components.pop())
+    }
+    fn planning_store(&self) -> Result<&crate::RunStore, RuntimeError> {
+        if !self.shared.dispatch_tails.capture_valid() {
+            return Err(graph_error("capture invalidated by terminal handoff"));
+        }
+        self.shared
+            .run_store
+            .get()
+            .ok_or_else(|| graph_error("no run store"))
     }
     /// Judges one manifest of a plan and appends what it finds to `plan`.
     fn plan_manifest(

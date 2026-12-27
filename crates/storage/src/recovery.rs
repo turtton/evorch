@@ -20,6 +20,8 @@ pub use inspection::{
 mod continue_evidence_tests;
 #[cfg(test)]
 mod intent_load_tests;
+#[cfg(test)]
+mod single_manifest_tests;
 
 use crate::{Database, RunContextReceipt, StorageError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -185,6 +187,18 @@ impl Database {
     /// A bad payload/attribute is isolated to its manifest, not the entire scan.
     pub fn recovery_manifests(&self) -> Result<Vec<RecoveryLoad>, StorageError> {
         load_all(&self.conn)
+    }
+    /// One manifest as `recovery_manifests()` yields it (same decoder), read in one
+    /// snapshot so its header, members and restart format come from one commit.
+    /// An absent ID loads as `Err(CorruptManifest)`, which planning treats as blocked.
+    pub fn recovery_manifest(&self, id: &str) -> Result<RecoveryLoad, StorageError> {
+        // A `RecoveryProblem` stays data, as in `load_all`.
+        let record =
+            crate::repo::run_messages::read_snapshot(&self.conn, || Ok(load(&self.conn, id)))?;
+        Ok(RecoveryLoad {
+            manifest_id: id.into(),
+            record,
+        })
     }
     /// Relational identities remain available even if a member payload cannot decode.
     pub fn recovery_manifest_run_ids(&self, manifest: &str) -> Result<Vec<String>, StorageError> {

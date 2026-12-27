@@ -286,11 +286,11 @@ impl AgentRuntime {
         }
         let started = std::time::Instant::now();
         let candidate = self
-            .recovery_plan()
-            .map(|plan| plan.components.contains(component));
+            .recovery_plan_component(&component.manifest_id)
+            .map(|current| current.as_ref() == Some(component));
         tracing::info!(
             target: storage::STARTUP_TIMING_LOG_TARGET,
-            site = "activation.recovery_plan",
+            site = "activation.recovery_component",
             outcome = match &candidate {
                 Ok(true) => "ok",
                 Ok(false) => "not_candidate",
