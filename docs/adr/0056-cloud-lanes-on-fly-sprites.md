@@ -94,7 +94,7 @@
 - After a disconnect, the core queries the ledger by ID. Each call resolves to one of three states.
   - Finished: the result is collected.
   - Interrupted: it started, and no process or finish record remains.
-  - Not started: no record exists.
+  - Not started is reported only when the executor refused that specific send on the live connection; a missing record is an observation, not proof that the call did not run.
 - A call of unknown outcome is never re-sent automatically. The agent sees the state and decides what to do.
 - Existing local lanes are unaffected. An unreadable cloud binding stops only that lane. It is shown to the lead and the user, and the lane never falls back to local execution.
 
