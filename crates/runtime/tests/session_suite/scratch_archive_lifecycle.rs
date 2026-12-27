@@ -7,7 +7,7 @@
 //! consulted (a pass reaches it only after every user left), a FIFO a running
 //! command writes, a phase event or a model request.
 #![cfg(feature = "idle-test-support")]
-mod support;
+use crate::support;
 
 use std::{
     fs,

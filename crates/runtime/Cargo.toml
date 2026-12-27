@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [lib]
 name = "runtime"
@@ -37,6 +38,252 @@ required-features = ["recovery-test-support"]
 name = "claude_agent_sdk_restart"
 path = "tests/claude_agent_sdk_restart.rs"
 required-features = ["recovery-test-support"]
+
+# autotests is off: every integration test target is listed here and in
+# scripts/test-layout.txt (checked by scripts/check-test-layout.py).
+[[test]]
+name = "allowed_directories"
+path = "tests/allowed_directories.rs"
+
+[[test]]
+name = "benchmark_wire"
+path = "tests/benchmark_wire.rs"
+
+[[test]]
+name = "browser_upload_sandboxed"
+path = "tests/browser_upload_sandboxed.rs"
+
+[[test]]
+name = "builtin_git_skill"
+path = "tests/builtin_git_skill.rs"
+
+[[test]]
+name = "claude_agent_sdk_auxiliary"
+path = "tests/claude_agent_sdk_auxiliary.rs"
+
+[[test]]
+name = "claude_agent_sdk_boundary"
+path = "tests/claude_agent_sdk_boundary.rs"
+
+[[test]]
+name = "claude_agent_sdk_btw"
+path = "tests/claude_agent_sdk_btw.rs"
+
+[[test]]
+name = "claude_agent_sdk_cache"
+path = "tests/claude_agent_sdk_cache.rs"
+
+[[test]]
+name = "claude_agent_sdk_capacity"
+path = "tests/claude_agent_sdk_capacity.rs"
+
+[[test]]
+name = "claude_agent_sdk_delete"
+path = "tests/claude_agent_sdk_delete.rs"
+
+[[test]]
+name = "claude_agent_sdk_effort"
+path = "tests/claude_agent_sdk_effort.rs"
+
+[[test]]
+name = "claude_agent_sdk_federation_cache"
+path = "tests/claude_agent_sdk_federation_cache.rs"
+
+[[test]]
+name = "claude_agent_sdk_finished_continuation"
+path = "tests/claude_agent_sdk_finished_continuation.rs"
+
+[[test]]
+name = "claude_agent_sdk_live_default"
+path = "tests/claude_agent_sdk_live_default.rs"
+
+[[test]]
+name = "claude_agent_sdk_mixed"
+path = "tests/claude_agent_sdk_mixed.rs"
+
+[[test]]
+name = "claude_agent_sdk_recovery_gate"
+path = "tests/claude_agent_sdk_recovery_gate.rs"
+
+[[test]]
+name = "claude_agent_sdk_rejection"
+path = "tests/claude_agent_sdk_rejection.rs"
+
+[[test]]
+name = "claude_agent_sdk_restore"
+path = "tests/claude_agent_sdk_restore.rs"
+
+[[test]]
+name = "claude_agent_sdk_runtime"
+path = "tests/claude_agent_sdk_runtime.rs"
+
+[[test]]
+name = "claude_agent_sdk_search"
+path = "tests/claude_agent_sdk_search.rs"
+
+[[test]]
+name = "claude_agent_sdk_stop_evidence"
+path = "tests/claude_agent_sdk_stop_evidence.rs"
+
+[[test]]
+name = "claude_agent_sdk_summary"
+path = "tests/claude_agent_sdk_summary.rs"
+
+[[test]]
+name = "claude_agent_sdk_unsent"
+path = "tests/claude_agent_sdk_unsent.rs"
+
+[[test]]
+name = "claude_cache_e2e"
+path = "tests/claude_cache_e2e.rs"
+
+[[test]]
+name = "compaction_budget"
+path = "tests/compaction_budget/main.rs"
+
+[[test]]
+name = "compaction_triggers"
+path = "tests/compaction_triggers.rs"
+
+[[test]]
+name = "composition_user_config_skills"
+path = "tests/composition_user_config_skills.rs"
+
+[[test]]
+name = "delegation"
+path = "tests/delegation/main.rs"
+
+[[test]]
+name = "discord_candidate_cache"
+path = "tests/discord_candidate_cache.rs"
+
+[[test]]
+name = "discord_notice_cache"
+path = "tests/discord_notice_cache.rs"
+
+[[test]]
+name = "gpt6_orchestrator_cache"
+path = "tests/gpt6_orchestrator_cache.rs"
+
+[[test]]
+name = "harness_notice_delivery_cache"
+path = "tests/harness_notice_delivery_cache.rs"
+
+[[test]]
+name = "idle_compaction_cache"
+path = "tests/idle_compaction_cache.rs"
+
+[[test]]
+name = "lane_suite"
+path = "tests/lane_suite/main.rs"
+
+[[test]]
+name = "mcp_cache_e2e"
+path = "tests/mcp_cache_e2e.rs"
+
+[[test]]
+name = "model_switch_cache"
+path = "tests/model_switch_cache.rs"
+
+[[test]]
+name = "process_env_credential"
+path = "tests/process_env_credential.rs"
+
+[[test]]
+name = "prompt_skills"
+path = "tests/prompt_skills/main.rs"
+
+[[test]]
+name = "provider_streaming"
+path = "tests/provider_streaming/main.rs"
+
+[[test]]
+name = "pull_request_auto_fix_cache"
+path = "tests/pull_request_auto_fix_cache.rs"
+
+[[test]]
+name = "pull_request_e2e"
+path = "tests/pull_request_e2e.rs"
+
+[[test]]
+name = "pull_request_log_source_io"
+path = "tests/pull_request_log_source_io.rs"
+
+[[test]]
+name = "pull_request_observer_cache"
+path = "tests/pull_request_observer_cache.rs"
+
+[[test]]
+name = "pull_request_review_cache"
+path = "tests/pull_request_review_cache.rs"
+
+[[test]]
+name = "recovery_disposal"
+path = "tests/recovery_disposal.rs"
+
+[[test]]
+name = "repo_skill_authoring"
+path = "tests/repo_skill_authoring.rs"
+
+[[test]]
+name = "request_turn_context"
+path = "tests/request_turn_context.rs"
+
+[[test]]
+name = "restore_state"
+path = "tests/restore_state/main.rs"
+
+[[test]]
+name = "routing_suite"
+path = "tests/routing_suite/main.rs"
+
+[[test]]
+name = "run_panic"
+path = "tests/run_panic.rs"
+
+[[test]]
+name = "session_suite"
+path = "tests/session_suite/main.rs"
+
+[[test]]
+name = "shell_escalation_sandboxed"
+path = "tests/shell_escalation_sandboxed.rs"
+
+[[test]]
+name = "skill_hot_reload_cache"
+path = "tests/skill_hot_reload_cache.rs"
+
+[[test]]
+name = "structured_escalation"
+path = "tests/structured_escalation.rs"
+
+[[test]]
+name = "system_prompt_seam"
+path = "tests/system_prompt_seam.rs"
+
+[[test]]
+name = "thread_read_dirs"
+path = "tests/thread_read_dirs.rs"
+
+[[test]]
+name = "thread_tools_cache"
+path = "tests/thread_tools_cache.rs"
+
+[[test]]
+name = "tool_output_history"
+path = "tests/tool_output_history.rs"
+
+[[test]]
+name = "tools_shell"
+path = "tests/tools_shell/main.rs"
+
+[[test]]
+name = "waits_messaging"
+path = "tests/waits_messaging/main.rs"
+
+[[test]]
+name = "web_mcp"
+path = "tests/web_mcp/main.rs"
 
 [dependencies]
 uuid = { workspace = true, features = ["serde"] }

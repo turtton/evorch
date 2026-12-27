@@ -2,7 +2,7 @@
 //! chain: the run's own model, then the compactor's chain, then the rest of the role's chain,
 //! then the structural summary. Without a compactor chain it is the one request it always was.
 
-mod support;
+use crate::support;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
