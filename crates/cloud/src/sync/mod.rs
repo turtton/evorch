@@ -16,6 +16,11 @@
 //! gitfile; a git or common directory inside the project other than below a `.git`; a root
 //! inside git metadata. Ordinary repositories, subdirectories of them, linked worktrees and
 //! submodules are accepted. Git is not run.
+//!
+//! The `.git` entry of the root and of every directory above it, up to `/`, is judged this way,
+//! and a refusal names the entry; only the nearest one on the filesystem of the root gives the
+//! exclude rules. A directory on the way from `/` to the root that is replaced while they are
+//! judged refuses the enumeration, as far as a look before the walk can tell.
 
 mod error;
 mod excluded;
@@ -82,7 +87,8 @@ pub struct Enumeration {
 ///
 /// The walk opens every name below `root` relative to the descriptor of its directory and
 /// never follows a link. A limit that is exceeded refuses the whole enumeration; the manifest
-/// is never cut short. `cancel` is read before every name and at least once per MiB of a file.
+/// is never cut short. `cancel` is read before every directory above the root is searched for a
+/// `.git` entry, before every name and at least once per MiB of a file.
 ///
 /// # Errors
 /// [`EnumerateError`]. On a platform that is not Unix it is always

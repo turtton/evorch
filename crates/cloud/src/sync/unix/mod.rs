@@ -36,6 +36,7 @@ pub(super) fn enumerate(
         cancel,
         &mut names,
     )?;
+    layout.revalidate()?;
     let (entries, excluded) =
         walk::Walk::new(limits, cancel, &layout, rules, names).run(&root.directory.fd)?;
     Ok(Enumeration {

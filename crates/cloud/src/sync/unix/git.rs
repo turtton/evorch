@@ -50,13 +50,34 @@ pub(super) struct Repository {
 
 impl Layout {
     pub(super) fn new(root: PathBuf, directory: &PinnedDirectory) -> Self {
-        let chain = directory
-            .ancestors
-            .iter()
-            .chain([&directory.meta])
-            .map(identity)
-            .collect();
-        Self { root, chain }
+        Self {
+            root,
+            chain: chain_of(directory),
+        }
+    }
+
+    /// Opens the root again and refuses unless every directory from `/` down to it is still
+    /// the one the judgements were made against. The `.git` entries are looked at one directory
+    /// after another, so one that was replaced meanwhile could have shown another repository
+    /// than the one that holds the open root. This is not a snapshot: a replacement that is
+    /// undone before this, or made after it, is not seen.
+    pub(super) fn revalidate(&self) -> Result<(), EnumerateError> {
+        let path = || display(self.root.as_os_str().as_bytes());
+        let opened = open_absolute_directory(&self.root).map_err(|error| {
+            if is_path_changed(&error) || error.kind() == io::ErrorKind::NotFound {
+                EnumerateError::ChangedDuringWalk { path: path() }
+            } else {
+                EnumerateError::Unreadable {
+                    path: path(),
+                    kind: error.kind(),
+                }
+            }
+        })?;
+        if chain_of(&opened) == self.chain {
+            Ok(())
+        } else {
+            Err(EnumerateError::ChangedDuringWalk { path: path() })
+        }
     }
 
     /// The directory at `relative`, a path below the root.
@@ -68,8 +89,10 @@ impl Layout {
         }
     }
 
-    /// Looks for a `.git` entry in the root and then above it, up to the first directory on
-    /// another filesystem, and judges the one that is found.
+    /// Judges every `.git` entry of the root and of the directories above it, up to `/`, the
+    /// nearest first, since a repository nearer the root does not show that the root is part of
+    /// the metadata of one further up. The repository that holds the root is that of the nearest
+    /// entry, unless it lies beyond the first directory on another filesystem.
     pub(super) fn repository(
         &self,
         directory: &PinnedDirectory,
@@ -81,13 +104,30 @@ impl Layout {
             directory.meta.dev,
             directory.ancestors.iter().rev().map(|meta| meta.dev),
         );
-        for (distance, top) in self.root.ancestors().take(above + 1).enumerate() {
+        let mut nearest = None;
+        for ((distance, top), &expected) in self
+            .root
+            .ancestors()
+            .enumerate()
+            .zip(self.chain.iter().rev())
+        {
             let opened;
             let (dir, marker) = if distance == 0 {
                 (&directory.fd, PathBuf::from(".git"))
             } else {
+                hook::before_open(top.as_os_str().as_bytes());
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EnumerateError::Cancelled);
+                }
                 opened = open_above(top)?;
-                (&opened.fd, top.join(".git"))
+                if identity(&opened.meta) != expected {
+                    return Err(EnumerateError::ChangedDuringWalk {
+                        path: display(top.as_os_str().as_bytes()),
+                    });
+                }
+                let marker = top.join(".git");
+                hook::before_open(marker.as_os_str().as_bytes());
+                (&opened.fd, marker)
             };
             let marker = marker.as_os_str().as_bytes();
             let name = OsStr::new(".git");
@@ -97,13 +137,18 @@ impl Layout {
                 Err(error) => return Err(refused(marker, MarkerProblem::Io(error.kind()))),
             };
             let common = self.judge(dir, top, name, stat.kind, marker)?;
-            return Ok(Some(Repository {
-                top: top.to_path_buf(),
-                common,
-                below: self.stored_below(distance, limits, cancel, names)?,
-            }));
+            if nearest.is_none() && distance <= above {
+                nearest = Some((distance, top, common));
+            }
         }
-        Ok(None)
+        let Some((distance, top, common)) = nearest else {
+            return Ok(None);
+        };
+        Ok(Some(Repository {
+            top: top.to_path_buf(),
+            common,
+            below: self.stored_below(distance, limits, cancel, names)?,
+        }))
     }
 
     /// The root relative to the directory `distance` levels above it, as [`Repository::below`]
@@ -383,8 +428,9 @@ pub(in crate::sync) fn stored_name(
     found.ok_or_else(changed)
 }
 
-/// How many directories above the root are searched: those before the first one on another
-/// filesystem, where git stops by default. `above` holds the devices from the nearest one up.
+/// How many directories above the root can hold its repository: those before the first one on
+/// another filesystem, where git stops by default. `above` holds the devices from the nearest
+/// one up.
 pub(in crate::sync) fn searched_above(root: u64, above: impl IntoIterator<Item = u64>) -> usize {
     above
         .into_iter()
@@ -394,6 +440,16 @@ pub(in crate::sync) fn searched_above(root: u64, above: impl IntoIterator<Item =
 
 fn identity(meta: &ChildMeta) -> (u64, u64) {
     (meta.dev, meta.ino)
+}
+
+/// The identities from `/` down to `directory` itself.
+fn chain_of(directory: &PinnedDirectory) -> Vec<(u64, u64)> {
+    directory
+        .ancestors
+        .iter()
+        .chain([&directory.meta])
+        .map(identity)
+        .collect()
 }
 
 fn refused(marker: &[u8], problem: MarkerProblem) -> EnumerateError {

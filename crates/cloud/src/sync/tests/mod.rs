@@ -1,6 +1,8 @@
 mod format;
 
 #[cfg(unix)]
+mod ancestors;
+#[cfg(unix)]
 mod fixture;
 #[cfg(unix)]
 mod git_entry;
