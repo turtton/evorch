@@ -340,6 +340,13 @@ async fn a_tool_result_reaches_the_model_and_the_scan_can_see_it() {
         }],
     });
     rig.send("run-tool", &history).await.unwrap();
+    // A reply leaves the CLI running: it can remove .claude.json.lock between
+    // listing config and visiting the lock directory. Suspend rather than end
+    // the run so the strict scan still sees the CLI's copy.
+    providers::provider::claude_agent_sdk::suspend_all().await;
+    let children = rig.ledger.child_stats();
+    assert_eq!(children.unconfirmed, 0);
+    assert_eq!(children.reaped, children.registered);
     let seen = look(&rig, "", std::slice::from_ref(&value));
     assert!(
         seen.holds(&value).contains(&"requests"),
