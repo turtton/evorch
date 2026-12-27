@@ -1503,21 +1503,37 @@ impl LoopState {
                         // A meta wait holds the loop; the peer may need this
                         // segment's pending delivery before it can wake the wait.
                         // Reject the wait rather than moving the delivery earlier.
-                        let pending_delivery = if name == "wait" {
-                            calls.iter().find_map(BatchCall::pending_agent_delivery)
+                        // Reject it too when an earlier delivery of this batch failed:
+                        // parked, the model would not see that error.
+                        let refusal = if name == "wait" {
+                            calls
+                                .iter()
+                                .find_map(BatchCall::pending_agent_delivery)
+                                .map(|delivery| {
+                                    format!(
+                                        "Cannot wait before {delivery} in the same tool batch. Call {delivery} before wait, or call wait in a later turn."
+                                    )
+                                })
+                                .or_else(|| {
+                                    super::wait_refusal::failed_delivery_before(
+                                        &self.context.messages,
+                                        &id,
+                                    )
+                                    .map(|(call, failed)| {
+                                        super::wait_refusal::refusal(&call, &failed)
+                                    })
+                                })
                         } else {
                             None
                         };
                         let progress_input =
-                            (reports_progress && pending_delivery.is_none()).then(|| input.clone());
+                            (reports_progress && refusal.is_none()).then(|| input.clone());
                         self.meta_call_id = Some(id.clone());
-                        let dispatch = if let Some(delivery) = pending_delivery {
+                        let dispatch = if let Some(refusal) = refusal {
                             // Refused waits never ran. Do not let them trip the
                             // stalled-wait guard before the delivery can run.
                             self.identical_calls.end_stalled();
-                            meta::error(format!(
-                                "Cannot wait before {delivery} in the same tool batch. Call {delivery} before wait, or call wait in a later turn."
-                            ))
+                            meta::error(refusal)
                         } else {
                             meta::dispatch(self, &name, input).await
                         };

@@ -8,6 +8,8 @@ use crate::lane_management::{
 use event_bus::{EventKind, LifecycleEvent};
 use storage::lane_delivery::LaneDeliveryNack;
 
+mod lane_report_batch_tests;
+
 const THREAD: &str = "wait-lane-destination";
 const BODY: &str = "lane-report-visible-only-after-the-wait-result";
 

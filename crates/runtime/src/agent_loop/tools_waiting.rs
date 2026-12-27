@@ -239,7 +239,23 @@ impl LoopState {
             self.reported_questions
                 .extend(wait.questions.iter().map(|g| g.id.clone()));
             self.meta_call_id = Some(wait.tool_call_id.clone());
-            let results = Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await;
+            // The same rule as for a live wait. A `delegate` wave before it has presented its
+            // results by now, so the wait is judged when it is next.
+            let refused = if wait.continuation.tool_name == "wait" {
+                super::wait_refusal::failed_delivery_before(
+                    &self.context.messages,
+                    &wait.tool_call_id,
+                )
+            } else {
+                None
+            };
+            let results = match refused {
+                Some((call, failed)) => vec![(
+                    wait.tool_call_id.clone(),
+                    crate::meta::error(super::wait_refusal::refusal(&call, &failed)),
+                )],
+                None => Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await,
+            };
             if self.clean_retired || results.iter().any(|(_, dispatch)| dispatch.ends_run_loop()) {
                 return false;
             }

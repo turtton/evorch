@@ -59,6 +59,7 @@ mod tool_calls;
 pub(crate) mod tool_catalog;
 pub(crate) mod tools_waiting;
 mod video;
+mod wait_refusal;
 #[cfg(test)]
 mod waiting_cause_tests;
 mod wake_adoption;

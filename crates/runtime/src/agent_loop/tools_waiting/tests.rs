@@ -1346,3 +1346,273 @@ fn the_stop_refusal_guidance_differs_for_root_and_child() {
         assert_eq!(stop_refusal_guidance("another refusal", root), "");
     }
 }
+
+/// Saves the unfinished batch at the `ToolsWaiting` safe point and restores it into `state` as a
+/// restarted process loads it. Returns the saved history.
+fn save_and_restore(runtime: &crate::AgentRuntime, state: &mut LoopState) -> Vec<Message> {
+    let parent = state.task.run_id;
+    crate::restore::persist_tools_waiting(state).unwrap();
+    let bundle = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_bundle(parent)
+        .unwrap()
+        .unwrap();
+    let descriptor: crate::restore::RunRestoreDescriptor =
+        serde_json::from_str(&bundle.record.config_json).unwrap();
+    crate::restore::validate_recovery_waits(&bundle.record, &descriptor.recovery_waits).unwrap();
+    let restored =
+        crate::restore::RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)
+            .unwrap();
+    state.context = AgentContext::from_restored(
+        parent,
+        Role::Orchestrator,
+        restored.messages.clone(),
+        restored.checkpoints,
+        restored.responses_replay,
+        restored.snapshot_revision,
+    );
+    state.recovery_waits = restored.recovery_waits;
+    restored.messages
+}
+
+/// `(call id, is_error, text)` of every result in `messages`, in order.
+fn results_of(messages: &[Message]) -> Vec<(&str, bool, String)> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => Some((
+                tool_call_id.as_str(),
+                *is_error,
+                content
+                    .iter()
+                    .filter_map(|part| match part {
+                        providers::ToolResultContent::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `event` says that the `wait` named `id` parked.
+fn parks(event: &event_bus::Event, id: &str) -> bool {
+    matches!(
+        &event.kind,
+        event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            waiting: Some(event_bus::WaitingCause::WaitTool { call_id: Some(call), .. }),
+            ..
+        }) if call == id
+    )
+}
+
+/// Resumes the restored waits, failing at once if `refused` parks: its target is held, so a
+/// parked wait would never end.
+async fn resume_without_parking(state: &mut LoopState, refused: &str) -> bool {
+    let mut events = state.shared.bus.subscribe();
+    let resumed = state.resume_recovery_waits();
+    tokio::pin!(resumed);
+    let done = loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => {
+                assert!(!parks(&event.unwrap(), refused), "a refused wait parked");
+            }
+            done = &mut resumed => break done,
+        }
+    };
+    assert!(
+        !events
+            .drain_pending_snapshot()
+            .iter()
+            .any(|event| parks(event, refused)),
+        "a refused wait parked"
+    );
+    done
+}
+
+fn running(status: event_bus::AgentRunPhase) -> bool {
+    !matches!(
+        status,
+        event_bus::AgentRunPhase::Done
+            | event_bus::AgentRunPhase::Error
+            | event_bus::AgentRunPhase::Stopped
+    )
+}
+
+#[tokio::test]
+async fn a_restored_wait_behind_a_delegate_wave_is_refused_after_a_failed_report() {
+    let (_dir, _storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_in("refused-mixed.db", false).await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    state.channels.cancel_rx = cancel_rx;
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let parent = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(parent).unwrap().publication();
+    let spawn = |name: &str| {
+        runtime
+            .delegate_background_as_child(parent, Role::Worker, name, RunConfig::default())
+            .unwrap()
+    };
+    let (first, second) = (spawn("first"), spawn("second"));
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![
+            call("report-big", "lane_report", json!({})),
+            call(
+                "fg",
+                "delegate",
+                json!({"target":{"role":"worker"},"prompt":"first"}),
+            ),
+            call("wait-later", "wait", json!({"run_id":second.to_string()})),
+        ],
+    });
+    state
+        .context
+        .push_tool_result("report-big", tools::ToolResult::error("too large"));
+    state.delegate_wait_calls = vec![crate::quiesce::DelegateWaitCall {
+        tool_call_id: "fg".into(),
+        child: first,
+    }];
+    state.recovery_waits = state.pending_waits().unwrap();
+    assert_eq!(state.recovery_waits.len(), 2);
+    let prefix = save_and_restore(&runtime, &mut state);
+    let endpoints = runtime.list_agents().len();
+    runtime.cancel(first).unwrap();
+    let _ = runtime.wait(first).await;
+
+    assert!(resume_without_parking(&mut state, "wait-later").await);
+
+    assert_eq!(&state.context.messages[..prefix.len()], prefix);
+    let after = results_of(&state.context.messages[prefix.len()..]);
+    let [("fg", _, _), ("wait-later", true, refusal)] = after.as_slice() else {
+        panic!("expected the wave's result and the refusal: {after:?}");
+    };
+    assert!(
+        refusal.contains("lane_report call report-big failed earlier in this tool batch"),
+        "{refusal}"
+    );
+    assert_eq!(
+        results_of(&state.context.messages)
+            .iter()
+            .filter(|(id, ..)| *id == "report-big")
+            .count(),
+        1
+    );
+    assert!(running(runtime.inspect_agent(second).unwrap().phase));
+    assert_eq!(runtime.list_agents().len(), endpoints);
+    assert!(state.recovery_waits.is_empty());
+}
+
+#[tokio::test]
+async fn a_wait_an_earlier_build_parked_after_a_failed_send_is_closed_on_restore() {
+    let (_dir, _storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_in("refused-parked.db", false).await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    state.channels.cancel_rx = cancel_rx;
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let parent = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(parent).unwrap().publication();
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![
+            call("msg", "send_message", json!({"run_id":child.to_string()})),
+            call("wait-started", "wait", json!({"run_id":child.to_string()})),
+        ],
+    });
+    state
+        .context
+        .push_tool_result("msg", tools::ToolResult::error("no message"));
+    let question = runtime
+        .request_user_question(child, "Which option?".into(), vec![], true)
+        .unwrap();
+    state.reported_questions.insert(question.id.clone());
+    state.recovery_waits = state.pending_waits().unwrap();
+    let prefix = save_and_restore(&runtime, &mut state);
+    state.reported_questions.remove(&question.id);
+
+    assert!(resume_without_parking(&mut state, "wait-started").await);
+
+    assert_eq!(&state.context.messages[..prefix.len()], prefix);
+    let after = results_of(&state.context.messages[prefix.len()..]);
+    let [("wait-started", true, refusal)] = after.as_slice() else {
+        panic!("expected only the refusal: {after:?}");
+    };
+    assert!(
+        refusal.contains("send_message call msg failed earlier in this tool batch"),
+        "{refusal}"
+    );
+    assert!(state.reported_questions.contains(&question.id));
+    assert!(state.interrupted().is_none());
+    assert!(running(runtime.inspect_agent(child).unwrap().phase));
+    assert!(state.recovery_waits.is_empty());
+}
+
+#[tokio::test]
+async fn a_restored_wait_after_a_successful_report_resumes() {
+    let (release, child_gate) = tokio::sync::oneshot::channel();
+    let (_dir, _storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_with_child(
+            "resumed-after-report.db",
+            false,
+            Some((child_gate, "child response".into())),
+        )
+        .await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    state.channels.cancel_rx = cancel_rx;
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let parent = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(parent).unwrap().publication();
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![
+            call("report-ok", "lane_report", json!({})),
+            call("wait-ok", "wait", json!({"run_id":child.to_string()})),
+        ],
+    });
+    state
+        .context
+        .push_tool_result("report-ok", tools::ToolResult::success("saved"));
+    state.recovery_waits = state.pending_waits().unwrap();
+    let prefix = save_and_restore(&runtime, &mut state);
+    let mut events = state.shared.bus.subscribe();
+    {
+        let resumed = state.resume_recovery_waits();
+        tokio::pin!(resumed);
+        loop {
+            tokio::select! {
+                _ = &mut resumed => panic!("the wait returned while its child was held"),
+                event = events.recv() => if parks(&event.unwrap(), "wait-ok") {
+                    break;
+                },
+            }
+        }
+        release.send(()).unwrap();
+        assert!(resumed.await);
+    }
+    let after = results_of(&state.context.messages[prefix.len()..]);
+    let [("wait-ok", false, _)] = after.as_slice() else {
+        panic!("expected the wait's result: {after:?}");
+    };
+}
