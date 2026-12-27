@@ -249,6 +249,11 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
 #[test]
 #[ignore = "single-threaded mask installed by the opt-in entry constructor"]
 fn m2_product_worker() {
+    tracing_subscriber::fmt()
+        .with_env_filter("restart_drain=error")
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let root = std::path::PathBuf::from(std::env::var_os("EVORCH_D3B_ROOT").unwrap());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
