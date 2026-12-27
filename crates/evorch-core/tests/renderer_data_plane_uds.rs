@@ -77,8 +77,6 @@ use data_peer::{Peer, refusal};
 
 #[test]
 fn frames_captures_and_images_travel_on_data_connections_that_only_their_owner_can_bind() {
-    let dir = test_socket_dir::SplitDir::new();
-    let root = dir.path().canonicalize().unwrap();
     // SAFETY: single-threaded at this point; this binary holds one test.
     unsafe {
         std::env::set_var(
@@ -90,7 +88,13 @@ fn frames_captures_and_images_travel_on_data_connections_that_only_their_owner_c
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run(dir, root));
+        .block_on(async {
+            run(Scenario::Transfers).await;
+            // The terminal record signals revocation, not permit release: a
+            // blocking frame read may still own the lease. After shutdown,
+            // use a fresh core with its own eight permits for the limit checks.
+            run(Scenario::FrameLimits).await;
+        });
 }
 
 async fn resize(a: &mut Peer, tab: &RendererTab, width: u32, height: u32) {
@@ -320,7 +324,14 @@ async fn image_transfer_ends_with_its_control_connection(
     );
 }
 
-async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
+enum Scenario {
+    Transfers,
+    FrameLimits,
+}
+
+async fn run(scenario: Scenario) {
+    let dir = test_socket_dir::SplitDir::new();
+    let root = dir.path().canonicalize().unwrap();
     let project_root = root.join("one");
     let other_root = root.join("two");
     let store = SidebarStore::new(root.join("sidebar.json"));
@@ -426,6 +437,17 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
             });
         }
     });
+
+    let shutdown = async move {
+        let _ = stop.send(true);
+        server.abort();
+        core.shutdown().await.unwrap();
+    };
+    if matches!(scenario, Scenario::FrameLimits) {
+        let a = Peer::connect(&socket, "client-a").await;
+        frame_limits(a, page).await;
+        return shutdown.await;
+    }
 
     let drop_reply = DropReply::default();
     let transport = DropOperationReply(
@@ -628,6 +650,16 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         }
     }
 
+    close_session(&mut a, session_a).await;
+    image_transfer_ends_with_its_control_connection(&socket, &large_image, large.len() as u64)
+        .await;
+
+    drop((a, b));
+    shutdown.await;
+}
+
+async fn frame_limits(mut a: Peer, page: ArtifactRef) {
+    let session_a = a.session().await;
     // A 4K stream at 30fps has at most four subscriptions of its own; any
     // other size keeps the general limit of eight.
     let tab4k = a.open(&page, &session_a).await;
@@ -713,16 +745,13 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         .await
         .unwrap();
 
+    close_session(&mut a, session_a).await;
+}
+
+async fn close_session(a: &mut Peer, session: RendererSessionRef) {
     let close = a
-        .browser(BrowserCommand::CloseRendererSession { session: session_a })
+        .browser(BrowserCommand::CloseRendererSession { session })
         .await
         .unwrap();
     a.output(&close).await;
-    image_transfer_ends_with_its_control_connection(&socket, &large_image, large.len() as u64)
-        .await;
-
-    drop((a, b));
-    let _ = stop.send(true);
-    server.abort();
-    core.shutdown().await.unwrap();
 }
