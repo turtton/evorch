@@ -4,6 +4,8 @@
 
 **Accepted** (2026-12-26). It adds a cloud execution target for lanes ([ADR 0044](0044-lane-threads.md)). Local lanes, the bubblewrap sandbox rules of [ADR 0021](0021-bwrap-linux-sandbox.md) and the one-core-per-configuration-directory model of [ADR 0045](0045-single-core-and-client-protocol.md) are unchanged. Option B of the design memo is deferred (section 12). It depends on [ADR 0050](0050-core-federation-for-cluster-lanes.md), which is still Proposed.
 
+**Amended by** the [2026-12-27 addendum](#addendum-2026-12-27-manifest-sync-replaces-the-git-seed-and-remote). Manifest sync replaces the git seed and the agent-facing git remote. The sentences it supersedes are listed in that addendum.
+
 ## Context
 
 - The PoC in [`docs/dev/cloud-sandbox-research.md`](../dev/cloud-sandbox-research.md) §13 (2026-12-26, Fly.io Sprites 2) measured the following. A 32 GB Sprite ran a cold build in 244–250 s, against 3,132–4,354 s on a 16 GB Sprites 1. The 16 GB size was unstable because the balloon reclaimed memory. All 4,397 support tests passed on two 16 GB Sprites. A durable disk survived a cold stop. The PoC recommended conditional adoption, for build and test only.
@@ -295,3 +297,149 @@ This addendum defines how the template of section 5 is detected, built, refreshe
 - mise lock: https://mise.jdx.dev/dev-tools/mise-lock.html
 - containers.dev prebuild guide: https://containers.dev/guide/prebuild
 - Repository precedent for `print-dev-env`: `.agents/skills/sandbox-build/scripts/with-dev-env.sh`.
+
+## Addendum (2026-12-27): manifest sync replaces the git seed and remote
+
+This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternatives of this ADR, and the template addendum above (build steps 2 and 8, freshness, consent coverage). The sentences it supersedes are listed under "Superseded text". All other text is unchanged.
+
+### Context
+
+- Section 3 and the template addendum assume a git repository. The seed is a git clone or bundle, and the agent reaches the environment through a git remote.
+- Projects need not be git repositories. A project root may be a subdirectory of a repository.
+- The user decided that the environment works on the current project directory, including uncommitted and untracked files.
+- The user accepted that the environment has no git history.
+- A git-based path would need a second route for git-free projects. Preview, consent and seed could then list different files. One manifest path avoids this.
+
+### Decisions
+
+**Seed and source**
+
+- The environment's `project/` tree is seeded from the project directory by manifest sync. The git clone, the git bundle and the agent-facing git remote are removed.
+- The source is the current project directory at seed time, including uncommitted and untracked files.
+- The template is a directory snapshot labelled by its manifest digest, not by main commit T.
+- The token rule of section 3 is unchanged. No provider token, GitHub token, LLM credential or signing key enters the environment.
+
+**Sync rules**
+
+- The walk starts at the project root. It does not follow symlinks.
+- Sent: regular files (content and executable bit), and relative symlinks whose target stays inside the project. Symlinks are sent as symlinks.
+- Excluded, each with a counted reason in the preview:
+  - any entry named `.git`, at any depth;
+  - paths matched by the project's own `.gitignore` or `.ignore` files. Only ignore files inside the project apply. Global config, `.git/info/exclude` and parent directories do not apply;
+  - symlinks whose target leaves the project;
+  - special files;
+  - names that cannot be represented as `RelPath`;
+  - empty directories.
+- The sync is refused when the file count, the total size or the per-file size exceeds its limit. It never truncates silently. Limit values are set by measurement (Not verified).
+
+**One manifest**
+
+- One enumeration function produces the manifest: path, kind, mode, size and sha256 for each entry. Preview, consent grant, lane seed and template build all use this function and no other.
+- The manifest digest identifies the snapshot.
+- Transfer opens only the paths in the manifest and verifies each sha256. It fails the whole seed on a mismatch. It does not walk the tree again.
+- The environment is not usable until the seed completes.
+
+**Consent (U3c)**
+
+- Consent is given once per project. Its scope is the project root and the sync rules.
+- The first consent shows the full file list, paged, with excluded counts and reasons. The grant carries the manifest digest.
+- The first transfer uses the consented manifest. If the tree changed since the grant, nothing is sent and the preview is shown again.
+- Later transfers record digest, file count and total size. They need no new consent.
+- Consent is needed again only when the sync rules widen.
+- The contents of a trusted project are the user's responsibility. evorch still places no secret from the list above in the environment.
+- Consent is requested in the waiting state of the first cloud `lane_open` (or of the first template build).
+
+**Pull (v1)**
+
+- Pull returns changes from the environment to a local directory.
+- Pull enumerates the environment's `project/` with the same rules and compares the result with the seed manifest. It reports adds, changes and deletes.
+- The agent names the local target directory. The project root is never the implicit target, because several lanes may share it.
+- A local file is applied when its hash equals the seed hash, or when it already equals the environment copy. Any other case is a conflict. Conflicts are reported, not overwritten. Merging is the agent's job.
+- The core validates every incoming path as untrusted. The path must be relative, contain no `..`, contain no `.git` component, and must not be written through a symlink. The `.git` rule is mandatory: a written `.git/hooks` or `.git/config` could run outside the sandbox.
+- Git projects: the agent pulls into a local worktree and commits, signs and pushes there. Commits are made and signed locally, as section 3 says.
+- The agent may run `git init` inside the environment, create patches there, receive them through pull and apply them locally. No new mechanism is needed.
+- Staging (lead decision, 2026-12-27): v1 pull is a core API and a CLI, run by a human or the local lead. The tool catalog does not change in v1.
+- The agent-invoked pull tool is added in the later enable PR, together with the `cloud` argument of `lane_open`. The catalog changes once, in that PR. That PR carries the tools-only cache boundary and its E2E tests, as the cache gate requires.
+
+**Template (amends the template addendum)**
+
+- Build step 2 sends the snapshot of the project directory through the seed path. It no longer sends main commit T.
+- Build step 8 labels the checkpoint with the manifest digest, the fingerprint and the schema version.
+- The commit-count freshness trigger is removed. A freshness measure without git is defined in U6. Until U6 defines one, no freshness refresh starts.
+- Consent covers the project root and the sync rules, not a commit. Refreshes under the same rules need no new consent.
+
+**Git history**
+
+- The environment has no git history. `git log` and `git blame` are unavailable.
+- `git_diff` fails in a project without a repository.
+
+### Superseded text
+
+Quoted exactly from this ADR and the template addendum. Where only part of a sentence is superseded, the stated remainder is kept.
+
+- Section 3:
+  - "There is no import or export feature." Superseded. See Rejected alternatives.
+  - "The agent uses git itself. It fetches from the environment through a git remote that evorch configures for the lane. The core relays the transport over the lane's exec stream, so the shell and its git helpers never see the provider token." Superseded in full. The rule that no provider token reaches the environment is kept (Decisions, Seed and source).
+  - Kept: "Commits are made and signed locally, and pushes and PRs go out from the local checkout." and "No secret enters the environment: no GitHub token, no LLM credential, no signing key and no provider token."
+- Section 5:
+  - "The template holds the toolchain, the clone and a built `target/`." Only "the clone" is superseded; read it as "the snapshot of the project directory".
+  - "Fetch it into the local repository first (section 3)." Superseded; read it as "Pull it back first (pull, above)."
+- Section 8:
+  - "Consent: before the first cloud lane of a project, the core shows what will be sent, namely the lane's base commit and that commit's tracked files. The user consents once per project." Superseded in full. See Consent (U3c).
+- Section 13:
+  - "U3: lane binding, lifecycle, the environment ledger, the concurrency cap, restart recovery, the git remote and consent." Only "the git remote and consent" is superseded; read it as "the manifest seed and consent (U3c)". The pull unit is listed below.
+- Consequences:
+  - "Unfetched work is lost when the environment is destroyed (section 5)." The loss stays true. "Unfetched" is superseded; read it as "Work not pulled back is lost when the environment is destroyed (section 5)."
+- Alternatives considered:
+  - "A dedicated git import feature: rejected. The agent uses git itself (section 3)." Superseded. The rejection is reversed (Rejected alternatives).
+- Template addendum:
+  - Build step 2: "Send the main commit T through the lane git path (section 3)." Superseded.
+  - Build step 8: "Checkpoint, labelled with the commit, fingerprint and schema version." Only "the commit" is superseded; read it as "the manifest digest".
+  - Freshness: "At `lane_open`, if the last successful template is 50 or more commits, or 7 days or more, behind main, the core starts a background incremental refresh." Superseded in full.
+  - Consent coverage: "Consent (section 8) covers the main commit sent for the template." Superseded; read it as "covers the project root and the sync rules". "Later refreshes need no further confirmation." is kept, under the re-consent rule above.
+
+### Consequences
+
+- A project need not be a git repository. Its root may be a subdirectory of a repository.
+- Git-only tools fail in a project without a repository. `git_diff` fails, and `git log` and `git blame` are unavailable.
+- The agent may `git init` in the environment. The resulting history exists only there and reaches the local repository as patches through pull.
+- The seed includes uncommitted and untracked files and excludes `.git`. Its size is not yet measured.
+- A file the agent needs but ignore rules exclude (for example a local `.env`) is absent in the environment. The preview lists it as excluded, so the user sees this at consent.
+- Pull conflicts become the agent's task. The core reports them and never overwrites.
+- Cache: the tool catalog is unchanged in v1. It changes once, in the enable PR, with the tools-only boundary and E2E tests.
+- Template freshness is not measured until U6. A stale template may stay in use longer.
+- Consent shows a file list instead of a commit. The list is paged and may be long.
+
+### Rejected alternatives
+
+- **Git import feature: reversed.** The earlier rejection (section 3, Alternatives considered) rested on the premise that the agent uses git through a remote. That premise no longer holds. The git remote is dropped, projects need not be git repositories, and a manifest pull serves both git and non-git projects. The reversal does not revive the per-command sync rejected in Context of section 1.
+- **Send `.git` and its history.** Rejected. History contains deleted files outside the manifest, and `.git/config` may hold a token in a remote URL (section 3).
+- **Keep a git path for git projects (clone or bundle, plus fetch).** Rejected. It keeps two routes and two consent texts, and it reintroduces the `.git` problems above.
+- **Send everything, with no ignore rules.** Rejected. Build output such as `target/` and `node_modules` would be sent, reach the limits and make the consent list unreadable.
+- **Pull into the project root by default.** Rejected. Several lanes may share the root.
+- **Overwrite on conflict.** Rejected. The agent resolves conflicts.
+- **Agent-invoked pull tool in v1.** Deferred to the enable PR, so that the catalog changes once, together with the `cloud` argument and its cache handling.
+
+### Implementation units
+
+- **U3c (consent and seed; replaces the git seed and consent of U3):** the enumeration function, the sync rules, the limits, the paged preview with reasons, the grant with the manifest digest, transfer with sha256 verification, and the seed state that gates use of the environment. Candidate transport, to confirm at plan-review: one manifest-ordered archive, written by the single-file upload and extracted in the environment.
+- **Pull unit (named U3d here; the lead assigns the number):** v1 core API and CLI. It enumerates the environment with the same rules, compares with the seed manifest, applies the conflict rules, validates incoming paths as untrusted, and writes only to the agent-named directory. No catalog change.
+- **Enable PR (later; not a unit here):** the `cloud` argument of `lane_open`, the agent-invoked pull tool, the tools-only cache boundary and its E2E tests.
+- **U6 (template):** the freshness measure without git, and build steps 2 and 8 as amended above.
+
+### Not verified
+
+- Project sizes: file count and total size, with and without ignore rules. The limit values depend on this.
+- Whether the environment has `tar`. The upload path already relies on `sh`, `mktemp`, `sha256sum` and GNU `mv`.
+- Whether the sync keeps mtimes. The template's warm build uses an mtime fallback (`docs/dev/development.md:30`). If mtimes are lost, that fallback may rebuild more.
+- Whether worktrees under the project root are ignored. If they are not, every worktree is sent.
+- Whether matching `.gitignore` and `.ignore` files only inside the project gives the same set in git and non-git projects.
+- The cost of paged preview for very large lists.
+- Consent behaviour when the tree changes between the grant and the first transfer.
+
+### References
+
+- `crates/cloud/src/exec.rs:11` (`RelPath`).
+- `Cargo.toml:41` (`ignore = "0.4"`, a workspace dependency).
+- `docs/dev/development.md:30` (mtime fallback of the warm build).
+- AGENTS.md, "Cache correctness gate" (tools-only boundaries and E2E tests).
