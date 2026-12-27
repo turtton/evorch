@@ -277,7 +277,9 @@ pub fn changed_summaries(
                 return Vec::new();
             };
             read_summaries(runtime, |db| {
-                let mut lanes = db.managed_lanes(thread)?;
+                // A row that does not decode must not hide the others; the list the client
+                // reads on the change carries the warning for it.
+                let (mut lanes, _) = db.managed_lanes_lenient(thread)?;
                 lanes.extend(db.lane_by_thread(thread)?);
                 Ok(lanes)
             })

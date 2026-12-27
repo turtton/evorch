@@ -324,13 +324,14 @@ impl StorageHandle {
 
     /// What the uncollected-lane accounting needs of each lane `lead_thread_id` manages,
     /// read in one writer job so membership, close and latest report agree. Read only.
+    /// A lane whose row does not decode is left out and named in the returned warning.
     ///
     /// # Errors
     /// Returns an error for SQLite failure or a closed writer.
     pub fn lane_collection_view(
         &self,
         lead_thread_id: &str,
-    ) -> Result<Vec<crate::lanes::LaneCollectionEntry>, StorageError> {
+    ) -> Result<(Vec<crate::lanes::LaneCollectionEntry>, UnreadableLanes), StorageError> {
         let lead = lead_thread_id.to_owned();
         self.lane_read(move |conn| crate::repo::lanes::collection_view(conn, &lead))
     }

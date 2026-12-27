@@ -1789,6 +1789,31 @@ mod unreadable_rows {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_change_still_announces_the_lanes_that_can_be_read() {
+        use event_bus::{DiagnosticEvent, DiagnosticSeverity, EventKind};
+        let f = Fixture::new(2).await;
+        f.break_brief(&f.lanes[0].lane_id, "not json");
+        let delivery = EventKind::Diagnostic(DiagnosticEvent {
+            source: "lane_delivery".into(),
+            severity: DiagnosticSeverity::Info,
+            code: "changed".into(),
+            detail: String::new(),
+            run_id: None,
+            thread_id: Some("lead".into()),
+            call_id: None,
+        });
+
+        let changed = workbench_host::areas::lanes::changed_summaries(&f.runtime, &delivery);
+
+        let announced: Vec<_> = changed
+            .iter()
+            .map(|(lane, _)| lane.lane_id.as_str())
+            .collect();
+        assert_eq!(announced, [f.lanes[1].lane_id.as_str()]);
+        f.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_detached_list_names_the_detached_lane_it_cannot_read() {
         let mut f = Fixture::new(2).await;
         for (n, revision) in [(0, 1), (1, 1)] {
