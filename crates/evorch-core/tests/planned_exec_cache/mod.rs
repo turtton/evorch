@@ -125,6 +125,11 @@ archived_temp_file_delete_after_days = 0
     )
     .unwrap();
 }
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
+    crate::exec_process::worker_copy(source, destination)
+}
+#[cfg(target_os = "linux")]
 fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
     std::fs::copy(source, destination).unwrap();
     // Even without debuginfo, dev ELFs have large static symbol tables that
@@ -383,7 +388,9 @@ pub(super) async fn check(scenario: Scenario) {
         || restart_pending
         || competing;
     let archived = archived || archived_child;
-    let root = tempfile::tempdir().unwrap();
+    // Under the canonical temporary directory: on macOS it is reached through a symbolic link,
+    // and the trusted project root is compared as a canonical path.
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let sockets = test_socket_dir::SocketDir::new();
     let model = if archived_child {
         "conversation-model"
@@ -447,6 +454,8 @@ pub(super) async fn check(scenario: Scenario) {
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
         &root.path().join("product"),
     );
+    // The darwin guard has no bundle to bind (ADR 0054 step 5).
+    #[cfg(target_os = "linux")]
     test_support::guard_bundle::bind_copy(&product, "core").unwrap();
     if restart_pending {
         let path = root.path().join("config/config.toml");
@@ -537,8 +546,8 @@ pub(super) async fn check(scenario: Scenario) {
         None
     };
     let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
-    let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
-    let successor = core_instance::handoff::elf_identity(&product).unwrap();
+    let predecessor = crate::exec_process::target_identity(&predecessor_path);
+    let successor = crate::exec_process::target_identity(&product);
     assert_ne!(predecessor, successor, "never forge a same-build identity");
     assert_eq!(before["pid"], process.0.id());
     assert_eq!(
@@ -626,7 +635,7 @@ pub(super) async fn check(scenario: Scenario) {
     }
     if !archived_child {
         assert_eq!(
-            std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+            std::fs::canonicalize(crate::exec_process::process_image(process.0.id())).unwrap(),
             std::fs::canonicalize(&product).unwrap(),
             "same PID actually exec'd the unmodified production product"
         );
@@ -755,7 +764,7 @@ pub(super) async fn check(scenario: Scenario) {
             .await;
             assert!(client.server_hello().instance_epoch > old_epoch);
             assert_eq!(
-                std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+                std::fs::canonicalize(crate::exec_process::process_image(process.0.id())).unwrap(),
                 std::fs::canonicalize(&product).unwrap()
             );
             let db = storage::Database::open(&storage::StorageConfig {
@@ -814,7 +823,7 @@ pub(super) async fn check(scenario: Scenario) {
         (archived_child && !restart_pending).then(|| checkpoint(&mut output, Some("CACHE-AFTER ")));
     assert!(process.0.wait().unwrap().success());
     assert!(
-        !Path::new(&format!("/proc/{}", process.0.id())).exists(),
+        !crate::exec_process::process_exists(process.0.id()),
         "successor reaped"
     );
     let config = storage::StorageConfig {

@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 #[path = "../shared-test-support/exec_fixture.rs"]
 mod exec_fixture;
+#[path = "../shared-test-support/exec_process.rs"]
+mod exec_process;
+use exec_process::{process_exists, process_image, target_identity, worker_copy};
 #[path = "../shared-test-support/restart_model.rs"]
 mod restart_model;
 #[path = "../shared-test-support/signal_entry.rs"]
@@ -348,59 +351,6 @@ fn m2_product_worker() {
             result = core.wait_finalization(id) => panic!("M2 returned instead of exec: {result:?}"),
         }
     });
-}
-
-#[cfg(target_os = "linux")]
-fn worker_copy(source: &Path, destination: &Path) -> std::path::PathBuf {
-    exec_fixture::stripped_copy(source, destination)
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn worker_copy(source: &Path, destination: &Path) -> std::path::PathBuf {
-    exec_fixture::mach_o_copy(source, destination)
-}
-
-#[cfg(target_os = "linux")]
-fn target_identity(product: &Path) -> String {
-    core_instance::handoff::elf_identity(product).unwrap()
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn target_identity(product: &Path) -> String {
-    core_instance::platform::darwin::image::target_identity(product).unwrap()
-}
-
-/// Whether a process with this pid exists (after `wait`, the reaped child does not).
-#[cfg(target_os = "linux")]
-fn process_exists(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn process_exists(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
-        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-/// The image the process runs now.
-#[cfg(target_os = "linux")]
-fn process_image(pid: u32) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("/proc/{pid}/exe"))
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn process_image(pid: u32) -> std::path::PathBuf {
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: writes at most the buffer's length.
-    let n = unsafe {
-        libc::proc_pidpath(
-            pid as libc::c_int,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
-        )
-    };
-    assert!(n > 0, "proc_pidpath: {}", std::io::Error::last_os_error());
-    buffer.truncate(n as usize);
-    std::path::PathBuf::from(
-        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buffer),
-    )
 }
 
 // The endpoint record, hello and the epoch a launcher expects are one value: the

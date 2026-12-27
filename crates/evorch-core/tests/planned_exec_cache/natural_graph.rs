@@ -404,7 +404,9 @@ pub(crate) async fn check_follow_ups() {
 }
 
 async fn check_case(skip_call: bool, follow_ups: bool) {
-    let root = tempfile::tempdir().unwrap();
+    // Under the canonical temporary directory: on macOS it is reached through a symbolic link,
+    // and the trusted project root is compared as a canonical path.
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let sockets = test_socket_dir::SocketDir::new();
     let (mut scripts, held_call, release) = if skip_call {
         let (scripts, call, release) = skipped_handoff::scripts(root.path());
@@ -457,6 +459,7 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
         &root.path().join("product"),
     );
+    #[cfg(target_os = "linux")]
     test_support::guard_bundle::bind_copy(&product, "core").unwrap();
     let predecessor_path = stripped_copy(
         &std::env::current_exe().unwrap(),
@@ -502,15 +505,15 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
         gate.release();
     }
     let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
-    let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
-    let successor = core_instance::handoff::elf_identity(&product).unwrap();
+    let predecessor = crate::exec_process::target_identity(&predecessor_path);
+    let successor = crate::exec_process::target_identity(&product);
     assert_ne!(predecessor, successor, "never forge a same-build identity");
     assert_eq!(before["pid"], process.0.id());
     input.write_all(b"exec\n").unwrap();
     input.flush().unwrap();
     let ready = checkpoint(&mut output, None);
     assert_eq!(
-        std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+        std::fs::canonicalize(crate::exec_process::process_image(process.0.id())).unwrap(),
         std::fs::canonicalize(&product).unwrap(),
         "same PID actually exec'd the unmodified production product"
     );
@@ -564,7 +567,7 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
     .unwrap();
     assert!(process.0.wait().unwrap().success());
     assert!(
-        !Path::new(&format!("/proc/{}", process.0.id())).exists(),
+        !crate::exec_process::process_exists(process.0.id()),
         "successor reaped"
     );
     let config = storage::StorageConfig {

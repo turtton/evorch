@@ -10,12 +10,11 @@
 //! before it, settings and instructions unchanged, across the restart too. A
 //! different build with changed tools may use a tools-only boundary once,
 //! including on a cold adoption without planned exec.
-#[cfg(target_os = "linux")]
 #[path = "public_restart_cache/forced.rs"]
 mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
-// On macOS only the two cold cache scenarios use these (ADR 0054 step 3).
+// On macOS only the cold cache scenarios use these (ADR 0054 step 3).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "../shared-test-support/public_clean_stop.rs"]
 mod public_clean_stop;
@@ -40,15 +39,12 @@ mod public_saved_children;
 #[path = "renderer_support/without_artifact_tool.rs"]
 mod without_artifact_tool;
 
-#[cfg(target_os = "linux")]
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use product_exec::artifact::ProductArtifact;
-#[cfg(target_os = "linux")]
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use workbench_protocol::views::InputReceiptState;
 
-#[cfg(target_os = "linux")]
 fn messages(request: &Value) -> &Vec<Value> {
     request["messages"].as_array().expect("chat messages")
 }
@@ -100,7 +96,6 @@ impl RefusingProxy {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn check(evidence: public_restart_product::Evidence) {
     let requests = &evidence.requests;
     assert_eq!(
@@ -136,7 +131,6 @@ fn check(evidence: public_restart_product::Evidence) {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_with(

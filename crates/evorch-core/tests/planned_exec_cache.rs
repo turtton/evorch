@@ -1,10 +1,16 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 //! M2 -> raw exec -> production successor, with an input-derived HTTP cache.
 //! The predecessor is a fixture ELF, not the product: both real identities are
 //! recorded. Same-build matrix is covered by recovery_activation_cache; actual
 //! same-build product -> product exec belongs to Stage 16a-2 F4.
 //! The categorized worker case uses a captured wait fixture and two processes
 //! driving the real Workspace command; it does not stand in for physical exec.
+#[allow(dead_code)]
+#[path = "../shared-test-support/exec_fixture.rs"]
+mod exec_fixture;
+#[allow(dead_code)]
+#[path = "../shared-test-support/exec_process.rs"]
+mod exec_process;
 #[path = "planned_exec_cache/mod.rs"]
 mod planned_exec_cache;
 #[path = "../shared-test-support/signal_entry.rs"]

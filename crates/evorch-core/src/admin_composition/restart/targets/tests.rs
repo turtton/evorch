@@ -73,45 +73,6 @@ async fn only_current_and_local_ids_are_listed_without_paths_or_probes() {
     let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
     let lease = workbench_authority::verify_unix_peer(&socket).unwrap();
     let verified = lease.authority().connection().unwrap();
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        let refused = |failure: Option<workbench_host::admin::AdminFailure>| {
-            assert_eq!(failure.unwrap().code, ErrorCode::UnsupportedCapability)
-        };
-        for query in [RestartQuery::Targets, RestartQuery::ShellBlockers] {
-            refused(
-                leaf.query(&LifecycleQuery::Restart(query), &verified)
-                    .await
-                    .err(),
-            );
-        }
-        let intent = LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
-            RequestRestart {
-                binding: RestartBinding {
-                    target_id: AdminId::new("current").unwrap(),
-                    expected_core_epoch: epoch,
-                    target_revision: Revision(1),
-                    operation_id: AdminId::new("inspect").unwrap(),
-                    interrupt_on_timeout: false,
-                },
-                confirmed: true,
-            },
-        )));
-        refused(leaf.inspect(&intent, &verified).await.err());
-        assert!(
-            leaf.query(&LifecycleQuery::Restart(RestartQuery::Status), &verified)
-                .await
-                .is_ok()
-        );
-        assert_eq!(core.snapshot().phase, RestartPhase::Running);
-        assert_eq!(core.snapshot().revision, 0);
-        boot.shutdown().await.unwrap();
-        return;
-    }
-    #[cfg_attr(
-        all(target_os = "macos", target_arch = "aarch64"),
-        allow(unreachable_code)
-    )]
     let reply = leaf
         .query(&LifecycleQuery::Restart(RestartQuery::Targets), &verified)
         .await

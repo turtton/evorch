@@ -519,7 +519,7 @@ async fn exec(
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .unwrap();
-    let platform = format!("linux-{}", std::env::consts::ARCH);
+    let platform = core_launcher::handoff_description::running_platform();
     let checked = core_launcher::handoff::targets::RestartTarget::preflight(
         core_launcher::handoff::targets::TargetSelection {
             id: "cache-target",
@@ -563,11 +563,11 @@ async fn exec(
         capture_id: "exec-cache-capture".into(),
         config_identity: instance.identity.clone(),
         old_epoch: backend.hello().instance_epoch.0,
-        old_build: core_instance::handoff::running_elf_identity().unwrap(),
+        old_build: core_instance::running_build_identity().unwrap(),
         purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
             storage::recovery::restart::PlannedTarget {
                 successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(),
-                successor_build: core_instance::handoff::elf_identity(&product).unwrap(),
+                successor_build: crate::exec_process::target_identity(&product),
                 target_identity: "cache-target".into(),
             },
         ),
