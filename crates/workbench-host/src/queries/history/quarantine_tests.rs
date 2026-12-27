@@ -274,3 +274,90 @@ fn a_repaired_run_publishes_again_only_once_it_is_read_anew() {
     world.runs = vec![A.into(), B.into()];
     assert_eq!(world.step(), pass(&[], &[(A, "bad")]));
 }
+
+/// A `Compacted` row as builds before the operation id wrote it (#2142).
+const COMPACTED_WITHOUT_OPERATION: &str = r#"{"kind":"Compaction","payload":{"kind":"Compacted","payload":{"run_id":"run-a","reason":"automatic","threshold":0.8,"context_window_tokens":200000,"estimated_tokens_before":180000,"estimated_tokens_after":60000,"compacted_range_start":0,"compacted_range_end":42,"checkpoint_id":"checkpoint-1","summary":"old summary"}}}"#;
+
+/// Row texts, and the compaction operation of each compaction row.
+fn texts_and_operations(raw: Vec<RawMessage>) -> Vec<(String, Option<Option<String>>)> {
+    raw.into_iter()
+        .map(|row| {
+            (
+                row.parts[0].0.clone(),
+                row.compaction.map(|row| compaction_view(row).operation),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_compaction_stored_without_an_operation_id_is_indexed_and_read() {
+    use event_bus::{CompactionEvent, EventKind};
+    use storage::history::build::{BuildBudget, Clock};
+    struct FrozenClock;
+    impl Clock for FrozenClock {
+        fn now_ns(&self) -> i64 {
+            0
+        }
+    }
+    let EventKind::Compaction(decoded) =
+        serde_json::from_str::<EventKind>(COMPACTED_WITHOUT_OPERATION).unwrap()
+    else {
+        panic!("a compaction event");
+    };
+    assert!(matches!(
+        &decoded,
+        CompactionEvent::Compacted { operation_id, .. } if operation_id.is_empty()
+    ));
+
+    let mut world = World::new();
+    world.step();
+    world.say(A, "a1");
+    // The row gets the columns of a compaction, then the payload of the old build.
+    world.clock += 1;
+    append(&world.store, world.clock, decoded);
+    world
+        .sql
+        .execute(
+            "UPDATE events SET payload = ?2 WHERE id = ?1",
+            rusqlite::params![
+                world.db.last_event_id().unwrap(),
+                COMPACTED_WITHOUT_OPERATION
+            ],
+        )
+        .unwrap();
+    world.say(A, "a2");
+
+    // The live scanner publishes the run instead of isolating it.
+    assert_eq!(
+        world.step(),
+        pass(&[], &[(A, "a1"), (A, "old summary"), (A, "a2")])
+    );
+    let expected = vec![
+        ("a1".to_owned(), None),
+        ("old summary".to_owned(), Some(None)),
+        ("a2".to_owned(), None),
+    ];
+    let legacy = committed_messages(&world.db, &[A.into()], i64::MAX).unwrap();
+    assert_eq!(texts_and_operations(legacy), expected);
+
+    while !world
+        .db
+        .history_build_step(A, BuildBudget::default(), &FrozenClock)
+        .unwrap()
+        .ready
+    {}
+    let request = ReadCommittedHistory {
+        direction: Default::default(),
+        thread: ThreadId::new("thread-a").unwrap(),
+        run: None,
+        page: Default::default(),
+    };
+    let HistoryRead::Indexed { page, .. } =
+        read_history(&world.db, &Pager::default(), &request, "scope").unwrap()
+    else {
+        panic!("the index serves the run");
+    };
+    let indexed = page.items.into_iter().map(RawMessage::from).collect();
+    assert_eq!(texts_and_operations(indexed), expected);
+}
