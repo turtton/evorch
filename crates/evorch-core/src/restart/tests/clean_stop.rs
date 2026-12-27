@@ -1536,13 +1536,21 @@ fn assert_saved_startup_timing(
     }
     let group = format!("recovery_group{{group=1 total=1 manifest_id=\"{manifest_id}\" runs=1}}");
     for site in [
-        "admission.recovery_plan",
-        "activation.recovery_plan",
+        "status.recovery_component",
+        "admission.recovery_component",
+        "activation.recovery_component",
         "recovery_group",
     ] {
         assert!(
             lines(site).iter().any(|line| line.contains(&group)),
             "{site} is not saved under its group: {saved}"
+        );
+    }
+    assert_eq!(lines("startup.recovery_plan").len(), 1, "{saved}");
+    for site in ["admission.recovery_plan", "activation.recovery_plan"] {
+        assert!(
+            lines(site).is_empty(),
+            "{site} still plans the whole graph: {saved}"
         );
     }
     for kind in ["claim", "activate"] {

@@ -321,6 +321,7 @@ async fn cold_seal_claim_and_activation_resume_an_initial_run_only_after_full_ac
     f.runtime.adopt_clean_restart(boot, seal).unwrap();
     let plan = f.runtime.recovery_plan().unwrap();
     assert_eq!(plan.components.len(), 1, "{plan:?}");
+    super::recovery_06a_tests::assert_component_matches_plan(&f.runtime);
     let (startup, root) = f.startup();
     let paused = f
         .runtime
@@ -931,6 +932,7 @@ async fn cold_authority_does_not_admit_another_transactions_capture_or_lane() {
         }),
         "{plan:?}"
     );
+    super::recovery_06a_tests::assert_component_matches_plan(&f.runtime);
     let component = RecoveryComponent {
         manifest_id: manifest,
         runs: vec![run],
