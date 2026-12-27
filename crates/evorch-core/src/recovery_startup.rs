@@ -186,11 +186,10 @@ impl<'a> StartupCoordinator<'a> {
         let claims = db
             .recovery_claim_loads()
             .map_err(|_| StartupBlocked::StorageUnavailable)?;
-        let plan = self
-            .inputs
-            .runtime
-            .recovery_plan()
-            .map_err(|_| StartupBlocked::NeedsAttention)?;
+        let plan = storage::timed_startup_step("startup.recovery_plan", None, || {
+            self.inputs.runtime.recovery_plan()
+        })
+        .map_err(|_| StartupBlocked::NeedsAttention)?;
         let unreadable_claims = claims.iter().any(|(_, claim)| claim.is_err());
         let manifests = db
             .recovery_manifests()
@@ -549,15 +548,14 @@ impl<'a> StartupCoordinator<'a> {
             if existing_only {
                 return Err(StartupBlocked::NeedsAttention);
             }
-            let component = self
-                .inputs
-                .runtime
-                .recovery_plan()
-                .map_err(|_| StartupBlocked::NeedsAttention)?
-                .components
-                .into_iter()
-                .find(|component| component.manifest_id == id)
-                .ok_or(StartupBlocked::NeedsAttention)?;
+            let component = storage::timed_startup_step("admission.recovery_plan", None, || {
+                self.inputs.runtime.recovery_plan()
+            })
+            .map_err(|_| StartupBlocked::NeedsAttention)?
+            .components
+            .into_iter()
+            .find(|component| component.manifest_id == id)
+            .ok_or(StartupBlocked::NeedsAttention)?;
             let paused = self
                 .inputs
                 .runtime

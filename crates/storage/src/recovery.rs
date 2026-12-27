@@ -539,7 +539,7 @@ pub(crate) fn write_after_barrier(
                 Written::Saved
             }
             Write::Claim(request) => {
-                match restart::clean_stop::guard_publication(&tx, &request.manifest_id, None)? {
+                match timed_guard_publication(&tx, "claim", &request.manifest_id)? {
                     Some(reason) => Written::ColdPublicationRefused(reason),
                     None => Written::Claimed(prepare_claim(&tx, &request)?),
                 }
@@ -550,7 +550,7 @@ pub(crate) fn write_after_barrier(
                     [&request.claim_id],
                     |row| row.get(0),
                 )?;
-                match restart::clean_stop::guard_publication(&tx, &manifest, None)? {
+                match timed_guard_publication(&tx, "activate", &manifest)? {
                     Some(reason) => Written::ColdPublicationRefused(reason),
                     None => Written::Claimed(activation::activate(&tx, &request)?),
                 }
@@ -609,6 +609,35 @@ pub(crate) fn write_after_barrier(
         }
         other => other,
     }
+}
+/// The publication guard of a claim or an activation, under a span that says
+/// which of the two it is, with the time the guard took.
+fn timed_guard_publication(
+    conn: &Connection,
+    kind: &'static str,
+    manifest_id: &str,
+) -> Result<Option<String>, StorageError> {
+    tracing::info_span!(
+        target: crate::STARTUP_TIMING_LOG_TARGET,
+        "guard_publication",
+        kind,
+        manifest_id
+    )
+    .in_scope(|| {
+        let started = std::time::Instant::now();
+        let refusal = restart::clean_stop::guard_publication(conn, manifest_id, None);
+        tracing::info!(
+            target: crate::STARTUP_TIMING_LOG_TARGET,
+            site = "guard_publication",
+            outcome = match &refusal {
+                Ok(None) => "ok",
+                Ok(Some(_)) => "refused",
+                Err(_) => "err",
+            },
+            elapsed_us = started.elapsed().as_micros() as u64,
+        );
+        refusal
+    })
 }
 fn prepare(conn: &Connection, record: &RecoveryManifestRecord) -> Result<(), StorageError> {
     if record.schema_version != 2

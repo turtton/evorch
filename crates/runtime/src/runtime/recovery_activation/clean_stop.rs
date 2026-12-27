@@ -100,24 +100,31 @@ impl AgentRuntime {
             .run_store
             .get()
             .ok_or_else(|| reject(error("no run store")))?;
-        let tx = store
-            .with_database(|db| db.validate_clean_stop_current(boot, seal))
-            .map_err(|err| reject(error(err)))?;
-        let checked = self.compare_clean_stop_component(
-            boot,
-            seal,
-            manifest_id,
-            authority,
-            models,
-            PlanBindings::Preview(current_roots),
-            store,
-            &tx,
-        );
+        let tx = storage::timed_startup_step(
+            "cold_component.validate_before",
+            Some(manifest_id),
+            || store.with_database(|db| db.validate_clean_stop_current(boot, seal)),
+        )
+        .map_err(|err| reject(error(err)))?;
+        let checked =
+            storage::timed_startup_step("cold_component.compare", Some(manifest_id), || {
+                self.compare_clean_stop_component(
+                    boot,
+                    seal,
+                    manifest_id,
+                    authority,
+                    models,
+                    PlanBindings::Preview(current_roots),
+                    store,
+                    &tx,
+                )
+            });
         // Recheck the whole cut even if current authority for one component
         // failed; a concurrently changed intent must not look component-local.
-        store
-            .with_database(|db| db.validate_clean_stop_current(boot, seal))
-            .map_err(|err| reject(error(err)))?;
+        storage::timed_startup_step("cold_component.validate_after", Some(manifest_id), || {
+            store.with_database(|db| db.validate_clean_stop_current(boot, seal))
+        })
+        .map_err(|err| reject(error(err)))?;
         checked.map_err(ColdComponentRejection::ComponentNeedsAttention)
     }
 

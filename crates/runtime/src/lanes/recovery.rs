@@ -22,9 +22,9 @@ impl AgentRuntime {
         let store = self.shared.run_store.get().ok_or_else(|| {
             LaneError::new("storage_unavailable", "lane ledger is not configured")
         })?;
-        let plan = self
-            .recovery_plan()
-            .map_err(|_| LaneError::new("graph_recovery_required", "graph scan failed"))?;
+        let plan =
+            storage::timed_startup_step("lanes.recovery_plan", None, || self.recovery_plan())
+                .map_err(|_| LaneError::new("graph_recovery_required", "graph scan failed"))?;
         let quarantined = plan
             .report
             .blocked

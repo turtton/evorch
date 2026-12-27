@@ -1392,6 +1392,16 @@ async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_st
     host.shutdown().await.unwrap();
     drop((operation, core, host));
 
+    // This child runs only this test, so it can install the product's saved log
+    // process-wide: the storage writer thread has its own lines to capture.
+    let saved_log = home.join("startup-timing.log");
+    let layer = crate::logging::file_layer(std::fs::File::create(&saved_log).unwrap());
+    tracing::subscriber::set_global_default(tracing_subscriber::Layer::with_subscriber(
+        layer,
+        tracing_subscriber::registry(),
+    ))
+    .unwrap();
+
     let sockets = test_socket_dir::SplitDir::new();
     let config = core_instance::ConfigIdentity::new(&root).unwrap();
     let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
@@ -1467,4 +1477,84 @@ async fn a_product_cold_start_after_a_real_clean_stop_leaves_the_collector_in_st
         "nothing is observed before the seal is adopted"
     );
     cold.shutdown().await.unwrap();
+    drop(cold);
+    assert_saved_startup_timing(&saved_log, &storage, graph);
+}
+
+/// Every timed site of that cold start is in the saved log, the claim and the
+/// activation under their own spans. The activated graph then refuses a second
+/// claim and a second activation, which are saved as `refused`.
+fn assert_saved_startup_timing(
+    saved_log: &std::path::Path,
+    storage: &storage::StorageConfig,
+    adopted: &storage::recovery::owned_graphs::OwnedGraphSnapshot,
+) {
+    use storage::recovery::{
+        RecoveryActivationRequest, RecoveryClaimRequest, graph_control::ActivationControl,
+    };
+
+    let manifest_id = &adopted.cas.manifest.manifest_id;
+    let writer = storage::Storage::open(storage.clone()).unwrap();
+    let claim = writer
+        .handle()
+        .claim_recovery_manifest(RecoveryClaimRequest {
+            claim_id: "second-claim".into(),
+            manifest_id: manifest_id.clone(),
+            incarnations: vec![],
+        });
+    assert!(claim.is_err());
+    let activation = writer
+        .handle()
+        .activate_recovery_claim(RecoveryActivationRequest {
+            reservation: ActivationControl::Automatic,
+            claim_id: adopted.cas.claim.as_ref().unwrap().claim_id.clone(),
+            intents: vec![],
+            snapshots: vec![],
+        });
+    assert!(activation.is_err());
+    writer.close();
+
+    let saved = std::fs::read_to_string(saved_log).unwrap();
+    let lines = |site: &str| -> Vec<&str> {
+        let field = format!("site=\"{site}\"");
+        saved
+            .lines()
+            .filter(|line| line.contains("startup_timing: ") && line.contains(&field))
+            .collect()
+    };
+    for site in [
+        "startup.recovery_plan",
+        "lanes.recovery_plan",
+        "cold_classify.validate_clean_stop",
+        "cold_component.validate_before",
+        "cold_component.compare",
+        "cold_component.validate_after",
+        "cold_restart.validate_clean_stop",
+        "validate_pending_cut",
+    ] {
+        assert!(!lines(site).is_empty(), "{site} is not saved: {saved}");
+    }
+    let group = format!("recovery_group{{group=1 total=1 manifest_id=\"{manifest_id}\" runs=1}}");
+    for site in [
+        "admission.recovery_plan",
+        "activation.recovery_plan",
+        "recovery_group",
+    ] {
+        assert!(
+            lines(site).iter().any(|line| line.contains(&group)),
+            "{site} is not saved under its group: {saved}"
+        );
+    }
+    for kind in ["claim", "activate"] {
+        let span = format!("guard_publication{{kind=\"{kind}\" manifest_id=\"{manifest_id}\"}}");
+        for outcome in ["ok", "refused"] {
+            let outcome = format!("outcome=\"{outcome}\"");
+            assert!(
+                lines("guard_publication")
+                    .iter()
+                    .any(|line| line.contains(&span) && line.contains(&outcome)),
+                "{kind} {outcome} is not saved: {saved}"
+            );
+        }
+    }
 }

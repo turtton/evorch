@@ -172,9 +172,10 @@ impl AgentRuntime {
             .ok_or_else(|| (error("clean restart missing"), Rejected))?;
         let write = match before.phase {
             RestartPhase::Sealed => {
-                store
-                    .with_database(|db| db.validate_clean_stop_current(&boot.storage, seal))
-                    .map_err(|err| (error(err), Rejected))?;
+                storage::timed_startup_step("cold_restart.validate_clean_stop", None, || {
+                    store.with_database(|db| db.validate_clean_stop_current(&boot.storage, seal))
+                })
+                .map_err(|err| (error(err), Rejected))?;
                 boot.attempted = Some(attempt);
                 Some(store.handle.mutate_restart(
                     seal.id().into(),
