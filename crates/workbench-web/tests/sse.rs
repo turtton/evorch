@@ -505,3 +505,41 @@ async fn adapter_synthesized_resync_uses_backend_output_protection() {
     );
     assert!(sse.next_event().await.is_none());
 }
+
+// A browser that goes away during a subscribe keeps its stream slot until the subscribe
+// returns, so reconnecting cannot start more subscribes than there are slots.
+#[tokio::test]
+async fn a_subscribe_keeps_its_slot_after_the_browser_has_gone() {
+    let (backend, mut entered) = FakeBackend::gated_subscribe();
+    let backend = Arc::new(backend);
+    let config = WebServerConfig {
+        max_sse_streams: 1,
+        ..WebServerConfig::default()
+    };
+    let (router, _app) = router_with(config, &backend);
+    let (first_sub, first_events) = subscription(cursor(1, 0));
+    backend.script_subscription(Ok(first_sub));
+    let first = tokio::spawn({
+        let router = router.clone();
+        async move { open(&router, "/api/v1/events").await }
+    });
+    entered.recv().await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second = open(&router, "/api/v1/events").await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(second).await["payload"]["code"], "busy");
+    assert_eq!(backend.subscribes().len(), 1);
+
+    // The subscribe returns: what nobody took is dropped together with the slot.
+    backend.release_subscribe();
+    first_events.closed().await;
+    let (third_sub, _third_events) = subscription(cursor(1, 0));
+    backend.script_subscription(Ok(third_sub));
+    backend.release_subscribe();
+    assert_eq!(
+        open(&router, "/api/v1/events").await.status(),
+        StatusCode::OK
+    );
+}

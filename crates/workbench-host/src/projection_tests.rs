@@ -4471,28 +4471,6 @@ mod system_stats;
 #[path = "projection/refresh_sequence_tests.rs"]
 mod refresh_sequence;
 
-/// Blocks the next model refresh after its storage read, so the model task awaits
-/// its job. The returned receiver fires once the refresh is blocked; sending on
-/// the sender (or dropping it) lets the refresh finish.
-fn hold_next_refresh(
-    p: &Projection,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
-) {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Mutex::new(Some(entered_tx));
-    let release_rx = Mutex::new(release_rx);
-    p.state.lock().unwrap().refresh_hook = Some(Arc::new(move || {
-        if let Some(entered) = entered_tx.lock().unwrap().take() {
-            let _ = entered.send(());
-        }
-        let _ = release_rx.lock().unwrap().recv();
-    }));
-    (entered_rx, release_tx)
-}
-
 fn reminder_event(thread: &str, revision: u64) -> Event {
     Event::new(EventKind::ReminderChanged {
         thread_id: thread.into(),
@@ -4588,7 +4566,7 @@ async fn measure_bus_lag_under_blocked_refresh() {
     for cycle in 0..CYCLES {
         let epoch_before = p.instance_epoch().get();
         let release = if stall {
-            let (entered, release) = hold_next_refresh(&p);
+            let (entered, release) = p.hold_next_refresh();
             bus.emit(wakeup(cycle));
             entered.await.unwrap();
             Some(release)
@@ -4698,7 +4676,7 @@ fn refresh_reads_the_bus_ahead_but_keeps_its_boundary_order() {
     seed_run_models(&store, dir.path(), [("new-thread", "new-run")]);
     let epoch = p.instance_epoch().get();
     let mut read_ahead = p.read_ahead.subscribe();
-    let (entered, release) = hold_next_refresh(&p);
+    let (entered, release) = p.hold_next_refresh();
     rt.block_on(async {
         bus.emit(activity_start("A", "shell", serde_json::json!({})));
         entered.await.unwrap();
@@ -4782,7 +4760,7 @@ fn a_full_read_ahead_keeps_what_it_read_and_leaves_loss_to_the_bus() {
     let before = p.instance_epoch().get();
     let mut read_ahead = p.read_ahead.subscribe();
     let mut drained = p.model_event_batches.subscribe();
-    let (entered, release) = hold_next_refresh(&p);
+    let (entered, release) = p.hold_next_refresh();
     let terminal = rt.block_on(async {
         bus.emit(activity_start("pre", "shell", serde_json::json!({})));
         entered.await.unwrap();

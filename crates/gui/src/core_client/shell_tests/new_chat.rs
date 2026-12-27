@@ -6,8 +6,13 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use workbench_protocol::commands::{Command, ComposerRole};
 use workbench_protocol::namespaces::ConversationCommand;
 
+use super::super::connection::click_support::{Answer, apply, deliver_action};
+use super::history_refresh::replace_with_snapshot;
 use super::*;
 use crate::panes::model_picker::{APPLY_LABEL, EFFORT_HEADING, SEARCH_LABEL};
+use workbench_protocol::events::UiEvent;
+use workbench_protocol::ids::RunId;
+use workbench_protocol::namespaces::{ExecutionEvent, WorkspaceEvent};
 
 const HEADING: &str = "What should we do in evorch?";
 const ROUTED_MODEL: &str = "fixture/default";
@@ -28,7 +33,7 @@ impl Screen {
         self.harness.run_steps(2);
     }
 
-    fn type_in_composer(&mut self, text: &str) {
+    pub(super) fn type_in_composer(&mut self, text: &str) {
         self.harness.get_by_label("Message").focus();
         self.harness.run_steps(2);
         self.harness.get_by_label("Message").type_text(text);
@@ -992,4 +997,142 @@ fn a_registered_project_opens_its_new_chat() {
     screen.harness.run_steps(3);
     screen.harness.get_by_label("What should we do in website?");
     screen.capture("new-chat-after-create");
+}
+
+/// The core's event that lists `thread`.
+pub(super) fn listed(screen: &Screen, thread: &str) -> UiEvent {
+    let mut summary = screen.shared.lock().unwrap().cache.threads["thr-2"].clone();
+    summary.id = ThreadId::new(thread).unwrap();
+    summary.title = "Hello thread".into();
+    UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread: summary })
+}
+
+fn running_root(screen: &Screen, thread: &str) -> UiEvent {
+    let mut run = screen.shared.lock().unwrap().cache.runs["run-6"].clone();
+    run.id = RunId::new("run-new").unwrap();
+    run.thread = ThreadId::new(thread).unwrap();
+    UiEvent::Execution(ExecutionEvent::RunChanged { run })
+}
+
+/// Sends the first message of a new conversation of `evorch`; returns the thread and what left
+/// the window.
+fn send_first_message(screen: &mut Screen) -> (String, Action) {
+    screen.open_new_conversation("evorch");
+    let thread = screen.new_thread_of("proj-1");
+    screen.type_in_composer("hello");
+    screen.harness.key_press(Key::Enter);
+    let mut sent: Vec<_> = screen
+        .settle()
+        .into_iter()
+        .filter(|action| matches!(action, Action::Command { .. }))
+        .collect();
+    assert_eq!(sent.len(), 1, "one message");
+    (thread, sent.remove(0))
+}
+
+fn accept(screen: &mut Screen, sent: Action) {
+    deliver_action(&screen.shared, &screen.harness.ctx, sent, Answer::Accept);
+    screen.harness.run_steps(4);
+}
+
+/// The commands queued now; the fixture has no thread of the new id to answer reads with.
+fn commands_queued(screen: &mut Screen) -> Vec<Command> {
+    let mut commands = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Command { command, .. } = action {
+            commands.push(command);
+        }
+    }
+    commands
+}
+
+fn awaiting(screen: &Screen) -> Vec<String> {
+    let shared = screen.shared.lock().unwrap();
+    shared.awaiting_threads.keys().cloned().collect()
+}
+
+fn is_disabled(screen: &Screen, label: &str) -> bool {
+    screen
+        .harness
+        .get_by_label(label)
+        .accesskit_node()
+        .is_disabled()
+}
+
+// Given: a first message the core accepted and whose thread it has not listed yet
+// When: more is typed and sent, and then the thread is listed
+// Then: until then nothing is sent, the role and the model cannot be changed, and afterwards
+//       the message goes to that thread
+#[test]
+fn an_accepted_conversation_takes_no_message_until_its_thread_is_listed() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let (thread, sent) = send_first_message(&mut screen);
+    accept(&mut screen, sent);
+    assert_eq!(awaiting(&screen), std::slice::from_ref(&thread));
+    assert!(screen.harness.query_by_label(HEADING).is_none());
+
+    assert!(is_disabled(&screen, "Role: Worker"));
+    assert!(is_disabled(&screen, ROUTED_MODEL));
+    screen.type_in_composer("more");
+    screen.harness.key_press(Key::Enter);
+    screen.harness.run_steps(4);
+    assert!(commands_queued(&mut screen).is_empty());
+
+    let event = listed(&screen, &thread);
+    apply(&screen.shared, vec![event]);
+    screen.harness.run_steps(4);
+    assert!(awaiting(&screen).is_empty(), "the thread is listed");
+    screen.harness.key_press(Key::Enter);
+    screen.harness.run_steps(4);
+    let sent = commands_queued(&mut screen);
+    let [Command::Conversation(ConversationCommand::SendChat(chat))] = sent.as_slice() else {
+        panic!("one message to the thread expected: {sent:?}");
+    };
+    assert_eq!(
+        (chat.thread.as_str(), chat.text.as_str()),
+        (&*thread, "more")
+    );
+}
+
+// Given: a first message, whose thread is listed before or after the core's reply
+// When: the screen is drawn once the core accepted
+// Then: the sandbox review is the thread's own (unknown until read, so no choice can be kept as
+//       a new conversation's) and no Continue is offered
+#[test]
+fn an_accepted_conversation_shows_the_threads_review_and_no_continue() {
+    for events_first in [false, true] {
+        let mut screen = review_window(egui::vec2(1440.0, 900.0), Some(Yolo));
+        let (thread, sent) = send_first_message(&mut screen);
+        if events_first {
+            let events = vec![listed(&screen, &thread), running_root(&screen, &thread)];
+            apply(&screen.shared, events);
+        }
+        accept(&mut screen, sent);
+
+        assert!(
+            screen.harness.query_by_label("Continue").is_none(),
+            "events first: {events_first}"
+        );
+        assert!(
+            is_disabled(&screen, "Sandbox review: unavailable"),
+            "unknown until read, so nothing can be chosen: events first: {events_first}"
+        );
+    }
+}
+
+// Given: a conversation that waits for its thread to be listed
+// When: the state is read again
+// Then: it waits no more: a cut read after the reply lists every accepted thread
+#[test]
+fn a_new_cut_ends_the_wait_for_a_thread() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    let (thread, sent) = send_first_message(&mut screen);
+    accept(&mut screen, sent);
+    assert_eq!(awaiting(&screen), [thread]);
+
+    replace_with_snapshot(&screen, |_| {});
+
+    assert!(awaiting(&screen).is_empty());
 }

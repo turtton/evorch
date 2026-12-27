@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use workbench_protocol::namespaces::diagnostics::{DiagnosticsEvent, SystemStats};
@@ -159,7 +159,7 @@ struct Frozen {
 struct State {
     #[cfg(test)]
     snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     refresh_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     epoch: u64,
     epoch_tx: Arc<tokio::sync::watch::Sender<u64>>,
@@ -406,8 +406,19 @@ pub struct Projection {
     /// Lock order: model_refresh -> state. Serializes collect through publish,
     /// including project reconfiguration, without blocking readers of State.
     model_refresh: Mutex<ModelRefresh>,
+    /// Counts the commands that changed what the models are read from.
+    requested: AtomicU64,
+    /// The value of `requested` that the published models are known to cover: read
+    /// before the collect, stored only once its models replaced the old ones.
+    published: AtomicU64,
     #[cfg(test)]
     model_refreshes: tokio::sync::watch::Sender<usize>,
+    /// Snapshot reads that found a command not yet published and wait for a refresh.
+    #[cfg(test)]
+    snapshot_waits: tokio::sync::watch::Sender<usize>,
+    /// Replaces `MIN_REFRESH_INTERVAL` so a test can tell a throttled refresh apart.
+    #[cfg(test)]
+    min_refresh_interval: Mutex<std::time::Duration>,
     #[cfg(test)]
     model_event_batches: tokio::sync::watch::Sender<usize>,
     /// Bus results the model task has read ahead during refreshes, cumulatively.
@@ -747,8 +758,14 @@ impl Projection {
             cut_taken: AtomicBool::new(false),
             limits,
             model_refresh: Mutex::default(),
+            requested: AtomicU64::new(0),
+            published: AtomicU64::new(0),
             #[cfg(test)]
             model_refreshes: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            snapshot_waits: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            min_refresh_interval: Mutex::new(MIN_REFRESH_INTERVAL),
             #[cfg(test)]
             model_event_batches: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
@@ -758,7 +775,7 @@ impl Projection {
             state: Mutex::new(State {
                 #[cfg(test)]
                 snapshot_hook: None,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 refresh_hook: None,
                 epoch,
                 epoch_tx,
@@ -854,7 +871,14 @@ impl Projection {
                         pending.dirty = true;
                         observed.push(approval.id);
                     }
-                    (_, Change::SidebarChanged) => pending.dirty = true,
+                    (this, Change::SidebarChanged) => {
+                        pending.dirty = true;
+                        // A command's result waits for no throttle. A wake that a
+                        // refresh already covered keeps it.
+                        if this.has_unpublished_command() {
+                            ready_at = tokio::time::Instant::now();
+                        }
+                    }
                     (this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)))) => {
                         pending.activities.clear();
                         pending.dirty = true;
@@ -904,7 +928,13 @@ impl Projection {
                         }
                         // Completion-based throttle, not debounce: even the
                         // last dirty schedules a trailing pass if input stops.
-                        ready_at = tokio::time::Instant::now() + MIN_REFRESH_INTERVAL;
+                        #[cfg(not(test))]
+                        let interval = MIN_REFRESH_INTERVAL;
+                        #[cfg(test)]
+                        let interval = weak.upgrade().map_or(MIN_REFRESH_INTERVAL, |this| {
+                            *this.min_refresh_interval.lock().unwrap()
+                        });
+                        ready_at = tokio::time::Instant::now() + interval;
                         #[cfg(test)]
                         if let Some(this) = weak.upgrade() {
                             this.model_refreshes.send_modify(|count| *count += 1);
@@ -1004,6 +1034,23 @@ impl Projection {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_min_refresh_interval(&self, interval: std::time::Duration) {
+        *self.min_refresh_interval.lock().unwrap() = interval;
+    }
+
+    /// The model task's completed refreshes.
+    #[cfg(test)]
+    pub(crate) fn completed_refreshes(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.model_refreshes.subscribe()
+    }
+
+    /// Snapshot reads that wait for a command to be published.
+    #[cfg(test)]
+    pub(crate) fn snapshot_waits(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.snapshot_waits.subscribe()
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_next_body_pass(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_body_pass.lock().unwrap() = Some(Box::new(hook));
         self.bodies_wake.notify_one();
@@ -1017,6 +1064,39 @@ impl Projection {
             .wait_for(|phase| *phase == BackgroundPhase::Stopping)
             .await;
     }
+    /// Asks the model task to read again after a command, without waiting for it.
+    /// The command's writes are done, so a refresh that starts from here sees them.
+    pub(crate) fn command_changed_models(&self) {
+        self.requested.fetch_add(1, Ordering::SeqCst);
+        self.models_wake.notify_one();
+    }
+
+    fn has_unpublished_command(&self) -> bool {
+        self.published.load(Ordering::SeqCst) < self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Blocks the next model refresh after its storage read. The receiver fires once
+    /// the refresh is blocked; sending on the sender (or dropping it) lets it finish.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_refresh(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        self.state.lock().unwrap().refresh_hook = Some(Arc::new(move || {
+            if let Some(entered) = entered_tx.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+        (entered_rx, release_tx)
+    }
+
     pub(crate) fn configure(&self, projects: Vec<(ProjectId, PathBuf)>) {
         let _refresh = self.model_refresh.lock().unwrap();
         self.state.lock().unwrap().projects = projects;
@@ -1051,6 +1131,17 @@ impl Projection {
     /// As of the last refresh; unlike `GetCoreStatus`, never waits for one.
     pub fn cached_status(&self) -> CoreStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Subscriptions whose receiving end is still held.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn live_subscribers(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        let live = state
+            .subscribers
+            .iter()
+            .filter(|s| s.queue.strong_count() > 0);
+        live.count()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1214,6 +1305,8 @@ impl Projection {
         refresh: &mut ModelRefresh,
         observed: &[sandbox::approval::ApprovalId],
     ) -> Result<(), WorkbenchError> {
+        // Read before anything is collected: the commands counted here are written.
+        let covers = self.requested.load(Ordering::SeqCst);
         let (projects, names) = {
             let state = self.state.lock().unwrap();
             (state.projects.clone(), state.project_names.clone())
@@ -1242,7 +1335,7 @@ impl Projection {
         for announcement in announcements {
             bus.emit(event_bus::Event::new(announcement));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let hook = self.state.lock().unwrap().refresh_hook.take();
             if let Some(hook) = hook {
@@ -1398,6 +1491,7 @@ impl Projection {
         }
         state.models = next;
         state.models_ready = true;
+        self.published.fetch_max(covers, Ordering::SeqCst);
         *self.status.lock().unwrap() = state.models.status();
         // Refresh, visibility, revocation and publication are one boundary: the
         // state lock is held throughout. A true removal supersedes the scoped
@@ -1432,17 +1526,25 @@ impl Projection {
     }
     /// An in-flight refresh will publish after the snapshot's high-water cut.
     /// Use the last complete models instead of waiting for its database work;
-    /// bootstrap still needs an initial model set.
+    /// bootstrap still needs an initial model set, and a snapshot taken after a
+    /// command's reply has to show that command: then this blocks until the
+    /// refresh lock is free and collects at most once itself.
     fn refresh_for_snapshot(&self) -> Result<(), WorkbenchError> {
         let ready = self.state.lock().unwrap().models_ready;
-        let refresh = if ready {
+        let need = self.requested.load(Ordering::SeqCst);
+        let refresh = if !ready {
+            Some(self.model_refresh.lock().unwrap())
+        } else if self.published.load(Ordering::SeqCst) >= need {
             match self.model_refresh.try_lock() {
                 Ok(refresh) => Some(refresh),
                 Err(std::sync::TryLockError::WouldBlock) => None,
                 Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
             }
         } else {
-            Some(self.model_refresh.lock().unwrap())
+            #[cfg(test)]
+            self.snapshot_waits.send_modify(|count| *count += 1);
+            let refresh = self.model_refresh.lock().unwrap();
+            (self.published.load(Ordering::SeqCst) < need).then_some(refresh)
         };
         if let Some(mut refresh) = refresh {
             self.refresh_models_serialized(&mut refresh, &[])?;

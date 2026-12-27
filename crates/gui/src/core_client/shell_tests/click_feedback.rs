@@ -1,12 +1,24 @@
 //! Stop, Continue, a question's answer and a tool approval: each shows that it was pressed in
 //! the frame of the click, keeps its size, and says what came of it. Nothing is sent twice.
-use egui_kittest::kittest::{NodeT, Queryable};
-use workbench_protocol::commands::{ApprovalDecision, Command};
-use workbench_protocol::namespaces::{
-    ApprovalsCommand, ConversationCommand, ExecutionCommand, QuestionsCommand,
-};
+use std::time::Duration;
 
-use super::super::connection::click_support::{Answer, deliver};
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use web_time::Instant;
+use workbench_protocol::commands::{ApprovalDecision, Command, CommandReply};
+use workbench_protocol::envelope::{ReplyPayload, ReplyResult, RequestBody};
+use workbench_protocol::events::UiEvent;
+use workbench_protocol::ids::RunId;
+use workbench_protocol::namespaces::{
+    ApprovalsCommand, ConversationCommand, ExecutionCommand, ExecutionEvent, ExecutionQuery,
+    ExecutionReply, QuestionsCommand,
+};
+use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::wire::Revision;
+
+use super::super::connection::click_support::{
+    Answer, apply, deliver, deliver_behind, deliver_read, read_refused,
+};
 use super::*;
 
 const REASON: &str = "the target is busy";
@@ -544,4 +556,206 @@ fn painted(screen: &Screen, text: &str) -> bool {
         .shapes
         .iter()
         .any(|shape| within(&shape.shape, shape.clip_rect, text))
+}
+
+fn run_changed(screen: &Screen, phase: RunPhase, revision: u64) -> UiEvent {
+    let mut run = screen.shared.lock().unwrap().cache.runs["run-1"].clone();
+    run.phase = phase;
+    run.revision = Revision(revision);
+    UiEvent::Execution(ExecutionEvent::RunChanged { run })
+}
+
+/// The reads of a pressed button's run that the window queued; it queued no command.
+fn reads(screen: &mut Screen) -> Vec<Action> {
+    let mut reads = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        match action {
+            Action::Command { command, .. } => panic!("nothing is sent again: {command:?}"),
+            Action::ReadClickTarget(_) => reads.push(action),
+            _ => {}
+        }
+    }
+    reads
+}
+
+/// Draws the frames that are judged at `instant`.
+fn judge_at(screen: &mut Screen, instant: Instant) {
+    screen.harness.state_mut().clock_at = Some(instant);
+    screen.harness.run_steps(8);
+}
+
+/// Past the deadline of a press that was answered before this is asked.
+fn overdue() -> Instant {
+    Instant::now() + Duration::from_secs(31)
+}
+
+/// Answers the one queued read with the run in `phase`, and checks which run was asked for.
+fn answer_read(screen: &mut Screen, mut queued: Vec<Action>, run: &str, phase: &str) {
+    assert_eq!(queued.len(), 1, "one read");
+    let detail = view(json!({
+        "summary": {"id": run, "thread": "thr-1", "role": "worker", "phase": phase,
+            "revision": "4"},
+        "name": "Agent", "lifecycle": "terminal", "source": "history_only",
+        "child_count": 0, "revision": "4",
+    }));
+    let asked = deliver_read(
+        &screen.shared,
+        &screen.harness.ctx,
+        queued.remove(0),
+        ReplyResult::Success(ReplyPayload::Query(QueryReply::Execution(
+            ExecutionReply::Run(detail),
+        ))),
+    );
+    let RequestBody::Query(Query::Execution(ExecutionQuery::GetRun(target))) = asked else {
+        panic!("a run read was expected: {asked:?}");
+    };
+    assert_eq!(
+        (target.thread.as_str(), target.run.as_str()),
+        ("thr-1", run)
+    );
+    screen.harness.run_steps(8);
+}
+
+/// The button is offered again, with no line saying that something did or did not happen.
+fn offered_again(screen: &Screen, label: &str, progress: &str) {
+    assert!(!shows(screen, progress));
+    assert!(enabled(screen, label));
+    for line in [
+        "not confirmed",
+        "unconfirmed",
+        "Not stopped",
+        "Not continued",
+    ] {
+        assert!(!shows(screen, line), "{line}");
+    }
+}
+
+// Given: a Stop whose run stops and runs again in events that are applied together
+// When: the reply comes before those events, or after them
+// Then: the press is settled by what the events showed, and Stop can be pressed again
+#[test]
+fn a_stop_that_was_undone_within_one_batch_of_events_is_settled() {
+    for reply_first in [true, false] {
+        let mut screen = open(RunPhase::Running);
+        let (command, _) = press(&mut screen, "Stop", "Stopping…");
+        let events = vec![
+            run_changed(&screen, RunPhase::Cancelled, 5),
+            run_changed(&screen, RunPhase::Running, 6),
+        ];
+        if reply_first {
+            answer(&mut screen, command, Answer::Accept);
+            screen.harness.get_by_label("Stopping…");
+            apply(&screen.shared, events);
+        } else {
+            deliver_behind(&screen.shared, &screen.harness.ctx, command, events);
+        }
+        screen.harness.run_steps(8);
+
+        offered_again(&screen, "Stop", "Stopping…");
+        assert!(reads(&mut screen).is_empty(), "reply first: {reply_first}");
+    }
+}
+
+// Given: an accepted Stop whose run ends up as it was, so no event says anything
+// When: the time the press waits for the state has passed
+// Then: the run is read once, and Stop is offered again without saying it stopped or did not
+#[test]
+fn a_stop_that_no_event_settles_is_settled_by_one_read_of_its_run() {
+    let mut screen = open(RunPhase::Running);
+    let pressed = Instant::now();
+    let (command, _) = press(&mut screen, "Stop", "Stopping…");
+    answer(&mut screen, command, Answer::Accept);
+
+    judge_at(&mut screen, pressed + Duration::from_secs(29));
+    screen.harness.get_by_label("Stopping…");
+    assert!(reads(&mut screen).is_empty());
+
+    judge_at(&mut screen, overdue());
+    let queued = reads(&mut screen);
+    answer_read(&mut screen, queued, "run-1", "running");
+
+    offered_again(&screen, "Stop", "Stopping…");
+    assert!(reads(&mut screen).is_empty());
+}
+
+// Given: a Stop that is due to be read while the queue to the core is full
+// When: the queue has room again, and the read then fails
+// Then: the read leaves exactly once, and nothing else is sent
+#[test]
+fn a_read_that_found_the_queue_full_leaves_once_when_there_is_room() {
+    let mut screen = open(RunPhase::Running);
+    let (command, _) = press(&mut screen, "Stop", "Stopping…");
+    answer(&mut screen, command, Answer::Accept);
+    let queue = screen.harness.state().actions.clone();
+    while queue.try_send(Action::Shutdown).is_ok() {}
+
+    judge_at(&mut screen, overdue());
+    assert!(reads(&mut screen).is_empty(), "nothing fitted");
+
+    screen.harness.run_steps(8);
+    let mut queued = reads(&mut screen);
+    assert_eq!(queued.len(), 1);
+    deliver_read(
+        &screen.shared,
+        &screen.harness.ctx,
+        queued.remove(0),
+        read_refused(),
+    );
+    screen.harness.run_steps(8);
+
+    screen.harness.get_by_label("Stopping…");
+    assert!(reads(&mut screen).is_empty(), "there is no second read");
+}
+
+// Given: an accepted Stop, and a later continue by another client that put the run back as it was
+// When: the one read finds the run not active while the screen still has it active
+// Then: the press is settled, and what is on screen is left to the events
+#[test]
+fn a_read_that_finds_the_run_stopped_settles_the_stop_and_changes_nothing_else() {
+    let mut screen = open(RunPhase::Running);
+    let (command, _) = press(&mut screen, "Stop", "Stopping…");
+    answer(&mut screen, command, Answer::Accept);
+
+    judge_at(&mut screen, overdue());
+    let queued = reads(&mut screen);
+    answer_read(&mut screen, queued, "run-1", "cancelled");
+
+    offered_again(&screen, "Stop", "Stopping…");
+    assert_eq!(
+        screen.shared.lock().unwrap().cache.runs["run-1"].phase,
+        RunPhase::Running
+    );
+    assert!(reads(&mut screen).is_empty());
+}
+
+// Given: an accepted Continue whose root ends up as it was, so no event says anything
+// When: the time the press waits has passed
+// Then: the run the reply named is read once and Continue is offered again; a reply that names
+//       no run is read for nothing
+#[test]
+fn a_continue_that_no_event_settles_is_settled_by_one_read_of_the_run_it_named() {
+    let mut screen = open(RunPhase::Cancelled);
+    let pressed = Instant::now();
+    let (command, _) = press(&mut screen, "Continue", "Continuing…");
+    let mut reply = CommandReply::accepted();
+    reply.run_id = Some(RunId::new("run-9").unwrap());
+    answer(&mut screen, command, Answer::With(Box::new(reply)));
+
+    judge_at(&mut screen, pressed + Duration::from_secs(29));
+    screen.harness.get_by_label("Continuing…");
+    assert!(reads(&mut screen).is_empty());
+
+    judge_at(&mut screen, overdue());
+    let queued = reads(&mut screen);
+    answer_read(&mut screen, queued, "run-9", "done");
+
+    offered_again(&screen, "Continue", "Continuing…");
+    assert!(reads(&mut screen).is_empty());
+
+    let mut screen = open(RunPhase::Cancelled);
+    let (command, _) = press(&mut screen, "Continue", "Continuing…");
+    answer(&mut screen, command, Answer::Accept);
+    judge_at(&mut screen, overdue());
+    screen.harness.get_by_label("Continuing…");
+    assert!(reads(&mut screen).is_empty());
 }

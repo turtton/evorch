@@ -58,6 +58,8 @@ pub struct FakeBackend {
     /// When set, `handle_request` announces itself on `entered` and then waits
     /// for a permit, so a test can hold requests in flight deterministically.
     gate: Option<Gate>,
+    /// When set, `subscribe` announces itself and then waits for a permit, like `gate`.
+    subscribe_gate: Option<Gate>,
 }
 
 impl FakeBackend {
@@ -65,6 +67,7 @@ impl FakeBackend {
         Self {
             inner: Mutex::new(Inner::default()),
             gate: None,
+            subscribe_gate: None,
         }
     }
 
@@ -84,8 +87,29 @@ impl FakeBackend {
                 entered,
                 done,
             }),
+            subscribe_gate: None,
         };
         (backend, entered_rx, done_rx)
+    }
+
+    /// A backend whose subscribes wait for `release_subscribe`. The receiver fires
+    /// when a subscribe enters the backend.
+    pub fn gated_subscribe() -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (entered, entered_rx) = mpsc::unbounded_channel();
+        let (done, _) = mpsc::unbounded_channel();
+        let backend = Self {
+            subscribe_gate: Some(Gate {
+                permits: Semaphore::new(0),
+                entered,
+                done,
+            }),
+            ..Self::new()
+        };
+        (backend, entered_rx)
+    }
+
+    pub fn release_subscribe(&self) {
+        self.subscribe_gate.as_ref().unwrap().permits.add_permits(1);
     }
 
     pub fn release(&self, permits: usize) {
@@ -214,8 +238,16 @@ impl WorkbenchBackend for FakeBackend {
         subscribe: Subscribe,
         _context: IngressContext,
     ) -> Result<BackendSubscription, WorkbenchError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .subscribes
+            .push((client, subscribe));
+        if let Some(gate) = &self.subscribe_gate {
+            let _ = gate.entered.send(());
+            gate.permits.acquire().await.unwrap().forget();
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.subscribes.push((client, subscribe));
         inner
             .subscription
             .take()

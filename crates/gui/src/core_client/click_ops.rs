@@ -7,19 +7,32 @@
 //! replies: the Stop of a run, a goal's switches and the side question's close by the Agents
 //! feature; a thread's rename, model, archive and pin by the Workspace feature. The Cancel of a
 //! reminder keeps its own (`reminders/cancel.rs`) and only looks the same.
+//!
+//! The core publishes what a command changed after its reply, and publishes only where its state
+//! ends up (#2103). So a press of a conversation settles by the state, by an event that showed it
+//! moved even if a later one undid that, by a new read of the session, or, for a Stop and a
+//! Continue that none of those settled in time, by one read of their run.
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::Ui;
+use web_time::Instant;
 use workbench_protocol::commands::{ApprovalDecision, Command, ObservedStop, StopChat};
 use workbench_protocol::conversation::ConversationCommand;
+use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::{ApprovalId, QuestionGroupId, RunId, ThreadId};
-use workbench_protocol::namespaces::{ApprovalsCommand, ExecutionCommand, QuestionsCommand};
+use workbench_protocol::namespaces::execution::RunRef;
+use workbench_protocol::namespaces::{
+    ApprovalsCommand, ApprovalsEvent, ExecutionCommand, ExecutionEvent, QuestionsCommand,
+    QuestionsEvent,
+};
 use workbench_protocol::views::{ApprovalState, RunPhase};
 use workbench_protocol::wire::Revision;
 
 use super::cache::Cache;
 use super::conversation::is_active;
+use super::web_shell::outbox::ACCEPTED_BUBBLE_BOUND;
 use crate::theme::widgets::{status_line, status_lines_in_view};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +53,13 @@ pub(crate) struct Op<D> {
     seq: u64,
     pub(crate) stage: Stage,
     pub(crate) data: D,
+    /// An applied event showed the state the press waits for, even if a later one of the same
+    /// batch undid it.
+    moved: bool,
+    /// When the reply took the press, for the one read of its run.
+    accepted_at: Option<Instant>,
+    /// That read left for the core; there is no second one.
+    reread: bool,
 }
 
 /// What a settling pass says of one unsettled press.
@@ -83,6 +103,9 @@ impl<K: Ord + Clone, D> ClickOps<K, D> {
                 seq: self.last,
                 stage: Stage::Queued,
                 data,
+                moved: false,
+                accepted_at: None,
+                reread: false,
             },
         );
     }
@@ -196,6 +219,25 @@ pub(crate) enum Target {
     Approval(ApprovalId),
 }
 
+impl Target {
+    /// The presses whose state `event` changes.
+    pub(crate) fn changed_by(event: &UiEvent) -> [Option<Self>; 2] {
+        match event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => [
+                Some(Self::Stop(run.thread.clone())),
+                Some(Self::Continue(run.thread.clone())),
+            ],
+            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                [Some(Self::Answer(question.group.id.clone())), None]
+            }
+            UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) => {
+                [Some(Self::Approval(approval.id.clone())), None]
+            }
+            _ => [None, None],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Stop,
@@ -251,6 +293,8 @@ pub(crate) enum Watch {
         thread: ThreadId,
         /// The thread's root runs and their revisions when the button was pressed.
         roots: Vec<(RunId, Revision)>,
+        /// The run the reply named.
+        run: Option<RunId>,
     },
     Answer(QuestionGroupId),
     Approval(ApprovalId, ApprovalDecision),
@@ -295,6 +339,7 @@ impl Watch {
             Command::Conversation(ConversationCommand::ContinueChat(chat)) => Self::Continue {
                 thread: chat.thread.clone(),
                 roots: roots(cache, &chat.thread),
+                run: None,
             },
             Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(answer)) => {
                 Self::Answer(answer.group_id.clone())
@@ -357,8 +402,26 @@ impl Watch {
             Self::Continue {
                 thread,
                 roots: before,
+                ..
             } => &roots(cache, thread) != before,
             _ => !self.standing(cache),
+        }
+    }
+
+    /// The run whose read can settle an accepted press that no state settled.
+    fn run_to_read(&self) -> Option<RunRef> {
+        match self {
+            Self::Stop(stop) => {
+                (!matches!(stop.expected, ObservedStop::Subagents { .. })).then(|| RunRef {
+                    thread: stop.thread.clone(),
+                    run: stop.expected_root.clone(),
+                })
+            }
+            Self::Continue { thread, run, .. } => run.as_ref().map(|run| RunRef {
+                thread: thread.clone(),
+                run: run.clone(),
+            }),
+            Self::Answer(_) | Self::Approval(..) => None,
         }
     }
 
@@ -389,6 +452,33 @@ pub(crate) struct Click {
 
 pub(crate) type Clicks = ClickOps<Target, Watch>;
 
+/// How long an accepted Stop or Continue waits for the state before its run is read.
+const REREAD_AFTER: Duration = ACCEPTED_BUBBLE_BOUND;
+
+/// The one read of the run an accepted press was made on.
+#[derive(Debug)]
+pub struct Reread {
+    pub(crate) target: Target,
+    pub(crate) seq: u64,
+    pub(crate) run: RunRef,
+}
+
+/// What that read answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The run was read, in whatever phase it is.
+    Read,
+    NotFound,
+    Failed,
+}
+
+/// The reads that are due, and how long until the next one is.
+#[derive(Debug, Default)]
+pub(crate) struct Due {
+    pub(crate) reads: Vec<Reread>,
+    pub(crate) wait: Option<Duration>,
+}
+
 impl Clicks {
     /// `command` was asked for by a press, which may be one of these buttons.
     pub(crate) fn pressed(&mut self, command: &Command, cache: &Cache) {
@@ -415,8 +505,54 @@ impl Clicks {
         Some(Click { target, kind, seq })
     }
 
-    pub(crate) fn answered(&mut self, click: &Click, projection: u64) {
+    /// `run` is the run the reply names, if it names one.
+    pub(crate) fn answered(
+        &mut self,
+        click: &Click,
+        projection: u64,
+        now: Instant,
+        run: Option<RunId>,
+    ) {
         self.accepted(&click.target, click.seq, projection);
+        if let Some(op) = self.current(&click.target, click.seq) {
+            op.accepted_at = Some(now);
+            if let Watch::Continue { run: named, .. } = &mut op.data {
+                *named = run;
+            }
+        }
+    }
+
+    /// An applied event changed what `targets` were made on: a press that shows moved now stays
+    /// so, whatever later events of the same batch say.
+    pub(crate) fn witness(&mut self, targets: &[Option<Target>], cache: &Cache) {
+        for target in targets.iter().flatten() {
+            if let Some(op) = self.open.get_mut(target)
+                && matches!(op.stage, Stage::Sent | Stage::Accepted(_))
+                && op.data.moved(cache)
+            {
+                op.moved = true;
+            }
+        }
+    }
+
+    /// The read asked for by [`Self::observe`] left for the core.
+    pub(crate) fn reread_queued(&mut self, target: &Target, seq: u64) {
+        if let Some(op) = self.current(target, seq) {
+            op.reread = true;
+        }
+    }
+
+    /// The answer of that read. A run that was read settles the press whatever its phase: the
+    /// state may have come back to what it was without any event. Nothing is said of it, and the
+    /// cache stays as the events left it. After a failure the press waits for the state.
+    pub(crate) fn reread(&mut self, target: &Target, seq: u64, reading: Reading) {
+        if reading != Reading::Failed
+            && self
+                .current(target, seq)
+                .is_some_and(|op| matches!(op.stage, Stage::Accepted(_)))
+        {
+            self.open.remove(target);
+        }
     }
 
     pub(crate) fn lost(&mut self, click: &Click, projection: u64) {
@@ -435,10 +571,13 @@ impl Clicks {
         }
     }
 
-    /// Settles what the state, or a new read of it, has decided.
-    pub(crate) fn observe(&mut self, cache: &Cache, projection: u64) {
+    /// Settles what the state, or a new read of it, has decided, and says which runs are due to
+    /// be read. A read counts as made only once [`Self::reread_queued`] is told.
+    pub(crate) fn observe(&mut self, cache: &Cache, projection: u64, now: Instant) -> Due {
         self.settle(|_, op| match op.stage {
-            Stage::Accepted(at) if projection > at || op.data.moved(cache) => Settle::Done,
+            Stage::Accepted(at) if projection > at || op.moved || op.data.moved(cache) => {
+                Settle::Done
+            }
             Stage::Unknown(at) if projection > at => {
                 if op.data.standing(cache) {
                     Settle::NotConfirmed(op.data.not_confirmed())
@@ -448,6 +587,26 @@ impl Clicks {
             }
             _ => Settle::Keep,
         });
+        let mut due = Due::default();
+        for (target, op) in &self.open {
+            if op.reread || !matches!(op.stage, Stage::Accepted(_)) {
+                continue;
+            }
+            let Some((at, run)) = op.accepted_at.zip(op.data.run_to_read()) else {
+                continue;
+            };
+            let left = (at + REREAD_AFTER).saturating_duration_since(now);
+            if left.is_zero() {
+                due.reads.push(Reread {
+                    target: target.clone(),
+                    seq: op.seq,
+                    run,
+                });
+            } else {
+                due.wait = Some(due.wait.map_or(left, |wait| wait.min(left)));
+            }
+        }
+        due
     }
 
     /// The button of `target` that is waiting, if one is.
