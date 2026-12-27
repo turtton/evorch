@@ -25,7 +25,10 @@ pub(super) mod actor;
 pub(super) mod flow;
 pub mod handoff;
 pub(super) mod hold;
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 pub use hold::ChildLog;
 pub mod install;
 pub mod notice;
@@ -34,9 +37,17 @@ pub(super) mod panel;
 pub mod preset;
 pub mod preset_form;
 pub(super) mod record;
+/// The new window's executable as the last Update recorded it.
+#[cfg(feature = "test-support")]
+pub fn recorded_new_window(config_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    record::read(config_dir).map(|record| record.to_exe)
+}
 pub(super) mod stop;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod tests;
 
 /// The core's own numbers at the moment the person confirms.
@@ -303,6 +314,8 @@ pub struct UpdateState {
         tokio::sync::watch::Receiver<workbench_client::StopUpdate>,
         InstanceEpoch,
     )>,
+    /// The new window took over: this one closes without the close question.
+    pub close_window: bool,
 }
 
 impl UpdateState {

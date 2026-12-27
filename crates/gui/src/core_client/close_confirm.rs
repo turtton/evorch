@@ -52,7 +52,7 @@ impl CloseConfirm {
         }
     }
 
-    fn close_window(&mut self, ctx: &Context) {
+    pub(super) fn close_window(&mut self, ctx: &Context) {
         self.closing = true;
         self.open = false;
         ctx.send_viewport_cmd(ViewportCommand::Close);

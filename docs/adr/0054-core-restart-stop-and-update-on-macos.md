@@ -13,6 +13,8 @@ Amended 2026-12-27: Update and the clean-stop ingress are registered independent
 planned-restart composition (plan step 4a), so step 6 (Update) builds on steps 3, 4 and 4a and does
 not need step 5.
 
+Done so far: plan steps 1 to 4, 4a and 6. The ADR is marked implemented once step 5 is done too.
+
 ## Threat model and guarantees
 
 This section comes first; the means below serve it and add nothing beyond it.

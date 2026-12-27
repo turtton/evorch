@@ -1978,6 +1978,8 @@ impl CoreClientScreen {
     fn logic(&mut self, ctx: &egui::Context) {
         // A close request is answered here too: eframe calls only `logic` for a window that is
         // covered, and closes it without a question unless something cancels the request.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_after_update(ctx);
         self.close.observe(ctx);
         if !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return;
@@ -2010,11 +2012,30 @@ impl CoreClientScreen {
         );
     }
 
+    /// An Update that handed over to the new window closes this one by the close question's own
+    /// path, so that the close request it causes is let through instead of asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_after_update(&mut self, ctx: &egui::Context) {
+        let handed_over = std::mem::take(
+            &mut self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update
+                .close_window,
+        );
+        if handed_over {
+            self.close.close_window(ctx);
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         if let Some(state) = self.restore.take() {
             self.apply_restore(state);
         }
         let minimized = ui.input(|input| input.viewport().minimized.unwrap_or(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_after_update(ui.ctx());
         self.close.observe(ui.ctx());
         let layout = self
             .web
