@@ -2,7 +2,7 @@
 //! The candidate probe's process-group supervisor on aarch64-darwin (ADR 0054 step 4), against
 //! test-only candidates: shell scripts that print a description the test wrote, or that start a
 //! grandchild in their group and report the pids over a FIFO. Every wait ends on an event of
-//! another process (a FIFO's end of file, `NOTE_EXIT`, a probe's result); hangs are the runner's.
+//! another process (a FIFO's end of file, `NOTE_REAP`, a probe's result); hangs are the runner's.
 use core_launcher::handoff::{HandoffTarget, ProbeLimits};
 use std::{
     ffi::CString,
@@ -63,25 +63,35 @@ fn running(pid: i32) -> bool {
     read == size && info.pbi_status != 5
 }
 
-fn wait_exit(pid: i32) {
+fn kill_host_and_wait_for_supervisor(mut host: std::process::Child, supervisor: i32) {
+    // XNU sends NOTE_EXIT before setting SZOMB, so running() can still see the
+    // supervisor as live. We are not its parent and cannot waitpid it ourselves.
+    #[allow(deprecated)]
+    const REAP: u32 = libc::NOTE_REAP;
     let queue = unsafe { libc::kqueue() };
     assert!(queue >= 0);
     let change = libc::kevent {
-        ident: pid as usize,
+        ident: supervisor as usize,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
+        fflags: REAP,
         data: 0,
         udata: std::ptr::null_mut(),
     };
+    // Arm before killing the host so even an immediate reap is observable.
+    let armed =
+        unsafe { libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    let arm_error = io::Error::last_os_error();
+    host.kill().unwrap();
+    host.wait().unwrap();
+    assert_eq!(armed, 0, "{arm_error}");
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-    let got = unsafe { libc::kevent(queue, &change, 1, &mut event, 1, std::ptr::null()) };
+    let got = unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
     let error = io::Error::last_os_error();
     unsafe { libc::close(queue) };
-    assert!(
-        got == 1 || error.raw_os_error() == Some(libc::ESRCH),
-        "{error}"
-    );
+    assert_eq!(got, 1, "{error}");
+    assert_eq!(event.flags & libc::EV_ERROR, 0);
+    assert_ne!(event.fflags & REAP, 0);
 }
 
 fn limits() -> ProbeLimits {
@@ -266,7 +276,7 @@ async fn the_supervisor_kills_the_group_when_the_core_is_killed() {
     let dir = tempfile::tempdir().unwrap();
     let fifo = fifo(dir.path());
     let candidate = grouped(dir.path(), &fifo, "wait");
-    let mut host = std::process::Command::new(std::env::current_exe().unwrap())
+    let host = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["probe_host", "--exact", "--nocapture"])
         .env(HOST_TARGET, &candidate)
         .spawn()
@@ -274,10 +284,8 @@ async fn the_supervisor_kills_the_group_when_the_core_is_killed() {
     let pids = reported(fifo).await;
     let supervisor = pids[0];
     assert!(running(supervisor));
-    host.kill().unwrap();
-    host.wait().unwrap();
     // The supervisor exits only after it confirmed the candidate's group empty.
-    tokio::task::spawn_blocking(move || wait_exit(supervisor))
+    tokio::task::spawn_blocking(move || kill_host_and_wait_for_supervisor(host, supervisor))
         .await
         .unwrap();
     for pid in pids {
