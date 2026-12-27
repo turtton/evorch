@@ -15,8 +15,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Largest summary of one report, in UTF-8 bytes.
-pub const LANE_SUMMARY_MAX_BYTES: usize = 1024;
+/// Largest summary of one report, in UTF-8 bytes (not characters).
+pub const LANE_SUMMARY_MAX_BYTES: usize = 3072;
 /// Largest report as a whole: its serialized JSON form (`LaneReport` as stored and
 /// returned, escapes and structure included), not the sum of its texts.
 pub const LANE_REPORT_MAX_BYTES: usize = 4096;
@@ -522,9 +522,10 @@ fn text_list(
 }
 
 impl LaneReportInput {
-    /// Checks the report against the size limits (summary 1 KiB, 8 artifact
-    /// references, 4 KiB in all). Nothing is cut: an oversized report is refused so
-    /// the producer can shorten it.
+    /// Checks the report against the size limits (summary at most
+    /// [`LANE_SUMMARY_MAX_BYTES`] UTF-8 bytes, 8 artifact references, at most
+    /// [`LANE_REPORT_MAX_BYTES`] bytes serialized in all). Nothing is cut: an oversized
+    /// report is refused so the producer can shorten it.
     ///
     /// # Errors
     /// Returns the first field that is empty, too large or has too many entries.
@@ -997,10 +998,38 @@ mod tests {
     }
 
     #[test]
+    fn summary_limit_counts_utf8_bytes_not_characters() {
+        let mut input = report();
+        // 513 characters, 1,025 bytes.
+        input.summary = "é".repeat(512) + "a";
+        assert_eq!(input.validate(), Ok(()));
+
+        let full = "あ".repeat(LANE_SUMMARY_MAX_BYTES / 3);
+        assert_eq!(full.len(), LANE_SUMMARY_MAX_BYTES);
+        input.summary = full.clone();
+        assert_eq!(input.validate(), Ok(()));
+
+        input.summary = full + "a";
+        let error = input.validate().unwrap_err();
+        assert_eq!(error.field, "summary");
+        assert_eq!(
+            error.kind,
+            LaneValidationKind::TooLarge {
+                max: LANE_SUMMARY_MAX_BYTES,
+                actual: LANE_SUMMARY_MAX_BYTES + 1,
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "summary is 3073 bytes; at most 3072 are allowed"
+        );
+    }
+
+    #[test]
     fn the_report_limit_counts_the_serialized_report_not_the_sum_of_its_texts() {
         // Given: texts that each fit and sum to 3,712 bytes, below the 4 KiB sum.
         let mut sum_fits = report();
-        sum_fits.summary = "x".repeat(LANE_SUMMARY_MAX_BYTES);
+        sum_fits.summary = "x".repeat(1024);
         sum_fits.artifact_refs = vec![path(&"y".repeat(232)); LANE_ARTIFACT_REFS_MAX];
         sum_fits.question_refs = vec!["q".repeat(LANE_REF_MAX_BYTES); 3];
         let texts: usize = sum_fits.summary.len()
@@ -1017,7 +1046,7 @@ mod tests {
 
         // And: escapes count. 1,024 quotes are 2,048 bytes once serialized.
         let mut escaped = report();
-        escaped.summary = "\"".repeat(LANE_SUMMARY_MAX_BYTES);
+        escaped.summary = "\"".repeat(1024);
         escaped.question_refs = vec!["\"".repeat(LANE_REF_MAX_BYTES); 4];
         assert!(
             escaped

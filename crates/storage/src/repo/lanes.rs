@@ -1027,6 +1027,9 @@ pub(crate) fn start_run(
     Ok(lane)
 }
 
+/// Longest stored `start_blocked_reason`, independent of the report summary limit.
+const START_BLOCKED_REASON_MAX_BYTES: usize = 1024;
+
 /// Permanently exclude a never-started intent from automatic recovery.
 pub(crate) fn block_start(
     conn: &Connection,
@@ -1037,11 +1040,11 @@ pub(crate) fn block_start(
     if reason.trim().is_empty() {
         return Err(invalid("start_blocked_reason", LaneValidationKind::Empty));
     }
-    if reason.len() > crate::lanes::LANE_SUMMARY_MAX_BYTES {
+    if reason.len() > START_BLOCKED_REASON_MAX_BYTES {
         return Err(invalid(
             "start_blocked_reason",
             LaneValidationKind::TooLarge {
-                max: crate::lanes::LANE_SUMMARY_MAX_BYTES,
+                max: START_BLOCKED_REASON_MAX_BYTES,
                 actual: reason.len(),
             },
         ));

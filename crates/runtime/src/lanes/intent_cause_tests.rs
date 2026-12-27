@@ -140,7 +140,7 @@ async fn a_long_storage_error_with_a_credential_still_fits_the_lane_failure_repo
     f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
     // Assembled here so that no credential-shaped literal sits in the source.
     let secret = format!("ghp_{}", "a1B2".repeat(9));
-    let filler = "é".repeat(event_bus::LANE_SUMMARY_MAX_BYTES);
+    let filler = "é".repeat(crate::lane_delivery::HARNESS_FAILURE_SUMMARY_MAX_BYTES);
     rusqlite::Connection::open(f._dir.path().join("lanes.db"))
         .unwrap()
         .execute_batch(&format!(
@@ -167,7 +167,8 @@ async fn a_long_storage_error_with_a_credential_still_fits_the_lane_failure_repo
     assert!(!summary.contains(char::is_control), "{summary}");
     // One two-byte character short of the limit at most.
     assert!(
-        (event_bus::LANE_SUMMARY_MAX_BYTES - 1..=event_bus::LANE_SUMMARY_MAX_BYTES)
+        (crate::lane_delivery::HARNESS_FAILURE_SUMMARY_MAX_BYTES - 1
+            ..=crate::lane_delivery::HARNESS_FAILURE_SUMMARY_MAX_BYTES)
             .contains(&summary.len()),
         "{}",
         summary.len()
