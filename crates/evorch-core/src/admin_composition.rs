@@ -73,6 +73,8 @@ pub struct Inputs<'a> {
     )>,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     stop: Option<crate::lifecycle::stop::StopHandle>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    config_dir: Option<&'a std::path::Path>,
 }
 impl<'a> Inputs<'a> {
     pub fn new(host: &'a BootstrappedHost, backend: &'a HostBackend) -> Self {
@@ -83,7 +85,16 @@ impl<'a> Inputs<'a> {
             finalization: None,
             #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             stop: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            config_dir: None,
         }
+    }
+    /// The canonical config directory whose Update entries the Update leaf reads. On Linux the
+    /// finalization context carries it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn with_config_dir(mut self, config_dir: &'a std::path::Path) -> Self {
+        self.config_dir = Some(config_dir);
+        self
     }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn with_stop(mut self, handle: crate::lifecycle::stop::StopHandle) -> Self {

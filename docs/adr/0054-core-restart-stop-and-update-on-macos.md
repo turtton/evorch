@@ -572,7 +572,8 @@ the step that enables its feature.
    only together with the planned-restart leaf, as before.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
    aarch64-darwin, together with a handoff format in the `darwin-aarch64` description that only a
-   build that can adopt advertises (the description itself is answered from step 6 on), the restart
+   build that can adopt advertises (the description itself is answered from step 6 on; if this step
+   lands first, it enables the darwin `--describe-handoff` itself), the restart
    leaf installed, and the restart's own gates opened
    (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
    `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and

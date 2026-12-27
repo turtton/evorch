@@ -29,9 +29,9 @@ fn install_stop(inputs: &Inputs<'_>) {
             .install_clean_stop(std::sync::Arc::new(stop.clone()));
     }
 }
-/// Until the planned restart (ADR 0054 step 5) the restart leaf answers only the status that a
-/// clean stop reads. Without the stop ingress nothing is installed, so management stays
-/// unpublished instead of offering a stop that cannot run.
+/// The restart leaf answers only the status that a clean stop reads. Without the stop ingress
+/// nothing is installed, so management stays unpublished instead of offering a stop that cannot
+/// run. Update does not take part in publication: a missing Update leaf answers its own refusal.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn install_darwin(inputs: &Inputs<'_>) {
     let Some(stop) = &inputs.stop else {
@@ -44,6 +44,18 @@ fn install_darwin(inputs: &Inputs<'_>) {
         ),
     ));
     install_stop(inputs);
+    if let Some(config_dir) = inputs.config_dir {
+        match crate::handoff_description::describe() {
+            Ok(description) => {
+                let settings = std::sync::Arc::new(crate::restart::public::RestartSettings::new(
+                    config_dir.to_path_buf(),
+                ));
+                let update = update_service(inputs, settings, &description);
+                inputs.backend.install_update(std::sync::Arc::new(update));
+            }
+            Err(error) => tracing::warn!(%error, "update leaf not installed"),
+        }
+    }
 }
 /// All or nothing: Update is installed only together with the planned-restart leaf.
 #[cfg(target_os = "linux")]
@@ -61,7 +73,7 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
     inputs.backend.install_update(std::sync::Arc::new(update));
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn update_service(
     inputs: &Inputs<'_>,
     settings: std::sync::Arc<crate::restart::public::RestartSettings>,
