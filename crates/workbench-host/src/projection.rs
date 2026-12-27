@@ -810,6 +810,8 @@ impl Projection {
             let mut flush = tokio::time::interval(shell_jobs::OUTPUT_INTERVAL);
             flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ready_at = tokio::time::Instant::now();
+            // A command's result waits for no throttle.
+            let mut command_waits = false;
             let mut pending = RefreshWakeups::default();
             let mut observed = Vec::new();
             let mut approvals_closed = false;
@@ -832,7 +834,7 @@ impl Projection {
                 let change = tokio::select! {
                     biased;
                     _ = model_phase.wait_for(|phase| *phase == BackgroundPhase::Stopping) => break,
-                    () = tokio::time::sleep_until(ready_at), if pending.dirty => Change::Refresh,
+                    () = tokio::time::sleep_until(if command_waits { tokio::time::Instant::now() } else { ready_at }), if pending.dirty => Change::Refresh,
                     change = async {
                         tokio::select! {
                             e = events.recv(), if !pending.closed && pending.activities.len() < MAX_REFRESH_WAKEUPS => Change::Event(e),
@@ -873,11 +875,8 @@ impl Projection {
                     }
                     (this, Change::SidebarChanged) => {
                         pending.dirty = true;
-                        // A command's result waits for no throttle. A wake that a
-                        // refresh already covered keeps it.
-                        if this.has_unpublished_command() {
-                            ready_at = tokio::time::Instant::now();
-                        }
+                        // A wake that a refresh already covered keeps the throttle.
+                        command_waits |= this.has_unpublished_command();
                     }
                     (this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)))) => {
                         pending.activities.clear();
@@ -934,7 +933,11 @@ impl Projection {
                         let interval = weak.upgrade().map_or(MIN_REFRESH_INTERVAL, |this| {
                             *this.min_refresh_interval.lock().unwrap()
                         });
-                        ready_at = tokio::time::Instant::now() + interval;
+                        // A refresh run for a command opens no window: what the command
+                        // started (a run that stops, say) reports right after it.
+                        if !std::mem::take(&mut command_waits) {
+                            ready_at = tokio::time::Instant::now() + interval;
+                        }
                         #[cfg(test)]
                         if let Some(this) = weak.upgrade() {
                             this.model_refreshes.send_modify(|count| *count += 1);

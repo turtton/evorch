@@ -555,3 +555,23 @@ fn a_fingerprint_that_could_not_be_stored_is_neither_listed_nor_sent_twice() {
     );
     assert_eq!(world.model.calls.load(Ordering::SeqCst), 1);
 }
+
+// Given: a throttle that a test cannot wait out, and no refresh yet
+// When: a command's refresh has run, and something else then says the models changed
+// Then: that is published too: the command's refresh started no throttle window
+#[test]
+fn a_command_refresh_starts_no_throttle_window() {
+    let world = World::new();
+    let host = world.host(world.runtime(), true);
+    let projection = host.projection();
+    projection.set_min_refresh_interval(std::time::Duration::from_secs(3600));
+    projection.start_background();
+    let mut completed = projection.completed_refreshes();
+    let source = projection.source("workspace").unwrap();
+    world.rt.block_on(async {
+        projection.command_changed_models();
+        completed.changed().await.unwrap();
+        source.sidebar_summaries_changed();
+        completed.changed().await.unwrap();
+    });
+}
