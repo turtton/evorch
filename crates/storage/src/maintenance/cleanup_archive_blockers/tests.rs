@@ -314,6 +314,34 @@ fn preview_lists_every_target_and_reason_and_changes_nothing() {
     assert_eq!(fs::metadata(&f.db).unwrap().modified().unwrap(), modified);
 }
 
+// Given: an open lane bound to a cloud environment
+// When: the cleanup closes it
+// Then: the destroy request is recorded with that close
+#[test]
+fn closing_a_cloud_lane_records_its_destroy_request() {
+    let f = F::standard();
+    f.sql(
+        "INSERT INTO cloud_environments(thread_id,lane_id,provider,project_key,bound_at_ns) \
+         VALUES ('lane-thread','lane-open','local','project',1)",
+        [],
+    );
+    let plan = f.preview();
+
+    apply_archive_blocker_cleanup(&f.options(&f.save(&plan), &f.backup_path())).unwrap();
+
+    let recorded: i64 = f
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM cloud_environments e JOIN lanes l ON l.thread_id=e.thread_id \
+             WHERE e.destroy_close_id=l.current_close_id AND e.destroy_reason='lane_closed' \
+             AND e.destroy_requested_at_ns IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1);
+}
+
 #[test]
 fn the_manifest_hash_follows_the_targets_not_the_image() {
     let f = F::standard();
