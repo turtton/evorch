@@ -60,5 +60,25 @@
       ]
     },
     "type": "rejected"
+  },
+  "starting_preparing_recovery": {
+    "payload": {
+      "step": "preparing_recovery"
+    },
+    "type": "starting"
+  },
+  "starting_restoring_work": {
+    "payload": {
+      "current": 3,
+      "step": "restoring_work",
+      "total": 12
+    },
+    "type": "starting"
+  },
+  "starting_services": {
+    "payload": {
+      "step": "starting_services"
+    },
+    "type": "starting"
   }
 }

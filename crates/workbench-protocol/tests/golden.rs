@@ -305,6 +305,21 @@ fn handshake_golden() {
         vec![
             ("accepted".into(), HandshakeReply::Accepted(server_hello())),
             ("rejected".into(), HandshakeReply::Rejected(rejected())),
+            (
+                "starting_preparing_recovery".into(),
+                HandshakeReply::Starting(StartupStep::PreparingRecovery),
+            ),
+            (
+                "starting_restoring_work".into(),
+                HandshakeReply::Starting(StartupStep::RestoringWork {
+                    current: 3,
+                    total: 12,
+                }),
+            ),
+            (
+                "starting_services".into(),
+                HandshakeReply::Starting(StartupStep::StartingServices),
+            ),
         ],
     );
     check("client_hello", vec![("full".into(), client_hello())]);
