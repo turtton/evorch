@@ -462,7 +462,22 @@ fn explaining_waits_for_the_side_question_in_the_card_and_follows_its_close() {
 
     screen.harness.get_by_label("Close side question").click();
     screen.harness.run_steps(3);
-    screen.drain_btw(&|_| None);
+    // The card stays until the core takes the cancel.
+    for action in screen.settle() {
+        if let Action::Feature(FeatureAction {
+            feature: FeatureId::Execution,
+            tag,
+            request: FeatureRequest::Command(Command::Execution(ExecutionCommand::CancelBtw(_))),
+        }) = action
+        {
+            screen.shared.lock().unwrap().features.reply(
+                FeatureId::Execution,
+                tag,
+                FeatureReply::Command(Ok(workbench_protocol::commands::CommandReply::accepted())),
+            );
+        }
+    }
+    screen.harness.run_steps(3);
     screen.select_text(REPLY, 5, 20);
     screen.press_explain();
     let (actions, _) =

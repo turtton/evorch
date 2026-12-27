@@ -131,3 +131,67 @@ When the feature set check fails:
 - [ ] 「これ以上イベントが来ない」を timeout で判定していないか
 - [ ] CI (共有ランナー) で正常系が 10 倍遅くなっても安定して通る設計か
 - [ ] 製品コードの時間予算を成功条件・競合解決に使っておらず、期限調整やリトライで誤魔化していないか
+
+## Integration test layout (aggregated crates)
+
+Every file under `tests/` that Cargo discovers becomes its own binary, and each
+binary links the crate and its dependencies again. The crates listed in
+`scripts/test-layout.txt` therefore list their targets in `Cargo.toml`
+(`autotests = false`) and group their tests into suites.
+
+### Adding a test
+
+- Do not add `tests/<x>.rs`. Add `tests/<suite>/<x>.rs` and `mod <x>;` in that
+  suite's `main.rs`. Use the shared helpers through `use crate::…;`; `main.rs`
+  declares them with `#[path]`.
+- Pick the suite of the same area. Suites stay small (about 5,000 lines) so that
+  editing one test rebuilds quickly; add a suite instead of growing a large one.
+- A suite name must not start with a feature-scope area name (`settings`,
+  `diagnostics`, …): the globs of `scripts/feature-scopes.txt` would then give
+  that scope the whole suite.
+- Run one module with
+  `cargo nextest run -p <crate> --test <suite> -E 'test(/^<x>::/)'`
+  (add `--run-ignored only` for ignored measurements).
+
+### Standalone targets
+
+A test keeps its own target only for one of these reasons:
+
+| reason | the test |
+|---|---|
+| `harness-false` | has its own `main` (`harness = false`) |
+| `exact-reexec` | starts `current_exe()` again with `--exact <name>` |
+| `process-env` / `cwd` | calls `set_var`, `remove_var` or `set_current_dir` |
+| `global-tracing` / `panic-hook` | installs a global subscriber or a panic hook |
+| `contract-filter` | is selected by `binary(=<name>)` in `scripts/contract-test-filters.sh` |
+| `ci-named` | is named by a CI workflow or `.config/nextest.toml` |
+| `pinned` | has its path pinned by a script or a data file |
+| `features` / `path-bound` / `envbang` | needs other `required-features`, depends on its own path, or uses a compile-time `env!` |
+
+To register one, add its `[[test]]` to `Cargo.toml` and one
+`<crate> standalone <target> <reason>` line to `scripts/test-layout.txt`. A new
+suite needs a `[[test]]` with `path = "tests/<suite>/main.rs"` and a
+`<crate> suite <suite>` line.
+
+### Before moving a test into a suite
+
+Tests of one suite share a process under `cargo test` (nextest runs each test in
+its own process). Review what the module does to process-wide state: the APIs of
+the table above, `static` values, and one-time initialization. A shared
+initialization can be correct: `shared-test-support/log_capture.rs` installs one
+subscriber with `Once` and `try_init` and picks its own lines by epoch. Run the
+suite once with `cargo test -p <crate> --test <suite>`.
+
+No lint enforces this. A call to such an API does not show whether two tests
+interfere, and there are correct uses. If the forbidden use can be defined
+exactly, prefer a dylint lint over a text check.
+
+### When `scripts/check-test-layout.py` fails
+
+- L1: put `autotests = false` back in `[package]`.
+- L2: make `[[test]]` in `Cargo.toml` and `scripts/test-layout.txt` name the same
+  targets; a suite is `tests/<name>/main.rs` with the libtest harness.
+- L3: move the new file into a suite, or register it as a target with its reason.
+- L4: add `mod <x>;` to the suite's `main.rs` for every `.rs` file beside it, and
+  remove declarations without a file. Nested modules and `#[path]` helpers are
+  not checked; compare the test list (`cargo nextest list`) when you move them.

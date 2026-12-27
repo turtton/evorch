@@ -515,6 +515,7 @@ async fn lane_lead_answer_is_injected_once_across_explicit_restore() {
             )
             .unwrap(),
     );
+    let mut published = f.runtime.event_bus().subscribe();
     let answered = f
         .runtime
         .resolve_lane_question(lead, request(&q, "answer", Some("agent scope")))
@@ -562,6 +563,31 @@ async fn lane_lead_answer_is_injected_once_across_explicit_restore() {
         1
     );
     assert!(last.iter().any(|m|m.content.iter().any(|b|matches!(b,providers::ContentBlock::Text{text} if text.contains("followup after a second restore")))));
+    // The lead's answer is shown once, however often the lane root is restored.
+    let shown: Vec<_> = published
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Message(event_bus::MessageEvent::InputPresented {
+                run_id,
+                source,
+                text,
+            }) => Some((run_id, source, text)),
+            _ => None,
+        })
+        .collect();
+    let [(run, source, text)] = &shown[..] else {
+        panic!("one row for the lane answer: {shown:?}");
+    };
+    assert_eq!(
+        (run.as_str(), text),
+        (lane.root_run_id.to_string().as_str(), &answer_text)
+    );
+    assert_eq!(source.kind, event_bus::PresentedInputKind::LaneAnswer);
+    assert_eq!(source.sender_run_id, Some(lead.to_string()));
+    assert_eq!(source.sender_thread_id.as_deref(), Some("lead"));
+    assert_eq!(source.item_id.as_ref(), Some(&answered.id));
+    assert_eq!(source.summary.as_deref(), Some("agent scope"));
     f.stop(lane.root_run_id).await;
     f.stop(lead).await;
 }

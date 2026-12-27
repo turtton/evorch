@@ -3,8 +3,10 @@
 //!
 //! [`ClickOps`] is the bookkeeping. The conversation's Stop and Continue, a question's answers and
 //! a tool approval live in [`Shared::clicks`](super::Shared), outside the selection and the
-//! connection; the Stop of a run lives in the Agents feature, which gets its own replies. The
-//! Cancel of a reminder keeps its own (`reminders/cancel.rs`) and only looks the same.
+//! connection. A button whose command a feature sends is kept by that feature, which gets the
+//! replies: the Stop of a run, a goal's switches and the side question's close by the Agents
+//! feature; a thread's rename, model, archive and pin by the Workspace feature. The Cancel of a
+//! reminder keeps its own (`reminders/cancel.rs`) and only looks the same.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -156,6 +158,22 @@ impl<K: Ord + Clone, D> ClickOps<K, D> {
         self.notes.remove(key);
     }
 
+    /// Drops the press of `key` and its line: what it was made on is gone from the screen.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.open.remove(key);
+        self.notes.remove(key);
+    }
+
+    /// The unsettled presses.
+    pub(crate) fn open(&self) -> impl Iterator<Item = (&K, &Op<D>)> {
+        self.open.iter()
+    }
+
+    /// No press is waiting and no line is shown.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.open.is_empty() && self.notes.is_empty()
+    }
+
     pub(crate) fn settle(&mut self, mut judge: impl FnMut(&K, &Op<D>) -> Settle) {
         let notes = &mut self.notes;
         self.open.retain(|key, op| match judge(key, op) {
@@ -223,7 +241,7 @@ impl Kind {
 
 pub(crate) const STOPPING: &str = "Stopping…";
 pub(crate) const STOP_UNCONFIRMED: &str = "Stop unconfirmed… Reading the latest state.";
-const NOT_LEFT: &str = "the request was not sent";
+pub(crate) const NOT_LEFT: &str = "the request was not sent";
 
 /// What a press was made on, so that the state can say whether it has happened.
 #[derive(Debug, Clone)]

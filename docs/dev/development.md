@@ -17,10 +17,56 @@ For running `cargo` commands inside the evorch sandbox (loading `LIBCLANG_PATH`,
 - Allowed canonical strict descendants of the process `HOME` are mirrored at the same relative paths under `/tmp/home` with the same access (explicit permissions still apply when automatic cache sharing is disabled).
 - Every Cargo sharing the pool must be `turtton.5` or newer: older GC can mistake an active host/sandbox symlink for a dangling link and delete it (fixed in [turtton/cargo v0.103.0-9-turtton.5](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.5)).
   - After updating the flake, re-enter the host dev shell and restart evorch from that shell.
-  - Check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.8` or newer.
+  - The current floor is [`v0.103.0-9-turtton.9`](https://github.com/turtton/cargo/tree/v0.103.0-9-turtton.9): check `cargo -V` on the host and in the sandbox for `turtton/cargo 0.103.0-9-turtton.9` or newer.
   - Once all pool users are updated, this GC race no longer requires `CARGO_BUILD_GC_ENABLED=false`, serialized builds, or a fallback to `nix develop .#upstream-cargo`. Adjust job counts for CPU/memory separately.
 - Concurrent builds sharing the pool can rarely stop with an error containing `retry the build` (`… changed after this build checked it …`): another build rebuilt a unit after this build had checked it. Since `turtton.8` Cargo stops instead of linking the rebuilt unit, and nothing was built from the outdated check. Run the same command again to recover.
 - The sandbox does not inherit `RUSTC_WRAPPER` or `sccache` settings. When needed, run `RUSTC_WRAPPER= cargo ...` explicitly; `sccache` configuration and server access are not implicitly shared.
+
+### Early release of package locks (opt-in marker)
+
+Status (2026-12-27): the marker does not exist, so early release is **OFF**.
+
+`~/.cargo/targets/.cargo-gc-early-release` switches `turtton.9` to early release. Each Cargo process reads it once at startup and keeps that mode until it exits.
+
+- **OFF (no marker)**: locking and GC selection are identical to `turtton.8`. Tests run by `cargo test` are not protected from collection.
+- **ON (marker present)**: a build pins each unit it uses and releases the package GC locks before compiling, so unused units of those packages can be collected while it runs. Pins are held until the command ends, `cargo test` and doctests included.
+
+**With the marker ON, an older Cargo must never run on the pool.** That means `turtton.8` or older, and also a `turtton.9` process started before the marker was created. It ignores pins and is **worse off than today**: it loses the protection it had by accident, and its units can be evicted first. If this cannot be guaranteed, stay OFF.
+
+#### Enable
+
+1. Restart the evorch core from a `turtton.9` dev shell.
+2. Pause new Cargo launches (lane builds, terminals, editors) until step 5.
+3. Verify that **every launch path** reports `turtton/cargo 0.103.0-9-turtton.9,` in `cargo -V`: host shells and every sandbox, direnv and already-open dev shells, editors, `~/.cargo/bin`, the Nix profile, queued jobs, other projects using the pool, and **old worktrees**. `.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo -V` picks the dev shell from that worktree's own flake, so an old worktree can still start an old Cargo.
+   - Also run `stat -L -c '%d:%i' "${CARGO_HOME:-$HOME/.cargo}/targets"` on the host and in a sandbox of each pool access type (read-write: Worker and Reviewer; read-only: other roles). The same value means the shared pool. A different value is a private pool that the marker does not affect.
+4. Wait until every running Cargo has exited (`pgrep -a cargo` is empty), then `touch ~/.cargo/targets/.cargo-gc-early-release`.
+5. While still paused, run `test -e "${CARGO_HOME:-$HOME/.cargo}/targets/.cargo-gc-early-release"` on the host and in each sandbox that shares the pool, without starting Cargo. Lift the pause only if all of them see it; record the date, the paths checked and the `dev:ino` values here.
+   - If any check fails or cannot be run: stay paused, remove the marker, confirm with `test ! -e` in the same places, then resume in OFF mode. Fix the cause before trying again.
+
+#### Disable
+
+1. Pause new Cargo launches.
+2. Wait until every Cargo running in ON mode has exited.
+3. Remove the marker and confirm with `test ! -e` on the host and in each sharing sandbox.
+4. Optionally revert the `turtton-cargo` input.
+5. Resume.
+
+#### Residual risks
+
+- Tests run after Cargo has exited (`cargo nextest`, including through `with-dev-env.sh`) are not protected, and ON mode also removes their accidental protection. A collected binary makes the test fail with `ENOENT`. Do not rebuild the same targets in a worktree while its tests run.
+- `cargo clean -p` and removal of a whole idle project do not look at pins.
+- `Blocking waiting for writer` may appear briefly in ON mode while GC examines a unit.
+
+#### Expected steady state
+
+The configured targets are about 300 GiB for the evorch build directory, 50 GiB for `shared-deps` and 50 GiB for all other projects together (about 400 GiB). They are targets, not guarantees. The pool can exceed them because of:
+
+- output of builds running at the same time (the largest recorded single build is 111.66 GiB);
+- units pinned by running tests in ON mode;
+- GC running only after successful builds;
+- builds that do not see the host Cargo config and use the `auto` limit;
+- hard links from worktree `target/` directories (41.8 GiB across 9 worktrees when measured);
+- other projects built within the last 6 hours, which are not reclaimed.
 
 ## Cargo fork cache layout, invalidation rules, and cleanup
 

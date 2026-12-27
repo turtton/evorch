@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod card;
+mod goal_presses;
 mod lane_rows;
 pub mod queued_input;
 mod side_commands;
@@ -44,7 +45,7 @@ use crate::core_client::click_ops::{ClickOps, Settle, Stage};
 use crate::core_client::run_tabs::RunPane;
 use crate::model::conversation_plan::{PlanState, ReadFailure, ReadKind};
 use crate::panes::conversation_plan::{PlanBand, PlanPanelAction};
-use crate::panes::goal_widgets::GoalAction;
+use crate::panes::goal_widgets::{GoalAction, GoalPress};
 use crate::panes::run_card_widgets::WorkingNote;
 use crate::theme::{text::muted, tokens::SP_2, widgets::empty_state};
 use workbench_protocol::{
@@ -94,6 +95,10 @@ enum Pending {
         target: RunRef,
         agents: bool,
     },
+    /// A goal's switch, with the press that asked for it.
+    Goal(Option<goal_presses::Sent>),
+    /// A press that closes a side question still being answered.
+    BtwCancel(side_commands::Cancel),
     /// A command; `stop` is the row whose Stop it is, with the number of that press.
     Command {
         label: &'static str,
@@ -192,6 +197,8 @@ pub struct ExecutionFeature {
     /// The Plan tab was drawn before the last `maintain`: its reads are due.
     plan_shown: bool,
     goal_actions: Vec<GoalAction>,
+    /// The pressed switches of goals that the core has not settled.
+    goals: goal_presses::GoalPresses,
     plan_actions: Vec<PlanPanelAction>,
     /// The row whose Open pane was pressed last, until the shell opens its tab.
     open_pane: Option<RunPane>,
@@ -233,19 +240,24 @@ pub struct ExecutionFeature {
 pub struct ExecutionBand<'a> {
     pub thread: &'a ThreadId,
     pub goal: Option<&'a GoalView>,
+    pub goal_press: GoalPress<'a>,
     pub plan: PlanBand<'a>,
 }
 
 impl ExecutionFeature {
     pub fn band(&self) -> Option<ExecutionBand<'_>> {
         let thread = self.thread.as_ref()?;
+        let goal = self
+            .execution
+            .as_ref()
+            .filter(|execution| &execution.thread == thread)
+            .and_then(|execution| execution.goal.as_ref());
         Some(ExecutionBand {
             thread,
-            goal: self
-                .execution
-                .as_ref()
-                .filter(|execution| &execution.thread == thread)
-                .and_then(|execution| execution.goal.as_ref()),
+            goal,
+            goal_press: goal.map_or_else(Default::default, |goal| {
+                self.goals.view(thread.as_str(), goal.goal.as_str())
+            }),
             plan: PlanBand {
                 summary: self
                     .plan
@@ -583,7 +595,15 @@ impl ExecutionFeature {
     }
 
     pub fn enqueue_goal(&mut self, action: GoalAction) {
+        self.goals.press(&action);
         self.goal_actions.push(action);
+    }
+
+    /// The presses not yet sent have nothing to be sent on.
+    fn drop_goal_actions(&mut self) {
+        for action in std::mem::take(&mut self.goal_actions) {
+            self.goals.not_sent(&action);
+        }
     }
 
     pub fn enqueue_plan(&mut self, action: PlanPanelAction) {
@@ -592,27 +612,31 @@ impl ExecutionFeature {
 
     fn send_goal_actions(&mut self, ctx: &mut FeatureContext<'_>, thread: &ThreadId) {
         for action in std::mem::take(&mut self.goal_actions) {
-            let Some(goal) = self.execution.as_ref().and_then(|e| e.goal.as_ref()) else {
-                continue;
-            };
-            let (label, command) = match action {
+            let goal = self.execution.as_ref().and_then(|e| e.goal.as_ref());
+            let command = goal.and_then(|goal| match &action {
                 GoalAction::Review {
                     thread_id,
                     goal_id,
                     enabled,
                 } if thread_id == thread.as_str() && goal_id == goal.goal.as_str() => {
-                    ("Goal review", goal_review(thread, goal, enabled))
+                    Some(goal_review(thread, goal, *enabled))
                 }
                 GoalAction::ChecksPaused {
                     thread_id,
                     goal_id,
                     paused,
                 } if thread_id == thread.as_str() && goal_id == goal.goal.as_str() => {
-                    ("Goal checks", goal_checks_paused(thread, goal, paused))
+                    Some(goal_checks_paused(thread, goal, *paused))
                 }
-                _ => continue,
+                _ => None,
+            });
+            let Some(command) = command else {
+                self.goals.not_sent(&action);
+                continue;
             };
-            self.command(ctx, label, None, command);
+            let sent = self.goals.send(&action);
+            let tag = self.tag(Pending::Goal(sent));
+            ctx.command(tag, command);
         }
     }
 
@@ -641,11 +665,11 @@ impl ExecutionFeature {
                 })),
             );
         }
-        for operation_id in outgoing.cancels {
-            self.command(
-                ctx,
-                "Side question",
-                None,
+        for cancel in outgoing.cancels {
+            let operation_id = cancel.operation.clone();
+            let tag = self.tag(Pending::BtwCancel(cancel));
+            ctx.command(
+                tag,
                 Command::Execution(ExecutionCommand::CancelBtw(CancelBtw { operation_id })),
             );
         }
@@ -674,7 +698,7 @@ impl ExecutionFeature {
         self.execution_stale = self.thread.is_some();
         self.plan.set_thread(self.thread.clone());
         self.plan_actions.clear();
-        self.goal_actions.clear();
+        self.drop_goal_actions();
         self.open_pane = None;
     }
 
@@ -1127,6 +1151,7 @@ impl Feature for ExecutionFeature {
             Stage::Accepted(_) => Settle::Done,
             _ => Settle::Keep,
         });
+        self.goals.reset();
         // A name not read yet is asked for again from the new session.
         let names = &self.names;
         self.asked_names.retain(|run| names.contains_key(run));
@@ -1251,6 +1276,7 @@ impl Feature for ExecutionFeature {
                 )))),
             ) => {
                 if self.thread.as_ref() == Some(&thread) {
+                    self.goals.read(&execution, !self.execution_stale);
                     self.execution = Some(*execution);
                 }
                 self.release_note(tag);
@@ -1337,6 +1363,38 @@ impl Feature for ExecutionFeature {
                     self.pending.insert(tag, Pending::QueuedWithdraw);
                 }
             }
+            (Pending::Goal(sent), FeatureReply::Command(reply)) => {
+                match reply {
+                    Ok(_) => {
+                        if let Some(sent) = &sent {
+                            self.goals.applied(sent);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error.message, "a goal switch failed");
+                        if let Some(sent) = &sent {
+                            if error.outcome_unknown {
+                                self.goals.lost(sent);
+                            } else {
+                                self.goals.refused(sent, &error.message);
+                            }
+                        }
+                        if error.outcome_unknown {
+                            // The resolved reply for this tag follows after the reconnect.
+                            self.pending.insert(tag, Pending::Goal(sent));
+                        }
+                    }
+                }
+                self.runs_stale = true;
+                self.execution_stale = true;
+            }
+            (Pending::BtwCancel(cancel), FeatureReply::Command(reply)) => {
+                let lost = reply.as_ref().is_err_and(|error| error.outcome_unknown);
+                self.btw.cancelled(&cancel, reply.map(|_| ()));
+                if lost {
+                    self.pending.insert(tag, Pending::BtwCancel(cancel));
+                }
+            }
             (Pending::Command { stop, .. }, FeatureReply::Command(Ok(_))) => {
                 if let Some((run, seq)) = stop {
                     self.stops.accepted(&run, seq, 0);
@@ -1412,7 +1470,7 @@ impl Feature for ExecutionFeature {
         }
         self.names_askable = self.thread.is_some() && visibility.available;
         let Some(thread) = self.thread.clone().filter(|_| visibility.available) else {
-            self.goal_actions.clear();
+            self.drop_goal_actions();
             return;
         };
         if self.execution_stale && !held {
