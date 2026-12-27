@@ -33,7 +33,10 @@ impl CancelWindowHooks {
         notify(&self.waits);
     }
     /// Clean stop found an owned cancellation and waits for it to settle.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
     pub(in crate::restart) fn clean_stop_waits_for_owner(&self) {
         notify(&self.clean_stop_waits);
     }
@@ -98,7 +101,10 @@ fn observe_saves_with(
 /// before it reads the ACK, until the returned sender drops. The
 /// writer itself keeps running. For a composition whose writer requests pass
 /// through an admission that the paused writer would also block.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(super) fn hold_save(
     writer: &storage::StorageHandle,
     run: RunId,
@@ -455,7 +461,7 @@ async fn the_fixed_mark_owns_even_when_empty_and_keeps_the_untruncated_total() {
 }
 
 /// Where the owner of a cancellation is when a clean stop is requested.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OwnerAt {
     /// Runtime moved its generation and waits for the manual-launch gate,
@@ -487,7 +493,7 @@ fn hold_manual_gate(runtime: &AgentRuntime) -> (std::thread::JoinHandle<()>, mps
 /// either. Runtime code is out of scope here, so the transition is polled.
 /// Both writes happen under runtime's quiesce mutex, which this read takes,
 /// and nothing but the held gate can stop the owner in between.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn owner_moved_the_generation(runtime: &AgentRuntime, attempt: &RestartAttempt) {
     use runtime::quiesce::RestartAttemptState as Status;
     loop {
@@ -504,7 +510,7 @@ fn owner_moved_the_generation(runtime: &AgentRuntime, attempt: &RestartAttempt) 
 /// #886 review: closing admission after runtime moved the generation but
 /// before it saved the queued intent made runtime retire the queued launch.
 /// A clean stop now waits for the owner and then takes over as before.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 async fn clean_stop_waits_for_the_owner(at: OwnerAt) {
     use crate::restart::clean_stop::{CleanStopOrigin, CleanStopProgress};
     let model = Arc::new(Model::default());
@@ -612,13 +618,13 @@ async fn clean_stop_waits_for_the_owner(at: OwnerAt) {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_stop_waits_for_an_owner_that_moved_the_generation_before_its_save() {
     clean_stop_waits_for_the_owner(OwnerAt::BeforeSave).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_stop_waits_for_an_owner_holding_its_save_ack() {
     clean_stop_waits_for_the_owner(OwnerAt::AfterSave).await;

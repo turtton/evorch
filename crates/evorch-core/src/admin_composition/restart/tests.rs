@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod replay_recipe_tests;
 use crate::admin_composition::{Inputs, capability::Publication};
 use crate::restart::tests::checked_target;
@@ -357,8 +357,12 @@ async fn public_wire_request_deduplicates_and_cancel_before_capture_leaves_no_tr
     core.host.shutdown().await.unwrap();
 }
 
+// A physical handoff entry from an ELF `.init_array` constructor; the darwin planned entry is
+// covered by tests/planned_exec.rs.
+#[cfg(target_os = "linux")]
 mod physical_bootstrap;
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn live_undisposed_in_the_composed_physical_host_refuses_before_gate_or_transaction() {
     let Some(entry) = physical_bootstrap::take() else {

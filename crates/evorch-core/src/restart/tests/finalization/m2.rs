@@ -44,6 +44,7 @@ async fn failed(
     assert!(host.shutdown().await.is_err());
 }
 
+// pidfd and the child subreaper of the Linux process guard.
 #[cfg(target_os = "linux")]
 #[path = "guard_lost.rs"]
 mod guard_lost;

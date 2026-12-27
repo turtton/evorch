@@ -152,8 +152,7 @@ impl Drop for FinalizationInbox {
         self.close();
     }
 }
-// The fixture target is an ELF; the aarch64-darwin Mach-O fixture is ADR 0054 step 5 part 3b.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "finalization_tests.rs"]
 mod tests;
 

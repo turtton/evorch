@@ -386,7 +386,7 @@ async fn deadline_cancels_while_db_preflight_is_pending_without_starting_an_atte
     host.shutdown().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod observation_retry {
     use super::*;
     use crate::restart::public::{ObservedRecipes, RecipeSource};

@@ -1,18 +1,18 @@
 use super::*;
 mod audit_sealing;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod later;
 mod m2;
 use super::restart_metadata::metadata;
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use std::collections::BTreeSet;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use storage::recovery::restart::RestartMetadata;
 use storage::recovery::restart::{RestartMutation, RestartTransaction};
 use workbench_host::bootstrap::planned_exit::ExitStage;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn assert_workers_joined(core: &RestartCoordinator) {
     let state = core.0.state.lock().unwrap();
     assert!(
@@ -81,13 +81,13 @@ async fn atomic_capture_owns_sealed_rejects_both_stop_entries_and_never_grants_e
     let observation = core.wait_sealed(id).await.unwrap();
     let another = core.wait_sealed(id).await.unwrap();
     let tx = transaction(&host);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let clean_stop = super::clean_stop::metadata(&host);
     core.start_finalization_without_target(id, &mut host, tx)
         .unwrap();
     // No await: the memory boundary and Capturing are one synchronous action.
     assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     {
         use crate::restart::clean_stop::CleanStopOrigin;
         assert!(core.clean_stop_status().1);

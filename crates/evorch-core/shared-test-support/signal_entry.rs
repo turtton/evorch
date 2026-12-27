@@ -6,6 +6,9 @@
 use core_instance::handoff::BlockedShutdownSignals;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use evorch_core::lifecycle::signals::BlockedShutdownSignals;
+/// The inboxes a darwin test process can take in turn (each one three kqueues).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const TEST_INBOXES: usize = 16;
 static ENTRY_MASK: std::sync::OnceLock<std::sync::Arc<BlockedShutdownSignals>> =
     std::sync::OnceLock::new();
 #[used]
@@ -33,7 +36,13 @@ static BLOCK_AT_PROCESS_ENTRY: extern "C" fn() = {
         }
         #[cfg(target_os = "linux")]
         let _ = child;
+        // A Linux inbox is a new signalfd each time; a darwin one has observers that only the
+        // single-threaded entry can register, so the test entry registers several.
+        #[cfg(target_os = "linux")]
         let mask = BlockedShutdownSignals::at_entry().expect("single-threaded test entry");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mask = BlockedShutdownSignals::at_entry_with_inboxes(TEST_INBOXES)
+            .expect("single-threaded test entry");
         assert!(ENTRY_MASK.set(std::sync::Arc::new(mask)).is_ok());
     }
     entry

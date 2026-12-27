@@ -6,17 +6,18 @@ pub(super) use cancel_window::CancelWindowHooks;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod clean_stop;
 pub(crate) mod finalization;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod force;
 mod learning;
 mod preparing;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod public_stop;
 mod shutdown;
+// The signalfd inbox of the Linux entry.
 #[cfg(all(target_os = "linux", feature = "bootstrap-test-support"))]
 mod shutdown_deadline;
 use workbench_host::bootstrap::{BootstrapOptions, TestSeams};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "../../shared-test-support/checked_target.rs"]
 pub(crate) mod checked_target;
 #[path = "../../shared-test-support/restart_metadata.rs"]
@@ -65,7 +66,7 @@ async fn boot() -> (tempfile::TempDir, BootstrappedHost) {
     boot_with_model(Arc::new(Model::default())).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn resolver_reservation_arbitrates_idle_exit_and_has_no_preparation_deadline() {
     let (_dir, mut host) = boot().await;

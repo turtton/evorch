@@ -227,6 +227,18 @@ impl SignalObserver {
         }
     }
 
+    /// Reads every waiting event and restarts the running total at zero, for an observer taken
+    /// over by a later inbox of a test process (the product takes one).
+    ///
+    /// # Errors
+    /// The kqueue could not be read.
+    #[doc(hidden)]
+    pub fn restart_count(&mut self) -> io::Result<()> {
+        self.delivered()?;
+        self.delivered = Counts::default();
+        Ok(())
+    }
+
     /// The shutdown signals delivered but not consumed: a signal that is still pending, was
     /// forwarded but not read, or arrived after the reader stopped. A non-zero count forbids the
     /// exec.

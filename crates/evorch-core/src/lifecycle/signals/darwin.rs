@@ -28,7 +28,8 @@ use tokio::io::unix::AsyncFd;
 /// The shutdown signals blocked at entry, and the observers' kqueues registered there.
 pub struct BlockedShutdownSignals {
     entry: core_instance::handoff::BlockedShutdownSignals,
-    observers: Mutex<Option<Observers>>,
+    observers: Mutex<Vec<Observers>>,
+    inboxes: usize,
 }
 
 struct Observers {
@@ -37,14 +38,8 @@ struct Observers {
     boot: SignalObserver,
 }
 
-impl BlockedShutdownSignals {
-    /// Blocks `SIGINT`, `SIGTERM` and the reader's stop signal and registers the watchdog's
-    /// kqueue. Call first in `main`, while the process is single-threaded (checked).
-    ///
-    /// # Errors
-    /// The process already has another thread, or the mask or the kqueue could not be set up.
-    pub fn at_entry() -> io::Result<Self> {
-        let entry = core_instance::handoff::BlockedShutdownSignals::at_entry()?;
+impl Observers {
+    fn at_entry() -> io::Result<Self> {
         let mut watchdog = SignalObserver::at_entry()?;
         // The kqueue does not report a signal already pending when it was registered; the
         // observer's entry check counted it. A user event makes that delivery visible to the
@@ -57,12 +52,40 @@ impl BlockedShutdownSignals {
             seed(watchdog.as_fd())?;
         }
         Ok(Self {
+            watchdog,
+            final_check: SignalObserver::at_entry()?,
+            boot: SignalObserver::at_entry()?,
+        })
+    }
+}
+
+impl BlockedShutdownSignals {
+    /// Blocks `SIGINT`, `SIGTERM` and the reader's stop signal and registers the watchdog's
+    /// kqueue. Call first in `main`, while the process is single-threaded (checked).
+    ///
+    /// # Errors
+    /// The process already has another thread, or the mask or the kqueue could not be set up.
+    pub fn at_entry() -> io::Result<Self> {
+        Self::at_entry_with_inboxes(1)
+    }
+
+    /// [`Self::at_entry`] with the observers of `inboxes` inboxes, for a test process that
+    /// composes several cores in turn. The product takes one inbox.
+    ///
+    /// # Errors
+    /// As [`Self::at_entry`].
+    #[doc(hidden)]
+    pub fn at_entry_with_inboxes(inboxes: usize) -> io::Result<Self> {
+        let entry = core_instance::handoff::BlockedShutdownSignals::at_entry()?;
+        let mut observers = Vec::with_capacity(inboxes);
+        for _ in 0..inboxes {
+            observers.push(Observers::at_entry()?);
+        }
+        observers.reverse();
+        Ok(Self {
             entry,
-            observers: Mutex::new(Some(Observers {
-                watchdog,
-                final_check: SignalObserver::at_entry()?,
-                boot: SignalObserver::at_entry()?,
-            })),
+            observers: Mutex::new(observers),
+            inboxes,
         })
     }
 
@@ -76,16 +99,23 @@ impl BlockedShutdownSignals {
     /// # Errors
     /// The inbox was already taken, or the reader could not start.
     pub fn inbox(&self) -> io::Result<ShutdownInbox> {
+        let mut observers = self.observers.lock().unwrap();
+        let first = observers.len() == self.inboxes;
         let Observers {
-            watchdog,
-            final_check,
-            boot,
-        } = self
-            .observers
-            .lock()
-            .unwrap()
-            .take()
+            mut watchdog,
+            mut final_check,
+            mut boot,
+        } = observers
+            .pop()
             .ok_or_else(|| io::Error::other("the shutdown inbox was already taken"))?;
+        drop(observers);
+        if !first {
+            // A later test inbox: its kqueues also counted the signals an earlier inbox of this
+            // process consumed, so each count restarts at this inbox's start.
+            watchdog.restart_count()?;
+            final_check.restart_count()?;
+            boot.restart_count()?;
+        }
         Ok(ShutdownInbox {
             reader: Mutex::new(Some(Pipe::start()?)),
             watchdog,
@@ -437,3 +467,22 @@ impl Drop for StoppedSignals {
         }
     }
 }
+
+#[cfg(test)]
+impl OperatorSignals {
+    /// The read end of the reader's pipe: readable once the reader forwarded a signal.
+    fn forwarded(&self) -> RawFd {
+        self.0
+            .lock()
+            .unwrap()
+            .inbox
+            .as_ref()
+            .unwrap()
+            .get_ref()
+            .as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+#[path = "darwin_race_tests.rs"]
+mod race_tests;
