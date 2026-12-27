@@ -219,6 +219,10 @@ pub(super) fn run_neighbor(conn: &Connection, run_id: String) -> Result<Neighbor
 /// Whether following `parent_thread_id` upward from `start` (whose parent is
 /// `first`) ends at a root without revisiting a thread within [`MAX_RUN_LINKS`]
 /// links. `links` counts the rows read after the one the caller already has.
+///
+/// A thread whose parent is itself has no parent for retention (#2156): such a row
+/// ends the lineage here and at the caller's own read, while a loop through two or
+/// more threads stays a cycle. The stored value and its other readers are unchanged.
 fn lineage_is_acyclic(
     conn: &Connection,
     start: &str,
@@ -234,7 +238,7 @@ fn lineage_is_acyclic(
         *links += 1;
         let next: Option<Option<String>> = conn
             .query_row(
-                "SELECT parent_thread_id FROM threads WHERE thread_id = ?1",
+                "SELECT NULLIF(parent_thread_id, thread_id) FROM threads WHERE thread_id = ?1",
                 [&current],
                 |row| row.get(0),
             )
@@ -294,7 +298,7 @@ pub(super) fn expand_node_range(
                 *edges += 1;
                 let own = conn
                     .query_row(
-                        "SELECT parent_thread_id, root_run_id, CASE WHEN thread_id IN (SELECT thread_id FROM lanes) THEN NULL ELSE escalation_source_run_id END \
+                        "SELECT NULLIF(parent_thread_id, thread_id), root_run_id, CASE WHEN thread_id IN (SELECT thread_id FROM lanes) THEN NULL ELSE escalation_source_run_id END \
                          FROM threads WHERE thread_id = ?1",
                         [id],
                         |row| {
@@ -309,8 +313,8 @@ pub(super) fn expand_node_range(
                 if let Some((parent, root, source)) = own {
                     if let Some(parent) = parent {
                         // The lineage is followed upward from this thread; a cycle
-                        // (a self-parent included) or a chain too long to follow
-                        // leaves the family unresolvable. Every link read is charged.
+                        // or a chain too long to follow leaves the family
+                        // unresolvable. Every link read is charged.
                         let mut links = 0;
                         let acyclic = lineage_is_acyclic(conn, id, &parent, &mut links)?;
                         *edges += links;

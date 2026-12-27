@@ -2694,13 +2694,11 @@ fn a_run_with_a_cyclic_or_too_deep_ancestry_is_unresolved_not_ignored() {
 }
 
 #[test]
-fn a_thread_lineage_cycle_or_a_self_parent_is_unresolved_and_confirms_nothing() {
-    // Given: lineages that loop back, point at themselves, run into a loop from a
-    // tail, or are longer than the link limit.
+fn a_thread_lineage_cycle_is_unresolved_and_confirms_nothing() {
+    // Given: lineages that loop back or run into a loop from a tail.
     type Lineage<'a> = Vec<(&'a str, Option<&'a str>)>;
-    let cases: [(&str, Lineage<'_>); 4] = [
+    let cases: [(&str, Lineage<'_>); 3] = [
         ("two threads", vec![("A", Some("B")), ("B", Some("A"))]),
-        ("self parent", vec![("A", Some("A"))]),
         (
             "a tail into a loop",
             vec![("A", Some("B")), ("B", Some("C")), ("C", Some("B"))],
@@ -2785,6 +2783,72 @@ fn a_thread_lineage_cycle_or_a_self_parent_is_unresolved_and_confirms_nothing() 
         matches!(states.as_slice(), [(_, FamilyState::Explored { threads, .. })] if threads.len() == 40),
         "{states:?}"
     );
+
+    // And: a chain longer than the link limit stays unresolved, even when its top
+    // is a self-parent.
+    let f = Fixture::new();
+    f.thread("T00", Some("T00"), None, None);
+    for index in 1..70 {
+        f.thread(
+            &format!("T{index:02}"),
+            Some(&format!("T{:02}", index - 1)),
+            None,
+            None,
+        );
+    }
+    let database = f.database();
+    let states = settle(&database, &sidebar(&["T69"], &[]), &policy(), BIG);
+    assert!(
+        matches!(
+            states.as_slice(),
+            [(_, FamilyState::Blocked(BlockReason::FamilyUnresolved(_)))]
+        ),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn a_thread_that_is_its_own_parent_resolves_and_confirms() {
+    // Given: the shape of #2156. `thread-120` is its own parent and names the escalation's
+    // root run, and the escalation from its earlier run is its child.
+    let f = Fixture::new();
+    f.thread("thread-120", Some("thread-120"), Some("run-692"), None);
+    f.thread(
+        "escalation-run-692",
+        Some("thread-120"),
+        Some("run-692"),
+        Some("run-691"),
+    );
+    f.run(
+        "run-691",
+        None,
+        Some("thread-120"),
+        "chat:Orchestrator:thread-120",
+    );
+    f.run(
+        "run-692",
+        None,
+        Some("escalation-run-692"),
+        "chat:Orchestrator:escalation-run-692",
+    );
+    let database = f.database();
+    let input = sidebar(&["escalation-run-692", "thread-120"], &[]);
+
+    // When: the family is explored.
+    let states = settle(&database, &input, &policy(), BIG);
+
+    // Then: it is one resolved family with nothing protecting it, and it is confirmed.
+    let [(key, FamilyState::Explored { threads, runs })] = states.as_slice() else {
+        panic!("{states:?}");
+    };
+    assert_eq!(threads, &["escalation-run-692", "thread-120"]);
+    assert_eq!(runs, &["run-691", "run-692"]);
+    let outcome = finalize(&database, key, &input);
+    assert!(
+        matches!(outcome, FinalizeOutcome::Confirmed(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(f.count("SELECT COUNT(*) FROM threads"), 0);
 }
 
 #[test]
