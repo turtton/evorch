@@ -4,6 +4,7 @@ mod federation;
 mod finished_wake;
 mod harness;
 pub(crate) mod outbox;
+mod presented;
 mod reminders;
 #[cfg(feature = "recovery-test-support")]
 mod test_control;
@@ -2791,11 +2792,15 @@ impl crate::agent_loop::LoopState {
             };
             reports.push(read);
         }
+        // Each notice's own lines, for its transcript row once the batch is adopted.
+        let mut shown: Vec<presented::Shown<'_>> = Vec::new();
+        shown.resize_with(missing.len(), Default::default);
         // Claim reserved all references and required answer blocks first. Report
         // details can only use the remainder; references alone earn no credit. A report that
         // cannot be decoded is omitted the same way, and its reference line says so; the
         // flag fits the header reserve for every reference of a page.
-        for (notice, read) in missing.iter().zip(&reports) {
+        for ((notice, read), entry) in missing.iter().zip(&reports).zip(&mut shown) {
+            let start = body.len();
             let mut line =
                 serde_json::to_string(notice).map_err(|_| LaneDeliveryNack::StorageFailed)?;
             if matches!(read, Some(Err(()))) {
@@ -2818,10 +2823,12 @@ impl crate::agent_loop::LoopState {
             {
                 body.push_str(group);
                 body.push('\n');
+                entry.group = Some(group);
             }
+            entry.text.push_str(&body[start..]);
         }
         let mut observed = Vec::new();
-        for (notice, read) in missing.iter().zip(&reports) {
+        for ((notice, read), entry) in missing.iter().zip(&reports).zip(&mut shown) {
             // A hand-over is its reference line: its short summary is already there. A
             // question's detail is the group line under its reference.
             if matches!(
@@ -2846,6 +2853,9 @@ impl crate::agent_loop::LoopState {
             }
             body.push_str(&line);
             body.push('\n');
+            entry.text.push_str(&line);
+            entry.text.push('\n');
+            entry.report = read.as_ref().and_then(|read| read.as_ref().ok());
             if value.get("report").is_some()
                 && matches!(
                     notice.kind,
@@ -2858,7 +2868,7 @@ impl crate::agent_loop::LoopState {
         // An instruction is presented whole or not at all: its full immutable text is
         // appended after the budgeted details, never cut, and a missing text defers the
         // whole batch (nothing is received, so nothing is lost or duplicated).
-        for notice in &missing {
+        for (notice, entry) in missing.iter().zip(&mut shown) {
             if let LaneNotificationKind::Instruction { instruction_seq } = &notice.kind {
                 let record = store
                     .handle
@@ -2868,6 +2878,9 @@ impl crate::agent_loop::LoopState {
                     .ok_or(LaneDeliveryNack::PayloadUnavailable)?;
                 body.push_str(&record.body);
                 body.push('\n');
+                entry.text.push_str(&record.body);
+                entry.text.push('\n');
+                entry.instruction = Some(record);
             }
         }
         let accepted = target.map(|id| AcceptedInput {
@@ -2900,6 +2913,9 @@ impl crate::agent_loop::LoopState {
             return Err(LaneDeliveryNack::StorageFailed);
         }
         self.context = candidate;
+        for (notice, entry) in missing.iter().zip(&shown) {
+            self.present_input(presented::notice_source(notice, entry), &entry.text);
+        }
         if missing
             .iter()
             .any(|n| matches!(n.kind, LaneNotificationKind::Nudge { .. }))

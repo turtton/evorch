@@ -34,7 +34,12 @@ fn notice_lines(f: &Fixture) -> Vec<serde_json::Value> {
 }
 
 /// A `lane_report` call the lane root makes on its next turn: scripted, run by the real tool.
-async fn root_reports(f: &mut Fixture, lane: &crate::lanes::LaneOpened, id: &str, input: Value) {
+pub(super) async fn root_reports(
+    f: &mut Fixture,
+    lane: &crate::lanes::LaneOpened,
+    id: &str,
+    input: Value,
+) {
     f.model.next_tools.lock().unwrap().insert(
         lane.root_run_id.to_string(),
         ContentBlock::ToolUse {
