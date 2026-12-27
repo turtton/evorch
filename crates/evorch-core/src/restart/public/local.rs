@@ -256,3 +256,7 @@ fn incompatible(cause: &io::Error, restart_format: u32, snapshot_format: u32) ->
         RestartRefusalReason::TargetExecutableChanged,
     )
 }
+
+#[cfg(test)]
+#[path = "local/tests.rs"]
+mod tests;
