@@ -2082,6 +2082,7 @@ jobs:
         test-socket-dir
         browser-cef
         process-guard
+        cloud
     steps:
       # The image checks out CRLF by default; the protocol goldens compare LF.
       - run: git config --global core.autocrlf false
