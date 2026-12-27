@@ -376,6 +376,11 @@ mod observed {
             for (gui, _) in &guis {
                 gui.signal(signal);
             }
+            let windows: Vec<_> = guis.iter().map(|(gui, _)| gui.id()).collect();
+            eprintln!(
+                "ChildLog::end({signal:?}): waiting for {} core(s) and the windows {windows:?} to exit",
+                cores.len()
+            );
             let fds = cores.iter().chain(guis.iter().map(|(_, fd)| fd));
             for fd in fds {
                 let mut one = [PollFd::new(fd, PollFlags::IN)];
@@ -523,6 +528,11 @@ mod observed {
             for gui in &guis {
                 gui.signal(signal);
             }
+            let cores_left: Vec<_> = cores.iter().map(CoreChild::pid).collect();
+            let windows: Vec<_> = guis.iter().map(GuiChild::id).collect();
+            eprintln!(
+                "ChildLog::end({signal:?}): waiting for {pending} exit(s) of the cores {cores_left:?} and the windows {windows:?}"
+            );
             if let Some(exits) = exits {
                 let mut reported = 0;
                 while reported < pending {
