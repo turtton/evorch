@@ -135,6 +135,74 @@ fn activity_and_changed_closure_are_rechecked_after_preflight() {
     db.conn.execute("INSERT INTO threads(thread_id,parent_thread_id,archived,created_at_ns,updated_at_ns,source) VALUES('b','a',1,0,0,'host')",[]).unwrap();
     assert_hold(&db, &req, OnlineBudget::default(), "ClosureChanged");
 }
+/// The shape of #2156: `thread-120` is its own parent and names the escalation's root
+/// run, and the escalation from its earlier run is its child. Both are due.
+fn self_parent_family(seed: &str) -> (Database, OnlineRequest) {
+    let (db, mut req) = fixture();
+    db.conn.execute_batch("INSERT INTO threads(thread_id,parent_thread_id,root_run_id,escalation_source_run_id,archived,created_at_ns,updated_at_ns,source)
+        VALUES('thread-120','thread-120','run-692',NULL,1,0,0,'host'),('escalation-run-692','thread-120','run-692','run-691',1,0,0,'host');
+      INSERT INTO thread_runs VALUES('run-691','thread-120','run-691',0),('run-692','escalation-run-692','run-692',0);
+      INSERT INTO run_contexts(run_id,role,name,config_json,checkpoints_json,terminal_phase,restorable,updated_at_ns) VALUES('run-691','worker','w','{}','[]','done',1,0),('run-692','worker','w','{}','[]','done',1,0);").unwrap();
+    req.seed = seed.into();
+    req.expected = OnlineClosure {
+        threads: vec!["escalation-run-692".into(), "thread-120".into()],
+        runs: vec!["run-691".into(), "run-692".into()],
+    };
+    let template = req.input.threads.remove(0);
+    req.input.threads = req
+        .expected
+        .threads
+        .iter()
+        .map(|id| SidebarThread {
+            thread_id: id.clone(),
+            ..template.clone()
+        })
+        .collect();
+    (db, req)
+}
+#[test]
+fn a_thread_that_is_its_own_parent_is_screened_prepared_and_confirmed() {
+    for seed in ["thread-120", "escalation-run-692"] {
+        let budget = OnlineBudget::default();
+        let (db, req) = self_parent_family(seed);
+        let ready = OnlineOutcome::Ready(req.expected.clone());
+        assert_eq!(
+            db.retention_online_screened_closure(seed, budget, &req.input, req.policy)
+                .unwrap(),
+            ready,
+            "{seed}"
+        );
+        assert_eq!(
+            db.retention_online_prepare(&req, budget).unwrap(),
+            ready,
+            "{seed}"
+        );
+        let outcome = confirm(&db.conn, &req, budget, &Fence::default()).unwrap();
+        assert!(
+            matches!(outcome, OnlineOutcome::Confirmed(_)),
+            "{seed}: {outcome:?}"
+        );
+    }
+    // The screen climbs from the child through the self-parent row to its protection.
+    let (db, mut req) = self_parent_family("escalation-run-692");
+    req.input
+        .threads
+        .iter_mut()
+        .find(|t| t.thread_id == "thread-120")
+        .unwrap()
+        .pinned = true;
+    assert_eq!(
+        db.retention_online_screened_closure(
+            &req.seed,
+            OnlineBudget::default(),
+            &req.input,
+            req.policy
+        )
+        .unwrap(),
+        OnlineOutcome::Hold("Pinned")
+    );
+    assert_hold(&db, &req, OnlineBudget::default(), "Pinned");
+}
 #[test]
 fn multi_family_closure_is_all_or_nothing() {
     for protection in ["pin", "archive", "deadline"] {

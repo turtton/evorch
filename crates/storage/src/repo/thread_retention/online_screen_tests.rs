@@ -146,7 +146,8 @@ fn what_the_screen_cannot_judge_is_left_to_the_closure() {
         let cases: [(&str, &str); 5] = [
             (
                 "cycle",
-                "UPDATE threads SET parent_thread_id='a' WHERE thread_id='a'",
+                "UPDATE threads SET parent_thread_id='x' WHERE thread_id='a';
+                 UPDATE threads SET parent_thread_id='a' WHERE thread_id='x'",
             ),
             (
                 "lead deleted",
@@ -178,8 +179,11 @@ fn what_the_screen_cannot_judge_is_left_to_the_closure() {
             );
             match name {
                 "seed deleted" => assert_eq!(expected, hold("ThreadDeleted", 0)),
-                // The unresolvable root run is met before the lead and before any budget.
-                "root run deleted" => assert_eq!(expected, hold("FamilyUnresolved", 0)),
+                // The unresolvable lineage and root run are met before the lead and before
+                // any budget.
+                "cycle" | "root run deleted" => {
+                    assert_eq!(expected, hold("FamilyUnresolved", 0));
+                }
                 _ => assert!(
                     !SIDEBAR_REASONS
                         .iter()
