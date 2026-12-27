@@ -622,6 +622,18 @@ pub fn pending_button(ui: &mut Ui, button: Button<'_>, progress: &str) -> Respon
     response.on_disabled_hover_text(progress)
 }
 
+/// An [`icon_button`] that waits: off, the same size, with a spinner named `progress` for its
+/// icon.
+#[track_caller]
+pub fn pending_icon_button(ui: &mut Ui, icon: &str, label: &str, progress: &str) -> Response {
+    let side = ROW_DENSE - SP_1;
+    let button =
+        ghost(icon_text(icon).color(Color32::TRANSPARENT)).min_size(egui::vec2(side, side));
+    let response = pending_button(ui, button, progress);
+    accessible(&response, label);
+    response
+}
+
 /// A spinner inside `over`, which keeps its place and size.
 #[track_caller]
 pub fn button_spinner(ui: &Ui, over: &Response, progress: &str) {
@@ -655,6 +667,29 @@ pub fn button_spinner(ui: &Ui, over: &Response, progress: &str) {
 /// A line that says why a press did nothing, or that its outcome is not known.
 pub fn status_line(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Label::new(egui::RichText::new(text).color(palette().WARNING_FG)).wrap())
+}
+
+/// [`status_line`]s of buttons that a change of the lines' height would move (their column
+/// hangs from its lower edge): while one of them `waits`, the room the lines took before the
+/// press is kept, so clearing the last reason moves nothing. `id` names the place.
+pub fn status_lines_keeping_room<'a>(
+    ui: &mut Ui,
+    id: egui::Id,
+    lines: impl IntoIterator<Item = &'a str>,
+    waits: bool,
+) {
+    let top = ui.cursor().top();
+    for line in lines {
+        status_line(ui, line);
+    }
+    let taken = ui.cursor().top() - top;
+    if !waits {
+        ui.data_mut(|data| data.insert_temp(id, taken));
+    } else if let Some(before) = ui.data(|data| data.get_temp::<f32>(id))
+        && before > taken
+    {
+        ui.add_space(before - taken);
+    }
 }
 
 /// [`status_line`]s under a button inside a scroll area, which may be at its lower edge: when

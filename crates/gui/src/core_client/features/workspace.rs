@@ -19,6 +19,7 @@ mod folder_picker;
 mod lane_drag;
 pub(in crate::core_client) mod learning;
 mod plan_bar;
+mod presses;
 mod search;
 mod sidebar;
 mod skills;
@@ -27,6 +28,7 @@ mod tree;
 pub use self::body_search::{
     BodyHit, Scope as SearchScope, SearchView, State as SearchState, Stop as SearchStop,
 };
+pub(in crate::core_client) use self::presses::PressView;
 pub use self::skills::ProjectSkills;
 
 pub(crate) use self::tree::{RunState, restarted_automatically, run_state_of};
@@ -121,6 +123,8 @@ enum Inflight {
     Command {
         thread: String,
         model_choice: bool,
+        /// The control whose press this command is.
+        press: Option<presses::Sent>,
     },
     Access(String, u8),
     /// A project's role configuration, read for its dialog, with the generation it was asked in.
@@ -364,6 +368,8 @@ pub struct WorkspaceFeature {
     /// request sent before it is still delivered.
     inflight: BTreeMap<u64, Inflight>,
     intents: BTreeMap<String, Intent>,
+    /// The pressed controls of threads that the core has not settled. Kept across a reset.
+    presses: presses::Presses,
     trust_intents: BTreeMap<String, TrustLevel>,
     project_intents: BTreeMap<String, ProjectIntent>,
     /// The role configuration operations sent and not yet ended, by operation id, with the
@@ -904,6 +910,11 @@ impl WorkspaceFeature {
                 .any(|i| matches!(i, Inflight::Command { thread: t, .. } if t == thread))
     }
 
+    /// What the model picker of `thread` shows of its press.
+    pub(in crate::core_client) fn model_press(&self, thread: &str) -> PressView {
+        self.presses.view(thread, presses::Control::Model)
+    }
+
     /// What the next ordinary new thread of `project` starts with, once the core said: the
     /// outer `None` is "not read yet", which is not "nothing".
     pub fn new_thread_default(
@@ -940,9 +951,9 @@ impl WorkspaceFeature {
 
     pub fn model_choice_pending(&self, thread: &str) -> bool {
         matches!(self.intents.get(thread), Some(Intent::ModelChoice(_)))
-            || self.inflight.values().any(
-                |i| matches!(i, Inflight::Command { thread: t, model_choice: true } if t == thread),
-            )
+            || self.inflight.values().any(|i| {
+                matches!(i, Inflight::Command { thread: t, model_choice: true, .. } if t == thread)
+            })
             || self.refetch_model_choices.contains(thread)
     }
 
@@ -998,7 +1009,15 @@ impl WorkspaceFeature {
     pub fn ask(&mut self, thread: &str, intent: Intent) {
         self.notice = None;
         self.absent_details.remove(thread);
-        self.intents.insert(thread.to_owned(), intent);
+        self.presses.press(thread, &intent);
+        let control = presses::Presses::control(&intent);
+        // One change of a thread waits for its detail at a time: the one it replaces is told.
+        if let Some(replaced) = self.intents.insert(thread.to_owned(), intent)
+            && let Some(replaced) = presses::Presses::control(&replaced)
+            && Some(replaced) != control
+        {
+            self.presses.not_sent(thread, replaced, None);
+        }
         if self.current_detail(thread) {
             self.send_intent(thread);
         } else {
@@ -1144,6 +1163,7 @@ impl WorkspaceFeature {
             return;
         };
         let model_choice = matches!(intent, Intent::ModelChoice(_));
+        let control = presses::Presses::control(&intent);
         let command = match intent {
             Intent::SandboxReview { value, seen } => {
                 // Decided on what the dialog showed. A newest detail that holds anything else
@@ -1188,6 +1208,11 @@ impl WorkspaceFeature {
                 // embedded workbench, such a click is ignored. Restoring is always safe.
                 if archived && (detail.pinned || family.pinned || self.family_works(thread, family))
                 {
+                    self.presses.not_sent(
+                        thread,
+                        presses::Control::Archive,
+                        Some("the thread is pinned or has a working run"),
+                    );
                     return;
                 }
                 WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
@@ -1211,9 +1236,11 @@ impl WorkspaceFeature {
                 })
             }
         };
+        let press = control.and_then(|control| self.presses.send(thread, control));
         let tag = self.tag(Inflight::Command {
             thread: thread.to_owned(),
             model_choice,
+            press,
         });
         self.outbox
             .push(Outgoing::Command(tag, Command::Workspace(command)));
@@ -1357,6 +1384,7 @@ impl WorkspaceFeature {
 
     fn on_reply(&mut self, tag: u64, reply: FeatureReply) {
         let Some(what) = self.inflight.remove(&tag) else {
+            self.resolved_reply(tag, reply);
             return;
         };
         if matches!(what, Inflight::Detail(..))
@@ -1366,7 +1394,7 @@ impl WorkspaceFeature {
                 .is_some_and(|generation| generation != self.detail_generation)
         {
             if let Inflight::Detail(thread, _) = &what
-                && self.intents.contains_key(thread)
+                && (self.intents.contains_key(thread) || self.presses.to_read().contains(thread))
             {
                 self.want_detail(thread);
             }
@@ -1585,6 +1613,7 @@ impl WorkspaceFeature {
                 }
                 self.refetch_details.remove(&thread);
                 self.refetch_model_choices.remove(&thread);
+                self.presses.read(&detail);
                 self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
                     self.send_intent(&thread);
@@ -1594,26 +1623,76 @@ impl WorkspaceFeature {
                 Inflight::Command {
                     thread,
                     model_choice,
+                    press,
                 },
                 FeatureReply::Command(Ok(reply)),
+            ) => self.thread_command_answered(&thread, model_choice, press, &reply),
+            // A press says what came of it beside its control, not in the sidebar's notice.
+            (
+                Inflight::Command {
+                    thread,
+                    model_choice,
+                    press: Some(press),
+                },
+                FeatureReply::Command(Err(error)),
             ) => {
-                match reply.result.as_deref() {
-                    Some(CommandResult::Workspace(WorkspaceResult::Applied(_))) => {
-                        self.refresh_after_thread_command(&thread, model_choice);
-                    }
-                    Some(CommandResult::Workspace(WorkspaceResult::Rejected(rejection))) => {
-                        self.notice = Some(rejection_text(rejection));
-                        // Whatever it was decided on is not current any more.
-                        self.model.details.remove(&thread);
-                        self.refresh_after_thread_command(&thread, model_choice);
-                    }
-                    _ => self.notice = Some("the core answered something unexpected".into()),
+                if error.outcome_unknown {
+                    self.presses.lost(tag, press);
+                    self.refresh_after_thread_command(&thread, model_choice);
+                } else {
+                    self.presses.refused(&press, &error.message);
                 }
             }
             (what, FeatureReply::Query(Err(error)) | FeatureReply::Command(Err(error))) => {
                 self.failed(&what, &error);
             }
             _ => self.notice = Some("the core answered something unexpected".into()),
+        }
+    }
+
+    fn thread_command_answered(
+        &mut self,
+        thread: &str,
+        model_choice: bool,
+        press: Option<presses::Sent>,
+        reply: &workbench_protocol::commands::CommandReply,
+    ) {
+        let why = match reply.result.as_deref() {
+            Some(CommandResult::Workspace(WorkspaceResult::Applied(_))) => {
+                if let Some(press) = &press {
+                    self.presses.applied(press);
+                }
+                self.refresh_after_thread_command(thread, model_choice);
+                return;
+            }
+            Some(CommandResult::Workspace(WorkspaceResult::Rejected(rejection))) => {
+                // Whatever it was decided on is not current any more.
+                self.model.details.remove(thread);
+                self.refresh_after_thread_command(thread, model_choice);
+                rejection_text(rejection)
+            }
+            _ => "the core answered something unexpected".into(),
+        };
+        match &press {
+            Some(press) => self.presses.refused(press, &why),
+            None => self.notice = Some(why),
+        }
+    }
+
+    /// The reply that follows a lost one, once the core said what became of the command.
+    fn resolved_reply(&mut self, tag: u64, reply: FeatureReply) {
+        let Some(press) = self.presses.resolved(tag) else {
+            return;
+        };
+        let (thread, model_choice) = (press.thread().to_owned(), press.is_model());
+        match reply {
+            FeatureReply::Command(Ok(reply)) => {
+                self.thread_command_answered(&thread, model_choice, Some(press), &reply);
+            }
+            FeatureReply::Command(Err(error)) if !error.outcome_unknown => {
+                self.presses.refused(&press, &error.message);
+            }
+            _ => self.presses.lost(tag, press),
         }
     }
 
@@ -1676,6 +1755,21 @@ impl WorkspaceFeature {
         // asked for again by a pass of the sidebar until the core reports a change.
         let gave_up = busy_refusal(error);
         let not_found = error.code == Some(workbench_protocol::errors::ErrorCode::NotFound);
+        // The core refused the detail a press waits for. A read lost with the connection has
+        // no code, and is asked again.
+        if let Inflight::Detail(thread, _) = what
+            && error.code.is_some()
+        {
+            self.presses.unreadable(thread, &error.message);
+            if let Some(control) = self.intents.get(thread).and_then(presses::Presses::control) {
+                self.intents.remove(thread);
+                self.presses.not_sent(thread, control, Some(&error.message));
+                if gave_up || not_found {
+                    self.absent_details.insert(thread.clone());
+                }
+                return;
+            }
+        }
         if let Inflight::Detail(thread, _) = what
             && (gave_up || not_found)
         {
@@ -1749,6 +1843,7 @@ impl WorkspaceFeature {
                 Inflight::Command {
                     thread,
                     model_choice,
+                    ..
                 } => {
                     self.refresh_after_thread_command(thread, *model_choice);
                 }
@@ -1806,6 +1901,7 @@ impl Feature for WorkspaceFeature {
 
     fn reset(&mut self) {
         self.reminders.reset();
+        self.presses.reset();
         self.model = SidebarModel::default();
         self.detail_generation += 1;
         self.detail_reset_tag = self.next_tag;
@@ -1879,6 +1975,9 @@ impl Feature for WorkspaceFeature {
         });
         // What a change waits for is read once more, as `ask` and `ask_trust` do.
         for thread in self.intents.keys().cloned().collect::<Vec<_>>() {
+            self.want_detail(&thread);
+        }
+        for thread in self.presses.to_read() {
             self.want_detail(&thread);
         }
         let projects: BTreeSet<String> = self
@@ -1971,6 +2070,7 @@ impl Feature for WorkspaceFeature {
         self.open_new_chat_once_listed(ctx);
         self.observe_threads(ctx.cache(), ctx.selection());
         self.sync_discord_cards(ctx.cache());
+        self.presses.observe(ctx.cache());
         self.reminders.maintain(ctx, &mut self.next_tag);
     }
 
@@ -1994,6 +2094,7 @@ impl Feature for WorkspaceFeature {
         if !ctx.reads_held() {
             self.read_for_display(ctx);
         }
+        self.presses.observe(ctx.cache());
         let mut requests = Requests::default();
         self.ensure_role_profile();
         self.ensure_discord_form(ctx.cache());
@@ -2078,6 +2179,10 @@ impl Feature for WorkspaceFeature {
             }
             for (project, intent) in project {
                 self.ask_project(&project, intent);
+            }
+            if !asks.is_empty() {
+                // This frame is drawn again, so that it shows the control as waiting.
+                ui.ctx().request_discard("show the press on its control");
             }
             for (thread, intent) in asks {
                 self.ask(&thread, intent);
@@ -3282,7 +3387,10 @@ mod tests {
                 actual: Revision(2),
             })),
         );
-        assert!(feature.notice().is_some());
+        assert_eq!(
+            feature.presses.view("t1", presses::Control::Rename).lines,
+            ["Not renamed: changed elsewhere meanwhile; look again and retry"]
+        );
         assert!(
             feature.model.details.is_empty(),
             "the stale decision basis is dropped"
@@ -4237,7 +4345,10 @@ mod tests {
             panic!("{reads:?}")
         };
         feature.reply(*tag, not_found());
-        assert_eq!(feature.notice(), Some("unknown thread"));
+        let press = feature.presses.view("gone", presses::Control::Rename);
+        assert_eq!(press.lines, ["Not renamed: unknown thread"]);
+        assert_eq!(press.progress, None);
+        assert!(feature.intents.is_empty(), "it is not sent by a later read");
     }
 
     fn list_families(feature: &mut WorkspaceFeature, items: Vec<FamilyView>) {
@@ -4587,7 +4698,10 @@ mod tests {
             tag,
             FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
         );
-        assert!(feature.notice().unwrap().contains("not known"));
+        assert_eq!(
+            feature.presses.view("t1", presses::Control::Rename).lines,
+            ["Rename unconfirmed… Reading the latest state."]
+        );
         assert!(!feature.model_choice_pending("t1"));
         assert!(matches!(
             feature.take_outbox().as_slice(),
@@ -4596,6 +4710,74 @@ mod tests {
                 Query::Workspace(WorkspaceQuery::GetThreadDetail(_))
             )]
         ));
+    }
+
+    // Given: a rename whose reply was lost, and the connection replaced
+    // When: the core then says the command was refused
+    // Then: the thread is read again, the refusal is told and nothing is sent twice
+    #[test]
+    fn a_lost_press_is_reread_after_a_reset_and_takes_the_resolved_reply() {
+        let mut feature = WorkspaceFeature::default();
+        feature
+            .model
+            .details
+            .insert("t1".into(), detail("t1", 1, "t1"));
+        feature.ask("t1", Intent::Rename("x".into()));
+        let (tag, _) = only_command(feature.take_outbox());
+        feature.reply(
+            tag,
+            FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+        );
+        let [Outgoing::Query(read, _)] = feature.take_outbox()[..] else {
+            panic!("the thread is read");
+        };
+        feature.reply(
+            read,
+            FeatureReply::Query(Err(FeatureError::new("disconnected"))),
+        );
+
+        feature.reset();
+        assert!(matches!(
+            feature.take_outbox().as_slice(),
+            [Outgoing::Query(
+                _,
+                Query::Workspace(WorkspaceQuery::GetThreadDetail(_))
+            )]
+        ));
+        feature.reply(tag, FeatureReply::Command(Err(FeatureError::new("busy"))));
+
+        let press = feature.presses.view("t1", presses::Control::Rename);
+        assert_eq!(press.lines, ["Not renamed: busy"]);
+        assert_eq!(press.progress, None);
+        assert!(
+            !feature
+                .take_outbox()
+                .iter()
+                .any(|outgoing| matches!(outgoing, Outgoing::Command(..)))
+        );
+    }
+
+    // Given: a pin waiting for its thread's detail
+    // When: the thread is renamed before the detail arrives
+    // Then: the pin is told as not sent, and only the rename leaves
+    #[test]
+    fn a_change_replaced_before_it_was_sent_is_told() {
+        let mut feature = WorkspaceFeature::default();
+        feature.ask("t1", Intent::Pin(true));
+        feature.ask("t1", Intent::Rename("x".into()));
+
+        let pin = feature.presses.view("t1", presses::Control::Pin);
+        assert_eq!(pin.progress, None);
+        assert_eq!(pin.lines, ["Not pinned: the request was not sent"]);
+        let rename = feature.presses.view("t1", presses::Control::Rename);
+        assert_eq!(rename.progress, Some("Renaming…"));
+
+        let [Outgoing::Query(tag, _)] = feature.take_outbox()[..] else {
+            panic!("one detail read");
+        };
+        feature.reply(tag, detail_reply(detail("t1", 1, "t1")));
+        let (_, command) = only_command(feature.take_outbox());
+        assert!(matches!(command, WorkspaceCommand::RenameThread(_)));
     }
 
     #[test]

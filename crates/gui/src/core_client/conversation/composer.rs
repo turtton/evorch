@@ -34,7 +34,9 @@ use crate::panes::core_model_picker::PickerAvailability;
 use crate::panes::transcript_widgets::ime_composing;
 use crate::theme::icons;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{compact_controls, ghost_hover, surface_frame};
+use crate::theme::widgets::{
+    compact_controls, ghost_hover, status_lines_keeping_room, surface_frame,
+};
 
 use crate::core_client::web_shell::dom as web_dom;
 
@@ -415,6 +417,7 @@ pub(super) fn composer(
                 suggest_effort: io.new_conversations.get(project) == Some(thread)
                     && !io.cache.threads.contains_key(thread.as_str())
                     && !activity.started,
+                progress: pane.model_press.progress,
             };
             // The core takes the role when the root run starts and no switch after
             // it, so the button shows that run's role (the composer's own while
@@ -437,6 +440,10 @@ pub(super) fn composer(
                     Target::Continue(thread.clone()),
                 ],
             );
+            let lines = pane.model_press.lines.iter().map(String::as_str);
+            let place = egui::Id::unique(("model-lines", thread.as_str()));
+            let waits = pane.model_press.progress.is_some();
+            status_lines_keeping_room(ui, place, lines, waits);
             if compact_space.is_some() {
                 super::queue::reattach_hint(ui, io, thread);
             }
@@ -458,10 +465,7 @@ pub(super) fn composer(
                     ui,
                     pane,
                     (role, can_switch_role),
-                    PickerAvailability {
-                        enabled: picker.enabled,
-                        suggest_effort: picker.suggest_effort,
-                    },
+                    picker,
                     |ui, slot| match slot {
                         Slot::Before => {
                             if !web {
@@ -1099,7 +1103,7 @@ fn selectors(
     picker: PickerAvailability,
     mut extra: impl FnMut(&mut Ui, Slot),
 ) -> Option<ModelChoice> {
-    let row = |ui: &mut Ui| {
+    let mut row = |ui: &mut Ui| {
         ui.horizontal_wrapped(|ui| {
             extra(ui, Slot::Before);
             let (icon, label) = match role {

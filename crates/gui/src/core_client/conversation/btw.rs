@@ -8,7 +8,9 @@ use crate::panes::markdown_render::render_markdown_in_workspace;
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
-use crate::theme::widgets::{icon_button, soft_frame, spinner};
+use crate::theme::widgets::{
+    icon_button, pending_icon_button, soft_frame, spinner, status_lines_keeping_room,
+};
 
 const ASKING: &str = "Asking from the conversation so far…";
 const UNSETTLED: &str = "Answered from the conversation as of its latest request; a reply still being written is not in it.";
@@ -39,11 +41,17 @@ pub(super) fn btw_card(
             )
             .on_hover_text(card.question);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, icons::X, "Close side question").clicked() {
+                let label = "Close side question";
+                if let Some(progress) = card.cancelling {
+                    pending_icon_button(ui, icons::X, label, progress);
+                } else if icon_button(ui, icons::X, label).clicked() {
                     choice = Some(BtwChoice::Close);
                 }
             });
         });
+        let place = egui::Id::unique(("btw-lines", card.operation.as_str()));
+        let lines = card.lines.into_iter().flatten();
+        status_lines_keeping_room(ui, place, lines, card.cancelling.is_some());
         let body_height = (max_height - ROW_DENSE).max(ROW_DENSE);
         match card.state {
             CardState::Asking => {
