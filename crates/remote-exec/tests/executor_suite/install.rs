@@ -14,7 +14,9 @@ use remote_exec::protocol::{Activation, RefusedReason};
 use remote_exec::testing::Interference;
 use serde_json::{Value, json};
 
-use crate::support::{Client, EXECUTOR, Env, bundle, bundle_with, development_manifest, guard};
+use crate::support::{
+    Client, EXECUTOR, Env, Fifo, bundle, bundle_with, development_manifest, guard,
+};
 
 /// What an exec of the install or the launch is, from its script.
 fn step(spec: &ExecSpec) -> &'static str {
@@ -433,16 +435,83 @@ async fn t05_a_failing_activation_is_recorded_and_the_executor_still_starts() {
 }
 
 #[tokio::test]
+async fn t05_an_activation_that_turns_errexit_on_and_fails_is_still_only_recorded() {
+    for (script, code) in [
+        ("set -e\nexport ACTIVATED=yes\nreturn 3\n", 3),
+        ("set -euo pipefail\nexport ACTIVATED=yes\nfalse\n", 1),
+        // Nothing after the failed command runs, inside a function too.
+        (
+            "set -e\nexport ACTIVATED=yes\nf() { false; export ACTIVATED=ran-on; }\nf\n",
+            1,
+        ),
+    ] {
+        let env = Env::new().await;
+        env.activation(script);
+        let mut client = env.client().await;
+        assert_eq!(
+            client.conn.welcome().activation,
+            Activation::Nonzero { code },
+            "{script}"
+        );
+        let output = shell(&mut client, "echo \"activated=$ACTIVATED\"").await;
+        assert!(output.contains("activated=yes"), "{script}: {output}");
+    }
+}
+
+/// A refused launch is diagnosed from the logs, without reading what made it refused. A tail
+/// of the pipe would never return.
+#[tokio::test]
+async fn t05_the_log_tail_reads_only_regular_files_below_real_directories() {
+    for linked_directory in [false, true] {
+        let env = Env::new().await;
+        env.preinstall(bundle(), &guard().manifest);
+        let outside = env.root().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("activation.log"), "not-a-log").unwrap();
+        fs::write(outside.join("executor.log"), "not-a-log").unwrap();
+        let log = env.root().join(".evorch/log");
+        if linked_directory {
+            symlink(&outside, &log).unwrap();
+        } else {
+            fs::create_dir(&log).unwrap();
+            symlink(outside.join("executor.log"), log.join("executor.log")).unwrap();
+            let fifo = Fifo::new();
+            fs::rename(fifo.path(), log.join("activation.log")).unwrap();
+        }
+        let error = connect(&env.provider, &env.id, bundle(), ConnectOptions::default())
+            .await
+            .unwrap_err();
+        let ConnectError::Launch {
+            launch_failed,
+            log_tail,
+            ..
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*launch_failed, Some(95));
+        assert_eq!(log_tail, "");
+    }
+}
+
+#[tokio::test]
 async fn t05_an_activation_that_exits_or_hangs_is_reported_with_the_log() {
-    let env = Env::new().await;
-    env.activation("echo about-to-leave\nexit 7\n");
-    let error = env.connect().await.unwrap_err();
-    let ConnectError::Launch { exit, log_tail, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(*exit, Some(7));
-    assert!(log_tail.contains("about-to-leave"), "{log_tail}");
-    assert!(log_tail.contains("activation exit 7"), "{log_tail}");
+    // An explicit exit ends the launch under errexit too, after failures it did not see.
+    for script in [
+        "echo about-to-leave\nexit 7\n",
+        "set -e\necho about-to-leave\nfalse || exit 7\n",
+        "false\necho about-to-leave\nset -e\nexit 7\n",
+    ] {
+        let env = Env::new().await;
+        env.activation(script);
+        let error = env.connect().await.unwrap_err();
+        let ConnectError::Launch { exit, log_tail, .. } = &error else {
+            panic!("{script}: {error:?}");
+        };
+        assert_eq!(*exit, Some(7), "{script}");
+        assert!(log_tail.contains("about-to-leave"), "{log_tail}");
+        assert!(log_tail.contains("activation exit 7"), "{log_tail}");
+    }
 
     // Nothing but the welcome deadline ends this launch.
     let env = Env::new().await;

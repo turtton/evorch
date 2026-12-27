@@ -23,6 +23,18 @@ const DEFAULT_WELCOME_TIMEOUT: Duration = Duration::from_secs(120);
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 const LOG_TAIL: usize = 4096;
 
+/// The end of each log given. One below a symlink, or that is not a regular file, is left
+/// out: the launcher refuses such a layout, and reading it here must not undo that.
+const LOG_TAIL_SCRIPT: &str = r#"for log; do
+  path=.
+  IFS=/ read -ra parts <<<"$log"
+  for part in "${parts[@]}"; do
+    path=$path/$part
+    [ -h "$path" ] && continue 2
+  done
+  [ -f "$path" ] && tail -c 2048 -- "$path" 2>/dev/null
+done"#;
+
 /// `$1`: bundle id. Exit codes: 94 a directory could not be created, 95 the layout cannot
 /// be used, 97 the checkout cannot be entered.
 const LAUNCH: &str = r#"__evorch_bid=$1
@@ -44,25 +56,44 @@ done
 __evorch_log=$__evorch_root/.evorch/log/activation.log
 __evorch_script=$__evorch_root/.evorch/activation.sh
 if [ -h "$__evorch_log" ] || [ -h "$__evorch_script" ] || [ -h "$__evorch_root/.evorch/log/executor.log" ]; then __evorch_fail 95; fi
+# $1: the activation status.
+__evorch_start() {
+  CDPATH=
+  __evorch_layout || __evorch_fail 95
+  builtin cd -P -- "$__evorch_root/project" || __evorch_fail 97
+  builtin export TMPDIR="$__evorch_root/.evorch/tmp"
+  builtin export EVORCH_OUTPUT_DIR="$__evorch_root/.evorch/output"
+  builtin export EVORCH_PROCESS_GUARD_BUNDLE="$__evorch_root/.evorch/bin/$__evorch_bid/guard-bundle.json"
+  builtin exec "$__evorch_root/.evorch/bin/$__evorch_bid/evorch-tool-executor" --root "$__evorch_root" --bid "$__evorch_bid" --activation "$1"
+}
+# The activation ended the shell. If it had turned errexit on and a command failed, that is
+# a failed activation and the launch goes on; an explicit exit ends the launch. The check of
+# stdout keeps the protocol out of the log, should the redirection still be in place.
+__evorch_ended() {
+  __evorch_code=$?
+  builtin trap - EXIT ERR
+  builtin set +eEu +o pipefail
+  builtin printf "activation exit %s\n" "$__evorch_code" >> "$__evorch_log"
+  if [ -n "$__evorch_errexit" ] && ! [ /dev/stdout -ef "$__evorch_log" ]; then __evorch_start "nonzero:$__evorch_code"; fi
+  builtin exit "$__evorch_code"
+}
 CDPATH=
 builtin cd -P -- "$__evorch_root/project" || __evorch_fail 97
 __evorch_status=absent:0
 if [ -f "$__evorch_script" ]; then
   : > "$__evorch_log" || __evorch_fail 94
-  builtin trap '__evorch_code=$?; builtin printf "activation exit %s\n" "$__evorch_code" >> "$__evorch_log"' EXIT
+  # Only a failed command marks this, and only under errexit; exit does not.
+  __evorch_errexit=
+  builtin set -E
+  builtin trap '[[ $- != *e* ]] || __evorch_errexit=1' ERR
+  builtin trap __evorch_ended EXIT
   builtin source "$__evorch_script" </dev/null >>"$__evorch_log" 2>&1
   __evorch_code=$?
-  builtin trap - EXIT
-  builtin set +e +u +o pipefail
+  builtin trap - EXIT ERR
+  builtin set +eEu +o pipefail
   if [ "$__evorch_code" -eq 0 ]; then __evorch_status=ok:0; else __evorch_status=nonzero:$__evorch_code; fi
 fi
-CDPATH=
-__evorch_layout || __evorch_fail 95
-builtin cd -P -- "$__evorch_root/project" || __evorch_fail 97
-builtin export TMPDIR="$__evorch_root/.evorch/tmp"
-builtin export EVORCH_OUTPUT_DIR="$__evorch_root/.evorch/output"
-builtin export EVORCH_PROCESS_GUARD_BUNDLE="$__evorch_root/.evorch/bin/$__evorch_bid/guard-bundle.json"
-builtin exec "$__evorch_root/.evorch/bin/$__evorch_bid/evorch-tool-executor" --root "$__evorch_root" --bid "$__evorch_bid" --activation "$__evorch_status""#;
+__evorch_start "$__evorch_status""#;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectOptions {
@@ -167,12 +198,17 @@ impl Connection {
 }
 
 async fn log_tail(provider: &dyn CloudProvider, env: &EnvironmentId) -> String {
-    let script = format!(
-        "tail -c 2048 -- {} {} 2>/dev/null",
+    let argv = [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        LOG_TAIL_SCRIPT,
+        "evorch-log-tail",
         layout::ACTIVATION_LOG,
-        layout::EXECUTOR_LOG
-    );
-    let Ok(spec) = ExecSpec::new(["bash", "--noprofile", "--norc", "-c", &script]) else {
+        layout::EXECUTOR_LOG,
+    ];
+    let Ok(spec) = ExecSpec::new(argv) else {
         return String::new();
     };
     // Room for the headers `tail` puts between two files.

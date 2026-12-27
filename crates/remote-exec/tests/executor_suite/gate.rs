@@ -69,6 +69,47 @@ async fn t10_one_call_runs_in_an_environment_across_executors() {
     );
 }
 
+fn temporaries(env: &Env) -> Vec<std::path::PathBuf> {
+    fs::read_dir(env.ledger_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".tmp-")
+        })
+        .collect()
+}
+
+/// Another executor cleans temporary files up as it initialises; one that is being published
+/// is not left over.
+#[tokio::test]
+async fn t10_initialising_during_a_result_publication_leaves_its_temporary_file_alone() {
+    let env = Env::new().await;
+    let mut a = env.client().await;
+    let (reached, release) = (Fifo::new(), Release::new());
+    env.faults(&json!({"publish": [{
+        "record": "result", "point": "before_rename",
+        "hold": {"reached": reached.path(), "release": release.path()},
+    }]}));
+    let call = a.call("shell", json!({"command": "echo ran"})).await;
+    reached.read().await;
+    let written = temporaries(&env);
+    assert_eq!(written.len(), 1, "{written:?}");
+
+    // The welcome follows the whole initialisation.
+    let _b = env.client().await;
+    assert_eq!(temporaries(&env), written);
+    release.release();
+    let Outcome::Completed {
+        result,
+        stopped: true,
+    } = a.outcome(&call).await
+    else {
+        panic!("not completed");
+    };
+    assert_eq!(a.query(&call).await, State::Finished { result });
+}
+
 /// Runs one call under `faults` whose tool returns, and expects an unproven completion.
 async fn unproven(env: &Env, client: &mut Client, faults: Value) -> String {
     env.faults(&faults);

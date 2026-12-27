@@ -6,31 +6,34 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use remote_exec::protocol::{
-    BlockedReason, GateStatus, MAX_LIST_BYTES, Outcome, RejectReason, State, StateKind,
-    UnknownReason, encode,
+    BlockedReason, GateStatus, MAX_CONTENT, MAX_IMAGES, MAX_LIST_BYTES, MAX_WHOLE_TEXT, Outcome,
+    RejectReason, State, StateKind, UnknownReason, encode,
 };
-#[cfg(feature = "fault-injection")]
-use serde_json::Value;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[cfg(feature = "fault-injection")]
 use crate::support::Release;
 use crate::support::{Client, Env, Fifo, RUN, id};
 
 fn start(dir: &Path, call: &str) {
+    start_as(dir, call, "shell", None);
+}
+
+fn start_as(dir: &Path, call: &str, tool: &str, parent: Option<&str>) {
     let record = json!({
-        "v": 1, "id": call, "tool": "shell", "run_id": RUN,
-        "call_id": format!("call-{call}"), "parent_call_id": null,
+        "v": 1, "id": call, "tool": tool, "run_id": RUN,
+        "call_id": format!("call-{call}"), "parent_call_id": parent,
         "instance": "other", "started_at": 0
     });
     fs::write(dir.join(format!("{call}.start")), record.to_string()).unwrap();
 }
 
 fn result(dir: &Path, call: &str, content: &str) {
-    let record = json!({
-        "v": 1, "id": call, "at": 0,
-        "result": {"content": content, "is_error": false}
-    });
+    result_of(dir, call, &json!({"content": content, "is_error": false}));
+}
+
+fn result_of(dir: &Path, call: &str, result: &Value) {
+    let record = json!({"v": 1, "id": call, "at": 0, "result": result});
     fs::write(dir.join(format!("{call}.result")), record.to_string()).unwrap();
 }
 
@@ -126,14 +129,78 @@ async fn t07_a_record_over_its_bound_affects_only_its_own_id() {
     assert_eq!(ledger.state(&huge), State::FinishedUnreadable);
 }
 
+/// The environment can rewrite a record: within its size, and over what a result may hold.
+#[tokio::test]
+async fn t07_a_recorded_result_over_its_bounds_is_not_passed_on() {
+    let (env, dir) = ledger().await;
+    let ledger = env.ledger();
+    let image = json!({"media_type": "image/png", "data_b64": "aGk="});
+    let with = |key: &str, value: Value| {
+        let mut result = json!({"content": "", "is_error": false});
+        result[key] = value;
+        result
+    };
+    let long_content = "x".repeat(MAX_CONTENT + 1);
+    let long_text = "w".repeat(MAX_WHOLE_TEXT + 1);
+    let over = [
+        ("read", None, with("content", long_content.into())),
+        (
+            "read",
+            None,
+            with("images", vec![image.clone(); MAX_IMAGES + 1].into()),
+        ),
+        ("read", None, with("whole_text", "of no child".into())),
+        ("read", Some("parent"), with("whole_text", long_text.into())),
+        ("read", None, with("detail", json!({"injected": true}))),
+        (
+            "shell",
+            None,
+            with("detail", json!({"shell": {"exit_code": 0, "extra": 1}})),
+        ),
+    ];
+    for (row, (tool, parent, record)) in over.into_iter().enumerate() {
+        let call = id();
+        start_as(&dir, &call, tool, parent);
+        result_of(&dir, &call, &record);
+        let unsettled = State::ResultUnsettled { result: None };
+        assert_eq!(ledger.state(&call), unsettled, "row {row}");
+        let lock = holding(&dir, &call);
+        let stopping = State::Stopping { result: None };
+        assert_eq!(ledger.state(&call), stopping, "row {row}");
+        drop(lock);
+        stop(&dir, &call, "completed");
+        assert_eq!(ledger.state(&call), State::FinishedUnreadable, "row {row}");
+    }
+
+    let call = id();
+    start_as(&dir, &call, "shell", Some("parent"));
+    let at_the_bounds = json!({
+        "content": "x".repeat(MAX_CONTENT), "is_error": false,
+        "images": vec![image; MAX_IMAGES],
+        "whole_text": "w".repeat(MAX_WHOLE_TEXT),
+        "detail": {"shell": {"exit_code": 0, "header": "h"}, "output_artifact": {"path": "/a"}},
+    });
+    result_of(&dir, &call, &at_the_bounds);
+    stop(&dir, &call, "completed");
+    let State::Finished { result } = ledger.state(&call) else {
+        panic!("not passed on: {:?}", ledger.state(&call).summary());
+    };
+    assert_eq!(serde_json::to_value(result).unwrap(), at_the_bounds);
+}
+
 #[tokio::test]
 async fn t07_a_list_filters_counts_and_stays_bounded() {
     let (env, dir) = ledger().await;
     let ledger = env.ledger();
     let calls: Vec<String> = (0..3).map(|_| id()).collect();
+    // The data of an image is what may make a result large.
+    let large = json!({
+        "content": "", "is_error": false,
+        "images": [{"media_type": "image/png", "data_b64": "r".repeat(8 * 1024 * 1024)}],
+    });
     for call in &calls {
         start(&dir, call);
-        result(&dir, call, &"r".repeat(8 * 1024 * 1024));
+        result_of(&dir, call, &large);
         stop(&dir, call, "completed");
     }
     let wanted: Vec<String> = calls.iter().take(2).map(|c| format!("call-{c}")).collect();
@@ -217,6 +284,12 @@ async fn t07_an_unreadable_or_missing_gate_blocks_new_calls_only() {
         client.query(&finished).await,
         State::Finished { .. }
     ));
+    // Nor is an array of the fields in order, which has no keys at all.
+    fs::write(&path, r#" [1,null,"x",0]"#).unwrap();
+    assert_eq!(
+        blocked_reason(&mut client).await,
+        BlockedReason::GateUnreadable
+    );
     fs::remove_file(&path).unwrap();
     assert_eq!(
         blocked_reason(&mut client).await,

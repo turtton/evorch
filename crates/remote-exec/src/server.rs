@@ -698,7 +698,7 @@ impl Server {
         }
         if due(call.notify) {
             call.notify = None;
-            // A tool that won but has not recorded its result yet reports soon.
+            // A tool that won reports as soon as its result is bounded.
             if call.decided.is_none() && call.winner.load(Ordering::SeqCst) == call_thread::DONE {
                 call.overdue = true;
             } else {

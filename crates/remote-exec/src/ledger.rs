@@ -27,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::call_thread::within_bounds;
 use crate::faults::{Faults, Point};
 use crate::gate::{GATE_FILE, Gate, GateRecord, MAX_GATE};
 use crate::layout::{LEDGER_DIR, STATE_DIR};
@@ -186,6 +187,31 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], id: &str, key: fn(&T) -> (u32, &str)
     (version == VERSION && named == id).then_some(record)
 }
 
+/// The `.result` record of a call that returned `result`. A result too large for the record
+/// is replaced by a fixed error, which is also what the caller must then report.
+pub(crate) fn result_record(id: &str, result: &mut WireResult) -> io::Result<Vec<u8>> {
+    let mut record = ResultRecord {
+        v: VERSION,
+        id: id.to_owned(),
+        at: now(),
+        result: result.clone(),
+    };
+    if let Ok(bytes) = to_bounded_json(&record, MAX_RESULT_RECORD) {
+        return Ok(bytes);
+    }
+    *result = WireResult::error(OVERSIZE_RESULT);
+    record.result = result.clone();
+    Ok(serde_json::to_vec(&record)?)
+}
+
+/// The result of `start`'s call that a `.result` record holds, if it is within the bounds of
+/// what this executor sends.
+fn recorded_result(bytes: &[u8], start: &StartRecord) -> Option<WireResult> {
+    let record = parse::<ResultRecord>(bytes, &start.id, |r| (r.v, &r.id))?;
+    let child = start.parent_call_id.is_some();
+    within_bounds(&start.tool, child, &record.result).then_some(record.result)
+}
+
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -336,16 +362,16 @@ impl Ledger {
         let state = self.root.join(STATE_DIR);
         fs::create_dir_all(&state)?;
         match fs::create_dir(&self.dir) {
-            Ok(()) => {
-                sync_directory(&state)?;
-                sync_directory(&self.root)?;
-            }
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
         if !fs::symlink_metadata(&self.dir)?.is_dir() {
             return Err(io::Error::other("the ledger is not a directory"));
         }
+        // Whoever created it: that executor may not have synced it yet, or may have failed.
+        sync_directory(&state)?;
+        sync_directory(&self.root)?;
         let accept = self.accept_lock()?;
 
         let has_records = self.names()?.iter().any(|name| {
@@ -492,24 +518,9 @@ impl Ledger {
         let _ = self.write_stop(id, StopOutcome::NotExecuted, None);
     }
 
-    /// Records what the tool returned. A result too large for the record is replaced by a
-    /// fixed error, which is also what the caller must then report.
-    pub(crate) fn write_result(&self, id: &str, result: &mut WireResult) -> io::Result<()> {
-        let mut record = ResultRecord {
-            v: VERSION,
-            id: id.to_owned(),
-            at: now(),
-            result: result.clone(),
-        };
-        let bytes = match to_bounded_json(&record, MAX_RESULT_RECORD) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                *result = WireResult::error(OVERSIZE_RESULT);
-                record.result = result.clone();
-                serde_json::to_vec(&record)?
-            }
-        };
-        match self.publish("result", &self.record(id, "result"), &bytes, false) {
+    /// Records what the tool returned, as [`result_record`] encoded it.
+    pub(crate) fn write_result(&self, id: &str, record: &[u8]) -> io::Result<()> {
+        match self.publish("result", &self.record(id, "result"), record, false) {
             Ok(_) => Ok(()),
             Err(PublishError::Exists) => Err(io::ErrorKind::AlreadyExists.into()),
             Err(PublishError::NotPublished(error) | PublishError::NotDurable(error)) => Err(error),
@@ -549,17 +560,17 @@ impl Ledger {
         if self.faults.reader_sync() || sync_directory(&self.dir).is_err() {
             return unknown(UnknownReason::Unsynced);
         }
-        match self.start(id) {
-            Ok(Some(_)) => {}
+        let start = match self.start(id) {
+            Ok(Some(start)) => start,
             Ok(None) => return unknown(UnknownReason::Contradiction),
             Err(reason) => return unknown(reason),
-        }
+        };
         let result = read_record(&self.record(id, "result"), MAX_RESULT_RECORD);
         Some(match stop.outcome {
             StopOutcome::Completed => match result {
-                ReadRecord::Bytes(bytes) => parse::<ResultRecord>(&bytes, id, |r| (r.v, &r.id))
-                    .map_or(State::FinishedUnreadable, |record| State::Finished {
-                        result: record.result,
+                ReadRecord::Bytes(bytes) => recorded_result(&bytes, &start)
+                    .map_or(State::FinishedUnreadable, |result| State::Finished {
+                        result,
                     }),
                 _ => State::FinishedUnreadable,
             },
@@ -585,12 +596,13 @@ impl Ledger {
     }
 
     /// The `.result` of a call that is not final: `Ok(None)` without one.
-    fn pending_result(&self, id: &str) -> Result<Option<Option<WireResult>>, UnknownReason> {
-        match read_record(&self.record(id, "result"), MAX_RESULT_RECORD) {
+    fn pending_result(
+        &self,
+        start: &StartRecord,
+    ) -> Result<Option<Option<WireResult>>, UnknownReason> {
+        match read_record(&self.record(&start.id, "result"), MAX_RESULT_RECORD) {
             ReadRecord::Missing => Ok(None),
-            ReadRecord::Bytes(bytes) => Ok(Some(
-                parse::<ResultRecord>(&bytes, id, |r| (r.v, &r.id)).map(|record| record.result),
-            )),
+            ReadRecord::Bytes(bytes) => Ok(Some(recorded_result(&bytes, start))),
             ReadRecord::Oversize => Err(UnknownReason::Oversize),
             ReadRecord::Failed => Ok(Some(None)),
         }
@@ -612,7 +624,7 @@ impl Ledger {
         if let Some(state) = self.stopped(id) {
             return Ok(state);
         }
-        let start = match open_record(&self.record(id, "start")) {
+        let file = match open_record(&self.record(id, "start")) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return match exists(&self.record(id, "result")) {
@@ -623,16 +635,16 @@ impl Ledger {
             }
             Err(_) => return Err(UnknownReason::Io),
         };
-        match read_open(&start, MAX_START) {
+        let start = match read_open(&file, MAX_START) {
             ReadRecord::Bytes(bytes) => {
-                parse::<StartRecord>(&bytes, id, |r| (r.v, &r.id)).ok_or(UnknownReason::Io)?;
+                parse::<StartRecord>(&bytes, id, |r| (r.v, &r.id)).ok_or(UnknownReason::Io)?
             }
             ReadRecord::Oversize => return Err(UnknownReason::Oversize),
             ReadRecord::Missing | ReadRecord::Failed => return Err(UnknownReason::Io),
-        }
+        };
         // Shared, so that two readers never take each other for a live executor.
-        match start.try_lock_shared() {
-            Err(TryLockError::WouldBlock) => Ok(match self.pending_result(id)? {
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => Ok(match self.pending_result(&start)? {
                 Some(result) => State::Stopping { result },
                 None => State::Running,
             }),
@@ -642,7 +654,7 @@ impl Ledger {
                 if let Some(state) = self.stopped(id) {
                     return Ok(state);
                 }
-                Ok(match self.pending_result(id)? {
+                Ok(match self.pending_result(&start)? {
                     Some(result) => State::ResultUnsettled { result },
                     None => State::StopUnconfirmed,
                 })
@@ -799,14 +811,16 @@ mod tests {
             detail: None,
             whole_text: None,
         };
-        ledger.write_result(&id, &mut result).unwrap();
+        let record = result_record(&id, &mut result).unwrap();
+        ledger.write_result(&id, &record).unwrap();
         assert_eq!(result, WireResult::error(OVERSIZE_RESULT));
         let recorded = read_record(&ledger.record(&id, "result"), MAX_RESULT_RECORD);
         assert!(matches!(recorded, ReadRecord::Bytes(_)));
 
         // The largest record still fits in a frame.
         let mut largest = WireResult::error("\"".repeat(MAX_RESULT_RECORD / 2 - 200));
-        ledger.write_result(&id, &mut largest).unwrap();
+        let record = result_record(&id, &mut largest).unwrap();
+        ledger.write_result(&id, &record).unwrap();
         assert_ne!(largest.content, OVERSIZE_RESULT);
         let frame = encode(&ExecFrame::State {
             req: u64::MAX,

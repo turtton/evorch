@@ -1,10 +1,15 @@
 //! T8 (cancel, deadlines and the control runtime) and T9 (panics).
 
 use std::fs;
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use remote_exec::protocol::{
     BlockedReason, CancelCause, CoreFrame, ExecFrame, FatalReason, Outcome, State,
 };
+use rustix::fs::inotify;
 use serde_json::{Value, json};
 
 use crate::support::{Client, Env, Fifo, RUN, Release, gone, id};
@@ -137,28 +142,98 @@ async fn t08c_cancelling_a_foreground_shell_waits_for_its_process() {
     }
 }
 
-#[tokio::test]
-async fn t08d_a_held_output_cursor_delays_only_the_call() {
+/// How soon the control runtime answers. It is what T8d tests, not a wait for completion: the
+/// tool gives up on the cursor after 5 s, so control work queued behind it takes that long.
+const CONTROL_BOUND: Duration = Duration::from_secs(1);
+
+/// Signals the next open of a file.
+struct Opened(OwnedFd);
+
+impl Opened {
+    fn watch(path: &Path) -> Self {
+        let watch = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&watch, path, inotify::WatchFlags::OPEN).unwrap();
+        Self(watch)
+    }
+
+    async fn wait(self) {
+        tokio::task::spawn_blocking(move || {
+            let mut buffer = [MaybeUninit::uninit(); 512];
+            inotify::Reader::new(self.0, &mut buffer).next().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn promptly<T>(what: &str, answer: impl Future<Output = T>) -> T {
+    let asked = Instant::now();
+    let answer = answer.await;
+    let took = asked.elapsed();
+    assert!(took < CONTROL_BOUND, "{what} took {took:?}");
+    answer
+}
+
+/// A shell whose output is saved waits, in its call, for the output store's cursor. Once it
+/// is there, the control runtime is asked. With `give_up` the cursor stays held, and the tool
+/// ends the wait by itself; without it the cursor is released and the output is saved.
+async fn control_answers_during_the_cursor_wait(give_up: bool) {
     let env = Env::new().await;
     let mut client = env.client().await;
-    // Held until the output store gives up on it, so the result shows that it waited.
-    let cursor = env.lock_output_cursor();
+    let mut cursor = Some(env.lock_output_cursor());
+    let euid = rustix::process::geteuid().as_raw();
+    // The store opens the cursor just before it waits to lock it.
+    let opened = Opened::watch(
+        &env.state_dir()
+            .join(format!("output/evorch-output-{euid}/.next")),
+    );
     let call = client.call("shell", json!({"command": "seq 1 5000"})).await;
+    opened.wait().await;
+
     let other = id();
-    assert_eq!(client.query(&other).await, State::NoRecord);
-    assert_eq!(client.list(RUN, Vec::new()).await.entries.len(), 0);
-    assert!(!client.cancel(&other).await);
-    assert!(!client.answered(&call), "the control runtime waited");
+    let state = promptly("a query", client.query(&other)).await;
+    assert_eq!(state, State::NoRecord);
+    let state = promptly("a query of the call", client.query(&call)).await;
+    assert_eq!(state, State::Running);
+    let listed = promptly("a list", client.list(RUN, Vec::new())).await;
+    assert_eq!(listed.gate.holder.as_deref(), Some(call.as_str()));
+    assert!(!promptly("a cancel", client.cancel(&other)).await);
+    assert!(!client.answered(&call), "the call did not wait");
+
+    if !give_up {
+        cursor = None;
+    }
     let Outcome::Completed { result, stopped } = client.outcome(&call).await else {
         panic!("not completed");
     };
     assert!(stopped);
-    assert!(
-        result.content.contains("temporary output cursor is busy"),
-        "{}",
-        result.content
-    );
+    let saved = result
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.pointer("/output_artifact/path"))
+        .and_then(Value::as_str);
+    if give_up {
+        assert!(
+            result.content.contains("temporary output cursor is busy"),
+            "{}",
+            result.content
+        );
+        assert_eq!(saved, None);
+    } else {
+        let saved = fs::read_to_string(saved.expect("an artifact")).unwrap();
+        assert!(saved.contains("\n4999\n"), "{saved}");
+    }
     drop(cursor);
+}
+
+#[tokio::test]
+async fn t08d_control_answers_while_a_call_waits_for_the_output_cursor() {
+    control_answers_during_the_cursor_wait(false).await;
+}
+
+#[tokio::test]
+async fn t08d_control_answers_until_a_call_gives_up_on_the_output_cursor() {
+    control_answers_during_the_cursor_wait(true).await;
 }
 
 #[tokio::test]
@@ -272,55 +347,135 @@ async fn t08k_the_deadlines_run_on_after_the_connection_is_lost() {
     assert_eq!(next.query(&call).await, State::Interrupted);
 }
 
+/// The stop procedure is held with the call's runtime still polling its tasks: a task that
+/// survived the cancel would be alive here, and would go on once its wait ended.
 #[tokio::test]
-async fn t08l_a_cancelled_task_does_not_resume() {
+async fn t08l_a_cancelled_task_is_reaped_before_the_stop_procedure() {
     let env = Env::new().await;
     let mut client = env.client().await;
     let (started, release) = (Fifo::new(), Release::new());
-    let marker = env.root().join("resumed");
+    let (held, resume) = (Fifo::new(), Release::new());
+    let (dropped, marker) = (env.root().join("dropped"), env.root().join("resumed"));
+    env.faults(&json!({"stop_hold": {"reached": held.path(), "release": resume.path()}}));
     let call = client
         .call(
             "test_wait",
             json!({
                 "started": started.path(),
                 "release": release.path(),
+                "dropped": dropped,
                 "then_write": marker,
             }),
         )
         .await;
     started.read().await;
     assert!(client.cancel(&call).await);
+    held.read().await;
+    assert!(dropped.exists(), "the task was not reaped");
+    release.release();
+    resume.release();
     assert_eq!(
         client.outcome(&call).await,
         cancelled(CancelCause::Requested)
     );
-    release.release();
+    env.faults(&json!({}));
     next_is_accepted(&mut client).await;
     assert!(!marker.exists());
 }
 
+/// The one result frame of `call` has been taken: nothing more may arrive for it.
+async fn answered_once(client: Client, call: &str) {
+    let rest = client.drain().await;
+    assert!(
+        !rest
+            .iter()
+            .any(|frame| matches!(frame, ExecFrame::Result { id, .. } if id == call)),
+        "{rest:?}"
+    );
+}
+
+/// The tool holds the call's thread until the cancel is waiting, so the call finds both its
+/// return and the cancel ready at once.
 #[tokio::test]
-async fn t08m_a_cancel_racing_the_return_gives_one_outcome_for_frame_and_ledger() {
+async fn t08m_a_return_and_a_cancel_ready_together_give_one_outcome() {
     let env = Env::new().await;
-    fs::write(env.checkout().join("file"), "content\n").unwrap();
     let mut client = env.client().await;
-    for _ in 0..40 {
-        let call = client.call("read", json!({"path": "file"})).await;
-        client.cancel(&call).await;
-        let outcome = client.outcome(&call).await;
-        let state = client.query(&call).await;
-        match (&outcome, &state) {
-            (
-                Outcome::Completed {
-                    result,
-                    stopped: true,
-                },
-                State::Finished { result: recorded },
-            ) => assert_eq!(result, recorded),
-            (Outcome::Cancelled { stopped: true, .. }, State::Interrupted) => {}
-            _ => panic!("{outcome:?} but {state:?}"),
-        }
+    let (started, release) = (Fifo::new(), Release::new());
+    let call = client
+        .call(
+            "test_block",
+            json!({"started": started.path(), "release": release.path()}),
+        )
+        .await;
+    started.read().await;
+    assert!(client.cancel(&call).await);
+    release.release();
+    let outcome = client.outcome(&call).await;
+    let state = client.query(&call).await;
+    match (&outcome, &state) {
+        (
+            Outcome::Completed {
+                result,
+                stopped: true,
+            },
+            State::Finished { result: recorded },
+        ) => assert_eq!(result, recorded),
+        (Outcome::Cancelled { stopped: true, .. }, State::Interrupted) => {}
+        _ => panic!("{outcome:?} but {state:?}"),
     }
+    answered_once(client, &call).await;
+}
+
+/// Recording a result can block for as long as the environment likes. The answer goes out at
+/// the notify deadline all the same.
+async fn answered_while_the_record_is_held(cancel: bool) {
+    let env = Env::new().await;
+    let mut client = env.client().await;
+    let (reached, release) = (Fifo::new(), Release::new());
+    env.faults(&json!({
+        "notify_ms": 100,
+        "proof_ms": 60_000,
+        "publish": [{
+            "record": "result", "point": "before_rename",
+            "hold": {"reached": reached.path(), "release": release.path()},
+        }],
+    }));
+    let call = client.call("shell", json!({"command": "echo ran"})).await;
+    reached.read().await;
+    if cancel {
+        // The tool has returned: the cancel is too late to change the outcome.
+        assert!(client.cancel(&call).await);
+    }
+    let Outcome::Completed {
+        result,
+        stopped: false,
+    } = client.outcome(&call).await
+    else {
+        panic!("not an unproven completion");
+    };
+    assert!(result.content.contains("ran"));
+    assert_eq!(client.query(&call).await, State::Running);
+    release.release();
+    // No frame says when the proof follows; the ledger does.
+    let recorded = loop {
+        match client.query(&call).await {
+            State::Finished { result } => break result,
+            State::Running | State::Stopping { .. } => {}
+            state => panic!("{state:?}"),
+        }
+    };
+    assert_eq!(recorded, result);
+    answered_once(client, &call).await;
+}
+
+#[tokio::test]
+async fn t08r_a_result_that_cannot_be_recorded_in_time_is_still_answered() {
+    answered_while_the_record_is_held(false).await;
+}
+
+#[tokio::test]
+async fn t08r_a_late_cancel_does_not_lose_the_answer_of_a_stalled_record() {
+    answered_while_the_record_is_held(true).await;
 }
 
 #[tokio::test]
@@ -384,7 +539,7 @@ async fn t08q_a_return_after_the_answer_records_the_cause_that_was_answered() {
     );
     release.release();
     // The executor exits only after the call is proven stopped.
-    client.drain().await;
+    answered_once(client, &call).await;
     let stop = fs::read_to_string(env.ledger_dir().join(format!("{call}.stop"))).unwrap();
     let stop: Value = serde_json::from_str(&stop).unwrap();
     assert_eq!(stop["outcome"], "cancelled", "{stop}");

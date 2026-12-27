@@ -18,7 +18,7 @@ use tools::{ToolError, ToolExecutionContext, ToolExecutor, ToolResult};
 
 use crate::faults::Faults;
 use crate::io::Logger;
-use crate::ledger::{CallKey, CallLock, Ledger, StopOutcome};
+use crate::ledger::{CallKey, CallLock, Ledger, StopOutcome, result_record};
 use crate::protocol::{
     CancelCause, MAX_CONTENT, MAX_IMAGES, MAX_WHOLE_TEXT, WireImage, WireResult,
 };
@@ -43,7 +43,7 @@ pub(crate) enum Decided {
 
 #[derive(Debug)]
 pub(crate) enum CallEvent {
-    /// The winner; with `Done`, after the result was recorded.
+    /// The winner; `Done` carries the bounded result, which may not be recorded yet.
     Decided(Decided),
     /// Whether everything stopped and the `.stop` record is durable. The call lock is
     /// released by now.
@@ -137,9 +137,7 @@ impl Call {
             Err(error) => {
                 // Nothing ran, so there is nothing to stop.
                 self.log.line(format!("call runtime unavailable: {error}"));
-                let mut result = failed_result();
-                self.record(&mut result);
-                (self.report)(CallEvent::Decided(Decided::Done(result)));
+                self.done(failed_result());
                 return self.settle(StopOutcome::Completed, None);
             }
         };
@@ -160,34 +158,41 @@ impl Call {
                 .compare_exchange(UNDECIDED, winner, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         };
-        let decided = match waited {
+        let cancelled = match waited {
             Ok(result) if claim(DONE) => {
                 // A panic of the tool task ends up here as an error.
-                let mut result = result.unwrap_or_else(|_| failed_result());
-                self.record(&mut result);
-                Decided::Done(result)
+                self.done(result.unwrap_or_else(|_| failed_result()));
+                None
             }
             // The cause was sent before the control runtime claimed the call.
-            Ok(_) => Decided::Cancelled(cancel.try_recv().unwrap_or(CancelCause::Requested)),
+            Ok(_) => Some(cancel.try_recv().unwrap_or(CancelCause::Requested)),
             Err(cause) => {
                 claim(CANCELLED);
                 // Dropping the handle would leave the task running.
                 task.abort();
                 let _ = runtime.block_on(task);
-                Decided::Cancelled(cause)
+                Some(cause)
             }
         };
-        let (outcome, cause) = match &decided {
-            Decided::Done(_) => (StopOutcome::Completed, None),
-            Decided::Cancelled(cause) => (StopOutcome::Cancelled, Some(*cause)),
+        let (outcome, cause) = match cancelled {
+            None => (StopOutcome::Completed, None),
+            Some(cause) => {
+                (self.report)(CallEvent::Decided(Decided::Cancelled(cause)));
+                (StopOutcome::Cancelled, Some(cause))
+            }
         };
-        (self.report)(CallEvent::Decided(decided));
         let stopped = self.stop(runtime, tools, &spawned);
         stopped && self.settle(outcome, cause)
     }
 
-    fn record(&self, result: &mut WireResult) {
-        if let Err(error) = self.ledger.write_result(&self.key.id, result) {
+    /// Reports what the tool returned, then records it. The control runtime gets the
+    /// result first: recording it can block without a bound, and the deadlines of the
+    /// decision must run, and the result still be sent, while it does.
+    fn done(&self, mut result: WireResult) {
+        let record = result_record(&self.key.id, &mut result);
+        (self.report)(CallEvent::Decided(Decided::Done(result)));
+        let recorded = record.and_then(|record| self.ledger.write_result(&self.key.id, &record));
+        if let Err(error) = recorded {
             self.log
                 .line(format!("result of {} not recorded: {error}", self.key.id));
         }
@@ -219,6 +224,7 @@ impl Call {
         let drained = {
             let (tools, faults) = (Arc::clone(&tools), self.faults.clone());
             step(&runtime, async move {
+                faults.hold_stop().await;
                 let drained = tools.drain_shell_jobs(&run_id).await.is_ok();
                 drained && !faults.drain_fails()
             })
@@ -315,6 +321,22 @@ fn wire_result(tool: &str, child: bool, outcome: Result<ToolResult, ToolError>) 
             .filter(|text| child && text.len() <= MAX_WHOLE_TEXT)
             .map(str::to_owned),
     }
+}
+
+/// Whether a result read back from the ledger is one [`wire_result`] could have made. The
+/// environment can rewrite a record, and the record's size does not bound its parts.
+pub(crate) fn within_bounds(tool: &str, child: bool, result: &WireResult) -> bool {
+    result.content.len() <= MAX_CONTENT
+        && result.images.len() <= MAX_IMAGES
+        && result
+            .whole_text
+            .as_ref()
+            .is_none_or(|text| child && text.len() <= MAX_WHOLE_TEXT)
+        // Filtering the detail again must change nothing.
+        && result
+            .detail
+            .as_ref()
+            .is_none_or(|detail| wire_detail(tool, detail).as_ref() == Some(detail))
 }
 
 fn pick(from: &Value, keys: &[&str]) -> Map<String, Value> {

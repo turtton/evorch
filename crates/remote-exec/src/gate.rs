@@ -29,6 +29,11 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>,
 impl GateRecord {
     /// `None` when the bytes are not a gate record this version trusts.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        // serde also reads a struct from an array of its fields in order, which has no
+        // `holder` key to be missing.
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
         let record: Self = serde_json::from_slice(bytes).ok()?;
         let holder_ok = record.holder.as_deref().is_none_or(is_call_id);
         (record.v == crate::protocol::VERSION && holder_ok).then_some(record)

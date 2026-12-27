@@ -33,6 +33,8 @@ pub(crate) struct Faults {
 
 #[cfg(feature = "fault-injection")]
 mod injected {
+    use std::path::PathBuf;
+
     use serde::Deserialize;
 
     #[derive(Debug, Default, Deserialize)]
@@ -49,7 +51,29 @@ mod injected {
         pub reap_panic: bool,
         pub join_failures: u32,
         pub query_panic: bool,
+        /// Holds the stop procedure before its first async step, with the call's runtime
+        /// still polling its tasks.
+        pub stop_hold: Option<Hold>,
     }
+
+    /// Where to wait for a test: `reached` is written on arrival (a FIFO the test reads),
+    /// then the point is held until the `release` file exists.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Hold {
+        pub reached: PathBuf,
+        pub release: PathBuf,
+    }
+
+    impl Hold {
+        pub(super) fn arrive(&self) {
+            std::fs::write(&self.reached, "reached").expect("hold signal");
+        }
+    }
+
+    /// A test reaches into the executor's process only through files, so a held point polls
+    /// for its release. Nothing bounds the wait.
+    pub(super) const POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -61,6 +85,9 @@ mod injected {
         /// End the process instead of failing.
         #[serde(default)]
         pub abort: bool,
+        /// Wait there instead of failing.
+        #[serde(default)]
+        pub hold: Option<Hold>,
     }
 }
 
@@ -93,6 +120,13 @@ impl Faults {
             };
             for fault in self.plan().publish {
                 if fault.record == record && fault.point == name {
+                    if let Some(hold) = fault.hold {
+                        hold.arrive();
+                        while !hold.release.exists() {
+                            std::thread::sleep(injected::POLL);
+                        }
+                        continue;
+                    }
                     if fault.abort {
                         std::process::abort();
                     }
@@ -156,6 +190,17 @@ impl Faults {
             .open(self.file.with_extension("trace"))
         {
             let _ = writeln!(file, "{step}");
+        }
+    }
+
+    /// Holds the stop procedure if the plan asks for it.
+    pub(crate) async fn hold_stop(&self) {
+        #[cfg(feature = "fault-injection")]
+        if let Some(hold) = self.plan().stop_hold {
+            hold.arrive();
+            while !hold.release.exists() {
+                tokio::time::sleep(injected::POLL).await;
+            }
         }
     }
 
