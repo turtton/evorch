@@ -26,7 +26,7 @@ pub(super) fn enumerate(
     let root = root::open(path)?;
     let layout = git::Layout::new(PathBuf::from(root.identity.key.as_str()), &root.directory);
     let mut rules = rules::RuleStack::default();
-    let repo = repository(&layout, &root.directory, &mut rules, limits)?;
+    let repo = repository(&layout, &root.directory, &mut rules, limits, cancel)?;
     let (entries, excluded) =
         walk::Walk::new(limits, cancel, &layout, rules).run(&root.directory.fd)?;
     Ok(Enumeration {
@@ -44,8 +44,10 @@ fn repository(
     root: &PinnedDirectory,
     rules: &mut rules::RuleStack,
     limits: &Limits,
+    cancel: &AtomicBool,
 ) -> Result<Option<RepoInfo>, EnumerateError> {
-    let Some(git::Repository { top, common, below }) = layout.repository(root)? else {
+    let Some(git::Repository { top, common, below }) = layout.repository(root, limits, cancel)?
+    else {
         return Ok(None);
     };
     let mut exclude_file = None;

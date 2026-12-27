@@ -3,11 +3,14 @@
 //! The git layouts are written by hand, as git itself is never run.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use super::fixture::{Project, mkfifo, paths, run_at};
-use crate::sync::unix::git::searched_above;
+use sandbox::pinned::open_absolute_directory;
+
+use super::fixture::{Project, assert_case_insensitive, mkfifo, paths, run_at};
+use crate::sync::unix::git::{searched_above, stored_name};
 use crate::sync::unix::hook;
 use crate::sync::{EnumerateError, IgnoreProblem, LimitKind, Limits, RepoInfo, enumerate};
 
@@ -246,6 +249,76 @@ fn a_root_that_the_exclude_file_excludes_is_refused() {
         );
     }
     assert_eq!(paths(&run_at(project.path("public")).unwrap()), ["f"]);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    ignore = "needs a case-insensitive volume (APFS default)"
+)]
+fn an_excluded_root_spelled_with_another_case_is_refused() {
+    let project = repository("/private/\n");
+    assert_case_insensitive(&project.root);
+    project.write("private/sub/f", "f");
+
+    // The excluded directory is the root itself, then a directory above it.
+    for root in ["Private", "PRIVATE/sub"] {
+        assert_eq!(
+            run_at(project.path(root)).unwrap_err(),
+            excluded_by(&project.path(EXCLUDE)),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    ignore = "needs a case-insensitive volume (APFS default)"
+)]
+fn a_pattern_anchored_above_the_root_applies_under_another_case() {
+    let project = repository("/private/sub/secret\n");
+    assert_case_insensitive(&project.root);
+    project.write("private/sub/secret", "s");
+    project.write("private/sub/keep", "k");
+
+    for root in ["Private/sub", "private/SUB"] {
+        assert_eq!(
+            paths(&run_at(project.path(root)).unwrap()),
+            ["keep"],
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn a_name_that_is_not_stored_as_spelled_is_that_of_the_same_directory() {
+    // Given: what a case-insensitive volume does, the directory `private` reached under a
+    // name that no entry has.
+    let project = Project::new();
+    project.mkdir("private");
+    project.mkdir("other");
+    let parent = open_absolute_directory(&project.root).unwrap();
+    let private = std::fs::metadata(project.path("private")).unwrap();
+    let resolve = |wanted| {
+        stored_name(
+            &parent.fd,
+            &project.path("PRIVATE"),
+            wanted,
+            &Limits::PROVISIONAL,
+            &AtomicBool::new(false),
+        )
+    };
+
+    // When / Then
+    assert_eq!(resolve((private.dev(), private.ino())).unwrap(), "private");
+    // And it is refused when no entry is that directory.
+    assert_eq!(
+        resolve((private.dev(), 0)).unwrap_err(),
+        EnumerateError::ChangedDuringWalk {
+            path: project.path("PRIVATE").to_str().unwrap().to_owned()
+        }
+    );
 }
 
 #[test]

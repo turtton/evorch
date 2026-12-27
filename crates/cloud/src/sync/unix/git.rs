@@ -7,16 +7,18 @@
 //! A link is followed only to resolve where metadata lies (`canonicalize`, once); what that
 //! names is opened again without following one. Nothing is kept between two judgements.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustix::fs::Dir;
 use sandbox::pinned::{
     ChildKind, ChildMeta, PinnedDirectory, is_path_changed, open_absolute_directory,
-    open_child_file, stat_child, stat_fd_meta,
+    open_child_file, stat_child, stat_child_meta, stat_fd_meta,
 };
 
 use super::collector::display;
@@ -40,7 +42,8 @@ pub(super) struct Repository {
     pub(super) top: PathBuf,
     /// The directory that holds `info/exclude`.
     pub(super) common: PathBuf,
-    /// The root relative to `top`, ending in `/` unless the root is the top.
+    /// The root relative to `top` in the names the filesystem stores, ending in `/` unless
+    /// the root is the top.
     pub(super) below: Vec<u8>,
 }
 
@@ -69,6 +72,8 @@ impl Layout {
     pub(super) fn repository(
         &self,
         directory: &PinnedDirectory,
+        limits: &Limits,
+        cancel: &AtomicBool,
     ) -> Result<Option<Repository>, EnumerateError> {
         let above = searched_above(
             directory.meta.dev,
@@ -79,17 +84,7 @@ impl Layout {
             let (dir, marker) = if distance == 0 {
                 (&directory.fd, PathBuf::from(".git"))
             } else {
-                opened = open_absolute_directory(top).map_err(|error| {
-                    let path = display(top.as_os_str().as_bytes());
-                    if is_path_changed(&error) {
-                        EnumerateError::ChangedDuringWalk { path }
-                    } else {
-                        EnumerateError::Unreadable {
-                            path,
-                            kind: error.kind(),
-                        }
-                    }
-                })?;
+                opened = open_above(top)?;
                 (&opened.fd, top.join(".git"))
             };
             let marker = marker.as_os_str().as_bytes();
@@ -100,21 +95,40 @@ impl Layout {
                 Err(error) => return Err(refused(marker, MarkerProblem::Io(error.kind()))),
             };
             let common = self.judge(dir, top, name, stat.kind, marker)?;
-            // `top` is one of the root's own ancestors.
-            let mut below = self
-                .root
-                .strip_prefix(top)
-                .map_or_else(|_| Vec::new(), |path| path.as_os_str().as_bytes().to_vec());
-            if !below.is_empty() {
-                below.push(b'/');
-            }
             return Ok(Some(Repository {
                 top: top.to_path_buf(),
                 common,
-                below,
+                below: self.stored_below(distance, limits, cancel)?,
             }));
         }
         Ok(None)
+    }
+
+    /// The root relative to the directory `distance` levels above it, as [`Repository::below`]
+    /// holds it. The exclude rules match names byte for byte, while a case-insensitive volume
+    /// opens the root under other spellings too, so the caller's one is not used.
+    fn stored_below(
+        &self,
+        distance: usize,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, EnumerateError> {
+        let mut names = Vec::new();
+        for (path, &wanted) in self
+            .root
+            .ancestors()
+            .zip(self.chain.iter().rev())
+            .take(distance)
+        {
+            let parent = open_above(path.parent().unwrap_or(path))?;
+            names.push(stored_name(&parent.fd, path, wanted, limits, cancel)?);
+        }
+        let mut below = Vec::new();
+        for name in names.iter().rev() {
+            below.extend_from_slice(name.as_bytes());
+            below.push(b'/');
+        }
+        Ok(below)
     }
 
     /// Judges the git entry `name` of `parent`, which is the directory `parent_path`, and
@@ -284,6 +298,76 @@ pub(super) fn read_exclude(
             ReadProblem::Io(kind) => refused(IgnoreProblem::Io(kind)),
         }
     })
+}
+
+/// Opens the root's ancestor `path`.
+fn open_above(path: &Path) -> Result<PinnedDirectory, EnumerateError> {
+    open_absolute_directory(path).map_err(|error| {
+        let path = display(path.as_os_str().as_bytes());
+        if is_path_changed(&error) {
+            EnumerateError::ChangedDuringWalk { path }
+        } else {
+            EnumerateError::Unreadable {
+                path,
+                kind: error.kind(),
+            }
+        }
+    })
+}
+
+/// The name under which `parent` stores the directory `wanted`, reached as `path`: the last
+/// name of `path` if an entry has exactly that, else the one other entry that is `wanted`.
+/// Refuses when the listing names no such entry, or more than one.
+pub(in crate::sync) fn stored_name(
+    parent: &impl AsFd,
+    path: &Path,
+    wanted: (u64, u64),
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<OsString, EnumerateError> {
+    let shown = || display(path.as_os_str().as_bytes());
+    let unreadable = |kind| EnumerateError::Unreadable {
+        path: shown(),
+        kind,
+    };
+    let failed = |error: rustix::io::Errno| unreadable(io::Error::from(error).kind());
+    let spelled = path.file_name().map(OsStr::as_bytes);
+    let mut listing = Dir::read_from(parent).map_err(failed)?;
+    let mut candidates = Vec::new();
+    let mut visited = 0;
+    while let Some(entry) = listing.read() {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EnumerateError::Cancelled);
+        }
+        visited += 1;
+        if visited > limits.max_visited_names {
+            return Err(EnumerateError::LimitExceeded {
+                limit: LimitKind::VisitedNames,
+                max: limits.max_visited_names,
+            });
+        }
+        if Some(name) == spelled {
+            return Ok(OsStr::from_bytes(name).to_owned());
+        }
+        if entry.ino() == wanted.1 {
+            candidates.push(OsStr::from_bytes(name).to_owned());
+        }
+    }
+    let mut found = Vec::new();
+    for name in candidates {
+        let meta = stat_child_meta(parent, &name).map_err(|error| unreadable(error.kind()))?;
+        if identity(&meta) == wanted {
+            found.push(name);
+        }
+    }
+    let [name] = <[OsString; 1]>::try_from(found)
+        .map_err(|_| EnumerateError::ChangedDuringWalk { path: shown() })?;
+    Ok(name)
 }
 
 /// How many directories above the root are searched: those before the first one on another

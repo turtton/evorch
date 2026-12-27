@@ -449,13 +449,22 @@ fn metadata_named_with_another_case_is_judged_by_its_identity() {
     relative.write("meta/config", METADATA);
     relative.write(".git", "gitdir: ./META\n");
     assert_eq!(relative.error(), inside_project(".git"));
+    // The root spelled otherwise than it is stored.
+    for project in [&absolute, &relative] {
+        assert_eq!(
+            run_at(project.outer.join("P")).unwrap_err(),
+            inside_project(".git")
+        );
+    }
     // A root inside that directory.
     relative.mkdir("meta/objects");
-    let error = run_at(relative.path("meta/objects")).unwrap_err();
-    assert!(
-        matches!(error, EnumerateError::RootInsideGitMetadata { .. }),
-        "{error:?}"
-    );
+    for root in ["p/meta/objects", "P/Meta/objects"] {
+        let error = run_at(relative.outer.join(root)).unwrap_err();
+        assert!(
+            matches!(error, EnumerateError::RootInsideGitMetadata { .. }),
+            "{root}: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -475,7 +484,9 @@ fn a_git_entry_named_with_another_case_is_judged_as_one() {
     );
     project.write("sub/f", "f");
     // When / Then
-    assert_eq!(paths(&accepted(&project.root)), ["sub/f"]);
+    for root in [&project.root, &project.outer.join("P")] {
+        assert_eq!(paths(&accepted(root)), ["sub/f"]);
+    }
     // And a broken one in an ignored directory is found.
     let broken = ignoring_out();
     broken.write("out/.GIT", "broken");

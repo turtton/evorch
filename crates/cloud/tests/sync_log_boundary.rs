@@ -99,20 +99,26 @@ fn an_enumeration_logs_and_reports_no_content_of_the_project() {
     let found = run().unwrap();
     // Then
     assert_eq!(found.excluded.counts.get(&ExcludeReason::Ignored), Some(&1));
-    {
-        let lines = LINES.lock().unwrap();
-        // The collection sees the line that would leak, so the next assertion means something.
+    // The collection sees the line that would leak, so the check for `cloud` means something.
+    assert!(
+        LINES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(target, text)| target.starts_with("globset") && text.contains(MARKER)),
+        "the marker was not seen in a `globset` record"
+    );
+    let cloud_is_silent = || {
         assert!(
-            lines
+            !LINES
+                .lock()
+                .unwrap()
                 .iter()
-                .any(|(target, text)| target.starts_with("globset") && text.contains(MARKER)),
-            "the marker was not seen in a `globset` record"
-        );
-        assert!(
-            !lines.iter().any(|(target, _)| target.starts_with("cloud")),
+                .any(|(target, _)| target.starts_with("cloud")),
             "`cloud` logged during an enumeration"
         );
-    }
+    };
+    cloud_is_silent();
 
     // And no refusal repeats what the refused file holds.
     let refused = |error: EnumerateError| {
@@ -129,4 +135,5 @@ fn an_enumeration_logs_and_reports_no_content_of_the_project() {
         write("nested/.git", &gitfile);
         refused(run().unwrap_err());
     }
+    cloud_is_silent();
 }
