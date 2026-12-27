@@ -15,14 +15,34 @@ pub(super) enum ListError {
     Io(io::ErrorKind),
 }
 
-/// The names read so far and the names still held, for all directories of one walk.
+/// The names read so far and the names still held, for all directory listings of one
+/// enumeration.
 #[derive(Default)]
-pub(super) struct NameBudget {
+pub(in crate::sync) struct NameBudget {
     visited: u64,
     pending: u64,
 }
 
 impl NameBudget {
+    /// Counts one name read from a listing, unless the enumeration is cancelled.
+    pub(super) fn read(
+        &mut self,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<(), EnumerateError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EnumerateError::Cancelled);
+        }
+        self.visited += 1;
+        if self.visited > limits.max_visited_names {
+            return Err(EnumerateError::LimitExceeded {
+                limit: LimitKind::VisitedNames,
+                max: limits.max_visited_names,
+            });
+        }
+        Ok(())
+    }
+
     /// The names of `dir` without `.` and `..`, in byte order, each with the type the listing
     /// gives, which may be unknown. The caller hands the count back with
     /// [`NameBudget::release`] once it has dropped them.
@@ -42,13 +62,7 @@ impl NameBudget {
             if name == b"." || name == b".." {
                 continue;
             }
-            if cancel.load(Ordering::Relaxed) {
-                return Err(ListError::Refused(EnumerateError::Cancelled));
-            }
-            self.visited += 1;
-            if self.visited > limits.max_visited_names {
-                return Err(over(LimitKind::VisitedNames, limits.max_visited_names));
-            }
+            self.read(limits, cancel).map_err(ListError::Refused)?;
             self.pending += 1;
             if self.pending > limits.max_pending_names {
                 return Err(over(LimitKind::PendingNames, limits.max_pending_names));

@@ -49,12 +49,13 @@ impl<'a> Walk<'a> {
         cancel: &'a AtomicBool,
         git: &'a Layout,
         rules: RuleStack,
+        names: NameBudget,
     ) -> Self {
         Self {
             limits,
             cancel,
             git,
-            names: NameBudget::default(),
+            names,
             rules,
             entries: Vec::new(),
             path_bytes: 0,

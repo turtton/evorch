@@ -2,17 +2,22 @@
 //!
 //! The git layouts are written by hand, as git itself is never run.
 
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sandbox::pinned::open_absolute_directory;
 
 use super::fixture::{Project, assert_case_insensitive, mkfifo, paths, run_at};
 use crate::sync::unix::git::{searched_above, stored_name};
 use crate::sync::unix::hook;
-use crate::sync::{EnumerateError, IgnoreProblem, LimitKind, Limits, RepoInfo, enumerate};
+use crate::sync::unix::list::NameBudget;
+use crate::sync::{
+    EnumerateError, Enumeration, IgnoreProblem, LimitKind, Limits, RepoInfo, enumerate,
+};
 
 const EXCLUDE: &str = ".git/info/exclude";
 
@@ -292,33 +297,210 @@ fn a_pattern_anchored_above_the_root_applies_under_another_case() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    ignore = "needs a normalization-insensitive volume (APFS)"
+)]
+fn an_excluded_root_spelled_with_another_normalization_is_refused() {
+    // Given: the name and the pattern are composed, the root is asked for decomposed.
+    let project = repository("/caf\u{e9}/\n");
+    project.write("caf\u{e9}/f", "f");
+    let root = project.path("cafe\u{301}");
+    assert!(root.is_dir(), "this test needs such a volume");
+    // When / Then
+    assert_eq!(
+        run_at(root).unwrap_err(),
+        excluded_by(&project.path(EXCLUDE))
+    );
+}
+
+fn identity_of(path: &Path) -> (u64, u64) {
+    let metadata = std::fs::metadata(path).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// Looks for the directory `wanted` in the root of `project`, asked for as `spelled`.
+fn resolve(
+    project: &Project,
+    spelled: &str,
+    wanted: (u64, u64),
+    max_visited_names: u64,
+    cancel: &AtomicBool,
+) -> Result<OsString, EnumerateError> {
+    let parent = open_absolute_directory(&project.root).unwrap();
+    let limits = Limits {
+        max_visited_names,
+        ..Limits::PROVISIONAL
+    };
+    stored_name(
+        &parent.fd,
+        &project.path(spelled),
+        wanted,
+        &limits,
+        cancel,
+        &mut NameBudget::default(),
+    )
+}
+
+fn changed_at(project: &Project, spelled: &str) -> EnumerateError {
+    EnumerateError::ChangedDuringWalk {
+        path: project.path(spelled).to_str().unwrap().to_owned(),
+    }
+}
+
+#[test]
 fn a_name_that_is_not_stored_as_spelled_is_that_of_the_same_directory() {
     // Given: what a case-insensitive volume does, the directory `private` reached under a
     // name that no entry has.
     let project = Project::new();
     project.mkdir("private");
     project.mkdir("other");
-    let parent = open_absolute_directory(&project.root).unwrap();
-    let private = std::fs::metadata(project.path("private")).unwrap();
-    let resolve = |wanted| {
-        stored_name(
-            &parent.fd,
-            &project.path("PRIVATE"),
-            wanted,
-            &Limits::PROVISIONAL,
-            &AtomicBool::new(false),
-        )
-    };
+    let private = identity_of(&project.path("private"));
+    let go = AtomicBool::new(false);
 
     // When / Then
-    assert_eq!(resolve((private.dev(), private.ino())).unwrap(), "private");
+    assert_eq!(
+        resolve(&project, "PRIVATE", private, 2, &go).unwrap(),
+        "private"
+    );
     // And it is refused when no entry is that directory.
     assert_eq!(
-        resolve((private.dev(), 0)).unwrap_err(),
-        EnumerateError::ChangedDuringWalk {
-            path: project.path("PRIVATE").to_str().unwrap().to_owned()
-        }
+        resolve(&project, "PRIVATE", (private.0, 0), 2, &go).unwrap_err(),
+        changed_at(&project, "PRIVATE")
     );
+}
+
+#[test]
+fn every_name_read_to_resolve_a_directory_is_counted_and_can_be_cancelled() {
+    let project = Project::new();
+    project.mkdir("private");
+    let private = identity_of(&project.path("private"));
+    for spelled in ["private", "PRIVATE"] {
+        let go = AtomicBool::new(false);
+        assert_eq!(
+            resolve(&project, spelled, private, 0, &go).unwrap_err(),
+            too_many_names(0),
+            "{spelled}"
+        );
+        assert_eq!(
+            resolve(&project, spelled, private, 1, &go).unwrap(),
+            "private",
+            "{spelled}"
+        );
+        assert_eq!(
+            resolve(&project, spelled, private, 1, &AtomicBool::new(true)).unwrap_err(),
+            EnumerateError::Cancelled,
+            "{spelled}"
+        );
+    }
+}
+
+#[test]
+fn a_cancellation_after_the_listing_stops_before_a_name_is_looked_up() {
+    // Given: it comes when `private`, which no entry is spelled as, is about to be looked up.
+    let project = Project::new();
+    project.mkdir("private");
+    let private = identity_of(&project.path("private"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&cancel);
+    let spelled = project.path("PRIVATE").to_str().unwrap().to_owned();
+    hook::with(|hooks| {
+        hooks.before_open = Some((
+            spelled,
+            Box::new(move || set.store(true, Ordering::Relaxed)),
+        ));
+    });
+    // When / Then
+    assert_eq!(
+        resolve(&project, "PRIVATE", private, 1, &cancel).unwrap_err(),
+        EnumerateError::Cancelled
+    );
+}
+
+#[test]
+fn a_replaced_entry_of_the_spelled_name_is_refused() {
+    // Given: the directory moved aside, and under its name another one or a link to it.
+    type Replace = fn(&Project);
+    let replacements: [Replace; 2] = [
+        |project| project.mkdir("private"),
+        |project| project.link("moved", "private"),
+    ];
+    for replace in replacements {
+        let project = Project::new();
+        project.mkdir("private");
+        let private = identity_of(&project.path("private"));
+        std::fs::rename(project.path("private"), project.path("moved")).unwrap();
+        replace(&project);
+        // When / Then: `moved`, though it is the directory, does not stand in for the name.
+        assert_eq!(
+            resolve(&project, "private", private, 2, &AtomicBool::new(false)).unwrap_err(),
+            changed_at(&project, "private")
+        );
+    }
+}
+
+#[test]
+fn a_name_that_vanishes_after_it_was_listed_is_refused_as_changed() {
+    // Given: the entry is gone when it is looked up, spelled as stored or otherwise.
+    for spelled in ["private", "PRIVATE"] {
+        let project = Project::new();
+        project.mkdir("private");
+        let private = identity_of(&project.path("private"));
+        let gone = project.path("private");
+        let wanted = project.path(spelled).to_str().unwrap().to_owned();
+        hook::with(|hooks| {
+            hooks.before_open =
+                Some((wanted, Box::new(move || std::fs::remove_dir(gone).unwrap())));
+        });
+        // When / Then
+        assert_eq!(
+            resolve(&project, spelled, private, 1, &AtomicBool::new(false)).unwrap_err(),
+            changed_at(&project, spelled)
+        );
+    }
+}
+
+fn run_visiting(root: &Path, max_visited_names: u64) -> Result<Enumeration, EnumerateError> {
+    let limits = Limits {
+        max_visited_names,
+        ..Limits::PROVISIONAL
+    };
+    enumerate(root, &limits, &AtomicBool::new(false))
+}
+
+fn too_many_names(max: u64) -> EnumerateError {
+    EnumerateError::LimitExceeded {
+        limit: LimitKind::VisitedNames,
+        max,
+    }
+}
+
+#[test]
+fn the_names_read_to_resolve_the_root_count_with_those_of_the_walk() {
+    // Given: resolving the root reads two or three names, as the listing order has it, and
+    // the walk reads one. Neither needs more than two.
+    let project = Project::new();
+    project.write(".git/HEAD", "h");
+    project.write("sub/project/f", "f");
+    let root = project.path("sub/project");
+    // When / Then
+    assert_eq!(run_visiting(&root, 2).unwrap_err(), too_many_names(2));
+    assert_eq!(paths(&run_visiting(&root, 4).unwrap()), ["f"]);
+}
+
+#[test]
+fn the_names_of_an_excluded_directory_count_with_all_read_before_them() {
+    // Given: three or four names resolve the root, the walk reads two, and the search of the
+    // excluded directory two more.
+    let project = Project::new();
+    project.write(EXCLUDE, "/a/b/c/out/\n");
+    project.write("a/b/c/keep", "k");
+    project.write("a/b/c/out/x", "x");
+    project.write("a/b/c/out/y", "y");
+    let root = project.path("a/b/c");
+    // When / Then
+    assert_eq!(run_visiting(&root, 6).unwrap_err(), too_many_names(6));
+    assert_eq!(paths(&run_visiting(&root, 8).unwrap()), ["keep"]);
 }
 
 #[test]

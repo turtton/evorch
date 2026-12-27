@@ -3,7 +3,7 @@
 mod collector;
 pub(super) mod git;
 pub(super) mod hook;
-mod list;
+pub(super) mod list;
 mod marker;
 mod root;
 mod rules;
@@ -26,9 +26,18 @@ pub(super) fn enumerate(
     let root = root::open(path)?;
     let layout = git::Layout::new(PathBuf::from(root.identity.key.as_str()), &root.directory);
     let mut rules = rules::RuleStack::default();
-    let repo = repository(&layout, &root.directory, &mut rules, limits, cancel)?;
+    // One for the enumeration: resolving the root below its repository lists names too.
+    let mut names = list::NameBudget::default();
+    let repo = repository(
+        &layout,
+        &root.directory,
+        &mut rules,
+        limits,
+        cancel,
+        &mut names,
+    )?;
     let (entries, excluded) =
-        walk::Walk::new(limits, cancel, &layout, rules).run(&root.directory.fd)?;
+        walk::Walk::new(limits, cancel, &layout, rules, names).run(&root.directory.fd)?;
     Ok(Enumeration {
         root: root.identity,
         repo,
@@ -45,8 +54,10 @@ fn repository(
     rules: &mut rules::RuleStack,
     limits: &Limits,
     cancel: &AtomicBool,
+    names: &mut list::NameBudget,
 ) -> Result<Option<RepoInfo>, EnumerateError> {
-    let Some(git::Repository { top, common, below }) = layout.repository(root, limits, cancel)?
+    let Some(git::Repository { top, common, below }) =
+        layout.repository(root, limits, cancel, names)?
     else {
         return Ok(None);
     };

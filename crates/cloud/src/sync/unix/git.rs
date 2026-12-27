@@ -23,6 +23,7 @@ use sandbox::pinned::{
 
 use super::collector::display;
 use super::hook;
+use super::list::NameBudget;
 use super::marker::is_git_marker;
 use crate::sync::{EnumerateError, IgnoreProblem, LimitKind, Limits, MarkerProblem};
 
@@ -74,6 +75,7 @@ impl Layout {
         directory: &PinnedDirectory,
         limits: &Limits,
         cancel: &AtomicBool,
+        names: &mut NameBudget,
     ) -> Result<Option<Repository>, EnumerateError> {
         let above = searched_above(
             directory.meta.dev,
@@ -98,7 +100,7 @@ impl Layout {
             return Ok(Some(Repository {
                 top: top.to_path_buf(),
                 common,
-                below: self.stored_below(distance, limits, cancel)?,
+                below: self.stored_below(distance, limits, cancel, names)?,
             }));
         }
         Ok(None)
@@ -112,8 +114,9 @@ impl Layout {
         distance: usize,
         limits: &Limits,
         cancel: &AtomicBool,
+        names: &mut NameBudget,
     ) -> Result<Vec<u8>, EnumerateError> {
-        let mut names = Vec::new();
+        let mut stored = Vec::new();
         for (path, &wanted) in self
             .root
             .ancestors()
@@ -121,10 +124,12 @@ impl Layout {
             .take(distance)
         {
             let parent = open_above(path.parent().unwrap_or(path))?;
-            names.push(stored_name(&parent.fd, path, wanted, limits, cancel)?);
+            stored.push(stored_name(
+                &parent.fd, path, wanted, limits, cancel, names,
+            )?);
         }
         let mut below = Vec::new();
-        for name in names.iter().rev() {
+        for name in stored.iter().rev() {
             below.extend_from_slice(name.as_bytes());
             below.push(b'/');
         }
@@ -317,57 +322,65 @@ fn open_above(path: &Path) -> Result<PinnedDirectory, EnumerateError> {
 
 /// The name under which `parent` stores the directory `wanted`, reached as `path`: the last
 /// name of `path` if an entry has exactly that, else the one other entry that is `wanted`.
-/// Refuses when the listing names no such entry, or more than one.
+/// Refuses when the entry of exactly that name is something else now, or when the listing
+/// names no such entry, or more than one. The names it reads count against `names`.
 pub(in crate::sync) fn stored_name(
     parent: &impl AsFd,
     path: &Path,
     wanted: (u64, u64),
     limits: &Limits,
     cancel: &AtomicBool,
+    names: &mut NameBudget,
 ) -> Result<OsString, EnumerateError> {
     let shown = || display(path.as_os_str().as_bytes());
+    let changed = || EnumerateError::ChangedDuringWalk { path: shown() };
     let unreadable = |kind| EnumerateError::Unreadable {
         path: shown(),
         kind,
     };
     let failed = |error: rustix::io::Errno| unreadable(io::Error::from(error).kind());
+    // Whether the listed entry `name`, not following a link, is the directory `wanted`.
+    let is_wanted = |name: &OsStr| {
+        hook::before_open(path.as_os_str().as_bytes());
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EnumerateError::Cancelled);
+        }
+        match stat_child_meta(parent, name) {
+            Ok(meta) => Ok(meta.kind == ChildKind::Directory && identity(&meta) == wanted),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(changed()),
+            Err(error) => Err(unreadable(error.kind())),
+        }
+    };
     let spelled = path.file_name().map(OsStr::as_bytes);
     let mut listing = Dir::read_from(parent).map_err(failed)?;
     let mut candidates = Vec::new();
-    let mut visited = 0;
     while let Some(entry) = listing.read() {
         let entry = entry.map_err(failed)?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        if cancel.load(Ordering::Relaxed) {
-            return Err(EnumerateError::Cancelled);
-        }
-        visited += 1;
-        if visited > limits.max_visited_names {
-            return Err(EnumerateError::LimitExceeded {
-                limit: LimitKind::VisitedNames,
-                max: limits.max_visited_names,
-            });
-        }
+        names.read(limits, cancel)?;
         if Some(name) == spelled {
-            return Ok(OsStr::from_bytes(name).to_owned());
+            // No other entry stands in for this one: it was replaced if it differs.
+            let name = OsStr::from_bytes(name);
+            return if is_wanted(name)? {
+                Ok(name.to_owned())
+            } else {
+                Err(changed())
+            };
         }
         if entry.ino() == wanted.1 {
             candidates.push(OsStr::from_bytes(name).to_owned());
         }
     }
-    let mut found = Vec::new();
+    let mut found = None;
     for name in candidates {
-        let meta = stat_child_meta(parent, &name).map_err(|error| unreadable(error.kind()))?;
-        if identity(&meta) == wanted {
-            found.push(name);
+        if is_wanted(&name)? && found.replace(name).is_some() {
+            return Err(changed());
         }
     }
-    let [name] = <[OsString; 1]>::try_from(found)
-        .map_err(|_| EnumerateError::ChangedDuringWalk { path: shown() })?;
-    Ok(name)
+    found.ok_or_else(changed)
 }
 
 /// How many directories above the root are searched: those before the first one on another
