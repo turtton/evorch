@@ -29,6 +29,12 @@ pub(crate) struct LaneRuntime {
     /// Lanes already reported as held because their setting was not settled, so the recovery
     /// scan that retries them reports each once.
     review_held: Mutex<HashSet<String>>,
+    /// Lanes whose start failed in the recovery scan. Each is reported once and left to the
+    /// next process, as a retry could repeat the same failure and its side effects every tick.
+    recovery_failed: Mutex<std::collections::BTreeSet<String>>,
+    /// Unreadable lanes the recovery scan already reported. The empty string stands for those
+    /// its warning only counted.
+    recovery_unreadable: Mutex<HashSet<String>>,
     #[cfg(test)]
     activity_time: Mutex<Option<i64>>,
 }
@@ -45,6 +51,9 @@ pub trait LaneReviewAuthority: Send + Sync + 'static {
 
 /// The `LaneError::code` of a lane that was not started because its setting could not be settled.
 pub const LANE_REVIEW_UNAVAILABLE: &str = "lane_review_unavailable";
+
+/// The diagnostic code of a lane the recovery scan could not start or could not read.
+pub const LANE_RECOVERY_FAILED: &str = "lane_recovery_failed";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -462,11 +471,12 @@ impl AgentRuntime {
                 let Some(store) = runtime.shared.run_store.get() else {
                     return;
                 };
-                match store
-                    .handle
-                    .unstarted_lanes_excluding(1, runtime.lane_recovery_exclusions())
-                {
-                    Ok(pending) if pending.is_empty() => return,
+                match store.handle.unstarted_lanes_excluding_lenient(
+                    1,
+                    runtime.lane_recovery_exclusions(),
+                    &runtime.failed_lane_recoveries(),
+                ) {
+                    Ok((pending, _)) if pending.is_empty() => return,
                     Err(error) => {
                         tracing::warn!(%error, "lane startup recovery scan failed");
                         return;
@@ -483,6 +493,10 @@ impl AgentRuntime {
 
     /// Recover durable intents after a crash before registration. Authority is current
     /// host authority, never reconstructed from the brief or serialized seed.
+    ///
+    /// # Errors
+    /// Only when the ledger itself cannot be scanned. A lane that cannot be read or started is
+    /// reported and skipped, so it does not stop the others.
     pub fn recover_unstarted_lanes(&self) -> Result<Vec<RunId>, LaneError> {
         let Some(_producer) = self.producer_gate().try_enter() else {
             return Ok(Vec::new());
@@ -491,10 +505,13 @@ impl AgentRuntime {
             LaneError::new("storage_unavailable", "lane ledger is not configured")
         })?;
         let mut recovered = Vec::new();
-        for lane in store
-            .handle
-            .unstarted_lanes_excluding(1000, self.lane_recovery_exclusions())?
-        {
+        let (lanes, unreadable) = store.handle.unstarted_lanes_excluding_lenient(
+            1000,
+            self.lane_recovery_exclusions(),
+            &self.failed_lane_recoveries(),
+        )?;
+        self.report_unreadable_recovery_lanes(&unreadable);
+        for lane in lanes {
             match self.recover_lane(&lane) {
                 Ok(Some(id)) => recovered.push(id),
                 Ok(None) => {}
@@ -521,10 +538,103 @@ impl AgentRuntime {
                         );
                     }
                 }
-                Err(error) => return Err(error),
+                // A restart or shutdown closed admission under the scan: the refusal says
+                // nothing about this lane, which a later scan or process starts.
+                Err(_)
+                    if self.require_manual_resume_open().is_err()
+                        || self.dispatch_registration_guard().is_err() => {}
+                Err(error) => self.report_lane_recovery_failure(&lane, &error),
             }
         }
         Ok(recovered)
+    }
+
+    fn failed_lane_recoveries(&self) -> std::collections::BTreeSet<String> {
+        self.shared
+            .lanes
+            .recovery_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tells the user and the lane's lead once that `lane` could not be started.
+    fn report_lane_recovery_failure(&self, lane: &LaneRecord, error: &LaneError) {
+        if !self
+            .shared
+            .lanes
+            .recovery_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(lane.lane_id.clone())
+        {
+            return;
+        }
+        tracing::warn!(lane_id = %lane.lane_id, %error, "lane startup recovery failed for this lane");
+        self.lane_delivery_diagnostic(
+            None,
+            LANE_RECOVERY_FAILED,
+            &format!("lane {}: {error}", lane.lane_id),
+        );
+        if let Err(report) = self.record_lane_recovery_failure(lane, &error.to_string()) {
+            self.lane_delivery_diagnostic(
+                None,
+                LANE_RECOVERY_FAILED,
+                &format!(
+                    "lane {}: the lead was not told of the failure: {report}",
+                    lane.lane_id
+                ),
+            );
+        }
+    }
+
+    /// A lane whose row does not decode has no record to report on: the user gets one
+    /// diagnostic, and a lead that the row still names gets a failure notice.
+    fn report_unreadable_recovery_lanes(&self, unreadable: &storage::lanes::UnreadableLanes) {
+        let mut new = Vec::new();
+        let unnamed = {
+            let mut reported = self
+                .shared
+                .lanes
+                .recovery_unreadable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for lane_id in &unreadable.lane_ids {
+                if reported.insert(lane_id.clone()) {
+                    new.push(lane_id.as_str());
+                }
+            }
+            // Lanes the warning only counts share one diagnostic; no lane ID is empty.
+            unreadable.omitted > 0 && reported.insert(String::new())
+        };
+        if new.is_empty() && !unnamed {
+            return;
+        }
+        let detail = format!(
+            "lane records cannot be read, so these lanes were not started: [{}], {} more unnamed",
+            new.join(", "),
+            unreadable.omitted
+        );
+        tracing::warn!("{detail}");
+        self.lane_delivery_diagnostic(None, LANE_RECOVERY_FAILED, &detail);
+        let Some(store) = self.shared.run_store.get() else {
+            return;
+        };
+        match store.handle.notify_unreadable_unstarted_lanes(
+            self.lane_recovery_exclusions(),
+            crate::run_store::review_time_ns(),
+        ) {
+            Ok(leads) => {
+                for lead in leads {
+                    self.schedule_lane_deliveries(&lead);
+                }
+            }
+            Err(error) => self.lane_delivery_diagnostic(
+                None,
+                LANE_RECOVERY_FAILED,
+                &format!("the leads of unreadable lanes were not told: {error}"),
+            ),
+        }
     }
 
     /// Explicitly resumes an intent the operator stopped before its root started (the
@@ -611,10 +721,40 @@ impl AgentRuntime {
     fn recover_lane(&self, lane: &LaneRecord) -> Result<Option<RunId>, LaneError> {
         let seed: StartSeed = serde_json::from_str(&lane.start_seed)
             .map_err(|e| LaneError::new("restore_failed", e))?;
-        if self.check_lane_recovery(lane, &seed).is_err() {
+        if self.check_lane_recovery(lane, &seed).is_err() || self.lane_start_is_pending(&seed)? {
             return Ok(None);
         }
         self.start_recovered(lane, &seed)
+    }
+
+    /// Whether the start of this intent is somebody else's to make for now, which is no
+    /// failure: a handoff whose source still runs, or a root this process is already running
+    /// without the scan having opened it.
+    fn lane_start_is_pending(&self, seed: &StartSeed) -> Result<bool, LaneError> {
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(false);
+        };
+        if store
+            .handle
+            .handoff_for_target(seed.run_id.to_string())?
+            .is_some_and(|receipt| self.handoff_source_live(&receipt))
+        {
+            return Ok(true);
+        }
+        let opened = self
+            .shared
+            .lanes
+            .creation_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&seed.run_id);
+        Ok(!opened
+            && self.inspect_agent(seed.run_id).is_ok_and(|run| {
+                !matches!(
+                    run.phase,
+                    event_bus::AgentRunPhase::Done | event_bus::AgentRunPhase::Error
+                )
+            }))
     }
 
     fn start_recovered(

@@ -1,7 +1,7 @@
 //! Per-source durable guard. Runtime supplies stable causal batch IDs/signals.
 use super::*;
 pub(crate) fn guard(conn: &Connection, lane_id: &str) -> Result<LaneWakeGuard, StorageError> {
-    lane(conn, lane_id)?;
+    lane_header(conn, lane_id)?;
     let value: String = conn.query_row(
         "SELECT wake_guard_json FROM lanes WHERE lane_id=?1",
         [lane_id],

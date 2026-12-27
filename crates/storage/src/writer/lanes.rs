@@ -8,7 +8,7 @@ use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::lanes::{
     LaneBrief, LaneCreation, LaneListPage, LaneListRequest, LaneRecord, LaneReport,
-    LaneReportAppended, LaneReportInput, LaneUpdate, NewLane,
+    LaneReportAppended, LaneReportInput, LaneUpdate, NewLane, UnreadableLanes,
 };
 
 /// A job for the writer thread.
@@ -371,5 +371,43 @@ impl StorageHandle {
     ) -> Result<Vec<LaneRecord>, StorageError> {
         let excluded = excluded_runs.clone();
         self.lane_read(move |conn| crate::repo::lanes::unstarted_excluding(conn, limit, &excluded))
+    }
+
+    /// [`Self::unstarted_lanes_excluding`] for recovery: a lane whose row does not decode is
+    /// left out and named in the returned warning, and neither it nor a lane of
+    /// `skipped_lanes` uses up `limit`.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn unstarted_lanes_excluding_lenient(
+        &self,
+        limit: usize,
+        excluded_runs: &std::collections::BTreeSet<String>,
+        skipped_lanes: &std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+        let excluded = excluded_runs.clone();
+        let skipped = skipped_lanes.clone();
+        self.lane_read(move |conn| {
+            crate::repo::lanes::unstarted_excluding_lenient(conn, limit, &excluded, &skipped)
+        })
+    }
+
+    /// Tells the lead of each unstarted lane whose row does not decode that the lane was not
+    /// started: a `Failed` notice without a report for a local lead, a `start_failed` journal
+    /// row for a remote one. Each is queued once however often this is called. Returns the
+    /// local leads that have such a notice.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer. A notice that one lane cannot
+    /// be given is logged and does not stop the others.
+    pub fn notify_unreadable_unstarted_lanes(
+        &self,
+        excluded_runs: &std::collections::BTreeSet<String>,
+        at_ns: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let excluded = excluded_runs.clone();
+        self.lane_job(true, move |conn| {
+            crate::repo::lane_delivery::notify_unreadable_unstarted(conn, &excluded, at_ns)
+        })
     }
 }

@@ -289,19 +289,22 @@ pub(crate) fn managed_lanes_lenient(
     conn: &Connection,
     lead: &str,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
-    records_lenient(&mut conn.prepare(&managed_sql())?, [lead])
+    records_lenient(&mut conn.prepare(&managed_sql())?, [lead], usize::MAX)
 }
 
-/// Reads every row of `statement`; a row whose decoding fails with a data decode error is
-/// left out and noted, any other error is returned.
+/// Reads the rows of `statement` up to `limit` decoded lanes; a row whose decoding fails with
+/// a data decode error is left out and noted, any other error is returned.
 fn records_lenient(
     statement: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
+    limit: usize,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
     let mut rows = statement.query(params)?;
     let mut lanes = Vec::new();
     let mut unreadable = UnreadableLanes::default();
-    while let Some(row) = rows.next()? {
+    while lanes.len() < limit
+        && let Some(row) = rows.next()?
+    {
         match from_row(row) {
             Ok(lane) => lanes.push(lane),
             Err(error) => {
@@ -393,7 +396,7 @@ pub(crate) fn detached_lanes_for_lenient(
     conn: &Connection,
     lead: &str,
 ) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
-    records_lenient(&mut conn.prepare(&detached_sql())?, [lead])
+    records_lenient(&mut conn.prepare(&detached_sql())?, [lead], usize::MAX)
 }
 
 /// Identity lookup deliberately ignores current lead/policy: detached intents
@@ -441,17 +444,127 @@ pub(crate) fn unstarted_excluding(
     limit: usize,
     excluded_runs: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<LaneRecord>, StorageError> {
-    let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-    let excluded = serde_json::to_string(excluded_runs)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE generation = 0 AND start_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM lane_handoffs h WHERE h.lane_id=lanes.lane_id AND h.state IN ('preparing','prepared')) AND {LIVE} \
-         AND NOT EXISTS (SELECT 1 FROM json_each(?2) excluded WHERE excluded.value=lanes.root_run_id \
-             OR excluded.value=json_extract(lanes.start_seed,'$.run_id')) ORDER BY lane_id LIMIT ?1"
-    ))?;
+    let limit = i64::try_from(scan_limit(limit)).unwrap_or(200);
+    let excluded = excluded_json(excluded_runs);
+    let mut statement = conn.prepare(&format!("{} LIMIT ?2", unstarted_sql("")))?;
     Ok(statement
-        .query_map(params![limit, excluded], from_row)?
+        .query_map(params![excluded, limit], from_row)?
         .collect::<Result<_, _>>()?)
+}
+
+/// [`unstarted_excluding`] that names a row that does not decode instead of failing on it.
+/// Neither such a row nor a lane of `skipped_lanes` uses up `limit`, so they cannot hide the
+/// lanes ordered after them.
+pub(crate) fn unstarted_excluding_lenient(
+    conn: &Connection,
+    limit: usize,
+    excluded_runs: &std::collections::BTreeSet<String>,
+    skipped_lanes: &std::collections::BTreeSet<String>,
+) -> Result<(Vec<LaneRecord>, UnreadableLanes), StorageError> {
+    records_lenient(
+        &mut conn.prepare(&unstarted_sql(
+            "AND lane_id NOT IN (SELECT value FROM json_each(?2))",
+        ))?,
+        [excluded_json(excluded_runs), excluded_json(skipped_lanes)],
+        scan_limit(limit),
+    )
+}
+
+/// The plain columns of a live lane, readable when the rest of its row is not: enough to
+/// deliver a notice about the lane.
+pub(crate) struct LaneHeader {
+    pub(crate) thread_id: String,
+    pub(crate) management_revision: u64,
+    pub(crate) root_run_id: Option<String>,
+    pub(crate) generation: u64,
+}
+
+pub(crate) fn header(conn: &Connection, lane_id: &str) -> Result<Option<LaneHeader>, StorageError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT thread_id, management_revision, root_run_id, generation FROM lanes \
+                 WHERE lane_id = ?1 AND {LIVE}"
+            ),
+            [lane_id],
+            |row| {
+                Ok(LaneHeader {
+                    thread_id: row.get(0)?,
+                    management_revision: count(row, 1)?,
+                    root_run_id: row.get(2)?,
+                    generation: count(row, 3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// An unstarted lane whose row does not decode, with the lead that manages it.
+pub(crate) struct UnreadableUnstarted {
+    pub(crate) lane_id: String,
+    pub(crate) thread_id: String,
+    pub(crate) lead_thread_id: String,
+    pub(crate) management_revision: u64,
+}
+
+/// Every unstarted lane whose row does not decode but whose ID and managing lead can still be
+/// told from their own columns. A lane without a lead, or whose ID may not be named, is left
+/// out: there is nobody it can safely be reported to.
+pub(crate) fn unreadable_unstarted(
+    conn: &Connection,
+    excluded_runs: &std::collections::BTreeSet<String>,
+) -> Result<Vec<UnreadableUnstarted>, StorageError> {
+    let mut statement = conn.prepare(&unstarted_sql(""))?;
+    let mut rows = statement.query([excluded_json(excluded_runs)])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Err(error) = from_row(row) else {
+            continue;
+        };
+        let error = StorageError::from(error);
+        if !error.is_data_decode_error() {
+            return Err(error);
+        }
+        let (Ok(lane_id), Ok(thread_id), Ok(Some(lead_thread_id)), Ok(revision), Ok(policy)) = (
+            row.get::<_, String>("lane_id"),
+            row.get::<_, String>("thread_id"),
+            row.get::<_, Option<String>>("lead_thread_id"),
+            row.get::<_, i64>("management_revision"),
+            row.get::<_, String>("policy"),
+        ) else {
+            continue;
+        };
+        if let Ok(management_revision) = u64::try_from(revision)
+            && policy != event_bus::LanePolicy::Detached.as_str()
+            && crate::lanes::lane_id_is_nameable(&lane_id)
+        {
+            found.push(UnreadableUnstarted {
+                lane_id,
+                thread_id,
+                lead_thread_id,
+                management_revision,
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn scan_limit(limit: usize) -> usize {
+    limit.clamp(1, 200)
+}
+
+fn excluded_json(excluded_runs: &std::collections::BTreeSet<String>) -> String {
+    serde_json::Value::from_iter(excluded_runs.iter().cloned()).to_string()
+}
+
+/// `?1` is the JSON array of excluded run IDs. A seed that is not JSON matches none of them
+/// (`json_extract` alone would fail the whole query on it). `filter` is a further condition.
+fn unstarted_sql(filter: &str) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM lanes WHERE generation = 0 AND start_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM lane_handoffs h WHERE h.lane_id=lanes.lane_id AND h.state IN ('preparing','prepared')) AND {LIVE} \
+         AND NOT EXISTS (SELECT 1 FROM json_each(?1) excluded WHERE excluded.value=lanes.root_run_id \
+             OR excluded.value=CASE WHEN json_valid(lanes.start_seed) THEN json_extract(lanes.start_seed,'$.run_id') END) {filter} ORDER BY lane_id"
+    )
 }
 
 /// Reads report rows one by one: a row whose stored value does not decode is not an error of

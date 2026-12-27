@@ -28,6 +28,7 @@ use storage::lane_delivery::{
     LaneClaimRequest, LaneClaimResult, LaneDeliveryClaim, LaneDeliveryNack, LaneDeliveryOwner,
     LaneDestinationAction, LaneGuardSignal, LaneRecoveryFailureKind,
 };
+use storage::lanes::LaneRecord;
 #[cfg(feature = "recovery-test-support")]
 pub use test_control::FinishedLaneBoundary;
 use tokio::sync::{oneshot, watch};
@@ -2564,15 +2565,48 @@ impl AgentRuntime {
         {
             return Ok(());
         }
+        let episode = format!("harness:{run}:{}:{episode}", lane.generation);
+        let summary = harness_failure_summary(summary.map(|fixed| (fixed, run)), cause);
+        self.append_harness_failure(&lane, Some(run), episode, reason, follow_plan, summary)
+    }
+
+    /// The harness failure of a lane the recovery scan could not start. Such a lane has no root
+    /// yet, so there is no run to report it under. The episode is stable across restarts:
+    /// one report however often the start fails.
+    pub(crate) fn record_lane_recovery_failure(
+        &self,
+        lane: &LaneRecord,
+        cause: &str,
+    ) -> Result<(), LaneError> {
+        if lane.policy == event_bus::LanePolicy::Detached {
+            return Ok(());
+        }
+        let episode = format!("harness:recovery:{}:{}", lane.lane_id, lane.generation);
+        let summary = harness_failure_summary(None, Some(cause));
+        self.append_harness_failure(lane, None, episode, "restore_failed", true, summary)
+    }
+
+    fn append_harness_failure(
+        &self,
+        lane: &LaneRecord,
+        run: Option<RunId>,
+        episode: String,
+        reason: &str,
+        follow_plan: bool,
+        summary: String,
+    ) -> Result<(), LaneError> {
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(());
+        };
         let appended = store.handle.append_lane_report_with_delivery(
             lane.lane_id.clone(),
             lane.management_revision,
             event_bus::LaneReportInput {
                 status: LaneStatus::Failed,
-                summary: harness_failure_summary(summary, cause, run),
+                summary,
                 artifact_refs: Vec::new(),
                 artifact_revision: None,
-                failure_episode: Some(format!("harness:{run}:{}:{episode}", lane.generation)),
+                failure_episode: Some(episode),
                 needs_human: false,
                 question_refs: Vec::new(),
                 reason_code: Some(reason.into()),
@@ -2586,10 +2620,10 @@ impl AgentRuntime {
         self.shared.bus.emit(event_bus::Event::new(
             appended
                 .lane
-                .report_appended_event(&appended.report, Some(run.to_string())),
+                .report_appended_event(&appended.report, run.map(|run| run.to_string())),
         ));
-        if let Some(lead) = lane.lead_thread_id {
-            self.schedule_lane_deliveries(&lead);
+        if let Some(lead) = &lane.lead_thread_id {
+            self.schedule_lane_deliveries(lead);
         }
         Ok(())
     }
@@ -2598,10 +2632,10 @@ impl AgentRuntime {
 /// The harness failure sentence (or the `fixed` one of a refused continuation, with its run),
 /// followed by as much of the run's storage error as a summary holds. The error is redacted so
 /// that the secret guard cannot refuse the report for it.
-fn harness_failure_summary(fixed: Option<&str>, cause: Option<&str>, run: RunId) -> String {
+fn harness_failure_summary(fixed: Option<(&str, RunId)>, cause: Option<&str>) -> String {
     let mut summary = fixed.map_or_else(
         || "Runtime execution or recovery failed; inspect the run diagnostic.".into(),
-        |fixed| format!("{fixed} (run {run})"),
+        |(fixed, run)| format!("{fixed} (run {run})"),
     );
     if let Some(cause) = cause {
         let redactor = secret_guard::SecretRedactor::from_env();

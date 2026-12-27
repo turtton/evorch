@@ -297,7 +297,6 @@ evorch_error_cause_stringified	crates/storage/src/repo/lanes.rs	repo::lanes::cre
 evorch_error_cause_stringified	crates/storage/src/repo/lanes.rs	repo::lanes::lane_root_cancelled	arg: StorageError::Serialization(e.to_string()) [in closure #2]	1
 evorch_error_cause_stringified	crates/storage/src/repo/lanes.rs	repo::lanes::lane_stopped	arg: StorageError::Serialization(e.to_string()) [in closure #2]	1
 evorch_error_cause_stringified	crates/storage/src/repo/lanes.rs	repo::lanes::revise_brief_in	arg: StorageError::Serialization(error.to_string()) [in closure]	1
-evorch_error_cause_stringified	crates/storage/src/repo/lanes.rs	repo::lanes::unstarted_excluding	arg: StorageError::Serialization(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/storage/src/repo/pull_requests.rs	repo::pull_requests::claim_notification	arg: StorageError::Serialization(error.to_string()) [in closure #2]	1
 evorch_error_cause_stringified	crates/storage/src/repo/pull_requests.rs	repo::pull_requests::notified_state	arg: StorageError::Serialization(error.to_string()) [in closure #2]	1
 evorch_error_cause_stringified	crates/storage/src/repo/pull_requests/snapshots.rs	repo::pull_requests::snapshots::commit_success	arg: StorageError::Serialization(error.to_string()) [in closure #3]	1

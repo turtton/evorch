@@ -408,3 +408,223 @@ async fn a_lane_whose_provider_is_not_set_up_is_held_after_one_refusal_and_the_o
     f.cancel(healthy).await;
     f.cancel(lead).await;
 }
+
+fn unstarted_lane(f: &Fixture, lead: RunId, lane_id: &str, start_seed: String) {
+    f.storage
+        .handle()
+        .create_lane(NewLane {
+            lane_id: lane_id.into(),
+            thread_id: format!("{lane_id}-thread"),
+            origin_thread_id: "lead".into(),
+            origin_run_id: lead.to_string(),
+            creation_key: format!("{lane_id}-call"),
+            brief: brief(),
+            start_seed,
+            project_id: None,
+            project_root: None,
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+}
+
+fn healthy_lane(f: &Fixture, lead: RunId, lane_id: &str) -> RunId {
+    let run = f.runtime.shared.run_ids.next();
+    let seed = serde_json::to_string(&StartSeed {
+        run_id: run,
+        project_root: None,
+    })
+    .unwrap();
+    unstarted_lane(f, lead, lane_id, seed);
+    run
+}
+
+// Given: a lane whose start seed cannot be read, ordered before two healthy lanes, with a
+//        graph exclusion in force (which makes the scan query look into the seeds)
+// When: the startup scan and its retry future run, and again in a restarted core
+// Then: the healthy lanes start; the broken one is reported once per process to the user and
+//       once in all to its lead, and does not keep the retry future alive
+#[tokio::test]
+async fn a_lane_that_cannot_start_is_reported_and_does_not_stop_the_others() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    f.runtime
+        .shared
+        .lanes
+        .graph_exclusions
+        .set(["run-9999".to_string()].into())
+        .unwrap();
+    unstarted_lane(&f, lead, "a-broken", "not json".into());
+    let first = healthy_lane(&f, lead, "b-healthy");
+    let second = healthy_lane(&f, lead, "c-healthy");
+
+    assert_eq!(
+        f.runtime.recover_unstarted_lanes().unwrap(),
+        [first, second]
+    );
+    assert_eq!(diagnostics(&mut f, LANE_RECOVERY_FAILED), 1);
+    let report = f
+        .storage
+        .handle()
+        .lane_current_report("a-broken")
+        .unwrap()
+        .expect("the lead has a report of the failure");
+    assert_eq!(report.status, event_bus::LaneStatus::Failed);
+    assert_eq!(report.producer, event_bus::LaneReportProducer::Harness);
+    assert_eq!(report.reason_code.as_deref(), Some("restore_failed"));
+    assert!(
+        report.summary.contains("restore_failed"),
+        "{}",
+        report.summary
+    );
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    f.runtime.prepare_lane_recovery().unwrap().await;
+    assert_eq!(diagnostics(&mut f, LANE_RECOVERY_FAILED), 0);
+
+    let (restarted, _model, mut events) = f.restarted();
+    restarted.recover_unstarted_lanes().unwrap();
+    assert_eq!(
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter(|event| matches!(&event.kind, EventKind::Diagnostic(d) if d.code == LANE_RECOVERY_FAILED))
+            .count(),
+        1
+    );
+    let broken = f.storage.handle().lane("a-broken").unwrap().unwrap();
+    assert_eq!(broken.latest_report_seq, 1);
+
+    let listed = f.list(lead).await;
+    let shown = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["lane_id"] == "a-broken")
+        .expect("the lead still lists the broken lane");
+    assert!(shown.to_string().contains("restore_failed"), "{shown}");
+    for id in [first, second, lead] {
+        f.cancel(id).await;
+    }
+}
+
+// Given: a lane row that does not decode, ordered before a healthy lane
+// When: the startup scan and its retry future run
+// Then: the healthy lane starts and the user is told once which lane could not be read
+#[tokio::test]
+async fn an_undecodable_lane_row_does_not_stop_the_others() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    healthy_lane(&f, lead, "a-unreadable");
+    let healthy = healthy_lane(&f, lead, "b-healthy");
+    sql(&f)
+        .execute(
+            "UPDATE lanes SET brief_json = 'not json' WHERE lane_id = 'a-unreadable'",
+            [],
+        )
+        .unwrap();
+
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [healthy]);
+    let told: Vec<_> = f
+        .events
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Diagnostic(d) if d.code == LANE_RECOVERY_FAILED => Some(d.detail),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("a-unreadable"), "{told:?}");
+
+    // Before anything else drains the bus, which would take this run's state events with it.
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    f.runtime.prepare_lane_recovery().unwrap().await;
+    assert_eq!(diagnostics(&mut f, LANE_RECOVERY_FAILED), 0);
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}
+
+// Given: as many lanes that cannot start as one scan reads, ordered before a healthy lane
+// When: the startup scan runs twice
+// Then: the lanes that failed no longer fill the scan, so the second one starts the healthy lane
+#[tokio::test]
+async fn lanes_that_failed_do_not_fill_the_scan() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    for index in 0..200 {
+        unstarted_lane(&f, lead, &format!("a-broken-{index:03}"), "not json".into());
+    }
+    let healthy = healthy_lane(&f, lead, "b-healthy");
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [healthy]);
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}
+
+fn assert_held(f: &mut Fixture, lane_id: &str) {
+    assert_eq!(diagnostics(f, LANE_RECOVERY_FAILED), 0);
+    let lane = f.storage.handle().lane(lane_id).unwrap().unwrap();
+    assert_eq!(lane.latest_report_seq, 0);
+}
+
+// Given: a lane whose root this process already runs without the scan having opened it
+// When: the startup scan runs
+// Then: the lane is held without a failure, and the lane after it starts
+#[tokio::test]
+async fn a_lane_that_is_starting_elsewhere_is_held_without_a_failure() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let seed = serde_json::to_string(&StartSeed {
+        run_id: lead,
+        project_root: None,
+    })
+    .unwrap();
+    unstarted_lane(&f, lead, "a-elsewhere", seed);
+    let healthy = healthy_lane(&f, lead, "b-healthy");
+
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [healthy]);
+    f.phase(healthy, AgentRunPhase::Waiting).await;
+    assert_held(&mut f, "a-elsewhere");
+    f.cancel(healthy).await;
+    f.cancel(lead).await;
+}
+
+// Given: an unstarted lane of a core whose dispatch is shutting down
+// When: the startup scan runs, and then the scan of the next core
+// Then: no failure of the lane is recorded, and the next core starts it
+#[tokio::test]
+async fn a_shutting_down_core_holds_an_unstarted_lane_for_the_next_one() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let run = healthy_lane(&f, lead, "a-healthy");
+    let _fence = f
+        .runtime
+        .fence_dispatch_shutdown(|| async { Ok::<_, String>(()) })
+        .await
+        .unwrap();
+
+    assert!(f.runtime.recover_unstarted_lanes().unwrap().is_empty());
+    assert_held(&mut f, "a-healthy");
+
+    let (restarted, _model, mut events) = f.restarted();
+    assert_eq!(restarted.recover_unstarted_lanes().unwrap(), [run]);
+    loop {
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            reason,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
+            if to == AgentRunPhase::Waiting {
+                break;
+            }
+        }
+    }
+}
