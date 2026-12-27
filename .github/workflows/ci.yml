@@ -1652,14 +1652,15 @@ jobs:
           --test planned_shutdown_watchdog_composition
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
-      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions and
-      # the Mach-O identity of CurrentElf and of a target. Step 6: this build's own description
+      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions (and
+      # its wait for a candidate whose exit note came before its status), the Mach-O identity of CurrentElf and of a target. Step 6: this build's own description
       # read by the Update probe.
       - name: Probe and targets on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
           --lib --test probe_darwin --test darwin_update_probe
-          -E '(package(=core-launcher) & ((kind(lib) & test(/^handoff::tests::/))
+          -E '(package(=core-launcher) & ((kind(lib) & (test(/^handoff::tests::/)
+          | test(/^handoff::supervisor::sys::tests::/)))
           | binary(=probe_darwin)))
           | (package(=evorch-core) & binary(=darwin_update_probe))'
           --success-output immediate --no-tests fail
