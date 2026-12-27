@@ -23,6 +23,7 @@ mod lease;
 mod management;
 mod monitor;
 mod move_lane;
+mod presented;
 mod questions;
 mod reminder_tools;
 mod scratch;
@@ -184,6 +185,8 @@ struct Model {
     fail_after: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     block_next: AtomicBool,
     hold_admission: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// The next model call signals `blocked` and answers only once this is released.
+    hold_next: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     blocked: tokio::sync::Notify,
     requests: Mutex<Vec<Vec<Message>>>,
     tool_names: Mutex<Vec<(String, Vec<String>)>>,
@@ -274,6 +277,11 @@ impl AgentModel for Model {
             });
         }
         self.requests.lock().unwrap().push(messages.to_vec());
+        let held = self.hold_next.lock().unwrap().take();
+        if let Some(release) = held {
+            self.blocked.notify_one();
+            release.await.expect("model release");
+        }
         let scripted = self.next_tools.lock().unwrap().remove(&invocation.run_id);
         let finish = self.finish.load(Ordering::SeqCst);
         let tool_use = finish || scripted.is_some();
