@@ -183,7 +183,9 @@ impl ProtocolVersion {
     /// RefreshCloudCredential}`, `AuthQuery::GetCloudCredential`, `AuthReply::CloudCredential`,
     /// `AuthEvent::CloudCredentialChanged` and three `AuthOperationKind` values), which an earlier
     /// peer cannot decode (it denies unknown variants).
-    pub const CURRENT: Self = Self(75);
+    /// Version 76 adds `HandshakeReply::Starting` (`StartupStep`), which a core that is still starting sends
+    /// before its final answer and an earlier client cannot decode.
+    pub const CURRENT: Self = Self(76);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
