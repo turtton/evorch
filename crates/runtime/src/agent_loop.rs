@@ -26,6 +26,7 @@ mod messages;
 mod observability;
 #[cfg(test)]
 mod observed_completion_tests;
+pub(crate) mod presented_inputs;
 #[cfg(test)]
 mod project_rule_tests;
 #[cfg(test)]
@@ -661,6 +662,8 @@ pub(crate) async fn run_agent(
     };
     let mut restored_prompt_index = None;
     let mut presented_completion = None;
+    // Shown once the loop that publishes it exists.
+    let mut presented_trigger = None;
     let restored_host_inputs = restored
         .as_ref()
         .map(|restored| restored.host_inputs.clone())
@@ -699,8 +702,10 @@ pub(crate) async fn run_agent(
                 match restored.trigger {
                     Some(_) if restored_rejection => {}
                     Some(trigger) => {
-                        context
-                            .push_generated_user(&messages::format_agent_message(&trigger.message));
+                        let text = messages::format_agent_message(&trigger.message);
+                        context.push_generated_user(&text);
+                        presented_trigger =
+                            Some((presented_inputs::message_source(&trigger), text));
                         if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
                             trigger.origin
                         {
@@ -799,6 +804,9 @@ pub(crate) async fn run_agent(
             state.task.role,
             &compaction::selected_model(&state),
         );
+    }
+    if let Some((source, text)) = presented_trigger {
+        state.present_input(source, &text);
     }
     state.inherited_mcp_snapshot = mcp_snapshot;
     state.tool_descriptions = tool_descriptions;

@@ -1,6 +1,6 @@
 use event_bus::{AgentMessage, AgentMessageKind};
 
-use super::LoopState;
+use super::{LoopState, presented_inputs};
 
 const AGENT_MESSAGE_PREFIX: &str = "agent-message";
 
@@ -10,6 +10,9 @@ mod elapsed_budget_tests;
 #[cfg(test)]
 #[path = "generated_input_tests.rs"]
 mod generated_input_tests;
+#[cfg(test)]
+#[path = "presented_inputs_tests.rs"]
+mod presented_inputs_tests;
 
 impl LoopState {
     /// Arrival alone is not parent involvement: call only when delivering input
@@ -159,8 +162,9 @@ impl LoopState {
             if let Some(notice) = queued.question_notice() {
                 self.reported_questions.insert(notice.id.clone());
             }
-            self.context
-                .push_generated_user(&format_agent_message(&queued.message));
+            let text = format_agent_message(&queued.message);
+            self.context.push_generated_user(&text);
+            self.present_input(presented_inputs::message_source(&queued), &text);
             self.observe_parent_input(&queued.message.sender_run_id);
             if let Some(notice) = queued.completion_notice() {
                 crate::meta::ChildProgress::new(&notice.child.to_string(), Some(notice.generation))

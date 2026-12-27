@@ -1,6 +1,8 @@
 //! PR source adapter. Only already-processed bodies cross this boundary.
 use super::*;
+use crate::agent_loop::presented_inputs::{source, summary_line};
 use crate::pull_requests::log_source::{CiLogBundle, render_ci_log_data};
+use event_bus::{PresentedInput, PresentedInputKind};
 use storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES;
 use storage::pull_request_auto_fix::{PrDeliveryClaim, PrGuardSignal, PrNotice, PrNoticePhase};
 
@@ -287,6 +289,19 @@ impl crate::agent_loop::LoopState {
         }
         self.context = candidate;
         self.publish_message_count();
+        for ((body, _), notice) in bodies.iter().zip(&adopted) {
+            let summary = format!(
+                "{}/{}#{}: checks failed",
+                notice.key.host, notice.key.repository, notice.key.number
+            );
+            let source = PresentedInput {
+                topic: Some("pr_checks_failed".to_owned()),
+                summary: summary_line(&summary),
+                item_id: Some(notice.notice_id.clone()),
+                ..source(PresentedInputKind::HarnessNotice)
+            };
+            self.present_input(source, body);
+        }
         self.announce_pr_adoption(&store.handle, &adopted);
         Ok(bodies.len())
     }

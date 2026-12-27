@@ -2,6 +2,8 @@
 //! about the link, reaches the lead's conversation through the shared outbox: claimed under the
 //! destination's flight, appended with its receipt in one snapshot commit, then acknowledged.
 use super::*;
+use crate::agent_loop::presented_inputs::{source, summary_line};
+use event_bus::{PresentedInput, PresentedInputKind};
 use storage::federation_link::{FederationDeliveryClaim, StoredNotice};
 use storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES;
 
@@ -67,6 +69,7 @@ impl crate::agent_loop::LoopState {
             .federation_received_ids(claim.clone())
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;
         let mut bodies = Vec::new();
+        let mut shown = Vec::new();
         for reference in &claim.notifications {
             if received.contains(&reference.notification_id) {
                 continue;
@@ -86,6 +89,13 @@ impl crate::agent_loop::LoopState {
                 .map_err(|_| LaneDeliveryNack::StorageFailed)?
                 .map_or_else(String::new, |binding| binding.cluster);
             bodies.push((render(&notice, &cluster), reference.notification_id.clone()));
+            shown.push(PresentedInput {
+                summary: summary_line(&format!("{} {cluster}", notice.kind)),
+                topic: Some(notice.kind),
+                lane_id: notice.lane_id,
+                item_id: Some(reference.notification_id.clone()),
+                ..source(PresentedInputKind::HarnessNotice)
+            });
         }
         if bodies.is_empty() {
             return Ok(0);
@@ -113,7 +123,8 @@ impl crate::agent_loop::LoopState {
         }
         self.context = candidate;
         self.publish_message_count();
-        for (_, id) in &bodies {
+        for ((body, id), source) in bodies.iter().zip(shown) {
+            self.present_input(source, body);
             self.shared.bus.emit(event_bus::Event::new(
                 event_bus::LifecycleEvent::HarnessNoticeDelivered {
                     run_id: self.task.run_id.to_string(),
