@@ -246,25 +246,29 @@ impl Window {
     /// the script go on. It fails, naming `step`, if the update's flow stops before.
     fn open_gate(&self, step: &str, gate: &Path) {
         waiting(step);
-        let (written, opened) = tokio::sync::oneshot::channel();
+        let (sender, opened) = tokio::sync::oneshot::channel();
         let gate = gate.to_path_buf();
+        // Only the open waits here; `go` is written below, after the open was seen, so that the
+        // script cannot go on (and the update end) before this wait knows the gate was opened.
         std::thread::spawn(move || {
-            let _ = written.send(std::fs::write(&gate, "go\n"));
+            let _ = sender.send(std::fs::OpenOptions::new().write(true).open(&gate));
         });
         let shared = self.shared.clone();
-        let stopped = self.runtime.block_on(async move {
+        let opened = self.runtime.block_on(async move {
             tokio::select! {
-                result = opened => {
-                    result.expect("the gate's writer ran").expect("the gate was written");
-                    None
-                }
+                biased;
+                file = opened => Ok(file.expect("the gate's opener ran").expect("the gate opened")),
                 () = changes_until(shared.clone(), |s| stopped_flow(s).is_some()) => {
-                    stopped_flow(&shared.lock().unwrap())
+                    Err(stopped_flow(&shared.lock().unwrap()).unwrap_or_default())
                 }
             }
         });
-        if let Some(why) = stopped {
-            panic!("{step}: the update stopped before the script read its gate: {why}");
+        match opened {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(b"go\n").expect("the gate was written");
+            }
+            Err(why) => panic!("{step}: the update stopped before the script read its gate: {why}"),
         }
     }
 
