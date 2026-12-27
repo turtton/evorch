@@ -326,7 +326,7 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
 - Excluded, each with a counted reason in the preview:
   - any entry named `.git`, at any depth;
   - paths matched by the project's own `.gitignore` or `.ignore` files. Only ignore files inside the project apply. Global config, `.git/info/exclude` and parent directories do not apply;
-  - symlinks whose target leaves the project;
+  - absolute symlinks or symlinks whose target leaves the project;
   - special files;
   - names that cannot be represented as `RelPath`;
   - empty directories.
@@ -353,8 +353,9 @@ This addendum amends sections 3, 5, 8 and 13, the Consequences and the Alternati
 
 - Pull returns changes from the environment to a local directory.
 - Pull enumerates the environment's `project/` with the same rules and compares the result with the seed manifest. It reports adds, changes and deletes.
-- The agent names the local target directory. The project root is never the implicit target, because several lanes may share it.
+- The caller specifies the local target directory (a human or the local lead via the CLI in v1; the agent later via the tool). The project root is never the implicit target, because several lanes may share it.
 - A local file is applied when its hash equals the seed hash, or when it already equals the environment copy. Any other case is a conflict. Conflicts are reported, not overwritten. Merging is the agent's job.
+- A file new in the environment and absent from both the seed and destination is written. A destination file already equal to the environment copy is a no-op.
 - The core validates every incoming path as untrusted. The path must be relative, contain no `..`, contain no `.git` component, and must not be written through a symlink. The `.git` rule is mandatory: a written `.git/hooks` or `.git/config` could run outside the sandbox.
 - Git projects: the agent pulls into a local worktree and commits, signs and pushes there. Commits are made and signed locally, as section 3 says.
 - The agent may run `git init` inside the environment, create patches there, receive them through pull and apply them locally. No new mechanism is needed.
@@ -407,6 +408,7 @@ Quoted exactly from this ADR and the template addendum. Where only part of a sen
 - A file the agent needs but ignore rules exclude (for example a local `.env`) is absent in the environment. The preview lists it as excluded, so the user sees this at consent.
 - Pull conflicts become the agent's task. The core reports them and never overwrites.
 - Cache: the tool catalog is unchanged in v1. It changes once, in the enable PR, with the tools-only boundary and E2E tests.
+- The earlier Cache consequence's catalog/order invariant applies to ordinary turns. The enable PR's catalog update is the build-update tools-only boundary in AGENTS.md; E2E tests verify unchanged history and affinity, the catalog transition, and prefix reuse on the following turn.
 - Template freshness is not measured until U6. A stale template may stay in use longer.
 - Consent shows a file list instead of a commit. The list is paged and may be long.
 
@@ -423,7 +425,7 @@ Quoted exactly from this ADR and the template addendum. Where only part of a sen
 ### Implementation units
 
 - **U3c (consent and seed; replaces the git seed and consent of U3):** the enumeration function, the sync rules, the limits, the paged preview with reasons, the grant with the manifest digest, transfer with sha256 verification, and the seed state that gates use of the environment. Candidate transport, to confirm at plan-review: one manifest-ordered archive, written by the single-file upload and extracted in the environment.
-- **Pull unit (named U3d here; the lead assigns the number):** v1 core API and CLI. It enumerates the environment with the same rules, compares with the seed manifest, applies the conflict rules, validates incoming paths as untrusted, and writes only to the agent-named directory. No catalog change.
+- **Pull unit (named U3g here; the lead assigns the number):** v1 core API and CLI. It enumerates the environment with the same rules, compares with the seed manifest, applies the conflict rules, validates incoming paths as untrusted, and writes only to the caller-specified local directory. No catalog change.
 - **Enable PR (later; not a unit here):** the `cloud` argument of `lane_open`, the agent-invoked pull tool, the tools-only cache boundary and its E2E tests.
 - **U6 (template):** the freshness measure without git, and build steps 2 and 8 as amended above.
 
