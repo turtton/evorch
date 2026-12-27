@@ -185,7 +185,7 @@ fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let targets = Arc::new(UpdateCatalog::new(
-        root.clone(),
+        Arc::new(crate::restart::public::RestartSettings::new(root.clone())),
         RUNNING_SCHEMA,
         format!("linux-{}", std::env::consts::ARCH),
         Default::default(),

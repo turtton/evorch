@@ -222,9 +222,13 @@ so it does not use the planned-restart evidence of `core_client/connection.rs` o
 The Update leaf is registered without the planned-restart composition: it needs no finalization
 owner, environment builder, `CurrentElf` record or restart targets. It reads its targets from an
 `UpdateCatalog` (the Update entries of the local restart config, and the running core's schema and
-platform) and takes the runtime's spawn ledger. The probe of the built core reads only the platform
-and the schema range of its `--describe-handoff` description; the flag and the description format
-stay as they are, because a running core of an older release probes a newer build through them. As on Linux, the GUI rechecks the
+platform) and takes the runtime's spawn ledger. The Update and planned-restart readers share one
+settings snapshot and revision (`RestartSettings`), so a settings change that either reader sees
+moves the revision a planned-restart binding is checked against. The probe of the built core is
+the common one: it validates the whole `--describe-handoff` description (its format, the build
+identity and the final image), after which Update compares only the platform and the schema range
+with the running core. The flag and the description format stay as they are, because a running
+core of an older release probes a newer build through them. As on Linux, the GUI rechecks the
 prepared entries' file identity (`update_paths::recheck`: device, inode, size and change time,
 carried in `UpdatePrepared` as `FileIdentity`) immediately before each start; it does not recompute a
 digest, and the probe describes the final image reached from the entry, which may be a wrapper.
@@ -553,19 +557,23 @@ the step that enables its feature.
    planned-restart target before that build can adopt a handoff; a test checks that such a target
    is refused before capture.
 
-   Step 6 opens the product's darwin description for the Update probe. A darwin core without the
-   planned restart leaf takes no planned target from it. Once step 5 is done, a planned restart must
-   still refuse, before capture, a target built by a step-6 build that cannot adopt a handoff (for
-   example through a handoff format that only an adopting darwin build reports).
+   Step 6 makes the product answer `--describe-handoff` on aarch64-darwin so that the Update probe
+   can read it. Answering the probe is not advertising a handoff the build can adopt: a darwin core
+   installs no planned restart leaf, so nothing takes a planned target from the description. Step 5
+   therefore has to make a build that can adopt distinguishable in its description (for example by
+   a handoff format that only an adopting darwin build reports) and refuse any other darwin build
+   before capture, including one of step 6.
 4a. **Update and clean stop independent of the planned restart** (both platforms, no behaviour
    change): `admin_composition/restart.rs` registers the clean-stop ingress, the Update leaf and the
    planned-restart leaf separately. The Update leaf takes an `UpdateCatalog` split out of
    `LocalTargets` and the runtime's spawn ledger instead of the planned-restart coordinator and
-   targets. On Linux the result stays all or nothing: Update and the clean-stop ingress are installed
+   targets; the two catalogs share one `RestartSettings` (settings snapshot and revision), and the
+   composition describes the running core once for both. On Linux the result stays all or nothing: Update and the clean-stop ingress are installed
    only together with the planned-restart leaf, as before.
 5. **Planned restart** (D1): the exec handoff, `planned_entry` and the `main.rs` entry on
-   aarch64-darwin, together with the product's `darwin-aarch64` `--describe-handoff` (advertised
-   only by a build that can adopt), the restart leaf installed, and the restart's own gates opened
+   aarch64-darwin, together with a handoff format in the `darwin-aarch64` description that only a
+   build that can adopt advertises (the description itself is answered from step 6 on), the restart
+   leaf installed, and the restart's own gates opened
    (`restart/public/implementation.rs::supported`, `restart/force.rs::ForcePhase::new`,
    `runtime/src/quiesce/force.rs::begin_lifecycle_interrupt`); the GUI's planned-restart evidence and
    connect-only successor wait (`core_client/connection.rs`), so that a GUI does not take a planned
@@ -585,8 +593,8 @@ the step that enables its feature.
    `an_update_from_an_older_catalog_has_one_tools_only_wire_boundary`), which drive the resolver,
    the launch guard and the successor start of a real Update with independent wire-prefix
    assertions; the built-in `#evorch-gui-cef` preset hidden on macOS (owner decision 8); the user documentation of the macOS level
-   and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`), and this ADR's status moved to
-   accepted and implemented.
+   and gaps (D5, `docs/update.md`, `docs/config/evorch-core.md`). This ADR is marked implemented
+   only once both step 5 and step 6 are done.
 
 ## Owner decisions
 

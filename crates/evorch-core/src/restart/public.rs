@@ -7,6 +7,13 @@ mod implementation;
 #[cfg(target_os = "linux")]
 pub use implementation::*;
 #[cfg(target_os = "linux")]
+#[path = "public/settings.rs"]
+mod settings;
+#[cfg(target_os = "linux")]
+pub use settings::RestartSettings;
+#[cfg(target_os = "linux")]
+pub(crate) use settings::SettingsError;
+#[cfg(target_os = "linux")]
 #[path = "public/resolver.rs"]
 mod resolver;
 #[cfg(target_os = "linux")]

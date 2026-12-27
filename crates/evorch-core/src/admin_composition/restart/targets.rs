@@ -1,21 +1,21 @@
 //! Local allowlist composition; target validation remains exclusively in #710.
 #[cfg(target_os = "linux")]
-use crate::restart::public::{LocalTargets, Requirements};
+use crate::restart::public::{LocalTargets, Requirements, RestartSettings};
 #[cfg(target_os = "linux")]
-use core_launcher::handoff::{CurrentElf, ProbeLimits};
+use core_launcher::handoff::{CurrentElf, HandoffDescription, ProbeLimits};
 #[cfg(target_os = "linux")]
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-/// The caller shares the recorded current ELF with finalization. No wire field
-/// supplies a directory, target path, argv, environment or probe limits.
+/// The caller shares the recorded current ELF with finalization and the settings with the Update
+/// targets. No wire field supplies a directory, target path, argv, environment or probe limits.
 #[cfg(target_os = "linux")]
 pub fn build(
-    directory: PathBuf,
+    settings: Arc<RestartSettings>,
     current: Arc<CurrentElf>,
-) -> Result<Arc<LocalTargets>, workbench_host::bootstrap::BootstrapError> {
-    let description = crate::handoff_description::describe()?;
-    Ok(Arc::new(LocalTargets::new(
-        directory,
+    description: &HandoffDescription,
+) -> Arc<LocalTargets> {
+    Arc::new(LocalTargets::new(
+        settings,
         current,
         Requirements {
             handoff: description.handoff_format,
@@ -23,10 +23,10 @@ pub fn build(
             snapshot: description.snapshot_format,
             storage_schema: description.schema.maximum,
             protocol: description.protocol,
-            platform: description.platform,
+            platform: description.platform.clone(),
         },
         ProbeLimits::default(),
-    )))
+    ))
 }
 
 #[cfg(all(test, target_os = "linux"))]

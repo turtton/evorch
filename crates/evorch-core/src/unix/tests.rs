@@ -600,7 +600,9 @@ async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_t
     f.backend.install_update(Arc::new(UpdateService::new(
         epoch,
         Arc::new(UpdateCatalog::new(
-            f.dir.path().into(),
+            Arc::new(crate::restart::public::RestartSettings::new(
+                f.dir.path().into(),
+            )),
             1,
             "linux-test".into(),
             Default::default(),

@@ -51,39 +51,44 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
     let (handle, context) = inputs
         .finalization()
         .ok_or_else(finalization::unavailable)?;
-    let update = update_service(inputs, context.options().config_dir())?;
-    install_planned(inputs, handle, context)?;
+    let description =
+        crate::handoff_description::describe().map_err(|_| finalization::unavailable())?;
+    let settings = std::sync::Arc::new(crate::restart::public::RestartSettings::new(
+        context.options().config_dir().to_path_buf(),
+    ));
+    let update = update_service(inputs, settings.clone(), &description);
+    install_planned(inputs, handle, context, settings, &description)?;
     inputs.backend.install_update(std::sync::Arc::new(update));
     Ok(())
 }
 #[cfg(target_os = "linux")]
 fn update_service(
     inputs: &Inputs<'_>,
-    config_dir: &std::path::Path,
-) -> Result<crate::restart::public::UpdateService, workbench_host::admin::AdminFailure> {
+    settings: std::sync::Arc<crate::restart::public::RestartSettings>,
+    description: &core_launcher::handoff::HandoffDescription,
+) -> crate::restart::public::UpdateService {
     use crate::restart::public::{UpdateCatalog, UpdateService};
-    let catalog = UpdateCatalog::running(config_dir.to_path_buf())
-        .map_err(|_| finalization::unavailable())?;
     let runtime = inputs.host.runtime.clone();
-    Ok(UpdateService::new(
+    UpdateService::new(
         inputs.host.admin.epoch(),
-        std::sync::Arc::new(catalog),
+        std::sync::Arc::new(UpdateCatalog::running(settings, description)),
         std::sync::Arc::new(move || runtime.spawn_ledger()),
-    ))
+    )
 }
 #[cfg(target_os = "linux")]
 fn install_planned(
     inputs: &Inputs<'_>,
     handle: &crate::lifecycle::finalization::FinalizationHandle,
     context: &crate::lifecycle::product_exit::ProductExitContext,
+    settings: std::sync::Arc<crate::restart::public::RestartSettings>,
+    description: &core_launcher::handoff::HandoffDescription,
 ) -> Result<(), workbench_host::admin::AdminFailure> {
     use crate::restart::public::{LiveUndisposedAdmission, PublicRestartCoordinator};
     use std::sync::Arc;
     let current = Arc::new(
         core_launcher::handoff::CurrentElf::record().map_err(|_| finalization::unavailable())?,
     );
-    let targets = targets::build(context.options().config_dir().to_path_buf(), current)
-        .map_err(|_| finalization::unavailable())?;
+    let targets = targets::build(settings, current, description);
     let owner = finalization::ProductFinalizationOwner::new(inputs, handle.clone(), context)?;
     handle
         .install_environment_builder(finalization::environment)

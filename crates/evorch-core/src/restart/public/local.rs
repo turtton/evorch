@@ -30,34 +30,26 @@ pub struct Requirements {
     pub protocol: u32,
     pub platform: String,
 }
-struct Catalog {
-    settings: Option<config::RestartConfig>,
-    revision: Revision,
-}
 /// Listing reads local config only: neither ELF hash nor probe is performed.
 pub struct LocalTargets {
-    directory: PathBuf,
+    settings: Arc<crate::restart::public::RestartSettings>,
     pub(super) current: Arc<core_launcher::handoff::CurrentElf>,
     requirements: Requirements,
     pub(super) limits: ProbeLimits,
-    catalog: Mutex<Catalog>,
 }
 impl LocalTargets {
+    /// `settings` is shared with the Update targets, which read the same file.
     pub fn new(
-        directory: PathBuf,
+        settings: Arc<crate::restart::public::RestartSettings>,
         current: Arc<core_launcher::handoff::CurrentElf>,
         requirements: Requirements,
         limits: ProbeLimits,
     ) -> Self {
         Self {
-            directory,
+            settings,
             current,
             requirements,
             limits,
-            catalog: Mutex::new(Catalog {
-                settings: None,
-                revision: Revision(0),
-            }),
         }
     }
     async fn reload(self: &Arc<Self>) -> Result<(config::RestartConfig, Revision), AdminFailure> {
@@ -67,14 +59,10 @@ impl LocalTargets {
             .map_err(|_| failed())?
     }
     fn reload_sync(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
-        let settings =
-            config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
-        let mut catalog = self.catalog.lock().unwrap();
-        if catalog.settings.as_ref() != Some(&settings) {
-            catalog.revision = Revision(catalog.revision.get().checked_add(1).ok_or_else(failed)?);
-            catalog.settings = Some(settings.clone());
-        }
-        Ok((settings, catalog.revision))
+        self.settings.reload().map_err(|error| match error {
+            crate::restart::public::SettingsError::Invalid => invalid(),
+            crate::restart::public::SettingsError::Exhausted => failed(),
+        })
     }
     pub(super) async fn targets(
         self: &Arc<Self>,
@@ -223,12 +211,11 @@ impl LocalTargets {
         Ok(())
     }
     pub(super) fn matches(&self, binding: &RestartBinding) -> bool {
-        let catalog = self.catalog.lock().unwrap();
-        catalog.revision == binding.target_revision
-            && catalog
-                .settings
-                .as_ref()
-                .is_some_and(|settings| settings.target(binding.target_id.as_str()).is_ok())
+        self.settings.with_last(|settings, revision| {
+            revision == binding.target_revision
+                && settings
+                    .is_some_and(|settings| settings.target(binding.target_id.as_str()).is_ok())
+        })
     }
 }
 

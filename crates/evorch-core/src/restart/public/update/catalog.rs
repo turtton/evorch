@@ -1,4 +1,5 @@
 //! The Update entries of the local restart config, and the schema and platform a built core must fit.
+use crate::restart::public::RestartSettings;
 use config::RestartTargetConfig;
 use core_launcher::handoff::ProbeLimits;
 use std::{
@@ -15,51 +16,56 @@ pub(super) struct UpdatePlan {
     pub(super) hold_secs: u32,
 }
 
-pub(super) struct Unavailable;
+pub(in crate::restart::public) struct Unavailable;
 
 pub struct UpdateCatalog {
-    directory: PathBuf,
+    settings: Arc<RestartSettings>,
     running_schema: u32,
     platform: String,
     pub(super) limits: ProbeLimits,
 }
 
 impl UpdateCatalog {
+    /// `settings` is shared with the planned-restart targets, which read the same file.
     pub fn new(
-        directory: PathBuf,
+        settings: Arc<RestartSettings>,
         running_schema: u32,
         platform: String,
         limits: ProbeLimits,
     ) -> Self {
         Self {
-            directory,
+            settings,
             running_schema,
             platform,
             limits,
         }
     }
 
-    pub fn running(directory: PathBuf) -> Result<Self, workbench_host::bootstrap::BootstrapError> {
-        let description = crate::handoff_description::describe()?;
-        Ok(Self::new(
-            directory,
+    /// Checked against the schema and platform of this core's own description.
+    pub fn running(
+        settings: Arc<RestartSettings>,
+        description: &core_launcher::handoff_description::HandoffDescription,
+    ) -> Self {
+        Self::new(
+            settings,
             description.schema.maximum,
-            description.platform,
+            description.platform.clone(),
             ProbeLimits::default(),
-        ))
+        )
     }
 
     /// Every call reads the file again: a target saved after the core started is usable at once.
     async fn settings(self: &Arc<Self>) -> Result<config::RestartConfig, Unavailable> {
-        let owner = self.clone();
-        tokio::task::spawn_blocking(move || {
-            config::Config::load_restart_settings(&owner.directory).map_err(|_| Unavailable)
-        })
-        .await
-        .map_err(|_| Unavailable)?
+        let settings = self.settings.clone();
+        tokio::task::spawn_blocking(move || settings.reload().map(|(settings, _)| settings))
+            .await
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)
     }
 
-    pub(super) async fn update_targets(self: &Arc<Self>) -> Result<Vec<String>, Unavailable> {
+    pub(in crate::restart::public) async fn update_targets(
+        self: &Arc<Self>,
+    ) -> Result<Vec<String>, Unavailable> {
         let settings = self.settings().await?;
         Ok(settings
             .targets
@@ -92,7 +98,7 @@ impl UpdateCatalog {
     }
 
     pub(super) fn directory(&self) -> &Path {
-        &self.directory
+        self.settings.directory()
     }
     pub(super) fn running_schema(&self) -> u32 {
         self.running_schema
