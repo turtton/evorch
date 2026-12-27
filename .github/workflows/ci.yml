@@ -1652,16 +1652,25 @@ jobs:
           --test planned_shutdown_watchdog_composition
           -E 'package(=evorch-core) & binary(=planned_shutdown_watchdog_composition)'
           --success-output immediate --no-tests fail
-      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions,
-      # the Mach-O identity of CurrentElf and of a target, and this build refused as a
-      # planned-restart target before capture.
+      # ADR 0054 step 4: the probe's process-group supervisor against test-only descriptions and
+      # the Mach-O identity of CurrentElf and of a target. Step 6: this build's own description
+      # read by the Update probe.
       - name: Probe and targets on macOS
         run: >-
           cargo nextest run --locked $LIFECYCLE_SELECTION
-          --lib --test probe_darwin --test darwin_restart_target
+          --lib --test probe_darwin --test darwin_update_probe
           -E '(package(=core-launcher) & ((kind(lib) & test(/^handoff::tests::/))
           | binary(=probe_darwin)))
-          | (package(=evorch-core) & binary(=darwin_restart_target))'
+          | (package(=evorch-core) & binary(=darwin_update_probe))'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 6 (D3): the core's Update leaf, its resolver, and an Update request through
+      # the core's ingress.
+      - name: Update leaf on macOS
+        run: >-
+          cargo nextest run --locked $LIFECYCLE_SELECTION --lib
+          -E 'package(=evorch-core) & kind(lib) & (test(/^restart::public::update::/)
+          | test(/^restart::public::resolver::/)
+          | test(/^unix::tests::an_update_request_reaches_the_service_only_from_a_hello_that_declared_the_desktop$/))'
           --success-output immediate --no-tests fail
       # ADR 0054 step 5: the reader stops under a signal flood (in darwin_primitives above) and
       # a serving core refuses a --launch-fd it did not inherit before any entry descriptor exists.

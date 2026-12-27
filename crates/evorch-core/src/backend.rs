@@ -33,7 +33,7 @@ pub struct HostBackend {
     web_clients: Mutex<Option<workbench_web::ActivityObserver>>,
     web_deliveries: workbench_web::RestartTasks,
     endpoint: endpoint::Endpoint,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     update: std::sync::OnceLock<Arc<crate::restart::public::UpdateService>>,
     #[cfg(test)]
     pub(crate) blocking_hooks: Mutex<crate::blocking::testing::Hooks>,
@@ -104,7 +104,7 @@ impl HostBackend {
             web_clients: Mutex::new(None),
             web_deliveries: Default::default(),
             endpoint: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             update: Default::default(),
             #[cfg(test)]
             blocking_hooks: Default::default(),
@@ -130,7 +130,7 @@ impl HostBackend {
     }
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             if let Some(update) = self.update.get() {
                 update.cancel();
@@ -139,7 +139,7 @@ impl HostBackend {
         self.endpoint.stop();
     }
     /// Registered once by the restart composition; absent where restart is not installed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn install_update(&self, service: Arc<crate::restart::public::UpdateService>) {
         let _ = self.update.set(service);
     }
@@ -526,7 +526,10 @@ impl HostBackend {
         body: &RequestBody,
         context: &IngressContext,
     ) -> Option<Result<ReplyPayload, WorkbenchError>> {
-        #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+        #[cfg_attr(
+            not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+            allow(unused_imports)
+        )]
         use workbench_protocol::{
             commands::{Command, CommandReply, CommandResult},
             namespaces::lifecycle::{
@@ -544,7 +547,7 @@ impl HostBackend {
             }
             _ => return None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             let Some(update) = self.update.get() else {
                 return Some(Err(error(
@@ -566,12 +569,12 @@ impl HostBackend {
                 }),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         {
             let _ = (command, context);
             Some(Err(error(
                 ErrorCode::UnsupportedCapability,
-                "update requires Linux",
+                "update requires Linux or macOS on Apple Silicon",
             )))
         }
     }

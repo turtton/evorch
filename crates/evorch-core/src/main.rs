@@ -45,16 +45,32 @@ fn run() -> Result<(), BootstrapError> {
     #[cfg(target_os = "linux")]
     let mask = Arc::new(core_instance::handoff::BlockedShutdownSignals::at_entry()?);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let args = args::parse(std::env::args().skip(1))?;
-    // Only serving adopts the descriptor; the one-shot diagnostics ignore it.
+    let entry = core_instance::handoff::entry::EntryOptions::parse(std::env::args_os().skip(1))?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let (args::Mode::Serve, Some(fd)) = (&args.mode, args.launch_fd) {
+    if !matches!(entry.mode, core_instance::handoff::entry::BootMode::Cold) {
+        return Err("a planned handoff is not available on this platform".into());
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let describe = entry.describe;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let args = args::parse(
+        entry
+            .args
+            .into_iter()
+            .map(|arg| arg.into_string().map_err(|_| "invalid UTF-8 option"))
+            .collect::<Result<Vec<_>, _>>()?,
+    )?;
+    // Only serving adopts the descriptor; the one-shot diagnostics and the self-description
+    // ignore it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let (false, args::Mode::Serve, Some(fd)) = (describe, &args.mode, args.launch_fd) {
         LaunchGuard::inherited_at_entry(fd)?;
     }
     // The shutdown signals blocked and the watchdog's kqueue registered while single-threaded,
-    // only when serving: the stdio relay and the one-shot modes keep the default termination.
+    // only when serving: the stdio relay, the self-description and the one-shot modes keep the
+    // default termination.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let mask = masks_shutdown_signals(&args.mode)
+    let mask = (!describe && masks_shutdown_signals(&args.mode))
         .then(evorch_core::lifecycle::signals::BlockedShutdownSignals::at_entry)
         .transpose()?
         .map(Arc::new);
@@ -121,6 +137,16 @@ fn run() -> Result<(), BootstrapError> {
             &evorch_core::handoff_description::describe_with_verified_identity(format!(
                 "sha256:{sha256}"
             ))?,
+        )?;
+        println!();
+        return Ok(());
+    }
+    // The identity is the Mach-O pinned at entry; no guard hashes the image on aarch64-darwin.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if describe {
+        serde_json::to_writer(
+            std::io::stdout(),
+            &evorch_core::handoff_description::describe()?,
         )?;
         println!();
         return Ok(());
@@ -307,6 +333,8 @@ async fn serve(
     let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let inputs = inputs.with_stop(lifecycle.stop_handle());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let inputs = inputs.with_config_dir(exit.options().config_dir());
     evorch_core::admin_composition::install(&inputs);
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     backend.finish_cold_startup();

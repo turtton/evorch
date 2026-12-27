@@ -563,7 +563,7 @@ async fn cancelled_job_is_logged_and_remains_a_connection_task_failure() {
 
 // An update request is the one request a connection that merely omitted `local_surface`
 // must not make, although the ingress reads an omitted surface as the desktop.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn an_update_request_reaches_the_service_only_from_a_hello_that_declared_the_desktop() {
     use crate::restart::public::{UpdateCatalog, UpdateService};
