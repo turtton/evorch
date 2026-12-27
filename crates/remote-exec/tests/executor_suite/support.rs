@@ -57,6 +57,14 @@ pub fn development_manifest() -> Value {
     let digest = manifest["helper"]["sha256"].as_str().unwrap().to_owned();
     manifest["purpose"] = "development".into();
     manifest["helper"]["file"] = format!(".evorch-guard/{digest}/evorch-process-guard").into();
+    // The host's bundle may be a distribution one, whose recipe the guard accepts only for
+    // that purpose.
+    let mut recipe = vec!["build", "--locked"];
+    if manifest["helper"]["profile"] == "release" {
+        recipe.push("--release");
+    }
+    recipe.extend(["-p", "process-guard", "--bin", "evorch-process-guard"]);
+    manifest["helper"]["build_args"] = json!(recipe);
     manifest["callers"] = json!([
         {"role": "core", "file": "evorch-core", "size_bytes": 1, "sha256": digest}
     ]);
