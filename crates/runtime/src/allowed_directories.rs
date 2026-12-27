@@ -7,9 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
+use event_bus::{PresentedInput, PresentedInputKind};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_loop::LoopState;
+use crate::agent_loop::presented_inputs::{source, summary_line};
 
 const SECTION_PREFIX: &str = "Allowed directories (evorch): ";
 const UPDATE_PREFIX: &str = "[workspace update]";
@@ -542,6 +544,13 @@ impl LoopState {
         if let Some(text) = self.told_directories.update(current) {
             self.context.push_user(&text);
             self.publish_message_count();
+            // The entries follow the heading line.
+            let entries = text.lines().skip(1).collect::<Vec<_>>().join(", ");
+            let source = PresentedInput {
+                summary: summary_line(&entries),
+                ..source(PresentedInputKind::WorkspaceUpdate)
+            };
+            self.present_input(source, &text);
         }
     }
 }

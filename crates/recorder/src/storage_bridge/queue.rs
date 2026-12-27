@@ -1,9 +1,9 @@
-//! Bound both the queued event count and bytes between the bus and the storage writer, and cut
-//! oversized accepted responses into storable rows.
+//! Bound both the queued event count and bytes between the bus and the storage writer, cut
+//! oversized accepted responses into storable rows, and shorten oversized display copies.
 
 use std::{io, sync::Arc, time::Duration};
 
-use event_bus::{Event, EventKind, MessageEvent};
+use event_bus::{Event, EventKind, MessageEvent, PresentedInput};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::{PersistencePolicy, StorageBridgeMonitor, WriteRequest, monitor::PendingRegistration};
@@ -217,6 +217,16 @@ pub(super) fn split_oversize(
         EventKind::Message(MessageEvent::ReasoningCompleted { run_id, text }) => {
             (run_id.as_str(), text, Rows::Observations)
         }
+        // A display copy becomes one shorter row: the conversation keeps the full text.
+        EventKind::Message(MessageEvent::InputPresented {
+            run_id,
+            source,
+            text,
+        }) => {
+            let shortened =
+                shorten_display_copy(event, run_id, source, text, max_event_bytes, redactor);
+            return shortened.map(|event| vec![event]);
+        }
         _ => return None,
     };
     let limit = max_event_bytes;
@@ -253,6 +263,46 @@ pub(super) fn split_oversize(
             })
             .collect(),
     )
+}
+
+/// Cuts the text of an oversized `InputPresented` to what one row holds and records its full
+/// size. None leaves the event as it is: it fits, or storage has to refuse it whole, because the
+/// text holds a secret or not even an empty copy fits.
+fn shorten_display_copy(
+    event: &Event,
+    run_id: &str,
+    source: &PresentedInput,
+    text: &str,
+    limit: usize,
+    redactor: &secret_guard::SecretRedactor,
+) -> Option<Event> {
+    if json_len(&event.kind) <= limit || redactor.detect(text).is_some() {
+        return None;
+    }
+    let copy = |part: &str| {
+        EventKind::Message(MessageEvent::InputPresented {
+            run_id: run_id.to_owned(),
+            source: PresentedInput {
+                truncated_from_bytes: Some(text.len() as u64),
+                ..source.clone()
+            },
+            text: part.to_owned(),
+        })
+    };
+    let room = limit.checked_sub(json_len(&copy("")))?;
+    let mut used = 0;
+    let end = text
+        .char_indices()
+        .find(|(_, c)| {
+            used += json_char_len(*c);
+            used > room
+        })
+        .map_or(text.len(), |(index, _)| index);
+    let kind = copy(&text[..end]);
+    (json_len(&kind) <= limit).then(|| Event {
+        meta: event.meta.clone(),
+        kind,
+    })
 }
 
 #[cfg(test)]

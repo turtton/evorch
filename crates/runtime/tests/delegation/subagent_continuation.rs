@@ -2,7 +2,10 @@
 //! parent's current authority, unless the operator stopped or cancelled it.
 use crate::support;
 
-use event_bus::{AgentMessageKind, AgentRunPhase, EventBus};
+use event_bus::{
+    AgentMessageKind, AgentRunPhase, EventBus, EventKind, EventReceiver, MessageEvent,
+    PresentedInputKind,
+};
 use providers::FinishReason;
 use runtime::{AgentRuntime, Role, RunConfig, RunId, RunRestoreFailure, RunStore, RuntimeError};
 use std::sync::Arc;
@@ -76,6 +79,20 @@ impl Fixture {
         );
     }
 
+    /// The inputs published since the last call: their kind, sender and text.
+    fn presented(events: &mut EventReceiver) -> Vec<(PresentedInputKind, Option<String>, String)> {
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Message(MessageEvent::InputPresented { source, text, .. }) => {
+                    Some((source.kind, source.sender_run_id, text))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn send(&self, text: &str) -> Result<String, RuntimeError> {
         self.runtime
             .send_agent_message(self.parent, self.child, AgentMessageKind::Send, text, None)
@@ -106,8 +123,9 @@ async fn parent_message_continues_a_finished_child_with_its_history() {
         "owner-free child history must be restorable"
     );
     // When: the parent sends a follow-up.
+    let mut events = fixture.runtime.event_bus().subscribe();
     fixture.child_gate.notify_one();
-    fixture.send("follow up").unwrap();
+    let first = fixture.send("follow up").unwrap();
     // Then: the same child continues with its earlier result in context.
     assert_eq!(
         fixture.runtime.wait(fixture.child).await.unwrap(),
@@ -116,6 +134,43 @@ async fn parent_message_continues_a_finished_child_with_its_history() {
     let request = fixture.last_request().await;
     assert!(request.contains("first result"), "{request}");
     assert!(request.contains("follow up"), "{request}");
+    // And the message that woke it is shown once, as the text the request carries.
+    let parent = Some(fixture.parent.to_string());
+    let wake = |id: &str, body: &str| {
+        format!(
+            "[agent-message id={id} from={} kind=send]\n{body}",
+            fixture.parent
+        )
+    };
+    assert_eq!(
+        Fixture::presented(&mut events),
+        [(
+            PresentedInputKind::Send,
+            parent.clone(),
+            wake(&first, "follow up")
+        )]
+    );
+    // A second restore shows only its own message, not the one already in the history.
+    fixture
+        .model
+        .add_keyed(
+            "CHILD",
+            [Ok(text_response(
+                "second follow-up handled",
+                FinishReason::Stop,
+            ))],
+        )
+        .await;
+    fixture.child_gate.notify_one();
+    let second = fixture.send("once more").unwrap();
+    assert_eq!(
+        fixture.runtime.wait(fixture.child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    assert_eq!(
+        Fixture::presented(&mut events),
+        [(PresentedInputKind::Send, parent, wake(&second, "once more"))]
+    );
     fixture.shutdown().await;
 }
 

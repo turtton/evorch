@@ -827,8 +827,13 @@ impl RunFold {
     ) -> Result<(), storage::StorageError> {
         let at = wall_clock_ns(row.event.meta.wall_clock);
         self.merge(row.id, at, inputs, emit);
-        // The model answers only after its calls: what still runs here never completes.
-        let response = matches!(row.event.kind, EventKind::Message(_));
+        // The model answers only after its calls: what still runs here never completes. An
+        // input shown in the transcript is no answer of the model.
+        let response = matches!(
+            &row.event.kind,
+            EventKind::Message(message)
+                if !matches!(message, MessageEvent::InputPresented { .. })
+        );
         if response && !self.held.is_empty() {
             self.place_at_response(emit);
         }

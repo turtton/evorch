@@ -101,9 +101,12 @@ async fn waiting_and_done_use_harness_receipts_without_lane_credit_or_human_auth
     let (run, host) = f.lead().await;
     let n = notice(&f, 1, 42, PrNoticeMode::Manual);
     let before = f.credits(run);
+    let mut published = f.runtime.event_bus().subscribe();
     delivered(&f).await;
     f.phase(run, AgentRunPhase::Waiting).await;
     assert_eq!(occurrences(&f, run, 1), 1);
+    let first_text = harness_texts(&f, run).remove(0);
+    assert_eq!(presented(&mut published), [(pr_source(&n), first_text)]);
     assert_eq!(phase(&f, &n), PrNoticePhase::Adopted);
     internal(&f, run);
     assert_eq!(f.credits(run), before);
@@ -119,6 +122,9 @@ async fn waiting_and_done_use_harness_receipts_without_lane_credit_or_human_auth
     delivered(&f).await;
     f.runtime.wait(run).await.unwrap();
     assert_eq!(occurrences(&f, run, 2), 1);
+    // The restored run is shown the new notice only.
+    let second_text = harness_texts(&f, run).remove(1);
+    assert_eq!(presented(&mut published), [(pr_source(&n), second_text)]);
     assert_eq!(phase(&f, &n), PrNoticePhase::Adopted);
     assert_eq!(host.restores.load(Ordering::SeqCst), 1);
     internal(&f, run);
@@ -176,11 +182,57 @@ async fn failed_restore_admission_retries_same_notice_without_explicit_resume() 
     assert_eq!(host.restores.load(Ordering::SeqCst), 2);
 }
 
+/// The inputs published since the last call: their source and text.
+fn presented(events: &mut event_bus::EventReceiver) -> Vec<(event_bus::PresentedInput, String)> {
+    events
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Message(event_bus::MessageEvent::InputPresented {
+                source, text, ..
+            }) => Some((source, text)),
+            _ => None,
+        })
+        .collect()
+}
+/// The saved conversation's harness notices, in order.
+fn harness_texts(f: &Fixture, run: RunId) -> Vec<String> {
+    let record = f
+        .runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_record(run)
+        .unwrap()
+        .unwrap();
+    let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    messages
+        .into_iter()
+        .flat_map(|message| message.content)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if text.starts_with("[harness-notice") => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+fn pr_source(notice: &PrNotice) -> event_bus::PresentedInput {
+    event_bus::PresentedInput {
+        topic: Some("pr_checks_failed".into()),
+        summary: Some(format!(
+            "github.com/owner/repo#{}: checks failed",
+            notice.key.number
+        )),
+        item_id: Some(notice.notice_id.clone()),
+        ..crate::agent_loop::presented_inputs::source(event_bus::PresentedInputKind::HarnessNotice)
+    }
+}
 #[tokio::test]
 async fn commit_failure_retries_same_id_and_ack_failure_never_reappends() {
     let mut f = Fixture::new();
     let (run, _) = f.lead().await;
     let n = notice(&f, 1, 42, PrNoticeMode::Auto);
+    let mut published = f.runtime.event_bus().subscribe();
     f.sql("CREATE TRIGGER fail_pr_receipt BEFORE INSERT ON host_input_receipts WHEN json_extract(NEW.provenance_json,'$.kind')='harness_notice' BEGIN SELECT RAISE(ABORT,'injected'); END;");
     assert_eq!(
         f.runtime
@@ -191,6 +243,7 @@ async fn commit_failure_retries_same_id_and_ack_failure_never_reappends() {
     );
     assert_eq!(phase(&f, &n), PrNoticePhase::Ready);
     assert_eq!(occurrences(&f, run, 1), 0);
+    assert_eq!(presented(&mut published), [], "nothing was adopted");
     let policy = f.storage.handle().pr_auto_fix_state(key(42)).unwrap();
     assert_eq!((policy.used, policy.reserved), (0, 1));
     f.sql("DROP TRIGGER fail_pr_receipt; CREATE TRIGGER fail_pr_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' AND NEW.source_kind='pull_request_checks_failed' BEGIN SELECT RAISE(ABORT,'injected'); END;");
@@ -203,6 +256,11 @@ async fn commit_failure_retries_same_id_and_ack_failure_never_reappends() {
     f.phase(run, AgentRunPhase::Waiting).await;
     assert_eq!(phase(&f, &n), PrNoticePhase::Adopted);
     assert_eq!(occurrences(&f, run, 1), 1);
+    let adopted: Vec<_> = harness_texts(&f, run)
+        .into_iter()
+        .map(|text| (pr_source(&n), text))
+        .collect();
+    assert_eq!(presented(&mut published), adopted);
     let policy = f.storage.handle().pr_auto_fix_state(key(42)).unwrap();
     assert_eq!((policy.used, policy.reserved), (1, 0));
     f.sql("DROP TRIGGER fail_pr_ack;");
@@ -215,7 +273,140 @@ async fn commit_failure_retries_same_id_and_ack_failure_never_reappends() {
             .is_empty()
     );
     assert_eq!(occurrences(&f, run, 1), 1);
+    assert_eq!(presented(&mut published), [], "the receipt is kept");
     internal(&f, run);
+    f.runtime.cancel(run).unwrap();
+    f.runtime.wait(run).await.unwrap();
+}
+/// Two notices a cluster journaled for a lane of the lead, accepted by this core.
+fn accept_cluster_notices(f: &Fixture) {
+    use sha2::{Digest, Sha256};
+    use storage::federation_link::*;
+    let h = f.storage.handle();
+    f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
+    let binding = h
+        .federation_ensure_binding("homelab".into(), "ctx".into(), "evorch".into())
+        .unwrap();
+    h.federation_open_intent(NewFedLane {
+        lane_id: "fed-lane-shown".into(),
+        lead_thread_id: "delivery-lead".into(),
+        creation_key: "shown".into(),
+        request_hash: "hash".into(),
+        binding_id: binding.clone(),
+        remote_project_id: "project".into(),
+        policy: "attached".into(),
+        objective_preview: "work".into(),
+        open_payload_json: "{}".into(),
+        at_ns: 5,
+    })
+    .unwrap();
+    h.federation_register_result(
+        binding.clone(),
+        Registration {
+            instance_id: "instance".into(),
+            head_seq: 0,
+            anchor: None,
+        },
+        1,
+    )
+    .unwrap();
+    let rows = (1..=2)
+        .map(|seq| {
+            let body = serde_json::json!({
+                "kind": "ready", "lane_id": "remote", "local_lane_id": "fed-lane-shown",
+                "summary": format!("notice {seq}"),
+            })
+            .to_string();
+            IncomingRow {
+                seq,
+                notice_id: format!("notice-{seq}"),
+                remote_lane_id: "remote".into(),
+                local_lane_id: "fed-lane-shown".into(),
+                kind: "ready".into(),
+                terminal: false,
+                body_sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
+                body_json: body,
+            }
+        })
+        .collect();
+    let page = IncomingPage {
+        head_seq: 2,
+        anchor: None,
+        rows,
+    };
+    assert!(matches!(
+        h.federation_accept_page(binding, 0, "instance".into(), page, 1)
+            .unwrap(),
+        AcceptOutcome::Accepted { rows: 2, .. }
+    ));
+}
+/// The receipts announced since the last call, and the presented inputs.
+fn announced(
+    events: &mut event_bus::EventReceiver,
+) -> (Vec<String>, Vec<(event_bus::PresentedInput, String)>) {
+    let mut receipts = Vec::new();
+    let mut shown = Vec::new();
+    for event in events.drain_pending_snapshot() {
+        match event.kind {
+            EventKind::Lifecycle(LifecycleEvent::HarnessNoticeDelivered {
+                notification_id,
+                ..
+            }) => receipts.push(notification_id),
+            EventKind::Message(event_bus::MessageEvent::InputPresented {
+                source, text, ..
+            }) => shown.push((source, text)),
+            _ => {}
+        }
+    }
+    (receipts, shown)
+}
+#[tokio::test]
+async fn cluster_notices_are_presented_once_after_their_receipt_commits() {
+    let mut f = Fixture::new();
+    let (run, _) = f.lead().await;
+    accept_cluster_notices(&f);
+    let mut published = f.runtime.event_bus().subscribe();
+    f.sql("CREATE TRIGGER fail_fed_receipt BEFORE INSERT ON host_input_receipts WHEN json_extract(NEW.provenance_json,'$.kind')='harness_notice' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+    assert_eq!(
+        f.runtime
+            .drive_lane_deliveries("delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::StorageFailed)
+    );
+    assert_eq!(announced(&mut published), (vec![], vec![]));
+    f.sql("DROP TRIGGER fail_fed_receipt; CREATE TRIGGER fail_fed_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+    assert!(
+        f.runtime
+            .drive_lane_deliveries("delivery-lead")
+            .await
+            .is_err()
+    );
+    f.phase(run, AgentRunPhase::Waiting).await;
+    let (receipts, rows) = announced(&mut published);
+    let expected: Vec<_> = receipts
+        .iter()
+        .zip(harness_texts(&f, run))
+        .map(|(id, text)| {
+            let source = event_bus::PresentedInput {
+                topic: Some("ready".into()),
+                summary: Some("ready homelab".into()),
+                lane_id: Some("fed-lane-shown".into()),
+                item_id: Some(id.clone()),
+                ..crate::agent_loop::presented_inputs::source(
+                    event_bus::PresentedInputKind::HarnessNotice,
+                )
+            };
+            (source, text)
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(rows, expected);
+    // Received notices are acknowledged later without being added or shown again.
+    f.sql("DROP TRIGGER fail_fed_ack;");
+    f.runtime.drive_pending_lane_deliveries().await.unwrap();
+    assert_eq!(announced(&mut published), (vec![], vec![]));
+    assert_eq!(harness_texts(&f, run).len(), 2);
     f.runtime.cancel(run).unwrap();
     f.runtime.wait(run).await.unwrap();
 }
