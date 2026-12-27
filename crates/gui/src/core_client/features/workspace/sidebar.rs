@@ -814,7 +814,9 @@ fn title(
                 web_dom::consume_key_any(ui.ctx(), egui::Modifiers::NONE, egui::Key::Escape);
             (cancelled, line.edit.submitted || line.blurred)
         } else {
-            let field = ui.add(egui::TextEdit::singleline(text).desired_width(width));
+            let field = ui
+                .add(egui::TextEdit::singleline(text).desired_width(width))
+                .accessible_name("Rename thread");
             if focus {
                 field.request_focus();
             }
@@ -838,12 +840,14 @@ fn title(
         // The field as it was confirmed, off and with a spinner for its text.
         let mut text = title.to_owned();
         let width = ui.available_width();
-        let field = ui.add_enabled(
-            false,
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(width)
-                .text_color(egui::Color32::TRANSPARENT),
-        );
+        let field = ui
+            .add_enabled(
+                false,
+                egui::TextEdit::singleline(&mut text)
+                    .desired_width(width)
+                    .text_color(egui::Color32::TRANSPARENT),
+            )
+            .accessible_name("Rename thread");
         button_spinner(ui, &field, progress);
         return;
     }

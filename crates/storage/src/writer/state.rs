@@ -308,6 +308,7 @@ pub(super) fn run_writer_with_index(
                         &state.conn,
                         &new,
                         &link,
+                        None,
                         &state.config.hard_limits,
                         &mut state.accounting,
                     )

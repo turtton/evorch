@@ -26,6 +26,8 @@ use workbench_protocol::namespaces::{
 };
 use workbench_protocol::queries::{Query, QueryReply};
 
+#[path = "lane_continuation/agent_input_rows.rs"]
+mod agent_input_rows;
 #[path = "lane_continuation/agent_input_upgrade.rs"]
 mod agent_input_upgrade;
 #[path = "lane_continuation/close_archive.rs"]

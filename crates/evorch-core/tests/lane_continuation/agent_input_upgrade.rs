@@ -42,7 +42,7 @@ fn history_query(thread: &str, run: Option<RunId>) -> RequestBody {
 }
 
 impl Core {
-    fn history(&self, thread: &str, run: Option<RunId>) -> Vec<CommittedMessage> {
+    pub(super) fn history(&self, thread: &str, run: Option<RunId>) -> Vec<CommittedMessage> {
         let reply = self.request("history", history_query(thread, run));
         let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::CommittedHistory(
             page,
@@ -67,7 +67,7 @@ impl Core {
     }
 
     /// Waits for the child `parent` delegates to, until it and its parent are both idle.
-    async fn idle_child_of(&mut self, parent: RunId) -> RunId {
+    pub(super) async fn idle_child_of(&mut self, parent: RunId) -> RunId {
         let parent = parent.to_string();
         let mut child = None;
         let mut idle = std::collections::HashSet::new();
@@ -104,7 +104,7 @@ impl Core {
 
     /// Receives events until `run` was sent a request containing `needle` and its turn is over.
     /// A child restored by its parent's message ends after that turn instead of waiting again.
-    async fn turn_with(&mut self, run: RunId, needle: &str) {
+    pub(super) async fn turn_with(&mut self, run: RunId, needle: &str) {
         let run = run.to_string();
         loop {
             if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
@@ -165,6 +165,8 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     // build; only its schema and index have to be put back.
     {
         let db = sql(&config_dir);
+        db.execute_batch(include_str!("../../../storage/undo/undo_v124.sql"))
+            .unwrap();
         db.execute_batch(include_str!("../../../storage/undo/undo_v123.sql"))
             .unwrap();
         db.execute_batch("PRAGMA user_version=122").unwrap();
@@ -202,7 +204,7 @@ async fn a_chat_root_a_waiting_child_and_a_lane_resume_over_a_database_without_a
     let mut core = Core::boot_in(dir, 0, None).await;
     {
         let db = sql(&core.config_dir);
-        assert_eq!(number(&db, "PRAGMA user_version"), 123);
+        assert_eq!(number(&db, "PRAGMA user_version"), 124);
         assert_eq!(
             number(&db, "SELECT reducer_version FROM history_control"),
             9
