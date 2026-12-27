@@ -32,7 +32,7 @@ struct Stat {
     start: u64,
 }
 
-/// One read of `/proc/<pid>/stat`: `Ok(None)` when the process does not exist (any more),
+/// One read of `/proc/<pid>/stat`: `Ok(None)` when the process is gone, dead or a zombie,
 /// `Err` when it cannot be observed (permission, I/O, an unparsable line). The command name
 /// may hold spaces and parentheses, so the fields are counted after its last `)`.
 #[cfg(target_os = "linux")]
@@ -44,16 +44,42 @@ fn read_stat(pid: u32) -> Result<Option<Stat>, String> {
         }
         Err(e) => return Err(format!("pid {pid}: cannot read stat: {e}")),
     };
+    parse_stat(pid, &stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat(pid: u32, stat: &str) -> Result<Option<Stat>, String> {
     let bad = || format!("pid {pid}: unparsable stat {stat:?}");
     let rest = &stat[stat.rfind(')').ok_or_else(bad)? + 1..];
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let field = |i: usize| fields.get(i).ok_or_else(bad);
+    // A process can exit mid-scan and report a detached process group (-1).
+    let state = field(0)?.parse::<char>().map_err(|_| bad())?;
+    if matches!(state, 'X' | 'Z') {
+        return Ok(None);
+    }
     Ok(Some(Stat {
-        state: field(0)?.chars().next().ok_or_else(bad)?,
+        state,
         ppid: field(1)?.parse().map_err(|_| bad())?,
         pgid: field(2)?.parse().map_err(|_| bad())?,
         start: field(19)?.parse().map_err(|_| bad())?,
     }))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exited_processes_are_gone_but_live_stat_errors_surface() {
+    let parse = |fields: &str| {
+        let line = format!(
+            "28336 (MainThread) {fields} 0 -1 4228108 16182 0 0 0 35 7 0 0 20 0 0 0 118679"
+        );
+        parse_stat(28336, &line)
+    };
+    assert!(parse("X 0 -1 -1").unwrap().is_none());
+    assert!(parse("Z 1 42 42").unwrap().is_none());
+    assert!(parse("S 0 -1 -1").is_err());
+    let stat = parse("S 1 42 42").unwrap().unwrap();
+    assert_eq!((stat.ppid, stat.pgid, stat.start), (1, 42, 118679));
 }
 
 /// `root` and everything below it by parent links, plus every process in its process group
