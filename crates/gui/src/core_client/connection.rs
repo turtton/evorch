@@ -53,7 +53,9 @@ use tokio::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
 use workbench_client::WorkbenchClient;
 use workbench_client::{ClientError, Subscription, TransportError};
-use workbench_protocol::namespaces::{ApprovalsQuery, ApprovalsReply, ExecutionCommand};
+use workbench_protocol::namespaces::{
+    ApprovalsQuery, ApprovalsReply, ExecutionCommand, ExecutionQuery,
+};
 use workbench_protocol::namespaces::{
     ProjectionEvent, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
 };
@@ -91,6 +93,8 @@ pub enum Action {
     ApprovalInput(workbench_protocol::views::ApprovalView),
     /// The lane reports around a question group the person is shown (read-only).
     QuestionContext(ThreadId, workbench_protocol::ids::QuestionGroupId),
+    /// The one read of the run of an accepted press that no event settled.
+    ReadClickTarget(super::click_ops::Reread),
     Upload {
         project: ProjectId,
         thread: ThreadId,
@@ -1135,7 +1139,7 @@ pub async fn serve(
                                 html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
                             },
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
-                            action @ (Action::History(..) | Action::Receipts(_) | Action::ShellOutput { .. } | Action::Body(_) | Action::ApprovalInput(_) | Action::QuestionContext(..)) => read_forwarded(&client, &shared, &ctx, action).await,
+                            action @ (Action::History(..) | Action::Receipts(_) | Action::ShellOutput { .. } | Action::Body(_) | Action::ApprovalInput(_) | Action::QuestionContext(..) | Action::ReadClickTarget(_)) => read_forwarded(&client, &shared, &ctx, action).await,
                             Action::Upload { project, thread, file } => {
                                 update(&shared, &ctx, |s| {
                                     let draft = s.attachment_draft(project, thread.as_str(), file);
@@ -2009,7 +2013,12 @@ async fn accepted(
             click: Some(click), ..
         } = &pending
         {
-            s.clicks.answered(click, s.projection);
+            s.clicks.answered(
+                click,
+                s.projection,
+                web_time::Instant::now(),
+                reply.run_id.clone(),
+            );
         }
         let (draft, takes_files, elsewhere) = match pending {
             Pending::Command {
@@ -2091,6 +2100,16 @@ async fn accepted(
             // wherever the person is. A refusal never gets here, so its draft stays a new one.
             // A command that created another thread leaves this one as it was.
             if !elsewhere {
+                // The core lists the thread only after its reply (#2103).
+                if let Some((project, _)) = s
+                    .new_conversations
+                    .iter()
+                    .find(|(_, new)| new.as_str() == thread)
+                    && !s.cache.threads.contains_key(thread.as_str())
+                {
+                    let project = project.clone();
+                    s.awaiting_threads.insert(thread.clone(), project);
+                }
                 s.new_conversations.retain(|_, new| new.as_str() != thread);
                 super::web_shell::drafts::forget_new_conversation(thread);
             }
@@ -2654,6 +2673,28 @@ fn failure_reason<T>(result: &Result<T, impl std::fmt::Display>) -> String {
     }
 }
 
+/// Reads the run a press was made on. Only the press learns the answer: the cache is left as the
+/// events made it.
+async fn click_read(
+    client: &impl CoreLink,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    read: super::click_ops::Reread,
+) {
+    use super::click_ops::Reading;
+    let query = Query::Execution(ExecutionQuery::GetRun(read.run));
+    let reading = match client.query(query).await {
+        Ok(_) => Reading::Read,
+        Err(ClientError::Server(refused)) if refused.code == ErrorCode::NotFound => {
+            Reading::NotFound
+        }
+        Err(_) => Reading::Failed,
+    };
+    update(shared, ctx, |s| {
+        s.clicks.reread(&read.target, read.seq, reading)
+    });
+}
+
 /// The reads an admitted action asks of the core, on the connection that is live: a page of
 /// history, receipts, a shell job's output, a message body, an approval's input and the lane
 /// reports around a question. Shared by the desktop and the browser loops.
@@ -2668,6 +2709,7 @@ async fn read_forwarded(
             history::read(client, shared, ctx, thread, run, older).await
         }
         Action::Receipts(thread) => queue::read_receipts(client, shared, ctx, thread).await,
+        Action::ReadClickTarget(read) => click_read(client, shared, ctx, read).await,
         Action::ShellOutput {
             projection,
             request,

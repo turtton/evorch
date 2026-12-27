@@ -360,13 +360,36 @@ pub(crate) async fn events<B: WorkbenchBackend>(
         Ok(client) => client,
         Err(error) => return error_response(error.into(), None),
     };
-    let subscription = match state
-        .backend
-        .subscribe(client, Subscribe { scope, after }, context)
-        .await
-    {
-        Ok(subscription) => subscription,
-        Err(error) => return error_response(error, None),
+    // The permit stays with the subscribe until it returns, also when the browser has
+    // gone: reconnecting cannot start more subscribes than there are stream slots.
+    let backend = Arc::clone(&state.backend);
+    let handle = state.shared.tasks.spawn(async move {
+        let subscribe = Subscribe { scope, after };
+        (backend.subscribe(client, subscribe, context).await, slot)
+    });
+    let Ok(handle) = handle else {
+        return error_response(
+            WorkbenchError::new(
+                ErrorCode::Draining,
+                "restart task admission closed",
+                workbench_protocol::errors::RetryAdvice::Never,
+            ),
+            None,
+        );
+    };
+    let (subscription, slot) = match handle.await {
+        Ok((Ok(subscription), slot)) => (subscription, slot),
+        Ok((Err(error), _)) => return error_response(error, None),
+        Err(_) => {
+            return error_response(
+                WorkbenchError::new(
+                    ErrorCode::Internal,
+                    "internal error",
+                    workbench_protocol::errors::RetryAdvice::Never,
+                ),
+                None,
+            );
+        }
     };
     let BackendSubscription { started, events } = subscription;
     // A replay continues exactly from the cursor that was asked for; anything

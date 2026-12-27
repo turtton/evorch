@@ -358,6 +358,8 @@ pub struct ConversationIo<'a> {
     /// The conversations opened and not yet sent, by project: the selected thread is
     /// shown as the new-conversation screen only when it is the project's entry here.
     pub new_conversations: &'a BTreeMap<ProjectId, ThreadId>,
+    /// The new conversations the core accepted and has not listed yet (see [`Presence`]).
+    pub awaiting_threads: &'a BTreeMap<String, ProjectId>,
     /// The selected project's name, for the new-conversation screen's heading.
     pub project_name: &'a str,
     pub sending: &'a BTreeSet<String>,
@@ -392,7 +394,25 @@ pub struct ConversationIo<'a> {
     pub(crate) frame_at: web_time::Instant,
 }
 
+/// Where the core is with a thread: it accepts a first message before it lists the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    New,
+    Accepted,
+    Listed,
+}
+
 impl ConversationIo<'_> {
+    fn presence(&self, thread: &str) -> Presence {
+        if self.cache.threads.contains_key(thread) {
+            Presence::Listed
+        } else if self.awaiting_threads.contains_key(thread) {
+            Presence::Accepted
+        } else {
+            Presence::New
+        }
+    }
+
     fn can_send(&self, thread: &str) -> bool {
         super::can_send(
             self.sending,
@@ -2919,6 +2939,7 @@ mod tests {
             drafts: &mut drafts,
             attachment_drafts: &attachments,
             new_conversations: &new_conversations,
+            awaiting_threads: &Default::default(),
             project_name: "p",
             sending: &sending,
             loading_attachments: &loading,
@@ -3008,6 +3029,7 @@ mod tests {
                         drafts: &mut drafts,
                         attachment_drafts: &attachments,
                         new_conversations: &new_conversations,
+                        awaiting_threads: &Default::default(),
                         project_name: "p",
                         sending: &sending,
                         loading_attachments: &loading,
@@ -3086,6 +3108,7 @@ mod tests {
                         drafts: &mut drafts,
                         attachment_drafts: &attachments,
                         new_conversations: &new_conversations,
+                        awaiting_threads: &Default::default(),
                         project_name: "p",
                         sending: &sending,
                         loading_attachments: &loading,

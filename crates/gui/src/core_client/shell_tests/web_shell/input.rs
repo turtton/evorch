@@ -3,6 +3,8 @@
 use egui_kittest::kittest::{NodeT, Queryable};
 use workbench_protocol::{commands::Command, ids::RequestId, namespaces::ConversationCommand};
 
+use super::super::super::connection::click_support::{Answer, apply, deliver_action};
+use super::super::new_chat::listed;
 use super::*;
 use crate::core_client::web_shell::{
     dom::{self, fake::FakeDom},
@@ -1258,4 +1260,112 @@ mod auto_restart {
             "the press of thr-1's Continue must not continue another thread"
         );
     }
+}
+
+/// A phone on which the first message of a new conversation of evorch was just sent: the window,
+/// the new thread and the message as it left.
+fn first_message_on_a_phone() -> (Screen, FakeDom, MemoryDrafts, ThreadId, Action) {
+    dom::uninstall();
+    let dom = FakeDom::installed();
+    let drafts = MemoryDrafts::installed();
+    let mut screen = web_screen_from(PHONE, WebShell::default(), |shared| {
+        shared.web_outbox.activate();
+    });
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label_contains("evorch, ").click();
+    screen.settle();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label_contains("New conversation")
+        .click();
+    screen.settle();
+    screen.harness.run_steps(3);
+    let made =
+        screen.shared.lock().unwrap().new_conversations[&ProjectId::new("proj-1").unwrap()].clone();
+    dom.type_text(COMPOSER, "first words");
+    screen.harness.run_steps(3);
+    screen.settle();
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.run_steps(3);
+    let sent = std::iter::from_fn(|| screen.actions.try_recv().ok())
+        .find(|action| matches!(action, Action::Command { .. }))
+        .expect("the message left");
+    (screen, dom, drafts, made, sent)
+}
+
+fn missing(screen: &Screen) -> bool {
+    screen
+        .harness
+        .query_by_label("Conversation not found")
+        .is_some()
+}
+
+// Given: the first message of a new conversation on a phone
+// When: the core accepts it before or after it lists the thread
+// Then: the page never says the conversation is not found
+#[test]
+fn an_accepted_conversation_is_not_reported_missing_on_a_phone() {
+    for events_first in [false, true] {
+        let (mut screen, _dom, _drafts, made, sent) = first_message_on_a_phone();
+        let list = |screen: &mut Screen| {
+            let event = listed(screen, made.as_str());
+            apply(&screen.shared, vec![event]);
+            screen.harness.run_steps(4);
+            assert!(!missing(screen), "events first: {events_first}");
+        };
+        if events_first {
+            list(&mut screen);
+        }
+        deliver_action(&screen.shared, &screen.harness.ctx, sent, Answer::Accept);
+        screen.harness.run_steps(4);
+        assert!(!missing(&screen), "events first: {events_first}");
+        if !events_first {
+            list(&mut screen);
+        }
+    }
+}
+
+// Given: a new conversation the core accepted and has not listed
+// When: the person opens another conversation and comes back to the new one's address
+// Then: the new conversation is the one on screen, and no message goes to the other one, before
+//       or after the thread is listed
+#[test]
+fn the_address_of_an_accepted_conversation_leads_back_to_it_before_it_is_listed() {
+    let (mut screen, dom, _drafts, made, sent) = first_message_on_a_phone();
+    deliver_action(&screen.shared, &screen.harness.ctx, sent, Answer::Accept);
+    screen.harness.run_steps(4);
+    for thread in [ThreadId::new("thr-1").unwrap(), made.clone()] {
+        screen
+            .harness
+            .state_mut()
+            .web_shell_mut()
+            .unwrap()
+            .go(Route::Conversation(thread.clone()));
+        screen.harness.run_steps(6);
+        assert_eq!(screen.harness.state().selected.as_ref(), Some(&thread));
+    }
+
+    dom.type_text(COMPOSER, "again");
+    screen.harness.run_steps(3);
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.run_steps(3);
+    assert!(screen.sent_chats().is_empty(), "not listed yet");
+
+    let event = listed(&screen, made.as_str());
+    apply(&screen.shared, vec![event]);
+    screen.harness.run_steps(6);
+    dom.press_button(COMPOSER_SEND);
+    screen.harness.run_steps(3);
+    let sent: Vec<_> = std::iter::from_fn(|| screen.actions.try_recv().ok())
+        .filter_map(|action| match action {
+            Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)),
+                ..
+            } => Some(chat.thread),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [made]);
 }

@@ -17,6 +17,8 @@ use workbench_web::{BackendSubscription, WebSession, WorkbenchBackend};
 mod endpoint;
 #[cfg(test)]
 mod web_send_tests;
+#[cfg(test)]
+mod web_subscribe_tests;
 
 pub struct HostBackend {
     pub host: Arc<Mutex<CommandHost>>,
@@ -503,6 +505,15 @@ impl HostBackend {
         subscribe: &Subscribe,
         context: &IngressContext,
     ) -> Result<workbench_host::subscriptions::Subscription, WorkbenchError> {
+        self.check_subscription(subscribe, context)?;
+        self.projection.subscribe_with_snapshot(subscribe)
+    }
+    /// The checks before a subscription's snapshot. None of them waits for a refresh.
+    fn check_subscription(
+        &self,
+        subscribe: &Subscribe,
+        context: &IngressContext,
+    ) -> Result<(), WorkbenchError> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(error(ErrorCode::Busy, "core is draining"));
         }
@@ -515,7 +526,7 @@ impl HostBackend {
             // core state changes (including `Restarting`) and no thread, run or
             // project data, behind the same authorization as every management read.
         }
-        self.projection.subscribe_with_snapshot(subscribe)
+        Ok(())
     }
 }
 impl HostBackend {
@@ -649,7 +660,30 @@ impl WorkbenchBackend for HostBackend {
         subscribe: Subscribe,
         context: IngressContext,
     ) -> Result<BackendSubscription, WorkbenchError> {
-        let mut subscription = self.subscription(&subscribe, &context)?;
+        self.check_subscription(&subscribe, &context)?;
+        // The snapshot may wait for a model refresh, so it runs on the blocking pool.
+        // The tracked task owns that job: a drain waits for it even when this future
+        // is dropped, and a job that panicked leaves the drain unconfirmed.
+        let projection = self.projection.clone();
+        let start = self.blocking_start(crate::blocking::Job::Subscribe);
+        let task = self
+            .web_deliveries
+            .spawn(async move {
+                let job = start.spawn(move || projection.subscribe_with_snapshot(&subscribe));
+                match job.await {
+                    Ok(result) => result,
+                    Err(failure) if failure.is_panic() => {
+                        std::panic::resume_unwind(failure.into_panic())
+                    }
+                    Err(failure) => panic!("the subscribe job was cancelled: {failure}"),
+                }
+            })
+            .map_err(|_| error(ErrorCode::Busy, "core is draining"))?;
+        let mut subscription = match task.await {
+            Ok(result) => result?,
+            Err(failure) if failure.is_panic() => std::panic::resume_unwind(failure.into_panic()),
+            Err(failure) => panic!("the subscribe task was cancelled: {failure}"),
+        };
         let started = subscription.started.clone();
         let (tx, events) = tokio::sync::mpsc::channel(1);
         // Reserve capacity BEFORE reading: host queue retains a bounded terminal

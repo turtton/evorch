@@ -701,6 +701,7 @@ fn action_name(action: &Action) -> String {
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
         Action::QuestionContext(..) => "question context".into(),
+        Action::ReadClickTarget(_) => "click target read".into(),
         Action::Upload { .. } => "upload".into(),
         Action::Feature(action) => {
             format!("{:?} request", action.feature)

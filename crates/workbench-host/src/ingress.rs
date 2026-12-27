@@ -17,6 +17,8 @@
 mod attachment_race;
 #[cfg(test)]
 mod begins_conversation;
+#[cfg(test)]
+mod command_refresh_tests;
 pub(crate) mod namespaces;
 mod retained;
 #[cfg(test)]
@@ -1280,9 +1282,8 @@ impl CommandHost {
                 _ => {}
             }
         }
-        if let Err(error) = self.projection.refresh_models() {
-            tracing::warn!(code = ?error.code, "host projection refresh failed");
-        }
+        // The reply does not wait for the models: their events follow it (#2103).
+        self.projection.command_changed_models();
         Executed::Events(events)
     }
 
@@ -1565,11 +1566,15 @@ impl CommandHost {
             .service
             .withdraw_follow_up(thread, withdraw.submission_id.as_str())
         {
-            Ok(()) => Ok(CommandReply {
-                submission_id: Some(withdraw.submission_id.clone()),
-                run_id: Some(withdraw.run.clone()),
-                ..CommandReply::accepted()
-            }),
+            Ok(()) => {
+                // No bus event says the receipt changed.
+                self.projection.command_changed_models();
+                Ok(CommandReply {
+                    submission_id: Some(withdraw.submission_id.clone()),
+                    run_id: Some(withdraw.run.clone()),
+                    ..CommandReply::accepted()
+                })
+            }
             Err(runtime::RuntimeError::FollowUpWithdrawal(
                 runtime::FollowUpWithdrawalError::Unknown,
             )) => Err(reject_error(RejectKind::NotFound, "unknown queued message")),

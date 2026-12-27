@@ -143,6 +143,9 @@ pub struct Shared {
     /// files and sending state are keyed by that id like any thread's, so the first
     /// message needs no move. Kept while this window lives; never written to disk.
     pub new_conversations: BTreeMap<ProjectId, ThreadId>,
+    /// The new conversations whose first message the core accepted and whose thread it has not
+    /// listed yet: its events follow the reply.
+    pub(in crate::core_client) awaiting_threads: BTreeMap<String, ProjectId>,
     /// The bubbles of the composer's messages the core has not taken in: a browser tab's, or
     /// the desktop's (see [`web_shell::outbox::Outbox::desktop`]).
     pub web_outbox: web_shell::outbox::Outbox,
@@ -360,7 +363,9 @@ impl Shared {
                 self.web_outbox.desktop_refused(&submission, reason);
                 self.status = status;
             }
-            None => enqueue(tx, self, action),
+            None => {
+                enqueue(tx, self, action);
+            }
         }
     }
 
@@ -481,15 +486,23 @@ impl Shared {
         event: workbench_protocol::events::EventEnvelope,
         rows: Option<&mut cache::RowPositions>,
     ) -> bool {
-        self.cache.event_delivering_with(
+        let changed = click_ops::Target::changed_by(&event.event);
+        let mut delivered = false;
+        let applied = self.cache.event_delivering_with(
             event,
             |event, context_only| {
                 if !context_only {
                     self.features.event(event);
+                    delivered = true;
                 }
             },
             rows,
-        )
+        );
+        // Once per event, not once per frame: a later one may undo what this one showed.
+        if delivered {
+            self.clicks.witness(&changed, &self.cache);
+        }
+        applied
     }
 
     /// The cut on screen is to be replaced by a new read on the connection that stands.
@@ -576,6 +589,8 @@ impl Shared {
             self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }
         self.projection += 1;
+        // A cut read after the reply lists the thread.
+        self.awaiting_threads.clear();
     }
 
     /// A Web action left the queue. Wake the view only if a body read was deferred.
@@ -1376,6 +1391,12 @@ fn follow_web_route(
                         thread: thread.clone(),
                     };
                     apply_navigation(tx, shared, project, selected, navigation);
+                } else if let Some(id) = shared.awaiting_threads.get(thread.as_str()) {
+                    let navigation = Navigation::SelectThread {
+                        project: id.clone(),
+                        thread: thread.clone(),
+                    };
+                    apply_navigation(tx, shared, project, selected, navigation);
                 } else if let Some(id) = shared
                     .new_conversations
                     .iter()
@@ -1625,8 +1646,13 @@ fn restore_selection(
 pub(crate) const WAIT_FOR_SEND_TO_ATTACH: &str =
     "Wait for the message to be sent before attaching files";
 
-/// Register local input before making it visible to the asynchronous actor.
-pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, action: Action) {
+/// Register local input before making it visible to the asynchronous actor. Says whether the
+/// action is in the queue.
+pub fn enqueue(
+    tx: &tokio::sync::mpsc::Sender<Action>,
+    shared: &mut Shared,
+    action: Action,
+) -> bool {
     #[cfg(test)]
     if shared.syncing() {
         let offered = match &action {
@@ -1662,13 +1688,13 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             // sent, the input they came from is kept, and the person is told it was not sent.
             Action::Command { .. } | Action::CleanStop { .. } => {
                 connection::refuse_in(shared, action);
-                return;
+                return false;
             }
             Action::Feature(feature)
                 if matches!(feature.request, features::FeatureRequest::Command(_)) =>
             {
                 connection::refuse_in(shared, action);
-                return;
+                return false;
             }
             // A conversation's own reads are not made from a cut that is going away, and are
             // not recorded as asked: the new cut is asked what it needs. (The frame does not
@@ -1679,7 +1705,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             | Action::ApprovalInput(_)
             | Action::QuestionContext(..)
             | Action::ShellOutput { .. }
-            | Action::Receipts(_) => return,
+            | Action::Receipts(_) => return false,
             _ => {}
         }
     }
@@ -1694,7 +1720,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                         .web_outbox
                         .desktop_refused(&submission, connection::HELD_FILES_NOT_READY);
                 }
-                return;
+                return false;
             }
             shared.sending.insert(thread.clone());
             // A browser tab empties the composer when a message goes out, and the words wait in a
@@ -1717,7 +1743,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         } => {
             if shared.sending.contains(thread.as_str()) {
                 WAIT_FOR_SEND_TO_ATTACH.clone_into(&mut shared.status);
-                return;
+                return false;
             }
             let drafts = shared.attachment_drafts.get(thread.as_str());
             let fresh =
@@ -1737,17 +1763,17 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 shared.status =
                     "Attachment draft limit reached (8 MiB per file, 32 files / 64 MiB per thread)"
                         .into();
-                return;
+                return false;
             }
             let syncing = shared.syncing();
             let image = shared.attachment_draft(project.clone(), thread.as_str(), file.clone());
             if image.uploading || image.reference.is_some() {
-                return;
+                return false;
             }
             if syncing {
                 // Kept in the composer, not uploaded from a cut that is being replaced.
                 shared.status = NOT_SENT_SYNCING.into();
-                return;
+                return false;
             }
             image.uploading = true;
         }
@@ -1760,14 +1786,14 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     .cache
                     .shell_output_begin(&transcript_shell_output::key_of_request(request))
             {
-                return;
+                return false;
             }
         }
         Action::History(thread, None, false) => {
             // No session can consume this read. The selected thread is asked for
             // after the next projection, even when selection happened offline.
             if !shared.connected {
-                return;
+                return false;
             }
             shared.cache.history_requested(thread.as_str());
         }
@@ -1786,13 +1812,16 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 .as_ref()
                 .map_or(thread.as_str(), |(run, _)| run.as_str());
             if shared.cache.older_loading(id) {
-                return;
+                return false;
             }
             shared.cache.older_asked(id);
         }
         _ => (),
     }
-    if let Err(error) = tx.try_send(action) {
+    let Err(error) = tx.try_send(action) else {
+        return true;
+    };
+    {
         let action = error.into_inner();
         if let Action::Command { command, .. } = &action {
             shared.clicks.unsent(command);
@@ -1873,6 +1902,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         }
         shared.status = QUEUE_FULL.into();
     }
+    false
 }
 
 fn enqueue_web_bodies(
@@ -2103,10 +2133,26 @@ impl CoreClientScreen {
         let syncing_now = shared.syncing();
         let sync_shown = shared.sync_visible(sync_now);
         set_sync_state(ui.ctx(), syncing_now, sync_shown);
-        {
+        let due = {
             let s = &mut *shared;
-            s.clicks.observe(&s.cache, s.projection);
+            s.awaiting_threads
+                .retain(|thread, _| !s.cache.threads.contains_key(thread.as_str()));
+            let due = s.clicks.observe(&s.cache, s.projection, sync_now);
             click_ops::publish(ui.ctx(), &s.clicks);
+            due
+        };
+        if let Some(wait) = due.wait {
+            ui.ctx().request_repaint_after(wait);
+        }
+        // A read that finds the queue full is asked for again by the frame that the next
+        // published change brings.
+        if shared.connected && !syncing_now {
+            for read in due.reads {
+                let (target, seq) = (read.target.clone(), read.seq);
+                if enqueue(&self.actions, &mut shared, Action::ReadClickTarget(read)) {
+                    shared.clicks.reread_queued(&target, seq);
+                }
+            }
         }
         if let Some(wait) = shared.sync_wait(sync_now) {
             // Short ones are never drawn: the frame that comes when it would be shown is the
@@ -2337,6 +2383,18 @@ impl CoreClientScreen {
             );
             // Whether the Subagents tab is drawn is found out again by this frame's dock.
             self.subagents.begin_frame();
+            // A conversation whose thread is not listed yet takes no other message.
+            let sending = if s.awaiting_threads.is_empty() {
+                std::borrow::Cow::Borrowed(&s.sending)
+            } else {
+                std::borrow::Cow::Owned(
+                    s.sending
+                        .iter()
+                        .chain(s.awaiting_threads.keys())
+                        .cloned()
+                        .collect(),
+                )
+            };
             let mut viewer = shell::Viewer {
                 pass: &mut pass,
                 titles: &titles,
@@ -2350,7 +2408,8 @@ impl CoreClientScreen {
                     attachment_drafts: &s.attachment_drafts,
                     new_conversations: &s.new_conversations,
                     project_name: &project_name,
-                    sending: &s.sending,
+                    awaiting_threads: &s.awaiting_threads,
+                    sending: &sending,
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
                     root_model: root_model.as_deref(),
@@ -2389,6 +2448,7 @@ impl CoreClientScreen {
                             && !syncing_now
                             && !s.cache.threads.contains_key(thread.as_str())
                             && !s.new_conversations.values().any(|new| new == thread)
+                            && !s.awaiting_threads.contains_key(thread.as_str())
                     }
                     None => false,
                 };
@@ -3004,7 +3064,9 @@ fn apply_effect(
     }
     {
         match effect {
-            shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::Send(action) => {
+                enqueue(actions, shared, *action);
+            }
             shell::Effect::ReadWebBodies(ids) => enqueue_web_bodies(actions, shared, ids),
             shell::Effect::Outbox(intent) => apply_outbox(actions, shared, intent),
             shell::Effect::SnapshotCandidate(_) | shell::Effect::ImageCandidate(_) => {}

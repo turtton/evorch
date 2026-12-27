@@ -718,7 +718,8 @@ async fn forward<T: HttpTransport, S: KvStore>(
         | Action::ShellOutput { .. }
         | Action::Body(_)
         | Action::ApprovalInput(_)
-        | Action::QuestionContext(..)) => read_forwarded(link, shared, ctx, action).await,
+        | Action::QuestionContext(..)
+        | Action::ReadClickTarget(_)) => read_forwarded(link, shared, ctx, action).await,
         Action::Upload {
             project,
             thread,

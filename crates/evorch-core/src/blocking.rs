@@ -22,6 +22,26 @@ impl Job {
     }
 }
 
+/// A blocking job that is not spawned yet, so that its start can move into a task
+/// that owns it.
+pub(crate) struct BlockingStart {
+    #[cfg(test)]
+    hook: Option<testing::Hook>,
+}
+
+impl BlockingStart {
+    pub(crate) fn spawn<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _completion = self.hook.map(|hook| hook.enter());
+            work()
+        })
+    }
+}
+
 impl HostBackend {
     pub(crate) fn blocking<T: Send + 'static>(
         self: &Arc<Self>,
@@ -29,15 +49,16 @@ impl HostBackend {
         work: impl FnOnce(&Self) -> T + Send + 'static,
     ) -> JoinHandle<T> {
         let backend = self.clone();
-        #[cfg(test)]
-        let hook = self.blocking_hooks.lock().unwrap().take(job);
+        self.blocking_start(job).spawn(move || work(&backend))
+    }
+
+    pub(crate) fn blocking_start(&self, job: Job) -> BlockingStart {
         #[cfg(not(test))]
         let _ = job;
-        tokio::task::spawn_blocking(move || {
+        BlockingStart {
             #[cfg(test)]
-            let _completion = hook.map(|hook| hook.enter());
-            work(&backend)
-        })
+            hook: self.blocking_hooks.lock().unwrap().take(job),
+        }
     }
 }
 

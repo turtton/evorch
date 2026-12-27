@@ -573,3 +573,34 @@ fn a_bubble_hidden_across_its_deadline_is_overdue_in_its_first_frame() {
         assert_eq!(sent.entries(), 0);
     }
 }
+
+// Given: an accepted message whose receipt is first seen already withdrawn
+// Then: neither a bubble nor a queue line stays
+#[test]
+fn a_message_first_seen_withdrawn_leaves_neither_bubble_nor_queue_line() {
+    let mut sent = follow_up(false, WIDE);
+    sent.reply();
+    assert_eq!(sent.frame(), [At::Bubble]);
+    sent.receipt("withdrawn", false);
+    assert_eq!(sent.frame(), []);
+    assert_eq!(sent.entries(), 0);
+    assert_eq!(sent.frame(), []);
+    assert!(!has(&sent.screen, "Withdraw"));
+}
+
+// Given: the Web, where the reply now arrives ahead of the receipt and the row
+// Then: every frame draws the words in exactly one place
+#[test]
+fn on_the_web_a_reply_ahead_of_the_receipt_and_row_shows_the_words_once_in_every_frame() {
+    let mut sent = follow_up(true, WIDE);
+    assert_eq!(drawn_at(&sent.screen).len(), 1);
+    sent.reply();
+    assert_eq!(sent.frame().len(), 1, "after the reply");
+    sent.receipt("accepted", true);
+    assert_eq!(sent.frame().len(), 1, "with the receipt");
+    sent.receipt("delivered", true);
+    assert_eq!(sent.frame().len(), 1, "delivered");
+    sent.row(true);
+    assert_eq!(sent.frame(), [At::Row]);
+    assert_eq!(sent.entries(), 0);
+}

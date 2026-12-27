@@ -15,7 +15,8 @@ use super::primary_action::{self, Primary};
 use super::skills::{self, SkillSend};
 use super::slash::{self, Ctx, OFFERED, Outcome};
 use super::{
-    Activity, ConversationIo, ConversationPane, HeldSend, continue_action, stop_action, stop_target,
+    Activity, ConversationIo, ConversationPane, HeldSend, Presence, continue_action, stop_action,
+    stop_target,
 };
 use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
@@ -422,13 +423,14 @@ pub(super) fn composer(
             // The core takes the role when the root run starts and no switch after
             // it, so the button shows that run's role (the composer's own while
             // the current root is not known) and waits for a new conversation.
-            let exists = io.cache.threads.contains_key(thread.as_str());
+            let presence = io.presence(thread.as_str());
+            let exists = presence != Presence::New;
             let web = crate::core_client::web_shell::is_web(ui.ctx());
             // The Web has no sandbox review shield: it is the desktop's.
             let shield = super::review::shield_view(pane, io, thread, exists);
             let mut shield_pressed = false;
             let role = activity.role(pane.composer_role);
-            let can_switch_role = !activity.started;
+            let can_switch_role = !activity.started && presence != Presence::Accepted;
             // Hints about what Send will do belong with the input, not with the scrollable
             // settings. Their full wrapped height takes priority on a very short viewport.
             let top = ui.cursor().top();
@@ -481,7 +483,7 @@ pub(super) fn composer(
                         }
                     },
                 ) {
-                    if io.cache.threads.contains_key(thread.as_str()) {
+                    if exists {
                         if io.syncing {
                             pane.notice(thread, crate::core_client::NOT_SENT_SYNCING.into());
                         } else {
@@ -609,7 +611,8 @@ pub(super) fn composer(
                         && !matches!(parse_input(draft_text), ComposerInput::Command { .. });
                     let has_content = !draft_text.trim().is_empty() || has_attachments;
                     // The header's Continue moved here: the same condition, the same command.
-                    let continuable = !activity.root_active && exists;
+                    // Not for a thread that is only accepted: nothing of its root is known.
+                    let continuable = !activity.root_active && presence == Presence::Listed;
                     let primary = Primary::choose(
                         stop.filter(|_| can_stop),
                         has_content,
@@ -1314,7 +1317,7 @@ fn release_waiting_send(
     let Some(waiting) = pane.review_send_waiting.as_ref() else {
         return false;
     };
-    if waiting.thread != *thread || io.cache.threads.contains_key(thread.as_str()) {
+    if waiting.thread != *thread || io.presence(thread.as_str()) != Presence::New {
         pane.review_send_waiting = None;
         return false;
     }
@@ -1371,7 +1374,7 @@ fn submit(
     if pane.model_saving {
         return false;
     }
-    let exists = io.cache.threads.contains_key(thread.as_str());
+    let exists = io.presence(thread.as_str()) != Presence::New;
     let attachments: Vec<_> = io
         .attachment_drafts
         .get(thread.as_str())

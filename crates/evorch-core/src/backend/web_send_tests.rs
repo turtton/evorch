@@ -59,7 +59,7 @@ fn percentile(sorted: &[u128], p: usize) -> u128 {
 }
 
 /// A core over a sidebar of project `p` with `threads` saved threads.
-async fn open(threads: usize) -> (test_socket_dir::SplitDir, BootstrappedHost) {
+pub(super) async fn open(threads: usize) -> (test_socket_dir::SplitDir, BootstrappedHost) {
     let dir = test_socket_dir::SplitDir::new();
     let store = SidebarStore::new(dir.path().join("sidebar.json"));
     let mut doc = SidebarDocument::default();
@@ -91,7 +91,7 @@ async fn open(threads: usize) -> (test_socket_dir::SplitDir, BootstrappedHost) {
     (dir, core)
 }
 
-fn web_session() -> (WebSession, IngressContext) {
+pub(super) fn web_session() -> (WebSession, IngressContext) {
     let client = ClientId::new("web-human").unwrap();
     (
         WebSession {
@@ -102,7 +102,7 @@ fn web_session() -> (WebSession, IngressContext) {
     )
 }
 
-fn send(thread: &str, number: usize) -> RequestEnvelope {
+pub(super) fn send(thread: &str, number: usize) -> RequestEnvelope {
     let input = SendChat {
         project: ProjectId::new("p").unwrap(),
         thread: ThreadId::new(thread).unwrap(),
@@ -122,7 +122,7 @@ fn send(thread: &str, number: usize) -> RequestEnvelope {
     }
 }
 
-fn run_of(reply: &ReplyEnvelope) -> String {
+pub(super) fn run_of(reply: &ReplyEnvelope) -> String {
     match &reply.result {
         ReplyResult::Success(ReplyPayload::Command(reply)) => {
             assert_eq!(
