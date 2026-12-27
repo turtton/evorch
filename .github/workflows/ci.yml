@@ -1696,7 +1696,8 @@ jobs:
         run: >-
           cargo nextest run --locked -p gui --features gui/test-support --lib
           -E 'package(=gui) & (test(/^core_client::update::/)
-          | test(=core_client::clean_stop::tests::reopening_the_update_tab_reads_the_targets_again))'
+          | test(=core_client::clean_stop::tests::reopening_the_update_tab_reads_the_targets_again)
+          | test(=core_client::shell_tests::close_confirm::an_update_that_handed_over_closes_the_window_without_asking))'
           --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job

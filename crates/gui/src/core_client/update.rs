@@ -37,6 +37,11 @@ pub(super) mod panel;
 pub mod preset;
 pub mod preset_form;
 pub(super) mod record;
+/// The new window's executable as the last Update recorded it.
+#[cfg(feature = "test-support")]
+pub fn recorded_new_window(config_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    record::read(config_dir).map(|record| record.to_exe)
+}
 pub(super) mod stop;
 
 #[cfg(all(
@@ -309,6 +314,8 @@ pub struct UpdateState {
         tokio::sync::watch::Receiver<workbench_client::StopUpdate>,
         InstanceEpoch,
     )>,
+    /// The new window took over: this one closes without the close question.
+    pub close_window: bool,
 }
 
 impl UpdateState {

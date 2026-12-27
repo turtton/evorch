@@ -405,6 +405,15 @@ impl UpdateReplace for Window {
             record.contains(&self.build().root.display().to_string()),
             "{record}"
         );
+        assert!(
+            gui::core_client::update::notice_view::NoticeState::load(&self.config_dir).is_some(),
+            "this old build, reopened, is told that the newer one is there: {record}"
+        );
+        assert_eq!(
+            gui::core_client::update::recorded_new_window(&self.config_dir),
+            Some(std::fs::canonicalize(env!("CARGO_BIN_EXE_e2e-update-gui")).unwrap()),
+            "the record names the new window's own executable, not what started it"
+        );
         assert_eq!(
             core_launcher::CrashBudget::recent_crashes(&self.config_dir).unwrap(),
             0,

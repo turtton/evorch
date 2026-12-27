@@ -7,7 +7,9 @@ an update after it is done.
 ## Adding an update target
 
 The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, `gui_suffix`,
-`core_suffix`, optional `resolve_timeout_secs`). When there is none, the tab says so.
+`core_suffix`, optional `resolve_timeout_secs`). When there is none, the tab says so. The two
+cases below are for Linux; a Mac writes its target by hand (see
+[On a Mac with Apple Silicon](#on-a-mac-with-apple-silicon)).
 
 - **Installed with Nix.** evorch looks at where the running GUI lives. If it is under
   `/nix/store`, the tab offers **Add Nix flake target…**. The form starts with
@@ -43,7 +45,10 @@ new core and window start. Intel Macs have no Update.
   ```
 
   The build prints the output directory; `gui_suffix` and `core_suffix` name the two
-  executables below it.
+  executables below it. `{out_link}` is a path under `<config dir>/update/links/` that does not
+  exist yet. To keep the result after the Update (see [Cleaning up](#cleaning-up)), the script
+  creates a symbolic link to the output directory at that path, as `nix build --out-link` does;
+  a script that only prints the directory works too, and leaves no link.
 - **What is checked before the stop.** The new core is started once in a mode that only
   describes itself (its platform and the database versions it can open), so a core that macOS
   refuses to run (an invalid signature, a quarantined download) fails there, before anything
@@ -91,7 +96,8 @@ from.
 
 ## Cleaning up
 
-Each successful Update leaves a link to its result under `<config dir>/update/links/`. It keeps
+Each successful Update leaves a link to its result under `<config dir>/update/links/` (a target
+written by hand leaves one only when its script creates the `{out_link}` symbolic link). It keeps
 the new build from being garbage collected, so the swap survives `nix-collect-garbage`. The next
 Update removes the previous link. To drop the last one yourself, delete the link and then run
 `nix-collect-garbage`; the link of an interrupted Update is left behind and can be deleted the

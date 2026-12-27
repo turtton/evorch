@@ -284,6 +284,28 @@ mod tests {
         assert!(*asked.borrow());
     }
 
+    // Given: a Mac with Apple Silicon and a build installed with Nix
+    // When: the tab lists no target, or lists targets
+    // Then: the built-in preset is offered in neither (owner decision 8)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_mac_never_offers_the_preset_with_or_without_targets() {
+        let mut empty = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(|ui| assert!(!no_target(ui, Installation::Nix)));
+        empty.run();
+        empty.get_by_label(
+            "Add an Update target to the configuration (see Update in the documentation).",
+        );
+        assert!(empty.query_by_label("Add Nix flake target…").is_none());
+
+        let mut populated = Harness::builder()
+            .allow_missing_glyphs()
+            .build_ui(|ui| assert!(!add_target_button(ui, Installation::Nix)));
+        populated.run();
+        assert!(populated.query_by_label("Add Nix flake target…").is_none());
+    }
+
     #[test]
     fn the_form_starts_ready_to_add_with_the_published_flake_and_the_first_nix_found() {
         let mut harness = screen(&["/run/current-system/sw/bin/nix", "/usr/bin/nix"]);
