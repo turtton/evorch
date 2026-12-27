@@ -217,7 +217,7 @@ impl Flow {
             choices,
             timing,
             env: EnvPolicy::current(),
-            old_exe: std::fs::canonicalize("/proc/self/exe").unwrap_or_default(),
+            old_exe: executable_of(None).unwrap_or_default(),
             view: FlowView::new(),
             successor: None,
             core_ready: false,
@@ -664,8 +664,8 @@ impl Flow {
                 "The new window closed before the update finished.".into(),
             )));
         }
-        let new_exe = std::fs::canonicalize(format!("/proc/{}/exe", child.id()))
-            .unwrap_or_else(|_| self.prepared.gui.path.clone());
+        let new_exe =
+            executable_of(Some(child.id())).unwrap_or_else(|_| self.prepared.gui.path.clone());
         match record::write_success(
             &self.config_dir,
             &self.old_exe,
@@ -965,5 +965,26 @@ fn spawn_text(error: &SpawnError) -> String {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// The executable this process (`None`) or a child was started from, as the kernel reports it.
+#[cfg(target_os = "linux")]
+fn executable_of(pid: Option<u32>) -> std::io::Result<std::path::PathBuf> {
+    match pid {
+        None => std::fs::canonicalize("/proc/self/exe"),
+        Some(pid) => std::fs::canonicalize(format!("/proc/{pid}/exe")),
+    }
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn executable_of(pid: Option<u32>) -> std::io::Result<std::path::PathBuf> {
+    use core_instance::platform::darwin::image::{own_path, process_path};
+    let path = match pid {
+        None => own_path()?,
+        Some(pid) => process_path(pid)?,
+    };
+    std::fs::canonicalize(path)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod tests;

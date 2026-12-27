@@ -586,7 +586,10 @@ pub(super) enum Change {
     None,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 #[path = "../../../evorch/tests/restart_admin/fake_core.rs"]
 pub(super) mod actor_core;
 
@@ -1090,7 +1093,10 @@ mod tests {
     // When: another tab is shown and the Update tab is opened again
     // Then: the targets are read again, so one saved meanwhile is offered
     #[test]
-    #[cfg_attr(not(target_os = "linux"), ignore = "updates are offered on Linux only")]
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        ignore = "updates are offered on Linux and on Apple Silicon Macs only"
+    )]
     fn reopening_the_update_tab_reads_the_targets_again() {
         use crate::core_client::update::{UpdateAction, UpdateState};
         let (tx, mut actions) = tokio::sync::mpsc::channel(32);

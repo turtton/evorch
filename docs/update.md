@@ -25,6 +25,35 @@ The tab needs one `core.restart.targets.<id>` table of the update kind (`argv`, 
 
 Update targets cannot be saved from the web; edit `config.toml` or use the GUI.
 
+### On a Mac with Apple Silicon
+
+Update works on Apple Silicon Macs (aarch64-darwin) as it does on Linux: the tab builds the
+target, the core checks the new core before anything is stopped, the core stops cleanly, and the
+new core and window start. Intel Macs have no Update.
+
+- **No built-in target.** The flake has no macOS GUI package, so the tab does not offer
+  **Add Nix flake target…** and says to add a target to the configuration instead. Write the
+  update kind by hand, with an `argv` that builds a matching GUI and core for this Mac:
+
+  ```toml
+  [core.restart.targets.mac]
+  argv = ["/path/to/your/build-script", "{out_link}"]
+  gui_suffix = "bin/evorch-gui"
+  core_suffix = "bin/evorch-core"
+  ```
+
+  The build prints the output directory; `gui_suffix` and `core_suffix` name the two
+  executables below it.
+- **What is checked before the stop.** The new core is started once in a mode that only
+  describes itself (its platform and the database versions it can open), so a core that macOS
+  refuses to run (an invalid signature, a quarantined download) fails there, before anything
+  stops. The new GUI is only checked as a file, as on Linux; a GUI that macOS refuses to run fails
+  after the new core is up, and this window stays open and says so.
+- **What a stop guarantees on macOS.** A clean stop confirms that every process that stayed in a
+  tool's process group is gone, not that no process left its group
+  ([ADR 0054](adr/0054-core-restart-stop-and-update-on-macos.md)), the same level as
+  [the macOS sandbox](config/evorch-core.md#the-macos-sandbox-seatbelt).
+
 ## Restarting the core in place
 
 The **Restart** tab restarts the core in place (a *hot* restart) with the build it is running

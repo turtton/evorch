@@ -15,10 +15,19 @@ use crate::theme::{
 use std::path::PathBuf;
 
 const ADD_TARGET: &str = "Add Nix flake target…";
+/// The built-in preset builds `#evorch-gui-cef`, which the flake exports for Linux only; elsewhere
+/// the tab points to a configured Update target instead (ADR 0054 owner decision 8).
+pub(super) const PRESET_OFFERED: bool = cfg!(target_os = "linux");
+pub(super) const CONFIGURE_TARGET: &str =
+    "Add an Update target to the configuration (see Update in the documentation).";
 
 /// The tab when there is no update target. Returns whether the person asked to add one, which
 /// only a Nix build offers: for any other installation there is nothing to preset.
 pub fn no_target(ui: &mut egui::Ui, installation: Installation) -> bool {
+    if !PRESET_OFFERED {
+        empty_state(ui, "No update target", CONFIGURE_TARGET, None);
+        return false;
+    }
     match installation {
         Installation::Nix => empty_state(
             ui,
@@ -34,7 +43,7 @@ pub fn no_target(ui: &mut egui::Ui, installation: Installation) -> bool {
 }
 
 pub fn add_target_button(ui: &mut egui::Ui, installation: Installation) -> bool {
-    installation == Installation::Nix && ui.button(ADD_TARGET).clicked()
+    PRESET_OFFERED && installation == Installation::Nix && ui.button(ADD_TARGET).clicked()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,10 +244,18 @@ mod tests {
 
     #[test]
     fn a_nix_build_offers_to_add_a_target_and_any_other_says_what_it_needs() {
-        for (installation, text, offers) in [
-            (Installation::Nix, "Installed with Nix.", true),
-            (Installation::Unknown, "Update needs Nix.", false),
-        ] {
+        let cases = if PRESET_OFFERED {
+            [
+                (Installation::Nix, "Installed with Nix.", true),
+                (Installation::Unknown, "Update needs Nix.", false),
+            ]
+        } else {
+            [
+                (Installation::Nix, CONFIGURE_TARGET, false),
+                (Installation::Unknown, CONFIGURE_TARGET, false),
+            ]
+        };
+        for (installation, text, offers) in cases {
             let mut harness = Harness::builder()
                 .allow_missing_glyphs()
                 .build_ui(move |ui| {
@@ -248,6 +265,9 @@ mod tests {
             harness.get_by_label("No update target");
             harness.get_by_label(text);
             assert_eq!(harness.query_by_label(ADD_TARGET).is_some(), offers);
+        }
+        if !PRESET_OFFERED {
+            return;
         }
         let asked = Rc::new(RefCell::new(false));
         let seen = asked.clone();

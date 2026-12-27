@@ -1689,6 +1689,15 @@ jobs:
           -E '(package(=core-instance) & binary(=darwin_handoff))
           | (package(=core-launcher) & kind(lib) & test(/^handoff::targets::tests::/))'
           --success-output immediate --no-tests fail
+      # ADR 0054 step 6 (D3): the window's Update (the panel, the flow from the clean stop to the
+      # new window, the record and the reopened-old-build notice) against fake cores. Its own
+      # selection: the GUI library is not part of the lifecycle selection.
+      - name: GUI Update on macOS
+        run: >-
+          cargo nextest run --locked -p gui --features gui/test-support --lib
+          -E 'package(=gui) & (test(/^core_client::update::/)
+          | test(=core_client::clean_stop::tests::reopening_the_update_tab_reads_the_targets_again))'
+          --success-output immediate --no-tests fail
 
   # ADR 0054 step 3d: the sealed aarch64-darwin product and the real two-binary test, in a job
   # of their own next to macos-core-lifecycle, so that each finishes within the Linux critical
@@ -1801,6 +1810,14 @@ jobs:
         run: >-
           cargo nextest run --locked $PRODUCT_TEST_SELECTION --test public_restart_cache
           -E 'package(=evorch-core) & binary(=public_restart_cache)'
+          --success-output immediate --no-tests fail
+      # ADR 0054 step 6: the window's Update against the sealed product (the cache contract across
+      # the replacement, the old-catalog predecessor, a new window that does not report, and a
+      # build made while the new window starts).
+      - name: Update scenarios on macOS
+        run: >-
+          cargo nextest run --locked $PRODUCT_TEST_SELECTION --test update_restart
+          -E 'package(=core-client-e2e) & binary(=update_restart)'
           --success-output immediate --no-tests fail
       # A pull request only restored the archive above: it neither decides nor saves.
       - name: Decide whether to save the sccache archive

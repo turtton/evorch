@@ -317,6 +317,11 @@ impl CoreChild {
         self.signal_now(Signal::KILL);
     }
 
+    /// Send `signal` now, if the process is still there.
+    pub fn signal(&self, signal: Signal) {
+        self.signal_now(signal);
+    }
+
     /// Send `signal` to a process that has not been reaped. Reaping happens only under this same
     /// lock (`try_wait` here, or the last holder's drop), and std remembers a reaped status, so a
     /// child another holder already collected is seen as gone and its number, which may by now
