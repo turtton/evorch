@@ -61,6 +61,11 @@ fn program(timer: libc::timer_t, spec: &libc::itimerspec) -> io::Result<()> {
 }
 
 impl PhysicalAdoptDeadline {
+    /// The sealed deadline this timer enforces.
+    pub fn deadline(&self) -> BootDeadline {
+        self.deadline
+    }
+
     /// Call before physical Adopt, while entry is still single-threaded. The
     /// ticket deadline is absolute CLOCK_MONOTONIC, never now + another 120s.
     pub fn start(deadline: BootDeadline) -> io::Result<Self> {
