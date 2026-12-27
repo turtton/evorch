@@ -18,7 +18,7 @@ use workbench_protocol::envelope::{
 use workbench_protocol::events::{CursorDecision, CursorTracker, EventEnvelope, Subscribe};
 use workbench_protocol::framing::{decode_payload, encode_frame};
 use workbench_protocol::handshake::{
-    BuildInfo, Capability, ClientHello, HandshakeReply, ProtocolVersion, ServerHello,
+    BuildInfo, Capability, ClientHello, HandshakeReply, ProtocolVersion, ServerHello, StartupStep,
 };
 use workbench_protocol::ids::{ClientId, CoreIdentity, RequestId, SessionId, SubscriptionId};
 use workbench_protocol::limits::DEFAULT_FRAME_BYTES;
@@ -655,9 +655,22 @@ impl WorkbenchClient {
     ///
     /// The first frame sent is the [`ClientHello`]; nothing else is sent until
     /// the core has accepted it. Requires a Tokio runtime.
+    ///
+    /// A starting core holds the handshake until it is ready, for as long as
+    /// that takes: the caller bounds the wait.
     pub async fn connect<T: Transport>(
         transport: T,
         config: ClientConfig,
+    ) -> Result<Self, ClientError> {
+        Self::connect_observed(transport, config, |_| ()).await
+    }
+
+    /// [`Self::connect`] that reports every step a starting core announces
+    /// before its final answer.
+    pub async fn connect_observed<T: Transport>(
+        transport: T,
+        config: ClientConfig,
+        mut on_starting: impl FnMut(StartupStep),
     ) -> Result<Self, ClientError> {
         if config.client_instance_id.as_str().len() > MAX_CLIENT_ID_BYTES {
             return Err(ValidationError::TooLong {
@@ -690,20 +703,27 @@ impl WorkbenchClient {
         source.set_max_frame_bytes(DEFAULT_FRAME_BYTES);
         let frame = encode_frame(&hello, DEFAULT_FRAME_BYTES).map_err(framing_error)?;
         sink.send_frame(&frame).await?;
-        let payload = source
-            .recv_frame()
-            .await?
-            .ok_or(TransportError::Disconnected)?;
-        let reply: HandshakeReply = decode_payload(&payload)
-            .map_err(|error| violation(format!("undecodable handshake reply: {error}")))?;
-        let server = match reply {
-            HandshakeReply::Rejected(rejected) => {
-                rejected
-                    .validate()
-                    .map_err(|error| violation(format!("unusable handshake rejection: {error}")))?;
-                return Err(ClientError::HandshakeRejected(rejected));
+        let server = loop {
+            let payload = source
+                .recv_frame()
+                .await?
+                .ok_or(TransportError::Disconnected)?;
+            let reply: HandshakeReply = decode_payload(&payload)
+                .map_err(|error| violation(format!("undecodable handshake reply: {error}")))?;
+            match reply {
+                HandshakeReply::Starting(step) => {
+                    step.validate()
+                        .map_err(|error| violation(format!("unusable startup step: {error}")))?;
+                    on_starting(step);
+                }
+                HandshakeReply::Rejected(rejected) => {
+                    rejected.validate().map_err(|error| {
+                        violation(format!("unusable handshake rejection: {error}"))
+                    })?;
+                    return Err(ClientError::HandshakeRejected(rejected));
+                }
+                HandshakeReply::Accepted(server) => break server,
             }
-            HandshakeReply::Accepted(server) => server,
         };
         check_accepted(&config, &server)?;
 

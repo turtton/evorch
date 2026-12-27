@@ -1,6 +1,7 @@
 //! The first frames on a connection: version and capability negotiation.
 //!
-//! A client sends [`ClientHello`]; the core answers with a [`HandshakeReply`].
+//! A client sends [`ClientHello`]; the core answers with a [`HandshakeReply`]
+//! (a starting core first says [`HandshakeReply::Starting`]).
 //! Nothing else may be sent first. [`Capability`] names are declarations of
 //! what the protocol can express; whether a given core implements one is
 //! reported by that core in [`ServerHello::capabilities`], never assumed.
@@ -182,7 +183,9 @@ impl ProtocolVersion {
     /// RefreshCloudCredential}`, `AuthQuery::GetCloudCredential`, `AuthReply::CloudCredential`,
     /// `AuthEvent::CloudCredentialChanged` and three `AuthOperationKind` values), which an earlier
     /// peer cannot decode (it denies unknown variants).
-    pub const CURRENT: Self = Self(75);
+    /// Version 76 adds `HandshakeReply::Starting` (`StartupStep`), which a core that is still starting sends
+    /// before its final answer and an earlier client cannot decode.
+    pub const CURRENT: Self = Self(76);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant
@@ -545,12 +548,45 @@ pub struct HandshakeRejected {
     pub recommended_action: RecommendedAction,
 }
 
+/// Interim answer of a core that accepted the connection but is still starting.
+/// Sent only after the version and core identity of the hello passed; zero or
+/// more precede the final [`HandshakeReply::Accepted`] or
+/// [`HandshakeReply::Rejected`]. The client sends nothing else meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StartupStep {
+    /// Classifying and scanning what was interrupted, before restoring it.
+    PreparingRecovery,
+    /// Restoring one recovery component; `current` counts from 1.
+    RestoringWork { current: u32, total: u32 },
+    /// Starting the services and the management after the recovery.
+    StartingServices,
+}
+
+impl StartupStep {
+    /// # Errors
+    /// [`ValidationError`] unless `1 <= current <= total`.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::RestoringWork { current, total } if *current == 0 || current > total => {
+                Err(ValidationError::OutOfRange {
+                    field: "startup_step.current",
+                    reason: "it must be between 1 and total",
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The core's answer to a [`ClientHello`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum HandshakeReply {
     Accepted(ServerHello),
     Rejected(HandshakeRejected),
+    /// Not final: see [`StartupStep`].
+    Starting(StartupStep),
 }
 
 /// What a core is willing to speak, as input to [`negotiate`].

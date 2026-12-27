@@ -1343,3 +1343,29 @@ fn the_planned_compaction_time_is_optional_on_the_wire() {
             .is_none()
     );
 }
+
+// Given: the startup steps a starting core reports
+// When: they are validated and put on the wire
+// Then: only 1 <= current <= total is accepted, and each step reads back as itself
+#[test]
+fn a_startup_step_counts_from_one_and_reads_back_from_its_wire_form() {
+    let step = |current, total| StartupStep::RestoringWork { current, total };
+    for valid in [
+        StartupStep::PreparingRecovery,
+        StartupStep::StartingServices,
+        step(1, 1),
+        step(3, 12),
+    ] {
+        valid.validate().unwrap();
+        let reply = HandshakeReply::Starting(valid);
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert_eq!(wire["type"], "starting");
+        assert_eq!(
+            serde_json::from_value::<HandshakeReply>(wire).unwrap(),
+            reply
+        );
+    }
+    for invalid in [step(0, 1), step(0, 0), step(2, 1)] {
+        assert!(invalid.validate().is_err(), "{invalid:?}");
+    }
+}

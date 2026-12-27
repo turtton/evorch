@@ -113,6 +113,84 @@ async fn a_rejected_handshake_surfaces_the_core_reason() {
     assert_eq!(result.err(), Some(ClientError::HandshakeRejected(rejected)));
 }
 
+/// Connect through `connect_observed` against a core that answers with `replies`
+/// and then closes; returns the outcome and the reported steps.
+async fn connect_to_starting(
+    replies: Vec<HandshakeReply>,
+) -> (Result<WorkbenchClient, ClientError>, Vec<StartupStep>) {
+    let (transport, mut server) = FakeTransport::pair();
+    let mut seen = Vec::new();
+    let (result, _) = tokio::join!(
+        WorkbenchClient::connect_observed(transport, config(), |step| seen.push(step)),
+        async {
+            server.recv_hello().await;
+            for reply in &replies {
+                server.send(reply);
+            }
+            server.close();
+        }
+    );
+    (result, seen)
+}
+
+const STEPS: [StartupStep; 2] = [
+    StartupStep::PreparingRecovery,
+    StartupStep::RestoringWork {
+        current: 1,
+        total: 2,
+    },
+];
+
+#[tokio::test]
+async fn startup_steps_are_reported_in_order_before_the_final_answer() {
+    let hello = server_hello(WireLimits::default());
+    let mut replies = STEPS.map(HandshakeReply::Starting).to_vec();
+    replies.push(HandshakeReply::Accepted(hello.clone()));
+    let (result, seen) = connect_to_starting(replies).await;
+    assert_eq!(result.unwrap().server_hello(), &hello);
+    assert_eq!(seen, STEPS);
+}
+
+#[tokio::test]
+async fn a_starting_core_can_still_reject_or_disconnect() {
+    let rejected = HandshakeRejected {
+        reason: RejectReason::MissingCapabilities,
+        message: "not offered".into(),
+        supported_versions: vec![ProtocolVersion::CURRENT],
+        missing_capabilities: vec![],
+        recommended_action: RecommendedAction::UpgradeCore,
+    };
+    let (result, seen) = connect_to_starting(vec![
+        HandshakeReply::Starting(STEPS[0]),
+        HandshakeReply::Rejected(rejected.clone()),
+    ])
+    .await;
+    assert_eq!(result.err(), Some(ClientError::HandshakeRejected(rejected)));
+    assert_eq!(seen, STEPS[..1]);
+
+    let (result, seen) = connect_to_starting(vec![HandshakeReply::Starting(STEPS[0])]).await;
+    assert_eq!(
+        result.err(),
+        Some(ClientError::Transport(TransportError::Disconnected))
+    );
+    assert_eq!(seen, STEPS[..1]);
+}
+
+#[tokio::test]
+async fn an_impossible_startup_step_is_a_protocol_violation() {
+    let (result, seen) =
+        connect_to_starting(vec![HandshakeReply::Starting(StartupStep::RestoringWork {
+            current: 3,
+            total: 2,
+        })])
+        .await;
+    assert!(matches!(
+        result.err(),
+        Some(ClientError::Transport(TransportError::ProtocolViolation(_)))
+    ));
+    assert!(seen.is_empty());
+}
+
 #[tokio::test]
 async fn an_accept_that_contradicts_the_hello_is_a_protocol_violation() {
     type Mutate = fn(&mut ServerHello);

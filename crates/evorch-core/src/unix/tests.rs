@@ -502,6 +502,7 @@ async fn a_disconnected_client_does_not_detach_an_inflight_job() {
 #[cfg(target_os = "linux")]
 mod drain;
 mod question_reroute;
+mod startup;
 
 #[tokio::test]
 async fn ping_does_not_overtake_an_earlier_job_on_the_same_connection() {

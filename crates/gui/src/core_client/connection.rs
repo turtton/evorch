@@ -28,6 +28,8 @@ mod queue;
 #[cfg(test)]
 mod resync_tests;
 mod shell_output;
+#[cfg(all(test, target_os = "linux"))]
+mod starting_tests;
 /// The connection of a browser tab (`wasm32`), which the desktop tests run too.
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod web;
@@ -672,33 +674,44 @@ pub async fn serve(
                 });
                 match live.take() {
                     Some(core) => Ok(Some(core)),
-                    None => match await_probe(
-                        async {
-                            if may_start {
-                                launcher
-                                    .connect_or_start_with_endpoint_observed(
-                                        launch_progress::observer(shared.clone(), ctx.clone()),
-                                    )
-                                    .await
-                                    .map(Some)
-                            } else {
-                                launcher.connect_existing(LIVE_CORE_PROBE).await
+                    None => {
+                        let before = WaitingNote::take(&shared);
+                        match await_probe(
+                            async {
+                                let observe = logged_observer(shared.clone(), ctx.clone());
+                                if may_start {
+                                    launcher
+                                        .connect_or_start_with_endpoint_observed(observe)
+                                        .await
+                                        .map(Some)
+                                } else {
+                                    launcher
+                                        .connect_existing_observed(LIVE_CORE_PROBE, observe)
+                                        .await
+                                }
+                            },
+                            &mut actions,
+                            &shared,
+                            &ctx,
+                        )
+                        .await
+                        {
+                            Probed::Done(result) => {
+                                // A starting core that went away leaves no progress.
+                                if matches!(result, Ok(None)) {
+                                    before.restore(&shared, &ctx);
+                                }
+                                result
                             }
-                        },
-                        &mut actions,
-                        &shared,
-                        &ctx,
-                    )
-                    .await
-                    {
-                        Probed::Done(result) => result,
-                        Probed::Reconnect => {
-                            start = true;
-                            auto.allow_start();
-                            continue;
+                            Probed::Reconnect => {
+                                before.restore(&shared, &ctx);
+                                start = true;
+                                auto.allow_start();
+                                continue;
+                            }
+                            Probed::Stop => return,
                         }
-                        Probed::Stop => return,
-                    },
+                    }
                 }
             }
         };
@@ -2260,6 +2273,72 @@ fn next_upload(
         }
     }
     None
+}
+
+/// The launcher's observer of one connect attempt, which also saves when each
+/// startup step arrived.
+#[cfg(not(target_arch = "wasm32"))]
+fn logged_observer(
+    shared: Arc<Mutex<Shared>>,
+    ctx: egui::Context,
+) -> impl Fn(core_launcher::LaunchStage) + Send + Sync {
+    let observe = launch_progress::observer(shared, ctx);
+    let attempted = web_time::Instant::now();
+    let last = Mutex::new(None);
+    move |stage| {
+        if let core_launcher::LaunchStage::CoreStarting(step) = stage {
+            let mut last = last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.replace(step) != Some(step) {
+                tracing::info!(
+                    step = ?step,
+                    since_attempt_ms = attempted.elapsed().as_millis() as u64,
+                    "the core is starting"
+                );
+            }
+        }
+        observe(stage);
+    }
+}
+
+/// What the window said before an attempt, to say again when the attempt found
+/// no core after a starting one had answered.
+#[cfg(not(target_arch = "wasm32"))]
+struct WaitingNote {
+    status: String,
+    detail: Option<String>,
+    launch: launch_progress::LaunchProgress,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl WaitingNote {
+    fn take(shared: &Arc<Mutex<Shared>>) -> Self {
+        let state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            status: state.status.clone(),
+            detail: state.status_detail.clone(),
+            launch: state.launch.clone(),
+        }
+    }
+    /// Only while the progress of a starting core is still what is shown.
+    fn restore(self, shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+        let changed = {
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.launch.is_core_starting() {
+                return;
+            }
+            state.status = self.status;
+            state.status_detail = self.detail;
+            state.launch = self.launch;
+            state.changed.clone()
+        };
+        changed.notify_waiters();
+        ctx.request_repaint();
+    }
 }
 
 /// How long a running core has to answer the probe that tells it from a dead one.

@@ -23,7 +23,7 @@
         "subscription_queue_bytes": 4194304,
         "subscription_queue_events": 1024
       },
-      "protocol_version": 75,
+      "protocol_version": 76,
       "server_build": {
         "name": "evorch",
         "revision": "abc1234",
@@ -56,9 +56,29 @@
       "reason": "missing_capabilities",
       "recommended_action": "upgrade_core",
       "supported_versions": [
-        75
+        76
       ]
     },
     "type": "rejected"
+  },
+  "starting_preparing_recovery": {
+    "payload": {
+      "step": "preparing_recovery"
+    },
+    "type": "starting"
+  },
+  "starting_restoring_work": {
+    "payload": {
+      "current": 3,
+      "step": "restoring_work",
+      "total": 12
+    },
+    "type": "starting"
+  },
+  "starting_services": {
+    "payload": {
+      "step": "starting_services"
+    },
+    "type": "starting"
   }
 }

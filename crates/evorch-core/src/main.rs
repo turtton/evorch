@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use evorch_core::startup_gate::{EarlyAccept, Progress};
 use evorch_core::web_access::WebAccess;
 use evorch_core::{
     backend::HostBackend,
@@ -8,6 +10,8 @@ use evorch_core::{
 };
 use std::{path::PathBuf, sync::Arc};
 use workbench_host::bootstrap::{BootstrapError, BootstrapOptions, BootstrappedHost};
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use workbench_protocol::handshake::StartupStep;
 
 mod args;
 #[cfg(target_os = "linux")]
@@ -217,7 +221,8 @@ async fn serve(
         evorch_core::lifecycle::product_exit::EntryMask,
     >,
 ) -> Result<(), BootstrapError> {
-    let mut timeline = Timeline::new(ServeClock::start());
+    let clock = ServeClock::start();
+    let mut timeline = Timeline::new(clock);
     // The runtime exists and the entry work that needs one thread is done.
     // From here the watchdog itself observes a pending signal. A signal during
     // a long boot therefore starts the 85 s shutdown budget before the stop is
@@ -316,26 +321,49 @@ async fn serve(
         return Err(e.into());
     }
     timeline.mark("bind_publish");
+    // Clients are answered from here on; their handshakes are held until `ready`.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    if let Err(error) = host
-        .activate_cold_product(&CoreGraphRecovery::for_cold_product(
-            instance.clone(),
-            teardown.clone(),
-        ))
-        .await
-    {
-        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        teardown.teardown_started();
-        backend.close();
-        if let Some(s) = server {
-            s.shutdown().await?;
+    let progress = Progress::new(clock, StartupStep::PreparingRecovery);
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let (listener, adopted) = {
+        let early = EarlyAccept::start(listener, backend.clone(), progress.subscribe());
+        if let Err(error) = host
+            .activate_cold_product(&CoreGraphRecovery::for_cold_product_with_progress(
+                instance.clone(),
+                teardown.clone(),
+                progress.clone(),
+            ))
+            .await
+        {
+            teardown.teardown_started();
+            progress.fail();
+            backend.close();
+            early.abort().await;
+            if let Some(s) = server {
+                s.shutdown().await?;
+            }
+            host.shutdown().await?;
+            return Err(error);
         }
-        host.shutdown().await?;
-        return Err(error);
-    }
+        match early.finish().await {
+            Ok(finished) => finished,
+            Err(error) => {
+                teardown.teardown_started();
+                progress.fail();
+                backend.close();
+                if let Some(s) = server {
+                    s.shutdown().await?;
+                }
+                host.shutdown().await?;
+                return Err(error.into());
+            }
+        }
+    };
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     timeline.mark("activation");
     lifecycle.attach_web(web_inbox, web_access);
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    lifecycle.adopt_connections(adopted);
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
     let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
@@ -354,6 +382,8 @@ async fn serve(
         serde_json::json!({"status":"ready", "socket":instance.socket, "core":instance.identity, "web":server.as_ref().map(|s| s.local_addr().to_string())})
     );
     timeline.mark("ready");
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    progress.ready();
     let outcome = lifecycle
         .run_owned_with_web(
             &mut host,
@@ -365,6 +395,7 @@ async fn serve(
             &exit,
         )
         .await;
+    lifecycle.reap_unstarted(&backend).await;
     host.shutdown().await?;
     drop(backend);
     drop(host); // storage leases before the lifetime lock
@@ -377,6 +408,43 @@ async fn serve(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    // Held connections are answered only once the core serves, and every one of
+    // them is gone before the lifetime lock is.
+    #[test]
+    fn the_startup_connections_are_handed_over_before_ready_and_reaped_before_the_lock() {
+        let source = include_str!("main.rs");
+        let (production, _) = source.split_once("#[cfg(all(test").unwrap();
+        let (_, serve) = production.split_once("async fn serve(").unwrap();
+        let mut rest = serve;
+        for step in [
+            "EarlyAccept::start(",
+            ".activate_cold_product(",
+            "early.finish()",
+            "lifecycle.adopt_connections(",
+            "::install(&inputs)",
+            "backend.finish_cold_startup()",
+            "drop(launch)",
+            "println!(",
+            "progress.ready()",
+            ".run_owned_with_web(",
+            "lifecycle.reap_unstarted(",
+            "drop(instance)",
+        ] {
+            rest = rest
+                .split_once(step)
+                .unwrap_or_else(|| panic!("{step} is missing or out of order"))
+                .1;
+        }
+        assert_eq!(serve.matches("backend.finish_cold_startup()").count(), 1);
+        // Both failures after the accept started notify the held connections.
+        let (_, held) = serve.split_once("EarlyAccept::start(").unwrap();
+        let (held, _) = held.split_once("lifecycle.adopt_connections(").unwrap();
+        let failures = held.split("progress.fail();").skip(1).collect::<Vec<_>>();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|after| after.contains("return Err(")));
+        assert_eq!(held.matches("return Err(").count(), 2);
+    }
+
     #[test]
     fn orphan_scratch_collection_is_requested_only_after_cold_host_initialization() {
         let source = include_str!("main.rs");

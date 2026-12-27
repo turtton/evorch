@@ -177,6 +177,8 @@ pub fn launch_failure(error: &LaunchError) -> String {
         "Core start budget exhausted. Waiting for a running core…".into()
     } else if error.is_incompatible() {
         "Core compatibility mismatch. Waiting for a compatible core…".into()
+    } else if error.is_unanswered() {
+        "The core did not answer. It may be an older core still starting; reconnecting after it finishes shows the version mismatch.".into()
     } else {
         "Connection failed. Waiting for a running core…".into()
     }

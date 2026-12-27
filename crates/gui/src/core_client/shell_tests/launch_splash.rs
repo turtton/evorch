@@ -6,8 +6,9 @@ use egui_kittest::kittest::Queryable;
 
 use super::*;
 use crate::core_client::Draft;
-use crate::core_client::launch_progress::{LaunchProgress, observer};
+use crate::core_client::launch_progress::{LaunchProgress, STARTING_NOTE, observer, starting_text};
 use core_launcher::LaunchStage;
+use workbench_protocol::handshake::StartupStep;
 
 fn waiting() -> Screen {
     screen_from(egui::vec2(1440.0, 900.0), no_local(), |shared| {
@@ -72,6 +73,36 @@ fn every_launch_stage_is_shown_and_the_first_projection_closes_the_splash() {
             .query_by_label("Waiting for the existing core to become ready…")
             .is_none()
     );
+}
+
+#[test]
+fn each_step_of_a_starting_core_is_a_headline_with_a_note_that_it_can_take_minutes() {
+    let mut screen = waiting();
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label(STARTING_NOTE).is_none());
+    for (step, text) in [
+        (
+            StartupStep::PreparingRecovery,
+            "The core is starting: checking interrupted work…",
+        ),
+        (
+            StartupStep::RestoringWork {
+                current: 3,
+                total: 12,
+            },
+            "The core is starting: restoring interrupted work (3 of 12)…",
+        ),
+        (
+            StartupStep::StartingServices,
+            "The core is starting its services…",
+        ),
+    ] {
+        screen.launch(|launch| launch.stage(LaunchStage::CoreStarting(step)));
+        screen.harness.get_by_label(text);
+        screen.harness.get_by_label(STARTING_NOTE);
+    }
+    screen.launch(LaunchProgress::reading_state);
+    assert!(screen.harness.query_by_label(STARTING_NOTE).is_none());
 }
 
 #[test]
@@ -217,4 +248,15 @@ fn a_repeated_stage_is_neither_published_nor_repainted() {
     assert_eq!(repaints.load(Ordering::SeqCst), first);
     assert!(woken(LaunchStage::BeforeSpawn));
     assert!(repaints.load(Ordering::SeqCst) > first);
+    let step = StartupStep::PreparingRecovery;
+    pass();
+    assert!(woken(LaunchStage::CoreStarting(step)));
+    assert_eq!(shared.lock().unwrap().status, starting_text(step));
+    pass();
+    let starting = repaints.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(!woken(LaunchStage::CoreStarting(step)));
+        pass();
+    }
+    assert_eq!(repaints.load(Ordering::SeqCst), starting);
 }

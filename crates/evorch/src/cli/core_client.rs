@@ -30,8 +30,8 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,7 +44,7 @@ use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{Command, CommandReply},
     events::{Subscribe, SubscriptionScope, UiEvent},
-    handshake::{BuildInfo, Capability},
+    handshake::{BuildInfo, Capability, StartupStep},
     ids::{ClientId, OperationId, RequestId},
     queries::{Query, QueryReply},
 };
@@ -176,7 +176,8 @@ impl PartialEq for LaunchFailure {
             ) => (detail, advice) == (other_detail, other_advice),
             (LaunchError::Readiness(a), LaunchError::Readiness(b)) => a == b,
             (LaunchError::Exited(a), LaunchError::Exited(b)) => a == b,
-            (LaunchError::NotReady, LaunchError::NotReady) => true,
+            (LaunchError::NotReady, LaunchError::NotReady)
+            | (LaunchError::Unanswered, LaunchError::Unanswered) => true,
             // Two failures of different kinds are different; a kind added to
             // `LaunchError` compares unequal until it is listed above.
             _ => false,
@@ -473,6 +474,7 @@ async fn connect_existing_only(launcher: &Launcher) -> Result<WorkbenchClient, L
 pub async fn connect_core<C: CoreConnector + ?Sized>(connector: &C) -> Result<Connected, CliError> {
     let spawned = AtomicBool::new(false);
     let met_other = AtomicBool::new(false);
+    let reported = Mutex::new(None);
     let client = connector
         .connect(&|stage| match stage {
             LaunchStage::Spawned(_) => spawned.store(true, Ordering::Relaxed),
@@ -482,6 +484,15 @@ pub async fn connect_core<C: CoreConnector + ?Sized>(connector: &C) -> Result<Co
             | LaunchStage::LifetimeBusy
             | LaunchStage::AlreadyRunning => met_other.store(true, Ordering::Relaxed),
             LaunchStage::BeforeSpawn => {}
+            // stderr only: stdout stays the command's own output.
+            LaunchStage::CoreStarting(step) => {
+                let mut last = reported
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(line) = starting_line(&mut last, step) {
+                    eprintln!("{line}");
+                }
+            }
         })
         .await
         .map_err(CliError::from_launch)?;
@@ -493,6 +504,22 @@ pub async fn connect_core<C: CoreConnector + ?Sized>(connector: &C) -> Result<Co
         Attach::Existing
     };
     Ok(Connected { client, attach })
+}
+
+/// The line for a starting core's step, once per change of step.
+fn starting_line(last: &mut Option<StartupStep>, step: StartupStep) -> Option<String> {
+    if last.replace(step) == Some(step) {
+        return None;
+    }
+    Some(match step {
+        StartupStep::PreparingRecovery => {
+            "evorch: the core is starting: checking interrupted work".into()
+        }
+        StartupStep::RestoringWork { current, total } => format!(
+            "evorch: the core is starting: restoring interrupted work ({current} of {total})"
+        ),
+        StartupStep::StartingServices => "evorch: the core is starting its services".into(),
+    })
 }
 
 /// What the CLI tells the core about itself. `extra` are capabilities the
@@ -952,6 +979,30 @@ mod tests {
         let mut attaches = [a.unwrap().attach, b.unwrap().attach];
         attaches.sort_by_key(|attach| *attach as u8);
         assert_eq!(attaches, [Attach::Started, Attach::Joined]);
+    }
+
+    #[test]
+    fn a_starting_core_is_reported_once_for_each_step() {
+        let mut last = None;
+        let restoring = |current| StartupStep::RestoringWork { current, total: 2 };
+        let lines: Vec<_> = [
+            StartupStep::PreparingRecovery,
+            StartupStep::PreparingRecovery,
+            restoring(1),
+            restoring(2),
+            restoring(2),
+            StartupStep::StartingServices,
+        ]
+        .into_iter()
+        .filter_map(|step| starting_line(&mut last, step))
+        .collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("evorch: the core is starting"))
+        );
+        assert!(lines[2].contains("(2 of 2)"), "{lines:?}");
     }
 
     #[tokio::test]

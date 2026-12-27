@@ -2469,6 +2469,7 @@ dependencies = [
  "test-support",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tools",
  "tracing",
  "tracing-subscriber",

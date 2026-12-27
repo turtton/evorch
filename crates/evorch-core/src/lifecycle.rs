@@ -106,6 +106,8 @@ pub struct LifecycleDriver {
         std::sync::Arc<crate::web_access::WebAccess>,
     )>,
     idle: IdleGrace,
+    /// Connections accepted while the core started; the loop takes them.
+    adopted: Option<crate::startup_gate::AdoptedConnections>,
     #[cfg(test)]
     drain_barrier: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -137,6 +139,7 @@ impl LifecycleDriver {
             #[cfg(test)]
             drain_barrier: None,
             web_control: None,
+            adopted: None,
             idle: IdleGrace::new(Duration::from_secs(host.config.core.idle_grace_secs)),
         }
     }
@@ -161,6 +164,19 @@ impl LifecycleDriver {
         access: std::sync::Arc<crate::web_access::WebAccess>,
     ) {
         self.web_control = Some((inbox, access));
+    }
+    /// Hands the loop the connections of the startup, with their shutdown.
+    pub fn adopt_connections(&mut self, connections: crate::startup_gate::AdoptedConnections) {
+        self.adopted = Some(connections);
+    }
+    /// Ends adopted connections that no loop took, like a normal stop does: a
+    /// job they are running completes first. A no-op once a loop has run.
+    pub async fn reap_unstarted(&mut self, backend: &crate::backend::HostBackend) {
+        if let Some(mut connections) = self.adopted.take() {
+            backend.close();
+            let _ = connections.shutdown.send(true);
+            while connections.clients.join_next().await.is_some() {}
+        }
     }
     pub fn control_drain(&self) -> control::ControlDrainHandle {
         self.control.clone()
@@ -318,7 +334,14 @@ impl LifecycleDriver {
         mut signals: OperatorSignals,
         clock: &C,
     ) -> std::io::Result<()> {
-        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (shutdown, mut clients, mut client_failure) = match self.adopted.take() {
+            Some(adopted) => (adopted.shutdown, adopted.clients, adopted.failure),
+            None => (
+                tokio::sync::watch::channel(false).0,
+                tokio::task::JoinSet::new(),
+                None,
+            ),
+        };
         // Decided once: a loop that was handed a flag but no server cannot prove an externally
         // owned listener empty, however the owned one changes later.
         let untracked_web = web_enabled && web.is_none();
@@ -331,8 +354,6 @@ impl LifecycleDriver {
         let mut web_activity =
             idle_activity::WebActivity::new(web.as_ref(), shared_tasks.as_ref(), &backend);
         let mut listener = Some(listener);
-        let mut clients = tokio::task::JoinSet::new();
-        let mut client_failure = None;
         let mut events = host.get().runtime.event_bus().subscribe();
         let background = host
             .get()

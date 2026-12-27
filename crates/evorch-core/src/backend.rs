@@ -269,6 +269,9 @@ impl HostBackend {
     pub fn identity(&self) -> &str {
         self.hello.core.as_str()
     }
+    pub(crate) fn core_identity(&self) -> &workbench_protocol::ids::CoreIdentity {
+        &self.hello.core
+    }
     pub(crate) fn wire_limits(&self) -> &WireLimits {
         &self.hello.limits
     }
