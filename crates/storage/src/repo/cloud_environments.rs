@@ -30,7 +30,8 @@ pub enum ProviderTag {
 }
 
 impl ProviderTag {
-    pub(crate) fn as_str(self) -> &'static str {
+    /// The stored text of the provider.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Fly => "fly",
             Self::Local => "local",

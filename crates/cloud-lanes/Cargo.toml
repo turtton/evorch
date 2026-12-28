@@ -15,5 +15,7 @@ config = { path = "../config" }
 storage = { path = "../storage" }
 
 [dev-dependencies]
+cloud = { path = "../cloud", features = ["test-support"] }
+sandbox = { path = "../sandbox" }
 storage = { path = "../storage", features = ["test-support"] }
 tempfile = { workspace = true }

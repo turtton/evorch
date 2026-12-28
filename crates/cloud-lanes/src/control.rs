@@ -1,0 +1,88 @@
+//! Control of cloud environments (ADR 0056): what the single owner of one provider's
+//! environments decides from the ledger and from the provider's answers.
+//!
+//! Everything here is pure. [`classify`] reads the answer of a control operation,
+//! [`ownership`] derives from the ledger which environments the lanes own, and [`observe`]
+//! reads one list of the provider. Sending, recording and applying to [`crate::cap`] belong
+//! to the caller.
+
+use cloud::EnvState;
+use storage::cloud_ledger::{ProviderTag, StartOutcomeTag};
+
+use crate::cap::{Evidence, ThreadKey};
+
+pub mod classify;
+pub mod observe;
+pub mod ownership;
+
+#[cfg(all(test, unix))]
+mod tests;
+
+/// What a create, wake or sleep did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpResult {
+    /// It took effect and left the environment in `state`.
+    Effect {
+        state: EnvState,
+    },
+    NoOp(NoOpCause),
+    /// It may have taken effect.
+    Unknown,
+}
+
+/// Why an operation is known to have had no effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoOpCause {
+    /// Nothing was sent.
+    Unsent,
+    /// The provider refused the request.
+    NoEffect,
+    /// The environment does not exist; the request may have been sent.
+    Absent,
+}
+
+impl OpResult {
+    /// What is recorded about a start with this result.
+    #[must_use]
+    pub const fn outcome(self) -> StartOutcomeTag {
+        match self {
+            Self::Effect { .. } => StartOutcomeTag::Effect,
+            Self::NoOp(_) => StartOutcomeTag::NoOp,
+            Self::Unknown => StartOutcomeTag::Unknown,
+        }
+    }
+
+    /// What the cap learns about a start with this result.
+    #[must_use]
+    pub const fn evidence(self) -> Evidence {
+        match self {
+            Self::Effect { .. } => Evidence::DefinitiveEffect,
+            Self::NoOp(_) => Evidence::ProvenNoOp,
+            Self::Unknown => Evidence::Unknown,
+        }
+    }
+}
+
+/// Which lanes an unreadable destroy record may be about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoDestroyScope {
+    Thread(ThreadKey),
+    /// Every lane of this install: the record names no thread either.
+    Install,
+}
+
+/// Something in the ledger that limits what may be done, to be shown while it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    /// A destroy, destroy outcome or end row that cannot be read, with the columns that can.
+    UnreadableOwnershipRow {
+        table: &'static str,
+        thread_id: Option<String>,
+        provider: Option<ProviderTag>,
+        env_name: Option<String>,
+        op_id: Option<u64>,
+    },
+    /// A destroy whose environment name cannot be read may already have been sent for any
+    /// environment in this scope, so none there may be destroyed automatically.
+    AutoDestroyHalted(AutoDestroyScope),
+}

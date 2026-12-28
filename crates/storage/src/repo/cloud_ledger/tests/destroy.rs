@@ -1207,6 +1207,63 @@ fn an_absent_wake_names_why_it_is_refused() {
     assert_eq!(count(&db.conn, "cloud_env_ends"), 1);
 }
 
+// D-18 (a)
+// Given: an end record of a lane that names another environment, by name or by provider
+// When: the end of the incarnation is recorded, plainly and for an absent wake
+// Then: both are refused and nothing is written
+#[test]
+fn an_end_of_another_environment_is_refused() {
+    for change in ["env_name='other'", "provider='local'"] {
+        let (_f, db) = ready(1);
+        let wake = start(&db, 1, StartKindTag::Wake);
+        end(&db, 1, EndCause::Absent).unwrap();
+        corrupt(
+            &db.conn,
+            "cloud_env_ends",
+            &format!("UPDATE cloud_env_ends SET {change}"),
+        );
+        let kept = snapshot(&db.conn);
+
+        assert_eq!(
+            end(&db, 1, EndCause::Absent),
+            Err(EnvEndRefusal::Unreadable),
+            "{change}"
+        );
+        assert_eq!(
+            wake_absent(&db, &wake),
+            Err(WakeAbsentRefusal::Unreadable),
+            "{change}"
+        );
+        assert_eq!(snapshot(&db.conn), kept, "{change}");
+        assert_eq!(count(&db.conn, "cloud_start_outcomes"), 0, "{change}");
+    }
+}
+
+// D-18 (b)
+// Given: a confirmed destroy outcome whose time cannot be read
+// When: the outcomes and the state are read
+// Then: the outcome is unreadable and the destroy stays unconfirmed
+#[test]
+fn a_confirmed_outcome_with_a_broken_time_confirms_nothing() {
+    let (_f, db) = ready(1);
+    let record = destroy(&db, lane_target(1), by_human()).unwrap();
+    answer(&db, record.op_id, DestroyOutcomeTag::Confirmed).unwrap();
+    assert_eq!(state(&db, 1), State::DestroyConfirmed);
+
+    corrupt(
+        &db.conn,
+        "cloud_destroy_outcomes",
+        "UPDATE cloud_destroy_outcomes SET at_ns='bad'",
+    );
+    assert_eq!(
+        owned(&db).destroy_outcomes,
+        [DestroyOutcomeRead::Unreadable {
+            op_id: Some(record.op_id)
+        }]
+    );
+    assert_eq!(state(&db, 1), State::DestroyRecorded);
+}
+
 // S16, R5
 // Given: two lanes whose environments have one name at different providers
 // When: one of them and a row of an unknown provider record a destroy and an end

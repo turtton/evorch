@@ -328,7 +328,8 @@ pub(crate) fn record_wake_absent(
 }
 
 /// The end record of `incarnation`, inserted if there is none. `None` when a record of this
-/// incarnation or of its environment cannot be read as one. The caller holds the write lock.
+/// incarnation or of its environment cannot be read, or does not name both exactly. The
+/// caller holds the write lock.
 fn end_in(
     tx: &Connection,
     incarnation: &Incarnation,
@@ -354,7 +355,9 @@ fn end_in(
     let earlier = stored.into_iter().find_map(|read| match read {
         EnvEndRead::Readable(end)
             if end.thread_id == incarnation.thread_id
-                && end.incarnation == incarnation.incarnation =>
+                && end.incarnation == incarnation.incarnation
+                && end.provider == incarnation.provider
+                && end.env_name == incarnation.env_name =>
         {
             Some(end)
         }
