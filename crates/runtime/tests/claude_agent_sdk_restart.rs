@@ -38,6 +38,8 @@ mod restored_catalog;
 #[path = "claude_agent_sdk_restart/stop_continue.rs"]
 mod stop_continue;
 mod support;
+#[path = "claude_agent_sdk_restart/web_tools.rs"]
+mod web_tools;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -174,6 +176,9 @@ enum Ack {
     Seen,
     /// The result was lost: the store holds the consumption, the capability was dropped unseen.
     Lost,
+    /// The successor is the same build and runs the core's own startup step, which composes the
+    /// candidate from its executor and settings instead of taking one the test composed.
+    CoreStartup,
 }
 
 async fn planned_handoff(changed_read: bool) -> Restarted {
@@ -334,7 +339,12 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         .iter()
         .map(|tool| tool.name.clone())
         .collect();
-    metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
+    if ack == Ack::CoreStartup {
+        metadata.old_builtin_tool_names = rig.runtime.restart_builtin_tool_names();
+    } else {
+        metadata.planned_target_mut().unwrap().successor_build = NEW_BUILD.into();
+    }
+    let new_build = metadata.planned_target().unwrap().successor_build.clone();
     let old_build = metadata.old_build.clone();
     let tx = storage
         .handle()
@@ -348,14 +358,20 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
     rig.runtime
         .persist_restart_capture_expected(&mut session)
         .unwrap();
-    rig.runtime
-        .persist_restart_tool_snapshot(
-            &mut session,
-            run,
-            &old_input.request.tools,
-            "fixture-permissions",
-        )
-        .unwrap();
+    if ack == Ack::CoreStartup {
+        rig.runtime
+            .persist_restart_tool_snapshots(&mut session)
+            .unwrap();
+    } else {
+        rig.runtime
+            .persist_restart_tool_snapshot(
+                &mut session,
+                run,
+                &old_input.request.tools,
+                "fixture-permissions",
+            )
+            .unwrap();
+    }
     let committed = rig.runtime.commit_restart_capture(&mut session).unwrap();
     storage
         .handle()
@@ -399,58 +415,67 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         .unwrap()
         .incarnation
         .clone();
-    let mut candidate = old_input.clone();
-    change(&mut candidate.request.tools);
-    let candidate_tools = candidate.request.tools.clone();
-    let new_catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
-    let evidence = restarted
-        .prepare_restart_tool_evidence(
-            run,
-            &incarnation,
-            &candidate,
-            &new_catalog,
-            "fixture-permissions",
-        )
-        .unwrap();
-    assert_eq!(evidence.boundary, changed_read);
-    if changed_read {
-        assert!(
-            restarted
-                .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
-                .is_err(),
-            "the boundary is consumed only once the successor is Ready"
-        );
-    }
-    let tx = fixture_db
-        .restart_transaction("sdk-restart")
-        .unwrap()
-        .unwrap();
-    storage
-        .handle()
-        .mutate_restart(
-            "sdk-restart".into(),
-            Some(tx.revision),
-            RestartMutation::Ready { at_ms: 123 },
-        )
-        .unwrap();
-    let boundary = restarted
-        .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
-        .unwrap();
-    let boundary_applied = boundary.is_some();
-    if let Some(boundary) = boundary {
-        if ack == Ack::Seen {
-            assert_eq!(boundary.apply(&old_input).unwrap(), candidate);
-        }
-        for attempt in 0..3 {
+    let ready = || {
+        let tx = fixture_db
+            .restart_transaction("sdk-restart")
+            .unwrap()
+            .unwrap();
+        storage
+            .handle()
+            .mutate_restart(
+                "sdk-restart".into(),
+                Some(tx.revision),
+                RestartMutation::Ready { at_ms: 123 },
+            )
+            .unwrap();
+    };
+    // The candidate the test composes and consumes itself; `None` leaves both to the core's step.
+    let composed = if ack == Ack::CoreStartup {
+        ready();
+        None
+    } else {
+        let mut candidate = old_input.clone();
+        change(&mut candidate.request.tools);
+        let new_catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
+        let evidence = restarted
+            .prepare_restart_tool_evidence(
+                run,
+                &incarnation,
+                &candidate,
+                &new_catalog,
+                "fixture-permissions",
+            )
+            .unwrap();
+        assert_eq!(evidence.boundary, changed_read);
+        if changed_read {
             assert!(
                 restarted
                     .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
-                    .unwrap()
-                    .is_none(),
-                "the evidence is consumed once (asked again: {attempt})"
+                    .is_err(),
+                "the boundary is consumed only once the successor is Ready"
             );
         }
-    }
+        ready();
+        let boundary = restarted
+            .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+            .unwrap();
+        let applied = boundary.is_some();
+        if let Some(boundary) = boundary {
+            if ack == Ack::Seen {
+                assert_eq!(boundary.apply(&old_input).unwrap(), candidate);
+            }
+            for attempt in 0..3 {
+                assert!(
+                    restarted
+                        .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
+                        .unwrap()
+                        .is_none(),
+                    "the evidence is consumed once (asked again: {attempt})"
+                );
+            }
+        }
+        Some((evidence, candidate, applied))
+    };
 
     // Recovery activation of the run, as the core does after Ready.
     let ownership = rig.dir.path().join("ownership");
@@ -471,11 +496,31 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
     let authority = CurrentRecoveryAuthority {
         members: BTreeMap::from([(run, chat_config)]),
     };
+    let models = restarted.pin_recovery_models(&authority);
+    let (evidence, candidate_tools, boundary_applied, consumed) = match composed {
+        Some((evidence, candidate, applied)) => (
+            evidence.clone(),
+            candidate.request.tools.clone(),
+            applied,
+            Some((evidence, candidate)),
+        ),
+        None => {
+            restarted
+                .prepare_planned_component_tool_evidence(&paused, &authority, &models)
+                .unwrap();
+            let (evidence, consumed) = fixture_db
+                .restart_tools_evidence("sdk-restart", &run.to_string(), &incarnation)
+                .unwrap()
+                .expect("the evidence was recorded");
+            let applied = evidence.boundary && consumed;
+            (evidence, old_input.request.tools.clone(), applied, None)
+        }
+    };
     let reservation = restarted
         .reserve_automatic_activation(&paused.claim().manifest_id)
         .unwrap();
     let (activated, publication) = restarted
-        .activate_component(paused, authority, reservation)
+        .activate_component_with_models(paused, authority, models, reservation)
         .unwrap();
     assert_eq!(activated, [run]);
     publication.release();
@@ -496,9 +541,9 @@ async fn planned_handoff_of(rig: Rig, handoff: Handoff<'_>, ack: Ack) -> Restart
         new_tools: candidate_tools,
         reason: "planned",
         old_build,
-        new_build: NEW_BUILD.into(),
-        catalog_evidence: Some(evidence.clone()),
-        consumed: Some((evidence, candidate)),
+        new_build,
+        catalog_evidence: Some(evidence),
+        consumed,
         refusal: None,
         old_input: Some(old_input),
         _keep: Vec::new(),
