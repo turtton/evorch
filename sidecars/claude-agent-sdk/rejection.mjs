@@ -39,6 +39,16 @@ export function isCliRejection(name, content) {
 
 const die = (code) => ({ kind: "die", code });
 
+// What the model is told with the release of a rejected batch that used a catalog tool's bare name
+// (the CLI's own text only says that no such tool exists), or null. It is appended context, never a
+// result: the CLI's results stay as they are and nothing is run.
+export function canonicalNameHint(calls, catalogNames) {
+  const bare = [...new Set(calls.map((call) => call.name).filter((name) => catalogNames.has(name)))];
+  if (bare.length === 0) return null;
+  const names = bare.map((name) => `\`${TOOL_PREFIX}${name}\` (not \`${name}\`)`);
+  return `Tool names here carry the \`${TOOL_PREFIX}\` prefix. Call the exact name: ${names.join(", ")}.`;
+}
+
 // `finalized`: `{ stop_reason, uses: [{ id, name, input }] }` of the last assistant message, or null.
 // `hookCalls`: the hook's `tool_calls` as `{ tool_use_id, tool_name, tool_input, tool_response }`.
 // `results`: tool-use ID -> the non-replay `tool_result`s seen: `{ content, is_error, tool_use_result }`
@@ -77,7 +87,7 @@ export function decideBatch({ initTools, catalogNames, finalized, hookCalls, res
     if (hookCalls[index].tool_response !== result.content) return die("hook_mismatch");
     calls.push({ call_id: use.id, name: use.name, input: use.input, content: result.content, is_error: true });
   }
-  return { kind: "foreign", calls };
+  return { kind: "foreign", calls, hint: canonicalNameHint(calls, catalogNames) };
 }
 
 // The effective launch of the CLI: nothing that changes how a rejected batch is treated.

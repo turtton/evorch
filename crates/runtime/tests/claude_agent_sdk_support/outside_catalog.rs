@@ -362,6 +362,20 @@ pub async fn assert_resumes_with(
 /// the run's last provider input (name, description and schema, in the host's order), not from
 /// what the server was observed to say. The host's test tools must be among them.
 pub fn host_mcp_listing(rig: &Rig, run: RunId) -> Value {
+    let listing = run_mcp_listing(rig, run);
+    for name in [READ, SHOT, BIG, FAIL] {
+        assert!(
+            listing
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name)),
+            "the host's own {name} is in the catalog"
+        );
+    }
+    listing
+}
+
+/// [`host_mcp_listing`] for a run whose role does not have all of the host's test tools.
+pub fn run_mcp_listing(rig: &Rig, run: RunId) -> Value {
     let input = rig
         .runtime
         .resume_intents()
@@ -382,12 +396,6 @@ pub fn host_mcp_listing(rig: &Rig, run: RunId) -> Value {
             })
         })
         .collect();
-    for name in [READ, SHOT, BIG, FAIL] {
-        assert!(
-            listing.iter().any(|tool| tool["name"] == name),
-            "the host's own {name} is in the catalog"
-        );
-    }
     Value::Array(listing)
 }
 
