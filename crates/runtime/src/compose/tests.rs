@@ -14,7 +14,6 @@ use super::*;
 
 mod additional_roles;
 mod anthropic_output_limits;
-mod benchmark;
 mod capabilities;
 mod category;
 mod chains;

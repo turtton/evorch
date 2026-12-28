@@ -236,26 +236,19 @@ async fn b3_account_endpoint_and_send_time_changes_request_typed_preparation() {
 }
 
 #[tokio::test]
-async fn b3_benchmark_tier_override_is_part_of_resolved_and_sent_scope() {
+async fn b3_speed_tier_is_part_of_resolved_and_sent_scope() {
     let (model, client) = fixture();
     let invocation = invocation_at("model-a", config::ModelSpeed::Fast);
-    let settings = crate::benchmark::BenchmarkModelSettings {
-        protocol: ApiProtocol::OpenAiCompletions,
-        preference: invocation.model_preference.clone().unwrap(),
-        generation: Default::default(),
-        service_tier: None, // Explicitly overrides fast's normal Priority.
-    };
-    let frozen = Arc::new(model).freeze_for_benchmark(settings).unwrap();
-    let scope = frozen
+    let scope = model
         .resolve_replay_scope(&invocation, Role::Worker, &[])
         .await
         .unwrap()
         .unwrap();
     assert_eq!(scope.speed, providers::ResponsesSpeed::Fast);
-    assert_eq!(scope.service_tier, None);
+    assert_eq!(scope.service_tier, Some(providers::ServiceTier::Priority));
     let mut replay = crate::ResponsesReplayState::default();
     replay.prepare(Some(scope.clone()), 0);
-    frozen
+    model
         .prepare_replay_context(&invocation, Role::Worker, &[], &[], &replay)
         .await
         .unwrap();
@@ -266,7 +259,7 @@ async fn b3_benchmark_tier_override_is_part_of_resolved_and_sent_scope() {
         description: "read".into(),
         input_schema: serde_json::json!({"type":"object"}),
     }];
-    frozen
+    model
         .complete_streaming_with_replay(
             &invocation,
             Role::Worker,
@@ -279,7 +272,10 @@ async fn b3_benchmark_tier_override_is_part_of_resolved_and_sent_scope() {
         .unwrap();
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].service_tier, None);
+    assert_eq!(
+        requests[0].service_tier,
+        Some(providers::ServiceTier::Priority)
+    );
     assert_eq!(
         requests[0]
             .responses_replay

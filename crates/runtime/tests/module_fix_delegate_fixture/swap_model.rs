@@ -212,22 +212,6 @@ impl AgentModel for DelegateSwapModel {
             .web_search_provider(invocation, role, &tools, usage_sink)
     }
 
-    async fn benchmark_settings(
-        &self,
-        invocation: &AgentInvocationContext,
-        role: Role,
-        tools: &[ToolSpec],
-    ) -> Result<runtime::benchmark::BenchmarkModelSettings, RuntimeError> {
-        self.inner.benchmark_settings(invocation, role, tools).await
-    }
-
-    fn freeze_for_benchmark(
-        self: std::sync::Arc<Self>,
-        settings: runtime::benchmark::BenchmarkModelSettings,
-    ) -> Result<std::sync::Arc<dyn AgentModel>, RuntimeError> {
-        self.inner.clone().freeze_for_benchmark(settings)
-    }
-
     fn requires_admission(&self) -> bool {
         self.inner.requires_admission()
     }

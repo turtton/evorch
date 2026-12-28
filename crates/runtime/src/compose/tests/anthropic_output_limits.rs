@@ -123,7 +123,7 @@ async fn precedence_and_wire_limits_match_on_the_api_key_wire() {
 }
 
 #[tokio::test]
-async fn normal_compaction_structured_and_benchmark_keep_the_same_effective_limit() {
+async fn normal_compaction_structured_and_tool_requests_keep_the_same_effective_limit() {
     for (id, expected) in [
         ("catalog-model", 128_000),
         ("claude-sonnet-4-5", 64_000),
@@ -162,17 +162,7 @@ async fn normal_compaction_structured_and_benchmark_keep_the_same_effective_limi
             )
             .await
             .unwrap();
-        let model = Arc::new(model);
-        let settings = model
-            .benchmark_settings(&invocation, Role::Worker, &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            settings.generation.max_tokens.map(u64::from),
-            Some(expected)
-        );
-        let frozen = model.freeze_for_benchmark(settings).unwrap();
-        frozen
+        model
             .complete(
                 &invocation,
                 Role::Worker,

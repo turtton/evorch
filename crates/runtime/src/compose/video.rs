@@ -27,7 +27,6 @@ pub(crate) struct RequestFacts<'a> {
     pub protocol: model::ApiProtocol,
     pub wire_model: &'a str,
     pub purpose: event_bus::RequestPurpose,
-    pub benchmark: bool,
     pub history: HistoryVideo,
 }
 
@@ -47,7 +46,6 @@ pub(crate) fn shape(
     }
     let offered = member_reads_video(facts.protocol, facts.wire_model)
         && facts.purpose == event_bus::RequestPurpose::Agent
-        && !facts.benchmark
         && tools.iter().any(|tool| tool.name == "read");
     if offered {
         tools.push(video::declaration());
@@ -79,7 +77,6 @@ mod tests {
             protocol,
             wire_model: model,
             purpose: event_bus::RequestPurpose::Agent,
-            benchmark: false,
             history: HistoryVideo::Eligible,
         }
     }
@@ -104,17 +101,13 @@ mod tests {
     }
 
     #[test]
-    fn the_declaration_needs_an_agent_request_with_read_outside_a_benchmark_and_an_eligible_history()
-     {
+    fn the_declaration_needs_an_agent_request_with_read_and_an_eligible_history() {
         let astra = model::ApiProtocol::OpenAiResponses;
         let base = || facts(astra, "gpt-6.3-astra");
         assert!(!declared(&base(), vec![]));
         let mut other_purpose = base();
         other_purpose.purpose = event_bus::RequestPurpose::Compaction;
         assert!(!declared(&other_purpose, vec![read_tool()]));
-        let mut benchmark = base();
-        benchmark.benchmark = true;
-        assert!(!declared(&benchmark, vec![read_tool()]));
         let mut unclassified = base();
         unclassified.history = HistoryVideo::Unavailable;
         assert!(!declared(&unclassified, vec![read_tool()]));

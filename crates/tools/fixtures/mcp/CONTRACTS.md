@@ -108,7 +108,7 @@ runtime::mcp (api.rs) exports McpRunService::{prepare_new_run,restore_snapshot},
 PrepareMcpRun, RestoreMcpRun, RunMcpLease and McpGuiService. gui::mcp reexports the
 GUI boundary only. T0 UnavailableMcpService is **not wired into composition** and
 performs no I/O. E supplies the actual backend after A/B/C/D and wires the binary
-keychain-only store. benchmark must branch before invoking any MCP service.
+keychain-only store.
 
 - RunMcpLease owns sessions and immutable FrozenMcpSnapshot. New-run preparation
   filters role/enabled/approval before resolving secrets/admission/discover. One
@@ -194,8 +194,7 @@ are excluded. Broken project TOML is classified even with no lower-priority serv
 `AgentRuntime::with_mcp_service` injects the backend without doing I/O. New-run
 preparation occurs after executor rebuilding and before provider tool specs; only
 that run's concrete MCP names are granted. `RunMcpLease::register_executor` forks
-an executor without adding run tools to host-tool inheritance. Benchmark paths do
-not call the service at all. Status watch state and diagnostic events carry only
+an executor without adding run tools to host-tool inheritance. Status watch state and diagnostic events carry only
 safe DTOs; no transient status changes schemas/descriptions. Every call rechecks
 current enabled/role/approval/destination. The native stdio session retains its
 concrete supervisor: after an uncertain failed call is returned, a later explicit

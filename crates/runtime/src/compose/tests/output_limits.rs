@@ -274,16 +274,10 @@ async fn category_explicit_output_limit_overrides_model_metadata() {
 }
 
 #[tokio::test]
-async fn large_metadata_limit_is_preserved_by_requests_and_rejected_by_benchmark_capture() {
+async fn large_metadata_limit_is_preserved_by_requests() {
     let (model, requests) = fixture("large-model").await;
     complete(&model, "large-output").await.unwrap();
     assert_eq!(requests.lock().unwrap()[0].max_tokens, Some(4_294_967_296));
-    assert!(
-        model
-            .benchmark_settings(&AgentInvocationContext::default(), Role::Worker, &[])
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
@@ -334,7 +328,7 @@ async fn metadata_limit_reaches_streaming_structured_and_summary_requests() {
 }
 
 #[tokio::test]
-async fn benchmark_freezes_metadata_or_anthropic_default_across_candidate_selection() {
+async fn anthropic_requests_send_the_metadata_or_default_output_limit() {
     for (baseline, expected) in [("catalog-model", 128_000), ("unknown-model", 4096)] {
         let (mut model, requests) = fixture(baseline).await;
         model
@@ -344,28 +338,6 @@ async fn benchmark_freezes_metadata_or_anthropic_default_across_candidate_select
             .profile
             .api_protocol = ApiProtocol::AnthropicMessages;
         model
-            .providers
-            .get_mut("local")
-            .unwrap()
-            .profile
-            .models
-            .push("candidate".into());
-        model
-            .provider_configs
-            .get_mut("local")
-            .unwrap()
-            .models
-            .push(config::ModelEntryConfig::enabled("candidate"));
-        preset(&mut model, "local", "candidate", 256_000);
-        let model = Arc::new(model);
-        let mut captured = model
-            .benchmark_settings(&AgentInvocationContext::default(), Role::Worker, &[])
-            .await
-            .unwrap();
-        assert_eq!(captured.generation.max_tokens, Some(expected));
-        captured.preference.model = Some("candidate".into());
-        let frozen = model.freeze_for_benchmark(captured).unwrap();
-        frozen
             .complete(
                 &AgentInvocationContext::default(),
                 Role::Worker,
@@ -380,9 +352,6 @@ async fn benchmark_freezes_metadata_or_anthropic_default_across_candidate_select
             )
             .await
             .unwrap();
-        assert_eq!(
-            requests.lock().unwrap()[0].max_tokens,
-            Some(u64::from(expected))
-        );
+        assert_eq!(requests.lock().unwrap()[0].max_tokens, Some(expected));
     }
 }

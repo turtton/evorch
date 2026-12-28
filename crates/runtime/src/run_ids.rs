@@ -74,11 +74,6 @@ impl RunIds {
             }
         }
     }
-
-    /// まだ 1 件も採番・観測していないか。
-    pub(crate) fn is_fresh(&self) -> bool {
-        self.mode().is_fresh()
-    }
 }
 
 impl Mode {

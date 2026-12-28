@@ -2507,7 +2507,6 @@ name = "evorch-offline"
 version = "0.1.0"
 dependencies = [
  "agents",
- "async-trait",
  "cloud",
  "config",
  "core-instance",
@@ -2519,13 +2518,11 @@ dependencies = [
  "runtime",
  "rusqlite",
  "sandbox",
- "serde",
  "serde_json",
  "storage",
  "tempfile",
  "test-socket-dir",
  "test-support",
- "tokio",
  "tools",
  "tracing",
  "tracing-subscriber",

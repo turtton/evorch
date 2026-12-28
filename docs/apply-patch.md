@@ -261,12 +261,3 @@ is rejected before writing anything; if every change still matches, for
 example when only added files were written, the patch is written again and
 those files are overwritten. Re-read the files and send a new patch for the
 remaining changes rather than approving the same patch again.
-
-## Benchmarks
-
-A benchmark checkpoint stores the Worker's tool schemas and their order. Adding
-`apply_patch` changed that list, so checkpoints recorded by earlier versions
-no longer match, and replay reports them as unsupported ("available tool
-schemas/order differ from checkpoint"). Record them again. During replay, the
-benchmark instructions list only the editing tools that the frozen candidate
-model sees.

@@ -48,7 +48,7 @@ async fn a_switch_that_compacts_projects_once_and_each_new_prefix_is_reused() {
     if skipped() {
         return;
     }
-    let mut world = world_with("", false, Some(SMALL_WINDOW), opening, |_| {
+    let mut world = world_with("", Some(SMALL_WINDOW), opening, |_| {
         vec![
             text("plain-1", PLAIN, "Summary."),
             text("plain-2", PLAIN, "More."),
