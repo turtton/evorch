@@ -185,19 +185,21 @@ fn below(root: u32, links: &[(u32, u32)]) -> BTreeSet<u32> {
 /// launcher is reaped. `'a` is the borrow of whoever could reap it.
 pub struct Held<'a> {
     #[cfg(target_os = "linux")]
-    processes: Vec<(u32, std::os::fd::OwnedFd)>,
+    processes: Pinned,
     #[cfg(target_os = "macos")]
     group: rustix::process::Pid,
     owner: PhantomData<&'a ()>,
 }
 
+/// Processes by PID, each with a handle on that very process.
+#[cfg(target_os = "linux")]
+type Pinned = BTreeMap<u32, std::os::fd::OwnedFd>;
+
 #[cfg(target_os = "linux")]
 enum Look {
     Running,
     Stopped,
-    /// Every thread is over; the process waits to be reaped and keeps its PID.
-    Ended,
-    Gone,
+    Over,
 }
 
 #[cfg(target_os = "linux")]
@@ -208,38 +210,54 @@ impl Held<'_> {
     /// Only the parent of a process is told that it stopped, and that is the launch's own guard
     /// or a process of the sandbox: this one has to look. The runner bounds the wait.
     pub fn new(root: u32) -> Self {
+        Self::by(root, Self::links)
+    }
+
+    /// As [`new`](Self::new), where `links` reads the `(pid, ppid)` of every process.
+    ///
+    /// What is read first only says which handles to take. No signal is sent to a process, not
+    /// even on the way out of a failure, before [`launch`](Self::launch) has shown whose it is.
+    pub fn by(root: u32, mut links: impl FnMut() -> Vec<(u32, u32)>) -> Self {
+        let this = std::process::id();
+        let listed = links();
+        let mut above = below(this, &listed);
+        above.retain(|pid| *pid != this && *pid != root && below(*pid, &listed).contains(&root));
+        let above = Self::open(above);
         let mut held = Self {
-            processes: Vec::new(),
+            processes: Pinned::new(),
             owner: PhantomData,
         };
-        assert!(
-            root != std::process::id() && !Self::open(BTreeSet::from([root])).is_empty(),
-            "process {root} is not one this process started, or it has ended"
-        );
-        loop {
-            // A process forked before its parent stopped is found by the next listing.
-            let mut found = below(root, &Self::links());
-            found.retain(|pid| held.processes.iter().all(|(known, _)| known != pid));
-            if found.is_empty() {
-                break;
-            }
-            held.processes.extend(Self::open(found));
-            held.processes.retain(|(pid, process)| {
-                loop {
-                    match Self::look(*pid, process) {
-                        Look::Running => std::thread::yield_now(),
-                        Look::Stopped | Look::Ended => return true,
-                        // Its PID may be another process's now, which the next listing finds.
-                        Look::Gone => return false,
-                    }
+        let mut found = BTreeSet::from([root]);
+        while !found.is_empty() {
+            let mut opened = Self::open(found);
+            let listed = links();
+            let launch = Self::launch(root, &[&above, &held.processes, &opened], listed);
+            assert!(
+                root != this && launch.contains(&root),
+                "process {root} is not shown to be one this process started, or it has ended"
+            );
+            opened.retain(|pid, _| launch.contains(pid));
+            let new: Vec<u32> = opened.keys().copied().collect();
+            held.processes.append(&mut opened);
+            for pid in new {
+                while matches!(Self::look(pid, &held.processes[&pid]), Look::Running) {
+                    std::thread::yield_now();
                 }
-            });
+            }
+            // A process forked before its parent stopped is found by the next listing, and so is
+            // one that was given the PID of a process that is gone.
+            let listed = links();
+            held.processes
+                .retain(|pid, process| Self::pid_of(process) == Some(*pid));
+            assert!(
+                held.processes.contains_key(&root),
+                "process {root} ended before it could be held"
+            );
+            found = below(root, &listed);
+            found.retain(|pid| !held.processes.contains_key(pid));
         }
         assert!(
-            held.processes
-                .iter()
-                .any(|(pid, process)| *pid == root
-                    && matches!(Self::look(*pid, process), Look::Stopped)),
+            matches!(Self::look(root, &held.processes[&root]), Look::Stopped),
             "process {root} ended before it could be held"
         );
         held
@@ -257,23 +275,54 @@ impl Held<'_> {
             .collect()
     }
 
-    /// Handles of those of `pids` that are below this process. The handles are opened before
-    /// that is looked at: a PID that is then of a process below this one was that process's
-    /// already, or its handle is of one that has ended and takes no signal.
-    fn open(pids: BTreeSet<u32>) -> Vec<(u32, std::os::fd::OwnedFd)> {
+    /// Handles of those of `pids` that exist. Whose they are is for [`launch`](Self::launch).
+    fn open(pids: BTreeSet<u32>) -> Pinned {
         use rustix::process::{Pid, PidfdFlags, pidfd_open};
-        let mut opened = Vec::new();
+        let mut opened = Pinned::new();
         for pid in pids {
             let raw = Pid::from_raw(pid.try_into().unwrap()).unwrap();
             match pidfd_open(raw, PidfdFlags::empty()) {
-                Ok(process) => opened.push((pid, process)),
+                Ok(process) => {
+                    opened.insert(pid, process);
+                }
                 Err(rustix::io::Errno::SRCH) => {}
                 Err(error) => panic!("cannot open process {pid}: {error}"),
             }
         }
-        let ours = below(std::process::id(), &Self::links());
-        opened.retain(|(pid, _)| ours.contains(pid));
         opened
+    }
+
+    /// `root` and what is below it, if `root` is below this process; nothing otherwise.
+    ///
+    /// `links` were read after the handles `pinned` were taken. A handle that has its PID even
+    /// now had it all that time, so the link read by that number is one of its process. No other
+    /// link is used: its number may have been of one process when its own parent was read, and of
+    /// another when its child's was. Only this process needs no handle to be itself.
+    fn launch(root: u32, pinned: &[&Pinned], mut links: Vec<(u32, u32)>) -> BTreeSet<u32> {
+        let this = std::process::id();
+        links.retain(|(pid, _)| {
+            let mut handles = pinned.iter().filter_map(|some| some.get(pid));
+            *pid == this || handles.any(|process| Self::pid_of(process) == Some(*pid))
+        });
+        if below(this, &links).contains(&root) {
+            below(root, &links)
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// The PID `process` has; `None` once it was reaped (the kernel shows -1), which is when its
+    /// PID can be given away.
+    fn pid_of(process: &std::os::fd::OwnedFd) -> Option<u32> {
+        use std::os::fd::AsRawFd as _;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", process.as_raw_fd()))
+            .unwrap_or_else(|error| panic!("cannot observe a process handle: {error}"));
+        let pid: i64 = info
+            .lines()
+            .find_map(|line| line.strip_prefix("Pid:"))
+            .and_then(|pid| pid.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no PID in the information of a process handle: {info:?}"));
+        u32::try_from(pid).ok()
     }
 
     /// Looks at every thread of `pid`, then sends the stop (again). That the handle takes it is
@@ -282,12 +331,12 @@ impl Held<'_> {
         let threads = Self::threads(pid);
         match rustix::process::pidfd_send_signal(process, rustix::process::Signal::STOP) {
             Ok(()) => {}
-            Err(rustix::io::Errno::SRCH) => return Look::Gone,
+            Err(rustix::io::Errno::SRCH) => return Look::Over,
             Err(error) => panic!("cannot stop process {pid}: {error}"),
         }
         match threads.as_deref() {
             None | Some([]) => Look::Running,
-            Some(all) if all.iter().all(|state| matches!(state, 'Z' | 'X')) => Look::Ended,
+            Some(all) if all.iter().all(|state| matches!(state, 'Z' | 'X')) => Look::Over,
             Some(all) if all.iter().all(|state| matches!(state, 'T' | 'Z' | 'X')) => Look::Stopped,
             Some(_) => Look::Running,
         }

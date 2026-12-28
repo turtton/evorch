@@ -1871,6 +1871,60 @@ fn the_scan_of_a_tree_fails_on_what_it_cannot_see_and_does_not_follow_links() {
     );
 }
 
+/// What became of the child `leader`: that it stopped, or that it ended. It is left unreaped
+/// either way, because a group that is held is let go by its number, and that can be another
+/// group's once the leader has been reaped.
+fn stopped_or_over(leader: rustix::process::Pid) -> rustix::process::WaitIdStatus {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let options = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(leader), options))
+        .expect("the leader is an unreaped child")
+        .expect("a wait that blocks tells what became of it")
+}
+
+/// A process group of this test, which writes what it reads. Its leader is not all of it.
+struct EchoingGroup {
+    leader: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl EchoingGroup {
+    /// Returns once every process of it has run.
+    fn start() -> Self {
+        use std::{os::unix::process::CommandExt as _, process::Stdio};
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "cat | cat"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut group = Self {
+            input: leader.stdin.take().unwrap(),
+            output: std::io::BufReader::new(leader.stdout.take().unwrap()),
+            leader,
+        };
+        group.write("started\n");
+        assert_eq!(group.read(), "started\n");
+        group
+    }
+
+    fn write(&mut self, line: &str) {
+        std::io::Write::write_all(&mut self.input, line.as_bytes()).unwrap();
+    }
+
+    fn read(&mut self) -> String {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut self.output, &mut line).unwrap();
+        line
+    }
+
+    fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_raw(self.leader.id().try_into().unwrap()).unwrap()
+    }
+}
+
 // Given: a process that has ended, one this test did not start, this test's own process, and a
 //        running process group this test started
 // When: each is held
@@ -1878,13 +1932,11 @@ fn the_scan_of_a_tree_fails_on_what_it_cannot_see_and_does_not_follow_links() {
 //       told), and it answers what was written to it once it is let go
 #[test]
 fn only_a_running_launch_of_this_test_is_held_and_it_goes_on_afterwards() {
-    use rustix::process::{Pid, WaitOptions, waitpid};
-    use std::{
-        io::{BufRead as _, Write as _},
-        os::unix::process::CommandExt as _,
-        process::{Command, Stdio},
-    };
-    let mut ended = Command::new("true").process_group(0).spawn().unwrap();
+    use std::os::unix::process::CommandExt as _;
+    let mut ended = std::process::Command::new("true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
     assert!(ended.wait().unwrap().success());
     for refused in [ended.id(), 1, std::process::id()] {
         let Err(why) = std::panic::catch_unwind(|| tree::Held::new(refused)) else {
@@ -1894,27 +1946,104 @@ fn only_a_running_launch_of_this_test_is_held_and_it_goes_on_afterwards() {
         assert!(why.contains("this process started"), "{why}");
     }
 
-    let mut group = Command::new("sh")
-        .args(["-c", "cat | cat"])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let held = tree::Held::new(group.id());
-    let leader = Pid::from_raw(group.id().try_into().unwrap());
-    let (_, status) = waitpid(leader, WaitOptions::UNTRACED).unwrap().unwrap();
+    let mut group = EchoingGroup::start();
+    let held = tree::Held::new(group.leader.id());
+    let status = stopped_or_over(group.pid());
     assert!(status.stopped(), "{status:?}");
-    let mut input = group.stdin.take().unwrap();
-    input.write_all(b"still here\n").unwrap();
+    group.write("still here\n");
     drop(held);
-    let mut answer = String::new();
-    std::io::BufReader::new(group.stdout.take().unwrap())
-        .read_line(&mut answer)
-        .unwrap();
-    assert_eq!(answer, "still here\n");
-    drop(input);
-    assert!(group.wait().unwrap().success());
+    assert_eq!(group.read(), "still here\n");
+    drop(group.input);
+    assert!(group.leader.wait().unwrap().success());
+}
+
+// Given: a process group this test started, held
+// When: its leader is killed all the same, and what became of it is asked for
+// Then: that is its end and no stop; the leader is not reaped by it, nor by letting the group go,
+//       so the group's number was its own until then
+#[test]
+fn a_leader_that_ends_while_it_is_held_is_reaped_only_after_the_group_was_let_go() {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut group = EchoingGroup::start();
+    let leader = group.pid();
+    let held = tree::Held::new(group.leader.id());
+    group.leader.kill().unwrap();
+    // The stop before the kill is still to be told of, until the leader is over.
+    let over = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(leader), over)).unwrap();
+
+    let status = stopped_or_over(leader);
+    assert!(!status.stopped() && status.killed(), "{status:?}");
+    let unreaped = || waitid(WaitId::Pid(leader), over | WaitIdOptions::NOHANG);
+    assert!(unreaped().unwrap().is_some());
+    drop(held);
+    assert!(unreaped().unwrap().is_some());
+    assert_eq!(group.leader.wait().unwrap().signal(), Some(9));
+    assert_eq!(unreaped().unwrap_err(), rustix::io::Errno::CHILD);
+}
+
+// Given: a process this test started through another one, which tells when it is continued
+// When: it is to be held; in the second round the one between ends, and is reaped, after the
+//       handles were taken and before the links are read again. These are what they would be if
+//       its PID had been given to another child of this test at once
+// Then: the first round holds it and lets it go. The second refuses, and it was neither stopped
+//       nor continued: this test no longer has a path to it
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launch_is_sent_no_signal_once_a_process_on_the_path_to_it_was_replaced() {
+    use std::{
+        io::{BufRead as _, Read as _, Write as _},
+        process::{Command, Stdio},
+    };
+    const LAUNCH: &str = r#"trap 'echo continued' CONT; echo $$; read -r line; echo "$line""#;
+    for replaced in [false, true] {
+        let mut between = Command::new("sh")
+            .args(["-c", r#"sh -c "$1"; true"#, "sh", LAUNCH])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = between.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(between.stdout.take().unwrap());
+        let mut root = String::new();
+        output.read_line(&mut root).unwrap();
+        let root: u32 = root.trim().parse().unwrap();
+
+        let this = std::process::id();
+        let links = vec![(this, 0), (between.id(), this), (root, between.id())];
+        let mut reads = 0;
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(tree::Held::by(root, || {
+                reads += 1;
+                if replaced && reads == 2 {
+                    between.kill().unwrap();
+                    between.wait().unwrap();
+                }
+                links.clone()
+            }));
+        }));
+
+        let mut told = String::new();
+        if replaced {
+            let why = held.expect_err("a process without a path to it was held");
+            let why = why.downcast_ref::<String>().expect("a message");
+            assert!(
+                why.contains("not shown to be one this process started"),
+                "{why}"
+            );
+            assert_eq!(reads, 2);
+            input.write_all(b"undisturbed\n").unwrap();
+            output.read_to_string(&mut told).unwrap();
+            assert_eq!(told, "undisturbed\n");
+        } else {
+            held.expect("a launch of this test is held");
+            drop(input);
+            output.read_to_string(&mut told).unwrap();
+            assert!(told.contains("continued"), "{told:?}");
+        }
+        assert_eq!(between.wait().unwrap().success(), !replaced);
+    }
 }
 
 // ---- what the store looks like ------------------------------------------------------------
