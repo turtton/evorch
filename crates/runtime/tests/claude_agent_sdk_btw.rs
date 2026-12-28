@@ -69,6 +69,8 @@ struct Fx {
     rig: Rig,
     events: event_bus::EventReceiver,
     run: runtime::RunId,
+    /// The launch of the run's own session, as the ledger names it.
+    session: sandbox::ChildId,
     _keep: Option<tempfile::TempDir>,
 }
 
@@ -97,7 +99,12 @@ impl Fx {
         let mut events = rig.bus.subscribe();
         let run = rig.chat("sdk-btw", prompt);
         until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+        let launches = rig.ledger.children();
+        let [session] = &launches[..] else {
+            panic!("the run's session is the one launch that runs: {launches:?}");
+        };
         Self {
+            session: session.id,
             rig,
             events,
             run,
@@ -131,22 +138,22 @@ impl Fx {
         self.rig.settle().await;
     }
 
-    /// The CLI of the run (and of a fork that is still there), held still. It rewrites its config
-    /// on its own after its turn has ended; while it is held, only the host or a fork can change
-    /// the run's copy, and the run's process stays the one it was.
-    fn hold_cli(&self) -> tree::Held {
-        let children = self.rig.children();
-        tree::Held::new(
-            children
-                .iter()
-                .filter(|process| process.comm == "claude")
-                .map(|process| process.pid),
-        )
+    /// The processes of the run's own session, held still. The CLI rewrites its config on its own
+    /// after its turn has ended; while it is held, only the host or a fork can change the run's
+    /// copy, and the run's processes stay the ones they were.
+    fn hold_session(&self) -> tree::Held<'_> {
+        let launches = self.rig.ledger.children();
+        let leader = launches
+            .iter()
+            .find(|launch| launch.id == self.session)
+            .and_then(|launch| launch.leader)
+            .expect("the run's session runs");
+        tree::Held::new(leader.try_into().unwrap())
     }
 
     /// Every file under the run's own copy directory, by path, with its bytes. Read only while
-    /// the CLI that writes there is held.
-    fn copy(&self, _held: &tree::Held) -> BTreeMap<String, Vec<u8>> {
+    /// the session that writes there is held.
+    fn copy(&self, _held: &tree::Held<'_>) -> BTreeMap<String, Vec<u8>> {
         let dir = self.rig.copy_of(self.run).expect("the run holds a copy");
         let mut all = BTreeMap::new();
         let mut stack = vec![dir.clone()];
@@ -228,7 +235,7 @@ fn reused(previous: &Recorded, next: &Recorded) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settled_question_is_answered_by_a_fork_and_leaves_the_run_alone() {
     let mut fx = Fx::start().await;
-    let held = fx.hold_cli();
+    let held = fx.hold_session();
     let before = (
         fx.copy(&held),
         fx.trees(),
@@ -395,7 +402,7 @@ async fn a_tool_the_fork_asks_for_is_refused_and_is_neither_run_nor_followed_by_
         r#"[call-tool:not_in_the_catalog:{"x":1}]"#,
     ] {
         let fx = Fx::start().await;
-        let held = fx.hold_cli();
+        let held = fx.hold_session();
         let before = (fx.copy(&held), fx.trees(), fx.scratch());
         let refused = fx.ask(&format!("look at this {call}")).await;
         assert_eq!(refused.unwrap_err(), BtwError::UnexpectedToolCall, "{call}");
@@ -471,7 +478,7 @@ async fn a_question_about_a_conversation_the_run_moved_on_from_starts_nothing() 
     let stale = fx.rig.runtime.btw_snapshot(fx.run).unwrap();
     assert!(stale.source().settled);
     fx.turn("second question").await;
-    let held = fx.hold_cli();
+    let held = fx.hold_session();
     let before = (
         fx.rig.mock.requests().len(),
         fx.trees(),
@@ -536,7 +543,7 @@ async fn a_question_before_the_first_turn_has_ended_is_refused_and_starts_nothin
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_asked_while_the_run_is_busy_is_answered_from_its_last_confirmed_position() {
     let mut fx = Fx::start().await;
-    let confirmed = fx.copy(&fx.hold_cli());
+    let confirmed = fx.copy(&fx.hold_session());
     fx.rig.mock.hold_response(2);
     fx.rig
         .runtime
@@ -560,7 +567,7 @@ async fn a_question_asked_while_the_run_is_busy_is_answered_from_its_last_confir
     assert!(!wire(fork).contains("marker-two"), "the turn in progress");
 
     // The confirmed bytes did not change while the run's turn was held and after the fork.
-    let now = fx.copy(&fx.hold_cli());
+    let now = fx.copy(&fx.hold_session());
     for (name, bytes) in confirmed
         .iter()
         .filter(|(name, _)| name.ends_with(".jsonl"))
@@ -769,7 +776,7 @@ async fn a_fork_under_another_account_is_refused_before_it_is_sent_anything() {
     sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
     let fx = Fx::chat(rig, Some(root)).await;
     assert_eq!(fx.rig.mock.requests().len(), 1);
-    let held = fx.hold_cli();
+    let held = fx.hold_session();
     let before = fx.copy(&held);
 
     let other = profile::Profile::create(

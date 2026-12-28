@@ -313,6 +313,12 @@ fn after_the_clock_moved(store: &Path) {
     }
 }
 
+/// Holds everything `session` launched still. The session is borrowed for as long: whatever
+/// reaps the launch takes it mutably.
+fn hold(session: &BridgeSession) -> tree::Held<'_> {
+    tree::Held::new(session.host_pid().expect("host pid"))
+}
+
 fn run_config(launched: &Launch) -> PathBuf {
     launched._dir.path().join("session").join("config")
 }
@@ -1596,13 +1602,10 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         fixtures: fixtures.clone(),
     };
 
-    let claude = tree::tree(run.session().host_pid().unwrap())
-        .into_iter()
-        .find(|p| p.comm == "claude")
-        .expect("the Claude Code process");
     // The CLI goes on rewriting its config after the 401, and it must live until it is killed
-    // below: it is held still while the places it writes to are scanned.
-    let held = tree::Held::new([claude.pid]);
+    // below: its launch is held still while the places it writes to are scanned.
+    let session = run.launched.session.as_ref().unwrap();
+    let held = hold(session);
 
     // Positive controls: the scan does find a token where one is meant to be (the credential
     // file of the store), the pipe holds the 401's turn result, and the service's error text
@@ -1641,6 +1644,10 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         "after the 401: {after_401:?}"
     );
 
+    let claude = tree::tree(session.host_pid().unwrap())
+        .into_iter()
+        .find(|p| p.comm == "claude")
+        .expect("the Claude Code process");
     // The child's own `/work`, `/tmp` and `/home` (tmpfs of its namespace, which the host sees
     // through the process's root while it lives): empty work directory, and no token anywhere.
     // The stand-in bundle's three files are mounted read-only at their own host path, so they
@@ -1660,7 +1667,7 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
     let mut apparatus_seen = 0;
     // On macOS the child's directories are real ones (ADR 0053 D3): its HOME and TMPDIR side
     // by side, and the working directory every launch shares beside their parent.
-    let area = PathBuf::from(run.session().child_tmp_dir())
+    let area = PathBuf::from(session.child_tmp_dir())
         .parent()
         .map(Path::to_path_buf);
     for (dir, darwin) in [("work", "../work"), ("tmp", "t"), ("home", "h")] {
@@ -1716,12 +1723,13 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         ],
         "the child's work, tmp and home directories after the 401; entries below them: {listing:?}"
     );
-    drop(held);
+    // Killed while it is held: it cannot have ended by itself, so the PID is still its own.
     let status = std::process::Command::new("kill")
         .args(["-9", &claude.pid.to_string()])
         .status()
         .unwrap();
     assert!(status.success());
+    drop(held);
     let mut fatal = None;
     let end = loop {
         match tokio::time::timeout(WAIT, run.session().next_frame())
@@ -1861,6 +1869,52 @@ fn the_scan_of_a_tree_fails_on_what_it_cannot_see_and_does_not_follow_links() {
         "{:?}",
         scan.hits
     );
+}
+
+// Given: a process that has ended, one this test did not start, this test's own process, and a
+//        running process group this test started
+// When: each is held
+// Then: the first three are refused; the group is stopped while it is held (as its parent is
+//       told), and it answers what was written to it once it is let go
+#[test]
+fn only_a_running_launch_of_this_test_is_held_and_it_goes_on_afterwards() {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    use std::{
+        io::{BufRead as _, Write as _},
+        os::unix::process::CommandExt as _,
+        process::{Command, Stdio},
+    };
+    let mut ended = Command::new("true").process_group(0).spawn().unwrap();
+    assert!(ended.wait().unwrap().success());
+    for refused in [ended.id(), 1, std::process::id()] {
+        let Err(why) = std::panic::catch_unwind(|| tree::Held::new(refused)) else {
+            panic!("process {refused} was held");
+        };
+        let why = why.downcast_ref::<String>().expect("a message");
+        assert!(why.contains("this process started"), "{why}");
+    }
+
+    let mut group = Command::new("sh")
+        .args(["-c", "cat | cat"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let held = tree::Held::new(group.id());
+    let leader = Pid::from_raw(group.id().try_into().unwrap());
+    let (_, status) = waitpid(leader, WaitOptions::UNTRACED).unwrap().unwrap();
+    assert!(status.stopped(), "{status:?}");
+    let mut input = group.stdin.take().unwrap();
+    input.write_all(b"still here\n").unwrap();
+    drop(held);
+    let mut answer = String::new();
+    std::io::BufReader::new(group.stdout.take().unwrap())
+        .read_line(&mut answer)
+        .unwrap();
+    assert_eq!(answer, "still here\n");
+    drop(input);
+    assert!(group.wait().unwrap().success());
 }
 
 // ---- what the store looks like ------------------------------------------------------------

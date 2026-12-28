@@ -33,7 +33,10 @@ use mock::MessagesFailure;
 use profile::private_dir;
 use providers::{
     ChatResponse, ContentBlock, Message, ProviderError, Role,
-    provider::claude_agent_sdk::{suspend_all_confirmed_for_tests, wait_retired},
+    provider::claude_agent_sdk::{
+        HostProc, StopCause, TreeWatch, confirm_stopped, run_copy_dir,
+        suspend_all_confirmed_for_tests, wait_retired,
+    },
 };
 
 /// The log, as one string: every event of this process, formatted.
@@ -86,17 +89,69 @@ fn text_of(response: &ChatResponse) -> String {
     format!("{:?}", response.message)
 }
 
+/// What the test's run started that could write below the rig's base.
+enum Started<'a> {
+    /// A session, whose last launch is on record, and the trees of its earlier launches (the
+    /// record names the last one only).
+    Session(&'a str, Vec<TreeWatch>),
+    /// The stand-in bridge that ends before it is ready, and with it no CLI.
+    BridgeOnly(&'a str),
+}
+
+impl Started<'_> {
+    /// Fails the test unless every process that could write is seen gone.
+    fn assert_over(self) {
+        match self {
+            Self::Session(run, earlier) => {
+                confirm_stopped(run)
+                    .unwrap_or_else(|why| panic!("{run} is not confirmed stopped: {why:?}"));
+                for mut tree in earlier {
+                    let running = tree.observe(&HostProc).expect("the tree is observed whole");
+                    assert!(running.is_empty(), "{run} still runs: {running:?}");
+                }
+            }
+            // The record of a launch that made no session names no tree. The bridge is the only
+            // process that starts a CLI, it is over, and nothing was ever written to the config.
+            Self::BridgeOnly(run) => {
+                let why = confirm_stopped(run).expect_err("the launch made a session");
+                assert_eq!(why.cause(), StopCause::LaunchUnconfirmed, "{why:?}");
+                let config = run_copy_dir(run).unwrap().join("config");
+                let mut entries = std::fs::read_dir(config).expect("the run's config is listed");
+                assert!(
+                    entries.next().is_none(),
+                    "something wrote the config of {run}"
+                );
+            }
+        }
+    }
+}
+
+/// The trees of the sessions that run now.
+fn running_trees(rig: &LiveRig) -> Vec<TreeWatch> {
+    let leaders = rig.ledger.children().into_iter().map(|child| child.leader);
+    let trees: Vec<TreeWatch> = leaders
+        .map(|leader| {
+            let leader = u32::try_from(leader.expect("the launch runs")).unwrap();
+            let root = TreeWatch::identify(&HostProc, leader).expect("the launch is observed");
+            TreeWatch::take(&HostProc, root).expect("the tree is taken whole")
+        })
+        .collect();
+    assert!(!trees.is_empty(), "no session runs");
+    trees
+}
+
 /// Looks at every place once no CLI of the rig runs. A reply leaves the CLI running, and a turn
 /// that failed leaves its session to be stopped on a task of its own: either CLI can remove
 /// `.claude.json.lock` between the listing of its config and the visit of the lock directory.
 /// The sessions are stopped and the runs are not ended, so that the strict scan still sees the
-/// CLI's copy.
-async fn look(rig: &LiveRig, shown: &str, values: &[String]) -> Seen {
+/// CLI's copy. Waiting for the stops does not say that they were confirmed: `started` does.
+async fn look(rig: &LiveRig, started: Started<'_>, shown: &str, values: &[String]) -> Seen {
     suspend_all_confirmed_for_tests().await;
     wait_retired().await;
     let children = rig.ledger.child_stats();
     assert_eq!(children.unconfirmed, 0);
     assert_eq!(children.reaped, children.registered);
+    started.assert_over();
     let scan = scan_tree(&rig.base, values, &[]).expect("the run areas are scanned whole");
     let mut pipe_out = Vec::new();
     let mut pipe_in = Vec::new();
@@ -202,13 +257,14 @@ async fn a_cli_stderr_value_reaches_the_offline_pipe_and_no_place_of_a_live_run(
         }
         let first = first.unwrap();
         shown.push_str(&text_of(&first));
+        let started = Started::Session("run-n", running_trees(&rig));
         kill_claude_of_ledger(&rig.ledger);
         let second = user_turn(&rig, "run-n", &mut history, "and again").await;
         match &second {
             Ok(response) => shown.push_str(&text_of(response)),
             Err(error) => shown.push_str(&format!("{error} {error:?}")),
         }
-        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
+        let seen = look(&rig, started, &shown, std::slice::from_ref(&value)).await;
         assert!(seen.files_read > 0 && !seen.pipe_out.is_empty() && !seen.pipe_in.is_empty());
         let places = seen.holds(&value);
         if offline {
@@ -247,7 +303,8 @@ async fn a_bridge_stderr_value_reaches_the_offline_log_and_no_place_of_a_live_ru
             .await
             .expect_err("the stand-in ends before it is ready");
         let shown = format!("{error} {error:?}");
-        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
+        let started = Started::BridgeOnly("run-r");
+        let seen = look(&rig, started, &shown, std::slice::from_ref(&value)).await;
         let places = seen.holds(&value);
         if offline {
             assert!(places.contains(&"log"), "the positive control: {places:?}");
@@ -287,7 +344,8 @@ async fn a_service_error_text_is_in_no_place_the_host_shows_or_keeps() {
             .await
             .expect_err("the credential is refused");
         let shown = format!("{error} {error:?}");
-        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
+        let started = Started::Session("run-p", Vec::new());
+        let seen = look(&rig, started, &shown, std::slice::from_ref(&value)).await;
         let places = seen.holds(&value);
         // The transcript copy of Claude Code is the one place that may hold the text.
         let outside_transcript: Vec<&String> = seen
@@ -353,7 +411,8 @@ async fn a_tool_result_reaches_the_model_and_the_scan_can_see_it() {
         }],
     });
     rig.send("run-tool", &history).await.unwrap();
-    let seen = look(&rig, "", std::slice::from_ref(&value)).await;
+    let started = Started::Session("run-tool", running_trees(&rig));
+    let seen = look(&rig, started, "", std::slice::from_ref(&value)).await;
     assert!(
         seen.holds(&value).contains(&"requests"),
         "the ToolResult is what the model was given"
