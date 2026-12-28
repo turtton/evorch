@@ -129,3 +129,20 @@ test("a launch with a forbidden effective variable or argument is refused", () =
   assert.equal(checkLaunch({}, ["--bare"]).code, "launch_args");
   assert.equal(checkLaunch({}, ["--await-claim=1"]).code, "launch_args");
 });
+
+test("a rejected bare name of a catalog tool is answered with the exact name to call", () => {
+  const verdict = decideBatch(batch("read_file", "Zork", "read_file", "write_file"));
+  assert.equal(
+    verdict.hint,
+    "Tool names here carry the `mcp__evorch__` prefix. Call the exact name: " +
+      "`mcp__evorch__read_file` (not `read_file`), `mcp__evorch__write_file` (not `write_file`).",
+  );
+  // The hint is beside the CLI's results, which stay as they were.
+  assert.deepEqual(verdict.calls.map((call) => call.content), ["read_file", "Zork", "read_file", "write_file"].map((name) => (name === "Zork" ? fixtures[0].content : `${PREFIX}${name}${END}`)));
+});
+
+test("a name that is not exactly a catalog tool gets no hint", () => {
+  for (const name of ["Zork", "Bash", "Read_File", "read_file ", "mcp__evorch__nothere"]) {
+    assert.equal(decideBatch(batch(name)).hint, null, name);
+  }
+});

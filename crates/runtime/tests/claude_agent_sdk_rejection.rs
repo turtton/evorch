@@ -14,7 +14,7 @@ use claude_agent_sdk_support::outside_catalog::{
     assert_continues, assert_continues_with, assert_identity, assert_mcp_listings,
     assert_no_diag_in_wire, assert_pairs_kept, assert_reason_shape, assert_resumes,
     assert_resumes_with, blocks, continues, details, host_affinity, host_mcp_listing, observed,
-    outside, outside_diagnostics, pair_broken, reserved_pairs, run_diagnostics,
+    outside, outside_diagnostics, pair_broken, reserved_pairs, run_diagnostics, run_mcp_listing,
 };
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
@@ -848,6 +848,15 @@ impl Scenario {
     /// the ones it handled, only `host_calls` (by tool name) were host calls, and it was told to
     /// let go `released` times.
     fn assert_mcp(&self, run: RunId, host_calls: &[&str], released: usize) {
+        self.assert_mcp_calls(run, host_calls, released);
+        assert_mcp_listings(
+            &mcp_lists(&self.copy(run)),
+            &host_mcp_listing(&self.rig, run),
+        );
+    }
+
+    /// [`Self::assert_mcp`] without the catalog, for the roles that lack some test tools.
+    fn assert_mcp_calls(&self, run: RunId, host_calls: &[&str], released: usize) {
         let copy = self.copy(run);
         for file in ["mcp-received.jsonl", "mcp-calls.jsonl"] {
             let seen = observed(&copy, file);
@@ -858,7 +867,14 @@ impl Scenario {
             assert_eq!(names, host_calls, "{file}: {seen:?}");
         }
         assert_eq!(observed(&copy, "mcp-released.jsonl").len(), released);
-        assert_mcp_listings(&mcp_lists(&copy), &host_mcp_listing(&self.rig, run));
+    }
+
+    /// The MCP server lists the run's own tool specs, `delegate` among them.
+    fn assert_delegate_catalog(&self, run: RunId) {
+        let listing = run_mcp_listing(&self.rig, run);
+        let tools = listing.as_array().expect("a catalog");
+        assert!(tools.iter().any(|tool| tool["name"] == "delegate"));
+        assert_mcp_listings(&mcp_lists(&self.copy(run)), &listing);
     }
 
     /// The diagnostics of the batch so far, as their details.
@@ -1315,7 +1331,7 @@ async fn a_batch_outside_the_catalog_on_a_moved_session_is_held_and_released_onc
 /// A run on the observing rig with manual compaction on, after four turns, and a second
 /// subscriber that keeps every event for the diagnostics: the next input is the one that
 /// compacts and opens the new session with B.
-async fn before_compaction() -> (Scenario, RunId) {
+async fn before_compaction(role: runtime::Role) -> (Scenario, RunId) {
     let mut rig = Rig::start_observing_mcp().await.with_storage();
     rig.runtime = rig.runtime.with_compaction(config::CompactionConfig {
         keep_recent_tokens: 128,
@@ -1329,7 +1345,7 @@ async fn before_compaction() -> (Scenario, RunId) {
         diagnostics,
     };
     let opening = "HOST-old-cut-".to_owned() + &"old session context. ".repeat(120);
-    let run = t.rig.chat("sdk-outside-boundary", &opening);
+    let run = t.rig.chat_as(role, "sdk-outside-boundary", &opening);
     t.waiting(run).await;
     for n in 0..3 {
         let text = format!("HOST-tail-{n} {}", "retained turn content. ".repeat(80));
@@ -1365,7 +1381,7 @@ const AFTER_COMPACT: &str = r#"HOST-after-compact go [call-tool:!GetTask:{"id":"
 // to MCP; and the wire keeps B, the pair and the release as a prefix, reading them from the cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_outside_the_catalog_on_the_first_request_of_a_compacted_session_is_held() {
-    let (mut t, run) = before_compaction().await;
+    let (mut t, run) = before_compaction(runtime::Role::Worker).await;
     // The four turns are requests 1 to 4, B is the fifth and its release the sixth.
     t.rig.mock.hold_response(6);
     t.rig
@@ -1444,7 +1460,7 @@ async fn a_batch_outside_the_catalog_on_the_first_request_of_a_compacted_session
 // is not saved (not that B's outcome is unknown), and no later input is continued.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_of_a_compacted_sessions_first_answer_that_cannot_be_saved_is_not_released() {
-    let (mut t, run) = before_compaction().await;
+    let (mut t, run) = before_compaction(runtime::Role::Worker).await;
     // B's own answer is held so that the trigger can be set once the compaction was saved.
     t.rig.mock.hold_response(5);
     t.rig
@@ -1484,4 +1500,167 @@ async fn a_pair_of_a_compacted_sessions_first_answer_that_cannot_be_saved_is_not
     let outcome = continue_run(&t.rig, run, "again");
     assert!(is_continuation_refusal(&outcome), "{outcome:?}");
     assert_eq!(t.rig.mock.requests().len(), 5);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A catalog tool called by its bare name: the release tells the model the exact name, and only
+// the call it then makes under that name runs.
+// ---------------------------------------------------------------------------------------------
+
+const BARE_DELEGATE: &str =
+    r#"go [call-tool:!delegate:{"target":{"role":"worker"},"prompt":"say ready"}]"#;
+const HINT: &str = "Call the exact name: `mcp__evorch__delegate` (not `delegate`).";
+
+/// How many of the CLI's own system entries of `request` carry the hint.
+fn hints(request: &Recorded) -> usize {
+    request
+        .cli_system_entries
+        .iter()
+        .filter(|entry| entry.to_string().contains(HINT))
+        .count()
+}
+
+fn delegate_results(history: &[Value]) -> Vec<bool> {
+    let ids: Vec<&str> = history
+        .iter()
+        .flat_map(|message| blocks(message, "tool_use"))
+        .filter(|call| call["name"] == "delegate")
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    history
+        .iter()
+        .flat_map(|message| blocks(message, "tool_result"))
+        .filter(|result| ids.iter().any(|id| result["tool_call_id"] == *id))
+        .map(|result| result["is_error"] == true)
+        .collect()
+}
+
+// Given: a new session opened by a compaction, whose first answer calls `delegate` by its bare
+// name, and a model that then calls exactly the name it is told
+// When: the CLI rejects the bare call and the host releases the batch
+// Then: the release carries the exact name, the bare call runs nothing and is recorded with the
+// CLI's own text only, the call under the exact name runs once, and every later request (and the
+// one after a resume from the run's copy) reuses the whole input before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_catalog_name_is_answered_with_the_exact_name_and_the_retry_runs() {
+    let (mut t, run) = before_compaction(runtime::Role::Orchestrator).await;
+    // The four turns are requests 1 to 4; then B, its release, the child and the result.
+    t.rig.mock.hold_response(8);
+    t.rig
+        .runtime
+        .send_message(run, format!("{BARE_DELEGATE} [obey-name-hint]"))
+        .unwrap();
+    t.rig.mock.wait_requests(6).await;
+    assert_eq!(
+        hints(&t.rig.mock.requests()[5]),
+        1,
+        "the release names the tool"
+    );
+    t.rig.mock.wait_requests(8).await;
+    // The compaction may have left a `Waiting` behind: listen anew while the answer is held.
+    t.events = t.rig.bus.subscribe();
+    t.rig.mock.release();
+    t.waiting(run).await;
+    let history = t.history(run);
+    let pairs = reserved_pairs(&history);
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0].2, format!("{PREFIX}delegate</tool_use_error>"));
+    assert!(!Value::from(history.clone()).to_string().contains(HINT));
+    assert_eq!(delegate_results(&history), [false], "it ran, once");
+    t.assert_mcp_calls(run, &["delegate"], 1);
+    t.assert_delegate_catalog(run);
+    t.rig
+        .runtime
+        .send_message(run, "a question after the call".into())
+        .unwrap();
+    t.waiting(run).await;
+
+    let all = t.rig.mock.requests();
+    // The child has its own session.
+    let session = owner_of(&all[4]);
+    let wire: Vec<Recorded> = all[4..]
+        .iter()
+        .filter(|request| owner_of(request) == session)
+        .cloned()
+        .collect();
+    assert_eq!(
+        wire.len(),
+        4,
+        "B, its release, the delegate's result, the next turn"
+    );
+    assert_eq!(all.len(), 9, "and one request of the child");
+    assert_eq!(wire.iter().map(hints).collect::<Vec<_>>(), [0, 1, 1, 1]);
+    let instructions = continuity::instruction_blocks(&wire[0]);
+    for pair in wire.windows(2) {
+        assert_continues_with(&pair[0], &pair[1], &[], &instructions);
+        assert_eq!(pair[0].body["tools"], pair[1].body["tools"]);
+    }
+    for request in &wire[1..] {
+        assert_pairs_kept(request, &pairs);
+    }
+    assert_identity(&wire, &host_affinity(&t.rig, run), run);
+    assert_no_diag_in_wire(&all);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with(
+            "outcome=held reason=none origin=boundary input=turn position=empty streak=1 "
+        ) && seen[0].ends_with(" call1=bare_catalog:delegate"),
+        "{seen:?}"
+    );
+    assert_resumes_with(&t.rig, &mut t.events, run, &pairs, &instructions).await;
+    let resumed = t.rig.mock.requests();
+    assert_eq!(hints(resumed.last().unwrap()), 1, "the copy kept the hint");
+    t.stop(run).await;
+}
+
+// Given: a model that keeps calling `delegate` by its bare name although it is told the exact one
+// When: the third such batch in a row arrives
+// Then: the first two releases carry the exact name, the third batch ends the run, and nothing of
+// the three was run or sent to MCP.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_bare_catalog_name_in_a_row_is_refused_and_nothing_runs() {
+    let mut t = Scenario::start().await;
+    // The third batch is the third answer: the MCP server's record is read while it is held.
+    t.rig.mock.hold_response(3);
+    let run = t.rig.chat_as(
+        runtime::Role::Orchestrator,
+        "sdk-outside-bare-limit",
+        &format!("{BARE_DELEGATE} [ignore-name-hint]"),
+    );
+    t.rig.mock.wait_requests(2).await;
+    assert_eq!(
+        hints(&t.rig.mock.requests()[1]),
+        1,
+        "the release names the tool"
+    );
+    t.rig.mock.wait_requests(3).await;
+    t.assert_mcp_calls(run, &[], 2);
+    t.assert_delegate_catalog(run);
+    t.rig.mock.release();
+    let reason = ended_with(&mut t.events, run, AgentRunPhase::Error).await;
+    assert_reason_shape(&reason, "consecutive_limit", "delegate", false);
+    t.rig.settle().await;
+    let wire = t.rig.mock.requests();
+    assert_eq!(
+        wire.len(),
+        3,
+        "no child and no request after the third batch"
+    );
+    assert_eq!(wire.iter().map(hints).collect::<Vec<_>>(), [0, 1, 2]);
+    let history = t.history(run);
+    let pairs = reserved_pairs(&history);
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(delegate_results(&history), Vec::<bool>::new());
+    assert_eq!(t.rig.executed.count(), 0);
+    let instructions = continuity::instruction_blocks(&wire[0]);
+    assert_continues_with(&wire[0], &wire[1], &pairs[..1], &instructions);
+    assert_continues_with(&wire[1], &wire[2], &pairs, &instructions);
+    let seen = t.diagnostic_details(run);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen[2].starts_with("outcome=refused reason=consecutive_limit ")
+            && seen[2].ends_with(" call1=bare_catalog:delegate"),
+        "{seen:?}"
+    );
 }

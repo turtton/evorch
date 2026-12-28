@@ -448,7 +448,7 @@ async function startSession(query, start) {
         holding = { message_id: messageId, resolve };
         send({ type: "foreign_rejected", turn_id: turn?.id ?? null, message_id: messageId, calls: verdict.calls });
       });
-      return {};
+      return verdict.hint ? { hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: verdict.hint } } : {};
     } catch (error) {
       await die("rejection_gate", `the batch gate failed: ${String(error?.message ?? error)}`);
       return never();

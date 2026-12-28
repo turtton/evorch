@@ -1527,6 +1527,29 @@ pub fn first_marker_line(body: &Value) -> Option<String> {
         .find_map(|block| marker(block["text"].as_str()?))
 }
 
+/// When the conversation ends in the error result of a call and a system entry names the exact
+/// tool to call instead: the rejected name, the exact one and the rejected call's input.
+fn hinted_retry(request: &Recorded) -> Option<(String, String, Value)> {
+    let messages = request.body["messages"].as_array()?;
+    let last = messages.last()?["content"].as_array()?;
+    let result = last.iter().find(|block| block["type"] == "tool_result")?;
+    if result["is_error"] != true {
+        return None;
+    }
+    let call = messages
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_use" && block["id"] == result["tool_use_id"])?;
+    let bare = call["name"].as_str()?;
+    let tail = format!("` (not `{bare}`)");
+    request.cli_system_entries.iter().find_map(|entry| {
+        let text = block_text(&entry["content"]);
+        let before = &text[..text.find(&tail)?];
+        let exact = &before[before.rfind('`')? + 1..];
+        Some((bare.to_owned(), exact.to_owned(), call["input"].clone()))
+    })
+}
+
 fn plan_reply(request: &Recorded) -> Reply {
     // A host record quotes earlier inputs line by line (`> `): a marker inside a quote is a
     // record of an input, not a request of this one.
@@ -1556,6 +1579,18 @@ fn plan_reply(request: &Recorded) -> Reply {
         let rest = &request.last_user_text[start + "[b-foreign:".len()..];
         if let Some(end) = rest.find(']') {
             return Reply::Tools(vec![(rest[..end].to_owned(), json!({"id": "1"}))]);
+        }
+    }
+    // A release of a rejected bare name carries the bridge's hint in a system entry after the
+    // CLI's result. `[obey-name-hint]` anywhere in the conversation: call exactly the name the
+    // hint gives; `[ignore-name-hint]`: call the rejected name again. Both with the same input.
+    if let Some((bare, exact, input)) = hinted_retry(request) {
+        let messages = request.body["messages"].to_string();
+        if messages.contains("[obey-name-hint]") {
+            return Reply::Tools(vec![(format!("!{exact}"), input)]);
+        }
+        if messages.contains("[ignore-name-hint]") {
+            return Reply::Tools(vec![(format!("!{bare}"), input)]);
         }
     }
     // `[reuse-first-call]` anywhere in the conversation: once the CLI has rejected a batch, the
