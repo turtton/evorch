@@ -66,8 +66,7 @@ impl Problem {
             Self::Busy(_) => "The core is busy. Press Retry in a moment.".to_owned(),
             Self::Denied => "This connection is not allowed to read artifact content.".to_owned(),
             Self::Gone => {
-                "The artifact was deleted or the reference no longer points to it. Reload the list."
-                    .to_owned()
+                "The artifact was deleted or the reference no longer points to it.".to_owned()
             }
             Self::DigestMismatch => {
                 "The received content does not match the reference's digest, so it is not shown."

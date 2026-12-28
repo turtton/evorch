@@ -127,6 +127,15 @@ pub(super) fn snapshot(saved: char, applied: char) -> FeatureReply {
 }
 
 fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> FeatureReply {
+    snapshot_with(saved, applied, failure, DOCUMENT)
+}
+
+pub(super) fn snapshot_with(
+    saved: char,
+    applied: Option<char>,
+    failure: Option<&str>,
+    document: &str,
+) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
         SettingsSnapshot {
             include_notices: Vec::new(),
@@ -134,7 +143,7 @@ fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> Fea
             revision: revision(saved),
             applied_revision: applied.map(revision),
             apply_failure: failure.map(str::to_owned),
-            document: DOCUMENT.into(),
+            document: document.into(),
             providers: vec![provider("local")],
             problem: None,
             provider_templates: provider_templates(),
@@ -160,19 +169,19 @@ pub(super) fn view(
     }
 }
 
-fn command_reply(view: SettingsOperationView) -> FeatureReply {
+pub(super) fn command_reply(view: SettingsOperationView) -> FeatureReply {
     FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Settings(
         SettingsResult::Operation(view),
     ))))
 }
 
-fn completed(view: SettingsOperationView) -> UiEvent {
+pub(super) fn completed(view: SettingsOperationView) -> UiEvent {
     UiEvent::Settings(SettingsEvent::SettingsOperationCompleted { operation: view })
 }
 
 /// A screen that has read the snapshot (saved `a`, applied `applied`).
 pub(super) fn loaded(applied: char) -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
     assert!(matches!(
@@ -186,7 +195,7 @@ pub(super) fn loaded(applied: char) -> Harness<'static, Screen> {
 /// A screen whose last apply failed, with Model Settings open: "Try again" is drawn there and
 /// nowhere else.
 pub(super) fn failed_apply() -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     answer(
         &mut screen,
@@ -359,7 +368,7 @@ fn reload_models_is_gone_and_try_again_is_only_in_model_settings_while_an_apply_
 /// was applied before (the hash of a file that was put back equals the old one).
 #[test]
 fn an_unknown_applied_state_is_shown_with_its_reason_not_as_applied() {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     answer(
         &mut screen,
@@ -413,11 +422,7 @@ fn a_refused_save_keeps_the_draft_and_says_why() {
     let reason = "Remote or unverified connections cannot change core.restart.targets. Use a verified local connection on the machine running the core.";
     let other = "issue submission settings require a verified local human";
     let cases = [
-        (
-            ErrorCode::StaleRevision,
-            None,
-            "The settings were changed elsewhere. Re-read them before saving.",
-        ),
+        (ErrorCode::StaleRevision, None, STALE_REREAD),
         // The core's own reason is what the screen shows.
         (ErrorCode::PermissionDenied, Some(reason), reason),
         (ErrorCode::PermissionDenied, Some(other), other),
@@ -468,11 +473,13 @@ fn a_refused_save_keeps_the_draft_and_says_why() {
             Query::Settings(SettingsQuery::GetSettingsSnapshot {})
         )));
         screen.get_by_role(Role::MultilineTextInput);
-        assert!(
-            !screen
+        // While the file is read again the same save would only be refused again.
+        assert_eq!(
+            screen
                 .get_by_label("Save file")
                 .accesskit_node()
-                .is_disabled()
+                .is_disabled(),
+            code == ErrorCode::StaleRevision
         );
     }
 }
@@ -1438,7 +1445,7 @@ fn edits_of_a_provider_deleted_elsewhere_are_kept_until_discarded() {
 fn edits_kept_as_a_new_claude_plan_follow_what_the_new_plan_can_judge() {
     use workbench_protocol::namespaces::settings::ProviderInput;
     const PERCENT: &str = "Stop new runs at quota used";
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
         snapshot('a', 'a')
@@ -1845,15 +1852,27 @@ fn an_operation_that_cannot_be_asked_for_does_not_keep_the_screen_busy() {
     );
 }
 
-// Given: a re-read that is running and no settings modal
+// Given: a save that is running and no settings modal
 // When: the footer menu asks for the Routing tab
 // Then: the modal opens on it
 #[test]
 fn the_footer_opens_the_modal_while_an_operation_runs() {
     let mut screen = loaded('a');
-    screen.get_by_label("Re-read file").click();
+    type_into_document(&mut screen, "# edited\n");
+    screen.get_by_label("Save file").click();
     let sent = asked(&mut screen);
-    answer(&mut screen, sent[0].tag, ok_command());
+    let SettingsCommand::SaveDocument(save) = settings_command(&sent[0]) else {
+        panic!("a document save was expected");
+    };
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveDocument,
+            OperationState::Pending,
+        )),
+    );
     screen.get_by_label("Working…");
     let feature = screen.state_mut().feature.as_settings_mut().unwrap();
     feature.open_modal(SettingsTab::Routing);
@@ -3328,7 +3347,7 @@ mod account {
     }
 
     fn loaded_with(providers: Vec<ProviderView>) -> Harness<'static, Screen> {
-        let mut screen = screen(Box::<SettingsFeature>::default(), None);
+        let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
         let first = asked(&mut screen);
         answer(&mut screen, first[0].tag, snapshot_reply(providers));
         screen.set_size(egui::vec2(1100.0, 1700.0));
@@ -4558,7 +4577,7 @@ const LIMIT_LABEL: &str = "Max concurrent requests";
 
 /// A read-only OpenAI API profile `local` (capped at 3) beside the editable `other`, read at `a`.
 fn loaded_with_read_only_limit() -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     let mut openai = provider("local");
     openai.kind = ProviderKind::GithubCopilot;
@@ -4817,7 +4836,7 @@ mod keyring_duplicate {
     /// A snapshot whose providers keep their keys and sign-ins under the accounts a new
     /// provider of each kind starts with, and `shared` under one a duplicate would copy.
     fn loaded_with_stored_accounts() -> Harness<'static, Screen> {
-        let mut screen = screen(Box::<SettingsFeature>::default(), None);
+        let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
         let first = asked(&mut screen);
         let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
             snapshot('a', 'a')

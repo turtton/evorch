@@ -54,7 +54,7 @@ fn resident_snapshot(
 
 /// The Providers tab with `claude` selected, read at revision `a` (applied `a`).
 fn loaded_with_resident(view: ResidentSessionsView) -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     answer(
         &mut screen,

@@ -114,6 +114,8 @@ pub struct Trials {
     list_request: Option<ListEvaluationTrials>,
     pub list: Option<EvaluationMemberTrials>,
     pub list_due: bool,
+    /// The cards are to be read again beside the ones on screen.
+    list_outdated: bool,
     list_asked: Option<Instant>,
     pub open: Option<Open>,
     /// What the person last chose to look at; kept from one trial to the next.
@@ -130,6 +132,7 @@ impl Trials {
         self.list = None;
         self.list_request = None;
         self.list_due = false;
+        self.list_outdated = false;
         self.open = None;
         self.full = false;
     }
@@ -237,13 +240,38 @@ impl Trials {
         });
     }
 
-    /// The person pressed Refresh: the cards, the summary and the conversation from the start of
-    /// the window are read again.
-    pub fn refresh(&mut self) {
-        self.list_due = true;
+    /// The files the page was read from may have changed: the cards and the summary are read again
+    /// beside what is on screen. The conversation of a trial that ended does not change, so only
+    /// one that has nothing to show is read again.
+    pub fn outdated(&mut self) {
+        self.list_outdated = true;
         if let Some(open) = &mut self.open {
             open.summary_due = !is_waiting(open.state);
-            open.transcript.restart_window();
+            if !open.live() && open.transcript.is_empty() && open.transcript.inflight.is_none() {
+                open.transcript.restart_window();
+            }
+        }
+    }
+
+    /// Whether a read of the cards, or of the open trial, failed.
+    pub fn failed(&self) -> bool {
+        let failed = |read: &Read| matches!(read.phase(), Phase::Failed(_));
+        failed(&self.list_read)
+            || self
+                .open
+                .as_ref()
+                .is_some_and(|open| failed(&open.summary_read) || failed(&open.transcript.read))
+    }
+
+    /// Reads again what failed, the conversation from the start of its window.
+    pub fn retry(&mut self) {
+        let failed = |read: &Read| matches!(read.phase(), Phase::Failed(_));
+        self.list_outdated |= failed(&self.list_read);
+        if let Some(open) = &mut self.open {
+            open.summary_due |= failed(&open.summary_read);
+            if failed(&open.transcript.read) {
+                open.transcript.restart_window();
+            }
         }
     }
 }
@@ -338,8 +366,9 @@ impl EvaluationFeature {
             return;
         }
         let poll = self.poll;
-        // The cards: first, again after a Refresh, and in place while the member runs.
+        // The cards: first, and in place when they may have changed and while the member runs.
         if std::mem::take(&mut self.trials.list_due) {
+            self.trials.list_outdated = false;
             let request = ListEvaluationTrials {
                 operation_id: self.trials.list_read.begin("evaluation-trials"),
                 group: group.clone(),
@@ -350,13 +379,15 @@ impl EvaluationFeature {
             && let Some(request) = self.trials.list_request.clone()
         {
             self.ask_trial_list(ctx, request);
-        } else if self.trials.member_active()
+        } else if (self.trials.list_outdated
+            || self.trials.member_active()
+                && self
+                    .trials
+                    .list_asked
+                    .is_none_or(|asked| asked.elapsed() >= poll))
             && !matches!(self.trials.list_read.phase(), Phase::Waiting | Phase::Idle)
-            && self
-                .trials
-                .list_asked
-                .is_none_or(|asked| asked.elapsed() >= poll)
         {
+            self.trials.list_outdated = false;
             let request = ListEvaluationTrials {
                 operation_id: self.trials.list_read.begin("evaluation-trials"),
                 group: group.clone(),

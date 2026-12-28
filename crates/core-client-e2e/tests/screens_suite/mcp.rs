@@ -95,6 +95,14 @@ fn click(window: &mut Window, label: &str) {
     window.run_steps(4);
 }
 
+/// The person leaves the window for another program and comes back to it.
+fn come_back(window: &mut Window) {
+    for focused in [false, true] {
+        window.input_mut().focused = focused;
+        window.run_steps(1);
+    }
+}
+
 fn type_into(window: &mut Window, role: Role, nth: usize, text: &str) {
     window.get_all_by_role(role).nth(nth).unwrap().click();
     window.run_steps(4);
@@ -285,7 +293,8 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
     })
     .await;
     // The entry changes behind the screen's back while the files stay as they
-    // are (the revision does not change): a reload shows the entry as it is.
+    // are (the revision does not change): the screen shows the entry as it is
+    // once the person comes back to the window.
     let key = tools::mcp::secrets::credential_key(
         &tools::mcp::types::ApprovalScope {
             canonical_root: root.clone(),
@@ -294,7 +303,7 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
         "token",
     );
     keychain.delete(&key).unwrap();
-    click(&mut window, "Reload");
+    come_back(&mut window);
     until(&mut window, "the missing entry is shown", |w| {
         shows(w, "Keychain entry token: no value is stored yet")
     })
@@ -302,7 +311,7 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
     keychain
         .set(&key, &Secret::from(SECRET.to_owned()))
         .unwrap();
-    click(&mut window, "Reload");
+    come_back(&mut window);
     until(&mut window, "the stored entry is shown again", |w| {
         shows(w, "Keychain entry token: a value is stored")
     })

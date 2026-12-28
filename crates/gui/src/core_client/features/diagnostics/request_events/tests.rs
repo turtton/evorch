@@ -43,7 +43,11 @@ use workbench_protocol::ids::OperationId;
 /// The first page asked and answered.
 fn first_page(log: &mut RequestLog, ids: &[&str], next: Option<&str>) -> Ask {
     let ask = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .expect("the first page is due");
     log.adopt(
         ask.generation,
@@ -190,7 +194,11 @@ fn a_row_that_comes_twice_is_held_once_and_a_page_read_again_replaces_the_rows()
 
     log.more_requested = true;
     let more = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .expect("the next page is asked");
     assert_eq!(
         more.request.page.cursor.as_ref().map(PageCursor::as_str),
@@ -205,7 +213,11 @@ fn a_row_that_comes_twice_is_held_once_and_a_page_read_again_replaces_the_rows()
 
     log.due = true;
     let again = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     assert!(again.request.page.cursor.is_none());
     log.adopt(
@@ -220,6 +232,62 @@ fn a_row_that_comes_twice_is_held_once_and_a_page_read_again_replaces_the_rows()
     );
 }
 
+// Given: rows read, and requests recorded since, again and again
+// Then: the first page is read once the gap is over, one read at a time and once for all the
+//       notices before it, and its answer replaces the rows, which stay until then
+#[test]
+fn recorded_requests_read_the_first_page_again_after_the_gap_and_once() {
+    let mut log = RequestLog::default();
+    let start = Instant::now();
+    let next = |log: &mut RequestLog, now| {
+        log.next_ask(UsageRange::Last7Days, &UsageFilter::default(), now)
+    };
+    let first = next(&mut log, start).expect("the first page is due");
+    let ready = |ask: &Ask| operation(&ask.request.operation_id, OperationState::Ready);
+    log.adopt(first.generation, &ready(&first), Some(page(&["a"], None)));
+
+    log.notice();
+    log.notice();
+    let soon = start + LIVE_REASK_GAP / 2;
+    assert!(next(&mut log, soon).is_none());
+    assert_eq!(log.refresh_in(soon), Some(LIVE_REASK_GAP / 2));
+    let then = start + LIVE_REASK_GAP;
+    let again = next(&mut log, then).expect("the gap is over");
+    assert!(again.request.page.cursor.is_none());
+    assert_eq!(log.rows.len(), 1, "the rows stay until the answer");
+    log.notice();
+    assert!(next(&mut log, then + LIVE_REASK_GAP).is_none(), "in flight");
+    log.adopt(
+        again.generation,
+        &ready(&again),
+        Some(page(&["b", "a"], None)),
+    );
+    assert_eq!(log.rows[0].request_id, "b");
+    assert!(
+        next(&mut log, then + LIVE_REASK_GAP).is_some(),
+        "what was recorded meanwhile is read as well"
+    );
+}
+
+// Given: a row that is open, or a list scrolled down, when requests are recorded
+// Then: nothing is read until the person is back at the top with no row open
+#[test]
+fn recorded_requests_wait_while_the_person_looks_through_the_rows() {
+    let mut log = RequestLog::default();
+    first_page(&mut log, &["a"], None);
+    let later = Instant::now() + LIVE_REASK_GAP;
+    let asked = |log: &mut RequestLog| {
+        log.next_ask(UsageRange::Last7Days, &UsageFilter::default(), later)
+            .is_some()
+    };
+    log.expanded.insert("a".into());
+    log.notice();
+    assert!(!asked(&mut log));
+    assert!(log.refresh_in(later).is_none());
+    log.expanded.clear();
+    assert!(asked(&mut log));
+}
+
 // Given: a failed next page / Then: it is not asked again by drawing, a retry asks the same
 //        cursor, and a cursor the core lost is answered by the first page
 #[test]
@@ -228,18 +296,30 @@ fn a_failed_page_waits_for_a_retry_and_a_lost_cursor_starts_again() {
     first_page(&mut log, &["a"], Some("next"));
     log.more_requested = true;
     let more = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     log.refused(more.generation, Some(ErrorCode::Busy), "busy".into());
     assert!(
-        log.next_ask(UsageRange::Last7Days, &UsageFilter::default())
-            .is_none(),
+        log.next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now()
+        )
+        .is_none(),
         "a failure is not asked again by itself"
     );
 
     log.retry();
     let again = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .expect("the retry asks again");
     assert_eq!(
         again.request.page.cursor.as_ref().map(PageCursor::as_str),
@@ -248,7 +328,11 @@ fn a_failed_page_waits_for_a_retry_and_a_lost_cursor_starts_again() {
     log.refused(again.generation, Some(ErrorCode::Conflict), "gone".into());
     log.retry();
     let first = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .expect("the first page is asked");
     assert!(first.request.page.cursor.is_none());
 }
@@ -258,7 +342,11 @@ fn a_failed_page_waits_for_a_retry_and_a_lost_cursor_starts_again() {
 fn an_answer_to_an_earlier_condition_is_dropped() {
     let mut log = RequestLog::default();
     let ask = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     log.set_status(UsageRequestStatus::Failed);
     log.adopt(
@@ -268,7 +356,11 @@ fn an_answer_to_an_earlier_condition_is_dropped() {
     );
     assert!(log.rows.is_empty());
     let now = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     assert_eq!(now.request.status, UsageRequestStatus::Failed);
 }
@@ -294,18 +386,30 @@ fn an_old_refusal_does_not_change_where_retry_goes() {
     first_page(&mut log, &["a"], Some("next"));
     log.more_requested = true;
     let old = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     log.refused(old.generation, Some(ErrorCode::Busy), "busy".into());
     log.retry();
     let newer = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     log.refused(old.generation, Some(ErrorCode::Conflict), "late".into());
     log.refused(newer.generation, Some(ErrorCode::Busy), "busy".into());
     log.retry();
     let again = log
-        .next_ask(UsageRange::Last7Days, &UsageFilter::default())
+        .next_ask(
+            UsageRange::Last7Days,
+            &UsageFilter::default(),
+            Instant::now(),
+        )
         .unwrap();
     assert_eq!(
         again.request.page.cursor.as_ref().map(PageCursor::as_str),

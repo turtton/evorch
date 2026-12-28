@@ -3,7 +3,9 @@
 //!
 //! Providers, Routing and Agent Roles are edited in Model Settings; this is for everything
 //! else and for changing the file directly. Nothing here asks the core for anything while it
-//! draws: the snapshot and the operations are read by `maintain`.
+//! draws: the snapshot and the operations are read by `maintain`. The file can be changed by
+//! another program, which nothing announces, so `maintain` also has the core read it again
+//! whenever the tab is looked at again ([`Reshown`]).
 use super::*;
 use crate::core_client::features::layout::{following, list_area};
 use crate::theme::widgets::icon_button;
@@ -43,6 +45,10 @@ fn applied_state(ui: &mut egui::Ui, snapshot: &SettingsSnapshot, busy: bool) {
 
 impl SettingsFeature {
     pub(super) fn config_file(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
+        let shown = self
+            .file_shown
+            .observe(ui.ctx(), self.file_refresh.is_some());
+        self.file_outdated |= shown != Shown::Still;
         // Model Settings, open over this tab, carries the status and the applied state.
         if self.modal.is_some() {
             self.editor.reset();
@@ -70,7 +76,7 @@ impl SettingsFeature {
             ui.label("Working…");
         }
         ui.add_space(SP_1);
-        let (mut reread, mut discard, mut save) = (false, false, false);
+        let (mut discard, mut save) = (false, false);
         let dirty = self.draft.as_ref().is_some_and(Draft::dirty);
         ui.horizontal(|ui| {
             ui.label(
@@ -90,9 +96,6 @@ impl SettingsFeature {
                 ui.add_enabled_ui(dirty, |ui| {
                     discard = icon_button(ui, icons::ARROW_COUNTER_CLOCKWISE, "Discard changes")
                         .clicked();
-                });
-                ui.add_enabled_ui(!busy, |ui| {
-                    reread = icon_button(ui, icons::ARROWS_CLOCKWISE, "Re-read file").clicked();
                 });
             });
         });
@@ -120,15 +123,6 @@ impl SettingsFeature {
             ),
         ));
         });
-        if reread {
-            self.draft = None;
-            self.stale = true;
-            let operation_id = new_operation();
-            self.send(
-                ctx,
-                SettingsCommand::RefreshSettings(RefreshSettings { operation_id }),
-            );
-        }
         if discard {
             self.draft = None;
             self.stale = true;

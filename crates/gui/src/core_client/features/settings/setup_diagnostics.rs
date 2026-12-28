@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn the_assistant_reads_the_summary_once_and_shows_and_copies_it_without_a_project_a_model_or_the_capability()
      {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn a_chosen_failure_opens_the_assistant_with_its_summary_and_keeps_it_when_starting_is_rejected()
      {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         let scope = SetupFailureScope {
             project: ProjectId::new("p").unwrap(),
             thread: ThreadId::new("t1").unwrap(),
@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn a_provider_that_is_not_signed_in_offers_sign_in_in_the_assistant() {
         providers_are(Providers::LocalSignedOut);
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -869,7 +869,7 @@ mod tests {
 
     /// The assistant open over the providers `providers_are` names, with its first reads answered.
     fn open_assistant() -> (TestScreen, SetupSummaryView) {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn start_with_this_model_always_attaches_the_summary_that_is_shown() {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn a_summary_that_is_gone_after_a_reconnect_is_not_attached_and_start_still_works() {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn with_a_provider_but_no_chat_model_the_summary_still_shows_and_copies() {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),
@@ -991,7 +991,7 @@ mod tests {
         >,
     ) -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>
     {
-        let mut feature = SettingsFeature::default();
+        let mut feature = SettingsFeature::file_read();
         feature.open_setup();
         let mut screen = screen_with_capabilities(
             Box::new(feature),

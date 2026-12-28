@@ -4,8 +4,9 @@
 //! among every retained request of the run (see `run_measure`).
 //!
 //! Only the newest page is read, at most [`PAGE`] requests: no older page is asked for, and the
-//! chart says how many requests it draws and which period they cover. The read does not repeat
-//! by itself; a notice that the run recorded requests says so, and Refresh reads it again.
+//! chart says how many requests it draws and which period they cover. The read
+//! does not repeat by itself: a notice that the run recorded requests marks it out of date, and
+//! the Context view reads it again beside the rows on screen.
 use workbench_protocol::{
     ids::RunId,
     limits::MAX_PAGE_SIZE,
@@ -122,6 +123,15 @@ impl RunTrend {
         request
     }
 
+    /// Starts a read under the same conditions beside the rows on screen, which stay until the
+    /// answer.
+    pub(super) fn begin_again(&mut self) -> Option<GetUsageRequests> {
+        let request = self.request.as_mut()?;
+        request.operation_id = self.read.begin("diagnostics-run-trend");
+        self.stale = false;
+        Some(request.clone())
+    }
+
     /// The same question again, once its operation settled.
     pub(super) fn ask_again(&mut self) -> Option<GetUsageRequests> {
         if self.read.take_ask_again() {
@@ -154,7 +164,7 @@ impl RunTrend {
             return;
         };
         if change.all_runs || change.runs.contains(run) {
-            self.stale = *self.read.phase() == Phase::Ready || !self.rows.is_empty();
+            self.stale = true;
         }
     }
 
@@ -170,7 +180,6 @@ impl RunTrend {
         if let Some(page) = self.read.accept(generation, operation, data) {
             self.older = page.next_cursor.is_some();
             self.rows = page.items;
-            self.stale = false;
         }
     }
 

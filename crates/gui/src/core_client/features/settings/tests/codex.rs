@@ -47,7 +47,7 @@ fn numbers_unavailable() -> ProviderQuota {
 /// The Providers section with the saved Codex provider selected and `quotas` as the footer
 /// holds them.
 fn opened(quotas: Vec<ProviderQuota>) -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(mut snapshot)))) =
         snapshot('a', 'a')

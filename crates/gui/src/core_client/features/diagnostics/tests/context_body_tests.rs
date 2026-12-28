@@ -205,86 +205,187 @@ fn an_answer_for_another_message_or_checkpoint_is_never_shown() {
     }
 }
 
-// Given: a body asked after the run saved another checkpoint
-// When: the core answers it as a conflict / Then: the row says the list is out of date, shows no
-//       text, and Refresh reads the context again and drops the open row of the old list
-#[test]
-fn a_changed_checkpoint_is_told_and_refresh_reads_the_context_again() {
-    let (mut screen, context) = opened(two_messages(), None);
-    screen.get_by_label(SECOND).click();
-    let asks = asked_body(&mut screen);
-    let get = body_of(&asks[0]).clone();
+/// What was asked of the run's saved context. The reads of its size and of its chart that go with
+/// it are refused, so that none of them stays under way.
+fn asked_alone(screen: &mut Harness<'_, Screen>) -> Vec<FeatureAction> {
+    let (sides, asks): (Vec<_>, Vec<_>) = asked(screen)
+        .into_iter()
+        .partition(|action| is_trend(action) || is_measure(action));
+    for side in sides {
+        let refusal = FeatureReply::Query(Err(FeatureError::new("not read here")));
+        answer(screen, side.tag, refusal);
+    }
+    asks
+}
+
+/// The Context view of run-1 with its two messages read, nothing under way and a clock that
+/// stands still.
+fn settled() -> Harness<'static, Screen> {
+    let mut screen = answered(Some("t1"));
+    add_run(&mut screen, "run-1", None, "orchestrator");
+    pass(&mut screen, Duration::ZERO);
+    screen
+        .get_by_role_and_label(Role::Button, "Context")
+        .click();
+    let asks = asked_alone(&mut screen);
+    let get = context_of(&asks[0]).clone();
     answer(
         &mut screen,
         asks[0].tag,
-        body_reply(
-            &get,
-            OperationState::Failed {
-                code: ErrorCode::Conflict,
-            },
-            None,
-        ),
+        context_reply(&get, two_messages(), None),
     );
-    screen.get_by_label(context_body::CHANGED);
-    assert!(
-        asked_body(&mut screen).is_empty(),
-        "a conflict is not asked again by itself"
-    );
-
-    // The row's own Refresh and the toolbar's both read the context again.
     screen
-        .get_all_by_role_and_label(Role::Button, "Refresh")
-        .last()
-        .expect("the row has a Refresh")
-        .click();
-    let reread = asked_list(&mut screen);
-    assert_eq!(
-        reread.len(),
-        1,
-        "the context is read again from its first page"
-    );
-    let fresh = context_of(&reread[0]);
-    assert_eq!(fresh.run, context.run);
-    assert_ne!(fresh.operation_id, context.operation_id);
-    assert!(screen.query_by_label(context_body::CHANGED).is_none());
-    assert!(
-        asked_body(&mut screen).is_empty(),
-        "no row of the old list is read again"
-    );
 }
 
-// Given: a body that is being read
-// When: the context is read again (the toolbar's Refresh), the new list arrives, and then the old answer
-// Then: the answer is dropped: nothing of the old list is shown, and the row is closed
-#[test]
-fn an_answer_that_arrives_after_the_list_was_read_again_is_not_applied() {
-    let (mut screen, _) = opened(two_messages(), None);
-    screen.get_by_label(FIRST).click();
-    let asks = asked_body(&mut screen);
-    let get = body_of(&asks[0]).clone();
+fn conflict(get: &GetContextMessage) -> FeatureReply {
+    let code = ErrorCode::Conflict;
+    body_reply(get, OperationState::Failed { code }, None)
+}
 
-    screen
-        .get_by_role_and_label(Role::Button, "Refresh")
-        .click();
-    let reread = asked_list(&mut screen);
+const NEWER: &str = "user · 9 · and the tests";
+
+fn three_messages() -> Vec<ContextMessage> {
+    let mut messages = two_messages();
+    messages.push(message(2, ContextMessageRole::User, "and the tests", 9));
+    messages
+}
+
+// Given: the Context view of a run that is read
+// When: the run records requests again and again, and another run does too
+// Then: its context is read again from the first page once the gap is over, one read at a time;
+//       the old list stays until the answer replaces it
+#[test]
+fn the_context_follows_its_run_in_place_once_per_gap() {
+    let mut screen = settled();
+    recorded(&mut screen, "run-2");
+    pass(&mut screen, LIVE_REASK_GAP);
+    assert!(asked_alone(&mut screen).is_empty(), "another run's request");
+
+    recorded(&mut screen, "run-1");
+    recorded(&mut screen, "run-1");
+    let reread = asked_alone(&mut screen);
+    assert_eq!(reread.len(), 1);
+    let get = context_of(&reread[0]).clone();
+    assert!(get.page.cursor.is_none());
+    screen.get_by_label(FIRST);
+
+    recorded(&mut screen, "run-1");
+    pass(&mut screen, LIVE_REASK_GAP);
+    assert!(asked_alone(&mut screen).is_empty(), "one is under way");
+    answer(
+        &mut screen,
+        reread[0].tag,
+        context_reply(&get, three_messages(), None),
+    );
+    screen.get_by_label(NEWER);
+    assert_eq!(
+        asked_alone(&mut screen).len(),
+        1,
+        "what was recorded meanwhile is read as well"
+    );
+    recorded(&mut screen, "run-1");
+    assert!(asked_alone(&mut screen).is_empty());
+}
+
+// Given: a message that is open and read while its run goes on
+// Then: the list waits and says so, and is read again once the message is closed
+#[test]
+fn a_list_with_an_open_message_waits_until_it_is_closed() {
+    let mut screen = settled();
+    screen.get_by_label(FIRST).click();
+    let ask = asked_alone(&mut screen).remove(0);
+    let get = body_of(&ask).clone();
+    answer(
+        &mut screen,
+        ask.tag,
+        ready_body(&get, ContextMessageRole::User, "the text"),
+    );
+    recorded(&mut screen, "run-1");
+    pass(&mut screen, LIVE_REASK_GAP);
+    assert!(asked_alone(&mut screen).is_empty());
+    screen.get_by_label("the text");
+    screen.get_by_label(context::HELD_BACK);
+
+    pass(&mut screen, LIVE_REASK_GAP);
+    screen.get_by_label(FIRST).click();
+    let asks = asked_alone(&mut screen);
+    assert_eq!(asks.len(), 1);
+    assert!(!is_body(&asks[0]));
+}
+
+// Given: a message asked after the run saved another checkpoint
+// When: the core answers it as a conflict / Then: the context is read again by itself, the
+//       message is asked for once more under the new list, and a second conflict is told with a
+//       Retry instead of being chased
+#[test]
+fn a_changed_checkpoint_has_the_context_read_again_once() {
+    let mut screen = settled();
+    screen.get_by_label(SECOND).click();
+    let ask = asked_alone(&mut screen).remove(0);
+    let get = body_of(&ask).clone();
+    answer(&mut screen, ask.tag, conflict(&get));
+    screen.get_by_label(context_body::FOLLOWING);
+    let reread = asked_alone(&mut screen);
     assert_eq!(reread.len(), 1);
     let fresh = context_of(&reread[0]).clone();
     answer(
         &mut screen,
         reread[0].tag,
-        context_reply(&fresh, two_messages(), None),
+        context_reply(&fresh, three_messages(), None),
+    );
+    screen.get_by_label(NEWER);
+
+    let again = asked_alone(&mut screen);
+    assert_eq!(again.len(), 1);
+    let second = body_of(&again[0]).clone();
+    assert_eq!(second.index, get.index);
+    assert_ne!(second.operation_id, get.operation_id);
+    answer(&mut screen, again[0].tag, conflict(&second));
+    assert!(asked_alone(&mut screen).is_empty());
+    screen.get_by_label(context_body::CHANGED);
+    // The refused chart has a Retry of its own, above the messages.
+    screen
+        .get_all_by_role_and_label(Role::Button, "Retry")
+        .last()
+        .expect("the row has a Retry")
+        .click();
+    let retried = asked_alone(&mut screen);
+    assert_eq!(retried.len(), 1);
+    assert!(is_body(&retried[0]));
+}
+
+// Given: two open messages, the second of which has the context read again
+// When: the new list no longer has the first as it was, and its old answer then arrives
+// Then: the first is closed and its answer dropped
+#[test]
+fn an_answer_that_arrives_after_the_list_was_read_again_is_not_applied() {
+    let mut screen = settled();
+    screen.get_by_label(FIRST).click();
+    let old = asked_alone(&mut screen).remove(0);
+    let old_get = body_of(&old).clone();
+    screen.get_by_label(SECOND).click();
+    let ask = asked_alone(&mut screen).remove(0);
+    let get = body_of(&ask).clone();
+    answer(&mut screen, ask.tag, conflict(&get));
+    let reread = asked_alone(&mut screen).remove(0);
+    let fresh = context_of(&reread).clone();
+    let mut messages = two_messages();
+    messages[0] = message(0, ContextMessageRole::User, "a summary", 30);
+    answer(
+        &mut screen,
+        reread.tag,
+        context_reply(&fresh, messages, None),
     );
     answer(
         &mut screen,
-        asks[0].tag,
-        ready_body(&get, ContextMessageRole::User, "text of the old list"),
+        old.tag,
+        ready_body(&old_get, ContextMessageRole::User, "text of the old list"),
     );
     assert!(screen.query_by_label("text of the old list").is_none());
-    screen.get_by_label(FIRST);
-    assert!(
-        asked_body(&mut screen).is_empty(),
-        "the row of the old list is closed"
-    );
+    screen.get_by_label("user · 30 · a summary");
+    let again = asked_alone(&mut screen);
+    assert_eq!(again.len(), 1);
+    assert_eq!(body_of(&again[0]).index, 1, "only the second is still open");
 }
 
 // Given: a body that is being read for a run of the selected thread

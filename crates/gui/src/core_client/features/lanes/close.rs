@@ -4,7 +4,12 @@
 //! is stopped, no thread or worktree is deleted and nothing is detached. What the person
 //! reads comes from the core's close preview, and the revisions that preview named are the
 //! ones the close command carries; a lane that moved since is refused by the ledger and
-//! nothing is recorded. The dialog never sends a request again by itself.
+//! nothing is recorded. The dialog never sends a close again by itself.
+//!
+//! The preview follows the lane: a change the core announces, and a close the ledger refused as
+//! stale, read it again without being asked. A preview that differs from the one the person saw
+//! cannot be confirmed until they say they read it ([`CloseDialog::acknowledge`]), so a press
+//! meant for the old content never ends a lane in the new state.
 use workbench_protocol::{
     lane_attention::LaneId,
     lane_management::{CloseLane, LaneCloseRecordKind, MAX_CLOSE_NOTE_BYTES},
@@ -66,12 +71,18 @@ pub(super) struct CloseDialog {
     pub(super) note: String,
     /// What the last confirmation answered, when it did not record the close.
     pub(super) notice: Option<String>,
-    /// The lane moved after the preview was read: read again before deciding.
+    /// The lane moved after the preview was read: nothing is confirmed until it is read again.
     pub(super) stale: bool,
+    /// The preview the person was shown and may decide on; a different one has to be read first.
+    seen: Option<Box<LaneClosePreview>>,
     /// Which read the screen waits for; an answer for an older one is dropped.
     pub(super) read_seq: u64,
     /// A read has to be asked for the next time the screen is drawn.
     pub(super) read_due: bool,
+    /// The read of `read_seq` is not answered yet.
+    reading: bool,
+    /// The lane changed while a read was on its way: one more follows the answer.
+    changed_since: bool,
 }
 
 impl CloseDialog {
@@ -85,8 +96,81 @@ impl CloseDialog {
             note: String::new(),
             notice: None,
             stale: false,
+            seen: None,
             read_seq: 0,
             read_due: true,
+            reading: false,
+            changed_since: false,
+        }
+    }
+
+    /// Asks for the preview again. What was read stays on screen until the answer comes.
+    pub(super) fn read_again(&mut self) {
+        self.read_due = true;
+    }
+
+    /// Asks for the preview again and shows none until it comes: what was read is not relied on.
+    pub(super) fn start_over(&mut self) {
+        self.phase = ClosePhase::Loading;
+        self.read_due = true;
+        self.changed_since = false;
+    }
+
+    /// The read that is due, if any, as the sequence its answer must carry.
+    pub(super) fn begin_read(&mut self) -> Option<u64> {
+        if !std::mem::take(&mut self.read_due) {
+            return None;
+        }
+        self.read_seq += 1;
+        self.reading = true;
+        self.changed_since = false;
+        if !matches!(self.phase, ClosePhase::Loaded(_)) {
+            self.phase = ClosePhase::Loading;
+        }
+        Some(self.read_seq)
+    }
+
+    /// The answer of the read under way: the preview, or why there is none.
+    pub(super) fn read_ended(&mut self, answer: Result<Box<LaneClosePreview>, String>) {
+        self.reading = false;
+        self.stale = false;
+        self.phase = match answer {
+            Ok(preview) => {
+                if self.seen.is_none() {
+                    self.seen = Some(preview.clone());
+                }
+                ClosePhase::Loaded(preview)
+            }
+            Err(reason) => ClosePhase::Unavailable(reason),
+        };
+        if std::mem::take(&mut self.changed_since) {
+            self.read_due = true;
+        }
+    }
+
+    /// The core announced a change of the lane: it is read again, once however many changes
+    /// arrive while a read is under way.
+    pub(super) fn lane_changed(
+        &mut self,
+        lane: &workbench_protocol::namespaces::lanes::LaneSummary,
+    ) {
+        self.stale |= self.moved_by(lane);
+        if self.reading {
+            self.changed_since = true;
+        } else {
+            self.read_due = true;
+        }
+    }
+
+    /// Whether the preview on screen is not the one the person decided on so far.
+    pub(super) fn needs_acknowledgement(&self) -> bool {
+        matches!((&self.phase, &self.seen), (ClosePhase::Loaded(now), Some(seen)) if now != seen)
+    }
+
+    /// The person says they read what is on screen now.
+    pub(super) fn acknowledge(&mut self) {
+        if let ClosePhase::Loaded(preview) = &self.phase {
+            self.seen = Some(preview.clone());
         }
     }
 
@@ -123,6 +207,7 @@ impl CloseDialog {
 
     pub(super) fn can_confirm(&self, sending: bool) -> bool {
         matches!(self.phase, ClosePhase::Loaded(_))
+            && !self.needs_acknowledgement()
             && self.blocker(sending).is_none()
             && self.note_error().is_none()
     }
@@ -143,10 +228,7 @@ impl CloseDialog {
     }
 
     /// Whether an event for the lane means the preview on screen is no longer the lane.
-    pub(super) fn moved_by(
-        &self,
-        lane: &workbench_protocol::namespaces::lanes::LaneSummary,
-    ) -> bool {
+    fn moved_by(&self, lane: &workbench_protocol::namespaces::lanes::LaneSummary) -> bool {
         let ClosePhase::Loaded(preview) = &self.phase else {
             return false;
         };
@@ -166,6 +248,8 @@ pub(super) fn draw(
     let note_error = dialog.note_error();
     let can_confirm = dialog.can_confirm(sending);
     let loading = matches!(dialog.phase, ClosePhase::Loading);
+    let changed = !sending && !dialog.stale && dialog.needs_acknowledgement();
+    let can_retry = !sending && matches!(dialog.phase, ClosePhase::Unavailable(_));
     let (running, body) = match &dialog.phase {
         ClosePhase::Loaded(preview) => (preview.running, Some(body(preview))),
         ClosePhase::Loading | ClosePhase::Unavailable(_) => (false, None),
@@ -184,6 +268,8 @@ pub(super) fn draw(
             note_max_height: Some(120.0),
             note_error,
             notice: dialog.notice.as_deref(),
+            changed,
+            can_retry,
             can_confirm,
         },
     )

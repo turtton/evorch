@@ -177,7 +177,7 @@ impl EvaluationFeature {
         let tail = Tail {
             unshown: shown < self.groups.len(),
             more: self.next_cursor.is_some() && ready,
-            reading: reading && !self.groups.is_empty(),
+            reading: reading && !self.list_in_place && !self.groups.is_empty(),
             finished: ready && !self.groups.is_empty(),
             ..Tail::default()
         };
@@ -274,16 +274,22 @@ impl EvaluationFeature {
         open.map(Go::Group)
     }
 
-    /// The column of groups beside what is opened: Refresh, and the rows.
+    /// Offers to read the groups again while the last read of them failed.
+    pub(super) fn list_retry(&mut self, ui: &mut egui::Ui) {
+        if matches!(self.list_read.phase(), Phase::Failed(_)) && ui.button("Retry").clicked() {
+            self.list_outdated = true;
+        }
+    }
+
+    /// The column of groups beside what is opened: what is said of reading them, and the rows.
     pub(super) fn list_column(&mut self, ui: &mut egui::Ui) -> Option<Go> {
         ui.set_width(LIST_WIDTH);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh").clicked() {
-                self.refresh();
+            if !(self.list_in_place && self.list_read.phase() == &Phase::Waiting) {
+                phase_label(ui, self.list_read.phase());
             }
-            phase_label(ui, self.list_read.phase());
+            self.list_retry(ui);
         });
-        ui.separator();
         self.group_list(ui, true)
     }
 

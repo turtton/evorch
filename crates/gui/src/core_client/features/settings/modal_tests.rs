@@ -77,7 +77,7 @@ fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>)
 }
 
 fn loaded_with(document: &str, problem: Option<SettingsProblem>) -> Harness<'static, Screen> {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
     answer(
@@ -351,7 +351,7 @@ fn a_stale_provider_delete_asks_the_core_to_re_read_the_file() {
 // Then: it says the settings are loading, not that the tab could not be loaded
 #[test]
 fn a_tab_opened_before_the_first_snapshot_says_it_is_loading() {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let _ = asked(&mut screen);
     settings(&mut screen).open_modal(SettingsTab::Routing);
     screen.run();
@@ -1710,7 +1710,7 @@ fn renaming_an_existing_subscription_keeps_its_keychain_account() {
         service: "evorch".into(),
         account: "claude".into(),
     };
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     let first = asked(&mut screen);
     answer(
         &mut screen,
@@ -1792,7 +1792,7 @@ fn closing_a_dirty_modal_asks_first_and_discarding_sends_nothing() {
 //       surface that draws the feature
 #[test]
 fn the_snapshot_is_asked_for_by_maintain_once_while_the_modal_is_open() {
-    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     settings(&mut screen).open_modal(SettingsTab::Providers);
     screen.run_steps(6);
     let sent = asked(&mut screen);

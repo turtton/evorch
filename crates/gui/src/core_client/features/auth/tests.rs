@@ -298,7 +298,7 @@ fn settle(screen: &mut Harness<'static, Screen>, status: &FeatureReply) -> Vec<F
 
 /// The screen with the Claude provider selected.
 fn loaded() -> Harness<'static, Screen> {
-    opened(SettingsFeature::default(), providers(), status_reply())
+    opened(SettingsFeature::file_read(), providers(), status_reply())
 }
 
 /// The screen with the API-key provider `key` selected.
@@ -768,7 +768,7 @@ fn a_pending_reply_arriving_after_the_end_does_not_make_the_screen_busy_again() 
 #[test]
 fn a_cursor_profile_takes_a_typed_api_key_next_to_its_login() {
     let mut screen = opened(
-        SettingsFeature::default(),
+        SettingsFeature::file_read(),
         vec![provider(
             "cursor",
             ProviderKind::Cursor,
@@ -1027,7 +1027,7 @@ fn signing_out_says_which_other_providers_share_the_credential() {
         )
     };
     let mut screen = opened(
-        SettingsFeature::default(),
+        SettingsFeature::file_read(),
         shared,
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),
@@ -1406,7 +1406,7 @@ fn is_disabled(screen: &Harness<'static, Screen>, label: &str) -> bool {
 //       has arrived (the first view of a freshly started core is not "Not checked" for good)
 #[test]
 fn opening_reads_the_providers_again_and_the_account_actions_wait_for_it() {
-    let mut screen = screen(Box::new(SettingsFeature::default()), None);
+    let mut screen = screen(Box::new(SettingsFeature::file_read()), None);
     screen
         .state_mut()
         .feature
@@ -1642,7 +1642,7 @@ fn shared_account_screen(service: &str) -> Harness<'static, Screen> {
         account: "claude-acct".into(),
     };
     opened(
-        SettingsFeature::default(),
+        SettingsFeature::file_read(),
         shared,
         FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
             revision: Revision(1),

@@ -287,7 +287,8 @@ impl Transcript {
         }
     }
 
-    /// Reads again from the start of the window (the person pressed Refresh): what is held is
+    /// Reads again from the start of the window (the last read of it failed, or had nothing to
+    /// show): what is held is
     /// dropped and the window is read forward from where it began.
     pub fn restart_window(&mut self) {
         let start = self.starts.get(self.lo).cloned().flatten();

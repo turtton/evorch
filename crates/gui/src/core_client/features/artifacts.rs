@@ -29,7 +29,12 @@
 //!   gone (the core answers deleted and wrong digest alike), a digest mismatch
 //!   detected here, too large, unsupported, disconnected.
 //!
-//! Nothing is retried or reconnected by the feature: a button asks again.
+//! * **When the list is read again.** When it is shown again, when a run of the thread stored an
+//!   artifact ([`STORES_ARTIFACTS`]) and when the core says a listed one is gone. The rows stay
+//!   until the new ones are complete ([`Reread`]), and changes that arrive while a read is under
+//!   way ask once more after it.
+//!
+//! A read that failed is not made again by itself: a button asks again.
 pub(super) mod image;
 pub(super) mod preview;
 pub(super) mod problem;
@@ -47,12 +52,13 @@ use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::palette;
 use crate::theme::widgets::{
-    accessible, compact_row, ghost, ghost_icon_button, icon_button, reason_label, soft_frame,
-    spinner,
+    accessible, compact_row, ghost, ghost_icon_button, reason_label, soft_frame, spinner,
 };
 use problem::Problem;
 use text::TextBody;
 use workbench_protocol::{
+    conversation::ConversationEvent,
+    events::UiEvent,
     handshake::Capability,
     ids::{ProjectId, ThreadId},
     namespaces::{
@@ -66,6 +72,9 @@ use workbench_protocol::{
 const LIST_PAGE: u32 = 32;
 /// Rows held for a thread; more are not asked for.
 const MAX_LISTED: usize = 512;
+/// The tool that stores an artifact for the thread; its committed call is the sign that the list
+/// is out of date. The artifacts area itself announces nothing.
+const STORES_ARTIFACTS: &str = "render_artifact";
 const TEXT_VIEW_HEIGHT: f32 = 320.0;
 const IMAGE_VIEW_HEIGHT: f32 = 480.0;
 
@@ -116,6 +125,17 @@ struct Open {
     body: Body,
 }
 
+/// The list read again from its first page, beside the rows on screen. The core orders the rows
+/// by an id that says nothing about their age, so a new one can be on any page: as many rows as
+/// were held are read before they replace the ones shown.
+struct Reread {
+    items: Vec<ArtifactMetadata>,
+    /// The rows held when it began.
+    upto: usize,
+    /// The page to ask for next, once the last one was answered.
+    next: Option<String>,
+}
+
 #[derive(Default)]
 pub struct ArtifactsFeature {
     /// Tags of queries and data requests alike; never reused, not even across reset.
@@ -130,6 +150,11 @@ pub struct ArtifactsFeature {
     shown: bool,
     items: Vec<ArtifactMetadata>,
     next: Option<String>,
+    /// The list on screen is out of date and is to be read again.
+    outdated: bool,
+    reread: Option<Reread>,
+    /// The failure shown is of reading the list again, so asking again starts it over.
+    reread_failed: bool,
     open: Option<Open>,
     /// Data slots to release at the next chance (a finished or abandoned image).
     to_cancel: Vec<u64>,
@@ -170,6 +195,9 @@ impl ArtifactsFeature {
         self.list_after = None;
         self.items.clear();
         self.next = None;
+        self.outdated = false;
+        self.reread = None;
+        self.reread_failed = false;
         self.window.reset();
     }
 
@@ -190,9 +218,6 @@ impl ArtifactsFeature {
     }
 
     fn request_list(&mut self, ctx: &mut FeatureContext<'_>, append: bool) {
-        let Some((project, thread)) = self.scope.clone() else {
-            return;
-        };
         let after = if append { self.next.clone() } else { None };
         if append && after.is_none() {
             return;
@@ -200,8 +225,37 @@ impl ArtifactsFeature {
         if !append {
             self.items.clear();
             self.next = None;
+            self.outdated = false;
             self.window.reset();
         }
+        self.ask_page(ctx, after);
+        self.list = Some(ListState::Loading);
+    }
+
+    /// Reads the list again in place if it is out of date, one page at a time: nothing is asked
+    /// while an answer is still on its way.
+    fn keep_list(&mut self, ctx: &mut FeatureContext<'_>) {
+        if self.list_tag.is_some() || self.list.is_none() {
+            return;
+        }
+        if let Some(reread) = &mut self.reread {
+            if let Some(after) = reread.next.take() {
+                self.ask_page(ctx, Some(after));
+            }
+        } else if std::mem::take(&mut self.outdated) {
+            self.reread = Some(Reread {
+                items: Vec::new(),
+                upto: self.items.len(),
+                next: None,
+            });
+            self.ask_page(ctx, None);
+        }
+    }
+
+    fn ask_page(&mut self, ctx: &mut FeatureContext<'_>, after: Option<String>) {
+        let Some((project, thread)) = self.scope.clone() else {
+            return;
+        };
         self.list_after = after.clone();
         let tag = self.query(
             ctx,
@@ -213,7 +267,6 @@ impl ArtifactsFeature {
             },
         );
         self.list_tag = Some(tag);
-        self.list = Some(ListState::Loading);
     }
 
     /// Queues the opening of `reference` (a card's Open): nothing is sent from here. The next
@@ -270,28 +323,46 @@ impl ArtifactsFeature {
         let Some(scope) = self.scope.clone() else {
             return;
         };
-        self.list = Some(match result {
-            Err(error) => ListState::Failed(Problem::from_error(&error)),
+        let (artifacts, next) = match result {
             Ok(QueryReply::Artifacts(ArtifactsReply::List { artifacts, next })) => {
-                for item in artifacts {
-                    let ours =
-                        item.reference.project == scope.0 && item.reference.thread == scope.1;
-                    let known = self
-                        .items
-                        .iter()
-                        .any(|held| held.reference.artifact_id == item.reference.artifact_id);
-                    if ours && !known && self.items.len() < MAX_LISTED {
-                        self.items.push(item);
-                    }
-                }
-                // A cursor that does not move on would page forever.
-                self.next = next.filter(|n| {
-                    self.items.len() < MAX_LISTED && self.list_after.as_ref() != Some(n)
-                });
-                ListState::Ready
+                (artifacts, next)
             }
-            Ok(_) => ListState::Failed(Problem::Other("Unexpected reply from the core".to_owned())),
-        });
+            other => {
+                // The rows of a read that was not completed are dropped; the ones shown stay.
+                self.reread_failed = self.reread.take().is_some();
+                self.list = Some(ListState::Failed(match other {
+                    Err(error) => Problem::from_error(&error),
+                    Ok(_) => Problem::Other("Unexpected reply from the core".to_owned()),
+                }));
+                return;
+            }
+        };
+        let items = match &mut self.reread {
+            Some(reread) => &mut reread.items,
+            None => &mut self.items,
+        };
+        for item in artifacts {
+            let ours = item.reference.project == scope.0 && item.reference.thread == scope.1;
+            let known = items
+                .iter()
+                .any(|held| held.reference.artifact_id == item.reference.artifact_id);
+            if ours && !known && items.len() < MAX_LISTED {
+                items.push(item);
+            }
+        }
+        // A cursor that does not move on would page forever.
+        let next = next.filter(|n| items.len() < MAX_LISTED && self.list_after.as_ref() != Some(n));
+        if let Some(mut reread) = self.reread.take() {
+            if reread.items.len() < reread.upto && next.is_some() {
+                reread.next = next;
+                self.reread = Some(reread);
+                return;
+            }
+            self.items = reread.items;
+        }
+        self.next = next;
+        self.reread_failed = false;
+        self.list = Some(ListState::Ready);
     }
 
     fn meta_arrived(&mut self, result: Result<QueryReply, FeatureError>) {
@@ -300,7 +371,11 @@ impl ArtifactsFeature {
         };
         open.meta_tag = None;
         open.body = match result {
-            Err(error) => Body::Failed(Problem::from_error(&error)),
+            Err(error) => {
+                let problem = Problem::from_error(&error);
+                self.outdated |= matches!(problem, Problem::Gone);
+                Body::Failed(problem)
+            }
             Ok(QueryReply::Artifacts(ArtifactsReply::Metadata(meta))) => {
                 if meta.reference != open.reference {
                     Body::Failed(Problem::DigestMismatch)
@@ -500,18 +575,17 @@ impl ArtifactsFeature {
     }
 
     fn draw_list(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let mut reload = false;
-        ui.horizontal(|ui| {
-            ui.label(medium(icons::with_icon(
-                icons::IMAGES,
-                format!("Artifacts ({})", self.items.len()),
-            )));
-            reload = icon_button(ui, icons::ARROW_CLOCKWISE, "Reload artifacts").clicked();
-        });
+        const RETRY: &str = "Retry loading artifacts";
+        ui.label(medium(icons::with_icon(
+            icons::IMAGES,
+            format!("Artifacts ({})", self.items.len()),
+        )));
+        let mut retry = false;
         match &self.list {
             Some(ListState::Loading) if self.items.is_empty() => loading(ui, "Loading…"),
             Some(ListState::Failed(problem)) if self.items.is_empty() && self.next.is_none() => {
                 reason_label(ui, palette().ERROR_FG, problem.line());
+                retry = ui.add(ghost(RETRY)).clicked();
             }
             Some(ListState::Ready) if self.items.is_empty() => {
                 ui.label(muted("This thread has no artifacts."));
@@ -575,26 +649,31 @@ impl ArtifactsFeature {
                     ui,
                     &Tail {
                         unshown: shown < self.items.len(),
-                        more: self.next.is_some() && ready,
+                        more: self.next.is_some() && ready && self.reread.is_none(),
                         reading: matches!(self.list, Some(ListState::Loading))
                             && !self.items.is_empty(),
                         failure: failure.as_deref(),
                         finished: ready && !self.items.is_empty(),
                         end_note: capped.then_some(max_listed.as_str()),
-                        retry: "Retry loading artifacts",
+                        retry: RETRY,
                     },
                 );
             },
         );
-        if reload {
-            self.request_list(ctx, false);
-        } else {
-            match action {
-                TailAction::Reveal => self.window.reveal(pitch),
-                TailAction::Next if !ctx.reads_held() => self.request_list(ctx, true),
-                TailAction::Next => {}
-                TailAction::Retry => self.request_list(ctx, self.next.is_some()),
-                TailAction::None => {}
+        match action {
+            TailAction::Reveal => self.window.reveal(pitch),
+            TailAction::Next if !ctx.reads_held() => self.request_list(ctx, true),
+            TailAction::Next => {}
+            TailAction::Retry => retry = true,
+            TailAction::None => {}
+        }
+        // One read at a time: a read that is already on its way answers the press.
+        if retry && self.list_tag.is_none() {
+            if self.reread_failed {
+                self.outdated = true;
+                self.keep_list(ctx);
+            } else {
+                self.request_list(ctx, self.next.is_some());
             }
         }
         if let Some(item) = chosen {
@@ -880,15 +959,35 @@ impl Feature for ArtifactsFeature {
             && matches!(self.list, Some(ListState::Ready | ListState::Failed(_)))
         {
             // What the thread produced while the list was out of sight is read once it is
-            // back, from the first page and by the one request the next draw sends. An
-            // opened artifact stays as it is, so its content is not fetched again; a list
-            // still being read, and a first read or a new scope, already ask.
-            self.list = None;
+            // back, from the first page. An opened artifact stays as it is, so its content is
+            // not fetched again; a list still being read, and a first read or a new scope,
+            // already ask.
+            self.outdated |= self.list_tag.is_none();
         }
         self.shown = shown;
         self.start_requested(ctx);
         self.pump_previews(ctx, visibility.available);
         self.flush(ctx);
+    }
+
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "artifacts" | "conversation")
+    }
+
+    /// A run of the thread stored an artifact: the list is read again when it is drawn.
+    fn event(&mut self, event: &UiEvent) {
+        let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = event else {
+            return;
+        };
+        let stored = message
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.tool_name == STORES_ARTIFACTS);
+        self.outdated |= stored
+            && self
+                .scope
+                .as_ref()
+                .is_some_and(|(_, thread)| *thread == message.thread);
     }
 
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
@@ -938,8 +1037,11 @@ impl Feature for ArtifactsFeature {
             ));
             return;
         }
-        if self.list.is_none() && !ctx.reads_held() {
-            self.request_list(ctx, false);
+        if !ctx.reads_held() {
+            if self.list.is_none() {
+                self.request_list(ctx, false);
+            }
+            self.keep_list(ctx);
         }
         self.pump(&ui.ctx().clone(), ctx);
         self.draw_list(ui, ctx);

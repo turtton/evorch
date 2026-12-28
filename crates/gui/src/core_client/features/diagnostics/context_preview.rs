@@ -34,6 +34,7 @@ use workbench_protocol::{
 use super::context_body::message_row;
 use super::read::{Phase, Read, cut_note, phase_label};
 use crate::core_client::features::FeatureError;
+use crate::core_client::features::reshown::{Reshown, Shown};
 use crate::format::compact_count as compact_tokens;
 use crate::model::role_settings::{ROLES, RoleInfo};
 use crate::theme::text::{h4, medium, muted, section};
@@ -51,7 +52,10 @@ const TWO_COLUMNS_FROM: f32 = 720.0;
 
 const NONE: &str = "\u{2014}";
 
-pub(super) const CHANGED: &str = "The preview changed since the list was read: a rules file, a skill or a setting was edited. Refresh to read it again.";
+pub(super) const CHANGED: &str =
+    "The preview changed since the list was read: a rules file, a skill or a setting was edited.";
+pub(super) const FOLLOWING: &str =
+    "A rules file, a skill or a setting was edited. The preview is being read again…";
 const NO_TEXT: &str = "This section has no text.";
 const NOT_COMPOSED: &str = "The core cannot compose this shape: the role has no model route in the settings, it names a category or a skill that is unknown, or the thread is outside the project. Change the choice, or turn off the thread's directories.";
 
@@ -137,6 +141,8 @@ impl Shape {
 enum Failure {
     /// The preview was composed again with another outcome.
     Changed,
+    /// The preview is being read again because of that.
+    Following,
     Text(String),
 }
 
@@ -147,10 +153,14 @@ struct Slot {
     wanted: bool,
     body: Option<ContextSectionBody>,
     failure: Option<Failure>,
+    /// The preview was already read again for this section: one that changes once more waits for
+    /// the person.
+    followed: bool,
 }
 
-/// The opened sections of one side's preview. What is held belongs to that preview: reading it
-/// again drops every text, and an answer that arrives after that is not applied.
+/// The opened sections of one side's preview. What is held belongs to that preview: another shape
+/// drops every text, a preview read again keeps open the sections it still has, and an answer to
+/// an ask made before that is not applied.
 #[derive(Default)]
 struct Sections {
     epoch: u64,
@@ -197,8 +207,57 @@ impl Sections {
                 wanted: true,
                 body: None,
                 failure: None,
+                followed: false,
             },
         );
+    }
+
+    /// Whether a section was answered as changed and the preview is to be read again for it: true
+    /// once per section.
+    fn take_changed(&mut self) -> bool {
+        let mut found = false;
+        for slot in self.slots.values_mut() {
+            if matches!(slot.failure, Some(Failure::Changed)) && !slot.followed {
+                slot.failure = Some(Failure::Following);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// The preview `before` was replaced by `now`. A section of the same kind and source stays
+    /// open and is asked for again, its text left on screen until the answer: a preview that is
+    /// named the same holds the same texts, and nothing is asked for those already read.
+    fn follow(&mut self, before: &ContextPreview, now: &ContextPreview) {
+        let same = before.snapshot_ref == now.snapshot_ref;
+        let place = |preview: &ContextPreview, index: u32| {
+            preview
+                .sections
+                .iter()
+                .find(|part| part.index == index)
+                .map(|part| (part.kind.clone(), part.source.clone()))
+        };
+        self.epoch += 1;
+        let gone: Vec<u32> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|index| {
+                let held = place(now, *index);
+                held.is_none() || held != place(before, *index)
+            })
+            .collect();
+        for index in gone {
+            self.close(index);
+            self.order.retain(|open| *open != index);
+        }
+        for slot in self.slots.values_mut() {
+            slot.followed |= matches!(slot.failure, Some(Failure::Following));
+            if !same || slot.body.is_none() || slot.failure.is_some() {
+                slot.failure = None;
+                slot.wanted = true;
+            }
+        }
     }
 
     fn event(&mut self, view: &OperationView) {
@@ -214,8 +273,10 @@ struct Side {
     read: Read,
     request: Option<GetContextPreview>,
     preview: Option<ContextPreview>,
-    /// The preview is to be read (again).
+    /// The preview is to be read for the shape chosen now.
     due: bool,
+    /// What it was composed from may have changed: it is read again beside the one on screen.
+    outdated: bool,
     sections: Sections,
 }
 
@@ -227,6 +288,7 @@ impl Side {
             request: None,
             preview: None,
             due: true,
+            outdated: false,
             sections: Sections::default(),
         }
     }
@@ -238,6 +300,7 @@ impl Side {
         self.preview = None;
         self.sections.reset();
         self.due = true;
+        self.outdated = false;
     }
 }
 
@@ -255,6 +318,13 @@ impl<T> Fetch<T> {
             _ => None,
         }
     }
+
+    /// Takes an answer. What was read before stays when reading it again fails.
+    fn settle(&mut self, answer: Self) {
+        if self.data().is_none() || answer.data().is_some() {
+            *self = answer;
+        }
+    }
 }
 
 struct ProjectSkills {
@@ -270,6 +340,8 @@ struct Choices {
     settings_generation: u64,
     skills: Option<ProjectSkills>,
     skills_generation: u64,
+    /// Both are to be read again, beside what is offered now.
+    outdated: bool,
 }
 
 impl Choices {
@@ -318,6 +390,7 @@ pub(super) struct PreviewState {
     /// preview then names the thread's scratch directory the way the run would see it.
     use_thread: bool,
     choices: Choices,
+    reshown: Reshown,
 }
 
 impl Default for PreviewState {
@@ -334,7 +407,9 @@ impl Default for PreviewState {
                 settings_generation: 0,
                 skills: None,
                 skills_generation: 0,
+                outdated: false,
             },
+            reshown: Reshown::default(),
         }
     }
 }
@@ -352,18 +427,26 @@ impl PreviewState {
         self.choices.skills_generation += 1;
     }
 
-    /// Read everything again.
-    pub(super) fn refresh(&mut self) {
+    /// To be called on every drawing: the rules files and skills behind a preview are edited
+    /// outside the core, which announces none of it, so they count as changed when the person
+    /// turns to the preview again.
+    pub(super) fn observe(&mut self, ctx: &egui::Context) {
+        let reading = self
+            .sides
+            .iter()
+            .any(|side| *side.read.phase() == Phase::Waiting);
+        if self.reshown.observe(ctx, reading) == Shown::Again {
+            self.inputs_changed();
+        }
+    }
+
+    /// What the previews are composed from may have changed: they are read again when they are
+    /// drawn, and what is on screen stays until then.
+    pub(super) fn inputs_changed(&mut self) {
         for side in &mut self.sides {
-            side.restart();
+            side.outdated = !side.due;
         }
-        self.choices.categories = Fetch::Idle;
-        self.choices.settings_generation += 1;
-        if let Some(skills) = &mut self.choices.skills {
-            skills.fetch = Fetch::Idle;
-            self.choices.skills_generation += 1;
-            skills.generation = self.choices.skills_generation;
-        }
+        self.choices.outdated = true;
     }
 
     pub(super) fn event(&mut self, view: &OperationView) {
@@ -394,8 +477,12 @@ impl PreviewState {
 
     fn keep_choices(&mut self, asks: &mut Vec<Ask>) {
         let choices = &mut self.choices;
-        if matches!(choices.categories, Fetch::Idle) {
-            choices.categories = Fetch::Waiting;
+        let outdated = std::mem::take(&mut choices.outdated);
+        let again = outdated && !matches!(choices.categories, Fetch::Waiting);
+        if again || matches!(choices.categories, Fetch::Idle) {
+            if choices.categories.data().is_none() {
+                choices.categories = Fetch::Waiting;
+            }
             choices.settings_generation += 1;
             asks.push(Ask {
                 kind: AskKind::Settings {
@@ -420,9 +507,12 @@ impl PreviewState {
             });
         }
         if let Some(skills) = &mut choices.skills
-            && matches!(skills.fetch, Fetch::Idle)
+            && (matches!(skills.fetch, Fetch::Idle)
+                || outdated && !matches!(skills.fetch, Fetch::Waiting))
         {
-            skills.fetch = Fetch::Waiting;
+            if skills.fetch.data().is_none() {
+                skills.fetch = Fetch::Waiting;
+            }
             choices.skills_generation += 1;
             skills.generation = choices.skills_generation;
             asks.push(Ask {
@@ -452,6 +542,9 @@ impl PreviewState {
                             side.read
                                 .accept(*generation, &outcome.operation, outcome.data)
                         {
+                            if let Some(before) = &side.preview {
+                                side.sections.follow(before, &preview);
+                            }
                             side.preview = Some(preview);
                         } else if current && let OperationState::Failed { code } = state {
                             side.read.fail(*generation, preview_failure(code));
@@ -492,6 +585,7 @@ impl PreviewState {
                             {
                                 slot.body = Some(body);
                                 slot.failure = None;
+                                slot.followed = false;
                             } else {
                                 slot.failure = Some(Failure::Text(
                                     "The core answered another section than the one asked for."
@@ -507,12 +601,10 @@ impl PreviewState {
                 }
             }
             AskKind::Settings { generation } => {
-                if *generation != self.choices.settings_generation
-                    || !matches!(self.choices.categories, Fetch::Waiting)
-                {
+                if *generation != self.choices.settings_generation {
                     return;
                 }
-                self.choices.categories = match result {
+                self.choices.categories.settle(match result {
                     Ok(QueryReply::Settings(SettingsReply::BindingSettings(view))) => Fetch::Ready(
                         view.roles
                             .iter()
@@ -529,7 +621,7 @@ impl PreviewState {
                     ),
                     Ok(_) => Fetch::Failed("The settings answered something else.".into()),
                     Err(error) => Fetch::Failed(error.message),
-                };
+                });
             }
             AskKind::Skills {
                 project,
@@ -538,28 +630,31 @@ impl PreviewState {
                 let Some(skills) = &mut self.choices.skills else {
                     return;
                 };
-                if skills.project != *project
-                    || skills.generation != *generation
-                    || !matches!(skills.fetch, Fetch::Waiting)
-                {
+                if skills.project != *project || skills.generation != *generation {
                     return;
                 }
-                skills.fetch = match result {
+                skills.fetch.settle(match result {
                     Ok(QueryReply::Workspace(WorkspaceReply::Skills(listed))) => {
                         Fetch::Ready(listed)
                     }
                     Ok(_) => Fetch::Failed("The core answered something else.".into()),
                     Err(error) => Fetch::Failed(error.message),
-                };
+                });
             }
         }
     }
 }
 
 fn keep_side(index: usize, side: &mut Side, scope: &Scope, use_thread: bool, asks: &mut Vec<Ask>) {
-    let ask = if std::mem::take(&mut side.due) {
+    side.outdated |= side.sections.take_changed();
+    let idle = matches!(side.read.phase(), Phase::Ready | Phase::Failed(_));
+    let first = std::mem::take(&mut side.due);
+    if first {
         side.preview = None;
         side.sections.reset();
+    }
+    let ask = if first || (idle && side.outdated) {
+        side.outdated = false;
         side.request = Some(GetContextPreview {
             operation_id: side.read.begin("diagnostics-context-preview"),
             spec: side.shape.spec(scope, use_thread),
@@ -895,13 +990,9 @@ fn side_panel(ui: &mut egui::Ui, side: &mut Side, id: usize, choices: &Choices, 
             return;
         };
         summary(ui, &preview);
-        let mut refresh = false;
-        sections_list(ui, side, &preview, &mut refresh);
+        sections_list(ui, side, &preview);
         tools_list(ui, &preview);
         left_out(ui, &preview);
-        if refresh {
-            side.restart();
-        }
     });
 }
 
@@ -1100,7 +1191,7 @@ fn summary(ui: &mut egui::Ui, preview: &ContextPreview) {
         });
 }
 
-fn sections_list(ui: &mut egui::Ui, side: &mut Side, preview: &ContextPreview, refresh: &mut bool) {
+fn sections_list(ui: &mut egui::Ui, side: &mut Side, preview: &ContextPreview) {
     let omitted = if preview.sections_omitted > 0 {
         format!(" (+{} not listed)", preview.sections_omitted)
     } else {
@@ -1131,26 +1222,29 @@ fn sections_list(ui: &mut egui::Ui, side: &mut Side, preview: &ContextPreview, r
             side.sections.toggle(part.index);
         }
         if open {
-            *refresh |= section_text(ui, &mut side.sections, part.index, width);
+            section_text(ui, &mut side.sections, part.index, width);
         }
     }
 }
 
-/// The text under a row. True when the person asked to read the preview again.
-fn section_text(ui: &mut egui::Ui, sections: &mut Sections, index: u32, width: f32) -> bool {
-    let mut refresh = false;
+/// The text under a row.
+fn section_text(ui: &mut egui::Ui, sections: &mut Sections, index: u32, width: f32) {
     let mut retry = false;
     let Some(slot) = sections.slots.get(&index) else {
-        return false;
+        return;
     };
     soft_frame(palette().SURFACE_RAISED).show(ui, |ui| {
         ui.set_width((width - 2.0 * SP_3).max(1.0));
         match (&slot.failure, &slot.body, slot.read.phase()) {
             (Some(failure), _, _) => {
                 ui.horizontal_wrapped(|ui| match failure {
+                    Failure::Following => {
+                        spinner(ui);
+                        ui.label(muted(FOLLOWING));
+                    }
                     Failure::Changed => {
                         reason_label(ui, palette().ERROR_FG, CHANGED);
-                        refresh = ui.button("Refresh").clicked();
+                        retry = ui.button("Retry").clicked();
                     }
                     Failure::Text(text) => {
                         reason_label(ui, palette().ERROR_FG, text);
@@ -1198,8 +1292,8 @@ fn section_text(ui: &mut egui::Ui, sections: &mut Sections, index: u32, width: f
         slot.wanted = true;
         slot.failure = None;
         slot.body = None;
+        slot.followed = false;
     }
-    refresh
 }
 
 fn tools_list(ui: &mut egui::Ui, preview: &ContextPreview) {

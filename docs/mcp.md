@@ -211,8 +211,10 @@ root, environment variables; or URL, bearer token, headers), and a **Timeouts**
 section. **Save server** always writes the complete definition to
 `.agents/evorch/mcp.toml`; editing an imported server saves an override. The editor
 warns about a plain-text secret, about no role being selected, and about
-`http://`. If either file changed on disk since it was loaded, nothing is saved:
-use **Reload** and save again. A broken `.agents/evorch/mcp.toml` is shown as a warning
+`http://`. If either file changed on disk since it was loaded, nothing is saved: the list
+is read again by itself, and **Keep my edit on the latest settings** lets you save. The list
+is also read again when you return to the tab or to the window. A broken
+`.agents/evorch/mcp.toml` is shown as a warning
 that no MCP server starts for new runs until it is fixed.
 
 ### Notification for skipped servers

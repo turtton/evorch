@@ -376,17 +376,93 @@ fn a_section_is_kept_only_when_it_is_the_one_asked_for() {
     ));
 }
 
-// Given: a section asked for and the preview then read again
-// Then: the text that arrives afterwards is not applied
-#[test]
-fn a_section_answer_after_the_preview_was_read_again_is_dropped() {
-    let (mut state, ask) = with_open_section();
-    state.refresh();
+fn section_asks(asks: Vec<Ask>) -> Vec<Ask> {
+    asks.into_iter()
+        .filter(|ask| matches!(ask.kind, AskKind::Section { .. }))
+        .collect()
+}
+
+/// Answers the one preview read among `asks` with `data`.
+fn answer_preview(state: &mut PreviewState, asks: &[Ask], data: ContextPreview) {
+    let asked = preview_asks(asks);
+    assert_eq!(asked.len(), 1);
+    let (side, generation, get) = asked[0].clone();
     state.answer(
-        &ask.kind,
-        section_reply(&ask, OperationState::Ready, REF, 0),
+        &AskKind::Preview { side, generation },
+        ready_preview(&get, data),
     );
-    assert!(state.sides[0].sections.slots.is_empty());
+}
+
+// Given: a section asked for, and settings that then change twice before the next drawing
+// Then: the preview is read again once beside the one on screen; a section that is still there
+//       stays open and is asked for under the new preview, and the text of the old one that
+//       arrives afterwards is not applied
+#[test]
+fn a_preview_whose_inputs_changed_is_read_again_in_place_and_keeps_its_open_sections() {
+    let here = scope("proj-1", None);
+    let (mut state, old) = with_open_section();
+    state.inputs_changed();
+    state.inputs_changed();
+    let asks = state.keep(Mode::Preview, &here);
+    assert!(state.sides[0].preview.is_some());
+    state.inputs_changed();
+    assert!(
+        preview_asks(&state.keep(Mode::Preview, &here)).is_empty(),
+        "one read at a time"
+    );
+    let other = "f".repeat(64);
+    let now = preview("m", &[("Rules", "2222222222222222")], &[], &other);
+    answer_preview(&mut state, &asks, now.clone());
+
+    let again = state.keep(Mode::Preview, &here);
+    assert_eq!(
+        preview_asks(&again).len(),
+        1,
+        "the change that came meanwhile"
+    );
+    answer_preview(&mut state, &again, now);
+    let mut sections = section_asks(again);
+    sections.extend(section_asks(state.keep(Mode::Preview, &here)));
+    let section = sections.pop().expect("the section is asked for again");
+    let Query::Diagnostics(DiagnosticsQuery::GetContextSection(get)) = &section.query else {
+        panic!("a section read was expected");
+    };
+    assert_eq!(get.snapshot_ref, other);
+    state.answer(
+        &old.kind,
+        section_reply(&old, OperationState::Ready, REF, 0),
+    );
+    assert!(state.sides[0].sections.slots[&0].body.is_none());
+    state.answer(
+        &section.kind,
+        section_reply(&section, OperationState::Ready, &other, 0),
+    );
+    assert!(state.sides[0].sections.slots[&0].body.is_some());
+}
+
+// Given: a section the core answers as changed, and again after the preview was read once more
+// Then: the preview is read again by itself the first time only; the second one waits for the
+//       person
+#[test]
+fn a_changed_section_has_the_preview_read_again_once() {
+    let here = scope("proj-1", None);
+    let conflict = OperationState::Failed {
+        code: ErrorCode::Conflict,
+    };
+    let (mut state, ask) = with_open_section();
+    state.answer(&ask.kind, section_reply(&ask, conflict, REF, 0));
+    let asks = state.keep(Mode::Preview, &here);
+    let now = preview("m", &[("Rules", "2222222222222222")], &[], &"f".repeat(64));
+    answer_preview(&mut state, &asks, now);
+
+    let asks = section_asks(state.keep(Mode::Preview, &here));
+    assert_eq!(asks.len(), 1);
+    state.answer(&asks[0].kind, section_reply(&asks[0], conflict, REF, 0));
+    assert!(preview_asks(&state.keep(Mode::Preview, &here)).is_empty());
+    assert!(matches!(
+        state.sides[0].sections.slots[&0].failure,
+        Some(Failure::Changed)
+    ));
 }
 
 // Given: more sections opened than are held

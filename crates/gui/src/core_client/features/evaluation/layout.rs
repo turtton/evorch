@@ -30,7 +30,7 @@ pub(super) const PANEL_MIN_WIDE: f32 = 480.0;
 /// What the column of groups is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListColumn {
-    /// Refresh and the rows.
+    /// What is said of reading them, and the rows.
     Full,
     /// A button and a dot for each group; the rows open over the page from the button.
     Rail,

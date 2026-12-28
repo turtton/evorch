@@ -37,7 +37,15 @@ pub const OLDER_BRIEF_WARNING: &str = "The latest Ready was reported for an earl
 pub const NOTE_LABEL: &str = "Reason (required)";
 
 /// Why the confirmation cannot decide: the lane moved after it was read.
-pub const STALE_BLOCKER: &str = "The lane changed after this screen was read. Reload first.";
+pub const STALE_BLOCKER: &str =
+    "The lane changed after this screen was read. It is being read again.";
+
+/// Shown when the lane was read again and is not what the person saw before.
+pub const CHANGED_WARNING: &str =
+    "The lane changed while this screen was open. What is shown above is its state now.";
+
+/// What the person ticks before a lane that changed under the screen can be ended.
+pub const CHANGED_ACKNOWLEDGE: &str = "I have read the current state";
 
 /// Why the confirmation cannot decide yet: the lane is still being read.
 pub const LOADING_BLOCKER: &str = "Reading the lane from the ledger…";
@@ -46,8 +54,7 @@ pub const REASON_REQUIRED: &str = "A reason is required.";
 pub const REASON_TOO_LONG: &str = "The reason is too long.";
 
 /// What a refused close says when the lane moved after the screen was read.
-pub const STALE_NOTICE: &str =
-    "The lane changed after this screen was read; nothing was recorded. Reload to see it now.";
+pub const STALE_NOTICE: &str = "The lane changed after this screen was read; nothing was recorded. Check its current state and decide again.";
 
 /// Why the confirmation has nothing to record: a close already stands.
 #[must_use]
@@ -567,7 +574,10 @@ pub fn lane_menu(ui: &mut Ui, can_close: bool) -> Option<LaneMenuChoice> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDialogAction {
     Confirm,
-    Reload,
+    /// The person read the state that replaced the one they saw.
+    Acknowledge,
+    /// Read the lane again after a read that failed.
+    Retry,
     Cancel,
 }
 
@@ -615,6 +625,10 @@ pub struct CloseDialogView<'a> {
     pub note_max_height: Option<f32>,
     pub note_error: Option<&'static str>,
     pub notice: Option<&'a str>,
+    /// The body replaced another one: the person has to say they read it before confirming.
+    pub changed: bool,
+    /// The last read failed: offers to make it again.
+    pub can_retry: bool,
     pub can_confirm: bool,
 }
 
@@ -622,8 +636,7 @@ pub struct CloseDialogView<'a> {
 ///
 /// It shows what the ledger says (the brief, the latest Ready, and the review, evidence and
 /// pull request as reference only), what the operation means, and requires a reason. It
-/// decides nothing: it returns Confirm, Reload or Cancel, and the owner sends the revisions
-/// it read.
+/// decides nothing: it returns what was pressed, and the owner sends the revisions it read.
 pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<CloseDialogAction> {
     let CloseDialogView {
         id,
@@ -637,6 +650,8 @@ pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<Cl
         note_max_height,
         note_error,
         notice,
+        changed,
+        can_retry,
         can_confirm,
     } = view;
     let mut action = None;
@@ -677,6 +692,13 @@ pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<Cl
                     .max_height(260.0)
                     .show(ui, |ui| close_body(ui, body));
             }
+            if changed {
+                warning(ui, CHANGED_WARNING);
+                let mut read = false;
+                if ui.checkbox(&mut read, CHANGED_ACKNOWLEDGE).clicked() {
+                    action = Some(CloseDialogAction::Acknowledge);
+                }
+            }
             ui.separator();
             ui.label(muted(NOTE_LABEL));
             match note_max_height {
@@ -702,8 +724,8 @@ pub fn close_dialog(ctx: &egui::Context, view: CloseDialogView<'_>) -> Option<Cl
                 if confirm.clicked() && can_confirm {
                     action = Some(CloseDialogAction::Confirm);
                 }
-                if ui.add(ghost("Reload")).clicked() {
-                    action = Some(CloseDialogAction::Reload);
+                if can_retry && ui.add(ghost("Try again")).clicked() {
+                    action = Some(CloseDialogAction::Retry);
                 }
                 if ui.add(ghost("Cancel")).clicked() {
                     action = Some(CloseDialogAction::Cancel);
@@ -861,6 +883,8 @@ mod tests {
                         note_max_height: None,
                         note_error: Some(REASON_REQUIRED),
                         notice: None,
+                        changed: false,
+                        can_retry: false,
                         can_confirm: false,
                     },
                 );

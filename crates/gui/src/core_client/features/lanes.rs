@@ -839,13 +839,9 @@ impl LanesFeature {
 
     fn read_close(&mut self, ctx: &mut FeatureContext<'_>) {
         if let Some(dialog) = &mut self.close
-            && dialog.read_due
+            && let Some(seq) = dialog.begin_read()
         {
-            dialog.read_due = false;
-            dialog.read_seq += 1;
-            dialog.phase = close::ClosePhase::Loading;
-            dialog.stale = false;
-            let (lane, generation, seq) = (dialog.lane.clone(), dialog.generation, dialog.read_seq);
+            let (lane, generation) = (dialog.lane.clone(), dialog.generation);
             let tag = self.tag(Pending::ClosePreview { generation, seq });
             ctx.query(
                 tag,
@@ -926,14 +922,13 @@ impl LanesFeature {
             Some(close::DialogAction::Confirm) => {
                 if let Some(order) = dialog.order(sending) {
                     let generation = dialog.generation;
+                    dialog.notice = None;
                     let tag = self.tag(Pending::CloseCommand { generation });
                     ctx.command(tag, Command::Lanes(LanesCommand::CloseLane(order)));
                 }
             }
-            Some(close::DialogAction::Reload) => {
-                dialog.read_due = true;
-                dialog.notice = None;
-            }
+            Some(close::DialogAction::Acknowledge) => dialog.acknowledge(),
+            Some(close::DialogAction::Retry) => dialog.read_again(),
             Some(close::DialogAction::Cancel) => self.close = None,
             None => {}
         }
@@ -1517,13 +1512,17 @@ impl LanesFeature {
                             "The outcome is unknown. It is not taken as recorded; the ledger is read again."
                                 .to_owned(),
                         );
-                        dialog.phase = close::ClosePhase::Loading;
-                        dialog.read_due = true;
+                        dialog.start_over();
                     }
                 } else if let Some(dialog) = self.close.as_mut().filter(|_| mine) {
                     let stale = error.code == Some(ErrorCode::StaleRevision)
                         || error.message.starts_with("stale");
-                    dialog.stale |= stale;
+                    if stale {
+                        // The ledger knows more than this screen: it is read again for the
+                        // person to decide on, and the close is not sent again.
+                        dialog.stale = true;
+                        dialog.read_again();
+                    }
                     dialog.notice = Some(if stale {
                         STALE_NOTICE.to_owned()
                     } else {
@@ -1542,8 +1541,7 @@ impl LanesFeature {
                     && dialog.generation == generation
                     && dialog.read_seq == seq
                 {
-                    dialog.phase = close::ClosePhase::Loaded(preview);
-                    dialog.stale = false;
+                    dialog.read_ended(Ok(preview));
                 }
             }
             (Pending::ClosePreview { generation, seq }, FeatureReply::Query(Err(error))) => {
@@ -1551,7 +1549,7 @@ impl LanesFeature {
                     && dialog.generation == generation
                     && dialog.read_seq == seq
                 {
-                    dialog.phase = close::ClosePhase::Unavailable(error.message);
+                    dialog.read_ended(Err(error.message));
                 }
             }
             (
@@ -1784,8 +1782,7 @@ impl Feature for LanesFeature {
         // What the dialog showed came from the core: it is read again, and nothing is sent
         // from the old reading. A close that was sent keeps its tag.
         if let Some(dialog) = &mut self.close {
-            dialog.phase = close::ClosePhase::Loading;
-            dialog.read_due = true;
+            dialog.start_over();
         }
     }
 
@@ -1823,9 +1820,8 @@ impl Feature for LanesFeature {
         }
         if let Some(dialog) = &mut self.close
             && dialog.lane == lane.lane_id
-            && dialog.moved_by(lane)
         {
-            dialog.stale = true;
+            dialog.lane_changed(lane);
         }
         self.move_event(lane);
     }

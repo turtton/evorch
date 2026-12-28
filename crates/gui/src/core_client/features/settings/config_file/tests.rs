@@ -1,12 +1,25 @@
 //! The Config file text box drawn headless: colours never change the text, completions open
 //! and close by the rules of the spec, and accepting one is a plain edit that the save, the
 //! discard and the re-read treat like any other.
-use crate::core_client::features::execution::tests::{Screen, asked};
-use crate::core_client::features::settings::tests::{loaded, settings_command, type_into_document};
-use crate::core_client::features::settings::{SettingsCommand, SettingsFeature};
+use crate::core_client::features::execution::tests::{Screen, answer, asked, come_back, screen};
+use crate::core_client::features::settings::tests::{
+    command_reply, completed, loaded, revision, settings_command, snapshot, snapshot_with,
+    type_into_document, view,
+};
+use crate::core_client::features::settings::{
+    STALE_REREAD, STALE_TEXT, SettingsCommand, SettingsFeature,
+};
+use crate::core_client::features::{FeatureAction, FeatureRequest};
 use egui::accesskit::Role;
 use egui_kittest::{Harness, kittest::Queryable};
-use workbench_protocol::namespaces::settings::MAX_DOCUMENT_BYTES;
+use workbench_protocol::{
+    commands::Command,
+    errors::ErrorCode,
+    events::UiEvent,
+    ids::OperationId,
+    namespaces::settings::{MAX_DOCUMENT_BYTES, SettingsEvent, SettingsOperationKind},
+    operation::OperationState,
+};
 
 const START: &str = "version = 3\n";
 
@@ -267,18 +280,160 @@ fn a_save_after_completing_sends_the_whole_text_once_with_its_revision() {
     assert_eq!(save.expected_revision, super::super::tests::revision('a'));
 }
 
+/// The reads of the file among `asked`: the tag of each and its operation.
+fn rereads(asked: &[FeatureAction]) -> Vec<(u64, OperationId)> {
+    asked
+        .iter()
+        .filter_map(|action| match &action.request {
+            FeatureRequest::Command(Command::Settings(SettingsCommand::RefreshSettings(read))) => {
+                Some((action.tag, read.operation_id.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The core read the file for `read` and holds the snapshot `saved` with `document`. Returns how
+/// many more reads of the file were asked for when it ended.
+fn file_read(
+    screen: &mut Harness<'static, Screen>,
+    (tag, id): (u64, OperationId),
+    saved: char,
+    document: &str,
+) -> usize {
+    let refresh = |state| view(&id, SettingsOperationKind::Refresh, state);
+    answer(screen, tag, command_reply(refresh(OperationState::Pending)));
+    assert!(screen.query_by_label("Working…").is_none());
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(refresh(OperationState::Ready)));
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision(saved),
+            applied_revision: Some(revision(saved)),
+        }));
+    let sent = asked(screen);
+    let more = rereads(&sent).len();
+    assert_eq!(sent.len(), more + 1, "one read of the snapshot: {sent:?}");
+    let snapshot = sent
+        .iter()
+        .find(|action| matches!(action.request, FeatureRequest::Query(_)))
+        .expect("the snapshot is read");
+    answer(
+        screen,
+        snapshot.tag,
+        snapshot_with(saved, Some(saved), None, document),
+    );
+    more
+}
+
+// Given: the tab drawn for the first time, and then left and come back to twice while the core
+//        reads the file
+// Then: the file is read again once for each look, one read at a time, without a word; there is
+//       no button for it, and a text that was not edited follows the file
 #[test]
-fn discarding_or_rereading_drops_the_list_and_never_applies_it() {
-    for button in ["Discard changes", "Re-read file"] {
-        let mut screen = loaded('a');
-        type_into_document(&mut screen, "[diagnostics]\nlog_");
-        assert!(shown(&mut screen).is_some());
-        screen.get_by_label(button).click();
-        screen.run_steps(4);
-        assert_eq!(shown(&mut screen), None, "{button}");
-        let _ = asked(&mut screen);
-        assert!(!draft_text_contains(&mut screen, "log_"), "{button}");
-    }
+fn looking_at_the_tab_has_the_file_read_again_and_an_unedited_text_follows_it() {
+    let mut screen = screen(Box::<SettingsFeature>::default(), None);
+    let first = asked(&mut screen);
+    let read = rereads(&first);
+    assert_eq!(read.len(), 1, "the core holds the file as it last read it");
+    let tag = first
+        .iter()
+        .find(|action| matches!(action.request, FeatureRequest::Query(_)))
+        .expect("the snapshot is read")
+        .tag;
+    answer(&mut screen, tag, snapshot('a', 'a'));
+    assert!(screen.query_by_label("Re-read file").is_none());
+    assert_eq!(draft(&mut screen), START);
+    file_read(
+        &mut screen,
+        read[0].clone(),
+        'b',
+        "version = 3\n# elsewhere\n",
+    );
+    assert_eq!(draft(&mut screen), "version = 3\n# elsewhere\n");
+    assert!(asked(&mut screen).is_empty());
+
+    come_back(&mut screen);
+    let read = rereads(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    screen.state_mut().visible = false;
+    screen.run_steps(2);
+    screen.state_mut().visible = true;
+    screen.run_steps(2);
+    assert!(rereads(&asked(&mut screen)).is_empty(), "one at a time");
+    let more = file_read(&mut screen, read[0].clone(), 'c', START);
+    assert_eq!(more, 1, "the second look");
+}
+
+// Given: unsaved edits / When: the file turns out to have changed when the person comes back
+// Then: the edits stay, the tab says that they cannot be saved over the new file, and discarding
+//       them loads it
+#[test]
+fn unsaved_edits_are_kept_when_the_file_changed() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "# mine\n");
+    let edited = draft(&mut screen);
+    come_back(&mut screen);
+    let read = rereads(&asked(&mut screen));
+    assert_eq!(read.len(), 1);
+    let theirs = "version = 3\n# theirs\n";
+    file_read(&mut screen, read[0].clone(), 'b', theirs);
+    assert_eq!(draft(&mut screen), edited);
+    screen.get_by_label(STALE_TEXT);
+
+    screen.get_by_label("Discard changes").click();
+    let sent = asked(&mut screen);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        snapshot_with('b', Some('b'), None, theirs),
+    );
+    assert_eq!(draft(&mut screen), theirs);
+}
+
+// Given: a save of the text that the core refuses as made against an older file
+// Then: the file is read again once without a press, nothing is saved again and the edits stay
+#[test]
+fn a_stale_save_has_the_file_read_again() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "# mine\n");
+    let edited = draft(&mut screen);
+    screen.get_by_label("Save file").click();
+    let sent = asked(&mut screen);
+    let SettingsCommand::SaveDocument(save) = settings_command(&sent[0]).clone() else {
+        panic!("a document save was expected");
+    };
+    screen.state_mut().feature.event(&completed(view(
+        &save.operation_id,
+        SettingsOperationKind::SaveDocument,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision,
+        },
+    )));
+    let sent = asked(&mut screen);
+    assert_eq!(rereads(&sent).len(), 1);
+    assert!(!sent.iter().any(|action| matches!(
+        &action.request,
+        FeatureRequest::Command(Command::Settings(SettingsCommand::SaveDocument(_)))
+    )));
+    screen.get_by_label(STALE_REREAD);
+    assert_eq!(draft(&mut screen), edited);
+}
+
+#[test]
+fn discarding_drops_the_list_and_never_applies_it() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "[diagnostics]\nlog_");
+    assert!(shown(&mut screen).is_some());
+    screen.get_by_label("Discard changes").click();
+    screen.run_steps(4);
+    assert_eq!(shown(&mut screen), None);
+    let _ = asked(&mut screen);
+    assert!(!draft_text_contains(&mut screen, "log_"));
 }
 
 fn draft_text_contains(screen: &mut Harness<'static, Screen>, needle: &str) -> bool {
