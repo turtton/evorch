@@ -79,8 +79,16 @@ name = "read_image_card"
 path = "tests/read_image_card.rs"
 
 [[test]]
+name = "run_suite"
+path = "tests/run_suite/main.rs"
+
+[[test]]
 name = "screens_suite"
 path = "tests/screens_suite/main.rs"
+
+[[test]]
+name = "status_suite"
+path = "tests/status_suite/main.rs"
 
 [[test]]
 name = "update_restart"

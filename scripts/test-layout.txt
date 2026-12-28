@@ -225,7 +225,9 @@ providers standalone responses_encrypted_replay contract-filter
 providers standalone round_trip path-bound
 
 core-client-e2e suite chat_suite
+core-client-e2e suite run_suite
 core-client-e2e suite screens_suite
+core-client-e2e suite status_suite
 core-client-e2e suite wording_suite
 core-client-e2e standalone agent_observation_gui ci-named
 core-client-e2e standalone custom_fast_settings process-env

@@ -160,7 +160,7 @@ The same files gave these results in the typed census:
 |---|---:|---:|---|
 | Sleep: six core integration sites, two recorder sites, two `git_diff_tool`, two `delegation_progress`, two `host_input_tests`, one `admission_retry` | 15 | 2 | 11 outside a recognized test body (e.g. `host_input_tests` helpers and renderer measurements); 2 in nested async blocks (recorder and `admission_retry`). The two gated sites are in `shell_cpu_quota` and `storage_bridge`; the other two frozen sleeps are in `eval`. |
 | Timeout: `compaction_budget` | 23 | 3 | 14 helper/unknown sites and 6 other futures, e.g. `started.notified()` and polling for a model request. |
-| Timeout: `core-client-e2e/tests/chat_suite/run_cli.rs` | 12 | 6 | 1 helper (`Core::reached`) and 5 other futures (client `execute`, `Notify`, or a ticket wait). |
+| Timeout: `core-client-e2e/tests/run_suite/run_cli.rs` | 12 | 6 | 1 helper (`Core::reached`) and 5 other futures (client `execute`, `Notify`, or a ticket wait). |
 | Timeout: `recorder/tests/storage_bridge.rs` | 4 | 2 | 1 helper and 1 polling future; the plan counted only the 3 test-body sites. |
 
 Of the 124 direct wall-clock timeouts, the limited rule reports 25. Of the other
