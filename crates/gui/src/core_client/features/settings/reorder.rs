@@ -2,8 +2,8 @@
 //!
 //! The handle picks an entry up; while it is held a line shows where it would go, and releasing
 //! there moves it, the others keeping their order. Releasing outside the list changes nothing,
-//! and neither does Escape (egui drops the payload and consumes the key). A focused handle
-//! moves its entry one place with Up and Down.
+//! and neither does Escape (egui drops the payload and consumes the key) or a touch the system
+//! cancels. A focused handle moves its entry one place with Up and Down.
 
 use crate::theme::{
     icons,
@@ -12,7 +12,7 @@ use crate::theme::{
 };
 use egui::{
     Align2, CornerRadius, CursorIcon, DragAndDrop, Event, EventFilter, FontId, Id, Key, Modifiers,
-    PointerButton, Rect, Sense, Stroke, StrokeKind, Ui, vec2,
+    PointerButton, Rect, Sense, Stroke, StrokeKind, TouchPhase, Ui, vec2,
 };
 
 /// The entry held in the air.
@@ -119,6 +119,24 @@ impl Reorder {
         }
         let ctx = ui.ctx();
         let held = *DragAndDrop::payload::<Held>(ctx)?;
+        // A cancelled touch sends `PointerGone` but no release, so egui would go on holding the
+        // entry and drop it at the next tap.
+        let cancelled = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Touch {
+                        phase: TouchPhase::Cancel,
+                        ..
+                    }
+                )
+            })
+        });
+        if cancelled {
+            DragAndDrop::clear_payload(ctx);
+            ctx.stop_dragging();
+            return None;
+        }
         if held.list != self.list
             || held.len != self.len
             || self.tops.len() != self.len

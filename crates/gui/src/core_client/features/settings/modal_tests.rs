@@ -3249,6 +3249,25 @@ fn candidates_are_reordered_by_their_handles() {
     screen.drop_at(end);
     screen.run();
     assert_eq!(route_models(&mut screen), ["a", "b", "c"], "cancelled");
+
+    // A touch the system cancels sends no release, only `PointerGone`; a tap follows.
+    hold(&mut screen, "candidate 1", end);
+    screen.event(egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos: end,
+        force: None,
+    });
+    screen.event(egui::Event::PointerGone);
+    screen.run();
+    assert!(screen.ctx.dragged_id().is_none(), "the drag ended");
+    screen.hover_at(end);
+    screen.drag_at(end);
+    screen.step();
+    screen.drop_at(end);
+    screen.run();
+    assert_eq!(route_models(&mut screen), ["a", "b", "c"], "touch cancel");
     screen.get_by_label("Reorder candidate 1");
     capture(&mut screen, "routing_reorder_handles");
 
