@@ -1219,7 +1219,9 @@ pub(crate) async fn run_agent(
                 descriptions: Some(&descriptions),
                 skills: state.skills().is_some(),
                 child: state.task.parent.is_some() || benchmark_replay,
-                web: state.runtime().is_some_and(|r| r.web_tools_enabled()),
+                web: state
+                    .runtime()
+                    .is_some_and(|r| r.web_tools_in_catalog(state.last_provider_input.as_ref())),
                 artifacts: state
                     .runtime()
                     .is_some_and(|r| r.artifact_pages().is_some()),

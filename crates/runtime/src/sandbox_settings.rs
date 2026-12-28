@@ -395,7 +395,8 @@ impl AgentRuntime {
         self.shared.sandbox_escalation.reread(expected) == Some(expected)
     }
 
-    /// New runs see the configured Web tools; calls from existing runs are gated too.
+    /// Runs that have sent no request see the configured Web tools (see `web_tools_in_catalog`);
+    /// calls from existing runs are gated too.
     pub fn set_web_tools_enabled(&self, enabled: bool) {
         self.shared
             .web_tools_enabled
@@ -404,6 +405,24 @@ impl AgentRuntime {
 
     pub fn web_tools_enabled(&self) -> bool {
         self.shared.web_tools_enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether a run's tool list may carry `web_search` and `web_fetch` (role and registration
+    /// are checked separately). Once the run has sent a request, that request decides (the
+    /// switch changed later neither adds nor removes them, in this process or after a restart);
+    /// before, the current switch does.
+    pub(crate) fn web_tools_in_catalog(
+        &self,
+        sent: Option<&crate::quiesce::ProviderInput>,
+    ) -> bool {
+        match sent {
+            Some(input) => input
+                .request
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.name.as_str(), "web_search" | "web_fetch")),
+            None => self.web_tools_enabled(),
+        }
     }
 
     /// Sets the `run_js` switch, scopes and limits (ADR 0039). Only new calls see the
