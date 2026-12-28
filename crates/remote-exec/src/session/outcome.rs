@@ -6,7 +6,7 @@ use crate::protocol::{
     StateSummary, WireResult, is_call_id,
 };
 
-use super::seam::{BlockedNotice, HandoffReason, LeaseError, UnconfirmedCause};
+use super::seam::{BlockedNotice, HandoffReason, JournalError, LeaseError, UnconfirmedCause};
 
 /// The result of one dispatched call. A `WireResult` here has passed only the bounds of
 /// the protocol; its content is untrusted.
@@ -73,6 +73,8 @@ pub enum NotSent {
     Connect(String),
     /// The session died before the call could be written.
     ConnectionLost,
+    /// The dispatch journal did not record the call.
+    Journal(JournalError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
