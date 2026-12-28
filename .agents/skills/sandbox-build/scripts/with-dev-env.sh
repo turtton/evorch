@@ -112,6 +112,47 @@ if [[ -z "${LIBCLANG_PATH:-}" ]]; then
   exit 2
 fi
 
+# The shared cargo target pool may use unit-pin markers only understood by the
+# newer fork. Check the exact cargo that the requested command will resolve to,
+# before preparing helpers or running the command.
+decimal_gt() {
+  local left=$1 right=$2
+  while [[ ${#left} -gt 1 && "$left" == 0* ]]; do left=${left#0}; done
+  while [[ ${#right} -gt 1 && "$right" == 0* ]]; do right=${right#0}; done
+  if [[ ${#left} -gt ${#right} ]]; then return 0; fi
+  if [[ ${#left} -lt ${#right} ]]; then return 1; fi
+  [[ "$left" > "$right" ]]
+}
+
+cargo_fork_version_is_supported() {
+  local version=$1 i
+  local pattern='\(turtton/cargo[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)-turtton\.([0-9]+)([,)]|[[:space:]])'
+  local -a actual minimum=(0 103 0 9 9)
+  # cargo -V currently reports:
+  #   cargo 1.102.0 (...) (turtton/cargo 0.103.0-9-turtton.9, ...)
+  # Compare the numeric fork version tuple, so .10 is newer than .9, and a
+  # numerically newer base version remains acceptable even if its suffix resets.
+  if [[ "$version" =~ $pattern ]]; then
+    actual=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}")
+    for i in "${!actual[@]}"; do
+      if decimal_gt "${actual[$i]}" "${minimum[$i]}"; then return 0; fi
+      if decimal_gt "${minimum[$i]}" "${actual[$i]}"; then return 1; fi
+    done
+    return 0
+  fi
+  return 1
+}
+
+if [[ "${1:-}" == cargo || "${1:-}" == */cargo ]]; then
+  cargo_version_status=0
+  cargo_version="$("$1" -V 2>&1)" || cargo_version_status=$?
+  if [[ $cargo_version_status -ne 0 ]] || ! cargo_fork_version_is_supported "$cargo_version"; then
+    found_version="${cargo_version:-<no version output>}"
+    echo "with-dev-env: refusing cargo: found '$found_version' (cargo -V exit $cargo_version_status); requires turtton cargo fork 0.103.0-9-turtton.9 or later. Run from an up-to-date checkout of origin/main and update flake.lock." >&2
+    exit 1
+  fi
+fi
+
 # Process-guard helper bundle (what CI and flake.nix export). An already set
 # EVORCH_PROCESS_GUARD_BUNDLE is never overwritten. Otherwise the bundle lives
 # in a directory keyed by the content of everything the helper is built from

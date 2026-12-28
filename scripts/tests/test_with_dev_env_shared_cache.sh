@@ -5,7 +5,7 @@
 set -euo pipefail
 
 script=$(cd "$(dirname "$0")/../.." && pwd)/.agents/skills/sandbox-build/scripts/with-dev-env.sh
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/fixture.XXXXXXXX")
 trap 'chmod -R u+w "$work" 2> /dev/null || true; rm -rf "$work"' EXIT
 failures=0
 
@@ -34,6 +34,20 @@ echo 'export LIBCLANG_PATH=/generated'
 EOF
 chmod +x "$work/bin/nix"
 
+# Fake cargo reports a configurable version and records whether the requested
+# command ran after the wrapper's version check.
+cat > "$work/bin/cargo" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-V" && $# -eq 1 ]]; then
+  printf '%s\n' '-V' >> "$FAKE_CARGO_LOG"
+  printf '%s\n' "$FAKE_CARGO_VERSION"
+  exit "${FAKE_CARGO_VERSION_EXIT:-0}"
+fi
+printf '%s\n' "$*" >> "$FAKE_CARGO_LOG"
+printf 'ran: %s\n' "$*"
+EOF
+chmod +x "$work/bin/cargo"
+
 run() {
   # run <shared-dir> <args...>; stdout is the command output, stderr is kept.
   local shared=$1
@@ -45,6 +59,7 @@ run() {
 
 reset() {
   : > "$work/nix.log"
+  : > "$work/cargo.log"
   rm -f "$work/tmp"/*
 }
 
@@ -135,6 +150,55 @@ FAKE_NIX_FAIL=1 run "$work/pub2" --publish > /dev/null || rc=$?
 rc=0
 run "$work/pub" --publish true > /dev/null || rc=$?
 [[ $rc -eq 2 ]] || fail "publish with a command exited $rc, expected 2"
+
+# 9. Cargo commands require the turtton fork version in the dev shell. The
+#    version tuple is compared numerically, including later base versions.
+check_cargo_version() {
+  local label=$1 version=$2 expected=$3 command=$4 rc=0
+  reset
+  FAKE_CARGO_VERSION="$version" FAKE_CARGO_LOG="$work/cargo.log" \
+    run "$work/shared" "$command" --probe > "$work/out" || rc=$?
+  if [[ "$expected" == accept ]]; then
+    [[ $rc -eq 0 ]] || fail "$label exited $rc: $(cat "$work/stderr")"
+    [[ "$(cat "$work/out")" == "ran: --probe" ]] || fail "$label did not run cargo: $(cat "$work/out")"
+    [[ "$(cat "$work/cargo.log")" == $'-V\n--probe' ]] || fail "$label cargo calls were '$(cat "$work/cargo.log")'"
+  else
+    [[ $rc -ne 0 ]] || fail "$label unexpectedly succeeded"
+    [[ ! -s "$work/out" ]] || fail "$label ran cargo despite refusal: $(cat "$work/out")"
+    [[ "$(cat "$work/cargo.log")" == "-V" ]] || fail "$label cargo calls were '$(cat "$work/cargo.log")'"
+    grep -Fq "found '$version'" "$work/stderr" || fail "$label did not name the found version: $(cat "$work/stderr")"
+    grep -Fq 'requires turtton cargo fork 0.103.0-9-turtton.9 or later' "$work/stderr" ||
+      fail "$label did not name the required version: $(cat "$work/stderr")"
+    grep -Fq 'up-to-date checkout of origin/main and update flake.lock' "$work/stderr" ||
+      fail "$label did not give recovery guidance: $(cat "$work/stderr")"
+  fi
+}
+
+check_cargo_version 'fork .9' \
+  'cargo 1.102.0 (5b490eb18 2026-12-27) (turtton/cargo 0.103.0-9-turtton.9, https://github.com/turtton/cargo)' \
+  accept cargo
+check_cargo_version 'fork .10 by path basename' \
+  'cargo 1.102.0 (5b490eb18 2026-12-27) (turtton/cargo 0.103.0-9-turtton.10, https://github.com/turtton/cargo)' \
+  accept "$work/bin/cargo"
+check_cargo_version 'newer fork base with reset suffix' \
+  'cargo 1.103.0 (example) (turtton/cargo 0.104.0-1-turtton.1, https://github.com/turtton/cargo)' \
+  accept cargo
+check_cargo_version 'fork .5' \
+  'cargo 1.102.0 (example) (turtton/cargo 0.103.0-9-turtton.5, https://github.com/turtton/cargo)' \
+  refuse cargo
+check_cargo_version 'fork .8' \
+  'cargo 1.102.0 (example) (turtton/cargo 0.103.0-9-turtton.8, https://github.com/turtton/cargo)' \
+  refuse cargo
+check_cargo_version 'upstream cargo' \
+  'cargo 1.101.0 (example)' \
+  refuse cargo
+
+# Non-cargo commands don't inspect or depend on cargo's version.
+reset
+out=$(FAKE_CARGO_VERSION='cargo 1.101.0 (example)' FAKE_CARGO_LOG="$work/cargo.log" \
+  run "$work/shared" printenv LIBCLANG_PATH) || fail "non-cargo command failed: $(cat "$work/stderr")"
+[[ "$out" == "/shared" ]] || fail "non-cargo command used '$out'"
+[[ ! -s "$work/cargo.log" ]] || fail "non-cargo command checked cargo: $(cat "$work/cargo.log")"
 
 if [[ $failures -ne 0 ]]; then
   echo "$failures failure(s)" >&2
