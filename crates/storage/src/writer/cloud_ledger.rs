@@ -3,14 +3,14 @@
 use super::StorageHandle;
 use crate::StorageError;
 use crate::cloud_ledger::{
-    CloudBindingRead, CloudIncarnationState, CloudOwnership, CloudRestore, DestroyOutcomeRefusal,
-    DestroyOutcomeTag, DestroyRecord, DestroyRefusal, EnvEnd, EnvEndRefusal, Epoch, Incarnation,
-    IncarnationRefusal, LedgerCorrupt, NewCloudDestroy, NewCloudStart, NewEnvEnd, OutcomeRefusal,
-    RestoreMark, RestoreTimeUnreadable, StartKey, StartOutcomeTag, StartRecord, StartRefusal,
-    StartState, ThreadCloudIncarnations, WaiverProvenance, WaiverRecord, WaiverRefusal,
-    WaiverTarget, WakeAbsentRefusal,
+    CloudBindingRead, CloudDispatchRead, CloudIncarnationState, CloudOwnership, CloudRestore,
+    DestroyOutcomeRefusal, DestroyOutcomeTag, DestroyRecord, DestroyRefusal, DispatchRefusal,
+    EnvEnd, EnvEndRefusal, Epoch, Incarnation, IncarnationRefusal, LedgerCorrupt, NewCloudDestroy,
+    NewCloudDispatch, NewCloudStart, NewEnvEnd, OutcomeRefusal, RestoreMark, RestoreTimeUnreadable,
+    StartKey, StartOutcomeTag, StartRecord, StartRefusal, StartState, ThreadCloudIncarnations,
+    WaiverProvenance, WaiverRecord, WaiverRefusal, WaiverTarget, WakeAbsentRefusal,
 };
-use crate::repo::{cloud_environments, cloud_ledger};
+use crate::repo::{cloud_dispatch, cloud_environments, cloud_ledger};
 
 impl StorageHandle {
     /// Opens the next restore epoch and returns every cloud ledger row as of that moment.
@@ -227,6 +227,32 @@ impl StorageHandle {
     ) -> Result<(), StorageError> {
         self.lane_job(true, move |conn| {
             cloud_ledger::bind_for_test(conn, &thread_id, &lane_id, provider, &project_key, at_ns)
+        })
+    }
+
+    /// Records a remote tool call. `Ok` only after the commit, so send the call only then.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn record_cloud_dispatch(
+        &self,
+        new: NewCloudDispatch,
+    ) -> Result<Result<(), DispatchRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_dispatch::record_dispatch(conn, &new)
+        })
+    }
+
+    /// Every recorded call of a run.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer. A row that does not decode is not an error.
+    pub fn cloud_dispatches_of_run(
+        &self,
+        run_id: String,
+    ) -> Result<Vec<CloudDispatchRead>, StorageError> {
+        self.lane_job(false, move |conn| {
+            cloud_dispatch::dispatches_of_run(conn, &run_id)
         })
     }
 }

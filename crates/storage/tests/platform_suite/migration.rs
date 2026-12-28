@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 126;
+const LATEST_SCHEMA: u32 = 127;
 
-const EXPECTED_TABLES: [&str; 183] = [
+const EXPECTED_TABLES: [&str; 184] = [
     "cloud_environments",
     "cloud_restores",
     "cloud_incarnations",
@@ -24,6 +24,7 @@ const EXPECTED_TABLES: [&str; 183] = [
     "cloud_destroy_ops",
     "cloud_destroy_outcomes",
     "cloud_env_ends",
+    "cloud_dispatches",
     "federation_link_identity",
     "federation_bindings",
     "federated_lanes",
@@ -1452,6 +1453,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v127.sql"),
                 include_str!("../../undo/undo_v126.sql"),
                 include_str!("../../undo/undo_v125.sql"),
                 include_str!("../../undo/undo_v124.sql"),
@@ -1642,6 +1644,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v127.sql"),
         include_str!("../../undo/undo_v126.sql"),
         include_str!("../../undo/undo_v125.sql"),
         include_str!("../../undo/undo_v124.sql"),
