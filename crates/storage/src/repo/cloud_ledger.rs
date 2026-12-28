@@ -17,6 +17,9 @@ use crate::cloud_ledger::{
 use crate::lanes::lane_id_is_nameable;
 use crate::repo::cloud_environments;
 
+pub(crate) mod destroy;
+pub(crate) mod state;
+
 #[cfg(test)]
 mod tests;
 
@@ -301,17 +304,7 @@ fn record_start_in(
             }));
         }
     };
-    let incarnation = tx
-        .query_row(
-            &format!(
-                "SELECT {INCARNATION_COLUMNS} FROM cloud_incarnations \
-                 WHERE thread_id=?1 AND incarnation=?2"
-            ),
-            params![start.thread_id, start.incarnation],
-            read_incarnation,
-        )
-        .optional()?;
-    let incarnation = match incarnation {
+    let incarnation = match incarnation_row(tx, &start.thread_id, start.incarnation)? {
         None => return Ok(Err(StartRefusal::NoIncarnation)),
         Some(IncarnationRead::Readable(found)) if found.provider == binding.provider => found,
         Some(_) => return Ok(Err(StartRefusal::IncarnationUnreadable)),
@@ -365,7 +358,21 @@ pub(crate) fn record_outcome(
     at_ns: i64,
 ) -> Result<Result<StartState, OutcomeRefusal>, StorageError> {
     let tx = immediate(conn)?;
-    match start_row(&tx, key.op_id)? {
+    let recorded = record_outcome_in(&tx, key, outcome, at_ns)?;
+    if recorded.is_ok() {
+        tx.commit()?;
+    }
+    Ok(recorded)
+}
+
+/// The checks and the insert of one outcome. The caller holds the write lock of `tx`.
+fn record_outcome_in(
+    tx: &Connection,
+    key: &StartKey,
+    outcome: StartOutcomeTag,
+    at_ns: i64,
+) -> Result<Result<StartState, OutcomeRefusal>, StorageError> {
+    match start_row(tx, key.op_id)? {
         None => return Ok(Err(OutcomeRefusal::NotFound)),
         Some(StartRead::Unreadable { .. }) => return Ok(Err(OutcomeRefusal::Unreadable)),
         Some(StartRead::Readable(start)) => {
@@ -374,7 +381,7 @@ pub(crate) fn record_outcome(
             }
         }
     }
-    let stored = outcomes_of(&tx, key.op_id)?;
+    let stored = outcomes_of(tx, key.op_id)?;
     let readable = |wanted: fn(StartOutcomeTag) -> bool| {
         stored.iter().find_map(|read| match read {
             OutcomeRead::Readable(record) if wanted(record.outcome) => Some(record.outcome),
@@ -395,7 +402,7 @@ pub(crate) fn record_outcome(
     }
     // Whatever blocks the insert now is a row this build cannot read.
     if exists(
-        &tx,
+        tx,
         "SELECT 1 FROM cloud_start_outcomes \
          WHERE op_id=?1 AND (outcome=?2 OR outcome IN ('effect','noop'))",
         params![key.op_id, outcome.as_str()],
@@ -406,7 +413,6 @@ pub(crate) fn record_outcome(
         "INSERT INTO cloud_start_outcomes(op_id,outcome,at_ns) VALUES (?1,?2,?3)",
         params![key.op_id, outcome.as_str(), at_ns],
     )?;
-    tx.commit()?;
     Ok(Ok(match outcome {
         StartOutcomeTag::Unknown => StartState::Unknown,
         resolved => StartState::Resolved(resolved),
@@ -587,6 +593,23 @@ fn rows<T>(
         .query_map(params, read)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn incarnation_row(
+    conn: &Connection,
+    thread_id: &str,
+    incarnation: u32,
+) -> Result<Option<IncarnationRead>, StorageError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {INCARNATION_COLUMNS} FROM cloud_incarnations \
+                 WHERE thread_id=?1 AND incarnation=?2"
+            ),
+            params![thread_id, incarnation],
+            read_incarnation,
+        )
+        .optional()?)
 }
 
 /// `None` when no start has this ID, which includes IDs SQLite cannot hold.
