@@ -16,7 +16,10 @@ pub(crate) fn check(
     Ok(match target {
         RefTargetKey::Artifact { artifact_id } => {
             crate::repo::artifact_refs::ref_for_thread(conn, owner_thread_id, artifact_id)?
-                .map(|indexed| RefTargetFacts::Artifact { owner, indexed })
+                .map(|indexed| RefTargetFacts::Artifact {
+                    owner: Box::new(owner),
+                    indexed,
+                })
                 .ok_or(RefTargetMiss::NotIndexed)
         }
         RefTargetKey::PullRequest { key } => {

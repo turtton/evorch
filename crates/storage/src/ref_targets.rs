@@ -16,7 +16,7 @@ pub enum RefTargetKey {
 pub enum RefTargetFacts {
     /// The artifact index row is the owner's. The file it describes is not read here.
     Artifact {
-        owner: ThreadRow,
+        owner: Box<ThreadRow>,
         indexed: ArtifactRef,
     },
     /// The owner's active link to the pull request.
