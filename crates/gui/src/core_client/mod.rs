@@ -1981,6 +1981,15 @@ impl CoreClientScreen {
         #[cfg(not(target_arch = "wasm32"))]
         self.close_after_update(ctx);
         self.close.observe(ctx);
+        // A stop may take long: a window covered or minimized meanwhile still closes.
+        self.close.close_when_stopped(
+            ctx,
+            &self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clean_stop,
+        );
         if !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             return;
         }

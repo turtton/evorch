@@ -3,7 +3,10 @@ use super::*;
 use egui::{ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::kittest::NodeT;
 use workbench_client::StopUpdate;
-use workbench_protocol::namespaces::lifecycle::restart::StopFact;
+use workbench_protocol::namespaces::lifecycle::AdminId;
+use workbench_protocol::namespaces::lifecycle::restart::{
+    StopFact, StopTerminal, StopTerminalReason,
+};
 
 const HEADING: &str = "Close the evorch window?";
 
@@ -141,12 +144,21 @@ fn cancel_and_escape_keep_the_window() {
     assert_eq!(clean_stops(&mut screen), 0);
 }
 
-// Given: the question asked
-// When: "Stop core and close" is pressed
-// Then: the clean stop of the Core dialog is asked once and the window waits, offering to
-//       close without waiting; when the core accepts the stop, the window closes
-#[test]
-fn stopping_the_core_closes_the_window_when_the_core_accepts() {
+fn accepted(terminal: Option<StopTerminal>) -> StopUpdate {
+    StopUpdate {
+        decision: Some(StopFact::OwnerAccepted { observation: None }),
+        terminal,
+    }
+}
+
+fn sealed() -> StopTerminal {
+    StopTerminal::Sealed {
+        seal_id: AdminId::new("seal").unwrap(),
+        seal_revision: Revision(9),
+    }
+}
+
+fn ask_to_stop() -> Screen {
     let mut screen = started(|_| ());
     close_requested(&mut screen);
     screen
@@ -154,12 +166,38 @@ fn stopping_the_core_closes_the_window_when_the_core_accepts() {
         .get_by_label_contains("Stop core and close")
         .click();
     screen.harness.run_steps(2);
+    screen
+}
+
+fn observe(screen: &Screen, update: StopUpdate) {
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .clean_stop
+        .observe(update, false);
+}
+
+// Given: the question asked
+// When: "Stop core and close" is pressed, the core accepts, then seals the stop
+// Then: the clean stop is asked once, the window stays with a stopping state, offering to
+//       close without waiting, and closes only on the seal
+#[test]
+fn stopping_the_core_closes_the_window_when_the_stop_is_sealed() {
+    let mut screen = ask_to_stop();
 
     assert_eq!(clean_stops(&mut screen), 1);
     assert!(shown(&screen, "Asking the core to stop\u{2026}"));
+    assert!(!commands(&screen).contains(&ViewportCommand::Close));
+    screen.capture("close-3-asking");
+
+    observe(&screen, accepted(None));
+
+    assert!(!closes(&mut screen));
+    assert!(shown(&screen, "Stopping the core\u{2026}"));
     assert!(shown(
         &screen,
-        "This window closes when the core accepts the stop."
+        "This window closes when the core confirms the stop."
     ));
     assert!(shown(&screen, "The stop request stays with the core."));
     assert!(
@@ -168,18 +206,79 @@ fn stopping_the_core_closes_the_window_when_the_core_accepts() {
             .query_by_label_contains("Close window without waiting")
             .is_some()
     );
-    assert!(!commands(&screen).contains(&ViewportCommand::Close));
-    screen.capture("close-3-asking");
+    screen.capture("close-3-stopping");
 
-    screen.shared.lock().unwrap().clean_stop.observe(
-        StopUpdate {
-            decision: Some(StopFact::OwnerAccepted { observation: None }),
-            terminal: None,
-        },
-        false,
-    );
+    observe(&screen, accepted(Some(sealed())));
 
     assert!(closes(&mut screen));
+}
+
+// Given: the stop asked and accepted
+// When: it ends unsealed or unconfirmed, or the connection is lost before it ends
+// Then: the window stays and shows the outcome, offering to close the window but not to
+//       stop again
+#[test]
+fn a_stop_without_a_confirmed_seal_keeps_the_window_open_with_the_outcome() {
+    const UNCONFIRMED: &str = "The core stop is unconfirmed. Check recovery on the next start.";
+    let reason = StopTerminalReason::SealNotCommitted;
+    for (terminal, message, capture) in [
+        (
+            Some(StopTerminal::Unsealed { reason }),
+            "Clean stop was not sealed (SealNotCommitted). Check recovery on the next start.",
+            "close-6-unsealed",
+        ),
+        (
+            Some(StopTerminal::Unconfirmed { reason }),
+            UNCONFIRMED,
+            "close-7-unconfirmed",
+        ),
+        (None, UNCONFIRMED, "close-8-connection-lost"),
+    ] {
+        let mut screen = ask_to_stop();
+        observe(&screen, accepted(None));
+        screen.harness.run_steps(2);
+
+        match terminal {
+            Some(terminal) => observe(&screen, accepted(Some(terminal))),
+            None => {
+                let mut shared = screen.shared.lock().unwrap();
+                assert!(shared.clean_stop.suppress_relaunch());
+                shared.connected = false;
+            }
+        }
+
+        assert!(!closes(&mut screen), "{capture}");
+        assert!(shown(&screen, message), "{capture}");
+        assert!(!shown(&screen, "Stopping the core\u{2026}"), "{capture}");
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Stop core and close")
+                .is_none(),
+            "{capture}"
+        );
+        screen.capture(capture);
+        screen
+            .harness
+            .get_by_label_contains("Close window only")
+            .click();
+        assert!(closes(&mut screen), "{capture}");
+    }
+}
+
+// Given: the stop asked, and a window eframe draws no frame for (covered or minimized)
+// When: the stop is sealed
+// Then: the window closes
+#[test]
+fn a_sealed_stop_closes_a_window_that_draws_no_frame() {
+    let mut screen = ask_to_stop();
+    observe(&screen, accepted(Some(sealed())));
+    let ctx = screen.harness.ctx.clone();
+
+    let state = screen.harness.state_mut();
+    let output = ctx.run_logic(&egui::RawInput::default(), |ctx| state.logic(ctx));
+
+    assert!(output.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Close));
 }
 
 // Given: the stop asked and not yet accepted
