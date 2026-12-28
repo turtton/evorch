@@ -637,16 +637,10 @@ impl ProviderClient for CodexClient {
         kimi_refusal(&request.model).map(str::to_owned)
     }
 
-    /// A Responses Lite model moves its tools into the input and the server's handling of
-    /// `tool_choice: none` there is unverified, so such a model cannot serve a request that
-    /// forbids tool calls.
-    async fn supports_tool_choice_none(&self, request: &ChatRequest) -> bool {
-        match self.ensure_catalog().await {
-            Ok(catalog) => !catalog
-                .capabilities(&request.model)
-                .is_some_and(|capabilities| capabilities.use_responses_lite),
-            Err(_) => true,
-        }
+    // Both wire shapes send tool_choice: none, including Lite with additional_tools
+    // in the input. /btw rejects any tool call even if the server ignores the choice.
+    async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
+        true
     }
 
     async fn attribute_refusal(
