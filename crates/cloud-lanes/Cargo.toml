@@ -13,9 +13,13 @@ name = "cloud_lanes"
 cloud = { path = "../cloud" }
 config = { path = "../config" }
 storage = { path = "../storage" }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 cloud = { path = "../cloud", features = ["test-support"] }
+rusqlite = { workspace = true }
 sandbox = { path = "../sandbox" }
 storage = { path = "../storage", features = ["test-support"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
