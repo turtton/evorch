@@ -98,6 +98,8 @@
 - A call of unknown outcome is never re-sent automatically. The agent sees the state and decides what to do.
 - Existing local lanes are unaffected. An unreadable cloud binding stops only that lane. It is shown to the lead and the user, and the lane never falls back to local execution.
 
+Addendum (restart recovery): after a core restart, every interrupted cloud call is reported as possibly executed with an unknown outcome. The notice may list bounded, untrusted ledger observations for matching identifiers, but does not attribute them to the call, does not carry any result body, and gives no settled verdict, even when a matching record is final. This deliberately differs from live disconnect recovery, which collects the result. The runtime never replays a call.
+
 ### 11. GUI
 
 - A "Cloud" dock tab in the right column shows the following.
