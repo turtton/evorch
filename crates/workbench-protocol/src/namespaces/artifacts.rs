@@ -294,7 +294,7 @@ impl ArtifactsReply {
         super::browser::validate_wire_size(self, limits)
     }
 }
-fn metadata(item: &ArtifactMetadata) -> Result<(), ValidationError> {
+pub(crate) fn metadata(item: &ArtifactMetadata) -> Result<(), ValidationError> {
     item.reference.validate()?;
     check_line("artifact.title", &item.title, 1024, false)?;
     check_line("artifact.media_type", &item.media_type, 128, false)

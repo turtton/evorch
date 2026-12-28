@@ -564,6 +564,8 @@ fn trio_context() -> QuestionContext {
         explicit,
         summary: summary.to_owned(),
         created_at: workbench_protocol::wire::UnixMillis(1_700_000_000_000 + seq),
+        refs: Vec::new(),
+        unreadable_refs: 0,
     };
     QuestionContext::Loaded(Box::new(QuestionGroupContextView {
         group: QuestionGroupId::new("qgroup-trio").unwrap(),
