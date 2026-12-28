@@ -686,3 +686,93 @@ async fn until_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
         }
     }
 }
+
+#[tokio::test]
+async fn a_saved_error_cause_is_shown_only_when_no_control_reason_applies() {
+    let f = Fixture::new();
+    let old = f.runtime(&["root", "a", "b", "c", "d", "e", "f", "g"]);
+    let parent = root(&old, "saved-cause").await;
+    let mut children = Vec::new();
+    for _ in 0..7 {
+        children.push(child(&old, parent, Role::Worker, RunConfig::default()).await);
+    }
+    let [
+        plain,
+        full,
+        like_consumed,
+        like_cancelled,
+        consumed,
+        cancelled,
+        revoked,
+    ]: [RunId; 7] = children.try_into().unwrap();
+    drop(old);
+    let cause = "SQLite error: database or disk is full";
+    for (run, text) in [
+        (plain, None),
+        (full, Some(cause)),
+        (like_consumed, Some(CONSUMED)),
+        (like_cancelled, Some(event_bus::CANCELLED_REASON)),
+        (consumed, Some(cause)),
+        (cancelled, Some(cause)),
+        (revoked, Some(cause)),
+    ] {
+        f.rewrite(run, |record, descriptor| {
+            record.terminal_phase = "Error".into();
+            if let Some(text) = text {
+                descriptor["end_cause"] = json!({"class": "storage_full", "text": text});
+            }
+            if run == consumed {
+                record.restorable = false;
+                descriptor["restorable"] = json!(false);
+                descriptor["non_restorable_reason"] = json!(CONSUMED);
+            }
+        });
+    }
+    for run in [cancelled, revoked] {
+        let mut row = f.db.resume_intent(&run.to_string()).unwrap().unwrap();
+        let mut intent = ResumeIntent::decode(row.clone()).unwrap();
+        if run == cancelled {
+            intent.stop_reason = Some(StopReason::Cancelled);
+        } else {
+            intent.revoke_replay();
+            intent.active = false;
+            intent.resume_requested = false;
+            intent.stop_reason = None;
+        }
+        row.payload = serde_json::to_string(&intent).unwrap();
+        f.store
+            .handle()
+            .save_resume_intent(row.clone(), Some(row.incarnation.clone()))
+            .unwrap();
+    }
+
+    let fresh = f.runtime(&["restored"]);
+    fresh
+        .continue_goal(parent, "inspect".into(), RunConfig::default())
+        .unwrap();
+    let shown = |text: &str| format!("{}{text}", crate::end_cause::SAVED_END_CAUSE_PREFIX);
+    let plain = observe(&fresh, parent, plain);
+    assert_eq!(plain["status"], "failed");
+    assert!(plain["reason"].is_null());
+    for (run, text) in [
+        (full, cause),
+        (like_consumed, CONSUMED),
+        (like_cancelled, event_bus::CANCELLED_REASON),
+    ] {
+        let output = observe(&fresh, parent, run);
+        assert_eq!(output["status"], "failed", "{text}");
+        assert_eq!(output["reason"], shown(text).as_str());
+        for field in ["continuable", "continuation_blocked"] {
+            assert_eq!(output.get(field), plain.get(field), "{field} {text}");
+        }
+    }
+    for (run, status, reason) in [
+        (consumed, "saved_not_restored", CONSUMED),
+        (cancelled, "cancelled", event_bus::CANCELLED_REASON),
+        (revoked, "failed", REPLAY_SECRET_REASON),
+    ] {
+        let output = observe(&fresh, parent, run);
+        assert_eq!(output["status"], status, "{reason}");
+        assert_eq!(output["reason"], reason);
+    }
+}
