@@ -1882,7 +1882,8 @@ fn stopped_or_over(leader: rustix::process::Pid) -> rustix::process::WaitIdStatu
         .expect("a wait that blocks tells what became of it")
 }
 
-/// A process group of this test, which writes what it reads. Its leader is not all of it.
+/// A process group of this test, which writes what it reads, also without its leader: the kernel
+/// hangs up a stopped group that its leader leaves orphaned, so SIGHUP is ignored in it.
 struct EchoingGroup {
     leader: std::process::Child,
     input: std::process::ChildStdin,
@@ -1894,7 +1895,7 @@ impl EchoingGroup {
     fn start() -> Self {
         use std::{os::unix::process::CommandExt as _, process::Stdio};
         let mut leader = std::process::Command::new("sh")
-            .args(["-c", "cat | cat"])
+            .args(["-c", "trap '' HUP; cat | cat"])
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1979,6 +1980,8 @@ fn a_leader_that_ends_while_it_is_held_is_reaped_only_after_the_group_was_let_go
     assert!(unreaped().unwrap().is_some());
     drop(held);
     assert!(unreaped().unwrap().is_some());
+    group.write("still here\n");
+    assert_eq!(group.read(), "still here\n", "the rest of the group");
     assert_eq!(group.leader.wait().unwrap().signal(), Some(9));
     assert_eq!(unreaped().unwrap_err(), rustix::io::Errno::CHILD);
 }
