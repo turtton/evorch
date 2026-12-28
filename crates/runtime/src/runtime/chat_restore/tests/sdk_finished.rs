@@ -943,7 +943,8 @@ fn planned(
 // Given: a finished root whose mark holds a message with the form of the Continue input
 // When: a Continue, a confirmation of its refusal and the redo of a staged mark look at it
 // Then: Continue adds its own input instead of taking that one up; the confirmation and the
-//       redo accept it by its host input alone, and refuse it once that is gone
+//       redo accept it by its host input, and refuse it once that and its receipt are gone and
+//       it is left as native input
 #[tokio::test]
 async fn a_typed_message_is_accepted_only_as_the_message_it_is() {
     host_services();
@@ -966,11 +967,14 @@ async fn a_typed_message_is_accepted_only_as_the_message_it_is() {
         planned(&fixture, run, Basis::Confirmed(refusal), restored)
     };
     confirm(&restored).expect("accepted by its host input");
+    write_mark(run, true, typed.clone());
+    planned(&fixture, run, Basis::Redo, &restored).expect("accepted by its host input");
+    // With its receipt gone as well, only its native provenance tells it from the host's.
+    delete_receipt(&fixture, &typed.prompt_id);
     let reason = confirm(&no_host_input).unwrap_err();
     assert!(reason.contains("was not your Continue"), "{reason}");
 
     write_mark(run, true, typed.clone());
-    planned(&fixture, run, Basis::Redo, &restored).expect("accepted by its host input");
     let reason = planned(&fixture, run, Basis::Redo, &no_host_input).unwrap_err();
     assert!(reason.contains("not where it was accepted"), "{reason}");
 }
@@ -1052,4 +1056,16 @@ async fn the_continue_input_is_added_once_as_the_hosts_own() {
         .responses_replay
         .validate(&restored.messages, &restored.checkpoints)
         .unwrap();
+}
+
+/// Removes the receipt of `prompt_id` from the store.
+fn delete_receipt(fixture: &Fixture, prompt_id: &str) {
+    let deleted = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3"))
+        .unwrap()
+        .execute(
+            "DELETE FROM host_input_receipts WHERE prompt_id = ?1",
+            [prompt_id],
+        )
+        .unwrap();
+    assert_eq!(deleted, 1, "the typed message had a receipt");
 }
