@@ -1,4 +1,4 @@
-//! SQL and row decoding of the cloud dispatch journal (`v126.sql`).
+//! SQL and row decoding of the cloud dispatch journal (`v127.sql`).
 
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 

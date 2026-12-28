@@ -1,4 +1,4 @@
--- test-only reconstruction of the v125 schema (no cloud dispatch journal), not a production compatibility path.
+-- test-only reconstruction of the v126 schema (no cloud dispatch journal), not a production compatibility path.
 DROP TRIGGER cloud_dispatches_admit;
 DROP TRIGGER cloud_dispatches_kept;
 DROP TRIGGER cloud_dispatches_immutable;

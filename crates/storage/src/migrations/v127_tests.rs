@@ -31,14 +31,14 @@ fn row_counts(db: &Connection, objects: &[Object]) -> Vec<(String, i64)> {
         .collect()
 }
 
-// Given: a v125 database with a cloud binding
-// When: v126 is applied and undone
+// Given: a v126 database with a cloud binding
+// When: v127 is applied and undone
 // Then: only the dispatch table with its three triggers appears and disappears; every other
 // object and row stays as it was
 #[test]
 fn the_cloud_dispatch_journal_is_additive_and_removable() {
     let db = Connection::open_in_memory().unwrap();
-    apply_up_to(&db, 125).unwrap();
+    apply_up_to(&db, 126).unwrap();
     db.execute_batch(
         "INSERT INTO cloud_environments(thread_id,lane_id,provider,project_key,bound_at_ns)
          VALUES ('t','l','fly','/work/project',1);",
@@ -47,7 +47,7 @@ fn the_cloud_dispatch_journal_is_additive_and_removable() {
     let before = objects(&db);
     let counts = row_counts(&db, &before);
 
-    apply_up_to(&db, 126).unwrap();
+    apply_up_to(&db, 127).unwrap();
     let (added, kept): (Vec<_>, Vec<_>) = objects(&db)
         .into_iter()
         .partition(|(_, _, table, _)| table == TABLE);
@@ -74,7 +74,7 @@ fn the_cloud_dispatch_journal_is_additive_and_removable() {
         }
     }
 
-    db.execute_batch(include_str!("../../undo/undo_v126.sql"))
+    db.execute_batch(include_str!("../../undo/undo_v127.sql"))
         .unwrap();
     assert_eq!(objects(&db), before);
     assert_eq!(row_counts(&db, &before), counts);
