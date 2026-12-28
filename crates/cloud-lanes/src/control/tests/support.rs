@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use async_trait::async_trait;
@@ -142,22 +141,22 @@ struct Hold {
     at: At,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
-    dropped: Arc<AtomicBool>,
+    dropped: oneshot::Sender<()>,
 }
 
 pub struct Held {
     pub entered: oneshot::Receiver<()>,
     pub release: oneshot::Sender<()>,
-    /// Set when the held call was dropped instead of answered.
-    pub dropped: Arc<AtomicBool>,
+    /// Confirms the provider call's drop guard ran; release-channel closure alone does not.
+    pub dropped: oneshot::Receiver<()>,
 }
 
-struct DropFlag(Option<Arc<AtomicBool>>);
+struct DropFlag(Option<oneshot::Sender<()>>);
 
 impl Drop for DropFlag {
     fn drop(&mut self) {
-        if let Some(dropped) = &self.0 {
-            dropped.store(true, Ordering::SeqCst);
+        if let Some(dropped) = self.0.take() {
+            let _ = dropped.send(());
         }
     }
 }
@@ -193,18 +192,18 @@ impl FaultProvider {
     pub fn hold(&self, op: Op, at: At) -> Held {
         let (entered, was_entered) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        let dropped = Arc::new(AtomicBool::new(false));
+        let (dropped, was_dropped) = oneshot::channel();
         let hold = Hold {
             at,
             entered,
             release: released,
-            dropped: Arc::clone(&dropped),
+            dropped,
         };
         self.holds.lock().unwrap().insert(op.as_str(), hold);
         Held {
             entered: was_entered,
             release,
-            dropped,
+            dropped: was_dropped,
         }
     }
 

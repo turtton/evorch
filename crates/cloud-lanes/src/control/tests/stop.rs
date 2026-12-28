@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use cloud::{EnvState, Op};
@@ -106,7 +105,7 @@ async fn stop_ends_every_task() {
     held.entered.await.unwrap();
 
     control.stop().await;
-    assert!(held.dropped.load(Ordering::SeqCst));
+    held.dropped.await.unwrap();
     let _ = held.release.send(());
 
     assert_eq!(sleeping.await.unwrap(), Ok(OpResult::Unknown));
@@ -163,7 +162,5 @@ async fn dropping_every_handle_stops_the_actor() {
     reconciling.abort();
     drop(control);
 
-    // Resolves when the held call, and with it its end of the channel, is dropped.
-    held.release.closed().await;
-    assert!(held.dropped.load(Ordering::SeqCst));
+    held.dropped.await.unwrap();
 }
