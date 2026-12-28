@@ -96,14 +96,30 @@ impl ToolExecutor {
             .ok_or_else(|| ToolError::UnknownTool { name: name.clone() })?;
         let mut args = args;
         crate::path_args::canonicalize_path_aliases(&name, &mut args)?;
-        let args = self.scoped_args(&name, args);
+        let route = self.route(&name, &registered.tool.permissions(), &ctx);
+        let args = match route {
+            Route::Core => self.scoped_args(&name, args),
+            Route::Remote | Route::Refused(_) => self.normalize_args(&name, args),
+        };
         schema::validate_args(&registered.validator, &args)?;
-        self.validate_workspace_args(&name, &args, registered.tool.permissions())?;
-        let action = resolve(
+        if let Route::Refused(reason) = &route {
+            return Err(ToolError::ExecutionDenied {
+                tool_name: name,
+                reason: reason.clone(),
+                guidance: None,
+            });
+        }
+        if route == Route::Core {
+            self.validate_workspace_args(&name, &args, registered.tool.permissions())?;
+        }
+        let mut action = resolve(
             self.policy
                 .classify(&name, &capabilities_of(&registered.tool.permissions())),
             self.policy.mode(),
         );
+        if route == Route::Remote {
+            action = remote::action(action);
+        }
         Ok(ValidatedToolCall {
             executor: Arc::clone(self),
             ctx: ToolExecutionContext {

@@ -482,7 +482,7 @@ pub(crate) fn limit_result_with_structured_escaping(
     result
 }
 
-fn exceeds_result_limit(text: &str) -> bool {
+pub(crate) fn exceeds_result_limit(text: &str) -> bool {
     text.len() > RESULT_BYTES || text.lines().count() > RESULT_LINES
 }
 
@@ -523,7 +523,10 @@ pub(crate) fn artifact_result(
     let safe = crate::result::redact_agent_text(&SecretRedactor::from_env(), &text[..end]);
     let complete = complete && end == text.len() && !safe.omitted;
     let redactions = redactions + safe.replacements;
-    let saved = output_root().and_then(|root| store().save(&root, &safe.text));
+    let save = || output_root().and_then(|root| store().save(&root, &safe.text));
+    #[cfg(test)]
+    let save = || save_probe::observe(&safe.text).and_then(|()| save());
+    let saved = save();
     let preview = tail_preview(tail);
     let (notice, path, saved_bytes, complete) = match saved {
         Ok((path, bytes)) => {
@@ -602,6 +605,48 @@ fn tail_within(text: &str, bytes: usize, newlines: usize) -> &str {
 pub fn artifact_reference(text: &str) -> Option<&str> {
     let index = text.rfind(MARKER)?;
     text.ends_with(']').then_some(&text[index + 1..])
+}
+
+/// Which thread stored which artifact, and a failure a test arranges for a marked text.
+#[cfg(test)]
+pub(crate) mod save_probe {
+    use std::io;
+    use std::sync::{Mutex, PoisonError};
+    use std::thread::ThreadId;
+
+    static SAVES: Mutex<Vec<(ThreadId, String)>> = Mutex::new(Vec::new());
+    static FAILING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn observe(text: &str) -> io::Result<()> {
+        SAVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((std::thread::current().id(), text.to_owned()));
+        let failing = FAILING.lock().unwrap_or_else(PoisonError::into_inner);
+        if failing.iter().any(|marker| text.contains(marker.as_str())) {
+            return Err(io::Error::other("arranged save failure"));
+        }
+        Ok(())
+    }
+
+    /// Every later save of a text holding `marker` fails.
+    pub(crate) fn fail(marker: &str) {
+        FAILING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(marker.to_owned());
+    }
+
+    /// The threads that stored a text holding `marker`, in order.
+    pub(crate) fn saves(marker: &str) -> Vec<ThreadId> {
+        SAVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, text)| text.contains(marker))
+            .map(|(thread, _)| *thread)
+            .collect()
+    }
 }
 
 struct OutputStore;
