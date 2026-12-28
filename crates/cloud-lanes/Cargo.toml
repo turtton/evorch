@@ -12,6 +12,7 @@ name = "cloud_lanes"
 [dependencies]
 cloud = { path = "../cloud" }
 config = { path = "../config" }
+getrandom = { workspace = true }
 storage = { path = "../storage" }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
