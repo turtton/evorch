@@ -96,6 +96,37 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_cloud_text_is_uncertain_only_for_an_environment_call_of_the_ledger() {
+        let ledger = std::collections::HashSet::from(["a".to_owned(), "b".to_owned()]);
+        let messages = [
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    call("a", "shell"),
+                    call("b", "skill_load"),
+                    call("c", "shell"),
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: ["a", "b", "c"]
+                    .map(|id| result(id, crate::cloud_exec::ENVIRONMENT_INTERRUPTED))
+                    .to_vec(),
+            },
+        ];
+        let uncertain = |cloud| {
+            uncertain_calls(&messages, &[], &[], cloud)
+                .into_iter()
+                .map(|call| call.call_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(uncertain(Some(&ledger)), ["a"]);
+        assert_eq!(uncertain(None), Vec::<String>::new());
+    }
+
     #[test]
     fn ordinary_multiline_error_is_not_a_pre_dispatch_shutdown_receipt() {
         let text = format!(

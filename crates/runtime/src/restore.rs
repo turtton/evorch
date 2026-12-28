@@ -1288,6 +1288,29 @@ mod tests {
         assert!(super::tool_may_have_side_effects(&executor, "mystery_tool"));
     }
 
+    /// What a core without the cloud ledger wrote for a run with interrupted calls.
+    const DESCRIPTOR_WITHOUT_LEDGER: &str = r#"{"thread_id":"thread","lane_scope":null,"spawn_credits":{"wait_events":[],"spawned":[],"observed":[],"unobserved":0,"uncollected_lane_open_count":0,"uncollected_lane_ids":[]},"harness_notice_pending":false,"boundary_pending":false,"continuity":{"inherited_note":null,"sources":[]},"pending_reference_id":null,"role":"Worker","name":null,"parent_run_id":null,"interactive":true,"keep_alive":false,"implementation_worker":false,"category":null,"load_skills":[],"model_preference":null,"restorable":true,"non_restorable_reason":null,"interrupted_tool_calls":[{"call_id":"A","tool_name":"read","result_observed":true,"may_have_side_effects":false},{"call_id":"B","tool_name":"shell","result_observed":false,"may_have_side_effects":true}],"outcome_notices_persisted":false,"durable_task_id":null,"selected_model":null,"tool_names":[],"project_root":null,"pending_escalation":null,"completed_turn_end":null,"plan_notice":"pending"}"#;
+
+    const INTENT_WITHOUT_LEDGER: &str = r#"{"version":1,"run_id":"run-1","incarnation":"incarnation","parent_run_id":null,"role":"Worker","wait":{"kind":"safe_point"},"initial_input":null,"inputs":[],"active":true,"replay_secret_detected":false,"resume_requested":false,"stop_reason":null,"checkpoint":null,"snapshot":null,"tool_intent":[{"call_id":"A","tool_name":"read","result_observed":true,"may_have_side_effects":false},{"call_id":"B","tool_name":"shell","result_observed":false,"may_have_side_effects":true}],"provider_input":null,"boundary_pending":false,"responses_replay":{"floor":0,"binding":{"mode":"unbound"}},"compactions":[],"route_pins":[]}"#;
+
+    #[test]
+    fn a_record_without_a_cloud_ledger_is_read_and_written_byte_for_byte() {
+        let descriptor: super::RunRestoreDescriptor =
+            serde_json::from_str(DESCRIPTOR_WITHOUT_LEDGER).unwrap();
+        assert_eq!(descriptor.interrupted_tool_calls.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&descriptor).unwrap(),
+            DESCRIPTOR_WITHOUT_LEDGER
+        );
+        let intent: crate::quiesce::ResumeIntent =
+            serde_json::from_str(INTENT_WITHOUT_LEDGER).unwrap();
+        assert_eq!(intent.tool_intent, descriptor.interrupted_tool_calls);
+        assert_eq!(
+            serde_json::to_string(&intent).unwrap(),
+            INTENT_WITHOUT_LEDGER
+        );
+    }
+
     #[test]
     fn an_intake_marker_of_an_earlier_layout_restores_as_the_legacy_one_and_never_fails_the_run() {
         for (marker, expected) in [

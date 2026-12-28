@@ -580,23 +580,64 @@ async fn a_call_whose_task_fails_is_recorded_as_possibly_run() {
     );
 }
 
-/// An ordinary error with the fixed cloud text must not read as a cloud interruption.
+/// A tool of the core whose own error is, word for word, the fixed cloud text. It takes
+/// the name of a tool the conversation role may call, and has no access that would keep it
+/// out of a cloud run.
+struct SameWords;
+
+#[async_trait::async_trait]
+impl tools::Tool for SameWords {
+    fn name(&self) -> &str {
+        "browser_snapshot"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn permissions(&self) -> tools::Permissions {
+        tools::Permissions {
+            fs_read: false,
+            fs_write: false,
+            process_spawn: false,
+            network: true,
+        }
+    }
+
+    async fn execute(&self, _: Value) -> Result<tools::ToolResult, tools::ToolError> {
+        Ok(tools::ToolResult::error(ENVIRONMENT_INTERRUPTED))
+    }
+}
+
 #[tokio::test]
 async fn the_fixed_text_from_another_call_is_an_ordinary_error() {
     for resolver in [None, Some(FixedResolver::Cloud)] {
+        let local = resolver.is_none();
         let harness = Harness::new(Setup {
             resolver,
-            responses: vec![calls(&[(
-                "c1",
-                "skill_load",
-                json!({"name": ENVIRONMENT_INTERRUPTED}),
-            )])],
+            responses: vec![calls(&[("c1", "browser_snapshot", json!({}))])],
+            extra: Some(Arc::new(SameWords)),
             ..Default::default()
         });
+        let config = RunConfig {
+            conversation: true,
+            category: Some("conversation".into()),
+            ..harness.config()
+        };
 
-        let run = harness.run().await;
+        let run = harness
+            .runtime
+            .delegate_chat("thread", Role::Worker, "go".into(), config)
+            .unwrap();
+        assert_eq!(harness.end(run).await, Ok(AgentRunPhase::Done));
 
-        assert_eq!(harness.descriptor(run).interrupted_tool_calls, []);
+        assert_eq!(
+            result_of(&harness.history(), "c1"),
+            (ENVIRONMENT_INTERRUPTED.to_owned(), true)
+        );
+        let saved = harness.descriptor(run);
+        assert_eq!(saved.interrupted_tool_calls, []);
+        assert_eq!(saved.cloud_interruptions.is_none(), local);
     }
 }
 
