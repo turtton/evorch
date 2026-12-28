@@ -29,14 +29,17 @@ use workbench_protocol::commands::{
 use workbench_protocol::envelope::{Provenance, Surface};
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::{
-    ClientId, OperationId, ProjectId, SessionId, SubmissionId, ThreadId,
+    ClientId, OperationId, ProjectId, QuestionGroupId, SessionId, SubmissionId, ThreadId,
 };
+use workbench_protocol::lane_attention::LaneId;
 use workbench_protocol::namespaces::pull_requests::{
     ChangeAutoFixDestination, LinkPullRequest, PullRequestOperationView, PullRequestsCommand,
     PullRequestsEvent, PullRequestsQuery, PullRequestsReply, PullRequestsResult,
     RefreshPullRequest, RequestManualNotice, ResetAutoFixBudget, SetAutoFix, ThreadPullRequest,
     UnlinkPullRequest,
 };
+use workbench_protocol::namespaces::questions::QuestionGroupContextQuery;
+use workbench_protocol::namespaces::{LanesQuery, QuestionsQuery};
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
 use workbench_protocol::wire::Revision;
@@ -233,17 +236,48 @@ fn marker_count(request: &serde_json::Value) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_request_commands_and_one_auto_fix_notice_keep_the_sent_prefix_on_the_production_wire()
 {
-    scenario(false).await;
+    scenario(false, false).await;
 }
 
 /// The same conversation with the global automatic switch off: the only notice
 /// is the manual one the person asks for, sent twice under one operation id.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manual_notice_asked_for_twice_keeps_the_sent_prefix_on_the_production_wire() {
-    scenario(true).await;
+    scenario(true, false).await;
 }
 
-async fn scenario(manual: bool) {
+/// The same conversation with the screen's two reads that resolve report references made
+/// between its turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_report_references_between_turns_keeps_the_sent_prefix_on_the_production_wire() {
+    scenario(true, true).await;
+}
+
+/// GetLane and GroupContext as the Web screen sends them. This conversation has no lane, so
+/// both pass through reference preparation and find nothing.
+fn read_report_references(core: &BootstrappedHost) {
+    for query in [
+        Query::Lanes(LanesQuery::GetLane {
+            lane_id: LaneId::new("no-lane").unwrap(),
+        }),
+        Query::Questions(QuestionsQuery::GetQuestionGroupContext(
+            QuestionGroupContextQuery {
+                thread: thread(),
+                group_id: QuestionGroupId::new("no-group").unwrap(),
+            },
+        )),
+    ] {
+        let error = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(&SessionId::new("pr-cache").unwrap(), &query, &web())
+            .unwrap_err();
+        assert_eq!(error.code, workbench_protocol::ErrorCode::NotFound);
+    }
+}
+
+async fn scenario(manual: bool, read_references: bool) {
     let project = cache::Project::new();
     let provider = cache::Provider::new().await;
     let config = cache::configuration(&provider);
@@ -362,6 +396,9 @@ async fn scenario(manual: bool) {
     };
     cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
     assert_eq!(provider.requests().len(), 1);
+    if read_references {
+        read_report_references(&core);
+    }
     let before = read(&core);
 
     // Link under a held fetch; the run's push is observed while it is held.

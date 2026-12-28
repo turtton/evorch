@@ -20,6 +20,9 @@ use workbench_protocol::namespaces::questions::QuestionGroupContextQuery;
 use workbench_protocol::namespaces::{LanesQuery, QuestionsQuery};
 use workbench_web::{WebSession, WorkbenchBackend};
 
+#[path = "report_refs/scenarios.rs"]
+mod scenarios;
+
 /// A 1x1 PNG.
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -34,6 +37,7 @@ const UNKNOWN_ARTIFACT: &str = "artifact-00000000000000000000000000000000";
 /// L2 made its own artifact and linked pull request 8.
 struct World {
     core: Core,
+    source: Arc<FakePullRequestSource>,
     lead: RunId,
     l1: runtime::lanes::LaneOpened,
     l2: runtime::lanes::LaneOpened,
@@ -149,24 +153,36 @@ impl Core {
         }
     }
 
-    /// The person links `owner/repo#number` to `thread`; returns once its first fetch is stored.
-    async fn link(&mut self, source: &FakePullRequestSource, thread: &str, number: u64) {
-        source.push_ok(&key(number), fetched(number));
-        let mut client = self.client();
+    /// The person links `owner/repo#number` to `thread`.
+    fn send_link(&self, thread: &str, number: u64) {
         let PullRequestsReply::Thread(view) = self.pull_requests(thread) else {
             panic!("a thread view was expected");
         };
+        let operation = format!("link-{thread}-{number}-{}", view.lifecycle_revision.0);
         self.request(
-            &format!("link-{number}"),
+            &operation,
             RequestBody::Command(Command::PullRequests(PullRequestsCommand::LinkPullRequest(
                 LinkPullRequest {
-                    operation_id: OperationId::new(format!("link-{thread}-{number}")).unwrap(),
+                    operation_id: OperationId::new(operation.clone()).unwrap(),
                     thread: ThreadId::new(thread).unwrap(),
                     locator: format!("owner/repo#{number}"),
                     expected_revision: view.lifecycle_revision,
                 },
             ))),
         );
+    }
+
+    /// Links the pull request the source answers with; returns once its first fetch is stored.
+    async fn link(
+        &mut self,
+        source: &FakePullRequestSource,
+        thread: &str,
+        answer: FetchedPullRequest,
+    ) {
+        let number = answer.requested.number;
+        source.push_ok(&key(number), answer);
+        let mut client = self.client();
+        self.send_link(thread, number);
         loop {
             let PullRequestsReply::Thread(view) = self.pull_requests(thread) else {
                 panic!("a thread view was expected");
@@ -210,7 +226,14 @@ impl Core {
             .backend
             .handle_request(&session, envelope, context)
             .await;
-        assert_eq!(desktop.result, web.result);
+        // A lane's activity time moves while its runs work; the report a read shows does not.
+        let shown = |result: &ReplyResult| match result {
+            ReplyResult::Success(ReplyPayload::Query(QueryReply::Lanes(
+                workbench_protocol::namespaces::LanesReply::Lane(detail),
+            ))) => serde_json::to_value(&detail.latest_report).unwrap(),
+            other => serde_json::to_value(other).unwrap(),
+        };
+        assert_eq!(shown(&desktop.result), shown(&web.result));
         desktop.result
     }
 
@@ -308,11 +331,12 @@ impl World {
 
         let mine = capture(&mut core, l1.root_run_id, "l1", &["shot.png", "page.html"]).await;
         let other = capture(&mut core, l2.root_run_id, "l2", &["other.html"]).await;
-        core.link(&source, &l1.thread_id, 7).await;
-        core.link(&source, &l2.thread_id, 8).await;
+        core.link(&source, &l1.thread_id, fetched(7)).await;
+        core.link(&source, &l2.thread_id, fetched(8)).await;
 
         let mut world = Self {
             core,
+            source,
             lead,
             l1,
             l2,

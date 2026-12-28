@@ -195,6 +195,39 @@ fn a_deleted_owner_has_neither_its_artifact_nor_its_link_while_another_keeps_its
 }
 
 #[test]
+fn an_artifact_resolves_only_while_its_owners_project_is_at_the_recorded_root() {
+    let store = Store::new(&["l1"]);
+    store.artifact("l1", ARTIFACT);
+    let recorded = store.dir.path().to_path_buf();
+    for (root, admitted) in [
+        (Some(recorded.clone()), true),
+        (Some(recorded.join("moved")), false),
+        (None, false),
+    ] {
+        let root_of = |_: &ProjectId| root.clone();
+        let scope = RefScope {
+            owner: "l1",
+            root_of: &root_of,
+        };
+        let mut collector = Collector::default();
+        let entry = store
+            .db
+            .read_snapshot(|db| collector.collect(db, &scope, &file(ARTIFACT), true, &None))
+            .unwrap();
+        let pending = &collector.into_entries()[entry];
+        if admitted {
+            assert!(matches!(pending, Pending::Artifact { .. }), "{root:?}");
+        } else {
+            assert_eq!(
+                reason(pending),
+                Some(RefUnavailableReason::NotFound),
+                "{root:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_claim_of_one_target_shares_one_entry() {
     let store = Store::new(&["l1"]);
     store.artifact("l1", ARTIFACT);
