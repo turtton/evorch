@@ -6,6 +6,12 @@
 //! ones the close command carries; a lane that moved since is refused by the ledger and
 //! nothing is recorded. The dialog never sends a close again by itself.
 //!
+//! A press on the confirmation sends nothing yet ([`CloseDialog::confirm`]): the lane is read once
+//! more, and the close is sent only if that read says exactly what the person confirmed. Whatever
+//! else happens first (another answer, no answer, an announced change, a lost connection) drops
+//! the press, and they have to confirm again. The ledger compares its revisions only, so what
+//! moves none of them between that read and the record is not noticed.
+//!
 //! The preview follows the lane: a change the core announces, and a close the ledger refused as
 //! stale, read it again without being asked. The questions its runs leave open and whether one of
 //! them works are part of it and move no revision of the lane, so the ledger would accept a close
@@ -91,6 +97,17 @@ pub(super) struct CloseDialog {
     /// What the preview shows changed then: the answer on its way may be from before it, so it is
     /// not decided on either.
     moved_since: bool,
+    /// What the person confirmed, until it is sent or dropped.
+    intent: Option<Intent>,
+}
+
+/// A close the person confirmed on the preview they saw ([`CloseDialog::seen`]), which stays the
+/// one to compare with: another can only be acknowledged once the intent is gone.
+#[derive(Debug, Clone)]
+struct Intent {
+    order: CloseLane,
+    /// A read made after the press said what the person saw.
+    checked: bool,
 }
 
 impl CloseDialog {
@@ -110,6 +127,37 @@ impl CloseDialog {
             reading: false,
             changed_since: false,
             moved_since: false,
+            intent: None,
+        }
+    }
+
+    /// The person confirms what is shown. It is read once more first; a read already under way was
+    /// made before the press, so its answer is not waited for.
+    pub(super) fn confirm(&mut self, sending: bool) {
+        let Some(order) = self.order(sending) else {
+            return;
+        };
+        self.notice = None;
+        self.intent = Some(Intent {
+            order,
+            checked: false,
+        });
+        self.read_seq += 1;
+        self.reading = false;
+        self.read_due = true;
+    }
+
+    /// The confirmed close to send now, given out once.
+    pub(super) fn take_checked(&mut self) -> Option<CloseLane> {
+        self.intent
+            .take_if(|intent| intent.checked)
+            .map(|intent| intent.order)
+    }
+
+    /// Forgets what the person confirmed, and says that nothing was sent.
+    pub(super) fn drop_intent(&mut self) {
+        if self.intent.take().is_some() {
+            self.notice = Some(lane_widgets::NOT_SENT_NOTICE.to_owned());
         }
     }
 
@@ -117,6 +165,7 @@ impl CloseDialog {
     /// on screen until the answer comes; `moved` is whether it is known to be outdated, and then
     /// nothing is confirmed on it.
     pub(super) fn read_again(&mut self, moved: bool) {
+        self.drop_intent();
         self.stale |= moved;
         if self.reading {
             self.changed_since = true;
@@ -128,6 +177,7 @@ impl CloseDialog {
 
     /// Asks for the preview again and shows none until it comes: what was read is not relied on.
     pub(super) fn start_over(&mut self) {
+        self.drop_intent();
         self.phase = ClosePhase::Loading;
         self.read_due = true;
         self.changed_since = false;
@@ -161,6 +211,11 @@ impl CloseDialog {
             }
             Err(reason) => ClosePhase::Unavailable(reason),
         };
+        let as_seen = matches!(self.phase, ClosePhase::Loaded(_)) && !self.needs_acknowledgement();
+        match &mut self.intent {
+            Some(intent) if as_seen => intent.checked = true,
+            _ => self.drop_intent(),
+        }
         if std::mem::take(&mut self.changed_since) {
             self.read_due = true;
         }
@@ -216,6 +271,9 @@ impl CloseDialog {
         if sending {
             return Some("Waiting for the close result…".to_owned());
         }
+        if self.intent.is_some() {
+            return Some(lane_widgets::CHECKING_BLOCKER.to_owned());
+        }
         if self.stale {
             return Some(lane_widgets::STALE_BLOCKER.to_owned());
         }
@@ -249,7 +307,7 @@ impl CloseDialog {
     }
 
     /// The command for what is shown now: the revisions and the Ready are the preview's.
-    pub(super) fn order(&self, sending: bool) -> Option<CloseLane> {
+    fn order(&self, sending: bool) -> Option<CloseLane> {
         let ClosePhase::Loaded(preview) = &self.phase else {
             return None;
         };

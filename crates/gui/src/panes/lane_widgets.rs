@@ -40,6 +40,9 @@ pub const NOTE_LABEL: &str = "Reason (required)";
 pub const STALE_BLOCKER: &str =
     "The lane changed after this screen was read. It is being read again.";
 
+/// Why the confirmation waits after it was pressed: the lane is read once more before it is sent.
+pub const CHECKING_BLOCKER: &str = "Checking that the lane is still as shown…";
+
 /// Shown when the lane was read again and is not what the person saw before.
 pub const CHANGED_WARNING: &str =
     "The lane changed while this screen was open. What is shown above is its state now.";
@@ -55,6 +58,9 @@ pub const REASON_TOO_LONG: &str = "The reason is too long.";
 
 /// What a refused close says when the lane moved after the screen was read.
 pub const STALE_NOTICE: &str = "The lane changed after this screen was read; nothing was recorded. Check its current state and decide again.";
+
+/// What a confirmed close says when it was not sent, as the lane was not found to be as shown.
+pub const NOT_SENT_NOTICE: &str = "The lane could not be confirmed to be as it was shown; nothing was sent. Check its current state and decide again.";
 
 /// Why the confirmation has nothing to record: a close already stands.
 #[must_use]

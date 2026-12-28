@@ -1028,12 +1028,13 @@ async fn a_detach_reaches_the_lead_that_detached_the_lane_and_the_lane_thread_wh
 }
 
 /// What the close dialog of a lane relies on: its preview counts a question that no client is told
-/// of, because it is not for the user, and the end of the call that asked it is announced.
+/// of, because it is not for the user, and the committed row of the call that asked it names the
+/// tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_childs_question_to_its_parent_reaches_clients_as_a_call_and_is_counted_when_it_ends() {
+async fn a_childs_question_to_its_parent_reaches_clients_as_a_committed_call_and_is_counted_then() {
     use workbench_protocol::events::UiEvent;
     use workbench_protocol::namespaces::{
-        ExecutionEvent, LanesQuery, LanesReply, QuestionsEvent, lanes::LaneClosePreview,
+        ConversationEvent, LanesQuery, LanesReply, QuestionsEvent, lanes::LaneClosePreview,
     };
 
     let mut core = Core::open().await;
@@ -1089,7 +1090,7 @@ async fn a_childs_question_to_its_parent_reaches_clients_as_a_call_and_is_counte
     let before = preview(&core);
     assert_eq!(before.open_question_count, 0);
 
-    // A run's calls are announced once the projection holds the run.
+    // A run's rows are announced once the projection holds the run.
     core.boot
         .host
         .lock()
@@ -1098,6 +1099,8 @@ async fn a_childs_question_to_its_parent_reaches_clients_as_a_call_and_is_counte
         .refresh()
         .unwrap();
     let mut client = core.client();
+    // The child stays at work after the call, so that whether it works does not change either.
+    let next_call = core.hold_next_call(child);
     first_call.release.notify_one();
     let not_announced = |event: &UiEvent| {
         assert!(
@@ -1108,43 +1111,31 @@ async fn a_childs_question_to_its_parent_reaches_clients_as_a_call_and_is_counte
             "{event:?}"
         );
     };
-    let call = client
-        .until("the start of ask_user", |event| {
-            not_announced(event);
-            match event {
-                UiEvent::Execution(ExecutionEvent::ToolStarted { tool })
-                    if tool.tool_name == "ask_user" =>
-                {
-                    assert_eq!(tool.run.as_str(), child.to_string());
-                    assert_eq!(tool.thread.as_str(), lane.thread_id);
-                    Some(tool.call_id.clone())
-                }
-                _ => None,
-            }
-        })
-        .await;
     client
-        .until("the end of ask_user", |event| {
+        .until("the committed row of ask_user", |event| {
             not_announced(event);
-            match event {
-                UiEvent::Execution(ExecutionEvent::ToolFinished {
-                    thread,
-                    run,
-                    call_id,
-                    ..
-                }) if *call_id == call => {
-                    assert_eq!(run.as_str(), child.to_string());
-                    assert_eq!(thread.as_str(), lane.thread_id);
-                    Some(())
-                }
-                _ => None,
-            }
+            let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = event
+            else {
+                return None;
+            };
+            let tool = message.tool.as_ref()?;
+            (tool.tool_name == "ask_user").then(|| {
+                assert_eq!(message.run.as_str(), child.to_string());
+                assert_eq!(message.thread.as_str(), lane.thread_id);
+            })
         })
         .await;
     let after = preview(&core);
     assert_eq!(after.open_question_count, 1);
-    assert_eq!(after.management_revision, before.management_revision);
-    assert_eq!(after.request_revision, before.request_revision);
+    assert_eq!(
+        LaneClosePreview {
+            open_question_count: 0,
+            ..after
+        },
+        before,
+        "nothing else the dialog shows, and no revision a close names, tells of it"
+    );
+    next_call.release.notify_one();
     core.boot.shutdown().await.unwrap();
 }
 

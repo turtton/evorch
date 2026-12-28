@@ -45,6 +45,7 @@ use crate::theme::widgets::{accessible, empty_state, ghost, icon_text, soft_fram
 use egui::{Align, Layout};
 use workbench_protocol::{
     commands::{Command, CommandResult},
+    conversation::ConversationEvent,
     errors::ErrorCode,
     events::UiEvent,
     handshake::Capability,
@@ -413,13 +414,7 @@ pub struct LanesFeature {
     /// What that ask came to: the selection epoch it was made at, and the lane's thread
     /// (`None`: the ledger has no such lane, or could not say).
     link_outcome: Option<(u64, Option<ThreadId>)>,
-    /// The calls under way of [`QUESTION_TOOLS`], by run and call: their end does not say which
-    /// tool it was.
-    question_calls: BTreeSet<(RunId, String)>,
 }
-
-/// The tools that raise or answer a question: a run asks, its parent or the lane's lead answers.
-const QUESTION_TOOLS: [&str; 3] = ["ask_user", "answer_subagent_question", "lane_answer"];
 
 struct LinkAsk {
     lane: LaneId,
@@ -596,12 +591,22 @@ impl LanesFeature {
         (of_thread || known.is_some_and(also)).then_some(dialog)
     }
 
+    /// The open close dialog, if `thread` leads its lane. While no list has said who does, any may.
+    fn close_led_by(&mut self, thread: &ThreadId) -> Option<&mut close::CloseDialog> {
+        let dialog = self.close.as_mut()?;
+        let known = self.directory.values().find(|l| l.lane_id == dialog.lane);
+        known
+            .is_none_or(|l| l.lead_thread_id.as_ref() == Some(thread))
+            .then_some(dialog)
+    }
+
     /// Follows what the close dialog shows and no lane event announces: the questions the lane's
     /// runs leave open and whether one of its runs works.
     ///
     /// The core announces a question only once it is for the user. The preview counts every one,
-    /// also a child run's that waits for its parent or the lead: for those the end of the call
-    /// that raised or answered it is the signal, as the question is stored by then.
+    /// also a child run's that waits for its parent or the lead: for those the committed row of
+    /// the call that raised or answered it is the signal, as the question is stored by then. A
+    /// call that failed may have stored some of it, so it counts as well.
     fn follow_runs(&mut self, event: &UiEvent) {
         match event {
             UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
@@ -612,25 +617,16 @@ impl LanesFeature {
                     dialog.read_again(true);
                 }
             }
-            UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) => {
-                if QUESTION_TOOLS.contains(&tool.tool_name.as_str()) {
-                    self.question_calls
-                        .insert((tool.run.clone(), tool.call_id.clone()));
-                }
-            }
-            UiEvent::Execution(ExecutionEvent::ToolFinished {
-                thread,
-                run,
-                call_id,
-                ..
-            }) => {
-                let asked = self.question_calls.remove(&(run.clone(), call_id.clone()));
-                // The lead answers from its own thread.
-                let lead = Some(thread);
-                if asked
-                    && let Some(dialog) =
-                        self.close_of(thread, |l| l.lead_thread_id.as_ref() == lead)
-                {
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                let tool = message.tool.as_ref().map(|tool| tool.tool_name.as_str());
+                let dialog = match tool {
+                    Some("ask_user" | "answer_subagent_question") => {
+                        self.close_of(&message.thread, |_| false)
+                    }
+                    Some("lane_answer") => self.close_led_by(&message.thread),
+                    _ => None,
+                };
+                if let Some(dialog) = dialog {
                     dialog.read_again(true);
                 }
             }
@@ -919,6 +915,18 @@ impl LanesFeature {
         }
     }
 
+    /// Sends the close the person confirmed, once a read made after the press found the lane to be
+    /// what they confirmed.
+    fn send_close(&mut self, ctx: &mut FeatureContext<'_>) {
+        if let Some(dialog) = &mut self.close
+            && let Some(order) = dialog.take_checked()
+        {
+            let generation = dialog.generation;
+            let tag = self.tag(Pending::CloseCommand { generation });
+            ctx.command(tag, Command::Lanes(LanesCommand::CloseLane(order)));
+        }
+    }
+
     /// The reads of the tab: the lead's lanes, its detached lanes, the opened lane and the
     /// lead's root run.
     fn read_tab(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -989,12 +997,8 @@ impl LanesFeature {
         };
         match close::draw(ui.ctx(), dialog, sending) {
             Some(close::DialogAction::Confirm) => {
-                if let Some(order) = dialog.order(sending) {
-                    let generation = dialog.generation;
-                    dialog.notice = None;
-                    let tag = self.tag(Pending::CloseCommand { generation });
-                    ctx.command(tag, Command::Lanes(LanesCommand::CloseLane(order)));
-                }
+                dialog.confirm(sending);
+                self.read_close(ctx);
             }
             Some(close::DialogAction::Acknowledge) => dialog.acknowledge(),
             Some(close::DialogAction::Retry) => dialog.read_again(false),
@@ -1808,6 +1812,10 @@ impl Feature for LanesFeature {
         }
         self.pending
             .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
+        // Nor is a close that was confirmed but not sent carried over to the next session.
+        if let Some(dialog) = &mut self.close {
+            dialog.drop_intent();
+        }
     }
 
     fn reset(&mut self) {
@@ -1835,7 +1843,6 @@ impl Feature for LanesFeature {
         self.missing.clear();
         self.unreadable.clear();
         self.lookups.clear();
-        self.question_calls.clear();
         // What a drag read came from the core before the cut was replaced: it is not sent.
         self.moving = None;
         // A conversation link the person pressed is kept, sent or not (and so is its answer
@@ -1849,16 +1856,19 @@ impl Feature for LanesFeature {
             card.root.follow(Some(card.lead.clone()));
         }
         // What the dialog showed came from the core: it is read again, and nothing is sent
-        // from the old reading. A close that was sent keeps its tag.
+        // from the old reading, confirmed or not. A close that was sent keeps its tag.
         if let Some(dialog) = &mut self.close {
             dialog.start_over();
         }
     }
 
-    /// The questions and the runs too: the close dialog shows what a lane's runs leave open and
-    /// whether one works, and neither moves the lane.
+    /// The questions, the runs and their calls too: the close dialog shows what a lane's runs
+    /// leave open and whether one works, and neither moves the lane.
     fn listens_to(&self, namespace: &str) -> bool {
-        matches!(namespace, "lanes" | "questions" | "execution")
+        matches!(
+            namespace,
+            "lanes" | "questions" | "execution" | "conversation"
+        )
     }
 
     fn event(&mut self, event: &UiEvent) {
@@ -1955,6 +1965,7 @@ impl Feature for LanesFeature {
         if !ctx.reads_held() {
             self.read_card(ctx);
             self.read_lookups(ctx);
+            self.send_close(ctx);
             self.read_close(ctx);
         }
         if visibility.is_visible() {

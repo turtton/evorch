@@ -412,7 +412,15 @@ fn a_discard_from_a_lane_threads_menu_is_cancelled_or_sent_with_its_reason() {
         .harness
         .get_by_role_and_label(Role::Button, "Discard lane")
         .click();
-    let (_, others) = screen.settle_lanes();
+    let (queries, others) = screen.settle_lanes();
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|query| matches!(query, Query::Lanes(LanesQuery::GetLaneClosePreview { .. })))
+            .count(),
+        1,
+        "the lane is read once more before the close is sent"
+    );
     let [LanesCommand::CloseLane(close)] = lanes_commands(&others)[..] else {
         panic!("one close was expected: {}", others.len());
     };
