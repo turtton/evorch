@@ -639,9 +639,11 @@ pub(crate) async fn run_agent(
         .as_ref()
         .map(|restored| restored.project_rule_injections.clone())
         .unwrap_or_default();
-    let cloud_ledger = restored
-        .as_ref()
-        .and_then(|restored| restored.cloud_interruptions.clone());
+    // Not a closure: the dylint baseline tells this function's closures apart by their order.
+    let cloud_ledger = match &restored {
+        Some(restored) => restored.cloud_interruptions.clone(),
+        None => None,
+    };
     let history_only = task.start == RunStart::Resume;
     let prompt_after_recovery_waits = !history_only
         && !recovery_waits.is_empty()
