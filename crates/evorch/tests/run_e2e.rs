@@ -1,7 +1,7 @@
 //! The `evorch run` binary is a client of the core (ADR 0045 §10): it never
 //! opens the configuration database or builds a runtime. What it does once it
 //! meets a core (the invocation, Ctrl-C, questions, exit codes) is tested
-//! against a real core in `crates/core-client-e2e/tests/run_cli.rs`.
+//! against a real core in `crates/core-client-e2e/tests/run_suite/run_cli.rs`.
 //!
 //! A command line the CLI refuses is refused before it looks for a core, so
 //! these runs start no core and reach no provider.

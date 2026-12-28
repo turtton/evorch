@@ -223,3 +223,24 @@ providers standalone image_generation_contract contract-filter
 providers standalone request_turn_context contract-filter
 providers standalone responses_encrypted_replay contract-filter
 providers standalone round_trip path-bound
+
+core-client-e2e suite chat_suite
+core-client-e2e suite history_suite
+core-client-e2e suite run_suite
+core-client-e2e suite screens_suite
+core-client-e2e suite status_suite
+core-client-e2e suite wording_suite
+core-client-e2e standalone agent_observation_gui ci-named
+core-client-e2e standalone custom_fast_settings process-env
+core-client-e2e standalone default_gui_cache contract-filter
+core-client-e2e standalone display_measure process-env
+core-client-e2e standalone epoch_log_correlation global-tracing
+core-client-e2e standalone execution_teams_lanes contract-filter
+core-client-e2e standalone gui_pull_request_cache contract-filter
+core-client-e2e standalone hosted_gateway_settings process-env
+core-client-e2e standalone maintenance_cli exact-reexec
+core-client-e2e standalone preview_cef exact-reexec
+core-client-e2e standalone product_core_admin ci-named
+core-client-e2e standalone public_restart_native pinned
+core-client-e2e standalone read_image_card cwd
+core-client-e2e standalone update_restart contract-filter

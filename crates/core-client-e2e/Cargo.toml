@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# Every integration test target is listed below (scripts/test-layout.txt).
+autotests = false
 
 # The mock MCP server of the screen test: the same native peer the core's own
 # tests use, built here so that this package's tests can start it
@@ -14,10 +16,6 @@ path = "../evorch-core/tests/support/mcp_peer.rs"
 test = false
 bench = false
 
-[[test]]
-name = "public_restart_native"
-path = "tests/public_restart_native.rs"
-
 [[bin]]
 name = "e2e-update-gui"
 path = "src/update_gui.rs"
@@ -25,12 +23,84 @@ test = false
 bench = false
 
 [[test]]
-name = "update_restart"
-path = "tests/update_restart.rs"
+name = "agent_observation_gui"
+path = "tests/agent_observation_gui.rs"
+
+[[test]]
+name = "chat_suite"
+path = "tests/chat_suite/main.rs"
+
+[[test]]
+name = "custom_fast_settings"
+path = "tests/custom_fast_settings.rs"
 
 [[test]]
 name = "default_gui_cache"
 path = "tests/default_gui_cache.rs"
+
+[[test]]
+name = "display_measure"
+path = "tests/display_measure.rs"
+
+[[test]]
+name = "epoch_log_correlation"
+path = "tests/epoch_log_correlation.rs"
+
+[[test]]
+name = "execution_teams_lanes"
+path = "tests/execution_teams_lanes.rs"
+
+[[test]]
+name = "gui_pull_request_cache"
+path = "tests/gui_pull_request_cache.rs"
+
+[[test]]
+name = "history_suite"
+path = "tests/history_suite/main.rs"
+
+[[test]]
+name = "hosted_gateway_settings"
+path = "tests/hosted_gateway_settings.rs"
+
+[[test]]
+name = "maintenance_cli"
+path = "tests/maintenance_cli.rs"
+
+[[test]]
+name = "preview_cef"
+path = "tests/preview_cef.rs"
+
+[[test]]
+name = "product_core_admin"
+path = "tests/product_core_admin.rs"
+
+[[test]]
+name = "public_restart_native"
+path = "tests/public_restart_native.rs"
+
+[[test]]
+name = "read_image_card"
+path = "tests/read_image_card.rs"
+
+[[test]]
+name = "run_suite"
+path = "tests/run_suite/main.rs"
+
+[[test]]
+name = "screens_suite"
+path = "tests/screens_suite/main.rs"
+
+[[test]]
+name = "status_suite"
+path = "tests/status_suite/main.rs"
+
+[[test]]
+name = "update_restart"
+path = "tests/update_restart.rs"
+
+[[test]]
+name = "wording_suite"
+path = "tests/wording_suite/main.rs"
 
 [dependencies]
 serde_json = { workspace = true }
