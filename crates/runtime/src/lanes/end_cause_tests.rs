@@ -172,7 +172,8 @@ async fn a_childs_storage_error_is_read_after_a_restart_until_the_child_ends_aga
         tool_result(&model, lead, "wait").is_some() && waiting(&rt2, lead)
     })
     .await;
-    let (waited, _) = tool_result(&model, lead, "wait").unwrap();
+    let (waited, failed) = tool_result(&model, lead, "wait").unwrap();
+    assert!(!failed, "{waited}");
     assert!(waited.contains(CAUSE), "{waited}");
     assert!(waited.contains(SAVED_END_CAUSE_PREFIX), "{waited}");
     assert!(!waited.contains("wait_saved_not_restored"), "{waited}");
