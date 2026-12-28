@@ -1689,11 +1689,7 @@ fn activity_lines_are_theme_text_without_a_picture_and_white_over_one() {
     let normal = "open https://example.test/a";
     let failed = "click Submit failed: element not found";
     let blocked = "blocked https://tracker.example/pixel";
-    for preset in [
-        ThemePreset::Graphite,
-        ThemePreset::HighContrast,
-        ThemePreset::TokyoNight,
-    ] {
+    for preset in ThemePreset::ALL {
         let (palette, error) = (preset.palette(), visuals_for(preset).error_fg_color);
         let mut rig = Rig::new(&["run-1"]);
         install_preset(&rig.harness.ctx, preset);

@@ -103,6 +103,67 @@ impl Palette {
         }
     }
 
+    /// Catppuccin Mocha: the official colours (`palette.json` 1.8.0 of
+    /// <https://github.com/catppuccin/palette>) in the roles of the official style guide
+    /// (`docs/style-guide.md` of <https://github.com/catppuccin/catppuccin>). A colour the
+    /// palette does not name is an official colour at the stated opacity over Base.
+    pub const fn catppuccin_mocha() -> Self {
+        const BASE: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x2e);
+        const MANTLE: Color32 = Color32::from_rgb(0x18, 0x18, 0x25);
+        const CRUST: Color32 = Color32::from_rgb(0x11, 0x11, 0x1b);
+        const SURFACE_0: Color32 = Color32::from_rgb(0x31, 0x32, 0x44);
+        const SURFACE_1: Color32 = Color32::from_rgb(0x45, 0x47, 0x5a);
+        const SUBTEXT_0: Color32 = Color32::from_rgb(0xa6, 0xad, 0xc8);
+        const TEXT: Color32 = Color32::from_rgb(0xcd, 0xd6, 0xf4);
+        const LAVENDER: Color32 = Color32::from_rgb(0xb4, 0xbe, 0xfe);
+        const BLUE: Color32 = Color32::from_rgb(0x89, 0xb4, 0xfa);
+        const SAPPHIRE: Color32 = Color32::from_rgb(0x74, 0xc7, 0xec);
+        const SKY: Color32 = Color32::from_rgb(0x89, 0xdc, 0xeb);
+        const GREEN: Color32 = Color32::from_rgb(0xa6, 0xe3, 0xa1);
+        const YELLOW: Color32 = Color32::from_rgb(0xf9, 0xe2, 0xaf);
+        const RED: Color32 = Color32::from_rgb(0xf3, 0x8b, 0xa8);
+        const MAUVE: Color32 = Color32::from_rgb(0xcb, 0xa6, 0xf7);
+        const PINK: Color32 = Color32::from_rgb(0xf5, 0xc2, 0xe7);
+        // Overlay 2 at 25%: the guide's selection background (20% - 30%).
+        const SELECTION: Color32 = Color32::from_rgb(0x3b, 0x3d, 0x4f);
+        Self {
+            CANVAS: BASE,
+            SURFACE: MANTLE,
+            SURFACE_RAISED: SURFACE_0,
+            // Menus and windows are a secondary pane (darker than Base), not a lighter Surface:
+            // muted and red text fall under 4.5:1 on Surface 1.
+            OVERLAY: MANTLE,
+            TEXT,
+            TEXT_MUTED: SUBTEXT_0,
+            BORDER: SURFACE_1,
+            INPUT: CRUST,
+            ACCENT: BLUE,
+            ACCENT_FG: BASE,
+            // Surface 0 at 50%, as the official VS Code port hovers a list row.
+            HOVER_ROW: Color32::from_rgb(0x28, 0x28, 0x39),
+            ACTIVE_ROW: SELECTION,
+            SELECTED_ROW: SELECTION,
+            ERROR: RED,
+            ERROR_FG: RED,
+            // Semantic surfaces: 85% Base + 15% of the foreground, rounded in sRGB.
+            ERROR_SURFACE: Color32::from_rgb(0x3e, 0x2e, 0x40),
+            WARNING: YELLOW,
+            WARNING_FG: YELLOW,
+            WARNING_SURFACE: Color32::from_rgb(0x3f, 0x3b, 0x41),
+            SUCCESS: GREEN,
+            INFO: SAPPHIRE,
+            RUNNING: SKY,
+            WAITING: LAVENDER,
+            QUESTION_FG: PINK,
+            QUESTION_SURFACE: Color32::from_rgb(0x3e, 0x37, 0x4a),
+            UNREAD_FG: BLUE,
+            UNREAD_SURFACE: Color32::from_rgb(0x2e, 0x35, 0x4d),
+            EXTERNAL_WORKING_FG: MAUVE,
+            EXTERNAL_WORKING_SURFACE: Color32::from_rgb(0x38, 0x32, 0x4c),
+            MERGED_FG: MAUVE,
+        }
+    }
+
     pub const fn graphite() -> Self {
         Self {
             CANVAS: Color32::from_rgb(0x0a, 0x0a, 0x0a),
@@ -398,7 +459,11 @@ mod tests {
 
     #[test]
     fn status_colors_are_distinct_in_every_preset() {
-        for p in [Palette::graphite(), Palette::tokyo_night()] {
+        for p in [
+            Palette::graphite(),
+            Palette::tokyo_night(),
+            Palette::catppuccin_mocha(),
+        ] {
             let colors = [
                 p.ACCENT,
                 p.TEXT_MUTED,

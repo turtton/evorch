@@ -785,7 +785,11 @@ mod tests {
             selected_text_color(&visuals_for(ThemePreset::Graphite), on_accent),
             on_accent
         );
-        for preset in [ThemePreset::TokyoNight, ThemePreset::HighContrast] {
+        for preset in [
+            ThemePreset::TokyoNight,
+            ThemePreset::HighContrast,
+            ThemePreset::CatppuccinMocha,
+        ] {
             let visuals = visuals_for(preset);
             assert_eq!(
                 selected_text_color(&visuals, on_accent),
