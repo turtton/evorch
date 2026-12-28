@@ -124,6 +124,7 @@ fn restored_state() -> RestoredState {
         cache_observation: None,
         reasoning_pin: None,
         sdk_unsent_basis: false,
+        cloud_interruptions: None,
         admission_reservation: None,
         turn: None,
         boundary_pending: false,

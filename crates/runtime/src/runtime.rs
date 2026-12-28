@@ -204,6 +204,9 @@ pub(crate) struct Shared {
     pub(crate) quiesce: crate::quiesce::Coordinator,
     pub(crate) dispatch_tails: Arc<crate::quiesce::dispatch::DispatchTails>,
     pub(crate) stop_boundary: OnceLock<Arc<dyn crate::quiesce::StopBoundary>>,
+    /// Where bound runs execute their environment tools. Nothing in the product sets it.
+    #[cfg(unix)]
+    pub(crate) cloud_execution: OnceLock<crate::cloud_exec::CloudExecution>,
     pub(crate) thread_goals: Mutex<crate::thread_goals::ThreadGoals>,
     pub(crate) plan_authority: crate::conversation_plan::AuthorityGates,
     pub(crate) plan_links: crate::conversation_plan::link::PlanLinks,
@@ -1046,6 +1049,8 @@ impl AgentRuntime {
                 quiesce: Default::default(),
                 dispatch_tails: Arc::new(Default::default()),
                 stop_boundary: OnceLock::new(),
+                #[cfg(unix)]
+                cloud_execution: OnceLock::new(),
                 admissions: Mutex::new(HashMap::new()),
                 lane_admissions: Default::default(),
                 #[cfg(test)]
@@ -1532,6 +1537,8 @@ impl AgentRuntime {
                 quiesce: Default::default(),
                 dispatch_tails: Arc::new(Default::default()),
                 stop_boundary: OnceLock::new(),
+                #[cfg(unix)]
+                cloud_execution: OnceLock::new(),
                 admissions: Mutex::new(HashMap::new()),
                 lane_admissions: Default::default(),
                 #[cfg(test)]

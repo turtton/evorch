@@ -1245,7 +1245,11 @@ impl LoopState {
                 let mut lifecycle = lifecycle::WaveInterrupts::new(self);
                 for (index, id, name, input, call, web) in prepared_wave {
                     let args = call.normalized_args();
-                    if let Some(candidate) = crate::escalation_review::candidate(&name, args) {
+                    // The paths of an environment call name nothing on this machine.
+                    let environment = self.runs_in_environment(&name);
+                    if !environment
+                        && let Some(candidate) = crate::escalation_review::candidate(&name, args)
+                    {
                         verification_candidates.insert(index, candidate);
                     }
                     let metadata = lifecycle::PendingCall {
@@ -1259,6 +1263,7 @@ impl LoopState {
                         original_call_digest: provider_batch
                             .and_then(|batch| self.original_tool_use(batch, &id))
                             .and_then(|call| storage::recovery::restart::restart_digest(call).ok()),
+                        environment,
                     };
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
@@ -1273,6 +1278,9 @@ impl LoopState {
                                 biased;
                                 interrupt = cancel.wait_for(|interrupt| interrupt.is_interrupted()) => {
                                     let reason = match interrupt.ok().and_then(|value| value.kind()) {
+                                        // Dropping the call only asks the environment to
+                                        // cancel it; nothing says it has stopped.
+                                        _ if environment => crate::cloud_exec::ENVIRONMENT_INTERRUPTED,
                                         Some(InterruptKind::Stop) => "stopped",
                                         _ => "cancelled",
                                     };
@@ -1353,12 +1361,17 @@ impl LoopState {
                                 id,
                                 name,
                                 input,
+                                environment,
                                 ..
                             }) = pending.remove(&error.id())
                             {
                                 tracing::warn!(%error, %id, "tool task failed to return a result");
                                 // No normal result or teardown proof was returned by this task.
-                                let result = ToolResult::error("cancelled");
+                                let result = ToolResult::error(if environment {
+                                    crate::cloud_exec::ENVIRONMENT_INTERRUPTED
+                                } else {
+                                    "cancelled"
+                                });
                                 self.shared.bus.emit(Event::new(
                                     event_bus::ToolEvent::ToolCompleted {
                                         tool_name: name.clone(),
@@ -1602,14 +1615,19 @@ impl LoopState {
                     {
                         stalled = Some((id.clone(), name.clone(), input.clone(), error_class));
                     }
-                    let rule_targets_for_call = call_rule_targets(&name, &input);
+                    let environment = self.runs_in_environment(&name);
+                    let rule_targets_for_call = if environment {
+                        Vec::new()
+                    } else {
+                        call_rule_targets(&name, &input)
+                    };
                     // 停滞検出は観測専用。提案は履歴へ注入せず EscalationProposed
                     // イベントの発行だけを行う (メタ操作分岐は観測対象外)。
                     let observation_paths = match name.as_str() {
                         _ if !observed => Vec::new(),
                         "edit" | "write" => rule_targets_for_call.clone(),
                         // The tool resolves the patch against the executor's workspace.
-                        "apply_patch" => patch_rewrite_paths(
+                        "apply_patch" if !environment => patch_rewrite_paths(
                             &input,
                             self.shared.executor.default_cwd().as_deref(),
                         ),
@@ -1635,7 +1653,9 @@ impl LoopState {
                     let mut accounting = super::run_js_accounting::ChildAccounting::new();
                     for child in &children {
                         let accounted = accounting.observe(child);
-                        let paths = if matches!(child.name.as_str(), "edit" | "write") {
+                        let paths = if matches!(child.name.as_str(), "edit" | "write")
+                            && !self.runs_in_environment(&child.name)
+                        {
                             child.paths.clone()
                         } else {
                             Vec::new()
@@ -1697,6 +1717,7 @@ impl LoopState {
                     if observed
                         && !result.is_error
                         && name == "shell"
+                        && !environment
                         && let Some(cwd) = input.get("cwd").and_then(Value::as_str)
                     {
                         shell_cwds.push(PathBuf::from(cwd));

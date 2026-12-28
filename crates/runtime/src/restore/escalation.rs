@@ -100,6 +100,7 @@ pub(crate) fn persist_escalation_seed(
         plan_notice: Default::default(),
         plan_reminder: Default::default(),
         loaded_skills: runtime.review_skill_refs_of(source_run_id),
+        cloud_interruptions: None,
     };
     let mut messages = vec![providers::Message {
         role: providers::Role::User,

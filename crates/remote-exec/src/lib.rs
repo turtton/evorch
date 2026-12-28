@@ -15,6 +15,19 @@
 
 #![cfg(unix)]
 
+/// The tools offered in an environment, which a cloud run therefore executes there. `run_js`
+/// runs in the core, and everything that outlives a call is not offered.
+pub const ENVIRONMENT_TOOLS: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "grep",
+    "code_symbols",
+    "git_diff",
+    "shell",
+];
+
 // The side that runs inside the environment is Linux only: the executor needs the Linux
 // process guard. The core side builds on every unix target.
 #[cfg(target_os = "linux")]

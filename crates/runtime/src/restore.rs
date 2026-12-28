@@ -85,6 +85,8 @@ pub(crate) struct RestoredState {
     /// (see [`SdkUnsentFirst`]) and admission consumed it. Never saved, never carried by a fork,
     /// a new run or a restore at start.
     pub(crate) sdk_unsent_basis: bool,
+    /// The saved cloud ledger; a loop takes it over only for the run it belongs to.
+    pub(crate) cloud_interruptions: Option<crate::cloud_exec::CloudInterruptionLedger>,
 }
 
 /// What the saved raw history of a restored run says about offering it video reading. A run
@@ -215,6 +217,7 @@ impl RestoredState {
             cache_observation: descriptor.cache_observation,
             reasoning_pin: descriptor.reasoning_pin,
             sdk_unsent_basis: false,
+            cloud_interruptions: descriptor.cloud_interruptions,
         })
     }
 }
@@ -402,6 +405,9 @@ pub struct RunRestoreDescriptor {
     /// Skills handed to the escalation reviewer; restore reads them again by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
+    /// The ids of a cloud run's tool calls (ADR 0056 §10). A local run has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_interruptions: Option<crate::cloud_exec::CloudInterruptionLedger>,
 }
 
 impl RunRestoreDescriptor {
@@ -487,6 +493,7 @@ pub(crate) fn persist_tools_waiting(
         &state.context.messages,
         &state.context.provenance.lifecycle_receipts,
         &state.context.provenance.shutdown_dispatch_joins,
+        state.cloud_call_ids().as_ref(),
     )
     .is_empty()
     {
@@ -834,6 +841,7 @@ fn write_snapshot_gated(
         &context.messages[..end],
         &context.provenance.lifecycle_receipts,
         &context.provenance.shutdown_dispatch_joins,
+        state.cloud_call_ids().as_ref(),
     ) {
         if !interrupted_tool_calls
             .iter()
@@ -956,6 +964,10 @@ fn write_snapshot_gated(
         plan_notice: state.plan_notice,
         plan_reminder: state.plan_reminder.clone(),
         loaded_skills: state.review_skill_refs(),
+        cloud_interruptions: state
+            .cloud_interruptions
+            .as_ref()
+            .and_then(|ledger| ledger.ledger(&state.task.run_id.to_string())),
         cache_observation: Some(if end == context.messages.len() {
             state
                 .cache_candidate
@@ -1206,7 +1218,26 @@ fn tool_may_have_side_effects(executor: &tools::ToolExecutor, name: &str) -> boo
 
 // Runtime interruption produces a protocol-complete error result, but cannot
 // establish whether a process or delegate had already performed its effects.
-fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolCall> {
+fn cancelled_tool_calls(
+    messages: &[providers::Message],
+    cloud: Option<&std::collections::HashSet<String>>,
+) -> Vec<InterruptedToolCall> {
+    // Only an environment call of a cloud run's own ledger is told the fixed cloud text;
+    // the same words from any other call are an ordinary error.
+    let environment: std::collections::HashSet<&str> = cloud.map_or_else(Default::default, |ids| {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::ToolUse { id, name, .. }
+                    if ids.contains(id) && crate::cloud_exec::is_environment_tool(name) =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    });
     let cancelled: std::collections::HashSet<&str> = messages
         .iter()
         .flat_map(|message| {
@@ -1220,6 +1251,8 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
                         providers::ToolResultContent::Text { text }
                             if matches!(text.as_str(), "cancelled" | "stopped" | "wait cancelled")
                                 || text.lines().next().is_some_and(crate::quiesce::LifecycleInterrupt::matches_result)
+                                || (text == crate::cloud_exec::ENVIRONMENT_INTERRUPTED
+                                    && environment.contains(tool_call_id.as_str()))
                     )
                 }) =>
                 {

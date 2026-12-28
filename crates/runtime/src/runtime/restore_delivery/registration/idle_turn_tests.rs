@@ -106,6 +106,7 @@ impl Fixture {
             cache_observation: None,
             reasoning_pin: None,
             sdk_unsent_basis: false,
+            cloud_interruptions: None,
         };
         let trigger = AgentMessage {
             message_id: "history-only".into(),

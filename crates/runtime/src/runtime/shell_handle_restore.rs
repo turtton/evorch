@@ -135,6 +135,7 @@ mod tests {
             cache_observation: None,
             reasoning_pin: None,
             sdk_unsent_basis: false,
+            cloud_interruptions: None,
         };
         assert_eq!(restored_floor(&restored).unwrap(), Some(1000));
     }

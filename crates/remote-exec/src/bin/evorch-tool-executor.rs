@@ -23,24 +23,13 @@ mod executor {
     use std::sync::Arc;
 
     use event_bus::EventBus;
+    use remote_exec::ENVIRONMENT_TOOLS;
     use remote_exec::protocol::{Activation, RejectReason};
     use remote_exec::server::{ServerArgs, ToolFactory};
     use sandbox::{DirectSandbox, SpawnLedger};
     use serde_json::Value;
     use tools::ToolExecutor;
 
-    /// The tools offered in an environment. `run_js` runs in the core, and everything that
-    /// outlives a call is not offered.
-    const ALLOWED: [&str; 8] = [
-        "read",
-        "write",
-        "edit",
-        "apply_patch",
-        "grep",
-        "code_symbols",
-        "git_diff",
-        "shell",
-    ];
     /// Not passed on to the commands the shell runs.
     const WITHHELD: [&str; 5] = ["_", "SHLVL", "PWD", "OLDPWD", "CDPATH"];
 
@@ -55,7 +44,7 @@ mod executor {
             if test_tools::NAMES.contains(&tool) {
                 return Ok(args);
             }
-            if !ALLOWED.contains(&tool) {
+            if !ENVIRONMENT_TOOLS.contains(&tool) {
                 return Err(RejectReason::Tool);
             }
             let Some(object) = args.as_object_mut() else {
