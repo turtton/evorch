@@ -87,7 +87,7 @@ expect fail "an unknown scope" "$central" --scope nonsense --files-from "$work/f
 
 # I-14: pr14 owns the storage's management module and its tests, and nothing else
 # of the storage; the writer stays central to no one but an integration PR.
-files crates/storage/src/management.rs crates/storage/tests/management_cas.rs \
+files crates/storage/src/management.rs crates/storage/tests/control_suite/management_cas.rs \
   crates/workbench-host/tests/commands_suite/management_cas_parity.rs crates/workbench-host/src/areas/memory.rs
 expect ok "pr14 owns the management module and its tests" "$central" --scope pr14 --files-from "$work/files"
 files crates/storage/src/writer.rs
@@ -111,7 +111,7 @@ expect fail "other scopes cannot change the host ingress or area registry" "$cen
 files crates/workbench-host/Cargo.toml
 expect ok "F2 may promote the host async-trait dependency" "$central" --scope pr16a2 --files-from "$work/files"
 expect fail "other scopes cannot change the host manifest" "$central" --scope pr10 --files-from "$work/files"
-files crates/storage/src/artifact_refs.rs crates/storage/src/repo/artifact_refs.rs crates/storage/tests/renderer_artifact_refs.rs
+files crates/storage/src/artifact_refs.rs crates/storage/src/repo/artifact_refs.rs crates/storage/tests/continuity_suite/renderer_artifact_refs.rs
 expect ok "F2 owns only the thread-scoped artifact reads" "$central" --scope pr16a2 --files-from "$work/files"
 files crates/storage/src/writer.rs
 expect fail "F2 may not change the storage writer" "$central" --scope pr16a2 --files-from "$work/files"

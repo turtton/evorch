@@ -163,3 +163,30 @@ runtime standalone system_prompt_seam contract-filter
 runtime standalone thread_read_dirs ci-named
 runtime standalone thread_tools_cache contract-filter
 runtime standalone tool_output_history contract-filter
+
+storage suite continuity_suite
+storage suite control_suite
+storage suite discord_delivery_suite
+storage suite discord_intake_suite
+storage suite federation_suite
+storage suite platform_suite
+storage suite run_data_suite
+storage suite thread_data_suite
+
+storage standalone archive_index_io_contracts contract-filter
+storage standalone content_blob_io_contracts contract-filter
+storage standalone conversation_plan contract-filter
+storage standalone event_body_io_contracts contract-filter
+storage standalone io_contracts contract-filter
+storage standalone lane_delivery contract-filter
+storage standalone lease_processes exact-reexec
+storage standalone live_read exact-reexec
+storage standalone owned_graphs_admin pinned
+storage standalone pull_request_auto_fix contract-filter
+storage standalone quarantine_admin pinned
+storage standalone recovery_06a_io process-state
+storage standalone resume_intent_opaque exact-reexec
+storage standalone resume_intent_revocation exact-reexec
+storage standalone retention_io_contracts contract-filter
+storage standalone run_messages_io_contracts contract-filter
+storage standalone secret_guard process-env

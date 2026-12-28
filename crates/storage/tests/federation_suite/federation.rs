@@ -7,8 +7,7 @@ use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
 use storage::lanes::{LaneReportInput, LaneReportProducer, LaneStatus};
 use storage::{Storage, StorageConfig, StorageError};
 
-#[path = "support/federation_cluster.rs"]
-mod federation_cluster;
+use crate::federation_cluster;
 use federation_cluster::{Cluster, PEER};
 
 fn kinds(rows: &[JournalRow]) -> Vec<&str> {

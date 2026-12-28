@@ -1,7 +1,7 @@
 //! Bound, transition and reconcile tests of the audit store on an in-memory database.
 //! The real byte bounds cannot be reached with valid field sizes, so those tests shrink
 //! [`Limits`]; the row bounds and the writer path are also covered with the real limits
-//! in `tests/admin_audit.rs`.
+//! in `tests/control_suite/admin_audit.rs`.
 
 use rusqlite::params;
 

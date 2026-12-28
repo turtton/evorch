@@ -1177,32 +1177,32 @@ fn a_reminder_pending_before_the_upgrade_is_delivered_once_unchanged() {
     let conn = db.sql();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     conn.execute_batch(concat!(
-        include_str!("../undo/undo_v125.sql"),
-        include_str!("../undo/undo_v124.sql"),
-        include_str!("../undo/undo_v123.sql"),
-        include_str!("../undo/undo_v122.sql"),
-        include_str!("../undo/undo_v121.sql"),
-        include_str!("../undo/undo_v120.sql"),
-        include_str!("../undo/undo_v119.sql"),
-        include_str!("../undo/undo_v118.sql"),
-        include_str!("../undo/undo_v117.sql"),
-        include_str!("../undo/undo_v116.sql"),
-        include_str!("../undo/undo_v115.sql"),
-        include_str!("../undo/undo_v114.sql"),
-        include_str!("../undo/undo_v113.sql"),
-        include_str!("../undo/undo_v112.sql"),
-        include_str!("../undo/undo_v111.sql"),
-        include_str!("../undo/undo_v110.sql"),
-        include_str!("../undo/undo_v109.sql"),
-        include_str!("../undo/undo_v108.sql"),
-        include_str!("../undo/undo_v107.sql")
+        include_str!("../../undo/undo_v125.sql"),
+        include_str!("../../undo/undo_v124.sql"),
+        include_str!("../../undo/undo_v123.sql"),
+        include_str!("../../undo/undo_v122.sql"),
+        include_str!("../../undo/undo_v121.sql"),
+        include_str!("../../undo/undo_v120.sql"),
+        include_str!("../../undo/undo_v119.sql"),
+        include_str!("../../undo/undo_v118.sql"),
+        include_str!("../../undo/undo_v117.sql"),
+        include_str!("../../undo/undo_v116.sql"),
+        include_str!("../../undo/undo_v115.sql"),
+        include_str!("../../undo/undo_v114.sql"),
+        include_str!("../../undo/undo_v113.sql"),
+        include_str!("../../undo/undo_v112.sql"),
+        include_str!("../../undo/undo_v111.sql"),
+        include_str!("../../undo/undo_v110.sql"),
+        include_str!("../../undo/undo_v109.sql"),
+        include_str!("../../undo/undo_v108.sql"),
+        include_str!("../../undo/undo_v107.sql")
     ))
     .unwrap();
-    conn.execute_batch(include_str!("../undo/undo_v106.sql"))
+    conn.execute_batch(include_str!("../../undo/undo_v106.sql"))
         .unwrap();
-    conn.execute_batch(include_str!("../undo/undo_v105.sql"))
+    conn.execute_batch(include_str!("../../undo/undo_v105.sql"))
         .unwrap();
-    conn.execute_batch(include_str!("../undo/undo_v104.sql"))
+    conn.execute_batch(include_str!("../../undo/undo_v104.sql"))
         .unwrap();
     conn.pragma_update(None, "user_version", 103).unwrap();
     assert_eq!(

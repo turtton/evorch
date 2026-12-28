@@ -18,6 +18,6 @@ fn the_projected_input_of_a_reply_to_a_candidate_is_the_golden_file_the_screen_r
     let text: String = shown.parts.iter().map(|(part, _)| part.as_str()).collect();
     assert_eq!(
         text,
-        include_str!("fixtures/discord_reply_input.txt").trim_end_matches('\n')
+        include_str!("../fixtures/discord_reply_input.txt").trim_end_matches('\n')
     );
 }
