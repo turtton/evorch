@@ -401,11 +401,14 @@ fn forward(write: &File, stopping: &AtomicBool) -> io::Result<()> {
     let set = inbox_mask();
     loop {
         let signal = sigwait(&set)?;
-        if signal == STOP_SIGNAL {
+        // Darwin's libpthread translates a non-cancellation EINTR from __sigwait
+        // to success without setting the signal. The zero initializer is then
+        // still intact: nothing to forward, but check for stop before re-waiting.
+        if signal == 0 || signal == STOP_SIGNAL {
             if stopping.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            // A stop signal from anywhere else is taken and ignored.
+            // Ignore both an interrupted wait and a stop signal from elsewhere.
             continue;
         }
         let byte = u8::try_from(signal).map_err(|_| io::Error::other("signal out of range"))?;
