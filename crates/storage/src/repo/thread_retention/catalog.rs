@@ -428,6 +428,21 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "waivers a human gave, with who gave them",
     ),
     (
+        "cloud_destroy_ops",
+        Keep,
+        "destroys recorded before they were sent; without one an environment reads as live",
+    ),
+    (
+        "cloud_destroy_outcomes",
+        Keep,
+        "what became of each destroy; only a confirmed one says the environment is gone",
+    ),
+    (
+        "cloud_env_ends",
+        Keep,
+        "where a lane stopped owning an environment, which outlives the lane",
+    ),
+    (
         "federation_state",
         Keep,
         "the cluster instance id; peers fence every request on it",

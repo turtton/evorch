@@ -1,14 +1,19 @@
 //! The durable records of cloud lanes (ADR 0056), beside the binding ledger: the
-//! environment generations of a lane, every start recorded before it is sent, what became of
-//! it, the waivers a human gave, and the restores that opened the ledger.
+//! environment generations of a lane, every start and destroy recorded before it is sent,
+//! what became of it, the end of a lane's ownership of an environment, the waivers a human
+//! gave, and the restores that opened the ledger.
 //!
 //! Every row is written once and never changed, so the state of a start is derived from the
-//! rows ([`start_state`]). Writes go through the [`StorageHandle`](crate::StorageHandle) of
-//! the single writer. No product path writes these records yet.
+//! rows ([`start_state`]), and so is the state of an incarnation
+//! ([`CloudIncarnationState`]). Writes go through the
+//! [`StorageHandle`](crate::StorageHandle) of the single writer. No product path writes these
+//! records yet.
 //!
 //! A row this build cannot decode is reported as such and does not stop the others. Only an
-//! operation ID or a restore epoch that no build can have written refuses a whole restore
-//! ([`LedgerCorrupt`]).
+//! operation ID of a start or a restore epoch that no build can have written refuses a whole
+//! restore ([`LedgerCorrupt`]).
+
+use std::collections::BTreeSet;
 
 pub use crate::repo::cloud_environments::{
     CloudBinding, CloudBindingRead, DestroyRequest, ProviderTag,
@@ -279,4 +284,224 @@ pub enum WaiverRefusal {
     NotFound,
     NotWaivable,
     AlreadyWaived(WaiverRecord),
+}
+
+/// What a destroy names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestroyTarget {
+    /// The environment of one incarnation of a lane.
+    Lane { thread_id: String, incarnation: u32 },
+    /// An environment no lane ever had.
+    Orphan {
+        provider: ProviderTag,
+        env_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestroyOrigin {
+    /// The host, after the close of the lane requested the destroy.
+    LaneClose,
+    Human(WaiverProvenance),
+}
+
+/// A destroy to record before it is sent. The environment of a lane is copied from its
+/// incarnation record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCloudDestroy {
+    pub target: DestroyTarget,
+    pub origin: DestroyOrigin,
+    pub epoch: Epoch,
+    pub at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyRecord {
+    pub op_id: u64,
+    pub provider: ProviderTag,
+    pub env_name: String,
+    pub target: DestroyTarget,
+    pub origin: DestroyOrigin,
+    pub epoch: Epoch,
+    pub recorded_at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestroyRead {
+    Readable(DestroyRecord),
+    /// Each field is present only when that column alone decodes safely.
+    Unreadable {
+        op_id: Option<u64>,
+        thread_id: Option<String>,
+        provider: Option<ProviderTag>,
+        env_name: Option<String>,
+    },
+}
+
+/// What became of a destroy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyOutcomeTag {
+    /// The provider verified the absence (its contract says so). Nothing else does.
+    Confirmed,
+    NotFound,
+    NotConfirmed,
+    Unknown,
+    NotSent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestroyOutcomeRead {
+    Readable {
+        op_id: u64,
+        outcome: DestroyOutcomeTag,
+        at_ns: i64,
+    },
+    /// Proves nothing about its destroy.
+    Unreadable { op_id: Option<u64> },
+}
+
+/// Why a lane no longer owns an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndCause {
+    Absent,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEnvEnd {
+    pub thread_id: String,
+    pub incarnation: u32,
+    pub cause: EndCause,
+    pub epoch: Epoch,
+    pub at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvEnd {
+    pub provider: ProviderTag,
+    pub env_name: String,
+    pub thread_id: String,
+    pub incarnation: u32,
+    pub cause: EndCause,
+    pub epoch: Epoch,
+    pub at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvEndRead {
+    Readable(EnvEnd),
+    /// Each field is present only when that column alone decodes safely.
+    Unreadable {
+        thread_id: Option<String>,
+        provider: Option<ProviderTag>,
+        env_name: Option<String>,
+    },
+}
+
+/// The environment names the ledger holds. Only an index for telling which environments are
+/// orphans: nothing about the meaning of an unreadable row is inferred from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerNames {
+    /// The stored provider and name texts, as they are.
+    pub named: BTreeSet<(String, String)>,
+    /// The table and thread of each row whose provider or name is not text.
+    pub unnamed: Vec<(&'static str, Option<String>)>,
+}
+
+/// The destroy and end records, each row decoded on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudOwnership {
+    pub destroys: Vec<DestroyRead>,
+    pub destroy_outcomes: Vec<DestroyOutcomeRead>,
+    pub ends: Vec<EnvEndRead>,
+    pub names: LedgerNames,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestroyRefusal {
+    NoRestore,
+    StaleEpoch,
+    NoBinding,
+    BindingUnreadable,
+    /// The close of the lane has not requested the destroy.
+    NotRequested,
+    NoIncarnation,
+    IncarnationUnreadable,
+    InvalidName,
+    /// An orphan destroy of a name that a lane has.
+    NameInLedger,
+    AlreadyRecorded(DestroyRecord),
+    /// The host's own destroy of this environment is recorded and cannot be read.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyOutcomeRefusal {
+    NotFound,
+    /// The destroy record or its outcome record cannot be read.
+    Unreadable,
+    Conflict(DestroyOutcomeTag),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvEndRefusal {
+    NoRestore,
+    StaleEpoch,
+    NoIncarnation,
+    IncarnationUnreadable,
+    /// An end record of this lane or environment cannot be read.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeAbsentRefusal {
+    NoRestore,
+    StaleEpoch,
+    NotFound,
+    /// The start is not a wake.
+    NotWake,
+    /// The start, its outcome or an end record cannot be read.
+    Unreadable,
+    Conflict(StartOutcomeTag),
+    NoIncarnation,
+    IncarnationUnreadable,
+}
+
+/// What the ledger says about one incarnation of a lane, keyed by `(thread_id, incarnation)`.
+///
+/// No state proves that a call into the environment did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudIncarnationState {
+    Live,
+    /// The close of the lane requested the destroy and none is recorded.
+    Closing,
+    DestroyRecorded,
+    /// Nothing is left to ask: the provider verified that the environment is gone.
+    DestroyConfirmed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingPresence {
+    Absent,
+    Bound,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncarnationStateEntry {
+    /// `None` when the column cannot be read.
+    pub incarnation: Option<u32>,
+    /// Present only when both the provider and the name are valid.
+    pub env: Option<(ProviderTag, String)>,
+    pub state: CloudIncarnationState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCloudIncarnations {
+    pub binding: BindingPresence,
+    /// The incarnation rows whose thread ID reads as this thread.
+    pub incarnations: Vec<IncarnationStateEntry>,
+    /// Whether there are incarnation rows whose thread ID cannot be read.
+    pub unattributed_rows: bool,
 }

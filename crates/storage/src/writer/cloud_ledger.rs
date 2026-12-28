@@ -3,11 +3,14 @@
 use super::StorageHandle;
 use crate::StorageError;
 use crate::cloud_ledger::{
-    CloudRestore, Epoch, Incarnation, IncarnationRefusal, LedgerCorrupt, NewCloudStart,
-    OutcomeRefusal, RestoreMark, RestoreTimeUnreadable, StartKey, StartOutcomeTag, StartRecord,
-    StartRefusal, StartState, WaiverProvenance, WaiverRecord, WaiverRefusal, WaiverTarget,
+    CloudBindingRead, CloudIncarnationState, CloudOwnership, CloudRestore, DestroyOutcomeRefusal,
+    DestroyOutcomeTag, DestroyRecord, DestroyRefusal, EnvEnd, EnvEndRefusal, Epoch, Incarnation,
+    IncarnationRefusal, LedgerCorrupt, NewCloudDestroy, NewCloudStart, NewEnvEnd, OutcomeRefusal,
+    RestoreMark, RestoreTimeUnreadable, StartKey, StartOutcomeTag, StartRecord, StartRefusal,
+    StartState, ThreadCloudIncarnations, WaiverProvenance, WaiverRecord, WaiverRefusal,
+    WaiverTarget, WakeAbsentRefusal,
 };
-use crate::repo::cloud_ledger;
+use crate::repo::{cloud_environments, cloud_ledger};
 
 impl StorageHandle {
     /// Opens the next restore epoch and returns every cloud ledger row as of that moment.
@@ -91,6 +94,121 @@ impl StorageHandle {
     ) -> Result<Result<WaiverRecord, WaiverRefusal>, StorageError> {
         self.lane_job(true, move |conn| {
             cloud_ledger::record_waiver(conn, &target, &by, at_ns)
+        })
+    }
+
+    /// Records a destroy. Send it only after this returned a record.
+    ///
+    /// # Errors
+    /// An SQL failure, a `client_id` outside 1 to 256 characters, a failure of the random
+    /// source or a closed writer.
+    pub fn record_cloud_destroy(
+        &self,
+        destroy: NewCloudDestroy,
+    ) -> Result<Result<DestroyRecord, DestroyRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_ledger::destroy::record_destroy(conn, &destroy)
+        })
+    }
+
+    /// Appends what became of a recorded destroy. Pass
+    /// [`DestroyOutcomeTag::Confirmed`] only for a verified absence.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn record_cloud_destroy_outcome(
+        &self,
+        op_id: u64,
+        outcome: DestroyOutcomeTag,
+        at_ns: i64,
+    ) -> Result<Result<DestroyOutcomeTag, DestroyOutcomeRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_ledger::destroy::record_destroy_outcome(conn, op_id, outcome, at_ns)
+        })
+    }
+
+    /// Records that a lane no longer owns the environment of an incarnation.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn record_cloud_env_end(
+        &self,
+        end: NewEnvEnd,
+    ) -> Result<Result<EnvEnd, EnvEndRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_ledger::destroy::record_env_end(conn, &end)
+        })
+    }
+
+    /// Records a wake that found no environment: the no-effect outcome of the start and the
+    /// end of the ownership, both or neither.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn record_cloud_wake_absent(
+        &self,
+        key: StartKey,
+        epoch: Epoch,
+        at_ns: i64,
+    ) -> Result<Result<EnvEnd, WakeAbsentRefusal>, StorageError> {
+        self.lane_job(true, move |conn| {
+            cloud_ledger::destroy::record_wake_absent(conn, &key, epoch, at_ns)
+        })
+    }
+
+    /// The destroy and end records and the names of the ledger, as of one moment.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer. A row that does not decode is not an error.
+    pub fn cloud_ownership(&self) -> Result<CloudOwnership, StorageError> {
+        self.lane_job(false, cloud_ledger::destroy::ownership)
+    }
+
+    /// What the binding ledger holds for a thread; `None` means the thread is local.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn cloud_binding(
+        &self,
+        thread_id: String,
+    ) -> Result<Option<CloudBindingRead>, StorageError> {
+        self.lane_job(false, move |conn| {
+            cloud_environments::binding_for_thread(conn, &thread_id)
+        })
+    }
+
+    /// Every binding, each decoded on its own.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer.
+    pub fn cloud_bindings(&self) -> Result<Vec<CloudBindingRead>, StorageError> {
+        self.lane_job(false, cloud_environments::all_bindings)
+    }
+
+    /// The state of one incarnation. It blocks on the writer thread.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer. A row that does not decode is not an error.
+    pub fn cloud_incarnation_state(
+        &self,
+        thread_id: String,
+        incarnation: u32,
+    ) -> Result<CloudIncarnationState, StorageError> {
+        self.lane_job(false, move |conn| {
+            cloud_ledger::state::incarnation_state(conn, &thread_id, incarnation)
+        })
+    }
+
+    /// The states of the incarnations of one thread. It blocks on the writer thread.
+    ///
+    /// # Errors
+    /// An SQL failure or a closed writer. A row that does not decode is not an error.
+    pub fn cloud_thread_incarnations(
+        &self,
+        thread_id: String,
+    ) -> Result<ThreadCloudIncarnations, StorageError> {
+        self.lane_job(false, move |conn| {
+            cloud_ledger::state::thread_incarnations(conn, &thread_id)
         })
     }
 
