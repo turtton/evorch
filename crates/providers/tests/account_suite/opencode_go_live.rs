@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! EVORCH_LIVE_OPENCODE_GO_KEY=... \
-//!   cargo test -p providers --test opencode_go_live -- --ignored --nocapture --test-threads=1
+//!   cargo test -p providers --test account_suite -- --ignored --nocapture --test-threads=1 opencode_go_live::
 //! ```
 //!
 //! At most three requests are sent in one run (one when a first attempt has to be repeated, the

@@ -15,10 +15,10 @@ use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "support/codex.rs"]
+#[path = "../support/codex.rs"]
 mod codex_support;
 #[allow(dead_code)]
-#[path = "support/codex_contract.rs"]
+#[path = "../support/codex_contract.rs"]
 mod contract_support;
 
 use codex_support::{client, request};
@@ -233,7 +233,7 @@ async fn only_the_two_503_codes_are_retried() {
     Mock::given(method("POST"))
         .and(path("/responses"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            include_str!("../fixtures/codex/responses_success.sse"),
+            include_str!("../../fixtures/codex/responses_success.sse"),
             "text/event-stream",
         ))
         .mount(&server)

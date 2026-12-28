@@ -190,3 +190,36 @@ storage standalone resume_intent_revocation exact-reexec
 storage standalone retention_io_contracts contract-filter
 storage standalone run_messages_io_contracts contract-filter
 storage standalone secret_guard process-env
+
+providers suite account_suite
+providers suite codex_suite
+providers suite openai_suite
+providers suite siwc_suite
+providers suite wire_suite
+providers standalone anthropic_signed_replay contract-filter
+providers standalone anthropic_web_search contract-filter
+providers standalone cache_prefix_contract contract-filter
+providers standalone cache_regression_contract contract-filter
+providers standalone claude_agent_sdk_bridge ci-named
+providers standalone claude_agent_sdk_darwin_boundary ci-named
+providers standalone claude_agent_sdk_darwin_storage ci-named
+providers standalone claude_agent_sdk_diagnostics contract-filter
+providers standalone claude_agent_sdk_profile contract-filter
+providers standalone claude_agent_sdk_real_account ci-named
+providers standalone claude_agent_sdk_resident_limit ci-named
+providers standalone claude_agent_sdk_restart_stop ci-named
+providers standalone claude_agent_sdk_sign_in ci-named
+providers standalone claude_agent_sdk_stage2 contract-filter
+providers standalone claude_agent_sdk_staging ci-named
+providers standalone claude_agent_sdk_survivor ci-named
+providers standalone claude_contract contract-filter
+providers standalone claude_transport contract-filter
+providers standalone codex_cache_regression contract-filter
+providers standalone codex_live_send_limit_proxy exact-reexec
+providers standalone codex_responses_lite contract-filter
+providers standalone codex_unauthorized_recovery contract-filter
+providers standalone codex_web_search contract-filter
+providers standalone image_generation_contract contract-filter
+providers standalone request_turn_context contract-filter
+providers standalone responses_encrypted_replay contract-filter
+providers standalone round_trip path-bound

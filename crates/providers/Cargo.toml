@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [lib]
 name = "providers"
@@ -57,3 +58,133 @@ live-test-endpoints = []
 # Test-only constructors that name a destination a product build fixes (the OpenRouter
 # Management endpoint). Nothing in a product build, and no configuration, can reach them.
 test-support = []
+
+# autotests is off: every integration test target is listed here and in
+# scripts/test-layout.txt (checked by scripts/check-test-layout.py).
+[[test]]
+name = "account_suite"
+path = "tests/account_suite/main.rs"
+
+[[test]]
+name = "anthropic_signed_replay"
+path = "tests/anthropic_signed_replay.rs"
+
+[[test]]
+name = "anthropic_web_search"
+path = "tests/anthropic_web_search.rs"
+
+[[test]]
+name = "cache_prefix_contract"
+path = "tests/cache_prefix_contract.rs"
+
+[[test]]
+name = "cache_regression_contract"
+path = "tests/cache_regression_contract.rs"
+
+[[test]]
+name = "claude_agent_sdk_bridge"
+path = "tests/claude_agent_sdk_bridge.rs"
+
+[[test]]
+name = "claude_agent_sdk_darwin_boundary"
+path = "tests/claude_agent_sdk_darwin_boundary.rs"
+
+[[test]]
+name = "claude_agent_sdk_darwin_storage"
+path = "tests/claude_agent_sdk_darwin_storage.rs"
+
+[[test]]
+name = "claude_agent_sdk_diagnostics"
+path = "tests/claude_agent_sdk_diagnostics.rs"
+
+[[test]]
+name = "claude_agent_sdk_profile"
+path = "tests/claude_agent_sdk_profile.rs"
+
+[[test]]
+name = "claude_agent_sdk_real_account"
+path = "tests/claude_agent_sdk_real_account.rs"
+
+[[test]]
+name = "claude_agent_sdk_resident_limit"
+path = "tests/claude_agent_sdk_resident_limit.rs"
+
+[[test]]
+name = "claude_agent_sdk_restart_stop"
+path = "tests/claude_agent_sdk_restart_stop.rs"
+
+[[test]]
+name = "claude_agent_sdk_sign_in"
+path = "tests/claude_agent_sdk_sign_in.rs"
+
+[[test]]
+name = "claude_agent_sdk_stage2"
+path = "tests/claude_agent_sdk_stage2.rs"
+
+[[test]]
+name = "claude_agent_sdk_staging"
+path = "tests/claude_agent_sdk_staging.rs"
+
+[[test]]
+name = "claude_agent_sdk_survivor"
+path = "tests/claude_agent_sdk_survivor.rs"
+
+[[test]]
+name = "claude_contract"
+path = "tests/claude_contract.rs"
+
+[[test]]
+name = "claude_transport"
+path = "tests/claude_transport.rs"
+
+[[test]]
+name = "codex_cache_regression"
+path = "tests/codex_cache_regression.rs"
+
+[[test]]
+name = "codex_live_send_limit_proxy"
+path = "tests/codex_live_send_limit_proxy.rs"
+
+[[test]]
+name = "codex_responses_lite"
+path = "tests/codex_responses_lite.rs"
+
+[[test]]
+name = "codex_suite"
+path = "tests/codex_suite/main.rs"
+
+[[test]]
+name = "codex_unauthorized_recovery"
+path = "tests/codex_unauthorized_recovery.rs"
+
+[[test]]
+name = "codex_web_search"
+path = "tests/codex_web_search.rs"
+
+[[test]]
+name = "image_generation_contract"
+path = "tests/image_generation_contract.rs"
+
+[[test]]
+name = "openai_suite"
+path = "tests/openai_suite/main.rs"
+
+[[test]]
+name = "request_turn_context"
+path = "tests/request_turn_context.rs"
+
+[[test]]
+name = "responses_encrypted_replay"
+path = "tests/responses_encrypted_replay.rs"
+
+[[test]]
+name = "round_trip"
+path = "tests/round_trip.rs"
+
+[[test]]
+name = "siwc_suite"
+path = "tests/siwc_suite/main.rs"
+
+[[test]]
+name = "wire_suite"
+path = "tests/wire_suite/main.rs"

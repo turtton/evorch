@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! export SIWC_LIVE_DIR=$HOME/.cache/evorch-siwc-live        # holds the token store; delete it afterwards
-//! cargo test -p providers --test siwc_live -- --ignored --nocapture --test-threads=1 siwc_live_1_login
+//! cargo test -p providers --test account_suite -- --ignored --nocapture --test-threads=1 siwc_live_1_login
 //! ```
 //!
 //! Output is `[PASS]`/`[FAIL]`/`[OBSERVED-ACCEPTED|REFUSED]`/`[INFO]` lines (an OBSERVED line never
