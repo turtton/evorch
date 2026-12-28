@@ -297,6 +297,9 @@ pub fn labeled(response: Response, label: &str) -> Response {
     response.on_hover_text(label)
 }
 
+/// The side of a square icon-only control.
+pub const ICON_BUTTON_SIDE: f32 = ROW_DENSE - SP_1;
+
 /// Frameless icon button whose accessible name is `label`.
 pub fn icon_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
     icon_button_rich(ui, icon_text(icon), label)
@@ -316,7 +319,7 @@ pub fn copy_id_button(ui: &mut Ui, label: &str, value: &str) -> Response {
 }
 
 pub fn icon_button_rich(ui: &mut Ui, icon: RichText, label: &str) -> Response {
-    let side = ROW_DENSE - SP_1;
+    let side = ICON_BUTTON_SIDE;
     labeled(ui.add(ghost(icon).min_size(egui::vec2(side, side))), label)
 }
 
