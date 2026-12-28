@@ -675,21 +675,22 @@ fn fallback_projects_omit_saved_hidden_rows_without_a_connection() {
     );
 }
 
-// Given: a window restored from a file that hid no lane list
-// When: the person hides the lane list of thr-1, the state is saved, and a new window reads it
-// Then: the first window shows the lane at first, the new one starts with the list hidden, and
-//       showing the lanes there saves no hidden list again
+// Given: a session file that hid the lane list of thr-1, as an earlier version saved it
+// When: a window reads it and saves, and a new one reads that and shows the lanes
+// Then: the list stays hidden across windows until it is shown, and showing it saves no hidden
+//       list again
 #[test]
-fn hiding_and_showing_a_lane_list_is_kept_across_windows() {
+fn a_hidden_lane_list_is_kept_across_windows_until_shown() {
     let dir = tempfile::tempdir().unwrap();
     let store = ClientStateStore::in_config_dir(dir.path());
-    store.save(&SavedState::default()).unwrap();
+    store
+        .save(&SavedState {
+            closed_lanes: [ThreadId::new("thr-1").unwrap()].into(),
+            ..SavedState::default()
+        })
+        .unwrap();
     let mut first = restored(store.clone(), true);
     first.settle();
-    first.harness.get_by_label(LANE_ROW);
-    first.harness.get_by_label("Hide lanes").click();
-    first.settle();
-    first.harness.run_steps(2);
     assert!(first.harness.query_by_label(LANE_ROW).is_none());
     first.harness.state().save_state();
     assert_eq!(
@@ -768,7 +769,7 @@ fn what_see_more_showed_is_not_kept_across_windows() {
     second.settle();
     assert_eq!(lane_rows_shown(&second), 5);
     second.harness.get_by_label("See more (3)");
-    second.harness.get_by_label("Hide lanes");
+    assert!(second.harness.query_by_label("Less").is_none());
 }
 
 // Given: a session file written before lane lists were open at first, whose only lane

@@ -1,5 +1,5 @@
 //! The sidebar's lane list of a thread: open at a page of five by default, newest first with
-//! the closed lanes after the others, five more per "See more" and hidden only by "Hide lanes".
+//! the closed lanes after the others, five more per "See more" and five fewer per "Less".
 use super::*;
 use workbench_protocol::namespaces::{LanesQuery, lanes::ListLanes};
 
@@ -147,26 +147,36 @@ impl Screen {
 }
 
 // Given: thr-1 with eight lanes and nothing hidden
-// When: the sidebar is drawn, then "See more", "Hide lanes" and "Show lanes" are pressed
-// Then: five lanes show at first with "See more (3)" and "Hide lanes"; after "See more" all
-//       eight; "Hide lanes" leaves "Show lanes (8)" and no lane row, though the fork under thr-1
-//       stays; "Show lanes" opens the list at five again, not at the eight "See more" showed
+// When: the sidebar is drawn, then "See more" and "Less" are pressed
+// Then: five lanes show at first with "See more (3)" and no "Less"; after "See more" all eight
+//       with "Less"; "Less" goes back to five, and is then gone again
 #[test]
-fn a_threads_lanes_are_open_at_a_page_and_hide_and_show_start_over() {
+fn less_takes_back_what_see_more_added() {
     let mut screen = lanes_screen(false);
     screen.settle_with_listed_lanes();
     assert_eq!(screen.lane_titles().len(), 5);
-    screen.harness.get_by_label("Hide lanes");
+    assert!(screen.harness.query_by_label("Less").is_none());
     screen.harness.get_by_label("See more (3)").click();
     screen.harness.run_steps(2);
     screen.settle_with_listed_lanes();
     assert_eq!(screen.lane_titles().len(), 8);
 
-    screen.harness.get_by_label("Hide lanes").click();
+    screen.harness.get_by_label("Less").click();
     screen.harness.run_steps(2);
     screen.settle_with_listed_lanes();
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("See more (3)");
+    assert!(screen.harness.query_by_label("Less").is_none());
+}
+
+// Given: thr-1 with eight lanes whose list was hidden before
+// When: the sidebar is drawn, then "Show lanes" is pressed
+// Then: the list stays hidden until then, the fork under thr-1 showing, and opens at five
+#[test]
+fn a_list_hidden_before_opens_again_at_a_page() {
+    let mut screen = lanes_screen(true);
+    screen.settle_with_listed_lanes();
     assert!(screen.lane_titles().is_empty());
-    screen.harness.get_by_label("Show lanes (8)");
     // The fork under it stays, the lanes are not what a fold hides.
     screen
         .harness
@@ -199,7 +209,7 @@ fn the_lane_controls_sit_before_the_fork_and_inside_a_narrow_sidebar() {
             let controls: &[&str] = if hidden {
                 &["Show lanes (8)"]
             } else {
-                &["See more (3)", "Hide lanes"]
+                &["See more (3)"]
             };
             let last_lane = screen
                 .lane_titles()
@@ -458,7 +468,6 @@ fn the_archived_section_collapses_and_limits_its_lanes_too() {
 //        last row of thr-1's subtree is a thread the fold hides
 // When: the lane list of thr-1 is hidden, then not
 // Then: the controls of the lane list are still drawn: "Show lanes (8)", then "See more (3)"
-//       and "Hide lanes"
 #[test]
 fn lane_controls_stay_when_a_child_below_the_last_row_is_folded() {
     for open in [false, true] {
@@ -481,7 +490,6 @@ fn lane_controls_stay_when_a_child_below_the_last_row_is_folded() {
         assert!(screen.harness.query_by_label("↳ Sub thread").is_none());
         if open {
             screen.harness.get_by_label("See more (3)");
-            screen.harness.get_by_label("Hide lanes");
         } else {
             screen.harness.get_by_label("Show lanes (8)");
         }
@@ -569,10 +577,10 @@ impl Screen {
 
 // Given: thr-7 with twelve lanes and thr-1 with eight, nothing hidden, the core listing only the
 //        lanes of the page the sidebar shows
-// When: the sidebar is drawn, then thr-7's "See more" is pressed twice
+// When: the sidebar is drawn, then thr-7's "See more" is pressed twice and "Less" twice
 // Then: thr-7 shows its five newest lanes, then ten, then all twelve, the "See more" count going
-//       7, 2 and away; thr-1 stays at five throughout; no lane left out is looked up, so the
-//       core is never asked for a page past the shown ones
+//       7, 2 and away, then ten and five again; thr-1 stays at five throughout; no lane left out
+//       is looked up, so the core is never asked for a page past the shown ones
 #[test]
 fn see_more_adds_five_lanes_to_that_thread_only_and_reads_no_lane_left_out() {
     let mut screen = two_leads_screen(12);
@@ -588,6 +596,8 @@ fn see_more_adds_five_lanes_to_that_thread_only_and_reads_no_lane_left_out() {
     assert_eq!(other_lanes(&screen, 12), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
     assert_eq!(screen.lane_titles().len(), 5);
     screen.harness.get_by_label("See more (3)");
+
+    screen.capture("lanes-ten-of-twelve");
 
     screen.harness.get_by_label("See more (2)").click();
     screen.harness.run_steps(2);
@@ -606,16 +616,17 @@ fn see_more_adds_five_lanes_to_that_thread_only_and_reads_no_lane_left_out() {
 
 // Given: thr-7 with no lane, five, and six lanes
 // When: the sidebar is drawn
-// Then: without lanes it has no lane controls; with five it has "Hide lanes" and no "See more";
-//       with six it has "See more (1)", which shows the sixth and leaves no "See more"
+// Then: with up to five it has no lane controls; with six it has "See more (1)", which shows
+//       the sixth and leaves "Less", which leaves the sixth out again
 #[test]
 fn a_lane_list_of_up_to_a_page_needs_no_see_more() {
     for count in [0, 5, 6] {
         let mut screen = screen_patched(|shared| add_other_lanes(shared, count));
         screen.settle_with_listed_lanes();
-        // thr-1's one lane has the list's controls too.
-        let hides = screen.harness.query_all_by_label("Hide lanes").count();
-        assert_eq!(hides, if count == 0 { 1 } else { 2 }, "{count} lanes");
+        assert!(
+            screen.harness.query_by_label("Less").is_none(),
+            "{count} lanes"
+        );
         let shown = other_lanes(&screen, 6);
         assert_eq!(shown.len() as u64, count.min(5), "{count} lanes");
         if count == 6 {
@@ -623,14 +634,25 @@ fn a_lane_list_of_up_to_a_page_needs_no_see_more() {
             screen.harness.run_steps(2);
             screen.settle_with_listed_lanes();
             assert_eq!(other_lanes(&screen, 6), [6, 5, 4, 3, 2, 1]);
+            assert!(
+                screen
+                    .harness
+                    .query_by_label_contains("See more (")
+                    .is_none()
+            );
+            screen.harness.get_by_label("Less").click();
+            screen.harness.run_steps(2);
+            screen.settle_with_listed_lanes();
+            assert_eq!(other_lanes(&screen, 6), [6, 5, 4, 3, 2]);
+        } else {
+            assert!(
+                screen
+                    .harness
+                    .query_by_label_contains("See more (")
+                    .is_none(),
+                "{count} lanes"
+            );
         }
-        assert!(
-            screen
-                .harness
-                .query_by_label_contains("See more (")
-                .is_none(),
-            "{count} lanes"
-        );
     }
 }
 
@@ -681,9 +703,9 @@ fn nested_lane_lists_are_limited_each_on_its_own() {
 
 // Given: thr-7 with seven lanes, the oldest waiting for an approval, or for an answer, so the
 //        page leaves it out
-// When: the sidebar is drawn, "See more" is pressed, then "Hide lanes"
+// When: the sidebar is drawn, "See more" is pressed, then "Less"
 // Then: thr-7's row says it waits below it while the lane is left out, the lane's own row says
-//       it once shown, and thr-7's row says it again once the list is hidden
+//       it once shown, and thr-7's row says it again once the lane is left out again
 #[test]
 fn what_a_lane_left_out_or_hidden_asks_shows_on_the_thread() {
     for ask in [Ask::Approval, Ask::Question] {
@@ -707,13 +729,7 @@ fn a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask: Ask) {
     screen.harness.get_by_label("↳ Other lane 1");
     assert!(screen.harness.query_by_label(&hidden_note).is_none());
 
-    // thr-1's list has a "Hide lanes" too; thr-7's is the one under thr-7's lanes.
-    let hides: Vec<_> = screen.harness.query_all_by_label("Hide lanes").collect();
-    hides
-        .into_iter()
-        .max_by(|left, right| left.rect().min.y.total_cmp(&right.rect().min.y))
-        .unwrap()
-        .click();
+    screen.harness.get_by_label("Less").click();
     screen.harness.run_steps(2);
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());

@@ -6,7 +6,7 @@ use egui::{Label, RichText, Sense, Ui};
 use workbench_protocol::{
     ids::ThreadId,
     lane_attention::LaneAttentionAction,
-    namespaces::lanes::{LaneDetail, LaneReportStatus, LaneSummary},
+    namespaces::lanes::{LaneAttentionTag, LaneDetail, LaneReportStatus, LaneSummary},
 };
 
 use crate::panes::lane_widgets::{
@@ -38,6 +38,15 @@ pub(in crate::core_client) struct CompactMarks {
     pub held: bool,
 }
 
+/// Whether the conversation's card draws an attention entry. A question for the user is in the
+/// question dock and a stall asks nothing of them; the Lanes tab lists both.
+fn in_conversation(tag: LaneAttentionTag) -> bool {
+    !matches!(
+        tag,
+        LaneAttentionTag::QuestionPending | LaneAttentionTag::Stall
+    )
+}
+
 impl LaneCardView<'_> {
     pub(in crate::core_client) fn compact_marks(&self) -> CompactMarks {
         self.detail
@@ -46,7 +55,10 @@ impl LaneCardView<'_> {
                     .latest_report
                     .as_ref()
                     .is_some_and(|report| report.needs_human),
-                attention: !detail.attention.is_empty(),
+                attention: detail
+                    .attention
+                    .iter()
+                    .any(|item| in_conversation(item.tag)),
                 held: detail.delivery.held,
             })
     }
@@ -113,14 +125,21 @@ pub fn lane_body(ui: &mut Ui, view: &LaneCardView<'_>, place: CardPlace) -> Opti
             }
         }
     });
-    // The routing line follows the badges, as in the embedded workbench's card.
-    let routing = routing_notice(summary.policy, true);
-    ui.horizontal_wrapped(|ui| {
-        note(ui, muted(routing_short(summary.policy, true)), routing);
-        info_mark(ui, ABOUT_ROUTING, routing);
-    });
+    // The routing line follows the badges. The conversation leaves it to the Lanes tab: it is
+    // standing information, and there the rows belong to the messages.
+    if place == CardPlace::LanesTab {
+        let routing = routing_notice(summary.policy, true);
+        ui.horizontal_wrapped(|ui| {
+            note(ui, muted(routing_short(summary.policy, true)), routing);
+            info_mark(ui, ABOUT_ROUTING, routing);
+        });
+    }
     if let Some(detail) = view.detail {
-        for item in &detail.attention {
+        for item in detail
+            .attention
+            .iter()
+            .filter(|item| place == CardPlace::LanesTab || in_conversation(item.tag))
+        {
             ui.colored_label(
                 palette().WARNING_FG,
                 format!("{}: {}", attention_tag_label(item.tag), item.summary),
