@@ -114,11 +114,12 @@ fn assert_reason_reported(summary: &str, root: RunId) {
     assert!(summary.ends_with("open a new lane."), "{summary}");
     assert!(
         summary[..256].contains("its SDK session ended with it")
-            && summary[..256].contains("Send a message to the root conversation to continue"),
+            && summary[..256]
+                .contains("Send a message to the root conversation or press Continue there"),
         "why it cannot be woken and the way on are within the preview: {summary}"
     );
     assert!(
-        summary.contains("Send a message to the root conversation to continue"),
+        summary.contains("Send a message to the root conversation or press Continue there"),
         "the way on is in the report: {summary}"
     );
     assert!(!summary.contains("explicitly Resume"), "{summary}");

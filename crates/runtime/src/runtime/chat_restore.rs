@@ -914,18 +914,39 @@ impl AgentRuntime {
         // A finished SDK root: what its continuation needs is proved from the saved record, and
         // the accepted input is recorded durably, before the host writes anything for the input.
         if let Some((basis, unanswered_first)) = finished_basis {
-            let accepted = prompt_id
-                .as_deref()
-                .zip(sent)
-                .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
-            restored.sdk_finished = Some(self.finished_plan(
+            // A Continue carries no message: the host issues the ID of its fixed input.
+            let continue_id = (basis == crate::sdk_finished::Basis::Continue).then(|| {
+                format!(
+                    "{}{}",
+                    crate::sdk_finished::CONTINUE_INPUT_PREFIX,
+                    providers::RequestTurnContext::unattributed(false).prompt_id
+                )
+            });
+            let accepted = match &continue_id {
+                Some(prompt_id) => Some((prompt_id.as_str(), crate::sdk_finished::CONTINUE_INPUT)),
+                None => prompt_id.as_deref().zip(sent),
+            }
+            .map(|(prompt_id, text)| finished::Accepted { prompt_id, text });
+            let plan = self.finished_plan(
                 basis,
                 unanswered_first,
                 &record,
                 &descriptor,
                 &restored,
                 accepted,
-            )?);
+            )?;
+            if plan.continue_input == Some(crate::sdk_finished::ContinueInput::Append) {
+                restored.append_continue_input();
+                record.messages_json =
+                    serde_json::to_string(&restored.messages).map_err(|error| {
+                        fail(RunRestoreFailure::CorruptContext(
+                            CorruptContextError::messages_encode(error),
+                        ))
+                    })?;
+                // The notices of unknown outcomes are saved with it.
+                descriptor.outcome_notices_persisted = true;
+            }
+            restored.sdk_finished = Some(plan);
         }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
             let after_wait = archived && !descriptor.recovery_waits.is_empty();
