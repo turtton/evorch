@@ -69,6 +69,43 @@ pub trait CallLease: Send + Sync + 'static {
     fn provider(&self) -> Arc<dyn CloudProvider>;
 }
 
+/// A call that is about to be written to an environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchEntry {
+    /// The id the call will have in the environment's ledger.
+    pub record_id: String,
+    /// The environment and incarnation of the lease the call holds.
+    pub key: SessionKey,
+    pub run_id: String,
+    pub call_id: String,
+    pub parent_call_id: Option<String>,
+    pub tool: String,
+}
+
+/// Where [`crate::session::SessionPool::dispatch_recorded`] notes a call before sending it,
+/// so that the call can be asked about after a restart.
+#[async_trait]
+pub trait DispatchJournal: Send + Sync {
+    /// `Ok` only once the entry is durable: the call is written after that. Must not block
+    /// the thread. The future is dropped when the call is cancelled or its slot retired,
+    /// so an entry alone does not show that its call was sent.
+    async fn record(&self, entry: &DispatchEntry) -> Result<(), JournalError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JournalErrorKind {
+    Duplicate,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the call was not journaled ({kind:?}): {detail}")]
+pub struct JournalError {
+    pub kind: JournalErrorKind,
+    pub detail: String,
+}
+
 /// Hears what the pool cannot settle itself. Called outside the pool's locks; it must not
 /// block, and may call [`crate::session::SessionPool::close`].
 pub trait PoolObserver: Send + Sync + 'static {

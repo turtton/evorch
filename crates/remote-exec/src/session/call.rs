@@ -18,7 +18,10 @@ use super::pool::{
     Admission, CALL_HORIZON, CallInfo, ConnectFailure, HandoffBatch, Kind, Link, Mode, Removed,
     SessionError, SessionPool, Stage, Ticket, not_sent_after, retired_reason, retirement,
 };
-use super::seam::{CloseReason, CloudTarget, HandoffReason, SessionKey, UnconfirmedCause};
+use super::seam::{
+    CloseReason, CloudTarget, DispatchEntry, DispatchJournal, HandoffReason, SessionKey,
+    UnconfirmedCause,
+};
 
 /// A tool call to run in an environment.
 #[derive(Debug, Clone)]
@@ -89,6 +92,28 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 impl SessionPool {
     /// Runs `call` on the target's environment. The call frame is written at most once.
     pub fn dispatch(self: &Arc<Self>, target: &CloudTarget, call: RemoteCall) -> PendingCall {
+        self.start(target, call, None)
+    }
+
+    /// [`Self::dispatch`], with the call noted in `journal` first. The journal is asked
+    /// after the call holds its lease and before it waits for the environment's permit, and
+    /// nothing is written unless it answers `Ok`. A call without a `call_id` is refused:
+    /// its entry could not be asked about.
+    pub fn dispatch_recorded(
+        self: &Arc<Self>,
+        target: &CloudTarget,
+        call: RemoteCall,
+        journal: Arc<dyn DispatchJournal>,
+    ) -> PendingCall {
+        self.start(target, call, Some(journal))
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        target: &CloudTarget,
+        call: RemoteCall,
+        journal: Option<Arc<dyn DispatchJournal>>,
+    ) -> PendingCall {
         let record_id = uuid::Uuid::new_v4().to_string();
         let (cancel, listener) = watch::channel(false);
         let (report, outcome) = oneshot::channel();
@@ -104,7 +129,8 @@ impl SessionPool {
             Some(&call.call_id),
             parent_call_id.as_ref(),
         ];
-        if ids.into_iter().flatten().any(|id| id.len() > MAX_ID_TEXT) {
+        let unrecordable = journal.is_some() && call.call_id.is_empty();
+        if unrecordable || ids.into_iter().flatten().any(|id| id.len() > MAX_ID_TEXT) {
             let _ = report.send(RemoteOutcome::NotSent(NotSent::InvalidRequest));
             return pending;
         }
@@ -132,6 +158,7 @@ impl SessionPool {
             info,
             line,
             cancel: listener,
+            journal,
         };
         let target = target.clone();
         self.runtime.spawn(async move {
@@ -146,6 +173,7 @@ struct CallTask {
     info: CallInfo,
     line: Vec<u8>,
     cancel: watch::Receiver<bool>,
+    journal: Option<Arc<dyn DispatchJournal>>,
 }
 
 /// A call that is in its slot.
@@ -175,6 +203,17 @@ impl CallTask {
         let key = lease.key().clone();
         let record_id = self.info.record_id.clone();
         let parent = self.info.parent_call_id.is_some();
+        let journal = self.journal.map(|journal| {
+            let entry = DispatchEntry {
+                record_id: record_id.clone(),
+                key: key.clone(),
+                run_id: self.info.run_id.clone(),
+                call_id: self.info.call_id.clone(),
+                parent_call_id: self.info.parent_call_id.clone(),
+                tool: self.info.tool.clone(),
+            };
+            (journal, entry)
+        });
         let kind = Kind::Call {
             info: self.info,
             stage: Stage::Waiting,
@@ -196,6 +235,17 @@ impl CallTask {
             retired,
             cancel: self.cancel,
         };
+        if let Some((journal, entry)) = journal {
+            let recorded = tokio::select! {
+                biased;
+                _ = retirement(&mut call.retired) => return call.gone_unsent(),
+                () = cancelled(&mut call.cancel) => return call.abandon(NotSent::Cancelled),
+                recorded = journal.record(&entry) => recorded,
+            };
+            if let Err(error) = recorded {
+                return call.abandon(NotSent::Journal(error));
+            }
+        }
         let permit = match Arc::clone(&permit).try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) => return call.gone_unsent(),

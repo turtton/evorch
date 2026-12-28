@@ -10,8 +10,9 @@
 //! * Only [`RemoteOutcome::NotStarted`] and [`RemoteOutcome::NotSent`] say that a call did
 //!   not run.
 //!
-//! The pool keeps everything in memory. Asking about calls after a restart of the core is
-//! a later part, built on [`Control`] and [`SessionPool::adopt`].
+//! The pool keeps everything in memory. [`SessionPool::dispatch_recorded`] notes a call in
+//! the owner's [`DispatchJournal`] before sending it, and [`recovery`] asks about such calls
+//! after a restart of the core. Nothing in the product uses either of them yet.
 //!
 //! Locks are taken pool first, then a session's routes. Neither is held across an await,
 //! and no lease is dropped and no observer called under them.
@@ -20,6 +21,7 @@ mod call;
 mod conn;
 mod outcome;
 mod pool;
+pub mod recovery;
 mod seam;
 mod settle;
 
@@ -30,9 +32,10 @@ pub use outcome::{DeathCause, NotSent, Refusal, RemoteOutcome, UnknownReason};
 pub use pool::{Control, ControlError, SessionPool};
 pub use seam::{
     AdoptRejectReason, AdoptRejected, BlockedNotice, CallLease, CloseReason, CloseReport,
-    CloudTarget, EnvironmentHandle, Handoff, HandoffReason, Incarnation, LeaseError,
-    LeaseErrorKind, PoolConfig, PoolObserver, RemoteExecutionResolver, Resolution, ResolveError,
-    ResolveRequest, SessionKey, UnconfirmedCall, UnconfirmedCause,
+    CloudTarget, DispatchEntry, DispatchJournal, EnvironmentHandle, Handoff, HandoffReason,
+    Incarnation, JournalError, JournalErrorKind, LeaseError, LeaseErrorKind, PoolConfig,
+    PoolObserver, RemoteExecutionResolver, Resolution, ResolveError, ResolveRequest, SessionKey,
+    UnconfirmedCall, UnconfirmedCause,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

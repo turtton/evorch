@@ -27,6 +27,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::support::{Env, Fifo, RUN, Release, bundle, guard, id};
 
+// Noting calls before they are sent, and asking about them after a restart.
+mod journal;
+mod recovery;
+
 struct TestLease {
     key: SessionKey,
     provider: Arc<dyn CloudProvider>,
