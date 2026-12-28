@@ -307,6 +307,8 @@ async fn another_providers_lane_is_not_opened() {
     let fixture = Fixture::new();
     fixture.bind(1, ProviderTag::Fly);
     let control = fixture.open().await;
+    // One list or two, by whether the first one had ended when the reconcile arrived.
+    let listed = fixture.provider.calls();
     let other = ControlRefusal::OtherProvider;
 
     assert_eq!(control.open(thread(1)).await, Err(other));
@@ -315,7 +317,7 @@ async fn another_providers_lane_is_not_opened() {
     assert_eq!(control.wake(thread(1)).await, Err(other));
 
     assert_eq!(fixture.rows("cloud_incarnations"), 0);
-    assert_eq!(fixture.provider.calls(), [Op::List]);
+    assert_eq!(fixture.provider.calls(), listed);
     assert_eq!(fixture.retired.calls(), []);
     assert_eq!(fixture.names.taken(), 0);
 }
@@ -383,26 +385,75 @@ async fn a_request_the_cap_refuses_says_why() {
     assert!(control.ended_cleanly());
 }
 
-// Given: a waiting wake whose caller gave up
+// Given: a waiting wake whose caller gave up, either before the next request or while the
+// call that frees the slot is in flight
 // When: a slot frees up
-// Then: the slot is released again and nothing is sent
+// Then: nothing is sent for it and nothing stays reserved
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_nobody_waits_for_takes_no_slot() {
-    let fixture = Fixture::new();
-    fixture.own_asleep(1).await;
-    fixture.own(2).await;
-    let control = fixture.open().await;
-    fixture.limits.set_user(1);
-    let mut queued = Box::pin(control.wake(thread(1)));
-    sent(queued.as_mut()).await;
-    assert_eq!(control.snapshot().await.unwrap().cap.tickets.len(), 1);
-    drop(queued);
+    for in_flight in [false, true] {
+        let fixture = Fixture::new();
+        fixture.own_asleep(1).await;
+        fixture.own(2).await;
+        let control = fixture.open().await;
+        fixture.limits.set_user(1);
+        let mut queued = Box::pin(control.wake(thread(1)));
+        sent(queued.as_mut()).await;
+        assert_eq!(control.snapshot().await.unwrap().cap.tickets.len(), 1);
 
-    assert_eq!(control.sleep(thread(2)).await, Ok(ASLEEP));
+        if in_flight {
+            let held = fixture.provider.hold(Op::Sleep, At::BeforeInner);
+            let mut sleeping = std::pin::pin!(control.sleep(thread(2)));
+            sent(sleeping.as_mut()).await;
+            held.entered.await.unwrap();
+            drop(queued);
+            held.release.send(()).unwrap();
+            assert_eq!(sleeping.await, Ok(ASLEEP));
+        } else {
+            drop(queued);
+            assert_eq!(control.sleep(thread(2)).await, Ok(ASLEEP));
+        }
 
-    assert!(idle(&control.snapshot().await.unwrap()));
-    assert_eq!(sent_starts(&fixture), 0);
-    assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 0);
+        assert!(idle(&control.snapshot().await.unwrap()));
+        assert_eq!(sent_starts(&fixture), 0);
+        assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 0);
+    }
+}
+
+// R2
+// Given: a ceiling of one, a waiting wake whose caller gave up, and the lane that holds the
+// slot, which needs no further one
+// When: that lane is opened next, or is already queued behind the wake and a reconcile runs
+// Then: with no slot freed the open is done and the lane can be put to sleep
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_request_holds_up_nothing_behind_it() {
+    for queued_behind in [false, true] {
+        let fixture = Fixture::new();
+        fixture.own(1).await;
+        fixture.own_asleep(2).await;
+        let control = fixture.open().await;
+        fixture.limits.set_user(1);
+        let mut abandoned = Box::pin(control.wake(thread(2)));
+        sent(abandoned.as_mut()).await;
+
+        let answer = if queued_behind {
+            let mut behind = std::pin::pin!(control.open(thread(1)));
+            sent(behind.as_mut()).await;
+            assert_eq!(control.snapshot().await.unwrap().cap.tickets.len(), 2);
+            drop(abandoned);
+            control.reconcile().await.unwrap();
+            behind.await
+        } else {
+            drop(abandoned);
+            control.open(thread(1)).await
+        };
+
+        assert_eq!(answer, opened(None, WakeStep::Sent(AWAKE)));
+        assert_eq!(control.sleep(thread(1)).await, Ok(ASLEEP));
+        assert!(idle(&control.snapshot().await.unwrap()));
+        assert_eq!(fixture.provider.count(Op::Wake), 1);
+        assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 1);
+    }
 }
 
 // D-13

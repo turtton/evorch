@@ -428,7 +428,11 @@ impl Actor {
                 _ = async { stop.wait_for(|stop| *stop).await.is_ok() } => break,
                 Some(joined) = self.tasks.join_next_with_id() => self.joined(joined).await,
                 request = requests.recv() => match request {
-                    Some(request) => self.handle(request).await,
+                    Some(request) => {
+                        // What was given up on while idle must not stand before it.
+                        self.settle().await;
+                        self.handle(request).await;
+                    }
                     None => break,
                 },
             }
@@ -1085,8 +1089,31 @@ impl Actor {
         }
     }
 
-    /// Delivers every decision of the cap. Runs after each step.
+    /// Withdraws the queued requests whose caller is gone: one of them would keep its place
+    /// and hold up those behind it. A granted one is left to `resume`.
+    fn withdraw_abandoned(&mut self) {
+        let abandoned: Vec<TicketId> = self
+            .waiting
+            .iter()
+            .filter(|(_, start)| start.reply.is_closed())
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        let mut withdrawn = false;
+        for ticket in abandoned {
+            if self.book.cancel(ticket) {
+                self.waiting.remove(&ticket);
+                withdrawn = true;
+            }
+        }
+        if withdrawn {
+            let decisions = self.book.reevaluate(&*self.limits);
+            self.outbox.extend(decisions);
+        }
+    }
+
+    /// Delivers every decision of the cap. Runs around each step.
     async fn settle(&mut self) {
+        self.withdraw_abandoned();
         while let Some(decision) = self.outbox.pop_front() {
             match decision {
                 Decision::Granted {

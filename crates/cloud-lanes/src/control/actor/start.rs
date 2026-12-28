@@ -109,7 +109,7 @@ impl StartReply {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         match self {
             Self::Open { reply, .. } => reply.is_closed(),
             Self::Wake(reply) => reply.is_closed(),
