@@ -298,6 +298,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 iana-time-zone = "0.1"
 browser = { path = "../browser" }
 catalog = { path = "../catalog" }
+cloud = { path = "../cloud" }
 config = { path = "../config" }
 # Reuse lol_html's tokenizer version rather than adding another CSS parser.
 cssparser = "0.36"
@@ -313,6 +314,7 @@ markup5ever = "0.39"
 model = { path = "../model" }
 providers = { path = "../providers" }
 regex = { workspace = true }
+remote-exec = { path = "../remote-exec" }
 routing = { path = "../routing" }
 rusqlite = { workspace = true }
 serde = { workspace = true }

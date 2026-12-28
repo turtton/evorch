@@ -143,6 +143,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/v124.sql"),
     include_str!("migrations/v125.sql"),
     include_str!("migrations/v126.sql"),
+    include_str!("migrations/v126_dispatch.sql"),
 ];
 
 /// Migration v40 without its last step: the new tables, the header columns and the
@@ -326,6 +327,7 @@ fn migration_error(version: u32, error: rusqlite::Error) -> StorageError {
 #[cfg(test)]
 pub(crate) const UNDO_V46: &str = concat!(
     concat!(
+        include_str!("../undo/undo_v126_dispatch.sql"),
         include_str!("../undo/undo_v126.sql"),
         include_str!("../undo/undo_v125.sql"),
         include_str!("../undo/undo_v124.sql"),
@@ -638,6 +640,9 @@ mod v124_tests;
 #[cfg(test)]
 #[path = "migrations/v125_tests.rs"]
 mod v125_tests;
+#[cfg(test)]
+#[path = "migrations/v126_dispatch_tests.rs"]
+mod v126_dispatch_tests;
 #[cfg(test)]
 #[path = "migrations/v126_tests.rs"]
 mod v126_tests;

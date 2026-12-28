@@ -23,6 +23,7 @@ pub mod base_context;
 pub mod btw;
 pub mod budget_tracker;
 pub mod checkpoint;
+pub mod cloud_exec;
 pub(crate) mod compaction;
 pub mod compose;
 pub mod context;

@@ -15,6 +15,8 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::repo::cloud_dispatch::hold_dispatch_commit;
 pub use crate::repo::cloud_environments::{
     CloudBinding, CloudBindingRead, DestroyRequest, ProviderTag,
 };
@@ -504,4 +506,52 @@ pub struct ThreadCloudIncarnations {
     pub incarnations: Vec<IncarnationStateEntry>,
     /// Whether there are incarnation rows whose thread ID cannot be read.
     pub unattributed_rows: bool,
+}
+
+/// One remote tool call of the dispatch journal (ADR 0056 §10), to be recorded before its
+/// call frame is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCloudDispatch {
+    /// The id the call will have in the environment's ledger: a lowercase hyphenated UUID.
+    pub record_id: String,
+    pub run_id: String,
+    pub interruption: String,
+    pub call_id: String,
+    pub parent_call_id: Option<String>,
+    pub tool: String,
+    pub env_id: String,
+    pub incarnation: u64,
+    pub at_ns: i64,
+}
+
+/// A recorded call. It does not show that the call was sent, and the absence of a record
+/// does not show that a call was not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudDispatch {
+    pub record_id: String,
+    pub run_id: String,
+    pub interruption: String,
+    pub call_id: String,
+    pub parent_call_id: Option<String>,
+    pub tool: String,
+    pub env_id: String,
+    pub incarnation: u64,
+    pub recorded_at_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDispatchRead {
+    Readable(CloudDispatch),
+    Unreadable {
+        /// `None` when the stored ID is not safe to name.
+        record_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRefusal {
+    /// The record ID, or the call of this run and interruption, is already recorded.
+    Duplicate,
+    /// The named field is out of bounds.
+    Invalid(&'static str),
 }
