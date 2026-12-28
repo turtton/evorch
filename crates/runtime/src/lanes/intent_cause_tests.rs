@@ -45,6 +45,16 @@ fn children(f: &Fixture, parent: RunId) -> Vec<RunId> {
         .collect()
 }
 
+fn saved_class(f: &Fixture, run: RunId) -> serde_json::Value {
+    let record = storage::Database::open_read_only(&f._dir.path().join("lanes.db"))
+        .unwrap()
+        .run_context(&run.to_string())
+        .unwrap()
+        .unwrap();
+    serde_json::from_str::<serde_json::Value>(&record.config_json).unwrap()["end_cause"]["class"]
+        .clone()
+}
+
 fn failure_report(f: &Fixture, lane_id: &str) -> storage::lanes::LaneReport {
     let mut reports = f
         .storage
@@ -104,6 +114,11 @@ async fn a_childs_failure_notice_names_the_storage_error_of_an_earlier_intent_wr
     let child = children(&f, lead);
     assert_eq!(child.len(), 1);
     assert!(children(&f, child[0]).is_empty(), "the tool was refused");
+    assert_eq!(
+        f.runtime.wait(child[0]).await.unwrap(),
+        AgentRunPhase::Error
+    );
+    assert_eq!(saved_class(&f, child[0]), "storage_full");
     f.cancel(lead).await;
 }
 
@@ -129,6 +144,7 @@ async fn a_lane_failure_report_names_the_storage_error_of_an_earlier_intent_writ
         children(&f, lane.root_run_id).is_empty(),
         "the tool was refused"
     );
+    assert_eq!(saved_class(&f, lane.root_run_id), "storage_full");
     f.cancel(lead).await;
 }
 

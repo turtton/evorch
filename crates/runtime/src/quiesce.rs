@@ -633,6 +633,17 @@ impl Coordinator {
         store: Option<&RunStore>,
         change: impl FnOnce(&mut ResumeIntent),
     ) -> Result<(), String> {
+        self.update_typed(run, incarnation, store, change)
+            .map_err(|error| error.to_string())
+    }
+    /// [`Self::update`] for a caller that keeps the class of a storage failure.
+    pub(crate) fn update_typed(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: Option<&RunStore>,
+        change: impl FnOnce(&mut ResumeIntent),
+    ) -> Result<(), AdmissionError> {
         self.update_with_retention(
             run,
             incarnation,
@@ -661,6 +672,7 @@ impl Coordinator {
                 intent.stop_reason = Some(reason);
             },
         )
+        .map_err(|error| error.to_string())
     }
     fn update_with_retention(
         &self,
@@ -669,7 +681,7 @@ impl Coordinator {
         store: Option<&RunStore>,
         compactions: InactiveCompactions,
         change: impl FnOnce(&mut ResumeIntent),
-    ) -> Result<(), String> {
+    ) -> Result<(), AdmissionError> {
         let mut inner = self.lock();
         let Some(old) = inner
             .intents
@@ -718,7 +730,7 @@ impl Coordinator {
         if let Err(error) = saved {
             inner.set_storage_failure(&error);
             self.changed();
-            return Err(error.to_string());
+            return Err(error);
         }
         if store.is_some() {
             inner.persisted.insert(run);

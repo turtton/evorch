@@ -29,6 +29,7 @@ pub(crate) mod compaction;
 pub mod compose;
 pub mod context;
 mod edit_tools;
+mod end_cause;
 pub mod entry_routing;
 pub mod error;
 pub mod escalation;
