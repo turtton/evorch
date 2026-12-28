@@ -17,6 +17,10 @@ mod layout;
 mod ledger;
 mod tools;
 
+// The session pool; its tests that hold calls are behind fault injection.
+#[cfg_attr(not(feature = "fault-injection"), allow(dead_code, unused_imports))]
+mod session;
+
 // These hold calls with the executor's test tools and fault plan.
 #[cfg(feature = "fault-injection")]
 mod execution;

@@ -133,8 +133,8 @@ pub enum ConnectError {
     Protocol,
 }
 
-type Stdin = Box<dyn AsyncWrite + Send + Unpin>;
-type Frames = FrameReader<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
+pub type Stdin = Box<dyn AsyncWrite + Send + Unpin>;
+pub type Frames = FrameReader<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
 
 /// A welcomed executor. A connection that returned an error is dead.
 pub struct Connection {
