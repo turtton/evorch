@@ -60,6 +60,10 @@ impl crate::AgentModel for Model {
         let first = self.observed.lock().unwrap().len() == 1;
         self.held.clone().filter(|_| first)
     }
+
+    fn arm_sdk_release(&self, _: &str, _: providers::sdk_boundary::ReleaseFence) -> bool {
+        self.held.is_some()
+    }
 }
 
 fn response(content: Vec<ContentBlock>, finish_reason: FinishReason) -> ChatResponse {
@@ -769,6 +773,34 @@ async fn a_permission_that_was_not_used_ends_with_its_batch() {
     );
     harness.runtime.cancel(run).unwrap();
     let _ = harness.end(run).await;
+}
+
+/// The batch is part of the history although nothing of it runs, so its ids are kept.
+#[tokio::test]
+async fn a_rejected_sdk_batch_keeps_its_id_and_is_never_sent() {
+    let held = HeldView {
+        target: HeldTarget {
+            profile: "local".into(),
+            model: "model".into(),
+        },
+        calls: vec![HeldCall {
+            call_id: "x1".into(),
+            content: "<tool_use_error>Error: No such tool available</tool_use_error>".into(),
+            is_error: true,
+        }],
+    };
+    let harness = Harness::new(Setup {
+        responses: vec![calls(&[("x1", providers::SDK_UNAVAILABLE_TOOL, json!({}))])],
+        held: Some(held),
+        ..Default::default()
+    });
+
+    let run = harness.run().await;
+
+    let ledger = harness.descriptor(run).cloud_interruptions.unwrap();
+    assert_eq!(ledger.calls.keys().collect::<Vec<_>>(), ["x1"]);
+    assert!(result_of(&harness.history(), "x1").1);
+    assert_eq!(harness.dispatch.attempts(), []);
 }
 
 #[tokio::test]
