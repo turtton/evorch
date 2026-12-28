@@ -6,6 +6,8 @@
 mod benchmark;
 mod budget;
 mod cloud;
+#[cfg(all(test, unix))]
+mod cloud_tests;
 #[cfg(test)]
 mod continuity_tests;
 #[cfg(test)]
