@@ -1,16 +1,16 @@
 //! Control of cloud environments (ADR 0056): what the single owner of one provider's
 //! environments decides from the ledger and from the provider's answers.
 //!
-//! Everything here is pure. [`classify`] reads the answer of a control operation,
-//! [`ownership`] derives from the ledger which environments the lanes own, and [`observe`]
-//! reads one list of the provider. Sending, recording and applying to [`crate::cap`] belong
-//! to the caller.
+//! [`classify`] reads the answer of a control operation, [`ownership`] derives from the
+//! ledger which environments the lanes own, and [`observe`] reads one list of the provider.
+//! These are pure; sending, recording and applying to [`crate::cap`] belong to [`actor`].
 
 use cloud::EnvState;
 use storage::cloud_ledger::{ProviderTag, StartOutcomeTag};
 
-use crate::cap::{Evidence, ThreadKey};
+use crate::cap::{EnvKey, Evidence, ObligationId, ThreadKey};
 
+pub mod actor;
 pub mod classify;
 pub mod observe;
 pub mod ownership;
@@ -85,4 +85,20 @@ pub enum Condition {
     /// A destroy whose environment name cannot be read may already have been sent for any
     /// environment in this scope, so none there may be destroyed automatically.
     AutoDestroyHalted(AutoDestroyScope),
+    /// The last list of the provider failed; the next reconcile asks again.
+    ListFailed,
+    /// The storage failed a write about this environment; every reconcile retries it.
+    PendingWrite {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+    },
+    /// The ledger refused a write about this environment for good: it is quarantined.
+    WriteRefused {
+        thread: ThreadKey,
+        incarnation: u32,
+        env: EnvKey,
+    },
+    /// A waiver was committed and the cap refused it.
+    WaiverNotApplied { id: ObligationId },
 }
