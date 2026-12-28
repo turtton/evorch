@@ -361,7 +361,7 @@ pub fn record_waiver(
 }
 
 /// `None` when the environment name is not one; the obligation then counts on its own.
-fn env_key(provider: ProviderTag, name: &str) -> Option<EnvKey> {
+pub(crate) fn env_key(provider: ProviderTag, name: &str) -> Option<EnvKey> {
     let provider = match provider {
         ProviderTag::Fly => CloudProviderKind::Fly,
         ProviderTag::Local => CloudProviderKind::Local,

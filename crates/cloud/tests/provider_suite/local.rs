@@ -87,6 +87,7 @@ contract_cases!(
     fork_is_independent_of_later_changes,
     sleep_and_wake,
     destroyed_environment_is_gone,
+    destroy_ok_is_a_verified_absence,
     dropping_the_stream_ends_the_process,
     absent_environment,
     streams_carry_every_byte,

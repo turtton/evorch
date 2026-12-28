@@ -2,4 +2,5 @@
 //! product yet.
 
 pub mod cap;
+pub mod control;
 pub mod ledger;

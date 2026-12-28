@@ -165,6 +165,10 @@ pub enum SpendLimit {
 ///   returns [`CloudError::NotFound`] when the provider can report absence. `exec` may
 ///   succeed when the provider cannot check beforehand, but its stream never ends as
 ///   [`crate::ExecOutcome::Exited`]; callers do not use `exec` to test for existence.
+/// - `destroy` returns `Ok` only after it verified that the environment is absent. Without
+///   that verification it returns [`CloudError::NotConfirmed`]. [`CloudError::NotFound`]
+///   does not confirm a destroy.
+/// - The [`EnvironmentInfo::id`] that `create` and `fork` return is [`CreateSpec::name`].
 #[async_trait]
 pub trait CloudProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;

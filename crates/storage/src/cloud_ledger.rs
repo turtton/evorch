@@ -449,7 +449,7 @@ pub enum EnvEndRefusal {
     StaleEpoch,
     NoIncarnation,
     IncarnationUnreadable,
-    /// An end record of this lane or environment cannot be read.
+    /// An end record of this lane or environment cannot be read, or names only one of them.
     Unreadable,
 }
 
@@ -460,7 +460,8 @@ pub enum WakeAbsentRefusal {
     NotFound,
     /// The start is not a wake.
     NotWake,
-    /// The start, its outcome or an end record cannot be read.
+    /// The start, its outcome or an end record cannot be read, or an end record names only
+    /// the lane or only the environment.
     Unreadable,
     Conflict(StartOutcomeTag),
     NoIncarnation,

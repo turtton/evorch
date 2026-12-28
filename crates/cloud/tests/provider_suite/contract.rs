@@ -1,4 +1,4 @@
-//! The cases C1, C2 and C4 to C11. C3 (upload) is in `upload.rs`.
+//! The cases C1, C2 and C4 to C12. C3 (upload) is in `upload.rs`.
 
 use std::time::SystemTime;
 
@@ -53,6 +53,7 @@ pub async fn created_environment_is_listed(harness: &dyn Harness) {
     let env = create(provider, "c1").await;
     let listed = provider.list().await.unwrap();
     let info = listed.iter().find(|info| info.id == env).unwrap();
+    assert_eq!(info.id.as_str(), "c1");
     if harness.expect().machine_verified {
         assert_eq!(info.machine, MachineCheck::Verified);
     }
@@ -99,6 +100,7 @@ pub async fn fork_is_independent_of_later_changes(harness: &dyn Harness) {
         .await
         .unwrap()
         .id;
+    assert_eq!(fork.as_str(), "c4-fork");
     assert_eq!(script(harness, &fork, "cat file").await, "one\n");
     let written = script(harness, &fork, "echo three > file; cat file").await;
     assert_eq!(written, "three\n");
@@ -217,6 +219,29 @@ pub async fn destroyed_environment_is_gone(harness: &dyn Harness) {
     assert_eq!(state_of(provider, &env).await, None);
     assert_control_operations_fail(harness, &env).await;
     assert_exec_never_exits(harness, &env).await;
+}
+
+/// C12: destroy returns `Ok` only after a verified absence. A provider that cannot verify
+/// it returns `NotConfirmed`, never `Ok`.
+pub async fn destroy_ok_is_a_verified_absence(harness: &dyn Harness) {
+    let provider = harness.provider();
+    let env = create(provider, "c12").await;
+    let destroyed = provider.destroy(&env).await;
+    if !harness.expect().confirms_destroy {
+        assert!(
+            matches!(destroyed, Err(CloudError::NotConfirmed { op: Op::Destroy })),
+            "{destroyed:?}"
+        );
+        return;
+    }
+    destroyed.unwrap();
+    assert_eq!(state_of(provider, &env).await, None);
+    for refused in [provider.wake(&env).await, provider.sleep(&env).await] {
+        assert!(
+            matches!(refused, Err(CloudError::NotFound { .. })),
+            "{refused:?}"
+        );
+    }
 }
 
 /// C7: an operation the capabilities rule out is refused and has no effect.
