@@ -35,7 +35,7 @@ use providers::{
     provider::claude_agent_sdk::{
         ClaudeAgentSdkClient, HostProc, OFFLINE_ACCOUNT_ID, ProcSource, ProcStat, SdkLaunch,
         SdkSettings, install_host_services, live_sessions, release_run, run_copy_dir, suspend_all,
-        wait_retired,
+        suspend_all_confirmed_for_tests, wait_retired,
     },
 };
 use sandbox::SpawnLedger;
@@ -465,7 +465,7 @@ async fn staging_with_an_unreadable_binding_never_removes_the_adopted_copy() {
     first.adopt("boundary-1", "ckpt-1").unwrap();
     // The adopted SDK can still write its config. Stop it before taking the snapshot
     // and before breaking the binding, which suspension itself writes.
-    suspend_all().await;
+    suspend_all_confirmed_for_tests().await;
     assert!(rig.live_members().is_empty(), "the adopted tree is gone");
     let adopted = run_dir.join("stage").join(&home);
     assert!(adopted.join("config").is_dir());

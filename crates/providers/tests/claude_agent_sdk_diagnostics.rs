@@ -31,7 +31,10 @@ use diag::{Cli, Entry, contains, marker, scan_tree, stand_in_bundle};
 use live_rig::{LiveRig, RigSpec};
 use mock::MessagesFailure;
 use profile::private_dir;
-use providers::{ChatResponse, ContentBlock, Message, ProviderError, Role};
+use providers::{
+    ChatResponse, ContentBlock, Message, ProviderError, Role,
+    provider::claude_agent_sdk::{suspend_all_confirmed_for_tests, wait_retired},
+};
 
 /// The log, as one string: every event of this process, formatted.
 fn log() -> &'static Arc<Mutex<Vec<u8>>> {
@@ -83,7 +86,17 @@ fn text_of(response: &ChatResponse) -> String {
     format!("{:?}", response.message)
 }
 
-fn look(rig: &LiveRig, shown: &str, values: &[String]) -> Seen {
+/// Looks at every place once no CLI of the rig runs. A reply leaves the CLI running, and a turn
+/// that failed leaves its session to be stopped on a task of its own: either CLI can remove
+/// `.claude.json.lock` between the listing of its config and the visit of the lock directory.
+/// The sessions are stopped and the runs are not ended, so that the strict scan still sees the
+/// CLI's copy.
+async fn look(rig: &LiveRig, shown: &str, values: &[String]) -> Seen {
+    suspend_all_confirmed_for_tests().await;
+    wait_retired().await;
+    let children = rig.ledger.child_stats();
+    assert_eq!(children.unconfirmed, 0);
+    assert_eq!(children.reaped, children.registered);
     let scan = scan_tree(&rig.base, values, &[]).expect("the run areas are scanned whole");
     let mut pipe_out = Vec::new();
     let mut pipe_in = Vec::new();
@@ -195,7 +208,7 @@ async fn a_cli_stderr_value_reaches_the_offline_pipe_and_no_place_of_a_live_run(
             Ok(response) => shown.push_str(&text_of(response)),
             Err(error) => shown.push_str(&format!("{error} {error:?}")),
         }
-        let seen = look(&rig, &shown, std::slice::from_ref(&value));
+        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
         assert!(seen.files_read > 0 && !seen.pipe_out.is_empty() && !seen.pipe_in.is_empty());
         let places = seen.holds(&value);
         if offline {
@@ -234,7 +247,7 @@ async fn a_bridge_stderr_value_reaches_the_offline_log_and_no_place_of_a_live_ru
             .await
             .expect_err("the stand-in ends before it is ready");
         let shown = format!("{error} {error:?}");
-        let seen = look(&rig, &shown, std::slice::from_ref(&value));
+        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
         let places = seen.holds(&value);
         if offline {
             assert!(places.contains(&"log"), "the positive control: {places:?}");
@@ -274,7 +287,7 @@ async fn a_service_error_text_is_in_no_place_the_host_shows_or_keeps() {
             .await
             .expect_err("the credential is refused");
         let shown = format!("{error} {error:?}");
-        let seen = look(&rig, &shown, std::slice::from_ref(&value));
+        let seen = look(&rig, &shown, std::slice::from_ref(&value)).await;
         let places = seen.holds(&value);
         // The transcript copy of Claude Code is the one place that may hold the text.
         let outside_transcript: Vec<&String> = seen
@@ -340,14 +353,7 @@ async fn a_tool_result_reaches_the_model_and_the_scan_can_see_it() {
         }],
     });
     rig.send("run-tool", &history).await.unwrap();
-    // A reply leaves the CLI running: it can remove .claude.json.lock between
-    // listing config and visiting the lock directory. Suspend rather than end
-    // the run so the strict scan still sees the CLI's copy.
-    providers::provider::claude_agent_sdk::suspend_all().await;
-    let children = rig.ledger.child_stats();
-    assert_eq!(children.unconfirmed, 0);
-    assert_eq!(children.reaped, children.registered);
-    let seen = look(&rig, "", std::slice::from_ref(&value));
+    let seen = look(&rig, "", std::slice::from_ref(&value)).await;
     assert!(
         seen.holds(&value).contains(&"requests"),
         "the ToolResult is what the model was given"

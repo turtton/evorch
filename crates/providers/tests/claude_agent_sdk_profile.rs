@@ -421,6 +421,9 @@ async fn an_expired_profile_is_refreshed_through_the_official_hosts_and_infers()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
 
+    // The CLI rewrites its config after it has answered (a lock directory and a temporary file
+    // come and go), so the run's area is looked at once its tree is confirmed gone.
+    session.retire().await.expect("retired");
     // The authentication surface is a mount of its own: nothing of it is in the run's area.
     // An entry of that name is a leak whatever its type (a link to the store, a directory).
     let leaked: Vec<PathBuf> = entries_under(&run_dir)
@@ -1470,6 +1473,8 @@ async fn no_token_appears_in_argv_environment_frames_stderr_or_the_run_copy() {
         );
     }
     assert_eq!(session.stderr_tail_text(), "");
+    // The CLI still rewrites its config after a reply: its tree is confirmed gone first.
+    session.retire().await.expect("retired");
     let scan = scan_tree(&run_dir, &secrets, &[]).expect("the run directory is scanned whole");
     assert!(scan.files >= 1, "the scan read no file: {scan:?}");
     assert_eq!(scan.hits, Vec::<String>::new());
@@ -1591,6 +1596,14 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         fixtures: fixtures.clone(),
     };
 
+    let claude = tree::tree(run.session().host_pid().unwrap())
+        .into_iter()
+        .find(|p| p.comm == "claude")
+        .expect("the Claude Code process");
+    // The CLI goes on rewriting its config after the 401, and it must live until it is killed
+    // below: it is held still while the places it writes to are scanned.
+    let held = tree::Held::new([claude.pid]);
+
     // Positive controls: the scan does find a token where one is meant to be (the credential
     // file of the store), the pipe holds the 401's turn result, and the service's error text
     // is found where the CLI itself wrote it: its transcript copy, the one file.
@@ -1628,10 +1641,6 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         "after the 401: {after_401:?}"
     );
 
-    let claude = tree::tree(run.session().host_pid().unwrap())
-        .into_iter()
-        .find(|p| p.comm == "claude")
-        .expect("the Claude Code process");
     // The child's own `/work`, `/tmp` and `/home` (tmpfs of its namespace, which the host sees
     // through the process's root while it lives): empty work directory, and no token anywhere.
     // The stand-in bundle's three files are mounted read-only at their own host path, so they
@@ -1707,6 +1716,7 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         ],
         "the child's work, tmp and home directories after the 401; entries below them: {listing:?}"
     );
+    drop(held);
     let status = std::process::Command::new("kill")
         .args(["-9", &claude.pid.to_string()])
         .status()
@@ -1731,6 +1741,8 @@ async fn a_failed_turn_and_a_dead_child_report_closed_reasons_only() {
         fatal,
         Some(("cli_exit".to_owned(), "Claude Code exited".to_owned(), None))
     );
+    // The end of the pipe is the bridge's: nothing of its tree is left to write once it is retired.
+    run.session().retire().await.expect("retired");
     let tokens = tokens_now();
     let after_kill = findings(&places(&run), &tokens, mock::REVOKED_MARKER);
     assert!(contains(&places(&run).ipc_out, "cli_exit"));

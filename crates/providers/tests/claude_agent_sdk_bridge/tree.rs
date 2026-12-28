@@ -145,6 +145,87 @@ pub fn alive(pid: u32) -> bool {
     })
 }
 
+/// Whether no thread of `pid` can run: every one is stopped, or the process is over.
+#[cfg(target_os = "linux")]
+fn at_rest(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    threads.flatten().all(|thread| {
+        std::fs::read_to_string(thread.path().join("stat")).map_or(true, |stat| {
+            let state = stat
+                .rfind(')')
+                .and_then(|close| stat[close + 2..].chars().next());
+            matches!(state, Some('T' | 'Z' | 'X'))
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn at_rest(pid: u32) -> bool {
+    listed()
+        .iter()
+        .filter(|(proc, _)| proc.pid == pid)
+        .all(|(_, state)| state.starts_with(['T', 'Z']))
+}
+
+fn signal(name: &str, pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Processes that cannot run (SIGSTOP) until this is dropped (SIGCONT).
+///
+/// Claude Code rewrites its config directory on its own after it has answered: it makes
+/// `.claude.json.lock`, writes `.claude.json.tmp.*`, renames it and removes the lock. A strict
+/// scan of that directory, or a comparison of two, is about the product only while no such
+/// process runs. A test that is done with the process ends it and has its end confirmed; this is
+/// for one that needs the same process afterwards.
+pub struct Held(Vec<u32>);
+
+impl Held {
+    /// Stops `roots` and everything below them, and returns once none of them can run.
+    pub fn new(roots: impl IntoIterator<Item = u32>) -> Self {
+        let roots: Vec<u32> = roots.into_iter().collect();
+        assert!(!roots.is_empty(), "no process to hold");
+        let mut held = Self(Vec::new());
+        loop {
+            // A process forked before its parent stopped is found by the next look.
+            let found: Vec<u32> = roots
+                .iter()
+                .flat_map(|root| tree(*root))
+                .map(|proc| proc.pid)
+                .filter(|pid| !held.0.contains(pid))
+                .collect();
+            if found.is_empty() {
+                return held;
+            }
+            for pid in found {
+                held.0.push(pid);
+                assert!(
+                    signal("STOP", pid) || !alive(pid),
+                    "process {pid} could not be stopped"
+                );
+            }
+            // Only the parent of a process is told that it stopped, and that is the sandbox's
+            // bridge: the process table is the one place where this process can see it.
+            while !held.0.iter().all(|pid| at_rest(*pid)) {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            signal("CONT", *pid);
+        }
+    }
+}
+
 /// Counts per command name, e.g. `node=1 claude=1`.
 pub fn breakdown(procs: &[Proc]) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();

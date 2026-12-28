@@ -131,8 +131,22 @@ impl Fx {
         self.rig.settle().await;
     }
 
-    /// Every file under the run's own copy directory, by path, with its bytes.
-    fn copy(&self) -> BTreeMap<String, Vec<u8>> {
+    /// The CLI of the run (and of a fork that is still there), held still. It rewrites its config
+    /// on its own after its turn has ended; while it is held, only the host or a fork can change
+    /// the run's copy, and the run's process stays the one it was.
+    fn hold_cli(&self) -> tree::Held {
+        let children = self.rig.children();
+        tree::Held::new(
+            children
+                .iter()
+                .filter(|process| process.comm == "claude")
+                .map(|process| process.pid),
+        )
+    }
+
+    /// Every file under the run's own copy directory, by path, with its bytes. Read only while
+    /// the CLI that writes there is held.
+    fn copy(&self, _held: &tree::Held) -> BTreeMap<String, Vec<u8>> {
         let dir = self.rig.copy_of(self.run).expect("the run holds a copy");
         let mut all = BTreeMap::new();
         let mut stack = vec![dir.clone()];
@@ -214,8 +228,9 @@ fn reused(previous: &Recorded, next: &Recorded) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settled_question_is_answered_by_a_fork_and_leaves_the_run_alone() {
     let mut fx = Fx::start().await;
+    let held = fx.hold_cli();
     let before = (
-        fx.copy(),
+        fx.copy(&held),
         fx.trees(),
         fx.scratch(),
         sdk::session_record_of(&fx.id()).unwrap(),
@@ -227,7 +242,11 @@ async fn a_settled_question_is_answered_by_a_fork_and_leaves_the_run_alone() {
     assert!(!answer.text.trim().is_empty());
     sdk::wait_retired().await;
 
-    assert_eq!(fx.copy(), before.0, "the run's copy and record changed");
+    assert_eq!(
+        fx.copy(&held),
+        before.0,
+        "the run's copy and record changed"
+    );
     assert_eq!(fx.trees(), before.1, "a process of the fork is left");
     assert_eq!(
         fx.scratch(),
@@ -262,6 +281,7 @@ async fn a_settled_question_is_answered_by_a_fork_and_leaves_the_run_alone() {
     assert!(fork.tool_results.is_empty());
 
     // The run goes on: its next request continues its own first one.
+    drop(held);
     fx.turn("second question").await;
     let all = fx.rig.mock.requests();
     assert_eq!(all.len(), 3);
@@ -375,7 +395,8 @@ async fn a_tool_the_fork_asks_for_is_refused_and_is_neither_run_nor_followed_by_
         r#"[call-tool:not_in_the_catalog:{"x":1}]"#,
     ] {
         let fx = Fx::start().await;
-        let before = (fx.copy(), fx.trees(), fx.scratch());
+        let held = fx.hold_cli();
+        let before = (fx.copy(&held), fx.trees(), fx.scratch());
         let refused = fx.ask(&format!("look at this {call}")).await;
         assert_eq!(refused.unwrap_err(), BtwError::UnexpectedToolCall, "{call}");
         sdk::wait_retired().await;
@@ -385,9 +406,10 @@ async fn a_tool_the_fork_asks_for_is_refused_and_is_neither_run_nor_followed_by_
             "{call}: a second inference"
         );
         assert_eq!(fx.rig.executed.count(), 0, "{call}: a tool was run");
-        assert_eq!((fx.copy(), fx.trees(), fx.scratch()), before, "{call}");
+        assert_eq!((fx.copy(&held), fx.trees(), fx.scratch()), before, "{call}");
         // Counted again once the tree is gone: nothing was sent after the kill either.
         assert_eq!(fx.rig.mock.requests().len(), 2, "{call}");
+        drop(held);
         fx.end().await;
     }
 }
@@ -449,11 +471,12 @@ async fn a_question_about_a_conversation_the_run_moved_on_from_starts_nothing() 
     let stale = fx.rig.runtime.btw_snapshot(fx.run).unwrap();
     assert!(stale.source().settled);
     fx.turn("second question").await;
+    let held = fx.hold_cli();
     let before = (
         fx.rig.mock.requests().len(),
         fx.trees(),
         fx.scratch(),
-        fx.copy(),
+        fx.copy(&held),
     );
     let refused = stale.ask("too late?").await.unwrap_err();
     assert!(
@@ -466,10 +489,11 @@ async fn a_question_about_a_conversation_the_run_moved_on_from_starts_nothing() 
             fx.rig.mock.requests().len(),
             fx.trees(),
             fx.scratch(),
-            fx.copy()
+            fx.copy(&held)
         ),
         before
     );
+    drop(held);
     assert!(fx.ask("now?").await.unwrap().source.settled);
     fx.end().await;
 }
@@ -512,7 +536,7 @@ async fn a_question_before_the_first_turn_has_ended_is_refused_and_starts_nothin
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_asked_while_the_run_is_busy_is_answered_from_its_last_confirmed_position() {
     let mut fx = Fx::start().await;
-    let confirmed = fx.copy();
+    let confirmed = fx.copy(&fx.hold_cli());
     fx.rig.mock.hold_response(2);
     fx.rig
         .runtime
@@ -536,7 +560,7 @@ async fn a_question_asked_while_the_run_is_busy_is_answered_from_its_last_confir
     assert!(!wire(fork).contains("marker-two"), "the turn in progress");
 
     // The confirmed bytes did not change while the run's turn was held and after the fork.
-    let now = fx.copy();
+    let now = fx.copy(&fx.hold_cli());
     for (name, bytes) in confirmed
         .iter()
         .filter(|(name, _)| name.ends_with(".jsonl"))
@@ -745,7 +769,8 @@ async fn a_fork_under_another_account_is_refused_before_it_is_sent_anything() {
     sdk::redirect_live_launches_to(Some(LoopbackUpstream::new(rig.mock.addr, ca).unwrap()));
     let fx = Fx::chat(rig, Some(root)).await;
     assert_eq!(fx.rig.mock.requests().len(), 1);
-    let before = fx.copy();
+    let held = fx.hold_cli();
+    let before = fx.copy(&held);
 
     let other = profile::Profile::create(
         &fx._keep.as_ref().unwrap().path().join("other"),
@@ -766,7 +791,8 @@ async fn a_fork_under_another_account_is_refused_before_it_is_sent_anything() {
         1,
         "the fork was sent a request under another account"
     );
-    assert_eq!(fx.copy(), before);
+    assert_eq!(fx.copy(&held), before);
+    drop(held);
     sdk::redirect_live_launches_to(None);
     fx.end().await;
 }
