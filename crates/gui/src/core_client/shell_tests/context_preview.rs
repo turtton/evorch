@@ -113,6 +113,16 @@ fn answer_diagnostics(screen: &mut Screen, tag: u64, reply: DiagnosticsReply) {
     answer(screen, tag, QueryReply::Diagnostics(reply));
 }
 
+/// The core's answer to `tag` is lost, or refused, with `message`.
+fn refuse(screen: &mut Screen, tag: u64, message: &str) {
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Diagnostics,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new(message))),
+    );
+    screen.harness.run_steps(2);
+}
+
 fn preview_reply(get: &GetContextPreview, data: Option<ContextPreview>) -> DiagnosticsReply {
     DiagnosticsReply::ContextPreview(Box::new(ReadOutcome {
         operation: operation(
@@ -456,6 +466,66 @@ fn a_section_of_a_changed_preview_is_read_from_the_new_one() {
         })),
     );
     screen.harness.get_by_label("Always run the new tests");
+}
+
+// Given: a section open, its text read
+// When: the preview is read again and differs, and then the section cannot be read again
+// Then: the text left on screen is said to be from before the change, while it is read again and
+//       beside the failure, which offers a Retry
+#[test]
+fn a_text_left_from_an_earlier_preview_says_so() {
+    const BEFORE: &str = "The text below is from before the preview changed.";
+    let mut screen = opened(WIDE);
+    screen
+        .harness
+        .get_by_label("Rules · 300 · From Rules file")
+        .click();
+    let now = asked(&mut screen);
+    let [(tag, get)] = &sections(&now)[..] else {
+        panic!("{now:?}");
+    };
+    answer_diagnostics(
+        &mut screen,
+        *tag,
+        DiagnosticsReply::ContextSection(Box::new(ReadOutcome {
+            operation: operation(&get.operation_id, OperationState::Ready),
+            data: Some(ContextSectionBody {
+                snapshot_ref: get.snapshot_ref.clone(),
+                index: 1,
+                text: BoundedText {
+                    text: "Always run the tests".into(),
+                    total_bytes: 20,
+                    truncated: false,
+                },
+            }),
+        })),
+    );
+    assert!(screen.harness.query_by_label(BEFORE).is_none());
+
+    screen.harness.input_mut().focused = false;
+    screen.harness.run_steps(1);
+    screen.harness.input_mut().focused = true;
+    let again = asked(&mut screen);
+    let [(tag, get)] = &previews(&again)[..] else {
+        panic!("one preview read was expected: {again:?}");
+    };
+    let mut changed = orchestrator();
+    changed.snapshot_ref = REF_B.into();
+    answer_diagnostics(&mut screen, *tag, preview_reply(get, Some(changed)));
+    let again = asked(&mut screen);
+    let [(tag, _)] = &sections(&again)[..] else {
+        panic!("one section read was expected: {again:?}");
+    };
+    screen.harness.get_by_label("Always run the tests");
+    screen.harness.get_by_label(BEFORE);
+    assert!(screen.harness.query_by_label("Retry").is_none());
+
+    refuse(&mut screen, *tag, "connection lost");
+    screen.harness.get_by_label("connection lost");
+    screen.harness.get_by_label(BEFORE);
+    screen.harness.get_by_label("Always run the tests");
+    screen.harness.get_by_label("Retry").click();
+    assert_eq!(sections(&asked(&mut screen)).len(), 1);
 }
 
 // Given: the Preview answered / When: the person leaves the window and comes back

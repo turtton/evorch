@@ -7,13 +7,18 @@
 //! nothing is recorded. The dialog never sends a close again by itself.
 //!
 //! The preview follows the lane: a change the core announces, and a close the ledger refused as
-//! stale, read it again without being asked. A preview that differs from the one the person saw
-//! cannot be confirmed until they say they read it ([`CloseDialog::acknowledge`]), so a press
-//! meant for the old content never ends a lane in the new state.
+//! stale, read it again without being asked. The questions its runs leave open and whether one of
+//! them works are part of it and move no revision of the lane, so the ledger would accept a close
+//! decided on the old ones: their own events are followed too. A preview that differs from the
+//! one the person saw cannot be confirmed until they say they read it
+//! ([`CloseDialog::acknowledge`]), so a press meant for the old content never ends a lane in the
+//! new state.
 use workbench_protocol::{
+    ids::ThreadId,
     lane_attention::LaneId,
     lane_management::{CloseLane, LaneCloseRecordKind, MAX_CLOSE_NOTE_BYTES},
     namespaces::lanes::{LaneArtifactRevisionKind, LaneClosePreview, LaneCurrentClose},
+    views::RunPhase,
 };
 
 use crate::panes::lane_widgets::{self, CloseBodyView, CloseDialogView, ReadyView};
@@ -83,6 +88,9 @@ pub(super) struct CloseDialog {
     reading: bool,
     /// The lane changed while a read was on its way: one more follows the answer.
     changed_since: bool,
+    /// What the preview shows changed then: the answer on its way may be from before it, so it is
+    /// not decided on either.
+    moved_since: bool,
 }
 
 impl CloseDialog {
@@ -101,12 +109,21 @@ impl CloseDialog {
             read_due: true,
             reading: false,
             changed_since: false,
+            moved_since: false,
         }
     }
 
-    /// Asks for the preview again. What was read stays on screen until the answer comes.
-    pub(super) fn read_again(&mut self) {
-        self.read_due = true;
+    /// Asks for the preview again, after the read under way if there is one. What was read stays
+    /// on screen until the answer comes; `moved` is whether it is known to be outdated, and then
+    /// nothing is confirmed on it.
+    pub(super) fn read_again(&mut self, moved: bool) {
+        self.stale |= moved;
+        if self.reading {
+            self.changed_since = true;
+            self.moved_since |= moved;
+        } else {
+            self.read_due = true;
+        }
     }
 
     /// Asks for the preview again and shows none until it comes: what was read is not relied on.
@@ -124,6 +141,7 @@ impl CloseDialog {
         self.read_seq += 1;
         self.reading = true;
         self.changed_since = false;
+        self.moved_since = false;
         if !matches!(self.phase, ClosePhase::Loaded(_)) {
             self.phase = ClosePhase::Loading;
         }
@@ -133,7 +151,7 @@ impl CloseDialog {
     /// The answer of the read under way: the preview, or why there is none.
     pub(super) fn read_ended(&mut self, answer: Result<Box<LaneClosePreview>, String>) {
         self.reading = false;
-        self.stale = false;
+        self.stale = std::mem::take(&mut self.moved_since);
         self.phase = match answer {
             Ok(preview) => {
                 if self.seen.is_none() {
@@ -154,11 +172,29 @@ impl CloseDialog {
         &mut self,
         lane: &workbench_protocol::namespaces::lanes::LaneSummary,
     ) {
-        self.stale |= self.moved_by(lane);
-        if self.reading {
-            self.changed_since = true;
-        } else {
-            self.read_due = true;
+        self.read_again(self.moved_by(lane));
+    }
+
+    /// A run of the lane's thread is in `phase` now. A run changes with every request it makes:
+    /// only a change of whether one works, as the preview says it, has the lane read again. A run
+    /// that waits for an approval may count as either, so it says nothing.
+    pub(super) fn run_changed(&mut self, phase: RunPhase) {
+        let works = match phase {
+            RunPhase::Pending | RunPhase::Running => true,
+            RunPhase::WaitingForApproval => return,
+            _ => false,
+        };
+        let differs = matches!(&self.phase, ClosePhase::Loaded(now) if now.running != works);
+        if self.reading || differs {
+            self.read_again(true);
+        }
+    }
+
+    /// The lane's thread, once the preview said it.
+    pub(super) fn thread(&self) -> Option<&ThreadId> {
+        match &self.phase {
+            ClosePhase::Loaded(preview) => Some(&preview.thread_id),
+            ClosePhase::Loading | ClosePhase::Unavailable(_) => None,
         }
     }
 

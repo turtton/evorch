@@ -823,6 +823,75 @@ fn a_page_that_failed_to_read_has_a_retry_until_it_is_read() {
     assert!(screen.query_by_label("Retry").is_none());
 }
 
+// Given: a list of groups scrolled through two pages, whose third could not be read
+// When: the groups may have changed / Then: that waits, for the rows would move
+// When: Retry is pressed there / Then: the groups are read again at once, and once
+#[test]
+fn a_page_of_groups_that_failed_is_retried_wherever_the_list_is() {
+    fn ask_of(acts: &[FeatureAction]) -> (u64, ListEvaluations) {
+        let list = acts.iter().find(|act| is_list(act)).expect("a list");
+        let Query::Evaluation(EvaluationQuery::ListEvaluations(ask)) = query_of(list) else {
+            unreachable!()
+        };
+        (list.tag, ask.clone())
+    }
+    let page = |ask: &ListEvaluations, from: usize, next: &str| {
+        let rows = (from..from + 40)
+            .map(|n| row_with(&format!("g-{n:03}"), EvaluationGroupPhase::Finished))
+            .collect();
+        let mut reply = list_answer(&ask.operation_id, rows);
+        if let FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::List(outcome)))) =
+            &mut reply
+        {
+            outcome.data.as_mut().unwrap().groups.next_cursor =
+                Some(workbench_protocol::ids::PageCursor::new(next).unwrap());
+        }
+        reply
+    };
+    // Scrolls down until the end of what is held asks for the next page.
+    let to_the_next_page = |screen: &mut Harness<'static, Screen>| {
+        for _ in 0..40 {
+            screen.hover_at(egui::pos2(100.0, 300.0));
+            screen.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -400.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            });
+            screen.run_steps(4);
+            let acts = asked(screen);
+            if acts.iter().any(is_list) {
+                return ask_of(&acts);
+            }
+        }
+        panic!("the end of the list asked for nothing");
+    };
+    let mut screen = screen_of(EvaluationFeature::manual(), None, NARROW);
+    screen.state_mut().in_pane = true;
+    let (tag, first) = ask_of(&asked(&mut screen));
+    answer(&mut screen, tag, page(&first, 0, "page-2"));
+    let (tag, second) = to_the_next_page(&mut screen);
+    assert!(second.page.cursor.is_some());
+    answer(&mut screen, tag, page(&second, 40, "page-3"));
+    let (tag, third) = to_the_next_page(&mut screen);
+    assert!(third.page.cursor.is_some());
+    answer(&mut screen, tag, read_failed());
+    screen.get_by_label("the core could not read it");
+
+    come_back(&mut screen);
+    assert!(
+        !asked(&mut screen).iter().any(is_list),
+        "it moves the rows the person reads"
+    );
+    screen.get_by_label("Retry").click();
+    let (tag, again) = ask_of(&asked(&mut screen));
+    assert!(again.page.cursor.is_none());
+    assert!(asked(&mut screen).is_empty());
+    answer(&mut screen, tag, page(&again, 0, "page-2"));
+    assert!(screen.query_by_label("Retry").is_none());
+}
+
 fn lines(from: u64, to: u64) -> Vec<Value> {
     (from..=to)
         .map(|row| entry(row, "assistant", &format!("line {row}")))

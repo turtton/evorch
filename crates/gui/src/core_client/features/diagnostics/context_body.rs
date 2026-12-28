@@ -373,7 +373,17 @@ impl Bodies {
                         retry = ui.button("Retry").clicked();
                     });
                 }
-                (None, Some(body), _) => body_text(ui, message, body),
+                (None, Some(body), phase) => {
+                    // The message is the same in the list read again, so its text still holds; a
+                    // read of it that failed is said all the same.
+                    if let Phase::Failed(text) = phase {
+                        ui.horizontal_wrapped(|ui| {
+                            reason_label(ui, palette().ERROR_FG, text);
+                            retry = ui.button("Retry").clicked();
+                        });
+                    }
+                    body_text(ui, message, body);
+                }
                 (None, None, Phase::Failed(text)) => {
                     ui.horizontal_wrapped(|ui| {
                         reason_label(ui, palette().ERROR_FG, text);

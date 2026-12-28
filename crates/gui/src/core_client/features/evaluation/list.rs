@@ -274,10 +274,11 @@ impl EvaluationFeature {
         open.map(Go::Group)
     }
 
-    /// Offers to read the groups again while the last read of them failed.
+    /// Offers to read the groups again while the last read of them failed. What the person asks
+    /// for is read wherever the list is scrolled to.
     pub(super) fn list_retry(&mut self, ui: &mut egui::Ui) {
         if matches!(self.list_read.phase(), Phase::Failed(_)) && ui.button("Retry").clicked() {
-            self.list_outdated = true;
+            self.list_retry_due = true;
         }
     }
 

@@ -56,6 +56,8 @@ pub(super) const CHANGED: &str =
     "The preview changed since the list was read: a rules file, a skill or a setting was edited.";
 pub(super) const FOLLOWING: &str =
     "A rules file, a skill or a setting was edited. The preview is being read again…";
+/// Said over a section's text while the one of the preview on screen is not read yet.
+pub(super) const BEFORE: &str = "The text below is from before the preview changed.";
 const NO_TEXT: &str = "This section has no text.";
 const NOT_COMPOSED: &str = "The core cannot compose this shape: the role has no model route in the settings, it names a category or a skill that is unknown, or the thread is outside the project. Change the choice, or turn off the thread's directories.";
 
@@ -1252,7 +1254,24 @@ fn section_text(ui: &mut egui::Ui, sections: &mut Sections, index: u32, width: f
                     }
                 });
             }
-            (None, Some(body), _) => {
+            (None, Some(body), phase) => {
+                // The row above is the preview's of now; this text may be from the one before it.
+                match phase {
+                    Phase::Failed(text) => {
+                        ui.horizontal_wrapped(|ui| {
+                            reason_label(ui, palette().ERROR_FG, text);
+                            retry = ui.button("Retry").clicked();
+                        });
+                        ui.label(muted(BEFORE));
+                    }
+                    _ if slot.wanted || *phase == Phase::Waiting => {
+                        ui.horizontal_wrapped(|ui| {
+                            spinner(ui);
+                            ui.label(muted(BEFORE));
+                        });
+                    }
+                    _ => {}
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(h4(format!("Section {index}")));
                     ui.label(muted(format!("{} bytes", body.text.total_bytes)));

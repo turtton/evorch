@@ -638,6 +638,13 @@ impl McpFeature {
         ));
     }
 
+    /// Whether the last read of the project's files failed.
+    fn unread(&self, project: &ProjectId) -> bool {
+        self.projects
+            .get(project.as_str())
+            .is_some_and(|state| state.failed)
+    }
+
     fn refresh(&mut self, project: &ProjectId) {
         let state = self
             .projects
@@ -886,6 +893,8 @@ impl Feature for McpFeature {
         for state in self.projects.values_mut() {
             state.settings = None;
             state.loading = false;
+            // It was the old connection that failed: the new one is asked once by itself.
+            state.failed = false;
         }
         // A look-up that waited in the outbox is asked again below with the rest: once each.
         self.outbox
@@ -1128,11 +1137,7 @@ impl McpFeature {
                 }
             };
             let unknown = matches!(notice, Notice::Unknown);
-            let unread = matches!(notice, Notice::Failed(_))
-                && self
-                    .projects
-                    .get(project.as_str())
-                    .is_some_and(|state| state.failed);
+            let unread = matches!(notice, Notice::Failed(_)) && self.unread(project);
             ui.horizontal(|ui| {
                 ui.label(text);
                 if unread && ui.small_button("Retry").clicked() {
@@ -1147,7 +1152,19 @@ impl McpFeature {
             });
         }
         let Some(settings) = self.settings_of(project).cloned() else {
-            ui.label("Loading MCP servers…");
+            if self.unread(project) {
+                ui.horizontal(|ui| {
+                    ui.label("The MCP servers could not be read.");
+                    // The notice of the failure offers it as well, until it is dismissed.
+                    if !matches!(self.notice, Some(Notice::Failed(_)))
+                        && ui.small_button("Retry").clicked()
+                    {
+                        self.outdated = true;
+                    }
+                });
+            } else {
+                ui.label("Loading MCP servers…");
+            }
             return;
         };
         ui.horizontal(|ui| {
@@ -2287,6 +2304,46 @@ mod tests {
         let tag = *feature.pending.keys().next().expect("the read is waiting");
         feature.reply(tag, FeatureReply::Command(Err(FeatureError::new("busy"))));
         assert_eq!(refreshes(&mut screen), 0);
+        screen.get_by_label("Retry").click();
+        assert_eq!(refreshes(&mut screen), 1);
+        assert!(screen.query_by_label("Retry").is_none());
+    }
+
+    /// A pane whose first read of the files failed, with the notice of it dismissed.
+    fn unread_and_dismissed() -> egui_kittest::Harness<'static, Window> {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = window(McpFeature::default());
+        assert_eq!(refreshes(&mut screen), 1);
+        let feature = &mut screen.state_mut().feature;
+        let tag = *feature.pending.keys().next().expect("the read is waiting");
+        feature.reply(tag, FeatureReply::Command(Err(FeatureError::new("busy"))));
+        assert_eq!(refreshes(&mut screen), 0);
+        screen.get_by_label("Dismiss").click();
+        assert_eq!(refreshes(&mut screen), 0);
+        screen
+    }
+
+    // Given: a project whose files could not be read, the notice of it dismissed
+    // When: the connection to the core is replaced
+    // Then: the files are read again once by themselves
+    #[test]
+    fn a_reconnect_after_a_dismissed_failure_reads_the_files_once() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = unread_and_dismissed();
+        screen.state_mut().feature.reset();
+        assert_eq!(refreshes(&mut screen), 1);
+        screen.get_by_label("Loading MCP servers…");
+        assert_eq!(refreshes(&mut screen), 0);
+    }
+
+    // Given: a project whose files could not be read, the notice of it dismissed
+    // Then: the pane does not claim to be loading; it says so and still offers a Retry
+    #[test]
+    fn a_dismissed_failure_still_offers_a_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = unread_and_dismissed();
+        assert!(screen.query_by_label("Loading MCP servers…").is_none());
+        screen.get_by_label("The MCP servers could not be read.");
         screen.get_by_label("Retry").click();
         assert_eq!(refreshes(&mut screen), 1);
         assert!(screen.query_by_label("Retry").is_none());

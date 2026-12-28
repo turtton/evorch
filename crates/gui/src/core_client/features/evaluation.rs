@@ -85,6 +85,8 @@ pub struct EvaluationFeature {
     list_due: bool,
     /// The groups on screen are to be read again beside the rows, which stay until the answer.
     list_outdated: bool,
+    /// The person asked to read the groups again after a failure.
+    list_retry_due: bool,
     /// The read of the groups under way, or the last one, was made beside the rows.
     list_in_place: bool,
     /// More than the first page of groups is held.
@@ -186,6 +188,7 @@ impl Default for EvaluationFeature {
             next_cursor: None,
             list_due: true,
             list_outdated: false,
+            list_retry_due: false,
             list_in_place: false,
             list_paged: false,
             list_asked: None,
@@ -305,6 +308,7 @@ impl EvaluationFeature {
 
     fn ask_first_groups(&mut self, ctx: &mut FeatureContext<'_>) {
         self.list_outdated = false;
+        self.list_retry_due = false;
         let request = ListEvaluations {
             operation_id: self.list_read.begin("evaluation-list"),
             page: PageRequest::default(),
@@ -612,6 +616,9 @@ impl Feature for EvaluationFeature {
         if !held && std::mem::take(&mut self.list_due) {
             first_page = true;
             self.begin_list(ctx);
+        } else if !held && self.list_retry_due {
+            first_page = true;
+            self.reread_list(ctx);
         } else if !held
             && self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()

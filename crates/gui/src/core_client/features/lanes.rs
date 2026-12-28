@@ -56,8 +56,8 @@ use workbench_protocol::{
         ManagedLanePolicy,
     },
     namespaces::{
-        ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery, LanesReply,
-        LanesResult,
+        ExecutionEvent, ExecutionQuery, ExecutionReply, LanesCommand, LanesEvent, LanesQuery,
+        LanesReply, LanesResult, QuestionsEvent,
         execution::{RunDetailsQuery, RunScope},
         lanes::{
             LaneDetail, LaneStartState, LaneSummary, ListLanes, ResumeLaneDeliveries,
@@ -413,7 +413,13 @@ pub struct LanesFeature {
     /// What that ask came to: the selection epoch it was made at, and the lane's thread
     /// (`None`: the ledger has no such lane, or could not say).
     link_outcome: Option<(u64, Option<ThreadId>)>,
+    /// The calls under way of [`QUESTION_TOOLS`], by run and call: their end does not say which
+    /// tool it was.
+    question_calls: BTreeSet<(RunId, String)>,
 }
+
+/// The tools that raise or answer a question: a run asks, its parent or the lane's lead answers.
+const QUESTION_TOOLS: [&str; 3] = ["ask_user", "answer_subagent_question", "lane_answer"];
 
 struct LinkAsk {
     lane: LaneId,
@@ -572,6 +578,69 @@ impl LanesFeature {
                 expected_family_revision: family,
             })),
         );
+    }
+
+    /// The open close dialog, if `thread` is the one of its lane or the lane is `also` meant. While
+    /// neither a list nor the preview has said which thread the lane has, any may be.
+    fn close_of(
+        &mut self,
+        thread: &ThreadId,
+        also: impl Fn(&LaneSummary) -> bool,
+    ) -> Option<&mut close::CloseDialog> {
+        let dialog = self.close.as_mut()?;
+        let known = self.directory.values().find(|l| l.lane_id == dialog.lane);
+        let of_thread = known
+            .map(|l| &l.thread_id)
+            .or(dialog.thread())
+            .is_none_or(|lane| lane == thread);
+        (of_thread || known.is_some_and(also)).then_some(dialog)
+    }
+
+    /// Follows what the close dialog shows and no lane event announces: the questions the lane's
+    /// runs leave open and whether one of its runs works.
+    ///
+    /// The core announces a question only once it is for the user. The preview counts every one,
+    /// also a child run's that waits for its parent or the lead: for those the end of the call
+    /// that raised or answered it is the signal, as the question is stored by then.
+    fn follow_runs(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                let asker = &question.requester;
+                let root = Some(&asker.root_run);
+                if let Some(dialog) = self.close_of(&asker.thread, |l| l.root_run.as_ref() == root)
+                {
+                    dialog.read_again(true);
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) => {
+                if QUESTION_TOOLS.contains(&tool.tool_name.as_str()) {
+                    self.question_calls
+                        .insert((tool.run.clone(), tool.call_id.clone()));
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::ToolFinished {
+                thread,
+                run,
+                call_id,
+                ..
+            }) => {
+                let asked = self.question_calls.remove(&(run.clone(), call_id.clone()));
+                // The lead answers from its own thread.
+                let lead = Some(thread);
+                if asked
+                    && let Some(dialog) =
+                        self.close_of(thread, |l| l.lead_thread_id.as_ref() == lead)
+                {
+                    dialog.read_again(true);
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                if let Some(dialog) = self.close_of(&run.thread, |_| false) {
+                    dialog.run_changed(run.phase);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn refresh_after_command(&mut self) {
@@ -928,7 +997,7 @@ impl LanesFeature {
                 }
             }
             Some(close::DialogAction::Acknowledge) => dialog.acknowledge(),
-            Some(close::DialogAction::Retry) => dialog.read_again(),
+            Some(close::DialogAction::Retry) => dialog.read_again(false),
             Some(close::DialogAction::Cancel) => self.close = None,
             None => {}
         }
@@ -1520,8 +1589,7 @@ impl LanesFeature {
                     if stale {
                         // The ledger knows more than this screen: it is read again for the
                         // person to decide on, and the close is not sent again.
-                        dialog.stale = true;
-                        dialog.read_again();
+                        dialog.read_again(true);
                     }
                     dialog.notice = Some(if stale {
                         STALE_NOTICE.to_owned()
@@ -1767,6 +1835,7 @@ impl Feature for LanesFeature {
         self.missing.clear();
         self.unreadable.clear();
         self.lookups.clear();
+        self.question_calls.clear();
         // What a drag read came from the core before the cut was replaced: it is not sent.
         self.moving = None;
         // A conversation link the person pressed is kept, sent or not (and so is its answer
@@ -1786,8 +1855,15 @@ impl Feature for LanesFeature {
         }
     }
 
+    /// The questions and the runs too: the close dialog shows what a lane's runs leave open and
+    /// whether one works, and neither moves the lane.
+    fn listens_to(&self, namespace: &str) -> bool {
+        matches!(namespace, "lanes" | "questions" | "execution")
+    }
+
     fn event(&mut self, event: &UiEvent) {
         let UiEvent::Lanes(LanesEvent::LaneChanged { lane, also_for }) = event else {
+            self.follow_runs(event);
             return;
         };
         self.event_seq += 1;
