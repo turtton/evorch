@@ -55,6 +55,10 @@ name = "gui_pull_request_cache"
 path = "tests/gui_pull_request_cache.rs"
 
 [[test]]
+name = "history_suite"
+path = "tests/history_suite/main.rs"
+
+[[test]]
 name = "hosted_gateway_settings"
 path = "tests/hosted_gateway_settings.rs"
 
