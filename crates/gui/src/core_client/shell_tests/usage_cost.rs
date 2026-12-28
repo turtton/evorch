@@ -339,6 +339,52 @@ fn the_model_follows_the_selected_root_and_not_late_replies_or_subagents() {
 }
 
 #[test]
+fn conversation_header_follows_fallback_without_reopening() {
+    use workbench_protocol::{events::UiEvent, namespaces::ExecutionEvent};
+
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let [(first, root)] = &models_asked(&screen.settle())[..] else {
+        panic!("expected one root read");
+    };
+    let changed = |screen: &Screen, thread: &str| {
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .features
+            .event(&UiEvent::Execution(
+                ExecutionEvent::ThreadExecutionChanged {
+                    thread: ThreadId::new(thread).unwrap(),
+                    goal: None,
+                },
+            ));
+    };
+    model_reply(&mut screen, *first, root, Some("personal/alpha"));
+    changed(&screen, "other");
+    assert!(models_asked(&drain(&mut screen)).is_empty());
+
+    let refresh = |screen: &mut Screen| {
+        let [(tag, target)] = &models_asked(&drain(screen))[..] else {
+            panic!("expected a root model refresh");
+        };
+        assert_eq!(target, root);
+        *tag
+    };
+    changed(&screen, root.thread.as_str());
+    let second = refresh(&mut screen);
+    assert_model_left_of_cost(&screen, "personal/alpha", "Total cost $—");
+    // The provider changes while the model-only refresh is outstanding.
+    changed(&screen, root.thread.as_str());
+    assert!(models_asked(&drain(&mut screen)).is_empty());
+    model_reply(&mut screen, second, root, Some("personal/beta"));
+    assert_model_left_of_cost(&screen, "personal/beta", "Total cost $—");
+    let third = refresh(&mut screen);
+    model_reply(&mut screen, third, root, Some("backup/beta"));
+    assert_model_left_of_cost(&screen, "backup/beta", "Total cost $—");
+    assert!(models_asked(&drain(&mut screen)).is_empty());
+}
+
+#[test]
 fn a_long_root_model_leaves_room_for_cost_and_can_be_read_on_hover() {
     let mut screen = screen(egui::vec2(960.0, 600.0));
     let [(tag, target)] = &models_asked(&screen.settle())[..] else {
