@@ -66,7 +66,11 @@ fn opening_the_lead_from_a_lane_is_navigation_not_continuation() {
     );
 }
 
-fn web_screen_from(size: egui::Vec2, web: WebShell, patch: impl FnOnce(&mut Shared)) -> Screen {
+pub(super) fn web_screen_from(
+    size: egui::Vec2,
+    web: WebShell,
+    patch: impl FnOnce(&mut Shared),
+) -> Screen {
     web_screen_with_queue(size, web, 256, patch)
 }
 

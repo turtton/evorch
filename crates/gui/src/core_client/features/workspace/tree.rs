@@ -269,6 +269,16 @@ impl<'a> RunIndex<'a> {
     }
 }
 
+/// How the threads of a project are listed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Listing {
+    /// The sidebar's tree.
+    Sidebar,
+    /// The narrow Web's list: newest first and flat, with only the lanes under their lead.
+    /// Its superseded versions stay listed, except those of lanes.
+    Narrow,
+}
+
 /// The tree of `project`'s threads. `unread` holds the threads whose finished work
 /// was not opened yet.
 pub fn project_tree<'a>(
@@ -276,6 +286,17 @@ pub fn project_tree<'a>(
     project: &str,
     unread: &BTreeSet<String>,
     learning: &Learning,
+) -> ProjectTree<'a> {
+    listed_tree(cache, project, unread, learning, Listing::Sidebar)
+}
+
+/// [`project_tree`], listed as `listing` says.
+pub(super) fn listed_tree<'a>(
+    cache: &'a Cache,
+    project: &str,
+    unread: &BTreeSet<String>,
+    learning: &Learning,
+    listing: Listing,
 ) -> ProjectTree<'a> {
     let threads: HashMap<&'a str, &'a ThreadSummary> = cache
         .threads
@@ -428,12 +449,25 @@ pub fn project_tree<'a>(
 
     let (archived, main): (Vec<_>, Vec<_>) = threads
         .keys()
-        .filter(|&&id| shown_version(id) == id)
+        .filter(|&&id| {
+            shown_version(id) == id
+                || (listing == Listing::Narrow && kind(id) != Some(BranchKind::Lane))
+        })
         .map(|&id| row(id))
         .partition(|row| row.archived);
-    ProjectTree {
-        main: arrange(main, &display_parent, true),
-        archived: arrange(archived, &display_parent, false),
+    match listing {
+        Listing::Sidebar => ProjectTree {
+            main: arrange(main, &display_parent, true),
+            archived: arrange(archived, &display_parent, false),
+        },
+        Listing::Narrow => {
+            let lead =
+                |id: &'a str| display_parent(id).filter(|_| kind(id) == Some(BranchKind::Lane));
+            ProjectTree {
+                main: arrange(main, &lead, false),
+                archived: arrange(archived, &lead, false),
+            }
+        }
     }
 }
 
@@ -1212,6 +1246,82 @@ mod tests {
 
     fn ids(rows: &[(ThreadRow<'_>, usize)]) -> Vec<String> {
         rows.iter().map(|(row, _)| row.id().to_owned()).collect()
+    }
+
+    // Given: a lead with a lane that was rewound and a fork newer than the lead's own activity,
+    //        a pinned thread, a thread that was rewound, and an archived lead with a lane
+    // When: the threads are listed for the narrow Web
+    // Then: only the lanes are set in, a family sits by its newest activity, a fork and a
+    //       pinned thread keep their flat places, both versions of the plain thread stay and
+    //       only the shown version of the lane does
+    #[test]
+    fn the_narrow_listing_nests_only_the_lanes_of_the_flat_list() {
+        let mut world = World::new(&[
+            ("lead", 10),
+            ("lane", 20),
+            ("lane2", 30),
+            ("fork", 25),
+            ("pinned", 5),
+            ("old", 3),
+            ("new", 4),
+            ("gone", 2),
+            ("gone-lane", 1),
+        ]);
+        for (lane, lead) in [("lane", "lead"), ("gone-lane", "gone")] {
+            world.cache.threads.get_mut(lane).unwrap().lead_thread =
+                Some(ThreadId::new(lead).unwrap());
+        }
+        world
+            .detail(detail("lead"))
+            .detail(detail("lane"))
+            .detail(child("lane2", "lane", LineageType::Rewind))
+            .detail(child("fork", "lead", LineageType::Fork))
+            .detail(ThreadDetail {
+                pinned: true,
+                ..detail("pinned")
+            })
+            .detail(detail("old"))
+            .detail(child("new", "old", LineageType::Rewind))
+            .detail(ThreadDetail {
+                archived: true,
+                ..detail("gone")
+            })
+            .detail(ThreadDetail {
+                archived: true,
+                ..detail("gone-lane")
+            });
+        let tree = listed_tree(
+            &world.cache,
+            "p",
+            &BTreeSet::new(),
+            &world.learning,
+            Listing::Narrow,
+        );
+        let depths = |rows: &[(ThreadRow<'_>, usize)]| {
+            rows.iter()
+                .map(|(row, depth)| (row.id().to_owned(), *depth))
+                .collect::<Vec<_>>()
+        };
+        let expected = |rows: &[(&str, usize)]| {
+            rows.iter()
+                .map(|&(id, depth)| (id.to_owned(), depth))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            depths(&tree.main),
+            expected(&[
+                ("lead", 0),
+                ("lane2", 1),
+                ("fork", 0),
+                ("pinned", 0),
+                ("new", 0),
+                ("old", 0),
+            ])
+        );
+        assert_eq!(
+            depths(&tree.archived),
+            expected(&[("gone", 0), ("gone-lane", 1)])
+        );
     }
 
     // Given: a lead with six lanes, l2 and l5 closed, and a fork that is older than all
