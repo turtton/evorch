@@ -15,15 +15,24 @@
 
 #![cfg(unix)]
 
+// The side that runs inside the environment is Linux only: the executor needs the Linux
+// process guard. The core side builds on every unix target.
+#[cfg(target_os = "linux")]
 mod call_thread;
 pub mod connect;
+// The core side only reads its deadlines.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod faults;
+#[cfg(target_os = "linux")]
 mod gate;
 pub mod install;
+#[cfg(target_os = "linux")]
 mod io;
 pub mod layout;
+#[cfg(target_os = "linux")]
 pub mod ledger;
 pub mod protocol;
+#[cfg(target_os = "linux")]
 pub mod server;
 pub mod session;
 #[cfg(feature = "test-support")]

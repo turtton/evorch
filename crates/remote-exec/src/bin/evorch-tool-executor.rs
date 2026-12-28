@@ -6,17 +6,17 @@
 
 use std::process::ExitCode;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     executor::main()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod executor {
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
