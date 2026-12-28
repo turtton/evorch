@@ -2,7 +2,7 @@
 //! The notice never starts a request by itself, never replaces a final result, and
 //! leaves the turn and the already-sent history alone.
 
-mod support;
+use crate::support;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

@@ -97,3 +97,69 @@ evorch-core standalone renderer_owner_cef ci-named
 evorch-core standalone restart_lifecycle exact-reexec
 evorch-core standalone shell_cpu_quota exact-reexec
 evorch-core standalone startup_recovery contract-filter
+runtime suite compaction_budget
+runtime suite delegation
+runtime suite escalation_runtime
+runtime suite lane_suite
+runtime suite prompt_skills
+runtime suite provider_streaming
+runtime suite restore_state
+runtime suite routing_suite
+runtime suite session_suite
+runtime suite tools_shell
+runtime suite waits_messaging
+runtime suite web_mcp
+
+runtime standalone allowed_directories ci-named
+runtime standalone benchmark_wire contract-filter
+runtime standalone browser_upload_sandboxed ci-named
+runtime standalone builtin_git_skill contract-filter
+runtime standalone cache_preservation_e2e contract-filter
+runtime standalone claude_agent_sdk_auxiliary contract-filter
+runtime standalone claude_agent_sdk_boundary contract-filter
+runtime standalone claude_agent_sdk_btw contract-filter
+runtime standalone claude_agent_sdk_cache contract-filter
+runtime standalone claude_agent_sdk_capacity contract-filter
+runtime standalone claude_agent_sdk_delete process-state
+runtime standalone claude_agent_sdk_effort process-state
+runtime standalone claude_agent_sdk_federation_cache contract-filter
+runtime standalone claude_agent_sdk_finished_continuation process-state
+runtime standalone claude_agent_sdk_live_default contract-filter
+runtime standalone claude_agent_sdk_mixed contract-filter
+runtime standalone claude_agent_sdk_recovery_gate process-state
+runtime standalone claude_agent_sdk_rejection contract-filter
+runtime standalone claude_agent_sdk_restart contract-filter
+runtime standalone claude_agent_sdk_restore contract-filter
+runtime standalone claude_agent_sdk_runtime process-state
+runtime standalone claude_agent_sdk_search contract-filter
+runtime standalone claude_agent_sdk_stop_evidence process-state
+runtime standalone claude_agent_sdk_summary contract-filter
+runtime standalone claude_agent_sdk_unsent contract-filter
+runtime standalone claude_cache_e2e contract-filter
+runtime standalone compaction_triggers contract-filter
+runtime standalone composition_user_config_skills process-env
+runtime standalone discord_candidate_cache contract-filter
+runtime standalone discord_notice_cache contract-filter
+runtime standalone gpt6_orchestrator_cache contract-filter
+runtime standalone harness_notice_delivery_cache contract-filter
+runtime standalone idle_compaction_cache contract-filter
+runtime standalone mcp_cache_e2e contract-filter
+runtime standalone model_switch_cache contract-filter
+runtime standalone owned_graphs_admin harness-false
+runtime standalone process_env_credential process-env
+runtime standalone pull_request_auto_fix_cache contract-filter
+runtime standalone pull_request_e2e contract-filter
+runtime standalone pull_request_log_source_io contract-filter
+runtime standalone pull_request_observer_cache contract-filter
+runtime standalone pull_request_review_cache contract-filter
+runtime standalone recovery_disposal contract-filter
+runtime standalone repo_skill_authoring path-bound
+runtime standalone request_turn_context contract-filter
+runtime standalone run_panic path-bound
+runtime standalone shell_escalation_sandboxed ci-named
+runtime standalone skill_hot_reload_cache contract-filter
+runtime standalone structured_escalation contract-filter
+runtime standalone system_prompt_seam contract-filter
+runtime standalone thread_read_dirs ci-named
+runtime standalone thread_tools_cache contract-filter
+runtime standalone tool_output_history contract-filter
