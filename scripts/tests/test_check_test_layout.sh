@@ -107,6 +107,30 @@ reset_fixture
 sed -i 's|^path = "tests/a_suite/main.rs"$|&\nharness = false|' "$crate/Cargo.toml"
 check fail "a suite without the harness" "L2: suite a_suite must use the libtest harness"
 
+reset_fixture
+mkdir "$crate/tests/alone"
+mv "$crate/tests/alone.rs" "$crate/tests/alone/main.rs"
+sed -i 's|^path = "tests/alone.rs"$|path = "tests/alone/main.rs"|' "$crate/Cargo.toml"
+check ok "a standalone target in its own directory"
+
+reset_fixture
+mkdir "$crate/src"
+mv "$crate/tests/alone.rs" "$crate/src/alone.rs"
+sed -i 's|^path = "tests/alone.rs"$|path = "src/alone.rs"|' "$crate/Cargo.toml"
+check ok "a standalone target under src"
+rm "$crate/src/alone.rs"
+check fail "a standalone target under src without its file" "L2: src/alone.rs does not exist"
+
+reset_fixture
+sed -i 's|^path = "tests/alone.rs"$|path = "tests/common/mod.rs"|' "$crate/Cargo.toml"
+check fail "a standalone target at another path" "L2: [[test]] alone must set path" "L3: tests/alone.rs"
+
+reset_fixture
+mkdir "$crate/src"
+mv "$crate/tests/a_suite/main.rs" "$crate/src/a_suite.rs"
+sed -i 's|^path = "tests/a_suite/main.rs"$|path = "src/a_suite.rs"|' "$crate/Cargo.toml"
+check fail "a suite under src" "L2: [[test]] a_suite must set path"
+
 if ((failures > 0)); then
   echo "$failures failure(s)" >&2
   exit 1

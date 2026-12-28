@@ -167,9 +167,11 @@ A test keeps its own target only for one of these reasons:
 | `ci-named` | is named by a CI workflow or `.config/nextest.toml` |
 | `pinned` | has its path pinned by a script or a data file |
 | `features` / `path-bound` / `envbang` | needs other `required-features`, depends on its own path, or uses a compile-time `env!` |
+| `process-state` | changes other process-wide state, such as becoming a child subreaper |
 
 To register one, add its `[[test]]` to `Cargo.toml` and one
-`<crate> standalone <target> <reason>` line to `scripts/test-layout.txt`. A new
+`<crate> standalone <target> <reason>` line to `scripts/test-layout.txt`. Its
+path is `tests/<target>.rs`, `tests/<target>/main.rs` or a file under `src/`. A new
 suite needs a `[[test]]` with `path = "tests/<suite>/main.rs"` and a
 `<crate> suite <suite>` line.
 

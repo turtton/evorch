@@ -8,7 +8,7 @@
 //! seconds, a withheld ACK's 5 seconds, or a registry window with no timer at
 //! all (advanced explicitly). Every other test runs on the real clock and
 //! finishes in milliseconds because nothing in it waits for a window.
-use crate::harness::*;
+use super::harness::*;
 use std::time::Duration;
 use workbench_protocol::{
     errors::ErrorCode,

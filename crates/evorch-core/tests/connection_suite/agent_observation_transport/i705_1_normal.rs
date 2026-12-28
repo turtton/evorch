@@ -1,5 +1,5 @@
 //! #705 item 1: the whole normal path over the real sockets.
-use crate::harness::*;
+use super::harness::*;
 use workbench_host::areas::browser::observation::AgentObservationPort;
 use workbench_protocol::{errors::ErrorCode, namespaces::browser::observation::*};
 

@@ -9,8 +9,7 @@ use std::sync::Arc;
 use storage::federation_link::{FedLaneState, NewFedLane, NewOutbound, OpKind};
 use storage::{Storage, StorageConfig, StorageHandle};
 
-#[path = "support/federation_fake.rs"]
-mod fake;
+use crate::fake;
 use fake::{Connector, kubectl};
 
 struct Fixture {

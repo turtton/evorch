@@ -7,7 +7,7 @@ For every crate listed in scripts/test-layout.txt:
   L1  Cargo.toml sets [package] autotests = false.
   L2  the [[test]] targets are exactly the listed ones; a suite is
       tests/<name>/main.rs with the libtest harness, a standalone target is
-      tests/<name>.rs.
+      tests/<name>.rs, tests/<name>/main.rs or a file under src/.
   L3  every tests/*.rs and tests/*/main.rs is the path of a [[test]] target.
   L4  in each suite, the .rs files directly under tests/<suite>/ (without
       main.rs) are exactly the modules main.rs declares with `mod <name>;`
@@ -36,6 +36,7 @@ REASONS = {
     "features",
     "path-bound",
     "envbang",
+    "process-state",
 }
 MOD = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 ATTRIBUTE = re.compile(r"^#\[[^\]]*\]\s*")
@@ -109,11 +110,15 @@ def check_crate(root, crate, expected):
         failures.append(f"L2: {name} is listed but Cargo.toml has no [[test]] for it")
     for name in sorted(expected.keys() & targets.keys()):
         suite = expected[name] == "suite"
-        wanted = f"tests/{name}/main.rs" if suite else f"tests/{name}.rs"
-        if targets[name].get("path") != wanted:
-            failures.append(f'L2: [[test]] {name} must set path = "{wanted}"')
-        elif not (directory / wanted).is_file():
-            failures.append(f"L2: {wanted} does not exist")
+        path = targets[name].get("path", "")
+        wanted = [f"tests/{name}/main.rs"]
+        if not suite:
+            wanted.insert(0, f"tests/{name}.rs")
+        if path not in wanted and (suite or not path.startswith("src/")):
+            choices = " or ".join(f'"{choice}"' for choice in wanted)
+            failures.append(f"L2: [[test]] {name} must set path = {choices}")
+        elif not (directory / path).is_file():
+            failures.append(f"L2: {path} does not exist")
         if suite and targets[name].get("harness", True) is False:
             failures.append(f"L2: suite {name} must use the libtest harness")
 

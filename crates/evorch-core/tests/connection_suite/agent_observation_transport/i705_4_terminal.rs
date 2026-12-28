@@ -7,7 +7,7 @@
 //! Stop request) and stored membership onto those states is private to the
 //! service and replaced by a permissive one here; the host's service tests
 //! drive the real one.
-use crate::harness::*;
+use super::harness::*;
 use workbench_protocol::{
     errors::ErrorCode,
     ids::{ProjectId, ThreadId},

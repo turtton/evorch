@@ -7,7 +7,7 @@
 #   <crate> standalone <target> <reason>   tests/<target>.rs
 # <crate> is the directory under crates/. <reason> is one of: harness-false,
 # exact-reexec, process-env, cwd, global-tracing, panic-hook, contract-filter,
-# ci-named, pinned, features, path-bound, envbang.
+# ci-named, pinned, features, path-bound, envbang, process-state.
 
 workbench-host suite commands_suite
 workbench-host suite conversation_suite
@@ -31,3 +31,69 @@ workbench-host standalone q2_disposal_retention harness-false
 workbench-host standalone quarantine_admin pinned
 workbench-host standalone recovery_disposal pinned
 workbench-host standalone settings_save global-tracing
+
+evorch-core suite connection_suite
+evorch-core suite entry_suite
+evorch-core suite recovery_suite
+evorch-core suite services_suite
+evorch-core suite workspace_suite
+
+evorch-core standalone abandoned_ownership contract-filter
+evorch-core standalone agent_observation_cache contract-filter
+evorch-core standalone agent_observation_chromium ci-named
+evorch-core standalone agent_observation_restart ci-named
+evorch-core standalone cli_continuity_cache contract-filter
+evorch-core standalone cloud_token_process exact-reexec
+evorch-core standalone core_browser_expiry harness-false
+evorch-core standalone core_browser_sigkill harness-false
+evorch-core standalone core_cache contract-filter
+evorch-core standalone core_cli_run_cache contract-filter
+evorch-core standalone core_eval_cache contract-filter
+evorch-core standalone core_expiry harness-false
+evorch-core standalone core_federation_cache contract-filter
+evorch-core standalone core_log_file global-tracing
+evorch-core standalone core_mcp_cache contract-filter
+evorch-core standalone core_pr_cache contract-filter
+evorch-core standalone core_renderer_cache contract-filter
+evorch-core standalone core_scratch_cache contract-filter
+evorch-core standalone core_settings_cache contract-filter
+evorch-core standalone core_sigkill harness-false
+evorch-core standalone core_workspace_cache contract-filter
+evorch-core standalone darwin_launch_fd ci-named
+evorch-core standalone darwin_update_probe ci-named
+evorch-core standalone discord_settings_ops global-tracing
+evorch-core standalone epoch_reason_log global-tracing
+evorch-core standalone f4_product_cache contract-filter
+evorch-core standalone f4_product_cef ci-named
+evorch-core standalone f4_product_exec pinned
+evorch-core standalone f4_product_fixture exact-reexec
+evorch-core standalone federation_real envbang
+evorch-core standalone federation_stdio envbang
+evorch-core standalone lane_delivery global-tracing
+evorch-core standalone mcp_area_ops global-tracing
+evorch-core standalone mcp_services global-tracing
+evorch-core standalone namespaces pinned
+evorch-core standalone ownerless_exclusion contract-filter
+evorch-core standalone ownerless_stop contract-filter
+evorch-core standalone planned_exec global-tracing
+evorch-core standalone planned_exec_cache contract-filter
+evorch-core standalone planned_shutdown_watchdog pinned
+evorch-core standalone planned_shutdown_watchdog_composition harness-false
+evorch-core standalone public_restart_cache contract-filter
+evorch-core standalone public_restart_contracts ci-named
+evorch-core standalone public_restart_coordinator exact-reexec
+evorch-core standalone public_restart_deny exact-reexec
+evorch-core standalone public_restart_exec exact-reexec
+evorch-core standalone public_restart_product ci-named
+evorch-core standalone public_retained_restart_cache contract-filter
+evorch-core standalone recovery_disposal contract-filter
+evorch-core standalone renderer_authorization process-env
+evorch-core standalone renderer_authorization_uds process-env
+evorch-core standalone renderer_client_exit process-env
+evorch-core standalone renderer_data_plane_measure process-env
+evorch-core standalone renderer_data_plane_uds process-env
+evorch-core standalone renderer_owner process-state
+evorch-core standalone renderer_owner_cef ci-named
+evorch-core standalone restart_lifecycle exact-reexec
+evorch-core standalone shell_cpu_quota exact-reexec
+evorch-core standalone startup_recovery contract-filter

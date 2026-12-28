@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 //! Uses the real per-run tool composition, not a Shell injected into the base executor.
-#[path = "../shared-test-support/restart_model.rs"]
+#[path = "../../shared-test-support/restart_model.rs"]
 mod input;
 use runtime::AgentModel;
 use std::sync::{
