@@ -5,8 +5,7 @@ use serde_json::json;
 use storage::StorageError;
 use storage::federation_link::*;
 
-#[path = "support/federation_local.rs"]
-mod federation_local;
+use crate::federation_local;
 use federation_local::{INSTANCE, LEAD, Local, anchor_of, row, sha};
 
 // Given: a lane the lead opened and a page of the cluster's journal for it

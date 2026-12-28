@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# Test targets are listed below and in scripts/test-layout.txt.
+autotests = false
 
 [lib]
 name = "storage"
@@ -56,3 +58,103 @@ tracing-subscriber = { workspace = true }
 # Contract tests serialize canonical provider messages so the JSON shape storage keys on cannot
 # drift. providers does not build on Windows yet (#1954), so those tests are Unix only.
 providers = { path = "../providers" }
+
+[[test]]
+name = "archive_index_io_contracts"
+path = "tests/archive_index_io_contracts.rs"
+
+[[test]]
+name = "content_blob_io_contracts"
+path = "tests/content_blob_io_contracts.rs"
+
+[[test]]
+name = "continuity_suite"
+path = "tests/continuity_suite/main.rs"
+
+[[test]]
+name = "control_suite"
+path = "tests/control_suite/main.rs"
+
+[[test]]
+name = "conversation_plan"
+path = "tests/conversation_plan.rs"
+
+[[test]]
+name = "discord_delivery_suite"
+path = "tests/discord_delivery_suite/main.rs"
+
+[[test]]
+name = "discord_intake_suite"
+path = "tests/discord_intake_suite/main.rs"
+
+[[test]]
+name = "event_body_io_contracts"
+path = "tests/event_body_io_contracts.rs"
+
+[[test]]
+name = "federation_suite"
+path = "tests/federation_suite/main.rs"
+
+[[test]]
+name = "io_contracts"
+path = "tests/io_contracts.rs"
+
+[[test]]
+name = "lane_delivery"
+path = "tests/lane_delivery.rs"
+
+[[test]]
+name = "lease_processes"
+path = "tests/lease_processes.rs"
+
+[[test]]
+name = "live_read"
+path = "tests/live_read.rs"
+
+[[test]]
+name = "owned_graphs_admin"
+path = "tests/owned_graphs_admin.rs"
+
+[[test]]
+name = "platform_suite"
+path = "tests/platform_suite/main.rs"
+
+[[test]]
+name = "pull_request_auto_fix"
+path = "tests/pull_request_auto_fix.rs"
+
+[[test]]
+name = "quarantine_admin"
+path = "tests/quarantine_admin.rs"
+
+[[test]]
+name = "recovery_06a_io"
+path = "tests/recovery_06a_io.rs"
+
+[[test]]
+name = "resume_intent_opaque"
+path = "tests/resume_intent_opaque.rs"
+
+[[test]]
+name = "resume_intent_revocation"
+path = "tests/resume_intent_revocation.rs"
+
+[[test]]
+name = "retention_io_contracts"
+path = "tests/retention_io_contracts.rs"
+
+[[test]]
+name = "run_data_suite"
+path = "tests/run_data_suite/main.rs"
+
+[[test]]
+name = "run_messages_io_contracts"
+path = "tests/run_messages_io_contracts.rs"
+
+[[test]]
+name = "secret_guard"
+path = "tests/secret_guard.rs"
+
+[[test]]
+name = "thread_data_suite"
+path = "tests/thread_data_suite/main.rs"

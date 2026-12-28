@@ -1,10 +1,8 @@
 //! ADR 0050 end to end below the wire: the states a cluster's writer produces are applied by the
 //! lead's writer, and the lead's listing shows each lane's latest report as typed references,
 //! as text an earlier build stored, or as unreadable, never as "no report".
-#[path = "support/federation_cluster.rs"]
-mod federation_cluster;
-#[path = "support/federation_local.rs"]
-mod federation_local;
+use crate::federation_cluster;
+use crate::federation_local;
 
 use federation_cluster::{Cluster, PEER};
 use federation_local::{INSTANCE, LEAD, Local, row};
