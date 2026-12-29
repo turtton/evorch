@@ -1,8 +1,6 @@
 //! Stopping the actor, and waivers (S12 and S14).
 
-use std::future::Future;
-use std::pin::{Pin, pin};
-use std::task::Poll;
+use std::pin::pin;
 
 use cloud::{EnvState, Op};
 use storage::cloud_ledger::StartKindTag;
@@ -12,17 +10,6 @@ use crate::cap::{ObligationId, OpId, OpRef, StartKind, StartState, ThreadKey, Wa
 use crate::control::actor::ControlRefusal;
 use crate::control::{Condition, OpResult};
 use crate::ledger::{HumanSurface, HumanWaiver};
-
-/// Runs a request up to its first wait, which is after it was sent to the actor.
-async fn sent<T>(request: Pin<&mut impl Future<Output = T>>) {
-    let mut request = Some(request);
-    std::future::poll_fn(|context| {
-        let request = request.take().unwrap();
-        assert!(request.poll(context).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-}
 
 fn human() -> HumanWaiver {
     HumanWaiver::new(HumanSurface::Cli, "client".into()).unwrap()
@@ -97,7 +84,7 @@ async fn stop_ends_every_task() {
     let fixture = Fixture::new();
     fixture.own(1).await;
     let control = fixture.open().await;
-    let held = fixture.provider.hold(Op::Sleep, At::BeforeInner);
+    let mut held = fixture.provider.hold(Op::Sleep, At::BeforeInner);
     let sleeping = tokio::spawn({
         let control = control.clone();
         async move { control.sleep(thread(1)).await }
@@ -105,7 +92,7 @@ async fn stop_ends_every_task() {
     held.entered.await.unwrap();
 
     control.stop().await;
-    held.dropped.await.unwrap();
+    assert_eq!(held.dropped.try_recv(), Ok(()));
     let _ = held.release.send(());
 
     assert_eq!(sleeping.await.unwrap(), Ok(OpResult::Unknown));
@@ -163,4 +150,58 @@ async fn dropping_every_handle_stops_the_actor() {
     drop(control);
 
     held.dropped.await.unwrap();
+}
+
+// PR-B review (a)
+// Given: a reconcile held after it read the bindings, before it asks for the list
+// When: the actor is stopped
+// Then: no list is asked for and the reconcile is answered as stopped
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_list_is_sent_sends_none() {
+    let fixture = Fixture::new();
+    fixture.own(1).await;
+    let control = fixture.open().await;
+    let lists = fixture.provider.count(Op::List);
+    fixture.close_lane(1);
+    // The close is applied to the cap between the read of the bindings and the list.
+    let (held, release) = fixture.limits.block();
+    let mut reconciling = pin!(control.reconcile());
+    sent(reconciling.as_mut()).await;
+    held.await.unwrap();
+
+    let mut stopping = pin!(control.stop());
+    sent(stopping.as_mut()).await;
+    release.send(()).unwrap();
+
+    stopping.await;
+    assert_eq!(reconciling.await, Err(ControlRefusal::Stopped));
+    assert_eq!(fixture.provider.count(Op::List), lists);
+    assert!(control.ended_cleanly());
+}
+
+// Given: a wake whose start record is committed and that was not sent yet
+// When: the actor is stopped
+// Then: it is not sent, the request learns that nothing was sent and the start stays without
+// an outcome
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_the_start_is_recorded_sends_nothing() {
+    let fixture = Fixture::new();
+    fixture.own_asleep(1).await;
+    let control = fixture.open().await;
+    // The request is the first decision, the recorded start the second.
+    let (held, release) = fixture.limits.block_after(1);
+    let mut waking = pin!(control.wake(thread(1)));
+    sent(waking.as_mut()).await;
+    held.await.unwrap();
+
+    let mut stopping = pin!(control.stop());
+    sent(stopping.as_mut()).await;
+    release.send(()).unwrap();
+
+    stopping.await;
+    assert_eq!(waking.await, Err(ControlRefusal::Stopped));
+    assert_eq!(fixture.provider.count(Op::Wake), 0);
+    assert_eq!(fixture.rows("cloud_start_ops WHERE kind='wake'"), 1);
+    assert_eq!(fixture.outcomes(1, "wake"), Vec::<String>::new());
+    assert!(control.ended_cleanly());
 }
